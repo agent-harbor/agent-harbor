@@ -6,23 +6,34 @@
 //! These tests capture the visual output of individual dashboard components as ASCII snapshots
 //! with accompanying SVG files for human inspection.
 
+mod common;
 mod support;
+
+use std::sync::{Arc, Mutex};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use ah_tui::theme::Theme;
 use ah_tui::view::draft_card;
+use ah_tui::view_model::agents_selector_model::{
+    AdvancedLaunchOptions, LaunchOptionsColumn, LaunchOptionsViewModel,
+};
 use ah_tui::view_model::autocomplete::InlineAutocomplete;
 use ah_tui::view_model::task_entry::{
     CardFocusElement, SubmissionState, TaskEntryControlsViewModel, TaskEntryViewModel,
 };
 use ah_tui::view_model::task_execution::{
-    AgentActivityRow, TaskCardType, TaskExecutionInfoViewModel, TaskExecutionViewModel,
-    TaskMetadataViewModel,
+    AgentActivityRow, ArenaOutcome, ArenaSideViewModel, ArenaTaskViewModel, TaskCardType,
+    TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel,
 };
-use ah_tui::view_model::{ButtonStyle, ButtonViewModel, DraftSaveState};
+use ah_tui::view_model::{
+    BranchDisplayItem, BranchSelectorViewModel, BranchSortOrder, ButtonStyle, ButtonViewModel,
+    DashboardFocusState, DraftSaveState, ModalState, ModalType, ModalViewModel,
+    SettingsDialogState, ViewModel,
+};
 use ratatui::buffer::Buffer;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear};
+use support::dashboard_render::{framed_ascii, render_dashboard_buffer};
 use support::{STANDARD_THEMES, STANDARD_VIEWPORTS};
 
 /// Configure insta for dashboard snapshots
@@ -502,4 +513,551 @@ fn renders_completed_task_card() {
     let _guard = make_settings().bind_to_scope();
     let card = create_test_completed_card();
     assert_snapshots_all_sizes_and_themes_task("completed_task_card", &card, false);
+}
+
+// ===================================================================
+// Full-dashboard rendering helpers and tests
+// ===================================================================
+//
+// The tests below render the complete dashboard view (including layout,
+// footer bar, and modal overlays) via `render_dashboard_buffer()`.
+// This exercises the real rendering pipeline rather than the simplified
+// single-card renderers above.
+
+/// Helper to create a test arena task card with configurable side states.
+///
+/// Creates a two-agent arena card (Claude Sonnet vs GPT-5.2 Codex) with
+/// the specified task states, outcomes, and battle completion flag.
+fn create_test_arena_card(
+    left_state: TaskState,
+    right_state: TaskState,
+    left_outcome: ArenaOutcome,
+    right_outcome: ArenaOutcome,
+    battle_complete: bool,
+) -> TaskExecutionViewModel {
+    let left_agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("Claude Sonnet".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let right_agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5.2-codex".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: Some("GPT-5.2 Codex".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let arena = ArenaTaskViewModel {
+        left: ArenaSideViewModel {
+            agent: left_agent.clone(),
+            session_id: Some("session-left-001".to_string()),
+            state: left_state,
+            outcome: left_outcome,
+            recent_output: vec![
+                "Analyzing codebase structure...".to_string(),
+                "Found 12 relevant files".to_string(),
+            ],
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 1500,
+            estimated_output_tokens: 3200,
+        },
+        right: ArenaSideViewModel {
+            agent: right_agent.clone(),
+            session_id: Some("session-right-001".to_string()),
+            state: right_state,
+            outcome: right_outcome,
+            recent_output: vec![
+                "Reading project structure...".to_string(),
+                "Identified 8 modules to modify".to_string(),
+                "Starting implementation...".to_string(),
+            ],
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 2100,
+            estimated_output_tokens: 4500,
+        },
+    };
+
+    // Use the dominant side state for the overall task state
+    let overall_state = if battle_complete {
+        TaskState::Completed
+    } else {
+        TaskState::Running
+    };
+
+    let task = TaskExecution {
+        id: "arena-001".to_string(),
+        repository: "agent-harbor".to_string(),
+        branch: "feature/auth".to_string(),
+        agents: vec![left_agent.clone(), right_agent.clone()],
+        state: overall_state,
+        timestamp: "2025-01-15T14:30:00Z".to_string(),
+        activity: vec![],
+        delivery_status: vec![],
+        working_dir: None,
+    };
+
+    let metadata = TaskMetadataViewModel {
+        repository: "agent-harbor".to_string(),
+        branch: "feature/auth".to_string(),
+        models: vec![left_agent, right_agent],
+        state: overall_state,
+        timestamp: "14:30".to_string(),
+        delivery_indicators: String::new(),
+    };
+
+    TaskExecutionViewModel {
+        id: "arena-001".to_string(),
+        task,
+        title: "Implement JWT auth".to_string(),
+        metadata,
+        info: TaskExecutionInfoViewModel::default(),
+        height: 10,
+        card_type: TaskCardType::Active {
+            activity_entries: vec![],
+            pause_delete_buttons: String::new(),
+        },
+        recent_output: vec![],
+        arena_originated: true,
+        battle_complete,
+        arena: Some(arena),
+        launch_command: None,
+        focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
+        needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 3600,
+        estimated_output_tokens: 7700,
+        token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+        collapsed_winner_session_id: None,
+        last_tool_use_event: None,
+    }
+}
+
+/// Render the full dashboard including modal overlays.
+///
+/// The real dashboard event loop calls both `view::render` (base layout) and
+/// `modals::render_modals` (overlay) in sequence.  The standard
+/// `render_dashboard_buffer()` helper only calls the former, so this function
+/// adds the modal overlay pass to match production rendering.
+fn render_dashboard_with_modals(
+    vm: &mut ViewModel,
+    width: u16,
+    height: u16,
+    theme: &Theme,
+) -> Buffer {
+    use ah_tui::view::{HitTestRegistry, ViewCache, modals, render};
+
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+        .expect("terminal");
+    let mut cache = ViewCache::default();
+    let mut hits = HitTestRegistry::<ah_tui::view_model::MouseAction>::new();
+
+    terminal
+        .draw(|frame| {
+            let size = frame.area();
+            render(frame, vm, &mut cache, &mut hits, theme);
+            modals::render_modals(frame, vm, size, theme, &mut hits);
+        })
+        .expect("render");
+
+    terminal.backend().buffer().clone()
+}
+
+/// Generate a framed ASCII snapshot with SVG sidecar for full-dashboard rendering.
+fn create_dashboard_snapshot(name: &str, buffer: &Buffer) -> String {
+    let svg_name = format!("dashboard_view_render/{name}");
+    support::write_svg_sidecar(&svg_name, buffer);
+    framed_ascii(buffer)
+}
+
+/// Helper to assert full-dashboard snapshots across all standard sizes and themes.
+///
+/// Renders the complete dashboard (including footer, task cards, but NOT modals)
+/// via the real rendering pipeline for each theme × viewport combination.
+fn assert_dashboard_snapshots_all_sizes_and_themes(base: &str, vm: &mut ViewModel) {
+    for &(theme_name, theme_fn) in STANDARD_THEMES {
+        let theme = theme_fn();
+        for &(w, h) in STANDARD_VIEWPORTS {
+            let name = format!("{base}__{theme_name}__{w}x{h}");
+            let buffer = render_dashboard_buffer(vm, w, h, &theme);
+            let snapshot = create_dashboard_snapshot(&name, &buffer);
+            insta::assert_snapshot!(name, snapshot);
+        }
+    }
+}
+
+/// Helper to assert full-dashboard snapshots including modal overlays.
+///
+/// Like [`assert_dashboard_snapshots_all_sizes_and_themes`] but also calls
+/// `modals::render_modals` to render active modal overlays on top of the base
+/// dashboard, matching the production rendering pipeline.
+fn assert_dashboard_with_modals_all_sizes_and_themes(base: &str, vm: &mut ViewModel) {
+    for &(theme_name, theme_fn) in STANDARD_THEMES {
+        let theme = theme_fn();
+        for &(w, h) in STANDARD_VIEWPORTS {
+            let name = format!("{base}__{theme_name}__{w}x{h}");
+            let buffer = render_dashboard_with_modals(vm, w, h, &theme);
+            let snapshot = create_dashboard_snapshot(&name, &buffer);
+            insta::assert_snapshot!(name, snapshot);
+        }
+    }
+}
+
+/// Helper to create a list of branch display items for branch selector tests.
+fn create_test_branch_list() -> Vec<BranchDisplayItem> {
+    vec![
+        BranchDisplayItem {
+            name: "main".to_string(),
+            is_current: true,
+            is_default: true,
+            is_protected: true,
+            icon: ah_tui::view_model::BranchIcon::Default,
+            state: ah_tui::view_model::BranchState::Active,
+            ahead_behind: Some("+0 -0".to_string()),
+            ahead_count: Some(0),
+            behind_count: Some(0),
+            is_remote: false,
+            remote: None,
+            tip_commit_time: None,
+            tip_commit_message: Some("Initial commit".to_string()),
+            match_ranges: vec![],
+        },
+        BranchDisplayItem {
+            name: "feature/auth".to_string(),
+            is_current: false,
+            is_default: false,
+            is_protected: false,
+            icon: ah_tui::view_model::BranchIcon::Active,
+            state: ah_tui::view_model::BranchState::Active,
+            ahead_behind: Some("+5 -0".to_string()),
+            ahead_count: Some(5),
+            behind_count: Some(0),
+            is_remote: false,
+            remote: None,
+            tip_commit_time: None,
+            tip_commit_message: Some("Add login endpoint".to_string()),
+            match_ranges: vec![],
+        },
+        BranchDisplayItem {
+            name: "feature/payments".to_string(),
+            is_current: false,
+            is_default: false,
+            is_protected: false,
+            icon: ah_tui::view_model::BranchIcon::Active,
+            state: ah_tui::view_model::BranchState::Active,
+            ahead_behind: Some("+3 -2".to_string()),
+            ahead_count: Some(3),
+            behind_count: Some(2),
+            is_remote: false,
+            remote: None,
+            tip_commit_time: None,
+            tip_commit_message: Some("Stripe integration WIP".to_string()),
+            match_ranges: vec![],
+        },
+        BranchDisplayItem {
+            name: "bugfix/login".to_string(),
+            is_current: false,
+            is_default: false,
+            is_protected: false,
+            icon: ah_tui::view_model::BranchIcon::Active,
+            state: ah_tui::view_model::BranchState::Active,
+            ahead_behind: Some("+1 -0".to_string()),
+            ahead_count: Some(1),
+            behind_count: Some(0),
+            is_remote: false,
+            remote: None,
+            tip_commit_time: None,
+            tip_commit_message: Some("Fix session timeout".to_string()),
+            match_ranges: vec![],
+        },
+        BranchDisplayItem {
+            name: "release/v2.0".to_string(),
+            is_current: false,
+            is_default: false,
+            is_protected: true,
+            icon: ah_tui::view_model::BranchIcon::Protected,
+            state: ah_tui::view_model::BranchState::Active,
+            ahead_behind: Some("+12 -0".to_string()),
+            ahead_count: Some(12),
+            behind_count: Some(0),
+            is_remote: false,
+            remote: None,
+            tip_commit_time: None,
+            tip_commit_message: Some("Bump version to 2.0".to_string()),
+            match_ranges: vec![],
+        },
+    ]
+}
+
+// ===================================================================
+// Test 1: Arena card — running state (both sides active)
+// ===================================================================
+
+/// Verifies arena card renders with both agents in Running state.
+/// Shows split-pane layout with agent names, recent output, and token counts.
+#[test]
+fn renders_arena_card_running() {
+    let _guard = make_settings().bind_to_scope();
+    let card = create_test_arena_card(
+        TaskState::Running,
+        TaskState::Running,
+        ArenaOutcome::Running,
+        ArenaOutcome::Running,
+        false,
+    );
+    let mut vm = common::build_view_model();
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+    vm.selected_card = 1; // Focus the arena card (index 0 is draft)
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+    vm.update_footer();
+    assert_dashboard_snapshots_all_sizes_and_themes("arena_card_running", &mut vm);
+}
+
+// ===================================================================
+// Test 2: Arena card — battle-complete state (both sides finished)
+// ===================================================================
+
+/// Verifies arena card renders when both sides have completed but no winner is picked.
+/// The `battle_complete: true` flag triggers the distinct battle-complete visual state.
+#[test]
+fn renders_arena_card_battle_complete() {
+    let _guard = make_settings().bind_to_scope();
+    let card = create_test_arena_card(
+        TaskState::Completed,
+        TaskState::Completed,
+        ArenaOutcome::Running,
+        ArenaOutcome::Running,
+        true,
+    );
+    let mut vm = common::build_view_model();
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+    vm.selected_card = 1;
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+    vm.update_footer();
+    assert_dashboard_snapshots_all_sizes_and_themes("arena_card_battle_complete", &mut vm);
+}
+
+// ===================================================================
+// Test 3: Arena card — winner selected
+// ===================================================================
+
+/// Verifies arena card renders with left side as Winner and right side as Loser.
+/// The winner/loser visual distinction should be clearly visible.
+#[test]
+fn renders_arena_card_winner_selected() {
+    let _guard = make_settings().bind_to_scope();
+    let card = create_test_arena_card(
+        TaskState::Completed,
+        TaskState::Completed,
+        ArenaOutcome::Winner,
+        ArenaOutcome::Loser,
+        true,
+    );
+    let mut vm = common::build_view_model();
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+    vm.selected_card = 1;
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+    vm.update_footer();
+    assert_dashboard_snapshots_all_sizes_and_themes("arena_card_winner_selected", &mut vm);
+}
+
+// ===================================================================
+// Test 4: Arena card — with substantial token metrics
+// ===================================================================
+
+/// Verifies arena card renders with large token counts that exercise the
+/// metrics display formatting (e.g. "15K in / 42K out").
+#[test]
+fn renders_arena_card_with_metrics() {
+    let _guard = make_settings().bind_to_scope();
+    let mut card = create_test_arena_card(
+        TaskState::Running,
+        TaskState::Running,
+        ArenaOutcome::Running,
+        ArenaOutcome::Running,
+        false,
+    );
+    // Set substantial token counts to exercise metrics formatting
+    card.estimated_input_tokens = 15_000;
+    card.estimated_output_tokens = 42_000;
+    if let Some(ref mut arena) = card.arena {
+        arena.left.estimated_input_tokens = 15_000;
+        arena.left.estimated_output_tokens = 42_000;
+        arena.right.estimated_input_tokens = 18_000;
+        arena.right.estimated_output_tokens = 38_000;
+    }
+    let mut vm = common::build_view_model();
+    vm.task_cards.push(Arc::new(Mutex::new(card)));
+    vm.selected_card = 1;
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+    vm.update_footer();
+    assert_dashboard_snapshots_all_sizes_and_themes("arena_card_with_metrics", &mut vm);
+}
+
+// ===================================================================
+// Test 5: Settings dialog — open on General tab
+// ===================================================================
+
+/// Verifies the settings dialog renders as an overlay on top of the dashboard.
+/// The General tab should be active with configuration fields visible.
+#[test]
+fn renders_settings_dialog_general_tab() {
+    let _guard = make_settings().bind_to_scope();
+    let mut vm = common::build_view_model();
+    // Add background task cards for overlay context
+    let background_cards = common::make_minimal_task_cards(2);
+    vm.task_cards.extend(background_cards);
+    // Open settings dialog on General tab (the default)
+    let settings_clone = vm.settings.clone();
+    vm.modal_state = ModalState::Settings;
+    vm.settings_dialog = Some(SettingsDialogState::new(&settings_clone, None));
+    vm.focus_element = DashboardFocusState::ModalElement;
+    vm.update_footer();
+    assert_dashboard_with_modals_all_sizes_and_themes("settings_dialog_general_tab", &mut vm);
+}
+
+// ===================================================================
+// Test 6: Branch selector modal — with branches listed
+// ===================================================================
+
+/// Verifies the branch selector modal renders as an overlay with a populated
+/// branch list showing icons, ahead/behind counts, and the current branch marker.
+#[test]
+fn renders_branch_selector_modal() {
+    let _guard = make_settings().bind_to_scope();
+    let mut vm = common::build_view_model();
+    // Add background task cards
+    let background_cards = common::make_minimal_task_cards(2);
+    vm.task_cards.extend(background_cards);
+    // Open branch selector with populated branch list
+    vm.modal_state = ModalState::BranchSearch;
+    let branches = create_test_branch_list();
+    vm.branch_selector = Some(BranchSelectorViewModel {
+        search_query: String::new(),
+        all_branches: branches.clone(),
+        filtered_branches: branches,
+        selected_index: 0,
+        scroll_offset: 0,
+        visible_count: 10,
+        sort_order: BranchSortOrder::default(),
+        is_loading: false,
+        error_message: None,
+        current_branch_name: Some("main".to_string()),
+        repository_id: None,
+        repository_name: Some("agent-harbor".to_string()),
+        show_remote_branches: false,
+        is_in_place_restricted: false,
+        restriction_hint: None,
+    });
+    vm.focus_element = DashboardFocusState::ModalElement;
+    vm.update_footer();
+    assert_dashboard_with_modals_all_sizes_and_themes("branch_selector_modal", &mut vm);
+}
+
+// ===================================================================
+// Test 7: Launch options modal — with default configuration
+// ===================================================================
+
+/// Verifies the launch options modal renders as an overlay showing the
+/// options column with sandbox, working copy, and agent configuration fields.
+#[test]
+fn renders_launch_options_modal() {
+    let _guard = make_settings().bind_to_scope();
+    let mut vm = common::build_view_model();
+    // Add background task cards
+    let background_cards = common::make_minimal_task_cards(2);
+    vm.task_cards.extend(background_cards);
+    // Open launch options modal with default configuration
+    vm.modal_state = ModalState::LaunchOptions;
+    let launch_vm = LaunchOptionsViewModel {
+        draft_id: "draft-1".to_string(),
+        config: AdvancedLaunchOptions::default(),
+        original_config: AdvancedLaunchOptions::default(),
+        active_column: LaunchOptionsColumn::Options,
+        selected_option_index: 0,
+        selected_action_index: 0,
+        inline_enum_popup: None,
+    };
+    vm.active_modal = Some(ModalViewModel {
+        title: "Launch Options".to_string(),
+        input_value: String::new(),
+        filtered_options: vec![],
+        selected_index: 0,
+        modal_type: ModalType::LaunchOptions {
+            view_model: launch_vm,
+        },
+    });
+    vm.focus_element = DashboardFocusState::ModalElement;
+    vm.update_footer();
+    assert_dashboard_with_modals_all_sizes_and_themes("launch_options_modal", &mut vm);
+}
+
+// ===================================================================
+// Test 8: Dashboard footer bar — context-sensitive variants
+// ===================================================================
+
+/// Verifies footer bar shows draft-task shortcuts (Ctrl+Enter, Enter, Alt+Enter, Tab)
+/// when a draft card is focused.
+#[test]
+fn renders_footer_bar_draft_focused() {
+    let _guard = make_settings().bind_to_scope();
+    let mut vm = common::build_view_model();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.update_footer();
+    let theme = Theme::default();
+    let name = "footer_bar_draft_focused";
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let snapshot = create_dashboard_snapshot(name, &buffer);
+    insta::assert_snapshot!(name, snapshot);
+}
+
+/// Verifies footer bar shows task-focused shortcuts (Navigate, Enter, Ctrl+C)
+/// when an existing task card is focused.
+#[test]
+fn renders_footer_bar_task_focused() {
+    let _guard = make_settings().bind_to_scope();
+    let mut vm = common::build_view_model();
+    let task_cards = common::make_minimal_task_cards(1);
+    vm.task_cards.extend(task_cards);
+    vm.selected_card = 1;
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+    vm.update_footer();
+    let theme = Theme::default();
+    let name = "footer_bar_task_focused";
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let snapshot = create_dashboard_snapshot(name, &buffer);
+    insta::assert_snapshot!(name, snapshot);
+}
+
+/// Verifies footer bar shows modal-context shortcuts (Navigate, Enter, Esc)
+/// when the settings dialog is open.
+#[test]
+fn renders_footer_bar_settings_modal() {
+    let _guard = make_settings().bind_to_scope();
+    let mut vm = common::build_view_model();
+    let settings_clone = vm.settings.clone();
+    vm.modal_state = ModalState::Settings;
+    vm.settings_dialog = Some(SettingsDialogState::new(&settings_clone, None));
+    vm.focus_element = DashboardFocusState::ModalElement;
+    vm.update_footer();
+    let theme = Theme::default();
+    let name = "footer_bar_settings_modal";
+    let buffer = render_dashboard_with_modals(&mut vm, 80, 24, &theme);
+    let snapshot = create_dashboard_snapshot(name, &buffer);
+    insta::assert_snapshot!(name, snapshot);
 }
