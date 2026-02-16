@@ -1724,4 +1724,144 @@ mod tests {
         // (println! is disallowed by project clippy config)
         let _ = writeln!(log, "PASSED");
     }
+
+    /// Regression test: a stale session-scoped `@ah_dashboard_window` left by a
+    /// previous dashboard run must NOT override the correct global value.
+    ///
+    /// Scenario (matches the real bug):
+    /// 1. First dashboard runs in session "old-dash", sets session + global option
+    /// 2. Dashboard exits, tmux server persists, session-scoped option on "old-dash" remains
+    /// 3. New dashboard runs in session "new-dash", sets global to "new-dash:0"
+    ///    but the stale "old-dash" session still has its own value
+    /// 4. F1 is pressed from a pane in "old-dash" → `show-options -v` reads from
+    ///    "old-dash" and returns the stale value UNLESS global is queried first
+    #[test]
+    fn dashboard_switch_ignores_stale_session_option() {
+        let test_name = format!("ah_stale_test_{}", std::process::id());
+        let socket = &test_name;
+        let log_path = format!("/tmp/{test_name}.log");
+        let mut log = std::fs::File::create(&log_path).expect("create log file");
+        use std::io::Write;
+
+        // Cleanup any stale server
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        // Step 1: Simulate first dashboard run in session "old-dash"
+        let status = Command::new("tmux")
+            .args([
+                "-L",
+                socket,
+                "new-session",
+                "-d",
+                "-s",
+                "old-dash",
+                "sleep",
+                "300",
+            ])
+            .status()
+            .expect("create old-dash session");
+        assert!(status.success(), "failed to create old-dash session");
+
+        // Set session-scoped option on "old-dash" (simulates install_tmux_dashboard_shortcut)
+        let status = Command::new("tmux")
+            .args([
+                "-L",
+                socket,
+                "set-option",
+                "-t",
+                "old-dash",
+                "@ah_dashboard_window",
+                "old-dash:0",
+            ])
+            .status()
+            .expect("set stale session option");
+        writeln!(log, "set stale session option on old-dash: {status}").ok();
+        assert!(status.success());
+
+        // Step 2: Simulate second (current) dashboard in session "new-dash"
+        let status = Command::new("tmux")
+            .args([
+                "-L",
+                socket,
+                "new-session",
+                "-d",
+                "-s",
+                "new-dash",
+                "-n",
+                "ah-dashboard",
+                "sleep",
+                "300",
+            ])
+            .status()
+            .expect("create new-dash session");
+        assert!(status.success(), "failed to create new-dash session");
+
+        // Set GLOBAL option to the new dashboard (this is what current install does)
+        let status = Command::new("tmux")
+            .args([
+                "-L",
+                socket,
+                "set-option",
+                "-g",
+                "@ah_dashboard_window",
+                "new-dash:0",
+            ])
+            .status()
+            .expect("set global option");
+        writeln!(log, "set global option to new-dash:0: {status}").ok();
+        assert!(status.success());
+
+        // Verify the stale session-scoped option still exists on old-dash
+        let stale_output = Command::new("tmux")
+            .args([
+                "-L",
+                socket,
+                "show-options",
+                "-t",
+                "old-dash",
+                "-v",
+                "@ah_dashboard_window",
+            ])
+            .output()
+            .expect("query stale option");
+        let stale_value = String::from_utf8_lossy(&stale_output.stdout).trim().to_string();
+        writeln!(log, "stale session value on old-dash: '{stale_value}'").ok();
+        assert_eq!(
+            stale_value, "old-dash:0",
+            "precondition: stale session option must exist (log: {log_path})"
+        );
+
+        // Step 3: Run the dashboard switch command's target resolution.
+        // This must return "new-dash:0" (from global), NOT "old-dash:0" (from stale session).
+        let target_cmd = format!(
+            r#"target="$(tmux -L {socket} show-options -gv @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L {socket} show-options -v @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L {socket} list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{{print $1 ":" $2; exit}}')"; fi; echo "$target""#
+        );
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&target_cmd)
+            .output()
+            .expect("run target resolution");
+        let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        writeln!(log, "resolved target: '{target}'").ok();
+        assert_eq!(
+            target, "new-dash:0",
+            "must resolve to current dashboard (global), not stale session value (log: {log_path})"
+        );
+
+        // Also verify build_dashboard_switch_command produces a command with global-first order
+        let cmd = build_dashboard_switch_command(socket);
+        let global_pos = cmd.find("show-options -gv").expect("must contain -gv query");
+        let session_pos =
+            cmd.find("show-options -v").expect("must contain -v query (session fallback)");
+        assert!(
+            global_pos < session_pos,
+            "global query (-gv) must come before session query (-v) in the command \
+             (global_pos={global_pos}, session_pos={session_pos}, log: {log_path})"
+        );
+
+        // Cleanup
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = writeln!(log, "PASSED");
+    }
 }
