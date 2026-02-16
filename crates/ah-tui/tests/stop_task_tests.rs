@@ -839,3 +839,78 @@ async fn suspended_mouse_blocks_draft_double_click_but_allows_stop_click() {
         "stop flow should not trigger clear (log: {log_hint})"
     );
 }
+
+/// DS-051: In the current design, keeping an arena winner does NOT stop or
+/// kill the losing session.  Both sessions persist and the loser is simply
+/// marked with `ArenaOutcome::Loser`.  No stop or clear request should be
+/// dispatched to the task manager.
+///
+/// This test verifies the correct behavior from the dashboard/ViewModel side:
+/// ArenaKeepLeft marks outcomes correctly without issuing task-manager calls.
+#[tokio::test]
+async fn arena_keep_marks_loser_without_stop_or_clear() {
+    let (mut log, log_path) =
+        common::create_test_log("arena_keep_marks_loser_without_stop_or_clear");
+    let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+    let (clear_tx, mut clear_rx) = mpsc::unbounded_channel();
+    let task_manager: Arc<dyn TaskManager> =
+        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
+
+    let mut vm = build_view_model_with_task_manager(task_manager);
+    let task_id = "task-arena-ds051";
+    vm.task_cards.push(Arc::new(Mutex::new(make_arena_task_card(
+        task_id,
+        TaskState::Running,
+    ))));
+
+    // Map sessions to the arena card.
+    vm.update(Msg::TaskSessionsUpdated {
+        task_id: task_id.to_string(),
+        session_ids: vec!["session-left".to_string(), "session-right".to_string()],
+    })
+    .expect("session mapping update ok");
+
+    // Keep left → right is the loser.
+    vm.perform_mouse_action(MouseAction::ArenaKeepLeft(0));
+
+    // No stop or clear request should be sent — both sessions persist.
+    assert!(
+        timeout(Duration::from_millis(300), stop_rx.recv()).await.is_err(),
+        "arena keep should not dispatch stop for any session"
+    );
+    assert!(
+        timeout(Duration::from_millis(200), clear_rx.recv()).await.is_err(),
+        "arena keep should not dispatch clear for any session"
+    );
+
+    let card = vm.task_cards[0].lock().expect("task card lock");
+    let arena = card.arena.as_ref().expect("arena must persist after keep");
+
+    writeln!(
+        log,
+        "left.outcome={:?}, right.outcome={:?}, left.session={:?}, right.session={:?}",
+        arena.left.outcome, arena.right.outcome, arena.left.session_id, arena.right.session_id,
+    )
+    .expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert_eq!(
+        arena.left.outcome,
+        ArenaOutcome::Winner,
+        "left should be winner (log: {log_hint})"
+    );
+    assert_eq!(
+        arena.right.outcome,
+        ArenaOutcome::Loser,
+        "right should be loser — not stopped, just marked (log: {log_hint})"
+    );
+    // Both sessions must still be assigned.
+    assert!(
+        arena.left.session_id.is_some(),
+        "winner session_id must remain (log: {log_hint})"
+    );
+    assert!(
+        arena.right.session_id.is_some(),
+        "loser session_id must remain (log: {log_hint})"
+    );
+}

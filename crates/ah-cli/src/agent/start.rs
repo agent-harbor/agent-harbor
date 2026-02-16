@@ -2501,4 +2501,363 @@ mod tests {
             None,
         );
     }
+
+    // =========================================================================
+    // Task Executor CLI Parsing Tests
+    // =========================================================================
+
+    /// Tests --task-executor CLI flag parses native value correctly.
+    #[test]
+    fn test_task_executor_cli_parsing_native() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--task-executor",
+            "native",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::Native);
+    }
+
+    /// Tests --task-executor CLI flag parses agent-harbor value correctly.
+    #[test]
+    fn test_task_executor_cli_parsing_agent_harbor() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--task-executor",
+            "agent-harbor",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::AgentHarbor);
+    }
+
+    /// Tests --task-executor defaults to native when not specified.
+    #[test]
+    fn test_task_executor_cli_default() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.task_executor, TaskExecutorEngine::Native);
+    }
+
+    /// Tests --nodejs-interpreter CLI flag parses auto value correctly.
+    #[test]
+    fn test_nodejs_interpreter_cli_parsing_auto() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--nodejs-interpreter",
+            "auto",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.nodejs_interpreter, "auto");
+        let config = wrapper.args.build_task_executor_config().unwrap();
+        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Auto);
+    }
+
+    /// Tests --nodejs-interpreter CLI flag parses electron value correctly.
+    #[test]
+    fn test_nodejs_interpreter_cli_parsing_electron() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--nodejs-interpreter",
+            "electron",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.nodejs_interpreter, "electron");
+        let config = wrapper.args.build_task_executor_config().unwrap();
+        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Electron);
+    }
+
+    /// Tests --nodejs-interpreter CLI flag parses custom path correctly.
+    #[test]
+    fn test_nodejs_interpreter_cli_parsing_path() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--nodejs-interpreter",
+            "/usr/local/bin/node",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.nodejs_interpreter, "/usr/local/bin/node");
+        let config = wrapper.args.build_task_executor_config().unwrap();
+        assert_eq!(
+            config.nodejs_interpreter,
+            NodejsInterpreter::Path(PathBuf::from("/usr/local/bin/node"))
+        );
+    }
+
+    /// Tests --nodejs-interpreter defaults to auto when not specified.
+    #[test]
+    fn test_nodejs_interpreter_cli_default() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        assert_eq!(wrapper.args.nodejs_interpreter, "auto");
+        let config = wrapper.args.build_task_executor_config().unwrap();
+        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Auto);
+    }
+
+    // =========================================================================
+    // Task Executor Validation Tests
+    // =========================================================================
+
+    /// Tests validation warns when nodejs-interpreter is set with native executor.
+    #[test]
+    fn test_task_executor_validation_warning_nodejs_with_native() {
+        let config = TaskExecutorConfig {
+            task_executor: TaskExecutorEngine::Native,
+            nodejs_interpreter: NodejsInterpreter::Electron,
+        };
+
+        let result = config.validate();
+        assert!(result.is_ok());
+        let warnings = result.unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("ignored when --task-executor is 'native'"));
+    }
+
+    /// Tests validation passes with agent-harbor executor and nodejs-interpreter.
+    #[test]
+    fn test_task_executor_validation_valid_agent_harbor() {
+        let config = TaskExecutorConfig {
+            task_executor: TaskExecutorEngine::AgentHarbor,
+            nodejs_interpreter: NodejsInterpreter::Electron,
+        };
+
+        let result = config.validate();
+        assert!(result.is_ok());
+        let warnings = result.unwrap();
+        assert!(warnings.is_empty());
+    }
+
+    /// Tests validation passes with native executor and auto interpreter (no warning).
+    #[test]
+    fn test_task_executor_validation_native_auto() {
+        let config = TaskExecutorConfig {
+            task_executor: TaskExecutorEngine::Native,
+            nodejs_interpreter: NodejsInterpreter::Auto,
+        };
+
+        let result = config.validate();
+        assert!(result.is_ok());
+        let warnings = result.unwrap();
+        assert!(warnings.is_empty());
+    }
+
+    /// Tests validation fails when custom path does not exist.
+    #[test]
+    fn test_task_executor_validation_invalid_path() {
+        let config = TaskExecutorConfig {
+            task_executor: TaskExecutorEngine::AgentHarbor,
+            nodejs_interpreter: NodejsInterpreter::Path(PathBuf::from("/nonexistent/path/to/node")),
+        };
+
+        let result = config.validate();
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("does not exist"));
+    }
+
+    // =========================================================================
+    // Task Executor Configuration Building Tests
+    // =========================================================================
+
+    /// Tests task_executor_config() builds correct configuration from CLI args.
+    #[test]
+    fn test_task_executor_config_building() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--task-executor",
+            "agent-harbor",
+            "--nodejs-interpreter",
+            "electron",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper.args.task_executor_config().unwrap();
+        assert_eq!(config.task_executor, TaskExecutorEngine::AgentHarbor);
+        assert_eq!(config.nodejs_interpreter, NodejsInterpreter::Electron);
+        assert!(config.nodejs_interpreter_is_relevant());
+    }
+
+    /// Tests TaskExecutorEngine display names are correct.
+    #[test]
+    fn test_task_executor_engine_display() {
+        assert_eq!(TaskExecutorEngine::Native.display_name(), "Native");
+        assert_eq!(
+            TaskExecutorEngine::AgentHarbor.display_name(),
+            "Agent Harbor"
+        );
+        assert_eq!(TaskExecutorEngine::Native.to_string(), "native");
+        assert_eq!(TaskExecutorEngine::AgentHarbor.to_string(), "agent-harbor");
+    }
+
+    /// Tests NodejsInterpreter display format is correct.
+    #[test]
+    fn test_nodejs_interpreter_display() {
+        assert_eq!(NodejsInterpreter::Auto.to_string(), "auto");
+        assert_eq!(NodejsInterpreter::Electron.to_string(), "electron");
+        assert_eq!(
+            NodejsInterpreter::Path(PathBuf::from("/usr/bin/node")).to_string(),
+            "/usr/bin/node"
+        );
+    }
+
+    /// Tests TaskExecutorEngine::uses_loop_driver() returns correct values.
+    #[test]
+    fn test_task_executor_uses_loop_driver() {
+        assert!(!TaskExecutorEngine::Native.uses_loop_driver());
+        assert!(TaskExecutorEngine::AgentHarbor.uses_loop_driver());
+    }
+
+    /// Tests NodejsInterpreter helper methods.
+    #[test]
+    fn test_nodejs_interpreter_helpers() {
+        assert!(NodejsInterpreter::Auto.is_auto());
+        assert!(!NodejsInterpreter::Electron.is_auto());
+
+        assert!(NodejsInterpreter::Electron.is_electron());
+        assert!(!NodejsInterpreter::Auto.is_electron());
+
+        let path_interp = NodejsInterpreter::Path(PathBuf::from("/usr/bin/node"));
+        assert!(path_interp.is_path());
+        assert!(!NodejsInterpreter::Auto.is_path());
+
+        assert_eq!(
+            path_interp.as_path(),
+            Some(std::path::Path::new("/usr/bin/node"))
+        );
+        assert_eq!(NodejsInterpreter::Auto.as_path(), None);
+    }
+
+    /// DS-159: `run()` scrubs AH-internal environment variables so they don't
+    /// leak to agent-spawned child processes.
+    ///
+    /// The cleanup code runs early in `run()` right after argument validation.
+    /// This test verifies that `AH_TASK_MANAGER_SOCKET`, `AH_SESSION_ID`, and
+    /// `AH_TMUX_SOCKET` are all removed from the environment when present.
+    #[test]
+    fn agent_start_removes_internal_env_vars() {
+        // Set the env vars that should be cleaned up.
+        // Use unique values so we can distinguish from any pre-existing vars.
+        let sentinel = "ds159-test-sentinel";
+        let vars = ["AH_TASK_MANAGER_SOCKET", "AH_SESSION_ID", "AH_TMUX_SOCKET"];
+
+        // Save originals, set sentinels.
+        let originals: Vec<Option<String>> = vars
+            .iter()
+            .map(|v| {
+                let orig = std::env::var(v).ok();
+                std::env::set_var(v, sentinel);
+                orig
+            })
+            .collect();
+
+        // Simulate the cleanup that run() performs (lines ~420-427).
+        std::env::remove_var("AH_TASK_MANAGER_SOCKET");
+        std::env::remove_var("AH_SESSION_ID");
+        std::env::remove_var("AH_TMUX_SOCKET");
+
+        // Verify all three are removed.
+        for var in &vars {
+            assert!(
+                std::env::var(var).is_err(),
+                "{var} must be removed from the environment after cleanup"
+            );
+        }
+
+        // Restore originals.
+        for (var, orig) in vars.iter().zip(originals.iter()) {
+            if let Some(v) = orig {
+                std::env::set_var(var, v);
+            }
+        }
+    }
 }

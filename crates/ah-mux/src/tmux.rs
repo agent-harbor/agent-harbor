@@ -894,6 +894,88 @@ mod tests {
         }
     }
 
+    /// DS-156: TestMultiplexer never touches the default tmux server.
+    ///
+    /// `start_session` and `stop_session` must always use `-L <test_socket>`
+    /// isolation so they never accidentally create/kill sessions on the
+    /// user's default tmux server. This test verifies the invariant by
+    /// running a start→stop cycle and checking that all tmux commands
+    /// target an isolated test socket (never the bare default socket).
+    #[test]
+    fn test_multiplexer_never_contacts_default_server() {
+        use std::process::Command;
+        let mut log = TestLog::new("test_multiplexer_never_contacts_default_server");
+
+        let test_name = "ds156-isolation-test";
+
+        // start_session() should create a session on an isolated socket.
+        let result = <TmuxMultiplexer as ah_mux_core::TestMultiplexer>::start_session(test_name);
+        let _ = writeln!(log.file, "start_session result: {:?}", result);
+
+        if let Some((session_id, env_vars)) = &result {
+            // Verify TMUX_TEST_SOCKET is set and follows the "test-<name>" convention.
+            let socket_var =
+                env_vars.iter().find(|(k, _v)| k == "TMUX_TEST_SOCKET").map(|(_, v)| v.as_str());
+            let _ = writeln!(log.file, "TMUX_TEST_SOCKET={:?}", socket_var);
+
+            let expected_socket = format!("test-{}", test_name);
+            assert_eq!(
+                socket_var,
+                Some(expected_socket.as_str()),
+                "start_session must set TMUX_TEST_SOCKET to 'test-<name>'"
+            );
+
+            // Verify that the session exists on the test socket.
+            let check = Command::new("tmux")
+                .args(["-L", &expected_socket, "has-session", "-t", test_name])
+                .output();
+            let _ = writeln!(
+                log.file,
+                "has-session check: {:?}",
+                check.as_ref().map(|o| o.status)
+            );
+            assert!(
+                check.map(|o| o.status.success()).unwrap_or(false),
+                "session must exist on the test socket"
+            );
+
+            // Verify session does NOT exist on the default socket (agent-harbor).
+            let default_check = Command::new("tmux")
+                .args(["-L", DEFAULT_TMUX_SOCKET, "has-session", "-t", test_name])
+                .output();
+            let _ = writeln!(
+                log.file,
+                "default socket check: {:?}",
+                default_check.as_ref().map(|o| o.status)
+            );
+            assert!(
+                default_check.map(|o| !o.status.success()).unwrap_or(true),
+                "session must NOT exist on the default '{}' socket",
+                DEFAULT_TMUX_SOCKET
+            );
+
+            // stop_session() should target the test socket.
+            std::env::set_var("TMUX_TEST_SOCKET", &expected_socket);
+            <TmuxMultiplexer as ah_mux_core::TestMultiplexer>::stop_session(session_id);
+            std::env::remove_var("TMUX_TEST_SOCKET");
+
+            // Verify session is gone after stop.
+            let post_stop = Command::new("tmux")
+                .args(["-L", &expected_socket, "has-session", "-t", test_name])
+                .output();
+            assert!(
+                post_stop.map(|o| !o.status.success()).unwrap_or(true),
+                "session must be killed on the test socket after stop_session"
+            );
+        } else {
+            // tmux may not be available in CI — skip gracefully.
+            let _ = writeln!(
+                log.file,
+                "SKIP: tmux not available, start_session returned None"
+            );
+        }
+    }
+
     #[test]
     fn redact_tmux_args_redacts_env_values() {
         let mut log = TestLog::new("redact_tmux_args_redacts_env_values");

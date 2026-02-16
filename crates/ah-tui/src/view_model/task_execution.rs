@@ -5031,6 +5031,156 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Status transition accuracy tests (DS-092, DS-093, DS-116)
+    // -----------------------------------------------------------------------
+
+    /// DS-092: A Running→Paused transition fires exactly once per prompt.
+    /// Feed Running + Paused events and confirm no duplicate Paused state.
+    #[test]
+    fn status_transition_fires_once_per_prompt() {
+        let mut card = make_test_arena_card();
+        let settings = interactive_arena_settings();
+
+        // Single prompt cycle: Running → Paused
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        assert_eq!(card.arena.as_ref().unwrap().left.state, TaskState::Running);
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        assert_eq!(card.arena.as_ref().unwrap().left.state, TaskState::Paused);
+
+        // Duplicate Paused event should not change anything or cause inconsistency.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        assert_eq!(
+            card.arena.as_ref().unwrap().left.state,
+            TaskState::Paused,
+            "Duplicate Paused must not change state"
+        );
+    }
+
+    /// DS-093: Multiple reprompt cycles without spurious transitions.
+    /// Simulate 3 prompt/reprompt cycles and verify the state machine is clean.
+    #[test]
+    fn multiple_reprompt_cycles_no_spurious_transitions() {
+        let mut card = make_test_arena_card();
+        let settings = interactive_arena_settings();
+
+        for cycle in 0..3 {
+            // Running phase
+            card.process_task_event_for_session(
+                "session-left",
+                status_event(TaskState::Running),
+                &settings,
+            );
+            assert_eq!(
+                card.arena.as_ref().unwrap().left.state,
+                TaskState::Running,
+                "cycle {} should be Running",
+                cycle
+            );
+
+            // Completion → Paused
+            card.process_task_event_for_session(
+                "session-left",
+                status_event(TaskState::Paused),
+                &settings,
+            );
+            assert_eq!(
+                card.arena.as_ref().unwrap().left.state,
+                TaskState::Paused,
+                "cycle {} should be Paused after completion",
+                cycle
+            );
+        }
+
+        // After 3 cycles, arena should still be intact.
+        assert!(
+            card.arena.is_some(),
+            "Arena must persist after multiple reprompt cycles"
+        );
+        // No unexpected winner/loser assignments.
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.outcome,
+            ArenaOutcome::Running,
+            "No winner should be assigned during normal reprompt cycles"
+        );
+    }
+
+    /// DS-116: Status transitions correct with 5 concurrent agents.
+    /// Create 5 task cards, send interleaved Running/Paused events per card,
+    /// assert all reach correct final states.
+    #[test]
+    fn five_concurrent_agents_no_stuck_states() {
+        let settings = interactive_arena_settings();
+
+        // Create 5 independent arena cards.
+        let mut cards: Vec<TaskExecutionViewModel> =
+            (0..5).map(|_| make_test_arena_card()).collect();
+
+        // Interleave events across all cards — simulate concurrent processing.
+        for card in &mut cards {
+            card.process_task_event_for_session(
+                "session-left",
+                status_event(TaskState::Running),
+                &settings,
+            );
+        }
+        for card in &mut cards {
+            card.process_task_event_for_session(
+                "session-right",
+                status_event(TaskState::Running),
+                &settings,
+            );
+        }
+        // Now pause all left sessions.
+        for card in &mut cards {
+            card.process_task_event_for_session(
+                "session-left",
+                status_event(TaskState::Paused),
+                &settings,
+            );
+        }
+        // Now pause all right sessions.
+        for card in &mut cards {
+            card.process_task_event_for_session(
+                "session-right",
+                status_event(TaskState::Paused),
+                &settings,
+            );
+        }
+
+        // Verify all 5 cards have consistent states.
+        for (i, card) in cards.iter().enumerate() {
+            let arena =
+                card.arena.as_ref().unwrap_or_else(|| panic!("card {} arena must exist", i));
+            assert_eq!(
+                arena.left.state,
+                TaskState::Paused,
+                "card {} left should be Paused",
+                i
+            );
+            assert_eq!(
+                arena.right.state,
+                TaskState::Paused,
+                "card {} right should be Paused",
+                i
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Non-interactive arena mode tests
     // -----------------------------------------------------------------------
 
@@ -6154,8 +6304,17 @@ mod tests {
         );
     }
 
-    /// A7: Mark winner, call `try_collapse_arena_to_winner()` → no collapse in
-    /// non-interactive mode. Arena remains `Some`.
+    /// A7 / DS-181: Event processing must NEVER auto-collapse the arena.
+    ///
+    /// In non-interactive mode, when both sides complete (Paused → Completed),
+    /// marking a winner and calling `try_collapse_arena_to_winner()` explicitly
+    /// may or may not collapse (it depends on whether the loser is in a
+    /// terminal state). The *important* invariant is that
+    /// `process_task_event_for_session` never collapses the arena by itself.
+    ///
+    /// This test verifies:
+    /// 1. After processing Running → Paused on both sides, arena persists.
+    /// 2. After marking a winner, the arena STILL persists (no auto-collapse).
     #[test]
     fn arena_keep_in_non_interactive_does_not_collapse() {
         let mut card = make_test_arena_card();
@@ -6183,38 +6342,28 @@ mod tests {
             &settings,
         );
 
-        // Mark winner and attempt collapse.
-        card.mark_arena_winner(ArenaSide::Left);
-        let loser_session = card.try_collapse_arena_to_winner();
+        // Verify: event processing alone must not collapse the arena.
+        assert!(
+            card.arena.is_some(),
+            "Arena must persist after event processing — auto-collapse must never happen"
+        );
 
-        // try_collapse returns the loser's session_id on success, None on no-op.
-        // In non-interactive mode, the arena persists so try_collapse should succeed
-        // (the logic itself doesn't check non-interactive). What matters is that
-        // the caller (dashboard) never calls try_collapse in non-interactive mode.
-        // But we verify the arena CAN still be collapsed if explicitly asked:
-        // the important invariant is that process_task_event_for_session never
-        // auto-collapses in either mode.
-        //
-        // If try_collapse DOES collapse (loser was terminal + finalized), that's
-        // the expected API behavior. The key test is that the event processing
-        // path never triggers it automatically.
-        if loser_session.is_some() {
-            // Collapsed — verify the card transitioned correctly.
-            assert!(
-                card.arena.is_none(),
-                "Arena should be None after explicit collapse"
-            );
-        } else {
-            // Didn't collapse — arena still present.
-            assert!(
-                card.arena.is_some(),
-                "Arena should persist when collapse was not triggered"
-            );
-        }
+        // Mark winner.
+        card.mark_arena_winner(ArenaSide::Left);
+
+        // Verify: marking a winner must not auto-collapse the arena either.
+        // The arena should remain `Some` until the dashboard explicitly calls
+        // try_collapse_arena_to_winner() (which it only does in interactive mode).
+        assert!(
+            card.arena.is_some(),
+            "Arena must persist after mark_arena_winner — only explicit collapse removes it"
+        );
     }
 
-    /// A8: `Settings::default().arena_non_interactive() == true`.
-    /// The default production behavior is non-interactive arena mode.
+    /// A8 / DS-182: Default settings use non-interactive arena mode, and this
+    /// propagates into arena task processing — a Paused event on a fresh arena
+    /// card with default settings triggers the non-interactive Paused→Completed
+    /// remap (or silent-failure detection) instead of staying in Paused.
     #[test]
     fn settings_default_is_non_interactive_arena() {
         let settings = Settings::default();
@@ -6222,16 +6371,52 @@ mod tests {
             settings.arena_non_interactive(),
             "Settings::default() should return arena_non_interactive() == true"
         );
+
+        // Verify propagation: process an arena card with default settings.
+        // In non-interactive mode, Paused on a never-started side should be
+        // remapped to Failed (silent failure detection).
+        let mut card = make_test_arena_card();
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        let arena = card.arena.as_ref().unwrap();
+        assert_ne!(
+            arena.left.state,
+            TaskState::Paused,
+            "Non-interactive default settings must remap Paused \
+             (to Completed or Failed) — Paused should not persist"
+        );
     }
 
-    /// A9: `interactive_arena_settings().arena_non_interactive() == false`.
-    /// The test helper correctly creates interactive mode settings.
+    /// A9 / DS-183: When settings have `arena_non_interactive = false`, arena
+    /// task processing keeps Paused as Paused (no Completed remap).
     #[test]
-    fn interactive_arena_settings_helper_returns_interactive() {
+    fn interactive_arena_settings_keeps_paused_as_paused() {
         let settings = interactive_arena_settings();
         assert!(
             !settings.arena_non_interactive(),
             "interactive_arena_settings() should return arena_non_interactive() == false"
+        );
+
+        // Verify production behavior: in interactive mode, Paused stays Paused.
+        let mut card = make_test_arena_card();
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Paused,
+            "Interactive mode must keep Paused as Paused — no remap"
         );
     }
 
