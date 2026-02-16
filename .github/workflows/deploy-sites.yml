@@ -4,6 +4,10 @@
 name: Deploy sites
 
 on:
+  # Run on PRs to show pending status immediately
+  pull_request:
+    branches: [main]
+
   # Enable option to manually run the action:
   workflow_dispatch:
 
@@ -18,8 +22,58 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Job 1: Wait for CI workflow (PR triggers only)
+  # This polls the GitHub API to wait for the CI workflow to complete
+  # before proceeding with deployments. This ensures packages are built
+  # and pushed to Cachix before we try to deploy.
+  wait-for-ci:
+    runs-on: ubuntu-latest
+    # Skip this for manual triggers and workflow_run triggers
+    if: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - name: Wait for CI workflow
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "⏳ Waiting for CI workflow to complete..."
+
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          echo "Looking for CI workflow run for SHA: $HEAD_SHA"
+
+          # Poll for up to 60 minutes (360 iterations, 10 seconds each)
+          for i in {1..360}; do
+            # Query the GitHub API for workflow runs
+            RESPONSE=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github.v3+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&per_page=10")
+
+            # Check if there's a completed run
+            CONCLUSION=$(echo "$RESPONSE" | jq -r '.workflow_runs[0].conclusion // empty')
+            STATUS=$(echo "$RESPONSE" | jq -r '.workflow_runs[0].status // empty')
+
+            if [ "$STATUS" = "completed" ]; then
+              if [ "$CONCLUSION" = "success" ]; then
+                echo "✅ CI workflow completed successfully"
+                exit 0
+              else
+                echo "❌ CI workflow failed with conclusion: $CONCLUSION"
+                exit 1
+              fi
+            fi
+
+            echo "  ($i/360) CI status: $STATUS (conclusion: $CONCLUSION) - waiting..."
+            sleep 10
+          done
+
+          echo "❌ Timeout waiting for CI workflow"
+          exit 1
+
+  # Job 2: Deploy Docs site
   deploy-docs-site:
     name: Deploy Docs site
+    needs: wait-for-ci
+    # Skip dependency on wait-for-ci for manual triggers and workflow_run
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.wait-for-ci.result == 'success') }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Docs site
@@ -35,8 +89,11 @@ jobs:
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
 
+  # Job 3: Deploy WebUI
   deploy-webui:
     name: Deploy WebUI
+    needs: wait-for-ci
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.wait-for-ci.result == 'success') }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: WebUI
@@ -52,8 +109,11 @@ jobs:
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
 
+  # Job 4: Deploy WebUI Storybook
   deploy-webui-storybook:
     name: Deploy WebUI Storybook
+    needs: wait-for-ci
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.wait-for-ci.result == 'success') }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: WebUI Storybook
@@ -69,8 +129,11 @@ jobs:
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
 
+  # Job 5: Deploy Website
   deploy-website:
     name: Deploy Website
+    needs: wait-for-ci
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.wait-for-ci.result == 'success') }}
     uses: ./.github/workflows/reusable-deploy-site.yml
     with:
       label: Website
@@ -87,8 +150,11 @@ jobs:
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
       NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
 
+  # Job 6: Deploy Install Script
   deploy-install-script:
     name: Deploy Install with Nix Script
+    needs: wait-for-ci
+    if: ${{ always() && (github.event_name != 'pull_request' || needs.wait-for-ci.result == 'success') }}
     runs-on: [self-hosted, nixos, x86-64-v3]
     timeout-minutes: 10
     outputs:
@@ -149,12 +215,14 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
 
+  # Job 7: Comment deployment links on PR
   comment-deployments:
     name: Comment all deployment links
     runs-on: ubuntu-latest
     if: github.event.pull_request.number && always()
     needs:
       [
+        wait-for-ci,
         deploy-docs-site,
         deploy-webui,
         deploy-webui-storybook,
