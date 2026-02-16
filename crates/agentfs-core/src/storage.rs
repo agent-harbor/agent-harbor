@@ -515,8 +515,11 @@ impl HostFsBackend {
             return Ok(());
         }
 
-        let mut inline = self.inline_contents.lock().unwrap();
-        let Some(content) = inline.remove(&id) else {
+        let content = {
+            let inline = self.inline_contents.lock().unwrap();
+            inline.get(&id).cloned()
+        };
+        let Some(content) = content else {
             return Ok(());
         };
 
@@ -533,6 +536,10 @@ impl HostFsBackend {
         if !content.is_empty() {
             let mut guard = handle.lock().unwrap();
             guard.write_all(&content).map_err(io_to_fs_error)?;
+        }
+        let mut inline = self.inline_contents.lock().unwrap();
+        if inline.get(&id).is_some_and(|current| current == &content) {
+            inline.remove(&id);
         }
         Ok(())
     }

@@ -5160,7 +5160,9 @@ impl FsCore {
         let nodes = self.nodes.lock().unwrap();
         let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
         match &node.kind {
-            NodeKind::File { streams } => Ok(streams.values().all(|stream| stream.is_clean())),
+            NodeKind::File { streams } => {
+                Ok(streams.values().all(|stream| self.is_content_shared(stream)))
+            }
             NodeKind::Directory { .. } | NodeKind::Symlink { .. } => Ok(true),
         }
     }
