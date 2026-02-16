@@ -108,12 +108,19 @@ pub fn switch_to_dashboard_window() {
 /// with `sh -c`.
 pub fn build_dashboard_switch_command(socket: &str) -> String {
     // 1. Resolve dashboard target (session:window) through three fallbacks.
+    //    Query the GLOBAL option first because `install_tmux_dashboard_shortcut`
+    //    always sets it to the current dashboard's target. Session-scoped options
+    //    can contain stale values from previous dashboard runs in other sessions
+    //    (e.g. an earlier dashboard ran in session "ah", set the option there,
+    //    and the current dashboard now runs in "agent-harbor"). Without `-t`,
+    //    `show-options -v` reads from the current session — which may not be the
+    //    dashboard's session — and would pick up the stale value.
     // 2. Discover the current client explicitly via `list-clients` — bare
     //    `switch-client` (without `-c`) requires implicit context that only
     //    `run-shell` or direct tmux commands have. A spawned child process
     //    of a pane does not inherit that context reliably.
     // 3. Switch the discovered client to the dashboard target.
-    r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; if [ -n "$target" ]; then client="$(tmux -L AHSOCK list-clients -F '#{client_name}' 2>/dev/null | head -1)"; if [ -n "$client" ]; then tmux -L AHSOCK switch-client -c "$client" -t "$target" 2>/dev/null; else tmux -L AHSOCK switch-client -t "$target" 2>/dev/null; fi; fi"#
+    r#"target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; if [ -n "$target" ]; then client="$(tmux -L AHSOCK list-clients -F '#{client_name}' 2>/dev/null | head -1)"; if [ -n "$client" ]; then tmux -L AHSOCK switch-client -c "$client" -t "$target" 2>/dev/null; else tmux -L AHSOCK switch-client -t "$target" 2>/dev/null; fi; fi"#
         .replace("AHSOCK", socket)
 }
 
@@ -1660,9 +1667,10 @@ mod tests {
             "command must use switch-client -c for explicit client: {cmd}"
         );
 
-        // Run just the target resolution part to verify it finds the dashboard
+        // Run just the target resolution part to verify it finds the dashboard.
+        // Mirrors the global-first order in build_dashboard_switch_command().
         let target_cmd = format!(
-            r#"target="$(tmux -L {socket} show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L {socket} show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L {socket} list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{{print $1 ":" $2; exit}}')"; fi; echo "$target""#
+            r#"target="$(tmux -L {socket} show-options -gv @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L {socket} show-options -v @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L {socket} list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{{print $1 ":" $2; exit}}')"; fi; echo "$target""#
         );
         let output = Command::new("sh")
             .arg("-c")
