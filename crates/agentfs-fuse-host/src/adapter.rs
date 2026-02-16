@@ -26,8 +26,8 @@ use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 #[cfg(target_os = "linux")]
 use fuser::{BackingId, consts::FUSE_PASSTHROUGH};
 use libc::{
-    EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EILSEQ, EINVAL, EIO, EISDIR, ELOOP, ENAMETOOLONG, ENOENT,
-    ENOSYS, ENOTDIR, ENOTEMPTY, ENOTSUP, EPERM, ESTALE, O_ACCMODE, c_int,
+    EACCES, EAGAIN, EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOSYS,
+    ENOTDIR, ENOTEMPTY, ENOTSUP, EPERM, ESTALE, O_ACCMODE, c_int,
 };
 use ssz::{Decode, Encode};
 use std::ffi::{OsStr, OsString};
@@ -3638,7 +3638,7 @@ impl fuser::Filesystem for AgentFsFuse {
         end: u64,
         typ: i32,
         _pid: u32,
-        _sleep: bool,
+        sleep: bool,
         reply: ReplyEmpty,
     ) {
         // Implement POSIX byte-range locking using AgentFS-core's lock manager.
@@ -3656,30 +3656,39 @@ impl fuser::Filesystem for AgentFsFuse {
         let len = end.saturating_sub(start).saturating_add(1);
 
         match typ {
-            libc::F_RDLCK => match self.core.lock(
-                handle_id,
-                LockRange {
+            libc::F_RDLCK | libc::F_WRLCK => {
+                let kind = if typ == libc::F_RDLCK {
+                    LockKind::Shared
+                } else {
+                    LockKind::Exclusive
+                };
+                let range = LockRange {
                     offset: start,
                     len,
-                    kind: LockKind::Shared,
-                },
-            ) {
-                Ok(()) => reply.ok(),
-                Err(FsError::Busy) => reply.error(EAGAIN),
-                Err(err) => reply.error(errno_from_fs_error(&err)),
-            },
-            libc::F_WRLCK => match self.core.lock(
-                handle_id,
-                LockRange {
-                    offset: start,
-                    len,
-                    kind: LockKind::Exclusive,
-                },
-            ) {
-                Ok(()) => reply.ok(),
-                Err(FsError::Busy) => reply.error(EAGAIN),
-                Err(err) => reply.error(errno_from_fs_error(&err)),
-            },
+                    kind,
+                };
+                loop {
+                    match self.core.lock(handle_id, range) {
+                        Ok(()) => {
+                            reply.ok();
+                            return;
+                        }
+                        Err(FsError::Busy) if sleep => {
+                            // F_SETLKW-style request: keep waiting in userspace because
+                            // remote POSIX locking delegates blocking semantics to the daemon.
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(FsError::Busy) => {
+                            reply.error(EAGAIN);
+                            return;
+                        }
+                        Err(err) => {
+                            reply.error(errno_from_fs_error(&err));
+                            return;
+                        }
+                    }
+                }
+            }
             libc::F_UNLCK => {
                 // Unlock must clear both shared and exclusive locks for the given range.
                 for kind in [LockKind::Shared, LockKind::Exclusive] {
@@ -4418,10 +4427,6 @@ impl fuser::Filesystem for AgentFsFuse {
     ) {
         if name.as_bytes().len() > NAME_MAX {
             reply.error(ENAMETOOLONG);
-            return;
-        }
-        if name.to_str().is_none() {
-            reply.error(EILSEQ);
             return;
         }
 
@@ -5232,10 +5237,6 @@ impl fuser::Filesystem for AgentFsFuse {
             reply.error(ENAMETOOLONG);
             return;
         }
-        if name.to_str().is_none() {
-            reply.error(EILSEQ);
-            return;
-        }
         let name_bytes = name.as_bytes();
         let options = self.fuse_flags_to_options(flags);
         let client_pid = self.request_pid_for_non_overlay_fast_path(req);
@@ -5663,10 +5664,6 @@ impl fuser::Filesystem for AgentFsFuse {
         // Guard component length
         if name.as_bytes().len() > NAME_MAX {
             reply.error(ENAMETOOLONG);
-            return;
-        }
-        if name.to_str().is_none() {
-            reply.error(EILSEQ);
             return;
         }
         let client_pid = self.request_pid_for_non_overlay_fast_path(req);
