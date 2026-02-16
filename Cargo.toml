@@ -140,11 +140,6 @@ default-members = ["crates/ah-cli"]
 exclude = ["PoC", "tests/agentfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
-[patch.crates-io]
-# NOTE: detours-rs patch removed - Windows builds should use crates.io version
-# or set CARGO_PATCH_DETOURS_RS_PATH to patch locally if needed
-winfsp-sys = { path = "third_party/winfsp-sys" }
-
 [workspace.package]
 version = "0.2.0"
 # TODO: upgrade to "2024"
@@ -360,6 +355,7 @@ tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", bra
   "search",
 ] }
 vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "agent-harbor" }
+winfsp-sys = { git = "https://github.com/SnowflakePowered/winfsp-rs", branch = "master" }
 
 # NOTE: Use vendored copies of dependencies to keep versions in sync and enable offline builds
 # [patch."https://github.com/blocksense-network/tui-textarea"]
@@ -370,6 +366,10 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 # agent-client-protocol = { path = "./vendor/acp-rust-sdk" }
 # [patch."https://github.com/blocksense-network/fuser"]
 # fuser = { path = "./vendor/fuser" }
+# [patch."https://github.com/SnowflakePowered/winfsp-rs"]
+# winfsp-sys = { path = "third_party/winfsp-sys" }
+# [patch."https://github.com/darfink/detour-rs"]
+# detour-rs = { path = "third_party/detour-rs" }
 
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in
