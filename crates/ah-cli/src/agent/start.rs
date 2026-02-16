@@ -22,6 +22,10 @@ use ah_devcontainer::manager::DevcontainerManager;
 use ah_vm::bootstrap::{VmBootstrapConfig, bootstrap_vm_access_point};
 use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
 
+// Import account resolution
+use super::account_resolution::{
+    AccountResolutionConfig, ResolvedCredentials, effective_agent_for_account, resolve_account,
+};
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
 use ah_agents::{AgentExecutor, AgentLaunchConfig, mcp_config::load_mcp_config_file};
@@ -95,6 +99,21 @@ pub struct AgentStartArgs {
     /// Agent type to start (includes `acp` to wrap an external ACP-compliant binary)
     #[arg(long, default_value = "mock")]
     pub agent: AgentSoftware,
+
+    /// Credential account to use for authentication
+    ///
+    /// Specifies which stored credential account to use when starting the agent.
+    /// The account name implies the agent type (e.g., an account stored for Claude
+    /// will automatically select the Claude agent unless --agent is explicitly specified).
+    ///
+    /// Account resolution follows this priority chain:
+    /// 1. Explicit --account flag (this option)
+    /// 2. Config defaults (credentials.defaults.<agent>)
+    /// 3. Most-recent active account for the agent type
+    /// 4. Interactive prompt if multiple accounts exist with no default
+    /// 5. Fallback to environment variables (existing behavior)
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
 
     /// Output format: text (default), basic-text, json, or stream-json
     ///
@@ -575,12 +594,16 @@ impl AgentStartArgs {
 
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
-        // Use agent software type directly
-        let agent_software = self.agent;
+        // Resolve credentials account if --account specified or defaults available
+        let resolved_credentials = self.resolve_credentials().await?;
+
+        // Determine effective agent: account's agent type takes precedence if specified
+        let agent_software = effective_agent_for_account(self.agent, &resolved_credentials);
 
         tracing::info!(
             agent = ?agent_software,
             task_manager_socket = ?self.task_manager_socket,
+            resolved_credentials = ?matches!(resolved_credentials, ResolvedCredentials::Account(_)),
             "AgentStartArgs::run() called"
         );
 
@@ -640,12 +663,12 @@ impl AgentStartArgs {
         let mut config = if let Some(proxy_url) = &self.llm_api_proxy_url {
             let session_api_key =
                 self.prepare_proxy_session(proxy_url, agent.as_ref(), agent_software).await?;
-            let mut config = self.build_agent_config(agent_software)?;
+            let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
             config = config.api_server(proxy_url.clone());
             config = config.api_key(session_api_key);
             config
         } else {
-            self.build_agent_config(agent_software)?
+            self.build_agent_config(agent_software, &resolved_credentials).await?
         };
 
         // If ACP with socket forwarding, use the special path
@@ -1186,11 +1209,17 @@ impl AgentStartArgs {
     }
 
     /// Build AgentLaunchConfig from command line arguments
-    fn build_agent_config(
+    ///
+    /// If resolved_credentials contains an Account, credentials are copied from
+    /// the registry to the agent's home directory instead of relying on the
+    /// agent's default credential discovery.
+    async fn build_agent_config(
         &self,
         agent_software: AgentSoftware,
+        resolved_credentials: &ResolvedCredentials,
     ) -> anyhow::Result<AgentLaunchConfig> {
-        let mut config = AgentLaunchConfig::new(self.build_home_dir(agent_software)?);
+        let home_dir = self.build_home_dir(agent_software)?;
+        let mut config = AgentLaunchConfig::new(&home_dir);
 
         // Set prompt if provided
         if let Some(prompt) = &self.prompt {
@@ -1226,8 +1255,26 @@ impl AgentStartArgs {
             }
         }
 
-        // Enable credential copying by default
-        config = config.copy_credentials(true);
+        // Handle credential copying based on resolution result
+        match resolved_credentials {
+            ResolvedCredentials::Account(account) => {
+                // Copy credentials from registry to agent home directory
+                self.copy_registry_credentials(account, &home_dir).await?;
+
+                // Disable default credential copying since we've already set them up
+                config = config.copy_credentials(false);
+
+                tracing::info!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    "Using stored credential account"
+                );
+            }
+            ResolvedCredentials::EnvironmentFallback => {
+                // Enable default credential copying (fallback to env vars / system credentials)
+                config = config.copy_credentials(true);
+            }
+        }
 
         // Set unrestricted mode when running in sandbox
         // TODO: Remove this once sandbox is properly integrated
@@ -1386,6 +1433,125 @@ impl AgentStartArgs {
         }
 
         Ok(config)
+    }
+
+    /// Resolve credentials using the M5 priority chain.
+    ///
+    /// This method implements the account resolution priority:
+    /// 1. Explicit CLI flag (`--account <name>`)
+    /// 2. Config defaults (`credentials.defaults.<agent>`)
+    /// 3. Most-recent active account for agent type
+    /// 4. Interactive prompt (if multiple accounts, no default)
+    /// 5. Fallback to environment variables (existing behavior)
+    async fn resolve_credentials(&self) -> anyhow::Result<ResolvedCredentials> {
+        // Load credentials configuration
+        let credentials_config = self.load_credentials_config()?;
+
+        let resolution_config = AccountResolutionConfig {
+            explicit_account: self.account.clone(),
+            agent: self.agent,
+            // Allow interactive prompts in interactive (non-batch) mode
+            allow_interactive: !self.non_interactive,
+            task_account_hint: None, // Task metadata would be passed here if available
+        };
+
+        resolve_account(&credentials_config, &resolution_config)
+            .await
+            .context("Failed to resolve credential account")
+    }
+
+    /// Load the credentials configuration from the system.
+    fn load_credentials_config(&self) -> anyhow::Result<ah_credentials::CredentialsConfig> {
+        // Use AH_HOME or default config directory
+        let base_config_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+            dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
+        });
+
+        // Try to load from config-core resolved config if available,
+        // otherwise use default configuration
+        let config =
+            ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir);
+
+        Ok(config)
+    }
+
+    /// Copy credentials from the registry to the agent's home directory.
+    ///
+    /// This writes the stored credentials to the appropriate location in the agent's
+    /// home directory so the agent can use them for authentication.
+    async fn copy_registry_credentials(
+        &self,
+        account: &ah_credentials::Account,
+        agent_home: &Path,
+    ) -> anyhow::Result<()> {
+        use ah_credentials::storage::read_account_credentials;
+        use tokio::fs;
+
+        let credentials_config = self.load_credentials_config()?;
+
+        // Read credentials from the registry (without passphrase for now - encrypted accounts
+        // would need passphrase handling via keychain or prompt)
+        let credentials = read_account_credentials(&credentials_config, account, None)
+            .await
+            .context("Failed to read credentials from registry")?;
+
+        // Determine the target path based on agent type
+        let target_path = match account.agent {
+            AgentSoftware::Claude => {
+                let claude_dir = agent_home.join(".claude");
+                fs::create_dir_all(&claude_dir).await?;
+                claude_dir.join(".credentials.json")
+            }
+            AgentSoftware::Codex => {
+                // Codex stores credentials in a different location
+                let codex_dir = agent_home.join(".codex");
+                fs::create_dir_all(&codex_dir).await?;
+                codex_dir.join("auth.json")
+            }
+            AgentSoftware::CursorCli => {
+                let cursor_dir = agent_home.join(".cursor");
+                fs::create_dir_all(&cursor_dir).await?;
+                cursor_dir.join("credentials.json")
+            }
+            AgentSoftware::Copilot => {
+                // Copilot uses XDG directories or similar
+                let copilot_dir = agent_home.join(".config").join("github-copilot");
+                fs::create_dir_all(&copilot_dir).await?;
+                copilot_dir.join("hosts.json")
+            }
+            _ => {
+                // For other agents, use a generic location
+                let agent_dir = agent_home.join(".credentials");
+                fs::create_dir_all(&agent_dir).await?;
+                agent_dir.join(format!("{}.json", account.agent.cli_arg()))
+            }
+        };
+
+        // Write credentials to target path
+        let credentials_json = serde_json::to_string_pretty(&credentials)
+            .context("Failed to serialize credentials")?;
+
+        fs::write(&target_path, credentials_json)
+            .await
+            .context("Failed to write credentials to agent home")?;
+
+        // Set restrictive permissions on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&target_path).await?.permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(&target_path, perms).await?;
+        }
+
+        tracing::info!(
+            account = %account.name,
+            agent = ?account.agent,
+            target = %target_path.display(),
+            "Copied registry credentials to agent home"
+        );
+
+        Ok(())
     }
 
     /// Build the home directory path for the agent
@@ -3212,8 +3378,10 @@ mod tests {
     }
 
     /// Verifies --acp-agent-cmd flag parses binary path and arguments.
-    #[test]
-    fn parse_acp_agent_cmd_flag() {
+    #[tokio::test]
+    async fn parse_acp_agent_cmd_flag() {
+        use super::super::account_resolution::ResolvedCredentials;
+
         #[derive(Parser)]
         struct Wrapper {
             #[command(flatten)]
@@ -3231,7 +3399,14 @@ mod tests {
             "--non-interactive",
         ]);
 
-        let config = wrapper.args.build_agent_config(AgentSoftware::Acp).expect("config builds");
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Acp,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await
+            .expect("config builds");
 
         let launch = config.acp_stdio_command.expect("command parsed");
         assert_eq!(launch.binary, PathBuf::from("/tmp/acp-agent"));
@@ -3270,8 +3445,10 @@ mod tests {
     }
 
     /// Tests MCP config path with tilde expands to home directory.
-    #[test]
-    fn test_mcp_config_tilde_expansion() {
+    #[tokio::test]
+    async fn test_mcp_config_tilde_expansion() {
+        use super::super::account_resolution::ResolvedCredentials;
+
         // Create a temporary MCP config file in home directory
         let home = dirs::home_dir().expect("Home directory should be available in tests");
         let test_file = home.join("test_mcp_config_tilde.json");
@@ -3290,6 +3467,7 @@ mod tests {
         // Manually construct AgentStartArgs with minimal fields
         let args = AgentStartArgs {
             agent: AgentSoftware::Claude,
+            account: None,
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
@@ -3329,7 +3507,12 @@ mod tests {
             vm_name: None,
         };
 
-        let result = args.build_agent_config(AgentSoftware::Claude);
+        let result = args
+            .build_agent_config(
+                AgentSoftware::Claude,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await;
 
         // Clean up
         std::fs::remove_file(&test_file).ok();
@@ -3350,8 +3533,9 @@ mod tests {
     }
 
     /// Tests MCP config with absolute path loads servers correctly.
-    #[test]
-    fn test_mcp_config_absolute_path() {
+    #[tokio::test]
+    async fn test_mcp_config_absolute_path() {
+        use super::super::account_resolution::ResolvedCredentials;
         use std::io::Write;
         use tempfile::NamedTempFile;
 
@@ -3376,6 +3560,7 @@ mod tests {
         // Manually construct AgentStartArgs with minimal fields
         let args = AgentStartArgs {
             agent: AgentSoftware::Claude,
+            account: None,
             non_interactive: false,
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
@@ -3415,7 +3600,12 @@ mod tests {
             vm_name: None,
         };
 
-        let result = args.build_agent_config(AgentSoftware::Claude);
+        let result = args
+            .build_agent_config(
+                AgentSoftware::Claude,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await;
 
         // Verify the config loaded successfully
         assert!(

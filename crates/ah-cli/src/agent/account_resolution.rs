@@ -1,0 +1,465 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Account resolution engine for credential selection.
+//!
+//! Implements the M5 account resolution priority chain:
+//! 1. Explicit CLI flag (`--account <name>`)
+//! 2. Task metadata (if applicable)
+//! 3. Config defaults (`credentials.defaults.<agent>`)
+//! 4. Most-recent active account for agent type
+//! 5. Interactive prompt (if multiple accounts, no default)
+//! 6. Fallback to environment variables (existing behavior)
+
+use ah_credentials::{Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig};
+use anyhow::{Context, Result};
+use std::io::Write;
+use tracing::{debug, info, warn};
+
+/// Result of account resolution, indicating how credentials should be obtained.
+#[derive(Debug, Clone)]
+pub enum ResolvedCredentials {
+    /// Use a specific stored account with credentials copied from the registry
+    Account(Account),
+    /// No stored account - fall back to environment variables / existing behavior
+    EnvironmentFallback,
+}
+
+/// Configuration for account resolution
+#[derive(Debug, Clone)]
+pub struct AccountResolutionConfig {
+    /// Explicit account name from CLI flag (highest priority)
+    pub explicit_account: Option<String>,
+    /// Agent type to resolve for
+    pub agent: AgentSoftware,
+    /// Whether interactive prompting is allowed
+    pub allow_interactive: bool,
+    /// Task metadata containing account hints (optional)
+    pub task_account_hint: Option<String>,
+}
+
+/// Resolve which credential account to use for an agent session.
+///
+/// This function implements the M5 priority chain for account selection:
+/// 1. Explicit CLI flag (`--account <name>`)
+/// 2. Task metadata (if applicable)
+/// 3. Config defaults (`credentials.defaults.<agent>`)
+/// 4. Most-recent active account for agent type
+/// 5. Interactive prompt (if multiple accounts, no default)
+/// 6. Fallback to environment variables (existing behavior)
+///
+/// # Arguments
+/// * `credentials_config` - Configuration for the credentials system
+/// * `resolution_config` - Parameters for this resolution request
+///
+/// # Returns
+/// * `ResolvedCredentials::Account(account)` - Use the specified stored account
+/// * `ResolvedCredentials::EnvironmentFallback` - No stored account; use env vars
+pub async fn resolve_account(
+    credentials_config: &CredentialsConfig,
+    resolution_config: &AccountResolutionConfig,
+) -> Result<ResolvedCredentials> {
+    let registry = AccountRegistry::new(credentials_config.clone());
+
+    // Try to load the registry; if it fails or is empty, fall back to env vars
+    if let Err(e) = registry.load().await {
+        debug!(
+            "Failed to load account registry (falling back to env vars): {}",
+            e
+        );
+        return Ok(ResolvedCredentials::EnvironmentFallback);
+    }
+
+    let agent = &resolution_config.agent;
+
+    // Priority 1: Explicit CLI flag
+    if let Some(account_name) = &resolution_config.explicit_account {
+        debug!(
+            "Resolving explicit account '{}' for agent {:?}",
+            account_name, agent
+        );
+
+        // First try exact match by (name, agent)
+        if let Some(account) = registry.find_account_by_name_and_agent(account_name, agent).await {
+            info!(
+                "Using explicitly specified account '{}' for {:?}",
+                account.name, agent
+            );
+            return Ok(ResolvedCredentials::Account(account));
+        }
+
+        // Try by alias or name across all agents (account implies agent type)
+        if let Some(account) = registry.find_account(account_name).await {
+            // Account found - if it's for a different agent type, that's OK,
+            // the account implies the agent type
+            info!(
+                "Using account '{}' (implies agent {:?})",
+                account.name, account.agent
+            );
+            return Ok(ResolvedCredentials::Account(account));
+        }
+
+        // Account not found - this is an error for explicit specification
+        anyhow::bail!(
+            "Account '{}' not found. Run 'ah credentials list' to see available accounts.",
+            account_name
+        );
+    }
+
+    // Priority 2: Task metadata hint
+    if let Some(task_account) = &resolution_config.task_account_hint {
+        debug!(
+            "Checking task metadata account hint '{}' for agent {:?}",
+            task_account, agent
+        );
+
+        if let Some(account) = registry.find_account_by_name_and_agent(task_account, agent).await {
+            info!(
+                "Using account '{}' from task metadata for {:?}",
+                account.name, agent
+            );
+            return Ok(ResolvedCredentials::Account(account));
+        }
+
+        // Task hint not found - warn but continue
+        warn!(
+            "Task metadata referenced account '{}' which was not found, continuing resolution",
+            task_account
+        );
+    }
+
+    // Priority 3: Config defaults
+    let agent_key = agent.cli_arg();
+    if let Some(default_account) = credentials_config.default_account_for_agent(agent_key) {
+        debug!(
+            "Checking config default account '{}' for agent {:?}",
+            default_account, agent
+        );
+
+        if let Some(account) = registry.find_account_by_name_and_agent(default_account, agent).await
+        {
+            info!(
+                "Using default account '{}' for {:?} from config",
+                account.name, agent
+            );
+            return Ok(ResolvedCredentials::Account(account));
+        }
+
+        // Also check by alias
+        if let Some(account) = registry.find_account(default_account).await {
+            if &account.agent == agent {
+                info!(
+                    "Using default account '{}' for {:?} from config (via alias)",
+                    account.name, agent
+                );
+                return Ok(ResolvedCredentials::Account(account));
+            }
+        }
+
+        warn!(
+            "Config default account '{}' not found for {:?}, continuing resolution",
+            default_account, agent
+        );
+    }
+
+    // Priority 4: Most-recent active account for agent type
+    let accounts = registry.accounts_for_agent(agent).await;
+    let active_accounts: Vec<_> =
+        accounts.into_iter().filter(|a| a.status == AccountStatus::Active).collect();
+
+    match active_accounts.len() {
+        0 => {
+            debug!(
+                "No active accounts for {:?}, falling back to env vars",
+                agent
+            );
+            Ok(ResolvedCredentials::EnvironmentFallback)
+        }
+        1 => {
+            let account = active_accounts.into_iter().next().unwrap();
+            info!(
+                "Using only active account '{}' for {:?}",
+                account.name, agent
+            );
+            Ok(ResolvedCredentials::Account(account))
+        }
+        _ => {
+            // Multiple accounts - sort by last_used and potentially prompt
+            let mut sorted = active_accounts;
+            sorted.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+
+            // Priority 5: Interactive prompt if allowed
+            if resolution_config.allow_interactive && atty::is(atty::Stream::Stdin) {
+                return prompt_account_selection(&sorted).await;
+            }
+
+            // Non-interactive: use most recently used
+            let account = sorted.into_iter().next().unwrap();
+            info!(
+                "Using most recently used account '{}' for {:?} (non-interactive)",
+                account.name, agent
+            );
+            Ok(ResolvedCredentials::Account(account))
+        }
+    }
+}
+
+/// Interactively prompt the user to select an account.
+///
+/// This function uses stderr for interactive prompts as it's a user-facing
+/// selection dialog, not machine-parseable output.
+#[allow(clippy::disallowed_methods)] // Interactive prompt needs direct stderr output
+async fn prompt_account_selection(accounts: &[Account]) -> Result<ResolvedCredentials> {
+    eprintln!("\nMultiple credential accounts available:");
+    for (i, account) in accounts.iter().enumerate() {
+        let status_indicator = match account.status {
+            AccountStatus::Active => "\x1b[32m[active]\x1b[0m",
+            AccountStatus::Expired => "\x1b[33m[expired]\x1b[0m",
+            AccountStatus::Inactive => "\x1b[90m[inactive]\x1b[0m",
+            AccountStatus::Error => "\x1b[31m[error]\x1b[0m",
+        };
+        eprintln!(
+            "  {}) {} {} (last used: {})",
+            i + 1,
+            account.name,
+            status_indicator,
+            account.last_used.format("%Y-%m-%d %H:%M")
+        );
+    }
+    eprint!(
+        "\nSelect account (1-{}), or press Enter for most recent: ",
+        accounts.len()
+    );
+    std::io::stderr().flush()?;
+
+    let mut input = String::new();
+    std::io::stdin().read_line(&mut input).context("Failed to read user input")?;
+
+    let input = input.trim();
+    if input.is_empty() {
+        // Default to most recent (first in sorted list)
+        let account = accounts.first().unwrap().clone();
+        info!(
+            "User selected default (most recent) account '{}'",
+            account.name
+        );
+        return Ok(ResolvedCredentials::Account(account));
+    }
+
+    match input.parse::<usize>() {
+        Ok(n) if n >= 1 && n <= accounts.len() => {
+            let account = accounts[n - 1].clone();
+            info!("User selected account '{}'", account.name);
+            Ok(ResolvedCredentials::Account(account))
+        }
+        _ => {
+            anyhow::bail!(
+                "Invalid selection '{}'. Expected 1-{} or empty for default.",
+                input,
+                accounts.len()
+            );
+        }
+    }
+}
+
+/// Determine the effective agent type based on account resolution.
+///
+/// If an account is explicitly specified and found, its agent type takes precedence
+/// over the default/CLI-specified agent type. This allows `--account my-claude-work`
+/// to automatically select the Claude agent without requiring `--agent claude`.
+pub fn effective_agent_for_account(
+    cli_agent: AgentSoftware,
+    resolved: &ResolvedCredentials,
+) -> AgentSoftware {
+    match resolved {
+        ResolvedCredentials::Account(account) => {
+            // Account's agent type takes precedence
+            account.agent
+        }
+        ResolvedCredentials::EnvironmentFallback => {
+            // Use CLI-specified agent
+            cli_agent
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_credentials::Account;
+    use chrono::Utc;
+    use tempfile::TempDir;
+
+    fn make_test_config(temp_dir: &TempDir) -> CredentialsConfig {
+        CredentialsConfig {
+            ah_home_override: Some(temp_dir.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        }
+    }
+
+    fn make_account(name: &str, agent: AgentSoftware, status: AccountStatus) -> Account {
+        let mut account = Account::new(name.to_string(), agent);
+        account.status = status;
+        account
+    }
+
+    /// Verifies explicit account flag returns the specified account.
+    #[tokio::test]
+    async fn test_explicit_account_resolution() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+
+        // Create registry with test account
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let account = make_account("my-work", AgentSoftware::Claude, AccountStatus::Active);
+        registry.add_account(account.clone()).await.unwrap();
+        registry.save().await.unwrap();
+
+        let resolution_config = AccountResolutionConfig {
+            explicit_account: Some("my-work".to_string()),
+            agent: AgentSoftware::Claude,
+            allow_interactive: false,
+            task_account_hint: None,
+        };
+
+        let result = resolve_account(&config, &resolution_config).await.unwrap();
+        match result {
+            ResolvedCredentials::Account(resolved) => {
+                assert_eq!(resolved.name, "my-work");
+            }
+            ResolvedCredentials::EnvironmentFallback => {
+                panic!("Expected Account, got EnvironmentFallback");
+            }
+        }
+    }
+
+    /// Verifies fallback to environment when no accounts exist.
+    #[tokio::test]
+    async fn test_fallback_to_env_when_no_accounts() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+
+        let resolution_config = AccountResolutionConfig {
+            explicit_account: None,
+            agent: AgentSoftware::Claude,
+            allow_interactive: false,
+            task_account_hint: None,
+        };
+
+        let result = resolve_account(&config, &resolution_config).await.unwrap();
+        assert!(matches!(result, ResolvedCredentials::EnvironmentFallback));
+    }
+
+    /// Verifies error when explicit account not found.
+    #[tokio::test]
+    async fn test_explicit_account_not_found_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+
+        // Create empty registry
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        registry.save().await.unwrap();
+
+        let resolution_config = AccountResolutionConfig {
+            explicit_account: Some("nonexistent".to_string()),
+            agent: AgentSoftware::Claude,
+            allow_interactive: false,
+            task_account_hint: None,
+        };
+
+        let result = resolve_account(&config, &resolution_config).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("not found"));
+    }
+
+    /// Verifies single active account is selected automatically.
+    #[tokio::test]
+    async fn test_single_active_account_auto_selected() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let account = make_account("only-one", AgentSoftware::Codex, AccountStatus::Active);
+        registry.add_account(account).await.unwrap();
+        registry.save().await.unwrap();
+
+        let resolution_config = AccountResolutionConfig {
+            explicit_account: None,
+            agent: AgentSoftware::Codex,
+            allow_interactive: false,
+            task_account_hint: None,
+        };
+
+        let result = resolve_account(&config, &resolution_config).await.unwrap();
+        match result {
+            ResolvedCredentials::Account(resolved) => {
+                assert_eq!(resolved.name, "only-one");
+            }
+            ResolvedCredentials::EnvironmentFallback => {
+                panic!("Expected Account, got EnvironmentFallback");
+            }
+        }
+    }
+
+    /// Verifies most recently used account selected in non-interactive mode.
+    #[tokio::test]
+    async fn test_most_recent_selected_non_interactive() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+
+        // Add older account - set created before last_used to pass validation
+        let mut old_account = make_account("old", AgentSoftware::Claude, AccountStatus::Active);
+        let old_time = Utc::now() - chrono::Duration::days(7);
+        old_account.created = old_time;
+        old_account.last_used = old_time;
+        registry.add_account(old_account).await.unwrap();
+
+        // Add newer account (uses current time for both created and last_used)
+        let new_account = make_account("new", AgentSoftware::Claude, AccountStatus::Active);
+        registry.add_account(new_account).await.unwrap();
+        registry.save().await.unwrap();
+
+        let resolution_config = AccountResolutionConfig {
+            explicit_account: None,
+            agent: AgentSoftware::Claude,
+            allow_interactive: false,
+            task_account_hint: None,
+        };
+
+        let result = resolve_account(&config, &resolution_config).await.unwrap();
+        match result {
+            ResolvedCredentials::Account(resolved) => {
+                assert_eq!(resolved.name, "new");
+            }
+            ResolvedCredentials::EnvironmentFallback => {
+                panic!("Expected Account, got EnvironmentFallback");
+            }
+        }
+    }
+
+    /// Verifies effective_agent_for_account returns account's agent type.
+    #[test]
+    fn test_effective_agent_from_account() {
+        let account = make_account("test", AgentSoftware::Claude, AccountStatus::Active);
+        let resolved = ResolvedCredentials::Account(account);
+
+        // Even if CLI specified Codex, account's type (Claude) takes precedence
+        let effective = effective_agent_for_account(AgentSoftware::Codex, &resolved);
+        assert_eq!(effective, AgentSoftware::Claude);
+    }
+
+    /// Verifies effective_agent_for_account returns CLI agent on fallback.
+    #[test]
+    fn test_effective_agent_from_fallback() {
+        let resolved = ResolvedCredentials::EnvironmentFallback;
+
+        let effective = effective_agent_for_account(AgentSoftware::Codex, &resolved);
+        assert_eq!(effective, AgentSoftware::Codex);
+    }
+}
