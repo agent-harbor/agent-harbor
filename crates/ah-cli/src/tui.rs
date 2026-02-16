@@ -1288,6 +1288,10 @@ impl TuiArgs {
         // Ignore errors - repository might already be registered
         let _ = db_manager.get_or_create_repo(&vcs_repo).await;
 
+        // Ensure the repo is also in the repository_catalog table so the
+        // repository selector modal can find it.
+        let _ = db_manager.ensure_in_repository_catalog(&vcs_repo).await;
+
         // Create agent catalogs
         let remote_catalog = if let Some(server_url) = remote_server.clone() {
             let remote_config = ah_core::RemoteAgentCatalogConfig {
@@ -1524,6 +1528,7 @@ impl TuiArgs {
             .await
             .expect("Failed to create database manager");
         let _ = db_manager.get_or_create_repo(&vcs_repo).await;
+        let _ = db_manager.ensure_in_repository_catalog(&vcs_repo).await;
 
         // Local agent catalog (matches behaviour of normal local mode, but without mux)
         let local_config = ah_core::LocalAgentCatalogConfig {

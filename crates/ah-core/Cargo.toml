@@ -89,7 +89,12 @@ ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
 tokio-util = { version = "0.7.17", features = ["codec"] }
 
 [dev-dependencies]
+ah-local-db = { workspace = true }
+ah-repo = { path = "../ah-repo" }
 mockall = "0.12"
+proptest = "1.6"
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
