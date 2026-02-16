@@ -168,6 +168,7 @@ members = [
   # Stuck command binaries for anti-halting E2E tests
   "tests/stuck-binaries",
   "tests/tools/mock-tui-dashboard",
+  "tests/tools/session-browser",
   "tests/vm-enforcement",
 ]
 default-members = ["crates/ah-cli"]

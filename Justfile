@@ -1170,6 +1170,14 @@ dev-dashboard:
 run-mock-tui-dashboard: build-mock-tui-dashboard
     cd tests/tools/mock-tui-dashboard && cargo run --bin mock-tui-dashboard
 
+# Build session browser TUI
+build-session-browser:
+    cd tests/tools/session-browser && cargo build --bin session-browser
+
+# Run session browser TUI (for discovering and viewing coding agent sessions)
+run-session-browser: build-session-browser
+    cd tests/tools/session-browser && cargo run --bin session-browser
+
 # Snapshot Testing with Insta
 # ===========================
 
