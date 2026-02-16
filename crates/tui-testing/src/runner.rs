@@ -13,6 +13,13 @@ use tmq::{Context as TmqContext, reply};
 use tokio::sync::Mutex;
 use tracing::{error, info};
 
+/// Environment variables that are always removed from spawned test processes
+/// to prevent them from detecting and interacting with the test runner's
+/// multiplexer session. Without this, a dashboard spawned inside tmux tries
+/// to rename windows, install key bindings, etc. against a session it doesn't
+/// own — producing "can't find window" errors instead of rendering the TUI.
+const SANITIZED_MUX_ENV_VARS: &[&str] = &["TMUX", "TMUX_PANE"];
+
 /// Builder for TuiTestRunner configuration, similar to tokio::process::Command
 #[derive(Debug)]
 pub struct TestedTerminalProgram {
@@ -25,6 +32,7 @@ pub struct TestedTerminalProgram {
     stderr: Option<std::process::Stdio>,
     stdin: Option<std::process::Stdio>,
     env_vars: Vec<(String, String)>,
+    env_removes: Vec<String>,
 }
 
 impl TestedTerminalProgram {
@@ -40,7 +48,17 @@ impl TestedTerminalProgram {
             stderr: None,
             stdin: None,
             env_vars: Vec::new(),
+            env_removes: SANITIZED_MUX_ENV_VARS.iter().map(|s| (*s).to_string()).collect(),
         }
+    }
+
+    /// Add an environment variable to remove from the child process.
+    ///
+    /// Multiplexer variables (`TMUX`, `TMUX_PANE`) are removed by default
+    /// to isolate test processes from the runner's terminal multiplexer.
+    pub fn env_remove(mut self, key: impl Into<String>) -> Self {
+        self.env_removes.push(key.into());
+        self
     }
 
     /// Add an argument to the program command line
@@ -199,8 +217,19 @@ impl TuiTestRunner {
             std::env::set_var(key, value);
         }
 
-        // Build the full command line
-        let mut cmd = builder.program.clone();
+        // Build the full command line.
+        // Prefix with `env -u VAR` for each sanitized env var so the child
+        // process doesn't inherit multiplexer state from the test runner.
+        let mut cmd = String::new();
+        if !builder.env_removes.is_empty() {
+            cmd.push_str("env");
+            for var in &builder.env_removes {
+                cmd.push_str(" -u ");
+                cmd.push_str(var);
+            }
+            cmd.push_str(" -- ");
+        }
+        cmd.push_str(&builder.program);
         for arg in &builder.args {
             cmd.push(' ');
             // Simple quoting - add quotes if the arg contains spaces
