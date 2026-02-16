@@ -876,13 +876,9 @@ impl NativeTuiHarness {
             }
             AgentType::ClaudeCode => {
                 // Claude Code: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
-                // The path encoding is based on the working directory
-                let encoded_path = self
-                    .working_dir
-                    .to_string_lossy()
-                    .replace('/', "-")
-                    .trim_start_matches('-')
-                    .to_string();
+                // The path encoding replaces '/' with '-', keeping the leading dash.
+                // For example, /tmp/foo becomes -tmp-foo
+                let encoded_path = self.working_dir.to_string_lossy().replace('/', "-");
                 PathBuf::from(&home).join(".claude/projects").join(encoded_path)
             }
             AgentType::Codex => {
