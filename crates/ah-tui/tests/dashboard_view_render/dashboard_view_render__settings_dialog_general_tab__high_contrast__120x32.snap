@@ -1,0 +1,38 @@
+---
+source: crates/ah-tui/tests/dashboard_view_render.rs
+expression: snapshot
+---
+╔════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗
+║──┤ Existing Tasks ├────────────────────────────────────────────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
+║┌Task 0───────────────────────────────────────────────────┐  ┌Task 1───────────────────────────────────────────────────┐║
+║│test-╭┤ Settings ├──────────────────────────────────────────────────────────────────────────────────────────────╮     │║
+║│● Run│                                                                                                          │ rupt│║
+║│GPT-5│           General             Keyboard Shortcuts          Agent Settings             Active Agents       │     │║
+║│⏱ —  │                                                                                                          │     │║
+║└─────│ ──────────────────────────────────────────────────────────────────────────────────────────────────────── │ ────┘║
+║      │ General Options                                                                                          │      ║
+║      │                                                                                                          │      ║
+║      │   Theme               catppuccin-mocha         Visual theme for the TUI                                  │      ║
+║      │   Font Style          Unicode                  Font rendering style                                      │      ║
+║      │   High Contrast       Off                      Enhanced contrast for accessibility                       │      ║
+║      │   Activity Lines      3                        Number of activity lines per card                         │      ║
+║      │   Card Height         20                       Default height for task cards                             │      ║
+║      │   Dialog Style        Default                  Selection dialog display style                            │      ║
+║      │   Word Wrap           On                       Wrap long lines in text areas                             │      ║
+║      │   Workspace Terms     Menu                     Show suggestions menu for workspace term autocomplete     │      ║
+║      │                                                                                                          │      ║
+║      │   Use ← → to change values, Space to toggle, ↑ ↓ to navigate                                             │      ║
+║      │                                                                                                          │      ║
+║      │                                                                                                          │      ║
+║      │                                                                                                          │      ║
+║      │                                                                                                          │      ║
+║      │                                                                                                          │      ║
+║      │                                                                                                          │      ║
+║      │ Scope:  [User] |  Project  |  Repo-User  |  System (Read-Only)    [Tab: Tabs] [↓: Scope Bar] [Enter: Sav │      ║
+║      │                                                                                                          │      ║
+║      │                                                                                                          │      ║
+║      │                                                                                                          │      ║
+║      ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────╯      ║
+║                                                                                                                        ║
+║                                                                                                                        ║
+╚════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝

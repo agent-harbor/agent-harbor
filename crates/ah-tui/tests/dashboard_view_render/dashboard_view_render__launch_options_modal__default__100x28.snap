@@ -1,0 +1,34 @@
+---
+source: crates/ah-tui/tests/dashboard_view_render.rs
+expression: snapshot
+---
+╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
+║──┤ Existing Tasks ├────────────────────────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
+║┌Task 0─────────────────────────────────────────┐  ┌Task 1─────────────────────────────────────────┐║
+║│t╭┤ Advanced Launch Options ├───────────────────────────────────────────────────────────────────╮ │║
+║│●│                                                                                              │ │║
+║│G│ Sandbox & Environment                                 │ Keyboard Shortcuts                   │ │║
+║└─│                                                       │                                      │ ┘║
+║  │   Sandbox Profile           : disabled                │ t Launch in new tab                  │  ║
+║  │   Working Copy Mode         : in-place                │ s Launch in split view               │  ║
+║  │   FS Snapshots              : disable                 │ h Launch in horizontal split         │  ║
+║  │   Devcontainer Path/Tag     :                         │ v Launch in vertical split           │  ║
+║  │   Allow Egress              : no                      │ ─ Focus variants                     │  ║
+║  │   Allow Containers          : no                      │ T Launch in new tab and focus        │  ║
+║  │   Allow VMs                 : no                      │ S Launch in split view and focus     │  ║
+║  │   Allow Web Search          : no                      │ H Launch in horizontal split and foc │  ║
+║  │                                                       │ V Launch in vertical split and focus │  ║
+║  │ Agent Configuration                                   │                                      │  ║
+║  │                                                       │                                      │  ║
+║  │   Interactive Mode          : yes                     │                                      │  ║
+║  │   Output Format             : text                    │                                      │  ║
+║  │   Agent UI Style            : Native                  │                                      │  ║
+║  │   Task Executor             : Native                  │                                      │  ║
+║  │   Node.js Interpreter       : Auto                    │                                      │  ║
+║  │                                                                                              │  ║
+║  │ ENTER Apply • Esc Cancel • SPACE Edit Value                              ⚙ Advanced Settings │  ║
+║  │                                                                                              │  ║
+║  ╰──────────────────────────────────────────────────────────────────────────────────────────────╯  ║
+║                                                                                                    ║
+║                                                                                                    ║
+╚════════════════════════════════════════════════════════════════════════════════════════════════════╝
