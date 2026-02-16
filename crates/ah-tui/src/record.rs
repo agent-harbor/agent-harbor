@@ -1287,6 +1287,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         let normalized =
                                             text.replace("\r\n", "\n").replace('\r', "\n");
                                         task_entry.description.insert_str(&normalized);
+                                        task_entry.height = task_entry.full_height();
+                                        task_entry.on_content_changed();
+                                        needs_redraw = true;
                                     }
                                 } else {
                                     // Forward bracketed paste content to the agent's PTY.
