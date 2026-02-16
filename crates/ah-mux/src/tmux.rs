@@ -96,6 +96,32 @@ fn redact_tmux_args(args: &[&str]) -> Vec<String> {
     redacted
 }
 
+fn build_new_session_args(
+    session_name: &str,
+    cwd: Option<&std::path::Path>,
+    env: Option<&[(&str, &str)]>,
+) -> Vec<String> {
+    let mut args = vec![
+        "new-session".to_string(),
+        "-d".to_string(),
+        "-s".to_string(),
+        session_name.to_string(),
+    ];
+
+    if let Some(cwd) = cwd {
+        args.extend_from_slice(&["-c".to_string(), cwd.to_string_lossy().to_string()]);
+    }
+
+    if let Some(env_vars) = env {
+        for (key, value) in env_vars.iter() {
+            args.push("-e".to_string());
+            args.push(format!("{}={}", key, value));
+        }
+    }
+
+    args
+}
+
 /// tmux multiplexer implementation
 #[derive(Debug)]
 pub struct TmuxMultiplexer {
@@ -680,14 +706,9 @@ impl Multiplexer for TmuxMultiplexer {
             info!("Session does not exist – creating new detached session");
 
             // Build the `new-session` command.
-            let cwd_str;
-            let mut args: Vec<&str> = vec!["new-session", "-d", "-s", session_name];
-            if let Some(cwd) = opts.cwd {
-                cwd_str = cwd.to_string_lossy().to_string();
-                args.extend(["-c", cwd_str.as_str()]);
-            }
-
-            self.run_tmux_command(&args)?;
+            let args = build_new_session_args(session_name, opts.cwd, opts.env);
+            let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            self.run_tmux_command(&args_str)?;
 
             // If an initial command was provided, send it to the session's
             // first window via send-keys so the session shell runs it.
@@ -998,6 +1019,30 @@ mod tests {
         assert!(redacted.contains(&"PATH=<redacted>".to_string()));
         assert!(!redacted.iter().any(|arg| arg.contains("sk-test-123")));
         assert!(!redacted.iter().any(|arg| arg.contains("/tmp/bin")));
+    }
+
+    #[test]
+    fn build_new_session_args_includes_cwd_and_env_vars() {
+        let mut log = TestLog::new("build_new_session_args_includes_cwd_and_env_vars");
+        let env_vars = [("PATH", "/tmp/bin:/usr/bin"), ("HOME", "/tmp/home")];
+        let args = build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars));
+        let _ = writeln!(log.file, "args={args:?}");
+
+        assert!(
+            args.windows(2)
+                .any(|window| window == ["-c".to_string(), "/tmp/work".to_string()]),
+            "expected -c /tmp/work in args: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|window| window == ["-e".to_string(), "PATH=/tmp/bin:/usr/bin".to_string()]),
+            "expected PATH env injection in args: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|window| window == ["-e".to_string(), "HOME=/tmp/home".to_string()]),
+            "expected HOME env injection in args: {args:?}"
+        );
     }
 
     /// Verifies that version() returns a valid version string when tmux is available.
