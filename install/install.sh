@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # Agent Harbor Installation Script
-# Intelligent dispatcher that chooses between Nix and native package installation
+# Interactive installer that lets users choose between Nix and native package installation
 #
 # Usage:
 #   curl -fsSL https://install.agent-harbor.com/install.sh | bash
@@ -26,8 +26,8 @@ source "${SCRIPT_DIR}/lib/common.sh"
 VERSION="${VERSION:-latest}"
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
 
-# Installation mode: "auto" (default), "nix", or "native"
-INSTALL_MODE="${INSTALL_MODE:-auto}"
+# Installation mode: "nix", "native", or empty (will prompt interactively)
+INSTALL_MODE="${INSTALL_MODE:-}"
 
 # ============================================================================
 # Banner
@@ -61,9 +61,8 @@ Usage:
   curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- [OPTIONS]
 
 Options:
-  --nix               Force Nix-based installation (uses Cachix binary cache)
-  --native            Force native package manager installation (APT/YUM/DNF/APK)
-  --auto              Auto-detect best method (default: try Nix first, fallback to native)
+  --nix               Use Nix-based installation (uses Cachix binary cache)
+  --native            Use native package manager installation (APT/YUM/DNF/APK/Brew)
   --variant NAME      Package variant to install (agent-harbor, agent-harbor-cli, agent-harbor-fs)
   --version VERSION   Specific version to install (default: latest)
   --yes, -y           Skip confirmation prompts (same as --no-confirm)
@@ -72,28 +71,56 @@ Options:
   -h, --help          Show this help message
 
 Environment Variables:
-  INSTALL_MODE        Installation mode: auto, nix, or native
+  INSTALL_MODE        Installation mode: nix or native (if not set, will prompt interactively)
   VERSION             Version to install (default: latest)
   PACKAGE_VARIANT     Package variant (default: agent-harbor)
   NO_CONFIRM          Skip confirmation prompts: true or false (default: false)
   VERBOSE             Enable verbose debug output: true or false (default: false)
   NO_COLOR            Disable colored output
 
+Installation Methods:
+
+  Nix Installation (--nix):
+    + Fast installation from pre-built binary cache (seconds, not minutes)
+    + Installs ALL AI coding agents automatically (Claude Code, Goose, Gemini, OpenCode, etc.)
+    + Installs terminal multiplexers (tmux, zellij, screen) and emulators (kitty, wezterm)
+    + Includes Node.js, npm, and all language runtimes agents depend on
+    + Works identically on any Linux distribution or macOS
+    + Reproducible builds - exact same binaries every time
+    + Easy updates and rollback capabilities
+    + Isolated in /nix - doesn't interfere with system packages
+    - Requires installing Nix package manager (one-time setup, ~1GB storage)
+    - Newer ecosystem, may be unfamiliar to some users
+
+  Native Installation (--native):
+    + Uses your system's standard package manager (APT, YUM, DNF, etc.)
+    + No additional package manager to install
+    + Familiar workflow for system administrators
+    + Integrates with system update mechanisms
+    - CRITICAL: NO AI coding agents available in distro repos (Claude Code, Goose, Gemini,
+      OpenCode, Codex, etc. must ALL be installed manually via npm/curl/Homebrew)
+    - Manual installation of each agent with their own update mechanisms
+    - Must manually install and configure Node.js/npm for most agents
+    - Terminal multiplexers usually available (tmux/screen everywhere, zellij most places)
+    - Platform-specific setup - different commands per distribution
+    - May require root/sudo access for repository configuration
+    - Limited to supported distributions
+
 Examples:
-  # Auto-detect (default)
+  # Interactive mode (will prompt you to choose)
   curl -fsSL https://install.agent-harbor.com/install.sh | bash
 
-  # Force Nix install
+  # Nix install
   curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix
 
-  # Install CLI tools only via native packages
+  # Native install (CLI tools only)
   curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --native --variant agent-harbor-cli
 
-  # Install specific version
-  curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --version v1.2.3
+  # Specific version via Nix
+  curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix --version v1.2.3
 
   # Skip confirmations (for CI/automation)
-  curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --no-confirm
+  curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix --no-confirm
 
 EOF
 }
@@ -107,10 +134,6 @@ parse_args() {
       ;;
     --native)
       INSTALL_MODE="native"
-      shift
-      ;;
-    --auto)
-      INSTALL_MODE="auto"
       shift
       ;;
     --variant)
@@ -156,6 +179,125 @@ parse_args() {
 # Backend selection logic
 # ============================================================================
 
+# Display installation method comparison and prompt user for choice
+# Sets INSTALL_MODE to "nix" or "native" based on user input
+# Returns 0 on success, 1 if cannot prompt (non-interactive) or user cancels
+prompt_install_method() {
+  # If we're in non-interactive mode without explicit choice, we can't prompt
+  if is_non_interactive; then
+    error "Cannot prompt for installation method in non-interactive mode."
+    error "Please specify --nix or --native explicitly."
+    error ""
+    error "Example: curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix"
+    return 1
+  fi
+
+  printf "\n"
+  step "Choose Installation Method"
+  printf "\n"
+
+  printf "%bNix Installation:%b\n" "${BOLD}" "${NC}"
+  printf "  %b+%b Fast binary cache install (seconds, not minutes)\n" "${GREEN}" "${NC}"
+  printf "  %b+%b ALL AI agents included (Claude Code, Goose, Gemini, OpenCode, Codex, etc.)\n" "${GREEN}" "${NC}"
+  printf "  %b+%b All multiplexers included (tmux, zellij, screen, kitty, wezterm)\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Node.js, npm, and all runtimes included\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Works identically on ANY Linux distro or macOS\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Reproducible builds and atomic updates/rollbacks\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Isolated in /nix - doesn't interfere with system\n" "${GREEN}" "${NC}"
+  printf "  %b-%b One-time Nix setup required (~1GB storage)\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b Newer ecosystem, may be unfamiliar\n" "${YELLOW}" "${NC}"
+  printf "\n"
+
+  printf "%bNative Installation:%b\n" "${BOLD}" "${NC}"
+  printf "  %b+%b Uses system package manager (apt, dnf, yum, etc.)\n" "${GREEN}" "${NC}"
+  printf "  %b+%b No extra package manager needed\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Familiar workflow for sysadmins\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Integrates with system updates\n" "${GREEN}" "${NC}"
+  printf "  %b-%b %bCRITICAL:%b NO AI agents in distro repos!\n" "${YELLOW}" "${RED}" "${YELLOW}" "${NC}"
+  printf "  %b-%b   - Claude Code, Goose, Gemini, OpenCode (currently) NOT in apt/dnf/yum\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b   - Must manually install EACH via npm/curl/Homebrew\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b   - Must manually set up Node.js/npm yourself\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b Terminal multiplexers available (tmux/screen everywhere)\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b Platform-specific commands, root/sudo often required\n" "${YELLOW}" "${NC}"
+  printf "\n"
+
+  # Check if native is available for this platform
+  local distro
+  distro=$(detect_os)
+  local native_available="yes"
+
+  case "$distro" in
+  debian | ubuntu | fedora | rhel | centos | rocky | almalinux | amzn | alpine | arch | manjaro | opensuse | darwin | macos)
+    native_available="yes"
+    ;;
+  *)
+    native_available="no"
+    printf "%b[Note]%b Native installation not available for: %s\n" "${YELLOW}" "${NC}" "$distro"
+    printf "%b[Note]%b Nix installation is recommended for this platform.\n\n" "${YELLOW}" "${NC}"
+    ;;
+  esac
+
+  # Check if Nix is already installed (makes it the better choice)
+  local nix_installed="no"
+  if check_nix_installed 2>/dev/null; then
+    nix_installed="yes"
+    printf "%b[Note]%b Nix is already installed on this system - choosing Nix is recommended.\n\n" "${GREEN}" "${NC}"
+  fi
+
+  # Prompt for choice
+  local prompt_text="[1/2]"
+  local default_choice="1"
+
+  if [[ "$nix_installed" == "yes" ]]; then
+    prompt_text="[1/2, default: 1]"
+    default_choice="1"
+  elif [[ "$native_available" == "no" ]]; then
+    prompt_text="[1/2, default: 1]"
+    default_choice="1"
+  else
+    prompt_text="[1/2, default: 2]"
+    default_choice="2"
+  fi
+
+  printf "%b[CHOICE]%b Which installation method would you prefer? %s " "${BLUE}" "${NC}" "$prompt_text"
+  printf "\n"
+  printf "  1) Nix - Fast binary cache installation\n"
+  printf "  2) Native - Use system package manager\n"
+  printf "\n"
+  printf "Enter your choice %s: " "$prompt_text"
+
+  local response
+  if ! read -r response </dev/tty 2>/dev/null; then
+    warn "Could not read from terminal, using default: $default_choice"
+    response="$default_choice"
+  fi
+
+  # Normalize and validate response
+  response=$(echo "$response" | tr -d '[:space:]')
+  if [[ -z "$response" ]]; then
+    response="$default_choice"
+  fi
+
+  case "$response" in
+  1 | nix | Nix | NIX)
+    INSTALL_MODE="nix"
+    info "Selected: Nix installation"
+    ;;
+  2 | native | Native | NATIVE)
+    INSTALL_MODE="native"
+    info "Selected: Native installation"
+    ;;
+  *)
+    warn "Invalid choice: $response"
+    info "Please enter '1' for Nix or '2' for Native"
+    return 1
+    ;;
+  esac
+
+  printf "\n"
+  return 0
+}
+
 # Try to install via Nix (fast, from binary cache)
 # Returns 0 on success, 1 on failure
 try_nix_install() {
@@ -184,22 +326,14 @@ try_nix_install() {
   local store_path=""
   if ! store_path=$(fetch_store_paths "$VERSION"); then
     warn "Could not fetch store paths from hosted JSON"
-    debug "Trying GitHub API fallback..."
-    if ! store_path=$(fetch_store_paths_from_github "$VERSION"); then
-      warn "Could not fetch store paths from GitHub either"
-      return 1
-    fi
+    return 1
   fi
 
   # Install from store path
   debug "Installing from store path: $store_path"
   if ! install_from_store_path "$store_path"; then
-    warn "Store path installation failed, trying flake..."
-    debug "Attempting flake installation..."
-    if ! install_from_flake "$VERSION"; then
-      warn "Flake installation also failed"
-      return 1
-    fi
+    warn "Store path installation failed"
+    return 1
   fi
 
   info "Nix installation completed successfully"
@@ -228,52 +362,6 @@ try_native_install() {
   return 0
 }
 
-# Auto-detect best installation method
-# Priority:
-# 1. Nix already installed? Use it (developer fast path)
-# 2. Native packages available? Use them (preferred for regular users)
-# 3. No native packages? Install Nix and use binary cache (fallback)
-auto_install() {
-  info "Auto-detecting best installation method..."
-
-  # 1. Nix already installed? Use it (developer path - they already have it)
-  debug "Checking if Nix is already installed..."
-  if check_nix_installed; then
-    info "Nix detected - using Nix install (fast from binary cache)"
-    debug "Running Nix installation backend..."
-    if try_nix_install; then
-      return 0
-    fi
-    warn "Nix install failed, trying native packages..."
-  else
-    debug "Nix not found in PATH"
-  fi
-
-  # 2. Try native packages first (preferred for regular users - no Nix needed)
-  # In the future, this will be the common path for most users
-  info "Attempting native package installation (preferred)..."
-  debug "Checking native packages..."
-  if [[ "${VERBOSE:-false}" == "true" ]]; then
-    if try_native_install; then
-      return 0
-    fi
-  else
-    if try_native_install 2>/dev/null; then
-      return 0
-    fi
-  fi
-  warn "Native packages not available"
-
-  # 3. Native not available - install Nix and use binary cache
-  warn "Installing Nix as fallback..."
-  debug "Starting Nix installation (fallback)..."
-  if try_nix_install; then
-    return 0
-  fi
-
-  die "Both native and Nix installation methods failed"
-}
-
 # ============================================================================
 # Main entry point
 # ============================================================================
@@ -286,7 +374,6 @@ main() {
   print_banner
 
   # Show configuration
-  info "Install mode: $INSTALL_MODE"
   info "Version: $VERSION"
   info "Package variant: $PACKAGE_VARIANT"
   info "Confirm: $([[ "${NO_CONFIRM:-false}" == "true" ]] && echo "no" || echo "yes")"
@@ -297,6 +384,16 @@ main() {
     debug "Verbose mode enabled - shell tracing active"
     set -x
   fi
+
+  # If install mode not specified, prompt user interactively
+  if [[ -z "$INSTALL_MODE" ]]; then
+    debug "No install mode specified, prompting user..."
+    if ! prompt_install_method; then
+      die "Installation method selection failed"
+    fi
+  fi
+
+  info "Install mode: $INSTALL_MODE"
 
   # Dispatch to appropriate backend
   case "$INSTALL_MODE" in
@@ -310,12 +407,6 @@ main() {
     debug "Dispatching to native installation backend..."
     if ! try_native_install; then
       die "Native installation failed"
-    fi
-    ;;
-  auto)
-    debug "Dispatching to auto-detect installation..."
-    if ! auto_install; then
-      die "Installation failed"
     fi
     ;;
   *)
