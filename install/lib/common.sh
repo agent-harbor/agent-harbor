@@ -730,37 +730,9 @@ install_from_store_path() {
   fi
 }
 
-# Install from flake (fallback method)
-# Returns 0 on success, 1 on failure.
-install_from_flake() {
-  local version="$1"
-
-  warn "Installing from flake (this may take longer)..."
-  debug "Flake version requested: $version"
-
-  local flake_ref="github:${GITHUB_REPO}"
-  if [[ "$version" != "latest" ]]; then
-    flake_ref="github:${GITHUB_REPO}/${version}"
-  fi
-
-  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    flake_ref="git+https://oauth2:$GITHUB_TOKEN@github.com/${GITHUB_REPO}"
-    if [[ "$version" != "latest" ]]; then
-      flake_ref="git+https://oauth2:$GITHUB_TOKEN@github.com/${GITHUB_REPO}?ref=${version}"
-    fi
-    debug "Using authenticated GitHub access"
-  fi
-
-  debug "Flake ref: $flake_ref"
-
-  # Build nix options array
-  local nix_options=(
-    --option extra-substituters "$CACHIX_URL"
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"
-  )
-
-  if ! nix_profile_install "${flake_ref}#ah" "${nix_options[@]}"; then
-    error "Failed to install from flake"
-    return 1
-  fi
-}
+# Note: Git-based flake installation has been removed.
+# The installer only supports binary cache installation via nix-store.
+# This ensures fast, reproducible installs without requiring source builds.
+# To install from source, clone the repository and build manually:
+#   git clone https://github.com/blocksense-network/agent-harbor
+#   cd agent-harbor && nix build .#ah

@@ -58,24 +58,25 @@ run_nix_install_internal() {
   if ! store_path=$(fetch_store_paths "$VERSION"); then
     warn "Could not fetch from hosted store-paths.json, trying GitHub API..."
     if ! store_path=$(fetch_store_paths_from_github "$VERSION"); then
-      warn "Could not fetch store path, will use flake installation"
+      error "Could not fetch store path - binary cache unavailable"
+      error ""
+      error "The installer requires pre-built binaries from the Cachix binary cache."
+      error "To build from source instead, clone the repository:"
+      error "  git clone https://github.com/blocksense-network/agent-harbor"
+      error "  cd agent-harbor && nix build .#ah"
+      return 1
     fi
   fi
 
-  # Install
+  # Install from store path
   if [[ -n "$store_path" ]]; then
     if ! install_from_store_path "$store_path"; then
-      warn "Store path installation failed, trying flake..."
-      if ! install_from_flake "$VERSION"; then
-        error "Flake installation also failed"
-        return 1
-      fi
-    fi
-  else
-    if ! install_from_flake "$VERSION"; then
-      error "Flake installation failed"
+      error "Store path installation failed"
       return 1
     fi
+  else
+    error "No store path available for installation"
+    return 1
   fi
 
   # Return success - verification is handled by caller (dispatcher or main)
