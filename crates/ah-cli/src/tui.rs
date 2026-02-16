@@ -851,13 +851,17 @@ impl TuiArgs {
         // All `tmux` invocations use `-L <socket>` because `run-shell` executes
         // outside any pane context — `$TMUX` is not set, so bare `tmux` would
         // connect to the default server instead of the Agent Harbor server.
+        //
+        // Uses the same `build_dashboard_switch_command` logic as the Rust fallback
+        // in `session_viewer_model.rs`. The shell command explicitly discovers the
+        // client via `list-clients` and passes `-c <client>` to `switch-client`,
+        // because `run-shell` spawns a shell whose inner `tmux` invocations are
+        // new client connections without implicit session/client context. Without
+        // `-c`, `switch-client` silently fails.
+        // See: b43f7624 — fix(tui): use explicit client in switch-client
         let socket = ah_mux::tmux::resolve_tmux_socket();
-        // Uses `switch-client` instead of `select-window` because the dashboard
-        // and agent panes live in different tmux sessions (dashboard in
-        // "agent-harbor", agents in "ah"). `select-window` only works within
-        // the current session; `switch-client -t session:window` crosses sessions.
-        let shell_cmd = r#"target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; [ -n "$target" ] && tmux -L AHSOCK switch-client -t "$target" 2>/dev/null || true"#
-            .replace("AHSOCK", &socket);
+        let shell_cmd =
+            ah_tui::view_model::session_viewer_model::build_dashboard_switch_command(&socket);
         let status = ah_mux::tmux::tmux_command()
             .args(["bind-key", "-n", "F1", "run-shell", &shell_cmd])
             .status()
@@ -1659,8 +1663,12 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             "expected F1 binding inner tmux calls to use -L {socket} (log: {log_hint})"
         );
         assert!(
-            tmux_log.contains("switch-client -t \"$target\""),
-            "expected F1 binding to switch-client to dashboard target (log: {log_hint})"
+            tmux_log.contains("list-clients"),
+            "expected F1 binding to discover client via list-clients (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("switch-client -c \"$client\" -t \"$target\""),
+            "expected F1 binding to switch-client with explicit -c client (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
