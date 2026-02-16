@@ -42,3 +42,5 @@ config:
     strict: false
   # Allow duplicate headers. Common for status md files
   MD024: false
+  # Table column alignment managed by prettier; disable to avoid conflicts
+  MD060: false
