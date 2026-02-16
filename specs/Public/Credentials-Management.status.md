@@ -122,6 +122,134 @@ Goal: Implement the Credentials Management system described in [Credentials-Mana
   - [x] Telemetry persistence tests (status and limits updated atomically; survives process restart).
   - [x] Log redaction tests asserting no secrets appear in structured logs.
 
+**M8. Subscription Credential Proxying via llm-api-proxy** _(Status: Research Complete – Feb 15, 2026)_
+
+This milestone adds HTTP-level subscription credential proxying to `llm-api-proxy`, enabling it to forward requests to Anthropic and OpenAI using OAuth/subscription tokens instead of API keys. This allows users to leverage their existing Claude Pro/Max or ChatGPT Plus/Pro subscriptions when running agents through Agent Harbor.
+
+> **Warning – ToS & Detection Risk:** Both Anthropic and OpenAI prohibit using subscription credentials outside their official clients. Anthropic actively enforces this since January 2026 with server-side client fingerprinting and account bans. This feature operates in a gray area and may stop working at any time. Users should understand the risk before enabling it.
+
+- **Deliverables:**
+
+  **Anthropic (Claude Code OAuth) subscription proxying:**
+  - Detect OAuth tokens (`sk-ant-oat01-...`) vs API keys (`sk-ant-api03-...`) in `ah-agents` credential retrieval and propagate an `auth_mode` field through `prepare-session` to the proxy.
+  - When `auth_mode` is `oauth_subscription` for Anthropic, use `Authorization: Bearer <token>` instead of the `x-api-key` header used for API keys.
+  - Inject required beta headers that Claude Code sends with OAuth requests:
+    - `anthropic-beta: oauth-2025-04-20,claude-code-20250219,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14`
+    - `anthropic-version: 2023-06-01`
+  - Spoof User-Agent to match Claude Code CLI: `claude-cli/<version> (external, cli)`.
+  - Implement tool name transformation: Claude Code uses a specific tool naming convention. Third-party tools like [opencode-anthropic-auth](https://github.com/anomalyco/opencode-anthropic-auth) (MIT license) have documented that Anthropic validates tool names against an allowlist when OAuth tokens are used. Current bypass strategies include:
+    - PascalCase + `_tool` suffix (e.g., `python-repl` → `PythonRepl_tool`) to match Claude Code conventions
+    - Randomized 6-character suffix tool names as a fallback when pattern-based detection triggers (per [opencode-anthropic-auth PR #13](https://github.com/anomalyco/opencode-anthropic-auth/pull/13))
+    - Prefixing tool names with `mcp_` to match Claude Code's MCP tool naming
+  - System prompt rewriting: replace references to the actual agent name with "Claude Code" in the system prompt, as Anthropic may inspect system prompts for client identification.
+  - Implement OAuth token refresh: tokens expire after ~8 hours. Refresh via `POST https://console.anthropic.com/v1/oauth/token` with `grant_type=refresh_token`, `client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e`, and the stored refresh token. Handle 401 responses by triggering refresh before retry.
+  - Store refresh tokens alongside access tokens in `ah-credentials` with expiry tracking.
+
+  **OpenAI (Codex ChatGPT subscription) proxying:**
+  - The ChatGPT subscription uses an entirely different API surface from the standard OpenAI API. Requests go to `https://chatgpt.com/backend-api/codex/responses` (not `api.openai.com/v1`). The [Codex source code](https://github.com/openai/codex) (Apache 2.0 license, also available locally at `~/blocksense/codex`) is the authoritative reference for this protocol.
+  - Required headers for ChatGPT subscription auth:
+    - `Authorization: Bearer <JWT_access_token>` (the OAuth access token, not an API key)
+    - `ChatGPT-Account-ID: <account_id>` (workspace/account ID from JWT claims or `auth.json`)
+    - `User-Agent: codex_cli_rs/<version> (<OS> <version>; <arch>) <terminal>` (e.g., `codex_cli_rs/1.2.3 (Mac OS 15.3.0; arm64) iterm`)
+    - `originator: codex_cli_rs`
+    - `version: <cargo_pkg_version>`
+    - `session_id: <conversation_uuid>`
+  - Optional headers that may improve compatibility:
+    - `x-codex-turn-metadata: <JSON>` containing `turn_id`, `sandbox`, and workspace info
+    - `x-codex-turn-state: <opaque_token>` replayed from the server's prior response for sticky routing
+  - The wire protocol is the **OpenAI Responses API** (not Chat Completions — the Chat Completions wire API has been removed from Codex). The proxy's existing `ApiFormat::OpenAIResponses` format and SSE streaming support apply here.
+  - Backend management endpoints use `/wham/` paths instead of `/api/codex/` paths:
+    - Rate limits: `https://chatgpt.com/backend-api/wham/usage`
+    - Tasks: `https://chatgpt.com/backend-api/wham/tasks`
+  - OAuth flow uses PKCE with client_id `app_EMoamEEZ73f0CkXaXp7hrann` and issuer `https://auth.openai.com`. Token refresh every 8 days via `POST https://auth.openai.com/oauth/token` with `grant_type=refresh_token`.
+  - Token storage: `~/.codex/auth.json` contains `auth_mode`, `tokens.access_token`, `tokens.refresh_token`, `tokens.account_id`, and `last_refresh` timestamp. The `id_token` JWT contains claims under `https://api.openai.com/auth` including `chatgpt_plan_type` and `chatgpt_account_id`.
+
+  **Proxy infrastructure changes (`llm-api-proxy`):**
+  - Add `auth_mode: Option<String>` (values: `"api_key"` default, `"oauth_subscription"`) to `ProviderDefinition`, `ProviderConfig`, and `ProviderInfo` types. Backward-compatible (None defaults to API key behavior).
+  - Modify `send_provider_request` to branch on `auth_mode`: when `oauth_subscription` + Anthropic format, use `Authorization: Bearer` instead of `x-api-key`.
+  - Add User-Agent override support: when `auth_mode` is `oauth_subscription`, apply the provider-specific User-Agent instead of the default reqwest User-Agent.
+  - Extend the `prepare-session` JSON API to accept the optional `auth_mode` field per provider.
+  - For Codex ChatGPT subscription mode, route requests to `chatgpt.com/backend-api/codex/responses` instead of `api.openai.com/v1`.
+
+  **CLI and credential integration (`ah-cli`, `ah-agents`):**
+  - Extend `AgentExecutor` trait with a `get_credential_info()` method returning both the credential string and its type (API key vs OAuth subscription). Default implementation wraps `get_user_api_key()` as API key mode.
+  - Claude adapter: detect OAuth credentials by checking for `sk-ant-oat01-` prefix or presence of `subscriptionType` in `ClaudeCredentials`. Return `AuthMode::OAuthSubscription` accordingly.
+  - Codex adapter: detect ChatGPT auth by checking `auth_mode` field in `~/.codex/auth.json`. When ChatGPT mode, extract `access_token` and `account_id` from tokens. Return the ChatGPT backend base URL and required headers.
+  - Update `prepare_proxy_session` in `start.rs` to set the appropriate `auth_mode` and provider-specific headers based on the credential type.
+
+  **Reference implementations** (studied for compatibility measures):
+  - [opencode-anthropic-auth](https://github.com/anomalyco/opencode-anthropic-auth) (MIT license) — Implements PKCE OAuth flow, User-Agent spoofing (`claude-cli/2.1.2`), tool name transformation (PascalCase + `_tool` suffix with randomized fallback), system prompt rewriting, and `anthropic-beta` header injection. Most detailed documentation of Anthropic's detection mechanisms and bypass strategies.
+  - [claude-max-api-proxy](https://github.com/atalovesyou/claude-max-api-proxy) (MIT license) — Alternative approach: spawns the actual `claude` CLI binary as a subprocess and translates between OpenAI and Claude Code formats. More resilient to detection since the real CLI makes the API calls, but architecturally incompatible with HTTP proxy approach.
+  - [OpenAI Codex](https://github.com/openai/codex) (Apache 2.0 license, local copy at `~/blocksense/codex`) — First-party reference for the ChatGPT backend protocol. Key files: `codex-rs/core/src/auth.rs` (auth flow), `codex-rs/core/src/model_provider_info.rs` (base URL selection), `codex-rs/backend-client/src/client.rs` (request construction), `codex-rs/core/src/default_client.rs` (User-Agent/headers).
+
+- **Verification:**
+  - [ ] Unit tests for auth_mode propagation through prepare-session → ProviderInfo pipeline.
+  - [ ] Unit tests for Anthropic header injection: correct `Authorization: Bearer` (not `x-api-key`) when `auth_mode=oauth_subscription`.
+  - [ ] Unit tests for User-Agent override per provider when subscription mode is active.
+  - [ ] Unit tests for tool name transformation (PascalCase + `_tool` suffix).
+  - [ ] Integration test: proxy forwards a mocked Anthropic request with OAuth headers and receives a valid response from a mock upstream.
+  - [ ] Integration test: proxy forwards a mocked Codex ChatGPT request to the correct `chatgpt.com/backend-api/codex/responses` endpoint with required headers.
+  - [ ] Token refresh test: simulated 401 triggers refresh flow and retries the request.
+  - [ ] Credential type detection tests: Claude OAuth tokens vs API keys correctly identified.
+  - [ ] Codex auth.json parsing tests: ChatGPT mode correctly extracts access_token and account_id.
+
+**M9. Automatic Credential Selection & Rotation**
+
+When a user has multiple accounts for the same agent (e.g., two Claude Max subscriptions, or work + personal Codex), the system should automatically select which credentials to use and, optionally, rotate between them mid-session. This milestone introduces three complementary strategies operating at different layers.
+
+> **Prerequisites:** Strategies 1 and 2 require M5 (Agent Start integration with `ah-credentials`) — the `--account` flag and basic account resolution must exist first. Strategy 2 additionally requires M6 (Auto-Verification & Monitoring) for cached usage/limit data. Strategy 3 requires M8 (Subscription Credential Proxying) — the proxy needs `auth_mode` awareness to construct requests with different credentials.
+
+- **Deliverables:**
+
+  **Strategy 1: Session Round-Robin**
+
+  Select credentials at session start by rotating through available accounts, without any limit or usage awareness. This is the simplest strategy and works even when no usage data is available.
+  - Implement a round-robin selector in `ah-cli` (or the session creation layer) that cycles through active accounts for the requested agent type.
+  - Use `AccountRegistry::accounts_for_agent()` to retrieve the candidate pool, filtering to `AccountStatus::Active` accounts only.
+  - Track rotation state per agent type using a persistent counter or index stored alongside the registry (e.g., in `accounts.toml` metadata or a separate `rotation-state.toml`).
+  - Call `AccountRegistry::mark_used()` on the selected account to update `last_used` timestamps.
+  - Add a config option: `[credentials] selection-strategy = "round-robin"` (alternatives: `"default"` for current behavior, `"highest-limit"` for Strategy 2).
+  - When only one active account exists for an agent, skip rotation and use it directly (no-op path).
+
+  **Strategy 2: Highest-Limit Credential Selection**
+
+  Select credentials at session start by choosing the account with the largest remaining usage quota. This is a limit-aware variant of Strategy 1 that optimizes for maximum session headroom.
+  - Operates at the same layer as Strategy 1 (session creation in `ah-cli`).
+  - Query cached usage/limit data per account (populated by M6 auto-verification) before selecting.
+  - Compare remaining quotas (e.g., `limit - used` or percentage remaining) across active accounts for the requested agent type.
+  - If multiple accounts have equal remaining quota, break ties using `last_used` (prefer least-recently-used) to distribute wear evenly.
+  - Fallback behavior when no limit data is available for any account: degrade gracefully to round-robin (Strategy 1) or most-recently-used, and log a warning suggesting the user run `ah credentials verify` to populate usage data.
+  - Config: `[credentials] selection-strategy = "highest-limit"`.
+
+  **Strategy 3: On-the-fly Proxy Switching**
+
+  React to credential errors mid-session by automatically switching to a different account through the proxy. This strategy is orthogonal to Strategies 1 and 2 — it can be enabled alongside either of them for defense-in-depth.
+  - Implemented in `llm-api-proxy`, not in the session creation layer.
+  - Extend `prepare-session` to accept multiple credential sets per provider (not just one `ProviderDefinition` per name). The proxy session stores a prioritized list of credentials to try.
+  - Add retry logic in `send_provider_request`: on receiving 401 (unauthorized), 403 (forbidden), or 429 (rate limited) responses that indicate credential-level exhaustion (not transient server errors), rotate to the next credential set in the list before retrying the request.
+  - Define a clear error classification: distinguish between credential errors (switch account) vs. transient errors (backoff and retry with same credential) vs. permanent errors (propagate to caller).
+  - Emit structured log events when credential switching occurs, including the account name switched from/to and the trigger error code.
+  - Add a config option: `[credentials] proxy-auto-switch = true|false` (default: `false`).
+  - Track per-session credential switch count and expose it in proxy session metadata for observability.
+  - When all credential sets are exhausted, return the last error to the caller with a clear message indicating no more accounts are available.
+
+  **Shared infrastructure:**
+  - Extend `ah-credentials` config with `selection-strategy` and `proxy-auto-switch` keys.
+  - Add `AccountRegistry::active_accounts_for_agent()` convenience method that filters by `AccountStatus::Active` (if not already available).
+  - Document strategy interactions: round-robin or highest-limit selects the _primary_ credential at session start; proxy-auto-switch provides _failover_ if the primary hits limits mid-session.
+
+- **Verification:**
+  - [ ] Unit tests for round-robin selection: cycles through N accounts in order, wraps around, skips inactive accounts.
+  - [ ] Unit tests for round-robin persistence: rotation index survives process restart.
+  - [ ] Unit tests for highest-limit selection: picks account with most remaining quota, falls back to round-robin when no limit data available.
+  - [ ] Unit tests for tie-breaking in highest-limit: equal quotas resolved by least-recently-used.
+  - [ ] Unit tests for `prepare-session` accepting multiple credential sets per provider.
+  - [ ] Integration test for proxy credential switching: mock upstream returns 401 for first credential, proxy retries with second credential and succeeds.
+  - [ ] Integration test for proxy 429 handling: mock upstream returns 429 with rate-limit headers, proxy switches to next credential.
+  - [ ] Integration test for all-credentials-exhausted: proxy returns clear error when no accounts remain.
+  - [ ] Config parsing tests for `selection-strategy` and `proxy-auto-switch` options.
+  - [ ] End-to-end test: `ah agent start` with round-robin selects different accounts on consecutive invocations.
+
 ### Cross-Spec Dependencies
 
 - **Configuration.md**: config directory resolution, precedence, `AH_HOME` override, and credential-related keys.
