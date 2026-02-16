@@ -98,6 +98,17 @@ enum EscAction {
 /// Otherwise (quiet/idle), allow immediate exit+refocus on first ESC.
 const ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS: u64 = 1200;
 
+/// Returns true only when PTY output was observed recently enough to consider
+/// the pane active for ESC interrupt-first behavior.
+///
+/// `None` means no PTY output has been observed yet in this recorder session.
+/// In that startup state, ESC should behave as idle and exit/refocus immediately.
+fn has_recent_pty_output(last_pty_output_at: Option<std::time::Instant>) -> bool {
+    last_pty_output_at.is_some_and(|instant| {
+        instant.elapsed() <= std::time::Duration::from_millis(ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS)
+    })
+}
+
 /// Determine how an ESC keypress should be handled in the live recorder viewer.
 ///
 /// The order matters:
@@ -1075,7 +1086,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Set when the user explicitly ESC-exits. Skips the post-recording activity UI
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
-    let mut last_pty_output_at = std::time::Instant::now();
+    let mut last_pty_output_at: Option<std::time::Instant> = None;
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
     if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
@@ -1157,10 +1168,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     //      switch to dashboard + kill + exit
                                     forward_to_pty = false;
                                     call_view_model_update = false;
-                                    let has_recent_output = last_pty_output_at.elapsed()
-                                        <= std::time::Duration::from_millis(
-                                            ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS,
-                                        );
+                                    let has_recent_output =
+                                        has_recent_pty_output(last_pty_output_at);
                                     match resolve_esc_action(
                                         view_model.task_entry_visible,
                                         view_model.search_state.is_some(),
@@ -1490,7 +1499,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     Some(pty_event) => {
                         needs_redraw = true;
                         if matches!(pty_event, PtyEvent::Data(_)) {
-                            last_pty_output_at = std::time::Instant::now();
+                            last_pty_output_at = Some(std::time::Instant::now());
                         }
                         // Process PTY event through the pipeline: AHR writer -> TerminalState
                         if let Err(e) = session.process_pty_event(pty_event.clone()) {
@@ -1895,9 +1904,11 @@ fn output_csv(branch_points: &ah_recorder::BranchPointsResult) -> Result<()> {
 
 #[cfg(test)]
 mod esc_action_tests {
-    use super::{EscAction, resolve_esc_action};
+    use super::{
+        ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS, EscAction, has_recent_pty_output, resolve_esc_action,
+    };
     use std::io::Write;
-    use std::time::SystemTime;
+    use std::time::{Duration, Instant, SystemTime};
 
     struct TestLog {
         file: std::fs::File,
@@ -1977,6 +1988,59 @@ mod esc_action_tests {
         let action = resolve_esc_action(false, false, false, false, false);
         let _ = writeln!(log.file, "action={action:?}");
         assert_eq!(action, EscAction::ExitRecorder);
+    }
+
+    /// Regression: before the first PTY data event arrives, ESC should treat
+    /// the pane as idle (no recent output), not active.
+    #[test]
+    fn recent_output_is_false_before_first_pty_event() {
+        let mut log = TestLog::new("recent_output_is_false_before_first_pty_event");
+        let recent = has_recent_pty_output(None);
+        let _ = writeln!(log.file, "recent={recent}");
+        assert!(
+            !recent,
+            "no PTY output observed yet must be treated as not recent"
+        );
+    }
+
+    #[test]
+    fn recent_output_respects_time_window_boundaries() {
+        let mut log = TestLog::new("recent_output_respects_time_window_boundaries");
+        let fresh = Some(Instant::now());
+        let stale = Instant::now()
+            .checked_sub(Duration::from_millis(
+                ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS + 50,
+            ))
+            .expect("checked_sub for stale instant");
+        let stale = Some(stale);
+
+        let fresh_recent = has_recent_pty_output(fresh);
+        let stale_recent = has_recent_pty_output(stale);
+        let _ = writeln!(
+            log.file,
+            "fresh_recent={fresh_recent}, stale_recent={stale_recent}"
+        );
+
+        assert!(fresh_recent, "fresh PTY output should be recent");
+        assert!(!stale_recent, "stale PTY output should not be recent");
+    }
+
+    /// Regression: startup ESC path should exit/refocus immediately when no PTY
+    /// output has been observed yet.
+    #[test]
+    fn esc_startup_path_exits_when_no_pty_output_observed() {
+        let mut log = TestLog::new("esc_startup_path_exits_when_no_pty_output_observed");
+        let has_recent_output = has_recent_pty_output(None);
+        let action = resolve_esc_action(false, false, false, false, has_recent_output);
+        let _ = writeln!(
+            log.file,
+            "has_recent_output={has_recent_output}, action={action:?}"
+        );
+        assert_eq!(
+            action,
+            EscAction::ExitRecorder,
+            "startup ESC with no PTY output must exit/refocus immediately"
+        );
     }
 
     /// Verifies that an already-exited process always maps to `ExitRecorder`,
