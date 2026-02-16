@@ -908,15 +908,16 @@ impl AgentStartArgs {
             format!("sk-session-{}", uuid::Uuid::new_v4().simple())
         });
 
-        // Get API key from the agent
-        let api_key = agent.get_user_api_key().await?.unwrap_or_default();
-
-        if api_key.is_empty() {
-            return Err(anyhow::anyhow!(
+        // Get credential info from the agent, which includes auth mode detection
+        let credential_info = agent.get_credential_info().await?;
+        let credential_info = credential_info.ok_or_else(|| {
+            anyhow::anyhow!(
                 "No API credentials found for agent {:?}. Please ensure credentials are available.",
                 agent_software
-            ));
-        }
+            )
+        })?;
+
+        let api_key = &credential_info.token;
 
         // Determine provider configuration based on agent type
         let (provider_name, base_url, model_mappings) = match agent_software {
@@ -962,6 +963,28 @@ impl AgentStartArgs {
             ),
         };
 
+        // Determine auth_mode string for serialization
+        // Note: serde's snake_case converts OAuthSubscription to o_auth_subscription
+        let auth_mode_str = match credential_info.auth_mode {
+            ah_agents::traits::AuthMode::ApiKey => "api_key",
+            ah_agents::traits::AuthMode::OAuthSubscription => "o_auth_subscription",
+        };
+
+        // Build provider headers based on auth mode
+        let mut provider_headers = serde_json::Map::new();
+        provider_headers.insert(
+            "authorization".to_string(),
+            json!(format!("Bearer {}", api_key)),
+        );
+
+        // Add ChatGPT account ID header for subscription mode if available
+        if credential_info.is_oauth() {
+            if let Some(ref account_id) = credential_info.chatgpt_account_id {
+                provider_headers
+                    .insert("chatgpt-account-id".to_string(), json!(account_id.clone()));
+            }
+        }
+
         // Prepare session with proxy using new API format
         let client = Client::new();
         let prepare_url = format!("{}/prepare-session", proxy_url.trim_end_matches('/'));
@@ -972,9 +995,8 @@ impl AgentStartArgs {
                 {
                     "name": provider_name,
                     "base_url": base_url,
-                    "headers": {
-                        "authorization": format!("Bearer {}", api_key)
-                    }
+                    "headers": provider_headers,
+                    "auth_mode": auth_mode_str
                 }
             ],
             "model_mappings": model_mappings,

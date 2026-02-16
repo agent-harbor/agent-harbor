@@ -7,12 +7,13 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::{
-    config::{ProviderConfig, ProxyConfig},
+    config::{AuthMode, ProviderConfig, ProxyConfig},
     converters::ApiFormat,
     error::{Error, Result},
     metrics::MetricsCollector,
     routing::DynamicRouter,
     scenario::ScenarioPlayer,
+    subscription_mode,
 };
 
 use std::collections::HashMap;
@@ -28,6 +29,11 @@ pub struct ProviderDefinition {
     pub base_url: String,
     /// Headers to include with each request (typically authorization)
     pub headers: HashMap<String, String>,
+    /// Authentication mode for this provider.
+    /// When set to `OAuthSubscription`, enables subscription credential proxying
+    /// with special header injection and endpoint routing.
+    #[serde(default)]
+    pub auth_mode: AuthMode,
 }
 
 /// Model mapping for routing decisions
@@ -101,6 +107,7 @@ impl SessionManager {
                 weight: 1,
                 rate_limit_rpm: None,
                 timeout_seconds: None,
+                auth_mode: provider_def.auth_mode,
             };
             session_providers.insert(provider_def.name, provider_config);
         }
@@ -445,6 +452,11 @@ impl LlmApiProxy {
             return self.send_openrouter_request(provider, request).await;
         }
 
+        // Handle OAuth subscription mode routing
+        if provider.auth_mode == AuthMode::OAuthSubscription {
+            return self.send_subscription_request(provider, request).await;
+        }
+
         // Construct URL: if base_url already contains a path (e.g., /v1), use it directly
         // Otherwise, append the standard /chat/completions path for OpenAI-compatible APIs
         let url = if provider.base_url.contains("/v1") || provider.base_url.ends_with('/') {
@@ -495,6 +507,127 @@ impl LlmApiProxy {
             body: serde_json::from_str(&body)?,
             headers: Default::default(), // TODO: capture headers
         })
+    }
+
+    /// Send request using OAuth subscription mode credentials.
+    ///
+    /// This handles both Anthropic Claude Code OAuth and OpenAI ChatGPT subscription modes:
+    ///
+    /// - **Anthropic**: Uses `Authorization: Bearer` with special beta headers and transforms
+    ///   tool names to the Claude Code format.
+    /// - **OpenAI**: Routes to `chatgpt.com/backend-api/codex/responses` with Codex CLI headers.
+    async fn send_subscription_request(
+        &self,
+        provider: &ProviderInfo,
+        mut request: serde_json::Value,
+    ) -> Result<ProviderResponse> {
+        let api_key = provider.api_key.as_deref().unwrap_or("");
+
+        match provider.api_format {
+            ApiFormat::Anthropic => {
+                // Transform tool names for Claude Code subscription mode
+                subscription_mode::transform_request_tool_names(&mut request);
+
+                // Build Anthropic OAuth headers
+                let oauth_headers = subscription_mode::build_anthropic_oauth_headers(api_key);
+
+                // Construct URL for Anthropic messages endpoint
+                let url = format!("{}/v1/messages", provider.base_url.trim_end_matches('/'));
+
+                let mut request_builder =
+                    self.http_client.post(&url).header("Content-Type", "application/json");
+
+                // Add OAuth headers (these override any provider headers for auth)
+                for (key, value) in &oauth_headers {
+                    request_builder = request_builder.header(key, value);
+                }
+
+                // Add any additional provider headers (except auth-related ones)
+                for (key, value) in &provider.headers {
+                    let key_lower = key.to_lowercase();
+                    if key_lower != "authorization"
+                        && key_lower != "x-api-key"
+                        && key_lower != "anthropic-beta"
+                        && key_lower != "anthropic-version"
+                        && key_lower != "user-agent"
+                    {
+                        request_builder = request_builder.header(key, value);
+                    }
+                }
+
+                let response = request_builder.json(&request).send().await?;
+                let status = response.status();
+                let body = response.text().await?;
+
+                if !status.is_success() {
+                    return Err(Error::Provider {
+                        provider: provider.name.clone(),
+                        status: status.as_u16(),
+                        message: body,
+                    });
+                }
+
+                Ok(ProviderResponse {
+                    status: status.as_u16(),
+                    body: serde_json::from_str(&body)?,
+                    headers: Default::default(),
+                })
+            }
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
+                // Route to ChatGPT backend API for subscription mode
+                let url = subscription_mode::CHATGPT_BACKEND_API_URL;
+
+                // Extract account_id from provider headers if present
+                let account_id = provider.headers.get("chatgpt-account-id").map(|s| s.as_str());
+
+                // Generate a session ID for this request
+                let session_id = format!("session-{}", uuid::Uuid::new_v4());
+
+                // Build ChatGPT subscription headers
+                let chatgpt_headers = subscription_mode::build_openai_chatgpt_headers(
+                    api_key,
+                    account_id,
+                    &session_id,
+                );
+
+                let mut request_builder =
+                    self.http_client.post(url).header("Content-Type", "application/json");
+
+                // Add ChatGPT headers
+                for (key, value) in &chatgpt_headers {
+                    request_builder = request_builder.header(key, value);
+                }
+
+                // Add any additional provider headers (except auth-related ones)
+                for (key, value) in &provider.headers {
+                    let key_lower = key.to_lowercase();
+                    if key_lower != "authorization"
+                        && key_lower != "chatgpt-account-id"
+                        && key_lower != "user-agent"
+                    {
+                        request_builder = request_builder.header(key, value);
+                    }
+                }
+
+                let response = request_builder.json(&request).send().await?;
+                let status = response.status();
+                let body = response.text().await?;
+
+                if !status.is_success() {
+                    return Err(Error::Provider {
+                        provider: provider.name.clone(),
+                        status: status.as_u16(),
+                        message: body,
+                    });
+                }
+
+                Ok(ProviderResponse {
+                    status: status.as_u16(),
+                    body: serde_json::from_str(&body)?,
+                    headers: Default::default(),
+                })
+            }
+        }
     }
 
     /// Send request to OpenRouter using HTTP API
@@ -645,6 +778,10 @@ pub struct ProviderInfo {
     pub api_key: Option<String>,
     /// Additional headers
     pub headers: std::collections::HashMap<String, String>,
+    /// Authentication mode for this provider.
+    /// When set to `OAuthSubscription`, enables subscription credential proxying
+    /// with special header injection, User-Agent spoofing, and endpoint routing.
+    pub auth_mode: AuthMode,
 }
 
 /// Response from a provider

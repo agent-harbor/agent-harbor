@@ -7,6 +7,7 @@ use crate::credential_acquisition::CredentialAcquirer;
 use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
+    CredentialInfo,
 };
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::{McpTransportType, OutputFormat};
@@ -835,6 +836,110 @@ impl AgentExecutor for CodexAgent {
             warn!("Could not determine home directory");
             Ok(None)
         }
+    }
+
+    /// Get credential information with authentication mode detection.
+    ///
+    /// This method detects whether the credential requires OAuth/subscription mode
+    /// based on the auth_mode field in the Codex auth.json file.
+    ///
+    /// # Subscription Mode Detection
+    ///
+    /// Codex auth.json may contain an `auth_mode` field:
+    /// - `"oauth_subscription"`: Use ChatGPT subscription endpoint
+    /// - `"api_key"` or missing: Use standard OpenAI API
+    async fn get_credential_info(&self) -> AgentResult<Option<CredentialInfo>> {
+        // 1. Check direct environment variable (Codex-specific: OPENAI_API_KEY)
+        // Environment variable API keys are always standard API key mode
+        if let Ok(api_key) = std::env::var("OPENAI_API_KEY") {
+            if !api_key.trim().is_empty() {
+                debug!("Found OpenAI API key in environment variable - using ApiKey mode");
+                return Ok(Some(CredentialInfo::api_key(api_key)));
+            }
+        }
+
+        // 2. Check environment variable pointing to file (Codex-specific: OPENAI_API_KEY_FILE)
+        if let Ok(file_path) = std::env::var("OPENAI_API_KEY_FILE") {
+            match tokio::fs::read_to_string(&file_path).await {
+                Ok(content) => {
+                    let api_key = content.trim().to_string();
+                    if !api_key.is_empty() {
+                        debug!(
+                            "Found OpenAI API key in file specified by OPENAI_API_KEY_FILE - using ApiKey mode"
+                        );
+                        return Ok(Some(CredentialInfo::api_key(api_key)));
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to read API key file {}: {}", file_path, e);
+                }
+            }
+        }
+
+        // 3. Check Codex auth file for OAuth credentials and auth_mode
+        if let Some(home_dir) = dirs::home_dir() {
+            let auth_path = home_dir.join(".codex").join("auth.json");
+
+            match std::fs::read_to_string(&auth_path) {
+                Ok(content) => {
+                    match serde_json::from_str::<serde_json::Value>(&content) {
+                        Ok(json) => {
+                            // Check the auth_mode field to determine authentication type
+                            let auth_mode =
+                                json.get("auth_mode").and_then(|v| v.as_str()).unwrap_or("api_key");
+
+                            // Check for ChatGPT account ID (used for subscription mode)
+                            let chatgpt_account_id = json
+                                .get("chatgpt_account_id")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+
+                            // Try to extract OAuth tokens from the auth file
+                            if let Some(oauth) = json.get("oauth") {
+                                if let (Some(access_token), Some(id_token)) = (
+                                    oauth.get("access_token").and_then(|v| v.as_str()),
+                                    oauth.get("id_token").and_then(|v| v.as_str()),
+                                ) {
+                                    // If auth_mode is oauth_subscription, use subscription mode directly
+                                    if auth_mode == "oauth_subscription" {
+                                        debug!("Found OAuth credentials with subscription mode");
+                                        let mut cred =
+                                            CredentialInfo::oauth_subscription(access_token);
+                                        if let Some(account_id) = chatgpt_account_id {
+                                            cred = cred.with_chatgpt_account_id(account_id);
+                                        }
+                                        return Ok(Some(cred));
+                                    }
+
+                                    // Otherwise, try token exchange to get API key
+                                    debug!(
+                                        "Found OAuth credentials in Codex auth file, attempting token exchange"
+                                    );
+                                    match crate::oauth_key_exchange::exchange_oauth_for_openai_api_key(id_token, "codex").await {
+                                        Ok(api_key) => {
+                                            return Ok(Some(CredentialInfo::api_key(api_key)));
+                                        }
+                                        Err(e) => {
+                                            warn!("Failed to exchange OAuth token for API key: {}", e);
+                                        }
+                                    }
+                                } else {
+                                    debug!("OAuth credentials missing required tokens");
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Failed to parse Codex auth file: {}", e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    debug!("Codex auth file not readable: {}", e);
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
