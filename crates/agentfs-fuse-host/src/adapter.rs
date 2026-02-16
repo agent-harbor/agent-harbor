@@ -2489,7 +2489,10 @@ impl AgentFsFuse {
         data: &[u8],
     ) -> FsResult<usize> {
         // Preserve event fidelity and fallback semantics for non-default streams.
-        if !self.config.track_events
+        // In overlay mode, writes can target lower-origin inodes that are remapped after copy-up;
+        // keep handle-based writes there to avoid stale node-id ENOENTs.
+        if !self.config.overlay.enabled
+            && !self.config.track_events
             && self.handle_index.get(&fh).is_none_or(|info| info.ino == ino)
         {
             if let Some(node_id) = self.node_id_from_inode(ino) {
