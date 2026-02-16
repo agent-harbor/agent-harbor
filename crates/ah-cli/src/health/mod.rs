@@ -5,6 +5,7 @@
 //! Health check commands
 
 pub(crate) mod agents;
+mod credentials;
 mod formatters;
 mod fs_snapshot;
 mod self_test;
@@ -103,6 +104,9 @@ impl HealthArgs {
         // Collect agent health status
         let agent_statuses = agents::collect_agent_health(self.supported_agents.as_deref()).await;
 
+        // Collect credential account health status
+        let credential_health = credentials::collect_credential_health().await;
+
         // Collect FS snapshot provider status unless skipped
         let fs_snapshot_status = if self.skip_fs {
             None
@@ -132,7 +136,7 @@ impl HealthArgs {
 
         if self.json {
             let formatter = JsonFormatter;
-            let report = formatter.format_full_report(
+            let mut report = formatter.format_full_report(
                 shell.as_ref(),
                 &environments,
                 &multiplexers,
@@ -140,6 +144,13 @@ impl HealthArgs {
                 fs_snapshot_status.as_ref(),
                 show_credentials,
             );
+            // Add credential health to JSON report
+            if let serde_json::Value::Object(ref mut map) = report {
+                map.insert(
+                    "credentials".to_string(),
+                    serde_json::to_value(&credential_health).unwrap_or_default(),
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
             let formatter = HumanReadableFormatter;
@@ -153,6 +164,11 @@ impl HealthArgs {
                     fs_snapshot_status.as_ref(),
                     show_credentials
                 )
+            );
+            // Add credential health section to human output
+            print!(
+                "{}",
+                credentials::format_credential_health_human(&credential_health)
             );
         }
 

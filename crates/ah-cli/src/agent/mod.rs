@@ -3,6 +3,7 @@
 
 #[cfg(unix)]
 pub mod access_point;
+pub mod account_resolution;
 pub mod audit;
 pub mod fs;
 pub mod models;
