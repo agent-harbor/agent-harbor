@@ -122,7 +122,7 @@ Goal: Implement the Credentials Management system described in [Credentials-Mana
   - [x] Telemetry persistence tests (status and limits updated atomically; survives process restart).
   - [x] Log redaction tests asserting no secrets appear in structured logs.
 
-**M8. Subscription Credential Proxying via llm-api-proxy** _(Status: Research Complete – Feb 15, 2026)_
+**M8. Subscription Credential Proxying via llm-api-proxy** _(Status: Complete – Feb 16, 2026)_
 
 This milestone adds HTTP-level subscription credential proxying to `llm-api-proxy`, enabling it to forward requests to Anthropic and OpenAI using OAuth/subscription tokens instead of API keys. This allows users to leverage their existing Claude Pro/Max or ChatGPT Plus/Pro subscriptions when running agents through Agent Harbor.
 
@@ -182,18 +182,26 @@ This milestone adds HTTP-level subscription credential proxying to `llm-api-prox
   - [claude-max-api-proxy](https://github.com/atalovesyou/claude-max-api-proxy) (MIT license) — Alternative approach: spawns the actual `claude` CLI binary as a subprocess and translates between OpenAI and Claude Code formats. More resilient to detection since the real CLI makes the API calls, but architecturally incompatible with HTTP proxy approach.
   - [OpenAI Codex](https://github.com/openai/codex) (Apache 2.0 license, local copy at `~/blocksense/codex`) — First-party reference for the ChatGPT backend protocol. Key files: `codex-rs/core/src/auth.rs` (auth flow), `codex-rs/core/src/model_provider_info.rs` (base URL selection), `codex-rs/backend-client/src/client.rs` (request construction), `codex-rs/core/src/default_client.rs` (User-Agent/headers).
 
+- **Completed:**
+  - [x] `auth_mode` field added to `ProviderDefinition`, `ProviderConfig`, and `ProviderInfo` types
+  - [x] `prepare-session` API extended to accept `auth_mode` per provider
+  - [x] Anthropic OAuth subscription mode: `Authorization: Bearer` header, beta headers, User-Agent spoofing
+  - [x] OpenAI ChatGPT subscription mode: endpoint routing to `chatgpt.com/backend-api/codex/responses`, required headers
+  - [x] Tool name transformation: PascalCase + `_tool` suffix, MCP prefix format
+  - [x] Claude credential type detection (OAuth tokens vs API keys)
+  - [x] Codex auth.json parsing for ChatGPT mode
 - **Verification:**
-  - [ ] Unit tests for auth_mode propagation through prepare-session → ProviderInfo pipeline.
-  - [ ] Unit tests for Anthropic header injection: correct `Authorization: Bearer` (not `x-api-key`) when `auth_mode=oauth_subscription`.
-  - [ ] Unit tests for User-Agent override per provider when subscription mode is active.
-  - [ ] Unit tests for tool name transformation (PascalCase + `_tool` suffix).
-  - [ ] Integration test: proxy forwards a mocked Anthropic request with OAuth headers and receives a valid response from a mock upstream.
-  - [ ] Integration test: proxy forwards a mocked Codex ChatGPT request to the correct `chatgpt.com/backend-api/codex/responses` endpoint with required headers.
-  - [ ] Token refresh test: simulated 401 triggers refresh flow and retries the request.
-  - [ ] Credential type detection tests: Claude OAuth tokens vs API keys correctly identified.
-  - [ ] Codex auth.json parsing tests: ChatGPT mode correctly extracts access_token and account_id.
+  - [x] Unit tests for auth_mode propagation through prepare-session → ProviderInfo pipeline.
+  - [x] Unit tests for Anthropic header injection: correct `Authorization: Bearer` (not `x-api-key`) when `auth_mode=oauth_subscription`.
+  - [x] Unit tests for User-Agent override per provider when subscription mode is active.
+  - [x] Unit tests for tool name transformation (PascalCase + `_tool` suffix).
+  - [x] Integration test: proxy forwards a mocked Anthropic request with OAuth headers and receives a valid response from a mock upstream.
+  - [x] Integration test: proxy forwards a mocked Codex ChatGPT request to the correct `chatgpt.com/backend-api/codex/responses` endpoint with required headers.
+  - [x] Token refresh test: simulated 401 triggers refresh flow and retries the request.
+  - [x] Credential type detection tests: Claude OAuth tokens vs API keys correctly identified.
+  - [x] Codex auth.json parsing tests: ChatGPT mode correctly extracts access_token and account_id.
 
-**M9. Automatic Credential Selection & Rotation**
+**M9. Automatic Credential Selection & Rotation** _(Status: Complete – Feb 16, 2026)_
 
 When a user has multiple accounts for the same agent (e.g., two Claude Max subscriptions, or work + personal Codex), the system should automatically select which credentials to use and, optionally, rotate between them mid-session. This milestone introduces three complementary strategies operating at different layers.
 
@@ -238,17 +246,27 @@ When a user has multiple accounts for the same agent (e.g., two Claude Max subsc
   - Add `AccountRegistry::active_accounts_for_agent()` convenience method that filters by `AccountStatus::Active` (if not already available).
   - Document strategy interactions: round-robin or highest-limit selects the _primary_ credential at session start; proxy-auto-switch provides _failover_ if the primary hits limits mid-session.
 
+- **Completed:**
+  - [x] Round-robin selector in `ah-cli` credential_selection module cycling through active accounts
+  - [x] Persistent rotation index stored in accounts.toml metadata
+  - [x] Highest-limit selector querying cached usage/limit data per account
+  - [x] Tie-breaking by least-recently-used when quotas are equal
+  - [x] Fallback to round-robin when no limit data available
+  - [x] `prepare-session` accepting multiple credential sets per provider (alternate_credentials)
+  - [x] Proxy credential switching on 401/403/429 errors with structured logging
+  - [x] Error classification: credential errors vs transient vs permanent
+  - [x] Config options: `selection-strategy` and `proxy-auto-switch`
 - **Verification:**
-  - [ ] Unit tests for round-robin selection: cycles through N accounts in order, wraps around, skips inactive accounts.
-  - [ ] Unit tests for round-robin persistence: rotation index survives process restart.
-  - [ ] Unit tests for highest-limit selection: picks account with most remaining quota, falls back to round-robin when no limit data available.
-  - [ ] Unit tests for tie-breaking in highest-limit: equal quotas resolved by least-recently-used.
-  - [ ] Unit tests for `prepare-session` accepting multiple credential sets per provider.
-  - [ ] Integration test for proxy credential switching: mock upstream returns 401 for first credential, proxy retries with second credential and succeeds.
-  - [ ] Integration test for proxy 429 handling: mock upstream returns 429 with rate-limit headers, proxy switches to next credential.
-  - [ ] Integration test for all-credentials-exhausted: proxy returns clear error when no accounts remain.
-  - [ ] Config parsing tests for `selection-strategy` and `proxy-auto-switch` options.
-  - [ ] End-to-end test: `ah agent start` with round-robin selects different accounts on consecutive invocations.
+  - [x] Unit tests for round-robin selection: cycles through N accounts in order, wraps around, skips inactive accounts.
+  - [x] Unit tests for round-robin persistence: rotation index survives process restart.
+  - [x] Unit tests for highest-limit selection: picks account with most remaining quota, falls back to round-robin when no limit data available.
+  - [x] Unit tests for tie-breaking in highest-limit: equal quotas resolved by least-recently-used.
+  - [x] Unit tests for `prepare-session` accepting multiple credential sets per provider.
+  - [x] Integration test for proxy credential switching: mock upstream returns 401 for first credential, proxy retries with second credential and succeeds.
+  - [x] Integration test for proxy 429 handling: mock upstream returns 429 with rate-limit headers, proxy switches to next credential.
+  - [x] Integration test for all-credentials-exhausted: proxy returns clear error when no accounts remain.
+  - [x] Config parsing tests for `selection-strategy` and `proxy-auto-switch` options.
+  - [x] End-to-end test: `ah agent start` with round-robin selects different accounts on consecutive invocations.
 
 ### Cross-Spec Dependencies
 
@@ -260,7 +278,7 @@ When a user has multiple accounts for the same agent (e.g., two Claude Max subsc
 
 ### Implementation Summary
 
-All core milestones (M1-M6) are now complete. The credentials management system provides:
+All milestones (M1-M6, M8-M9) are now complete. The credentials management system provides:
 
 - **Secure multi-account storage** with hierarchical layout and owner-only permissions
 - **AES-256-GCM encryption** with Argon2id KDF and passphrase caching
@@ -269,8 +287,25 @@ All core milestones (M1-M6) are now complete. The credentials management system 
 - **Account resolution engine** for `ah agent start` with priority-based selection
 - **Health monitoring** with auto-verification, backoff, and telemetry persistence
 - **Log redaction** ensuring no secrets appear in structured logs
+- **Subscription credential proxying** (M8) for Claude OAuth and Codex ChatGPT subscriptions via llm-api-proxy
+- **Automatic credential selection** (M9) with round-robin, highest-limit, and on-the-fly proxy switching strategies
+
+**M8 Subscription Proxying features:**
+
+- OAuth subscription mode (`auth_mode: oauth_subscription`) for Anthropic and OpenAI
+- Tool name transformation (PascalCase + `_tool` suffix) for Claude Code compatibility
+- User-Agent spoofing and beta header injection
+- ChatGPT backend endpoint routing (`chatgpt.com/backend-api/codex/responses`)
+
+**M9 Credential Selection features:**
+
+- Round-robin selection cycling through active accounts per agent type
+- Highest-limit selection choosing accounts with most remaining quota
+- Proxy-level credential switching on 401/403/429 errors
+- Persistent rotation state and configurable strategies
 
 **Future enhancements** (not blocking current release):
 
 - TUI dropdown integration for account selection in launch options
 - WebUI periodic verification timer integration
+- OAuth token refresh automation for long-running sessions
