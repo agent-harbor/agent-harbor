@@ -1,5 +1,7 @@
 # TUI Profiling Guide
 
+<!-- cspell:words samply -->
+
 This guide documents the profiling and benchmarking infrastructure for the
 Agent Harbor TUI rendering path. Use these tools to measure CPU, memory,
 allocation counts, and rendering responsiveness before and after optimization
@@ -10,13 +12,35 @@ For the research that motivated this infrastructure, see
 
 ## Quick Reference
 
-| Command | What it does | Output |
-|---------|-------------|--------|
-| `just bench-tui` | Criterion benchmarks (render timing) | `target/criterion/` HTML reports |
-| `just profile-tui-heap` | DHAT heap profiling (100 frames) | `dhat-heap.json` |
-| `just profile-tui-alloc` | Per-frame allocation counter | stdout table |
-| `just flamegraph-tui` | CPU flamegraph via `perf` | `target/flamegraph-tui.svg` |
-| `python3 crates/ah-tui/scripts/live_profile_proc.py <PID>` | Live /proc sampling | TSV file + summary |
+| Command                                                    | What it does                         | Output                                             |
+| ---------------------------------------------------------- | ------------------------------------ | -------------------------------------------------- |
+| `just bench-tui`                                           | Criterion benchmarks (render timing) | `target/criterion/` HTML reports                   |
+| `just bench-tui-macro-latency`                             | Repeated tmux macro suite            | `.checkpoint/logs/tmux-macro-latency/*/suite.json` |
+| `just bench-tui-macro-latency-competitors`                 | Fixed 3-tool macro suite             | `.checkpoint/logs/tmux-macro-latency/*/suite.json` |
+| `just bench-tui-macro-latency-regression`                  | DS-147 regression gate (AH preset)   | suite summary + baseline check result              |
+| `just profile-tui-heap`                                    | DHAT heap profiling (100 frames)     | `dhat-heap.json`                                   |
+| `just profile-tui-alloc`                                   | Per-frame allocation counter         | stdout table                                       |
+| `just flamegraph-tui`                                      | CPU flamegraph via `perf`            | `target/flamegraph-tui.svg`                        |
+| `python3 crates/ah-tui/scripts/live_profile_proc.py <PID>` | Live /proc sampling                  | TSV file + summary                                 |
+
+## 0. Macro Latency Suite (`just bench-tui-macro-latency*`)
+
+Use this for end-to-end responsiveness in tmux (keypress->visible and idle-resume).
+
+```bash
+# Full 3-tool suite (Agent Harbor + Codex CLI + Claude Code), idle fixed to 5 minutes.
+just bench-tui-macro-latency-competitors --runs 5 --samples 50
+
+# Agent Harbor only, fail if thresholds in baseline file are exceeded.
+just bench-tui-macro-latency-regression --runs 5 --samples 50
+
+# Refresh baseline thresholds from the current suite medians.
+just bench-tui-macro-latency-regression --runs 5 --samples 50 --write-baseline
+```
+
+Baseline file:
+
+- `crates/ah-tui/scripts/baselines/tmux_macro_latency_baseline.json`
 
 ## 1. Criterion Benchmarks (`just bench-tui`)
 
@@ -56,6 +80,7 @@ Criterion produces HTML reports in `target/criterion/`. Open
 violin plots and regression analysis.
 
 Key things to check:
+
 - **Mean and median** should be close (no outlier skew).
 - **Comparison** against the baseline — Criterion auto-detects regressions
   between runs.
@@ -92,6 +117,7 @@ just profile-tui-heap
 Open `dhat-heap.json` at <https://nnethercote.github.io/dh_view/dh_view.html>.
 
 Key views:
+
 - **Total (bytes)** — sort by this to find the largest allocators.
 - **Total (blocks)** — sort to find the most frequent allocators.
 - **Max simultaneous** — peak live heap at any point.
@@ -185,6 +211,7 @@ samply record target/profiling/render_benchmarks --bench
 ### What It Measures
 
 Samples a running TUI dashboard process via `/proc/<PID>/` to capture:
+
 - RSS over time (memory growth during interaction bursts)
 - CPU ticks per second (identifies CPU spikes)
 - Thread CPU distribution (confirms main thread dominance)
@@ -210,6 +237,7 @@ python3 crates/ah-tui/scripts/live_profile_proc.py <PID> --output my_profile.tsv
 ### Interaction Burst Test
 
 While the sampling script runs:
+
 1. Switch to the dashboard tmux window.
 2. Rapidly scroll through task cards (10+ scroll events).
 3. Type a task description (20+ keystrokes).
@@ -217,6 +245,7 @@ While the sampling script runs:
 5. Return to idle.
 
 Check the TSV output for:
+
 - **RSS spike** during interaction (expected) and whether it returns to baseline
   (if not: memory leak).
 - **CPU tick delta** spike during burst (expected).
@@ -237,6 +266,7 @@ sleep 5 && kill %1
 ```
 
 Look for:
+
 - **write()** frequency → terminal output rate per second
 - **futex()** calls → mutex contention (flagged in research doc for
   `process_pending_task_events`)
@@ -247,14 +277,14 @@ Look for:
 The research document identified 10 optimization opportunities. Here's how
 each profiling tool validates them:
 
-| # | Optimization | Validated by |
-|---|-------------|-------------|
-| 1 | Event batching | `bench-tui` event_to_render, strace write() frequency |
-| 2 | Async autocomplete | Live `/proc` CPU during autocomplete interaction |
-| 3 | Single-pass task events | `profile-tui-heap` mutex lock stacks, strace futex() |
-| 4 | Footer caching | `bench-tui` full_render with/without footer changes |
-| 5 | Hero card format-once | `profile-tui-alloc` allocation delta analysis |
-| 6 | String allocation reduction | `profile-tui-heap` + `profile-tui-alloc` totals |
-| 7 | Double geometry calculation | `flamegraph-tui` layout function stack depth |
-| 8 | Dead `update_active_task_activities()` | Live `/proc` CPU on idle dashboard |
-| 9 | Background loading per-tick | `bench-tui` multi_frame_diff idle cost |
+| #   | Optimization                           | Validated by                                          |
+| --- | -------------------------------------- | ----------------------------------------------------- |
+| 1   | Event batching                         | `bench-tui` event_to_render, strace write() frequency |
+| 2   | Async autocomplete                     | Live `/proc` CPU during autocomplete interaction      |
+| 3   | Single-pass task events                | `profile-tui-heap` mutex lock stacks, strace futex()  |
+| 4   | Footer caching                         | `bench-tui` full_render with/without footer changes   |
+| 5   | Hero card format-once                  | `profile-tui-alloc` allocation delta analysis         |
+| 6   | String allocation reduction            | `profile-tui-heap` + `profile-tui-alloc` totals       |
+| 7   | Double geometry calculation            | `flamegraph-tui` layout function stack depth          |
+| 8   | Dead `update_active_task_activities()` | Live `/proc` CPU on idle dashboard                    |
+| 9   | Background loading per-tick            | `bench-tui` multi_frame_diff idle cost                |

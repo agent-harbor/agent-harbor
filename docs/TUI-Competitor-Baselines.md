@@ -72,6 +72,25 @@ Implementation guidance:
 - Detect the first visible update by polling `tmux capture-pane` and comparing content.
 - Measure wall-clock time from key injection to first observed pane diff.
 
+Scripts:
+
+```bash
+# One-off per-tool run (prints markdown rows + writes per-tool artifacts).
+python3 crates/ah-tui/scripts/tmux_latency_harness.py --pane 160x40 --action-keys a --samples 50 --idle-minutes 5
+
+# Canonical repeated suite for cross-tool comparisons (recommended):
+just bench-tui-macro-latency-competitors --runs 5 --samples 50
+
+# Agent Harbor regression check against the DS-147 baseline file:
+just bench-tui-macro-latency-regression --runs 5 --samples 50
+
+# Refresh the baseline file from a clean suite run:
+just bench-tui-macro-latency-regression --runs 5 --samples 50 --write-baseline
+```
+
+Canonical suite artifacts are written under `.checkpoint/logs/tmux-macro-latency/<date>-<ts>-<pid>/`,
+with aggregate metrics in `suite.json`.
+
 Note: `bench-tui -- event_to_render` is a good internal proxy, but does not include tmux
 or terminal IO. Use it for internal regressions; do not use it for cross-tool comparisons.
 
@@ -136,19 +155,19 @@ Harbor row from the same run setup**, not deltas vs `bench-tui`.
 
 ### Keypress -> Visible Update Latency (tmux capture-pane)
 
-| Date | Tool         | Version      | Pane (WxH) | Action | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Notes |
-| ---- | ------------ | ------------ | ---------- | ------ | ------: | -------: | -------: | -------: | ----- |
-|      | Agent Harbor | git:<commit> |            |        |         |          |          |          |       |
-|      | Codex CLI    |              |            |        |         |          |          |          |       |
-|      | Claude Code  |              |            |        |         |          |          |          |       |
+| Date       | Tool         | Version                     | Pane (WxH) | Action | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Notes                                                          |
+| ---------- | ------------ | --------------------------- | ---------- | ------ | ------: | -------: | -------: | -------: | -------------------------------------------------------------- |
+| 2026-02-14 | Agent Harbor | git:62699bcd4               | 160x40     | a      |      50 |    14.99 |    19.05 |    20.11 | isolated AH_HOME/AH_SOCKET_DIR + TMUX_TEST_SOCKET; idle=5.0min |
+| 2026-02-14 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah | 160x40     | a      |      50 |    26.40 |    30.96 |    31.94 | idle=5.0min                                                    |
+| 2026-02-14 | Claude Code  | 2.1.15 (Claude Code)        | 160x40     | a      |      50 |    14.41 |    18.62 |    19.01 | idle=5.0min                                                    |
 
 ### Idle-Resume Latency (DS-147 class)
 
-| Date | Tool         | Version      | Pane (WxH) | Idle (min) | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Notes |
-| ---- | ------------ | ------------ | ---------- | ---------: | ------: | -------: | -------: | -------: | ----- |
-|      | Agent Harbor | git:<commit> |            |            |         |          |          |          |       |
-|      | Codex CLI    |              |            |            |         |          |          |          |       |
-|      | Claude Code  |              |            |            |         |          |          |          |       |
+| Date       | Tool         | Version                     | Pane (WxH) | Idle (min) | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Notes                                                          |
+| ---------- | ------------ | --------------------------- | ---------- | ---------: | ------: | -------: | -------: | -------: | -------------------------------------------------------------- |
+| 2026-02-14 | Agent Harbor | git:62699bcd4               | 160x40     |          5 |       1 |    16.25 |    16.25 |    16.25 | isolated AH_HOME/AH_SOCKET_DIR + TMUX_TEST_SOCKET; idle=5.0min |
+| 2026-02-14 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah | 160x40     |          5 |       1 |    29.37 |    29.37 |    29.37 | idle=5.0min                                                    |
+| 2026-02-14 | Claude Code  | 2.1.15 (Claude Code)        | 160x40     |          5 |       1 | 30000.00 | 30000.00 | 30000.00 | idle=5.0min; timed out (30s cap)                               |
 
 ### Process Metrics (/proc sampler)
 
@@ -164,4 +183,4 @@ Harbor row from the same run setup**, not deltas vs `bench-tui`.
 As of 2026-02-14, this branch has locked micro baselines in `docs/TUI-Profiling-Results.md`
 (latest: git:`ad7b271b8`).
 Initial process-level macro baselines (CPU/RSS) have been recorded above; the keypress->visible
-and idle-resume latency tables are still pending.
+and idle-resume latency tables are now recorded (notable: Claude Code idle-resume hit the 30s cap).
