@@ -1176,10 +1176,15 @@ controlling TTY is available for tmux.",
         // because `run-shell` spawns a shell whose inner `tmux` invocations are
         // new client connections without implicit session/client context. Without
         // `-c`, `switch-client` silently fails.
+        //
+        // Important: `bind-key` eagerly expands tmux formats in command strings.
+        // We must escape `#` as `##` so formats survive bind installation and are
+        // evaluated at keypress time instead of being frozen to install-time values.
         // See: b43f7624 — fix(tui): use explicit client in switch-client
         let socket = ah_mux::tmux::resolve_tmux_socket();
-        let shell_cmd =
+        let shell_cmd_raw =
             ah_tui::view_model::session_viewer_model::build_dashboard_switch_command(&socket);
+        let shell_cmd = Self::escape_tmux_formats_for_binding(&shell_cmd_raw);
         let status = ah_mux::tmux::tmux_command()
             .args(["bind-key", "-n", "F1", "run-shell", &shell_cmd])
             .status()
@@ -1188,7 +1193,44 @@ controlling TTY is available for tmux.",
             anyhow::bail!("tmux bind-key failed for dashboard shortcut");
         }
 
+        // ESC fallback for dead panes:
+        // - If the current pane is dead (`remain-on-exit on`), switch the client
+        //   back to the dashboard window so users don't get stuck on the frozen pane.
+        // - Otherwise forward a literal ESC to the active pane, preserving in-pane
+        //   ESC behavior (interrupt/search dismissal/etc.).
+        //
+        // This complements the recorder's in-process ESC handling. Dead panes have no
+        // process to consume keyboard input, so tmux must handle this case at root-table level.
+        let esc_shell_cmd_raw = format!(
+            r#"pane="$(tmux -L {socket} display-message -p '#{{pane_id}}' 2>/dev/null)"; dead="$(tmux -L {socket} display-message -p '#{{pane_dead}}' 2>/dev/null)"; if [ "$dead" = "1" ]; then {switch_cmd}; else if [ -n "$pane" ]; then tmux -L {socket} send-keys -t "$pane" Escape 2>/dev/null; else tmux -L {socket} send-keys Escape 2>/dev/null; fi; fi"#,
+            socket = socket,
+            switch_cmd = shell_cmd_raw,
+        );
+        // Never surface noisy "returned 1" messages from this fallback binding.
+        let esc_shell_cmd = format!(
+            "{}; true",
+            Self::escape_tmux_formats_for_binding(&esc_shell_cmd_raw)
+        );
+        let status = ah_mux::tmux::tmux_command()
+            .args([
+                "bind-key",
+                "-T",
+                "root",
+                "Escape",
+                "run-shell",
+                &esc_shell_cmd,
+            ])
+            .status()
+            .context("Failed to bind tmux Escape dead-pane fallback")?;
+        if !status.success() {
+            anyhow::bail!("tmux bind-key failed for Escape dead-pane fallback");
+        }
+
         Ok(())
+    }
+
+    fn escape_tmux_formats_for_binding(cmd: &str) -> String {
+        cmd.replace('#', "##")
     }
 
     fn install_tmux_truecolor_support(_session_name: &str) -> Result<()> {
@@ -2021,6 +2063,10 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             "expected F1 run-shell binding to be installed (log: {log_hint})"
         );
         assert!(
+            tmux_log.contains("bind-key -T root Escape run-shell"),
+            "expected Escape dead-pane fallback binding to be installed (log: {log_hint})"
+        );
+        assert!(
             tmux_log.contains("show-options -v @ah_dashboard_window"),
             "expected session option lookup in F1 binding (log: {log_hint})"
         );
@@ -2029,7 +2075,7 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             "expected global option fallback in F1 binding (log: {log_hint})"
         );
         assert!(
-            tmux_log.contains("list-windows -a -F '#S:#I:#W'"),
+            tmux_log.contains("list-windows -a -F '##S:##I:##W'"),
             "expected F1 binding fallback to dashboard window-name scan (log: {log_hint})"
         );
         assert!(
@@ -2052,6 +2098,18 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         assert!(
             tmux_log.contains("switch-client -c \"$client\" -t \"$target\""),
             "expected F1 binding to switch-client with explicit -c client (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("display-message -p '##{pane_dead}'"),
+            "expected Escape binding to check pane_dead before switching (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("send-keys -t \"$pane\" Escape"),
+            "expected Escape binding to forward ESC to live panes (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("; true"),
+            "expected Escape fallback binding to always return success (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);

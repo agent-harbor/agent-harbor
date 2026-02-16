@@ -80,10 +80,12 @@ const AGENT_PTY_PASSTHROUGH_OPERATIONS: &[KeyboardOperation] = &[
 /// `-L <socket>` because bare `tmux` connects to the default server, not the
 /// Agent Harbor server.
 ///
-/// The `switch-client` call explicitly specifies the client via `-c` using
-/// the first client listed by `list-clients`. Without `-c`, tmux requires
-/// implicit client context (e.g. from `run-shell` or `$TMUX` env), which
-/// is unreliable when called from a child process of the pane.
+/// The `switch-client` call explicitly specifies the client via `-c`.
+/// It first attempts to resolve the exact current client by matching the
+/// current process TTY (`tty`) against `list-clients`; if that fails,
+/// it falls back to the first listed client. Without `-c`, tmux requires
+/// implicit client context (e.g. from `run-shell`), which is unreliable when
+/// called from a child process of the pane.
 ///
 /// This is a no-op when not running inside tmux (`$TMUX` not set).
 pub fn switch_to_dashboard_window() {
@@ -101,6 +103,24 @@ pub fn switch_to_dashboard_window() {
         .spawn();
 }
 
+/// Synchronous variant of [`switch_to_dashboard_window`].
+///
+/// Use this before terminating the current pane process (e.g. ESC-exit from
+/// an agent viewer) so the tmux client switch completes before pane teardown.
+pub fn switch_to_dashboard_window_sync() {
+    if std::env::var_os("TMUX").is_none() {
+        return;
+    }
+    let socket = ah_mux::tmux::resolve_tmux_socket();
+    let cmd = build_dashboard_switch_command(&socket);
+    let _ = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&cmd)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// Build the shell command string that resolves the dashboard target and
 /// switches the tmux client to it.
 ///
@@ -115,12 +135,13 @@ pub fn build_dashboard_switch_command(socket: &str) -> String {
     //    and the current dashboard now runs in "agent-harbor"). Without `-t`,
     //    `show-options -v` reads from the current session — which may not be the
     //    dashboard's session — and would pick up the stale value.
-    // 2. Discover the current client explicitly via `list-clients` — bare
-    //    `switch-client` (without `-c`) requires implicit context that only
-    //    `run-shell` or direct tmux commands have. A spawned child process
-    //    of a pane does not inherit that context reliably.
+    // 2. Discover the current client explicitly. Prefer the client currently
+    //    viewing this pane by matching `tty` to `#{pane_tty}`; fallback to
+    //    first client if needed.
+    //    Bare `switch-client` (without `-c`) requires implicit context that a
+    //    pane child process does not reliably inherit.
     // 3. Switch the discovered client to the dashboard target.
-    r#"target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; if [ -n "$target" ]; then client="$(tmux -L AHSOCK list-clients -F '#{client_name}' 2>/dev/null | head -1)"; if [ -n "$client" ]; then tmux -L AHSOCK switch-client -c "$client" -t "$target" 2>/dev/null; else tmux -L AHSOCK switch-client -t "$target" 2>/dev/null; fi; fi"#
+    r#"target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; if [ -n "$target" ]; then pane_tty="$(tty 2>/dev/null || true)"; client=""; if [ -n "$pane_tty" ]; then client="$(tmux -L AHSOCK list-clients -F '#{pane_tty}:#{client_name}' 2>/dev/null | awk -F: -v pane_tty="$pane_tty" '$1==pane_tty{print $2; exit}')"; fi; if [ -z "$client" ]; then client="$(tmux -L AHSOCK list-clients -F '#{client_name}' 2>/dev/null | head -1)"; fi; if [ -n "$client" ]; then tmux -L AHSOCK switch-client -c "$client" -t "$target" 2>/dev/null; else tmux -L AHSOCK switch-client -t "$target" 2>/dev/null; fi; fi"#
         .replace("AHSOCK", socket)
 }
 
@@ -1661,6 +1682,18 @@ mod tests {
         assert!(
             cmd.contains("list-clients"),
             "command must use list-clients for explicit client discovery: {cmd}"
+        );
+        assert!(
+            cmd.contains("#{pane_tty}:#{client_name}"),
+            "command must attempt pane-tty to client matching before fallback: {cmd}"
+        );
+        assert!(
+            cmd.contains("tty 2>/dev/null"),
+            "command must derive pane tty from process context: {cmd}"
+        );
+        assert!(
+            cmd.contains("$1==pane_tty"),
+            "command must match list-clients pane_tty to current tty: {cmd}"
         );
         assert!(
             cmd.contains("switch-client -c"),
