@@ -233,6 +233,37 @@ pub struct AgentStartArgs {
     pub nodejs_interpreter: String,
 }
 
+/// AH-internal env vars that must not leak to agent-spawned child processes.
+///
+/// The values have already been captured in CLI arg fields (`task_manager_socket`,
+/// `session_id`). Leaving them in the environment causes interference when agents
+/// run test suites or other tools that spawn `ah` binaries — those children read the
+/// env fallback, connect to the REAL dashboard's task manager socket, and their eventual
+/// exit/watchdog triggers corrupt the real agent's recorder socket connection.
+///
+/// See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
+/// See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to test children.
+const INTERNAL_ENV_VARS: &[&str] = &[
+    "AH_TASK_MANAGER_SOCKET",
+    "AH_SESSION_ID",
+    // AH_TMUX_SOCKET is set by the dashboard launcher to direct tmux operations to
+    // the correct named socket. If leaked to agent children (e.g. `just test-rust`),
+    // test code calling `best_effort_kill_all_ah_tmux_sessions()` or
+    // `take_exit_request()` would kill live agent panes on the production socket.
+    "AH_TMUX_SOCKET",
+];
+
+/// Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
+///
+/// Called early in [`AgentStartCommand::run`] after argument validation to prevent
+/// grandchild processes from connecting to the dashboard's task manager socket.
+#[allow(unused_unsafe)] // remove_var is unsafe in Rust 2024
+fn scrub_internal_env_vars() {
+    for var in INTERNAL_ENV_VARS {
+        std::env::remove_var(var);
+    }
+}
+
 /// Parse boolean values from command line (true/false, yes/no, 1/0, y/n)
 fn parse_bool(s: &str) -> Result<bool, String> {
     match s.to_lowercase().as_str() {
@@ -410,21 +441,7 @@ impl AgentStartArgs {
         // Validate command-line arguments
         self.validate_args()?;
 
-        // Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
-        // The values have already been captured in CLI arg fields (self.task_manager_socket,
-        // self.session_id). Leaving them in the environment causes interference when agents
-        // run test suites or other tools that spawn `ah` binaries — those children read the
-        // env fallback, connect to the REAL dashboard's task manager socket, and their eventual
-        // exit/watchdog triggers corrupt the real agent's recorder socket connection.
-        // See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
-        std::env::remove_var("AH_TASK_MANAGER_SOCKET");
-        std::env::remove_var("AH_SESSION_ID");
-        // AH_TMUX_SOCKET is set by the dashboard launcher to direct tmux operations to
-        // the correct named socket. If leaked to agent children (e.g. `just test-rust`),
-        // test code calling `best_effort_kill_all_ah_tmux_sessions()` or
-        // `take_exit_request()` would kill live agent panes on the production socket.
-        // See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to test children.
-        std::env::remove_var("AH_TMUX_SOCKET");
+        scrub_internal_env_vars();
 
         // Get the agent executor from the abstraction layer
         let agent: Box<dyn AgentExecutor> = match agent_software {
@@ -2558,17 +2575,17 @@ mod tests {
     /// leak to agent-spawned child processes.
     ///
     /// The cleanup code runs early in `run()` right after argument validation.
-    /// This test verifies that `AH_TASK_MANAGER_SOCKET`, `AH_SESSION_ID`, and
-    /// `AH_TMUX_SOCKET` are all removed from the environment when present.
+    /// This test verifies that `scrub_internal_env_vars()` actually removes
+    /// `AH_TASK_MANAGER_SOCKET`, `AH_SESSION_ID`, and `AH_TMUX_SOCKET` from
+    /// the environment, and that `INTERNAL_ENV_VARS` covers all three.
     #[test]
     fn agent_start_removes_internal_env_vars() {
-        // Set the env vars that should be cleaned up.
-        // Use unique values so we can distinguish from any pre-existing vars.
+        let _log = std::fs::File::create("/tmp/ah-test-agent-start-removes-env-vars.log").unwrap();
+
         let sentinel = "ds159-test-sentinel";
-        let vars = ["AH_TASK_MANAGER_SOCKET", "AH_SESSION_ID", "AH_TMUX_SOCKET"];
 
         // Save originals, set sentinels.
-        let originals: Vec<Option<String>> = vars
+        let originals: Vec<Option<String>> = INTERNAL_ENV_VARS
             .iter()
             .map(|v| {
                 let orig = std::env::var(v).ok();
@@ -2577,21 +2594,28 @@ mod tests {
             })
             .collect();
 
-        // Simulate the cleanup that run() performs (lines ~420-427).
-        std::env::remove_var("AH_TASK_MANAGER_SOCKET");
-        std::env::remove_var("AH_SESSION_ID");
-        std::env::remove_var("AH_TMUX_SOCKET");
+        // Call the PRODUCTION cleanup function (not a reimplementation).
+        scrub_internal_env_vars();
 
-        // Verify all three are removed.
-        for var in &vars {
+        // Verify all vars from INTERNAL_ENV_VARS are removed.
+        for var in INTERNAL_ENV_VARS {
             assert!(
                 std::env::var(var).is_err(),
-                "{var} must be removed from the environment after cleanup"
+                "{var} must be removed from the environment after scrub_internal_env_vars()"
+            );
+        }
+
+        // Also verify the constant covers the three specific vars from DS-159/DS-162.
+        let expected = ["AH_TASK_MANAGER_SOCKET", "AH_SESSION_ID", "AH_TMUX_SOCKET"];
+        for var in &expected {
+            assert!(
+                INTERNAL_ENV_VARS.contains(var),
+                "INTERNAL_ENV_VARS must include {var}"
             );
         }
 
         // Restore originals.
-        for (var, orig) in vars.iter().zip(originals.iter()) {
+        for (var, orig) in INTERNAL_ENV_VARS.iter().zip(originals.iter()) {
             if let Some(v) = orig {
                 std::env::set_var(var, v);
             }
