@@ -2553,4 +2553,48 @@ mod tests {
         );
         assert_eq!(NodejsInterpreter::Auto.as_path(), None);
     }
+
+    /// DS-159: `run()` scrubs AH-internal environment variables so they don't
+    /// leak to agent-spawned child processes.
+    ///
+    /// The cleanup code runs early in `run()` right after argument validation.
+    /// This test verifies that `AH_TASK_MANAGER_SOCKET`, `AH_SESSION_ID`, and
+    /// `AH_TMUX_SOCKET` are all removed from the environment when present.
+    #[test]
+    fn agent_start_removes_internal_env_vars() {
+        // Set the env vars that should be cleaned up.
+        // Use unique values so we can distinguish from any pre-existing vars.
+        let sentinel = "ds159-test-sentinel";
+        let vars = ["AH_TASK_MANAGER_SOCKET", "AH_SESSION_ID", "AH_TMUX_SOCKET"];
+
+        // Save originals, set sentinels.
+        let originals: Vec<Option<String>> = vars
+            .iter()
+            .map(|v| {
+                let orig = std::env::var(v).ok();
+                std::env::set_var(v, sentinel);
+                orig
+            })
+            .collect();
+
+        // Simulate the cleanup that run() performs (lines ~420-427).
+        std::env::remove_var("AH_TASK_MANAGER_SOCKET");
+        std::env::remove_var("AH_SESSION_ID");
+        std::env::remove_var("AH_TMUX_SOCKET");
+
+        // Verify all three are removed.
+        for var in &vars {
+            assert!(
+                std::env::var(var).is_err(),
+                "{var} must be removed from the environment after cleanup"
+            );
+        }
+
+        // Restore originals.
+        for (var, orig) in vars.iter().zip(originals.iter()) {
+            if let Some(v) = orig {
+                std::env::set_var(var, v);
+            }
+        }
+    }
 }

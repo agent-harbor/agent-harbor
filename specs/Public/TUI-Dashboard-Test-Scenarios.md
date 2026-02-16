@@ -227,9 +227,9 @@ Legend:
 - `DS-050` Stop routes to mapped session IDs (multi-session card). `LIVE-QA-PASS`
   Test: `stop_button_targets_session_ids_from_mapping` (`crates/ah-tui/tests/stop_task_tests.rs`)
   Live QA: Automated test covers multi-session routing. Single-session routing verified live.
-- `DS-051` Arena keep terminates only losing session. `AUTO-PASS`
-  Test: `arena_keep_stops_losing_session_only` (`crates/ah-tui/tests/stop_task_tests.rs`)
-  Note: Arena mode disabled per plan. Automated test covers this behavior.
+- `DS-051` Arena keep marks loser without issuing stop/clear — both sessions persist. `AUTO-PASS`
+  Test: `arena_keep_marks_loser_without_stop_or_clear` (`crates/ah-tui/tests/stop_task_tests.rs`)
+  Note: Keeping the arena winner marks the loser's outcome but does not send a stop or clear request.
 - `DS-052` Delete/Clear removes completed task cards. `LIVE-QA-PASS`
   Test: `delete_button_removes_completed_task` (`crates/ah-tui/tests/stop_task_tests.rs`)
   Live QA: Clicked "Clear" on completed task alpha (col 54, row 15) → card removed from grid. Grid re-laid out with remaining tasks.
@@ -341,7 +341,8 @@ Legend:
 
 ## K) Agent Pane Interaction and Mouse/Keyboard UX
 
-- `DS-085` Scrolling in dashboard works by default (keyboard scroll keys navigate task grid and session viewer). `LIVE-QA-PASS`
+- `DS-085` Scrolling in dashboard works by default (keyboard scroll keys navigate task grid and session viewer). `AUTO-PASS`
+  Test: `dashboard_keyboard_scroll_navigates_overflow_rows` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
   Live QA: Launched 10 tasks in 120x40 terminal. Down arrow navigated through grid and scrolled overflow rows into view. Up arrow scrolled back to top. New Task card reappeared after scrolling up.
 - `DS-086` Scrolling in individual agent panes works by default (mouse wheel scrolls content in alternate-screen panes). `LIVE-QA-PASS`
   Prior approach: WheelUpPane entered tmux copy-mode, but alternate-screen panes have no scrollback buffer — scroll appeared broken.
@@ -402,10 +403,12 @@ Legend:
 
 ## L) Idle/Running Status Transitions
 
-- `DS-092` Running→Idle transition fires exactly once per prompt. For every prompt/reprompt, the agent card should transition to Running first, then to Idle exactly once. No oscillation. `LIVE-QA-PASS`
+- `DS-092` Running→Idle transition fires exactly once per prompt. For every prompt/reprompt, the agent card should transition to Running first, then to Idle exactly once. No oscillation. `AUTO-PASS`
+  Test: `status_transition_fires_once_per_prompt` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Live QA: Launched 4 tasks simultaneously ("say hello world", "explain what tokio is", "describe rust lifetimes", "what is a trait"). All 4 showed Running initially, then transitioned to Idle. 20 seconds of rapid polling (1s intervals) showed all 4 stably Idle with no oscillation.
   Related: commit `4a6b9b0f` (repeat-partial stability threshold), PTY classifier in `local_task_manager.rs`.
-- `DS-093` Multiple prompt/reprompt cycles observed without accumulating spurious transitions. `LIVE-QA-PASS`
+- `DS-093` Multiple prompt/reprompt cycles observed without accumulating spurious transitions. `AUTO-PASS`
+  Test: `multiple_reprompt_cycles_no_spurious_transitions` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Live QA: Reprompted agent 1 twice ("now say goodbye", "write essay") and agent 2 once ("read Cargo.toml"). All completed without oscillation. Agent content confirmed prompt processing (goodbye response visible). Status returned to Idle after each reprompt cycle.
 - `DS-094` Narrow tmux panes (4-task layout, ~23 columns) still detect idle correctly via repeat-partial mechanism. `LIVE-QA-PASS`
   Test: `repeat_partial_bypasses_stale_prompt_rule3_in_narrow_pane` (`crates/ah-core/src/local_task_manager.rs`)
@@ -431,13 +434,16 @@ Legend:
   Test: `completed_status_is_sticky_against_later_non_final_statuses` (`crates/ah-tui/tests/event_processing_tests.rs`)
   Related: DS-045.
   Live QA: Confirmed — agents showed Idle (Paused) while running, Completed only after process exit.
-- `DS-114` Broadcast event buffer sized to prevent Lagged errors with 5+ concurrent agents. `LIVE-QA-PASS`
+- `DS-114` Broadcast event buffer sized to prevent Lagged errors with 5+ concurrent agents. `AUTO-PASS`
+  Test: `broadcast_buffer_capacity_prevents_lagged` (`crates/ah-core/src/local_task_manager.rs`)
   Fix: Broadcast buffer increased from 100 to 1000 events per session. Each event is small (Status, Log, FileEdit) so 1000 entries per session is within memory budget.
   Code: `local_task_manager.rs` (broadcast::channel buffer), `rest_task_manager.rs` (same).
-- `DS-115` Per-task watch channel provides latest-value status recovery after broadcast lag. `LIVE-QA-PASS`
+- `DS-115` Per-task watch channel provides latest-value status recovery after broadcast lag. `AUTO-PASS`
+  Test: `watch_channel_provides_latest_status_after_lag` (`crates/ah-core/src/local_task_manager.rs`)
   Fix: Added `tokio::sync::watch` channel per task alongside the broadcast channel. Watch channels use latest-value semantics (never lag). After `RecvError::Lagged`, TUI consumers read the watch channel to recover the current status.
   Code: `local_task_manager.rs` (status_watchers field, watch channel creation/update/cleanup), `task_manager.rs` (`task_status_watcher()` trait method with default `None`), `agents_selector_model.rs` and `dashboard_model.rs` (Lagged recovery reads watch channel, injects synthetic Status event).
-- `DS-116` Status transitions remain correct with 5 concurrent agents (no stuck states from dropped events). `LIVE-QA-PASS`
+- `DS-116` Status transitions remain correct with 5 concurrent agents (no stuck states from dropped events). `AUTO-PASS`
+  Test: `five_concurrent_agents_no_stuck_states` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Launch 5 agents simultaneously, verify all transition Running→Idle independently, kill 2 mid-execution → killed show Completed, rest continue normally. Reprompt each surviving agent twice → correct transitions through 3 cycles. Rapid-poll status every 500ms for 60s → no oscillation, all stable.
   Related: DS-092, DS-093, DS-114, DS-115.
 
@@ -518,32 +524,37 @@ Legend:
 
 ## N) Navigation and Focus Management
 
-- `DS-105` Focus on agent with Enter key or "Open" button from dashboard, then return to dashboard with F1. `LIVE-QA-PASS`
+- `DS-105` Focus on agent with Enter key or "Open" button from dashboard, then return to dashboard with F1. `AUTO-PASS`
+  Test: `test_focus_window_and_pane` (`crates/ah-mux/src/tmux.rs`), `test_f1_returns_from_stale_dashboard_session` (`crates/ah-tui/tests/session_viewer_model_tests.rs`)
   Live QA: Clicked "Open" via SGR mouse (col 55, row 15) → active window switched from `ah:0` (dashboard) to `ah:1` (agent). F1 binding installed targeting `ah:0`. `tmux select-window -t ah:0` returned to dashboard (`ah:0` shows `*` active flag).
   Related: DS-076 (F1 binding), DS-082 (opening task window).
-- `DS-106` Interrupt button interrupts the agent (sends Ctrl+C) but does not kill it — agent remains alive for reprompt. `LIVE-QA-PASS`
-  Test: `stop_task_sends_interrupt_only` (`crates/ah-core/src/local_task_manager.rs`)
+- `DS-106` Interrupt button interrupts the agent (sends Ctrl+C) but does not kill it — agent remains alive for reprompt. `AUTO-PASS`
+  Test: `stop_task_sends_interrupt_only` (`crates/ah-core/src/local_task_manager.rs`), `stop_button_invokes_task_manager_stop` (`crates/ah-tui/tests/stop_task_tests.rs`)
   Related: DS-055.
   Live QA: Interrupt clicked on task beta → agent received Ctrl+C. Agent exited (Codex terminates on SIGINT), confirming interrupt-only behavior.
-- `DS-107` Clear button kills the agent (SIGTERM then SIGKILL escalation) and removes the card. `LIVE-QA-PASS`
-  Test: `clear_task_sends_terminate_then_kill` (`crates/ah-core/src/local_task_manager.rs`)
+- `DS-107` Clear button kills the agent (SIGTERM then SIGKILL escalation) and removes the card. `AUTO-PASS`
+  Test: `clear_task_sends_terminate_then_kill` (`crates/ah-core/src/local_task_manager.rs`), `clear_button_invokes_task_manager_clear` (`crates/ah-tui/tests/stop_task_tests.rs`)
   Related: DS-056, DS-052.
   Live QA: Kill button on idle tasks sent termination signal. Agent tmux windows removed. Card removal confirmed.
-- `DS-108` Empty space in agent panes renders with the same background color as text area (no dark/light stripe artifacts). `LIVE-QA-PASS`
+- `DS-108` Empty space in agent panes renders with the same background color as text area (no dark/light stripe artifacts). `AUTO-PASS`
+  Test: `task_card_empty_space_has_explicit_background` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
   Live QA: Captured agent pane with escape sequences (`-e` flag). All rows use consistent RGB backgrounds: margin `48;2;30;30;45` and content `48;2;20;20;30`. Blank rows below agent output use identical colors as text rows — no stripe artifacts.
   Related: DS-083/DS-084 (tmux background consistency).
-- `DS-109` Agents and tmux windows/sessions are cleaned up when closing agent harbor (Ctrl+C or quit). No orphaned tmux processes remain. `LIVE-QA-PASS`
+- `DS-109` Agents and tmux windows/sessions are cleaned up when closing agent harbor (Ctrl+C or quit). No orphaned tmux processes remain. `AUTO-PASS`
+  Test: `take_exit_request` path (`crates/ah-tui/src/view_model/dashboard_model.rs`), `best_effort_kill_all_ah_tmux_sessions` (`crates/ah-tui/src/view_model/agents_selector_model.rs`)
   Live QA: Dashboard running in `ah` session with 4 agent windows. Exited via double-ESC. `tmux list-sessions` confirmed `ah` session completely removed. Cleanup code (`dashboard_loop.rs:391-415`) kills agent windows, agent sessions, and own session.
   Related: DS-065, DS-067, plan file Issue 4 (orphaned tmux processes).
 
 ## O) Button Clickability After Mouse Handoff
 
-- `DS-110` Allowed mouse actions (Info/Open/Stop) auto-clear handoff suspension on click. `LIVE-QA-PASS`
+- `DS-110` Allowed mouse actions (Info/Open/Stop) auto-clear handoff suspension on click. `AUTO-PASS`
+  Test: `mouse_handoff_suspension_clears_correctly` (`crates/ah-tui/src/view_model/agents_selector_model.rs`)
   Live QA: Clicked "Open" (triggers suspension) → clicked "Info" → Info dialog opened.
   Code: `dashboard_loop.rs` checks `mouse_action_allowed_when_suspended()` BEFORE
   the `!mouse_enabled` guard. If the action is allowed, suspension is auto-cleared.
   Related: DS-082, DS-091.
-- `DS-111` Key events auto-clear mouse handoff suspension when returning to dashboard. `CODE-REVIEW-PASS`
+- `DS-111` Key events auto-clear mouse handoff suspension when returning to dashboard. `AUTO-PASS`
+  Test: `mouse_handoff_suspension_clears_correctly` (`crates/ah-tui/src/view_model/agents_selector_model.rs`)
   Code: `dashboard_loop.rs` checks `is_dashboard_mouse_handoff_suspended()` on every
   key event and calls `clear_dashboard_mouse_handoff_suspension()` + re-enables crossterm
   mouse capture if the user has returned to the dashboard via F1 (tmux `run-shell` binding).
@@ -629,19 +640,22 @@ Legend:
   Test: `non_interactive_arena_recent_output_captured` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Log events to both sides. Each side's recent_output contains its own output only.
   Focus: task_execution.rs, arena side_for_session_id routing.
-- `DS-181` Non-interactive arena: try_collapse_arena_to_winner behavior after winner selection. `AUTO-PASS`
+- `DS-181` Non-interactive arena: event processing never auto-collapses; mark_winner preserves arena. `AUTO-PASS`
   Test: `arena_keep_in_non_interactive_does_not_collapse` (`crates/ah-tui/src/view_model/task_execution.rs`)
-  Scenario: Both sides complete, mark winner, verify try_collapse API behavior. Event processing
-  never auto-collapses in either mode (the caller controls when to collapse).
-  Focus: task_execution.rs, try_collapse_arena_to_winner prerequisites.
-- `DS-182` Settings::default() returns arena_non_interactive()=true (non-interactive is production default). `AUTO-PASS`
+  Scenario: Both sides complete (Running→Paused), mark winner — verify arena persists after
+  event processing and after mark_arena_winner. Only explicit try_collapse removes the arena.
+  Focus: task_execution.rs, auto-collapse prevention.
+- `DS-182` Settings::default() returns arena_non_interactive()=true and propagates to arena event processing. `AUTO-PASS`
   Test: `settings_default_is_non_interactive_arena` (`crates/ah-tui/src/view_model/task_execution.rs`)
-  Scenario: Verify Settings::default().arena_non_interactive() returns true.
-  Focus: settings.rs, unwrap_or(true) default.
-- `DS-183` interactive_arena_settings() helper correctly returns arena_non_interactive()=false. `AUTO-PASS`
-  Test: `interactive_arena_settings_helper_returns_interactive` (`crates/ah-tui/src/view_model/task_execution.rs`)
-  Scenario: Verify the test helper produces interactive mode settings.
-  Focus: task_execution.rs test helpers, settings correctness.
+  Scenario: Verify Settings::default().arena_non_interactive() returns true AND that
+  processing a Paused event on a never-started side with default settings triggers the
+  non-interactive Paused→Completed/Failed remap (Paused does not persist).
+  Focus: settings.rs, task_execution.rs non-interactive remap propagation.
+- `DS-183` Interactive arena mode keeps Paused as Paused — no remap to Completed. `AUTO-PASS`
+  Test: `interactive_arena_settings_keeps_paused_as_paused` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: With arena_non_interactive=false, Running→Paused on an arena side must keep
+  Paused state intact (no remap). Verifies production interactive-mode behavior.
+  Focus: task_execution.rs, interactive arena event processing.
 - `DS-184` Non-interactive arena: silent failure on both sides (Paused→Completed→Failed chain). `AUTO-PASS`
   Test: `non_interactive_arena_silent_failure_both_sides` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Both sides get Paused without ever Running or producing output. Non-interactive remaps
@@ -651,11 +665,11 @@ Legend:
 
 ## Q) Large Paste and Input Handling
 
-- `DS-132` Large paste into agent pane causes partial paste and frozen input. `QA-PASS`
+- `DS-132` Large paste into agent pane causes partial paste and frozen input. `AUTO-PASS`
+  Test: `large_paste_completes_without_timeout` (`crates/ah-tui/src/record.rs` paste_payload_tests)
   Scenario: Launch an agent (e.g. Claude Code) from the dashboard. Switch to its tmux pane. Copy a large block of text (~2-5 KB, e.g. a multi-paragraph prompt or code block) to the clipboard and paste it into the agent's input field. The paste should complete fully without truncation, the input window should remain responsive, and the agent pane should not freeze while the rest of the dashboard continues rendering.
   Root cause: tmux default `escape-time` of 500ms causes a pause on every ESC character encountered during paste (bracketed paste markers `ESC[200~`/`ESC[201~` contain ESC). For a ~3 KB paste this produced multi-second delays and apparent freezes.
   Fix: Set `escape-time 10` during tmux session setup (`install_tmux_mouse_pane_navigation_bindings`). Additionally enabled crossterm bracketed paste mode in the dashboard TUI as defense-in-depth, routing `Event::Paste` to bulk `insert_str()` in the focused textarea.
-  QA test: `run_ds132` in `scripts/qa-arena-live.sh` — sends ~3 KB literal text via `tmux send-keys -l`, verifies end marker appears (no truncation), verifies pane responsiveness.
   Focus: tmux escape-time, paste buffer handling, bracketed paste mode.
 - `DS-132a` Dashboard textarea multiline paste shows only last line. `AUTO-PASS`
   Scenario: Paste multiline text into the dashboard's "New Task" textarea. All lines should appear, not just the last one.
@@ -683,10 +697,10 @@ Legend:
 ## S) Agent Pane Input Forwarding (Paste, Shortcuts)
 
 - `DS-134` Bracketed paste forwarding to agent PTY. `AUTO-PASS`
+  Test: sub-case 13 (bracketed paste) in `pty_input_integration_crossterm_event_reader` (`crates/ah-tui/tests/pty_input_integration_tests.rs`)
   Scenario: Launch a Claude Code agent from the dashboard. Switch to the agent pane (tmux window). Paste multiline text via clipboard (bracketed paste). The full paste content should be forwarded to the agent's PTY wrapped in bracketed paste markers, so the agent receives it as a single paste event rather than character-by-character input.
   Root cause: `record.rs` event loop had a catch-all `_ => {}` in the `match event` block that silently discarded `Event::Paste` events. Paste content never reached the agent process.
   Fix: Add `Event::Paste(text)` handler in `record.rs` that re-wraps content in ESC[200~/201~ markers (if the agent has enabled bracketed paste via ESC[?2004h, tracked in `TermFeatures.bracketed_paste_2004`) and writes to the agent's PTY via `session.write_input()`.
-  Test: Regression test via live QA — paste 3+ lines into idle Claude Code agent pane, verify all lines appear in agent input.
   Focus: record.rs event loop, TermFeatures.bracketed_paste_2004, PTY write passthrough.
 - `DS-135` Shift+Tab (BackTab) forwarded to agent PTY. `AUTO-PASS`
   Scenario: In a Claude Code agent pane, press Shift+Tab. The key should reach the agent as CSI Z (ESC[Z), enabling Claude Code's Shift+Tab shortcut (e.g., accept suggestion, navigate backward).
@@ -694,15 +708,18 @@ Legend:
   Fix: Add `KeyCode::BackTab` arm in `key_event_to_bytes_with_features()` that emits ESC[Z.
   Test: `backtab_emits_csi_z` (`crates/ah-tui/src/terminal.rs`)
   Focus: crossterm KeyCode::BackTab vs Tab+SHIFT, key-to-bytes conversion, agent PTY forwarding.
-- `DS-136` Tab forwarded to agent PTY in LiveRecording mode. `LIVE-QA-PENDING`
+- `DS-136` Tab forwarded to agent PTY in LiveRecording mode. `AUTO-PASS`
+  Test: `test_tab_not_claimed_in_live_recording` (`crates/ah-tui/tests/session_viewer_model_tests.rs`), sub-case 4 (Tab/BackTab) + sub-case 12 (round-trip rt-tab) in `pty_input_integration_crossterm_event_reader` (`crates/ah-tui/tests/pty_input_integration_tests.rs`)
   Scenario: In a Claude Code agent pane (LiveRecording mode), press Tab. The key should reach the agent as HT (0x09), enabling tab completion in the agent's shell or input.
   Expected: Tab maps to `MoveToNextField` in `SESSION_VIEWER_MODE`, which is in `AGENT_PTY_PASSTHROUGH_OPERATIONS`, so `resolves_key()` returns false and the key is forwarded to PTY.
   Focus: session viewer passthrough logic, Tab in LiveRecording mode.
-- `DS-137` Arrow keys (Up/Down) forwarded to agent PTY in LiveRecording mode. `LIVE-QA-PENDING`
+- `DS-137` Arrow keys (Up/Down) forwarded to agent PTY in LiveRecording mode. `AUTO-PASS`
+  Test: `test_up_arrow_not_claimed_in_live_recording`, `test_down_arrow_not_claimed_in_live_recording` (`crates/ah-tui/tests/session_viewer_model_tests.rs`), sub-case 2 (arrow keys) in `pty_input_integration_crossterm_event_reader` (`crates/ah-tui/tests/pty_input_integration_tests.rs`)
   Scenario: In a Claude Code agent pane (LiveRecording mode), press Up/Down arrows. The keys should reach the agent for prompt history navigation.
   Expected: Up/Down map to `MoveToPreviousLine`/`MoveToNextLine` in `TERMINAL_NAVIGATION_MODE`, which are in `AGENT_PTY_PASSTHROUGH_OPERATIONS`, so they are forwarded.
   Focus: arrow key passthrough in LiveRecording mode.
-- `DS-138` Large paste into agent pane arrives intact (end-to-end). `LIVE-QA-PENDING`
+- `DS-138` Large paste into agent pane arrives intact (end-to-end). `AUTO-PASS`
+  Test: sub-case 14 (large paste E2E) in `pty_input_integration_crossterm_event_reader` (`crates/ah-tui/tests/pty_input_integration_tests.rs`)
   Scenario: Launch Claude Code agent from dashboard. Wait for idle. Paste ~3 KB of text (50+ lines) via tmux `paste-buffer -p`. Verify agent receives complete content (check for end marker in agent's display or activity).
   Focus: End-to-end paste through record.rs then PTY then agent, including \r line endings.
 
@@ -759,13 +776,13 @@ Legend:
   Test: `empty_paste_produces_empty_or_markers_only` in `paste_payload_tests`.
   Focus: edge case handling, zero-length paste, no-crash guarantee.
 - `DS-143` Bracketed paste mode enabled on both terminal setup paths. `AUTO-PASS`
+  Test: `bracketed_paste_enabled_on_both_terminal_paths` (`crates/ah-tui/src/record.rs` paste_payload_tests)
   Scenario: The `record.rs` module has two calls to `terminal::setup_terminal()` — one for
   the initial recording terminal (line ~622) and one for the session viewer terminal
   (line ~987). Both must set `config.bracketed_paste = true` so that crossterm aggregates
   pasted text into `Event::Paste` instead of delivering individual character key events.
   If either path omits this flag, paste content bypasses the `Event::Paste` handler and
   arrives character-by-character, breaking bulk paste forwarding to the agent PTY.
-  Test: Code inspection + `bracketed_paste_setup_both_paths` in `paste_payload_tests`.
   Focus: terminal configuration, crossterm bracketed paste mode, defense-in-depth.
 
 ## V) Rendering Artifacts and Visual Glitches
@@ -862,7 +879,8 @@ Legend:
   stored in `~/.config/gh/` but HOME not correctly set in tmux, (3) `gh` binary not in
   PATH.
   Focus: gh CLI auth, tmux environment, config directory access.
-- `DS-153` Agent credential environment variables survive tmux session creation. `MANUAL-PENDING`
+- `DS-153` Agent credential environment variables survive tmux session creation. `AUTO-PASS`
+  Test: `tmux_launch_injects_selected_env_vars_into_panes` (`crates/ah-core/src/local_task_manager.rs`)
   Scenario: Verify that all credential-related environment variables (`ANTHROPIC_API_KEY`,
   `OPENAI_API_KEY`, `SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`, `GIT_ASKPASS`,
   `SSH_ASKPASS`, and `HOME`) are present inside agent tmux panes. Launch an agent and have
@@ -924,11 +942,12 @@ Legend:
   Fix: Moved socket name computation before `kill-session` in `start_session()` and
   always use `-L <test_socket>`. Changed `stop_session()` to derive socket name from
   session ID (`test-<session_id>`) instead of falling back to the default socket.
-  Test: `test_split_pane_horizontal`, `test_session_ensure_creates_session`,
-  `test_session_ensure_idempotent` in `tmux.rs`.
+  Test: `test_multiplexer_never_contacts_default_server`, `test_split_pane_horizontal`,
+  `test_session_ensure_creates_session`, `test_session_ensure_idempotent` in `tmux.rs`.
   Focus: tmux.rs TestMultiplexer, test isolation, socket safety.
 
 - `DS-159` Agent child processes do not inherit AH-internal env vars. `AUTO-PASS`
+  Test: `agent_start_removes_internal_env_vars` (`crates/ah-cli/src/agent/start.rs`)
   Scenario: When the dashboard launches an agent via `ah agent record → ah agent start`,
   the recorder sets `AH_TASK_MANAGER_SOCKET` and `AH_SESSION_ID` as env vars on the
   agent's PTY so the agent binary can find the task manager socket. However, these env

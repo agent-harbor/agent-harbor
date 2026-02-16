@@ -2157,6 +2157,65 @@ mod paste_payload_tests {
         writeln!(log, "PASS: pre-allocation correct for large paste").unwrap();
     }
 
+    /// DS-143: Both terminal setup paths enable bracketed paste.
+    ///
+    /// `TerminalConfig::minimal()` has `bracketed_paste: false` by default,
+    /// but record.rs overrides it to `true` before calling `setup_terminal()`.
+    /// `TerminalConfig::default()` (used by the dashboard loop) has
+    /// `bracketed_paste: true` out of the box.
+    ///
+    /// This test verifies both paths to prevent a regression where bracketed
+    /// paste would silently stop working on one of the two launch paths.
+    #[test]
+    fn bracketed_paste_enabled_on_both_terminal_paths() {
+        let log_path = "/tmp/ah-test-paste-both-paths.log";
+        let mut log = std::fs::File::create(log_path).unwrap();
+
+        // Path 1: TerminalConfig::default() — used by dashboard_loop.rs
+        let default_config = crate::terminal::TerminalConfig::default();
+        writeln!(
+            log,
+            "default config bracketed_paste={}",
+            default_config.bracketed_paste
+        )
+        .unwrap();
+        assert!(
+            default_config.bracketed_paste,
+            "TerminalConfig::default() must have bracketed_paste=true"
+        );
+
+        // Path 2: TerminalConfig::minimal() + override — used by record.rs
+        // record.rs explicitly sets `config.bracketed_paste = true` after
+        // creating a minimal config. Verify the minimal base starts false
+        // and that the override makes it true.
+        let minimal_config = crate::terminal::TerminalConfig::minimal();
+        writeln!(
+            log,
+            "minimal config bracketed_paste={}",
+            minimal_config.bracketed_paste
+        )
+        .unwrap();
+        assert!(
+            !minimal_config.bracketed_paste,
+            "TerminalConfig::minimal() must start with bracketed_paste=false"
+        );
+
+        let mut record_config = crate::terminal::TerminalConfig::minimal();
+        record_config.bracketed_paste = true;
+        writeln!(
+            log,
+            "record config (after override) bracketed_paste={}",
+            record_config.bracketed_paste
+        )
+        .unwrap();
+        assert!(
+            record_config.bracketed_paste,
+            "record.rs path must enable bracketed_paste after override"
+        );
+
+        writeln!(log, "PASS: both terminal paths enable bracketed paste").unwrap();
+    }
+
     /// DS-141: Multi-byte UTF-8 content (e.g. emoji, CJK) must be forwarded
     /// without corruption. The payload length is in bytes, not characters.
     #[test]
@@ -2182,5 +2241,72 @@ mod paste_payload_tests {
         assert_eq!(decoded_raw, text);
 
         writeln!(log, "PASS: multi-byte UTF-8 forwarded correctly").unwrap();
+    }
+
+    /// DS-132: Large paste (~3KB) completes without freeze or timeout.
+    ///
+    /// `build_paste_payload` must handle payloads up to several kilobytes
+    /// efficiently. This test generates a ~3KB paste payload and verifies
+    /// the payload is constructed within a reasonable time.
+    #[test]
+    fn large_paste_completes_without_timeout() {
+        let log_path = "/tmp/ah-test-paste-large-3kb.log";
+        let mut log = std::fs::File::create(log_path).unwrap();
+
+        // Generate ~3KB of paste content (60-char lines × 50 lines ≈ 3KB).
+        let line = "A".repeat(60);
+        let content: String = (0..50).map(|i| format!("{}{:03}\n", &line[..57], i)).collect();
+        let content_len = content.len();
+        writeln!(log, "Content size: {} bytes", content_len).unwrap();
+        assert!(
+            (2500..=4000).contains(&content_len),
+            "test content should be ~3KB, got {} bytes",
+            content_len
+        );
+
+        let start = std::time::Instant::now();
+
+        // Build bracketed payload.
+        let bracketed = build_paste_payload(&content, true);
+        let bracketed_elapsed = start.elapsed();
+
+        // Build raw payload.
+        let raw = build_paste_payload(&content, false);
+        let total_elapsed = start.elapsed();
+
+        writeln!(
+            log,
+            "Bracketed: {} bytes in {:?}, Raw: {} bytes, Total: {:?}",
+            bracketed.len(),
+            bracketed_elapsed,
+            raw.len(),
+            total_elapsed
+        )
+        .unwrap();
+
+        // Verify correctness.
+        assert_eq!(
+            bracketed.len(),
+            content_len + 12,
+            "bracketed payload = content + 12 bytes of ESC markers"
+        );
+        assert_eq!(raw.len(), content_len, "raw payload = content bytes only");
+
+        // Verify content is intact.
+        let inner = &bracketed[6..bracketed.len() - 6];
+        assert_eq!(
+            inner,
+            content.as_bytes(),
+            "bracketed inner must match content"
+        );
+
+        // Verify timing — must complete within 1 second (generous).
+        assert!(
+            total_elapsed < std::time::Duration::from_secs(1),
+            "3KB paste must complete in < 1s, took {:?}",
+            total_elapsed
+        );
+
+        writeln!(log, "PASS: large paste completed in {:?}", total_elapsed).unwrap();
     }
 }

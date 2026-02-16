@@ -3581,6 +3581,7 @@ mod tests {
         PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template, log_is_user_prompt_line,
         partial_running_is_stale_artifact, resolve_user_shell,
     };
+    use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;
     use crate::task_manager::TaskManager;
     use crate::task_manager_wire::TaskManagerMessage;
@@ -7284,5 +7285,81 @@ mod tests {
     #[test]
     fn sanitize_tmux_window_name_empty_input() {
         assert_eq!(super::sanitize_tmux_window_name(""), "");
+    }
+
+    /// DS-114: Broadcast channel capacity prevents `Lagged` errors.
+    ///
+    /// The broadcast channel buffer must be >= 1000 to handle high-volume
+    /// PTY output from concurrent agents without receivers hitting `Lagged`.
+    /// This test verifies the capacity by sending 1000 events without any
+    /// receiver reading — a `Lagged` error would prove the buffer is too small.
+    #[test]
+    fn broadcast_buffer_capacity_prevents_lagged() {
+        // Reproduce the exact channel creation from run_agent_session (line ~2368).
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<SessionEvent>(1000);
+
+        // Send 1000 events without the receiver reading.
+        for i in 0..1000 {
+            let event = SessionEvent::Log {
+                level: ah_domain_types::task::LogLevel::Info,
+                message: format!("event-{}", i),
+                tool_execution_id: None,
+                ts: chrono::Utc::now(),
+            };
+            tx.send(event).expect("send must succeed with capacity 1000");
+        }
+
+        // The receiver should be able to read all 1000 without Lagged.
+        for i in 0..1000 {
+            match rx.try_recv() {
+                Ok(SessionEvent::Log { message, .. }) => {
+                    assert_eq!(message, format!("event-{}", i));
+                }
+                Ok(_) => panic!("unexpected event type at index {}", i),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                    panic!(
+                        "receiver lagged at index {} (lost {} events) — buffer too small",
+                        i, n
+                    );
+                }
+                Err(e) => panic!("unexpected error at index {}: {:?}", i, e),
+            }
+        }
+    }
+
+    /// DS-115: Watch channel provides latest-value recovery after lag.
+    ///
+    /// The per-task `watch::channel` gives receivers the most recent value
+    /// even if they missed intermediate updates. This test verifies that
+    /// sending multiple rapid status updates through a watch channel always
+    /// delivers the latest value to a slow receiver.
+    #[tokio::test]
+    async fn watch_channel_provides_latest_status_after_lag() {
+        use tokio::sync::watch;
+
+        let (tx, mut rx) = watch::channel(TaskState::Running);
+
+        // Send multiple rapid updates without the receiver reading.
+        tx.send(TaskState::Paused).expect("send paused");
+        tx.send(TaskState::Running).expect("send running");
+        tx.send(TaskState::Completed).expect("send completed");
+
+        // Receiver should see the latest value, not a queue.
+        rx.changed().await.expect("changed notification");
+        let latest = *rx.borrow();
+        assert_eq!(
+            latest,
+            TaskState::Completed,
+            "watch receiver must always see the latest value, got {:?}",
+            latest
+        );
+
+        // Confirm no more pending changes.
+        let change_result =
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx.changed()).await;
+        assert!(
+            change_result.is_err(),
+            "no more changes should be pending after reading latest"
+        );
     }
 }

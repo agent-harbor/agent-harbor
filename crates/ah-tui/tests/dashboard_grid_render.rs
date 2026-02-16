@@ -180,6 +180,66 @@ fn dashboard_grid_scrolls_down_by_one_row_on_80x24() {
     });
 }
 
+/// DS-085: Keyboard-driven scroll (Down arrow) navigates the task grid.
+///
+/// With more tasks than fit on screen, pressing Down arrow key repeatedly
+/// should change which cards are visible. This tests the non-mouse scroll
+/// path that relies on focus navigation and auto-scroll.
+#[test]
+fn dashboard_keyboard_scroll_navigates_overflow_rows() {
+    let (mut log, log_path) =
+        common::create_test_log("dashboard_keyboard_scroll_navigates_overflow_rows");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    // Create 10 tasks to overflow the 80x24 viewport.
+    vm.task_cards = (0..10)
+        .map(|i| Arc::new(Mutex::new(make_task_vm(i, TaskState::Running))))
+        .collect();
+
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+    let initial = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "initial:\n{}", initial);
+
+    let initial_scroll = vm.scroll_offset;
+    let _ = writeln!(log, "initial_scroll_offset={}", initial_scroll);
+
+    // Navigate down several times to trigger scroll.
+    for i in 0..8 {
+        vm.change_focus(DashboardFocusState::ExistingTask(i + 1));
+        let _ = render_dashboard(&mut vm, 80, 24, &theme);
+    }
+
+    let after = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "after_nav_down_8:\n{}", after);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    // Verify scroll offset changed (tasks scrolled down).
+    assert!(
+        vm.scroll_offset > initial_scroll,
+        "scroll_offset should increase when navigating past visible cards, \
+         was {} now {} (log: {})",
+        initial_scroll,
+        vm.scroll_offset,
+        log_hint
+    );
+
+    // Navigate back up.
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+    let _ = render_dashboard(&mut vm, 80, 24, &theme);
+
+    let final_scroll = vm.scroll_offset;
+    let _ = writeln!(log, "final_scroll_after_nav_up={}", final_scroll);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        final_scroll < vm.scroll_offset || final_scroll == 0,
+        "scroll_offset should decrease when navigating back up, got {} (log: {})",
+        final_scroll,
+        log_hint
+    );
+}
+
 #[test]
 fn dashboard_grid_uses_two_columns_when_width_allows() {
     let (mut log, log_path) = common::create_test_log("dashboard_grid_uses_two_columns");
@@ -1302,6 +1362,55 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
                 common::format_log_hint(&log_path, &mut log)
             );
         }
+    }
+}
+
+/// DS-108: Empty space in task card area renders with explicit background.
+///
+/// Task cards that are shorter than their allocated slot should fill the
+/// remaining space with an explicit background color. This ensures no
+/// "holes" where the terminal's default background leaks through.
+#[test]
+fn task_card_empty_space_has_explicit_background() {
+    let (mut log, log_path) =
+        common::create_test_log("task_card_empty_space_has_explicit_background");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    // Single short card on a large viewport — lots of empty space.
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let card_rects = vm.last_rendered_task_card_areas.clone();
+
+    let _ = writeln!(log, "card_rects={:?}", card_rects);
+
+    // For the focused card area, every cell must have an explicit background.
+    if let Some(rect) = card_rects.first() {
+        let mut missing_bg_count = 0;
+        for y in rect.y..rect.y.saturating_add(rect.height) {
+            for x in rect.x..rect.x.saturating_add(rect.width) {
+                let cell = buffer.cell((x, y)).expect("cell in bounds");
+                if cell.style().bg.is_none() {
+                    missing_bg_count += 1;
+                    let _ = writeln!(
+                        log,
+                        "  missing bg at ({},{}) symbol='{}'",
+                        x,
+                        y,
+                        cell.symbol()
+                    );
+                }
+            }
+        }
+        let log_hint = common::format_log_hint(&log_path, &mut log);
+        assert_eq!(
+            missing_bg_count, 0,
+            "all cells in task card area must have explicit background color \
+             ({} cells missing bg, log: {})",
+            missing_bg_count, log_hint
+        );
     }
 }
 
