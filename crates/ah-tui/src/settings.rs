@@ -1865,15 +1865,16 @@ pub struct Settings {
     /// Whether to record agent sessions by default
     pub agent_record_sessions: Option<bool>,
 
-    /// Whether arena mode should be non-interactive.
+    /// Whether arena mode should be non-interactive (default: `true`).
     ///
-    /// When enabled, arena agents get a single prompt and run to completion (no
-    /// reprompting). After picking a winner, both sides persist visually — the
-    /// loser is not killed and the arena is not collapsed to a single-agent view.
+    /// When enabled (the default), arena agents get a single prompt and run to
+    /// completion (no reprompting). After picking a winner, both sides persist
+    /// visually — the loser is not killed and the arena is not collapsed to a
+    /// single-agent view.
     ///
-    /// When disabled (the default), arena mode is interactive: agents can be
-    /// reprompted, picking a winner kills the loser, and the arena collapses to
-    /// a single-agent view once the loser terminates.
+    /// When disabled, arena mode is interactive: agents can be reprompted,
+    /// picking a winner kills the loser, and the arena collapses to a
+    /// single-agent view once the loser terminates.
     pub agent_arena_non_interactive: Option<bool>,
 
     /// Output format for agent execution (text, basic-text, json, stream-json)
