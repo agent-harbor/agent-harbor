@@ -1978,6 +1978,143 @@ mod esc_action_tests {
         let _ = writeln!(log.file, "action={action:?}");
         assert_eq!(action, EscAction::ExitRecorder);
     }
+
+    /// Verifies that an already-exited process always maps to `ExitRecorder`,
+    /// regardless of whether recent output was observed (the PTY can still
+    /// have buffered output after exit).
+    #[test]
+    fn esc_exits_recorder_when_agent_already_exited_with_recent_output() {
+        let mut log =
+            TestLog::new("esc_exits_recorder_when_agent_already_exited_with_recent_output");
+        let action = resolve_esc_action(false, false, false, true, true);
+        let _ = writeln!(log.file, "action={action:?}");
+        assert_eq!(action, EscAction::ExitRecorder);
+    }
+
+    /// Simulates the full two-press ESC sequence on an actively running agent:
+    ///
+    /// 1. First ESC while agent is active → `InterruptAgent` (sends Ctrl+C).
+    /// 2. After the interrupt, `exit_confirmation_armed` is set.
+    /// 3. Second ESC with armed=true → `ExitRecorder` (refocus to dashboard).
+    ///
+    /// This is the primary user-facing ESC-to-dashboard flow.
+    #[test]
+    fn esc_two_press_sequence_on_active_agent() {
+        let mut log = TestLog::new("esc_two_press_sequence_on_active_agent");
+
+        // Press 1: agent actively producing output → interrupt
+        let first = resolve_esc_action(false, false, false, false, true);
+        let _ = writeln!(log.file, "first_press={first:?}");
+        assert_eq!(
+            first,
+            EscAction::InterruptAgent,
+            "first ESC on active agent must send interrupt"
+        );
+
+        // After first press, the event loop sets exit_confirmation_armed = true.
+        // The agent may still produce output during interrupt handling.
+        // Press 2: armed + active output → exit
+        let second = resolve_esc_action(false, false, true, false, true);
+        let _ = writeln!(log.file, "second_press={second:?}");
+        assert_eq!(
+            second,
+            EscAction::ExitRecorder,
+            "second ESC with armed confirmation must exit (refocus to dashboard)"
+        );
+    }
+
+    /// Verifies that task entry overlay always has highest priority, even when
+    /// search is active, exit is armed, and agent has exited.
+    #[test]
+    fn esc_overlay_has_absolute_priority() {
+        let mut log = TestLog::new("esc_overlay_has_absolute_priority");
+
+        // All other flags set to their "would trigger" values
+        let combinations = [
+            (true, true, true, true),
+            (true, false, true, true),
+            (true, true, false, false),
+            (true, false, false, true),
+        ];
+        for (search, armed, exited, recent) in combinations {
+            let action = resolve_esc_action(true, search, armed, exited, recent);
+            let _ = writeln!(
+                log.file,
+                "search={search}, armed={armed}, exited={exited}, recent={recent} → {action:?}"
+            );
+            assert_eq!(
+                action,
+                EscAction::DismissTaskEntryOverlay,
+                "overlay must win over search={search}, armed={armed}, \
+                 exited={exited}, recent={recent}"
+            );
+        }
+    }
+
+    /// Verifies that search mode always has second priority, regardless of
+    /// armed/exited/recent_output state.
+    #[test]
+    fn esc_search_has_second_priority() {
+        let mut log = TestLog::new("esc_search_has_second_priority");
+
+        let combinations = [
+            (true, true, true),
+            (true, false, true),
+            (false, true, false),
+            (false, false, false),
+        ];
+        for (armed, exited, recent) in combinations {
+            let action = resolve_esc_action(false, true, armed, exited, recent);
+            let _ = writeln!(
+                log.file,
+                "armed={armed}, exited={exited}, recent={recent} → {action:?}"
+            );
+            assert_eq!(
+                action,
+                EscAction::ExitSearch,
+                "search must win over armed={armed}, exited={exited}, recent={recent}"
+            );
+        }
+    }
+
+    /// Exhaustive test: all 32 combinations of 5 boolean inputs.
+    ///
+    /// Documents the complete truth table of `resolve_esc_action`, ensuring
+    /// no state combination produces an unexpected result.
+    #[test]
+    fn esc_action_exhaustive_truth_table() {
+        let mut log = TestLog::new("esc_action_exhaustive_truth_table");
+
+        for bits in 0u8..32 {
+            let overlay = bits & 0b10000 != 0;
+            let search = bits & 0b01000 != 0;
+            let armed = bits & 0b00100 != 0;
+            let exited = bits & 0b00010 != 0;
+            let recent = bits & 0b00001 != 0;
+
+            let action = resolve_esc_action(overlay, search, armed, exited, recent);
+            let expected = if overlay {
+                EscAction::DismissTaskEntryOverlay
+            } else if search {
+                EscAction::ExitSearch
+            } else if armed || exited || !recent {
+                EscAction::ExitRecorder
+            } else {
+                EscAction::InterruptAgent
+            };
+
+            let _ = writeln!(
+                log.file,
+                "overlay={overlay}, search={search}, armed={armed}, \
+                 exited={exited}, recent={recent} → {action:?} (expected {expected:?})"
+            );
+            assert_eq!(
+                action, expected,
+                "mismatch at bits={bits:05b}: overlay={overlay}, search={search}, \
+                 armed={armed}, exited={exited}, recent={recent}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
