@@ -11,6 +11,10 @@ use ah_local_db::{
 };
 use ah_repo::VcsRepo;
 
+use crate::repository::{RepositoryInfo, RepositoryRegistry, RepositoryState};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 /// Database manager for AH core operations.
 #[derive(Clone)]
 pub struct DatabaseManager {
@@ -202,6 +206,54 @@ impl DatabaseManager {
     /// Generate a new ULID-style session ID.
     pub fn generate_session_id() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    /// Ensure the given repository is present in the `repository_catalog` table.
+    ///
+    /// The repository modal and `LocalRepositoriesEnumerator` read from
+    /// `repository_catalog` (via `RepositoryRegistry`), while the legacy
+    /// `get_or_create_repo()` only populates the older `repos` table.
+    /// This method bridges the gap by upserting into `repository_catalog`
+    /// at TUI startup so that repositories are visible in the selector.
+    pub async fn ensure_in_repository_catalog(&self, repo: &VcsRepo) -> crate::Result<()> {
+        let registry = RepositoryRegistry::with_default_config(self.db.clone())
+            .map_err(|e| crate::Error::generic(format!("Failed to create registry: {e}")))?;
+
+        let root = repo.root();
+        let canonical_path = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+
+        // If the repo is already in the catalog, just touch its last_accessed timestamp.
+        if let Ok(Some(existing)) = registry.get_by_path(&canonical_path).await {
+            let _ = registry.touch(&existing.id).await;
+            return Ok(());
+        }
+
+        // Build a RepositoryInfo following the same pattern as `ah repo add`.
+        let name = canonical_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        let mut hasher = DefaultHasher::new();
+        canonical_path.hash(&mut hasher);
+        let id = format!("{:x}", hasher.finish());
+
+        let remote_url = repo.default_remote_http_url().ok().flatten();
+        let current_branch = repo.current_branch().ok();
+
+        let mut info = RepositoryInfo::new(id, name, canonical_path, repo.vcs_type());
+        info.remote_url = remote_url;
+        info.current_branch = current_branch;
+        info.default_branch = Some(repo.default_branch().to_string());
+        info.state = RepositoryState::Healthy;
+
+        registry
+            .add(info)
+            .await
+            .map_err(|e| crate::Error::generic(format!("Failed to add repo to catalog: {e}")))?;
+
+        Ok(())
     }
 
     /// Get access to the underlying database for advanced operations.
