@@ -220,6 +220,9 @@ fn dashboard_keyboard_scroll_navigates_overflow_rows() {
         log_hint
     );
 
+    // Save the scroll offset after scrolling down (before navigating back up).
+    let scroll_after_down = vm.scroll_offset;
+
     // Navigate back up.
     vm.change_focus(DashboardFocusState::ExistingTask(0));
     let _ = render_dashboard(&mut vm, 80, 24, &theme);
@@ -229,8 +232,10 @@ fn dashboard_keyboard_scroll_navigates_overflow_rows() {
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
     assert!(
-        final_scroll < vm.scroll_offset || final_scroll == 0,
-        "scroll_offset should decrease when navigating back up, got {} (log: {})",
+        final_scroll < scroll_after_down,
+        "scroll_offset should decrease when navigating back up to task 0, \
+         was {} after down, now {} (log: {})",
+        scroll_after_down,
         final_scroll,
         log_hint
     );
