@@ -49,12 +49,6 @@ pub fn build_branch_list_request() -> agentfs_proto::Request {
 }
 
 #[cfg(feature = "agentfs")]
-/// Build a branch bind request
-pub fn build_branch_bind_request(branch: String, pid: Option<u32>) -> agentfs_proto::Request {
-    agentfs_proto::Request::branch_bind(branch, pid)
-}
-
-#[cfg(feature = "agentfs")]
 /// Build an interpose get request
 pub fn build_interpose_get_request(key: String) -> agentfs_proto::Request {
     agentfs_proto::Request::interpose_setget(key, None)
