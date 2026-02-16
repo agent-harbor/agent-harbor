@@ -521,39 +521,74 @@ Claude Code encodes project paths by replacing `/` with `-`, keeping the leading
 5. Session watcher detects file changes, parses entries
 6. SessionFileEvents converted to TestEvents
 
-**Current Limitations:**
+**Handling `loadSession` for Native TUI Agents:**
 
-- **OpenCode only (full support)**: OpenCode works reliably because:
-  - Uses `opencode run` command (non-interactive)
-  - Creates session files even for direct API calls
-  - Session format is well-understood
+The Scenario-Format spec defines `sessionStart` as a boundary marker: events before
+it are "historical" (replayed during ACP `session/load`), events after are "live".
 
-- **Claude Code (WIP)**: Currently not creating session files because:
-  - The ACP-format scenarios have `loadSession` capability
-  - Proxy sends "Session loaded successfully" as first response
-  - This confuses Claude Code's native mode which expects direct LLM responses
-  - Fix requires: native-mode scenarios without ACP sessionStart events
+For ACP agents, the mock-agent streams historical events via ACP protocol during
+session loading. But native TUI agents don't speak ACP - they load sessions from
+their own session file formats.
 
-- **Codex, Goose (not yet working)**: Similar issues with session file creation
-  and scenario compatibility.
+The solution is to **seed session files** before launching native agents:
 
-**Scenario Compatibility:**
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ Native TUI LoadSession Flow                                                  │
+│                                                                              │
+│  1. Parse scenario, find sessionStart boundary                               │
+│                                                                              │
+│  2. For events BEFORE sessionStart:                                          │
+│     └─▶ Use agent-specific SessionWriter to generate session file           │
+│         • ClaudeCodeSessionWriter → ~/.claude/projects/{path}/{id}.jsonl    │
+│         • CodexSessionWriter → ~/.codex/sessions/YYYY/MM/DD/{id}.jsonl      │
+│         • OpenCodeSessionWriter → ~/.local/share/opencode/storage/...       │
+│                                                                              │
+│  3. Launch native agent with continue/resume flags:                          │
+│     • claude --continue (or --resume <session-id>)                          │
+│     • codex --resume <session-id>                                           │
+│     • opencode --continue                                                    │
+│                                                                              │
+│  4. Agent loads session file, includes history in initial LLM request        │
+│                                                                              │
+│  5. LLM API Proxy returns responses for events AFTER sessionStart            │
+│                                                                              │
+│  6. Test verifies agent included historical context in LLM request           │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
 
-The current scenarios in `tests/scenarios/` are designed for ACP mode with
-`loadSession: true` capability. This generates `sessionStart` events that
-produce intermediate responses (like "Session loaded successfully") which
-native TUI agents don't expect.
+**Verification Parity:**
 
-For native TUI mode to work properly:
+This approach enables unified testing across both delivery mechanisms:
 
-1. Create scenarios without `acp.capabilities.loadSession`
-2. Or make the proxy detect native mode and skip session-related responses
-3. Or create agent-specific scenario variants for native mode
+| Aspect            | ACP Mode                    | Native TUI Mode                 |
+| ----------------- | --------------------------- | ------------------------------- |
+| Historical events | Streamed via `session/load` | Pre-written to session file     |
+| Agent launch      | Normal ACP connection       | `--continue` / `--resume` flags |
+| LLM request       | Should include history      | Should include history          |
+| Verification      | Check first LLM request     | Check first LLM request         |
+
+The LLM API Proxy can verify that both ACP agents and native TUI agents correctly
+include the loaded session's historical messages in their initial request to the
+LLM server. This proves session loading works correctly regardless of protocol.
+
+**Current Implementation Status:**
+
+- **OpenCode**: Works for new sessions. Session file seeding for `loadSession`
+  scenarios not yet implemented.
+
+- **Claude Code**: Path encoding fixed. Needs:
+  1. Session file seeding using `ClaudeCodeSessionWriter`
+  2. Launch with `--continue` or `--resume` flag
+  3. Proxy to skip ACP `sessionStart` responses in native mode
+
+- **Codex, Goose**: Similar implementation needed.
 
 **Implementation Notes:**
 
 - Uses `portable_pty` crate for cross-platform PTY support
 - Session watchers are in `crates/ah-agents/src/session_watchers/`
+- Session writers are in `crates/ah-agents/src/` (e.g., `claude_code/session_writer.rs`)
 - Output matchers in `crates/ah-agents/src/output_matchers/` provide backup
   event capture from terminal output when session files aren't available
 
