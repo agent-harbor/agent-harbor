@@ -18,6 +18,15 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux;
 
+      # Common hashes for git dependencies (used by all workspace builds)
+      gitDepHashes = {
+        "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+        "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+        "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+        "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+        "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-wy9KqHHrMPFZwC2stBNuOqTSXeVWMzPgJ7LUlyg4s24=";
+      };
+
       # Import AI coding agents musl builds (for cross-distro compatibility)
       aiMuslBuilds = import ./ai-coding-agents-musl.nix {
         inherit pkgs;
@@ -98,12 +107,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [
           pkgs.pkg-config
@@ -134,12 +138,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [
           pkgs.pkg-config
@@ -176,12 +175,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -222,12 +216,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -416,12 +405,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -631,12 +615,7 @@
           src = rustWorkspaceSource;
           cargoLock = {
             lockFile = ../Cargo.lock;
-            outputHashes = {
-              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-            };
+            outputHashes = gitDepHashes;
           };
           cargoBuildFlags = [
             "-p"
@@ -680,12 +659,7 @@
           src = rustWorkspaceSource;
           cargoLock = {
             lockFile = ../Cargo.lock;
-            outputHashes = {
-              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-            };
+            outputHashes = gitDepHashes;
           };
           cargoBuildFlags = [
             "-p"
@@ -735,12 +709,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -774,12 +743,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -812,12 +776,7 @@
           src = rustWorkspaceSource;
           cargoLock = {
             lockFile = ../Cargo.lock;
-            outputHashes = {
-              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-            };
+            outputHashes = gitDepHashes;
           };
           cargoBuildFlags = [
             "-p"
