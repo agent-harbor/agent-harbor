@@ -7,7 +7,7 @@ for validating Agent Client Protocol (ACP) compliance across multiple AI coding 
 
 - [Architecture Overview](#architecture-overview)
 - [Test Harness Abstraction](#test-harness-abstraction)
-- [Three Delivery Mechanisms](#three-delivery-mechanisms)
+- [Four Delivery Mechanisms](#four-delivery-mechanisms)
 - [Matrix Testing Infrastructure](#matrix-testing-infrastructure)
 - [Agent Types and Capabilities](#agent-types-and-capabilities)
 - [Event Flow and Conversion](#event-flow-and-conversion)
@@ -243,7 +243,7 @@ pub struct HarnessConfig {
 }
 ```
 
-## Three Delivery Mechanisms
+## Four Delivery Mechanisms
 
 ### 1. AcpClientHarness (Direct ACP)
 
@@ -441,6 +441,121 @@ creates that file. This makes these true E2E tests with real side-effects.
 Note: `inject_tool_result()` is not implemented because mock-agent handles tool
 execution internally - our ACP client executes real operations based on mock-agent's
 scenario-driven requests.
+
+### 4. NativeTuiHarness (PTY + Session File Watching)
+
+**File**: `src/native_tui_harness.rs`
+
+Tests agents in their native TUI mode, without ACP protocol, using PTY for terminal
+interaction and session file watching for event capture.
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ NativeTuiHarness Architecture (Native TUI mode)                              │
+│                                                                             │
+│  Test Runner                                                                │
+│      │                                                                      │
+│      └─▶ NativeTuiHarness.send_prompt(text)                                 │
+│              │ PTY input (simulates user typing)                            │
+│              ▼                                                              │
+│  ┌──────────────────────────────────────────────────────────────┐          │
+│  │ Agent Binary (native mode)                                    │          │
+│  │   • claude (Claude Code)                                      │          │
+│  │   • codex (Codex)                                            │          │
+│  │   • opencode-local (OpenCode)                                 │          │
+│  │   • goose (Goose)                                            │          │
+│  │                                                               │          │
+│  │   Uses LLM API Proxy as backend                              │          │
+│  │   Writes session files to ~/.agent/...                       │          │
+│  └───────────────────────────┬──────────────────────────────────┘          │
+│                              │ Session file writes                          │
+│                              ▼                                               │
+│  ┌──────────────────────────────────────────────────────────────┐          │
+│  │ Session File Watchers                                         │          │
+│  │   • ClaudeCodeSessionWatcher                                  │          │
+│  │   • CodexSessionWatcher                                       │          │
+│  │   • OpenCodeSessionWatcher                                    │          │
+│  │   • GooseSessionWatcher                                       │          │
+│  │                                                               │          │
+│  │   Parses agent-specific JSONL → SessionFileEvent              │          │
+│  └───────────────────────────┬──────────────────────────────────┘          │
+│                              │                                               │
+│                              ▼                                               │
+│  ┌──────────────────────────────────────────────────────────────┐          │
+│  │ TestEvent conversion                                          │          │
+│  └──────────────────────────────────────────────────────────────┘          │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Key Architecture Point - Direct LLM API, No ACP:**
+
+Unlike the other harnesses that use ACP protocol, NativeTuiHarness:
+
+- Runs agents in their native TUI mode (as end users would)
+- Captures events by watching session files the agents create
+- Uses PTY to simulate terminal interaction
+- Connects agents directly to LLM API Proxy (no ACP wrapper)
+
+**Session File Locations:**
+
+| Agent      | Session Directory Pattern                                        |
+| ---------- | ---------------------------------------------------------------- |
+| OpenCode   | `~/.local/share/opencode/storage/session/{projectID}/ses_*.json` |
+| ClaudeCode | `~/.claude/projects/{encoded-path}/{session-id}.jsonl`           |
+| Codex      | `~/.codex/sessions/YYYY/MM/DD/{session-id}.rollout.jsonl`        |
+| Goose      | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`            |
+
+**Path Encoding for Claude Code:**
+
+Claude Code encodes project paths by replacing `/` with `-`, keeping the leading dash:
+
+- `/tmp/foo` → `-tmp-foo`
+- `/home/user/project` → `-home-user-project`
+
+**Event Flow:**
+
+1. Test spawns LLM API Proxy with scenario file
+2. Test creates PTY and spawns agent pointing to proxy
+3. Test sends prompt text via PTY
+4. Agent creates/updates session files
+5. Session watcher detects file changes, parses entries
+6. SessionFileEvents converted to TestEvents
+
+**Current Limitations:**
+
+- **OpenCode only (full support)**: OpenCode works reliably because:
+  - Uses `opencode run` command (non-interactive)
+  - Creates session files even for direct API calls
+  - Session format is well-understood
+
+- **Claude Code (WIP)**: Currently not creating session files because:
+  - The ACP-format scenarios have `loadSession` capability
+  - Proxy sends "Session loaded successfully" as first response
+  - This confuses Claude Code's native mode which expects direct LLM responses
+  - Fix requires: native-mode scenarios without ACP sessionStart events
+
+- **Codex, Goose (not yet working)**: Similar issues with session file creation
+  and scenario compatibility.
+
+**Scenario Compatibility:**
+
+The current scenarios in `tests/scenarios/` are designed for ACP mode with
+`loadSession: true` capability. This generates `sessionStart` events that
+produce intermediate responses (like "Session loaded successfully") which
+native TUI agents don't expect.
+
+For native TUI mode to work properly:
+
+1. Create scenarios without `acp.capabilities.loadSession`
+2. Or make the proxy detect native mode and skip session-related responses
+3. Or create agent-specific scenario variants for native mode
+
+**Implementation Notes:**
+
+- Uses `portable_pty` crate for cross-platform PTY support
+- Session watchers are in `crates/ah-agents/src/session_watchers/`
+- Output matchers in `crates/ah-agents/src/output_matchers/` provide backup
+  event capture from terminal output when session files aren't available
 
 ## Matrix Testing Infrastructure
 
@@ -768,6 +883,7 @@ src/
 ├── acp_harness.rs             # AcpClientHarness (direct ACP)
 ├── local_task_harness.rs      # LocalTaskHarness (task manager socket)
 ├── rest_task_harness.rs       # RestTaskHarness (REST API + SSE)
+├── native_tui_harness.rs      # NativeTuiHarness (PTY + session file watching)
 │
 ├── # Matrix Testing
 ├── matrix_runner.rs           # Agent matrix runner
@@ -812,6 +928,7 @@ tests/
 ├── matrix_thinking.rs         # Thinking blocks
 ├── matrix_advanced.rs         # Cancellation, modes, permissions
 ├── matrix_harness_parity.rs   # Event parity across harnesses
+├── matrix_native_tui.rs       # Native TUI mode testing (PTY + session files)
 │
 ├── # Harness Tests
 ├── acp_harness_tests.rs       # ACP client harness validation
