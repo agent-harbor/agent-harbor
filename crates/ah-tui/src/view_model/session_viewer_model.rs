@@ -1897,4 +1897,101 @@ mod tests {
         let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
         let _ = writeln!(log, "PASSED");
     }
+
+    /// Verifies `build_dashboard_switch_command` produces a well-structured
+    /// shell command with the expected 3-level target resolution fallback
+    /// and explicit client discovery.
+    ///
+    /// This is a pure string-level test (no tmux server needed).
+    #[test]
+    fn dashboard_switch_command_structure() {
+        use std::io::Write;
+
+        let log_path = format!("/tmp/ah_cmd_structure_{}.log", std::process::id());
+        let mut log = std::fs::File::create(&log_path).expect("create log file");
+
+        let cmd = build_dashboard_switch_command("test-sock");
+
+        writeln!(log, "command:\n{cmd}").ok();
+
+        // 1. Socket name is interpolated correctly (no AHSOCK placeholder left).
+        assert!(
+            !cmd.contains("AHSOCK"),
+            "socket placeholder must be replaced (log: {log_path})"
+        );
+        assert!(
+            cmd.contains("test-sock"),
+            "command must contain the socket name (log: {log_path})"
+        );
+
+        // 2. Three-level fallback order: global (-gv) → session (-v) → window scan.
+        let global_pos = cmd
+            .find("show-options -gv @ah_dashboard_window")
+            .expect("must contain global option query");
+        let session_pos = cmd
+            .find("show-options -v @ah_dashboard_window")
+            .expect("must contain session option query");
+        let window_scan_pos =
+            cmd.find("list-windows -a").expect("must contain window scan fallback");
+        assert!(
+            global_pos < session_pos,
+            "global (-gv) must come before session (-v) (log: {log_path})"
+        );
+        assert!(
+            session_pos < window_scan_pos,
+            "session (-v) must come before window scan (log: {log_path})"
+        );
+
+        // 3. Client resolution via pane TTY.
+        assert!(
+            cmd.contains("pane_tty"),
+            "must resolve client via pane TTY matching (log: {log_path})"
+        );
+        assert!(
+            cmd.contains("list-clients"),
+            "must list clients for explicit client discovery (log: {log_path})"
+        );
+
+        // 4. Uses switch-client with explicit -c flag.
+        assert!(
+            cmd.contains("switch-client -c"),
+            "must use switch-client with explicit -c client (log: {log_path})"
+        );
+
+        // 5. Also has a bare switch-client fallback (no -c) when client
+        //    discovery fails.
+        let switch_with_c = cmd.find("switch-client -c").unwrap();
+        let bare_switch_pos =
+            cmd[switch_with_c + 1..].find("switch-client -t").map(|p| p + switch_with_c + 1);
+        assert!(
+            bare_switch_pos.is_some(),
+            "must have a bare switch-client fallback (log: {log_path})"
+        );
+
+        writeln!(log, "PASSED").ok();
+    }
+
+    /// Verifies `switch_to_dashboard_window_sync` is a no-op when TMUX
+    /// is not set (avoids spawning tmux commands outside tmux).
+    #[test]
+    fn sync_switch_is_noop_without_tmux_env() {
+        use std::io::Write;
+
+        let log_path = format!("/tmp/ah_sync_noop_{}.log", std::process::id());
+        let mut log = std::fs::File::create(&log_path).expect("create log file");
+
+        // Ensure TMUX is not set for this test. The function checks
+        // `std::env::var_os("TMUX")` and returns early if absent.
+        // We can't unset env vars safely in a multi-threaded test, but
+        // the CI/test environment should not have TMUX set.
+        if std::env::var_os("TMUX").is_some() {
+            writeln!(log, "SKIPPED: TMUX is set in this environment").ok();
+            return;
+        }
+
+        // Call should return without error (no tmux subprocess spawned).
+        switch_to_dashboard_window_sync();
+
+        writeln!(log, "PASSED: sync switch was no-op without TMUX").ok();
+    }
 }
