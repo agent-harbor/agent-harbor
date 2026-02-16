@@ -12,6 +12,20 @@ use ah_credentials::{
 use std::collections::HashMap;
 use tempfile::TempDir;
 
+/// Create a test credentials config for the given temp dir
+fn test_config(temp_dir: &TempDir) -> CredentialsConfig {
+    CredentialsConfig {
+        storage_path: Some(temp_dir.path().to_path_buf()),
+        default_accounts: HashMap::new(),
+        auto_verify: Default::default(),
+        crypto: Default::default(),
+        selection_strategy: Default::default(),
+        proxy_auto_switch: false,
+        base_config_dir: None,
+        ah_home_override: None,
+    }
+}
+
 /// Tests that adding accounts with conflicting aliases is rejected.
 #[tokio::test]
 async fn test_registry_alias_collision_detection() {
@@ -23,14 +37,7 @@ async fn test_registry_alias_collision_detection() {
     }
 
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let registry = AccountRegistry::new(config);
 
@@ -66,14 +73,7 @@ async fn test_registry_name_collision_prevention() {
     }
 
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let registry = AccountRegistry::new(config);
 
@@ -101,14 +101,7 @@ async fn test_registry_name_collision_prevention() {
 #[tokio::test]
 async fn test_registry_edge_case_names() {
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let registry = AccountRegistry::new(config);
 
@@ -177,14 +170,7 @@ async fn test_registry_edge_case_names() {
 #[tokio::test]
 async fn test_registry_operations_with_many_accounts() {
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let registry = AccountRegistry::new(config.clone());
 
@@ -261,14 +247,7 @@ async fn test_registry_operations_with_many_accounts() {
 #[tokio::test]
 async fn test_registry_concurrent_operations() {
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let registry = AccountRegistry::new(config);
 
@@ -375,14 +354,7 @@ async fn test_registry_validation_edge_cases() {
 #[tokio::test]
 async fn test_identifier_uniqueness_tracking() {
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let registry = AccountRegistry::new(config);
 

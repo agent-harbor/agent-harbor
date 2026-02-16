@@ -300,6 +300,21 @@ impl AccountRegistry {
         self.accounts.iter().filter(|account| account.agent == *agent).collect()
     }
 
+    /// Get active accounts for a specific agent software type.
+    ///
+    /// Returns only accounts with `AccountStatus::Active`, sorted by `last_used`
+    /// (most recently used first) for consistent ordering.
+    pub fn active_accounts_for_agent(&self, agent: &AgentSoftware) -> Vec<&Account> {
+        let mut accounts: Vec<_> = self
+            .accounts
+            .iter()
+            .filter(|account| account.agent == *agent && account.status == AccountStatus::Active)
+            .collect();
+        // Sort by last_used descending (most recently used first)
+        accounts.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+        accounts
+    }
+
     /// Check if an identifier (name or alias) is already taken.
     ///
     /// Note: With the new storage layout, account names can be shared across
@@ -411,6 +426,112 @@ mod tests {
         assert_eq!(removed, Some(account1));
         assert_eq!(registry.len(), 1);
         assert_eq!(registry.find_account("codex-work"), None);
+    }
+
+    // =========================================================================
+    // M9 active_accounts_for_agent Tests
+    // =========================================================================
+
+    /// Test: active_accounts_for_agent filters by Active status.
+    #[test]
+    fn test_active_accounts_for_agent_filters_inactive() {
+        let mut registry = AccountRegistry::new();
+
+        // Add mix of active and inactive accounts
+        let mut active1 = Account::new("active1".to_string(), AgentSoftware::Claude);
+        active1.status = AccountStatus::Active;
+
+        let mut inactive = Account::new("inactive".to_string(), AgentSoftware::Claude);
+        inactive.status = AccountStatus::Inactive;
+
+        let mut expired = Account::new("expired".to_string(), AgentSoftware::Claude);
+        expired.status = AccountStatus::Expired;
+
+        let mut error = Account::new("error".to_string(), AgentSoftware::Claude);
+        error.status = AccountStatus::Error;
+
+        let mut active2 = Account::new("active2".to_string(), AgentSoftware::Claude);
+        active2.status = AccountStatus::Active;
+
+        registry.add_account(active1);
+        registry.add_account(inactive);
+        registry.add_account(expired);
+        registry.add_account(error);
+        registry.add_account(active2);
+
+        let active_accounts = registry.active_accounts_for_agent(&AgentSoftware::Claude);
+        assert_eq!(
+            active_accounts.len(),
+            2,
+            "Should only return active accounts"
+        );
+
+        let names: Vec<_> = active_accounts.iter().map(|a| a.name.as_str()).collect();
+        assert!(names.contains(&"active1"), "Should include active1");
+        assert!(names.contains(&"active2"), "Should include active2");
+    }
+
+    /// Test: active_accounts_for_agent sorts by last_used descending.
+    #[test]
+    fn test_active_accounts_for_agent_sorted_by_last_used() {
+        let mut registry = AccountRegistry::new();
+
+        // Create accounts with different last_used times
+        let mut oldest = Account::new("oldest".to_string(), AgentSoftware::Codex);
+        oldest.status = AccountStatus::Active;
+        oldest.last_used = chrono::Utc::now() - chrono::Duration::days(7);
+        oldest.created = oldest.last_used - chrono::Duration::hours(1);
+
+        let mut middle = Account::new("middle".to_string(), AgentSoftware::Codex);
+        middle.status = AccountStatus::Active;
+        middle.last_used = chrono::Utc::now() - chrono::Duration::days(3);
+        middle.created = middle.last_used - chrono::Duration::hours(1);
+
+        let mut newest = Account::new("newest".to_string(), AgentSoftware::Codex);
+        newest.status = AccountStatus::Active;
+        // newest uses default (now)
+
+        // Add in random order
+        registry.add_account(middle);
+        registry.add_account(oldest);
+        registry.add_account(newest);
+
+        let accounts = registry.active_accounts_for_agent(&AgentSoftware::Codex);
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(accounts[0].name, "newest", "Most recent should be first");
+        assert_eq!(accounts[1].name, "middle", "Middle should be second");
+        assert_eq!(accounts[2].name, "oldest", "Oldest should be last");
+    }
+
+    /// Test: active_accounts_for_agent filters by agent type.
+    #[test]
+    fn test_active_accounts_for_agent_filters_by_agent() {
+        let mut registry = AccountRegistry::new();
+
+        let mut claude = Account::new("claude-account".to_string(), AgentSoftware::Claude);
+        claude.status = AccountStatus::Active;
+
+        let mut codex = Account::new("codex-account".to_string(), AgentSoftware::Codex);
+        codex.status = AccountStatus::Active;
+
+        registry.add_account(claude);
+        registry.add_account(codex);
+
+        let claude_accounts = registry.active_accounts_for_agent(&AgentSoftware::Claude);
+        assert_eq!(claude_accounts.len(), 1);
+        assert_eq!(claude_accounts[0].name, "claude-account");
+
+        let codex_accounts = registry.active_accounts_for_agent(&AgentSoftware::Codex);
+        assert_eq!(codex_accounts.len(), 1);
+        assert_eq!(codex_accounts[0].name, "codex-account");
+    }
+
+    /// Test: active_accounts_for_agent returns empty for no matches.
+    #[test]
+    fn test_active_accounts_for_agent_empty() {
+        let registry = AccountRegistry::new();
+        let accounts = registry.active_accounts_for_agent(&AgentSoftware::Claude);
+        assert!(accounts.is_empty(), "Empty registry should return empty");
     }
 
     /// Verifies AccountRegistry serializes to TOML and deserializes correctly.

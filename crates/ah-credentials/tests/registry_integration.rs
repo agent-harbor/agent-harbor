@@ -10,6 +10,20 @@ use ah_credentials::{
 };
 use std::collections::HashMap;
 
+/// Create a test credentials config for the given temp dir
+fn test_config(temp_dir: &tempfile::TempDir) -> CredentialsConfig {
+    CredentialsConfig {
+        storage_path: Some(temp_dir.path().to_path_buf()),
+        default_accounts: HashMap::new(),
+        auto_verify: Default::default(),
+        crypto: Default::default(),
+        selection_strategy: Default::default(),
+        proxy_auto_switch: false,
+        base_config_dir: None,
+        ah_home_override: None,
+    }
+}
+
 /// Tests complete registry lifecycle: add, find, alias, mark used, save, reload.
 #[tokio::test]
 async fn test_registry_full_lifecycle() {
@@ -20,14 +34,7 @@ async fn test_registry_full_lifecycle() {
     }
 
     let temp_dir = tempfile::TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let registry = AccountRegistry::new(config.clone());
 
@@ -128,14 +135,7 @@ async fn test_registry_error_cases() {
     }
 
     let temp_dir = tempfile::TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let registry = AccountRegistry::new(config);
 
@@ -175,14 +175,7 @@ async fn test_registry_with_aliases() {
     }
 
     let temp_dir = tempfile::TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let registry = AccountRegistry::new(config);
 
@@ -240,6 +233,8 @@ async fn test_default_account_for_agent() {
         default_accounts,
         auto_verify: Default::default(),
         crypto: Default::default(),
+        selection_strategy: Default::default(),
+        proxy_auto_switch: false,
         base_config_dir: None,
         ah_home_override: None,
     };

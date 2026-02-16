@@ -6,6 +6,31 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Strategy for selecting which credential account to use when multiple are available.
+///
+/// This controls how the system chooses between multiple active accounts for the same
+/// agent type during session creation. See M9 of Credentials-Management.status.md.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionStrategy {
+    /// Default behavior: use config defaults, most-recently-used, or prompt.
+    /// This matches the M5 priority chain without additional rotation logic.
+    #[default]
+    Default,
+
+    /// Round-robin selection: cycle through active accounts in order.
+    /// Tracks rotation state per agent type, wraps around when reaching the end.
+    /// Works even when no usage/limit data is available.
+    RoundRobin,
+
+    /// Highest-limit selection: pick the account with the largest remaining quota.
+    /// Uses cached telemetry data from M6 auto-verification.
+    /// Falls back to round-robin when no limit data is available.
+    HighestLimit,
+}
+
 /// Credentials-related configuration section
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -26,6 +51,17 @@ pub struct CredentialsConfig {
     /// Cryptography tunables (Argon2 + cache TTL)
     #[serde(default)]
     pub crypto: CryptoTunables,
+
+    /// Strategy for selecting credentials when multiple accounts are available.
+    /// Options: "default", "round-robin", "highest-limit"
+    #[serde(default)]
+    pub selection_strategy: SelectionStrategy,
+
+    /// Enable automatic credential switching in the proxy on 401/403/429 errors.
+    /// When enabled, the proxy will try alternate credentials before failing.
+    /// This provides defense-in-depth alongside selection strategies.
+    #[serde(default)]
+    pub proxy_auto_switch: bool,
 
     /// Base configuration directory (resolved by config-core)
     /// This is set when extracting from resolved configuration
@@ -165,6 +201,14 @@ impl CredentialsConfig {
         Ok(self.storage_dir()?.join("temp"))
     }
 
+    /// Get the rotation state file path for tracking round-robin selection indices.
+    ///
+    /// This file stores per-agent rotation indices that persist across process restarts,
+    /// enabling round-robin credential selection to continue from where it left off.
+    pub fn rotation_state_file(&self) -> Result<PathBuf, crate::Error> {
+        Ok(self.storage_dir()?.join("rotation-state.toml"))
+    }
+
     /// Get the default account for a given agent type
     pub fn default_account_for_agent(&self, agent: &str) -> Option<&str> {
         self.default_accounts.get(agent).map(|s| s.as_str())
@@ -202,6 +246,8 @@ mod tests {
             default_accounts: HashMap::new(),
             auto_verify: Default::default(),
             crypto: Default::default(),
+            selection_strategy: Default::default(),
+            proxy_auto_switch: false,
             base_config_dir: None,
             ah_home_override: None,
         };
@@ -231,6 +277,8 @@ mod tests {
             default_accounts,
             auto_verify: Default::default(),
             crypto: Default::default(),
+            selection_strategy: Default::default(),
+            proxy_auto_switch: false,
             base_config_dir: None,
             ah_home_override: None,
         };
@@ -252,5 +300,76 @@ mod tests {
         let config = AutoVerifyConfig::default();
         assert!(!config.on_start);
         assert!(config.interval.is_none());
+    }
+
+    // =========================================================================
+    // M9 Selection Strategy Tests
+    // =========================================================================
+
+    /// Verifies SelectionStrategy defaults to Default.
+    #[test]
+    fn test_selection_strategy_default() {
+        let strategy = SelectionStrategy::default();
+        assert_eq!(strategy, SelectionStrategy::Default);
+    }
+
+    /// Verifies SelectionStrategy serializes to kebab-case.
+    #[test]
+    fn test_selection_strategy_serialization() {
+        // Test Default
+        let json = serde_json::to_string(&SelectionStrategy::Default).unwrap();
+        assert_eq!(json, r#""default""#);
+
+        // Test RoundRobin
+        let json = serde_json::to_string(&SelectionStrategy::RoundRobin).unwrap();
+        assert_eq!(json, r#""round-robin""#);
+
+        // Test HighestLimit
+        let json = serde_json::to_string(&SelectionStrategy::HighestLimit).unwrap();
+        assert_eq!(json, r#""highest-limit""#);
+    }
+
+    /// Verifies SelectionStrategy deserializes from kebab-case.
+    #[test]
+    fn test_selection_strategy_deserialization() {
+        let default: SelectionStrategy = serde_json::from_str(r#""default""#).unwrap();
+        assert_eq!(default, SelectionStrategy::Default);
+
+        let round_robin: SelectionStrategy = serde_json::from_str(r#""round-robin""#).unwrap();
+        assert_eq!(round_robin, SelectionStrategy::RoundRobin);
+
+        let highest_limit: SelectionStrategy = serde_json::from_str(r#""highest-limit""#).unwrap();
+        assert_eq!(highest_limit, SelectionStrategy::HighestLimit);
+    }
+
+    /// Verifies CredentialsConfig includes selection-strategy and proxy-auto-switch.
+    #[test]
+    fn test_credentials_config_m9_options() {
+        let config = CredentialsConfig::default();
+        assert_eq!(config.selection_strategy, SelectionStrategy::Default);
+        assert!(!config.proxy_auto_switch);
+
+        // Test with custom values
+        let toml_config = r#"
+selection-strategy = "round-robin"
+proxy-auto-switch = true
+"#;
+        let parsed: CredentialsConfig = toml::from_str(toml_config).unwrap();
+        assert_eq!(parsed.selection_strategy, SelectionStrategy::RoundRobin);
+        assert!(parsed.proxy_auto_switch);
+    }
+
+    /// Verifies rotation_state_file returns correct path.
+    #[test]
+    fn test_rotation_state_file_path() {
+        let config = CredentialsConfig {
+            storage_path: Some("/custom/path".into()),
+            ..Default::default()
+        };
+        let rotation_file = config.rotation_state_file().unwrap();
+        assert_eq!(
+            rotation_file,
+            std::path::PathBuf::from("/custom/path/rotation-state.toml")
+        );
     }
 }

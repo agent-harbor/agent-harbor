@@ -16,6 +16,20 @@ use ah_credentials::{
 use std::collections::HashMap;
 use tempfile::TempDir;
 
+/// Create a test credentials config for the given temp dir
+fn test_config(temp_dir: &TempDir) -> CredentialsConfig {
+    CredentialsConfig {
+        storage_path: Some(temp_dir.path().to_path_buf()),
+        default_accounts: HashMap::new(),
+        auto_verify: Default::default(),
+        crypto: Default::default(),
+        selection_strategy: Default::default(),
+        proxy_auto_switch: false,
+        base_config_dir: None,
+        ah_home_override: None,
+    }
+}
+
 /// Verifies ensure_credentials_dirs creates storage, keys, and temp directories.
 #[tokio::test]
 async fn test_ensure_credentials_dirs() {
@@ -34,14 +48,7 @@ async fn test_ensure_credentials_dirs() {
     );
 
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Ensure directories are created
     ensure_credentials_dirs(&config).await.unwrap();
@@ -98,14 +105,7 @@ async fn test_schema_validation_rejects_malformed_data() {
     )
     .unwrap();
 
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Loading should fail due to schema validation
     let result = load_registry(&config).await;
@@ -137,14 +137,7 @@ async fn test_schema_validation_rejects_malformed_data() {
 #[tokio::test]
 async fn test_registry_save_load() {
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Create a registry with some accounts
     let mut registry = AccountRegistry::new();
@@ -182,14 +175,7 @@ async fn test_registry_save_load() {
 #[tokio::test]
 async fn test_empty_registry_save_load() {
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Save empty registry
     let registry = AccountRegistry::new();
@@ -204,14 +190,7 @@ async fn test_empty_registry_save_load() {
 #[tokio::test]
 async fn test_registry_load_nonexistent_file() {
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Load from non-existent file should return empty registry
     let loaded_registry = load_registry(&config).await.unwrap();
@@ -224,14 +203,7 @@ async fn test_plain_and_encrypted_credentials_coexist() {
     let log_path = test_utils::setup_test_logging("test_plain_and_encrypted_credentials_coexist");
 
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     let mut plain = Account::new("plain".into(), AgentSoftware::Codex);
     plain.encrypted = false;
@@ -284,14 +256,7 @@ async fn test_directory_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Create directories
     ensure_credentials_dirs(&config).await.unwrap();
@@ -315,14 +280,7 @@ async fn test_directory_permissions() {
 #[tokio::test]
 async fn test_validate_permissions_success() {
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Create directories
     ensure_credentials_dirs(&config).await.unwrap();
@@ -338,14 +296,7 @@ async fn test_file_permissions_accounts_toml() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Create directories first
     ensure_credentials_dirs(&config).await.unwrap();
@@ -378,14 +329,7 @@ async fn test_credential_file_permissions_and_validation() {
     }
 
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Create credential file (plaintext for test)
     let path = write_credential_file(
@@ -421,14 +365,7 @@ async fn test_stale_metadata_cleanup_on_load() {
     }
 
     let temp_dir = TempDir::new().unwrap();
-    let config = CredentialsConfig {
-        storage_path: Some(temp_dir.path().to_path_buf()),
-        default_accounts: HashMap::new(),
-        auto_verify: Default::default(),
-        crypto: Default::default(),
-        base_config_dir: None,
-        ah_home_override: None,
-    };
+    let config = test_config(&temp_dir);
 
     // Build registry with a stale error account
     let mut registry = AccountRegistry::new();
