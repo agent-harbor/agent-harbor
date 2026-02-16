@@ -59,6 +59,7 @@ Session management scenarios:
 - `session_new_and_load.yaml` - Session create/load lifecycle
 - `pause_resume.yaml` - Pause/resume functionality
 - `prompt_turn_basic.yaml` - Basic prompt flow
+- `repository_catalog_startup` - Verifies TUI startup populates `repository_catalog` from legacy `repos` table (see `crates/ah-core/tests/repository_catalog_*_tests.rs`)
 
 ### permissions/
 
@@ -137,6 +138,7 @@ Simple demonstration scenarios:
 3. Only create component-specific directories for scenarios with narrow, non-reusable focus
 4. Consider reusing or extending existing scenarios when possible
 5. Add appropriate tags for discoverability
+6. For database integration scenarios, see `crates/ah-core/tests/repository_catalog_*_tests.rs`
 
 ## Running Tests with Scenarios
 

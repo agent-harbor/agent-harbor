@@ -898,6 +898,7 @@ dependencies = [
  "interprocess",
  "libc",
  "mockall 0.12.1",
+ "proptest",
  "regex",
  "reqwest 0.12.28",
  "sandbox-proto",
