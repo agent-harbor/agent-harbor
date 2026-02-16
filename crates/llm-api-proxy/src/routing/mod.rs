@@ -223,6 +223,7 @@ impl DynamicRouter {
             api_format,
             api_key: config.api_key.clone(),
             headers: config.headers.clone(),
+            auth_mode: config.auth_mode,
         }
     }
 

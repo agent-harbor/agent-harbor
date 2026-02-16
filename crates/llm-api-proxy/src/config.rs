@@ -49,6 +49,7 @@ impl Default for ProxyConfig {
                 weight: 1,
                 rate_limit_rpm: Some(50), // Anthropic rate limit
                 timeout_seconds: Some(300),
+                auth_mode: AuthMode::default(),
             },
         );
 
@@ -69,6 +70,7 @@ impl Default for ProxyConfig {
                 weight: 1,
                 rate_limit_rpm: Some(10000), // OpenAI rate limit
                 timeout_seconds: Some(60),
+                auth_mode: AuthMode::default(),
             },
         );
 
@@ -89,6 +91,7 @@ impl Default for ProxyConfig {
                 weight: 1,
                 rate_limit_rpm: Some(1000), // OpenRouter rate limit
                 timeout_seconds: Some(60),
+                auth_mode: AuthMode::default(),
             },
         );
 
@@ -104,6 +107,7 @@ impl Default for ProxyConfig {
                 weight: 1,
                 rate_limit_rpm: None,
                 timeout_seconds: None,
+                auth_mode: AuthMode::default(),
             },
         );
 
@@ -160,6 +164,26 @@ impl Default for ServerConfig {
     }
 }
 
+/// Authentication mode for provider credentials.
+///
+/// This determines how the proxy authenticates requests to the upstream provider.
+/// Different auth modes require different header construction and may enable
+/// special features like tool name transformation or User-Agent spoofing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    /// Standard API key authentication (default).
+    /// For Anthropic: uses `x-api-key` header.
+    /// For OpenAI: uses `Authorization: Bearer` header.
+    #[default]
+    ApiKey,
+
+    /// OAuth/subscription token authentication.
+    /// For Anthropic (Claude Code OAuth): uses `Authorization: Bearer` with special beta headers.
+    /// For OpenAI (ChatGPT subscription): routes to `chatgpt.com/backend-api/codex/responses`.
+    OAuthSubscription,
+}
+
 /// Provider configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
@@ -186,6 +210,13 @@ pub struct ProviderConfig {
 
     /// Timeout in seconds for this provider
     pub timeout_seconds: Option<u64>,
+
+    /// Authentication mode for this provider.
+    /// Defaults to `ApiKey` (standard API key authentication).
+    /// When set to `OAuthSubscription`, enables subscription credential proxying
+    /// with provider-specific header injection and endpoint routing.
+    #[serde(default)]
+    pub auth_mode: AuthMode,
 }
 
 /// Routing configuration

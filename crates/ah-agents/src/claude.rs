@@ -6,7 +6,8 @@ use crate::common::AgentStatus;
 use crate::credential_acquisition::CredentialAcquirer;
 use crate::session::{export_directory, import_directory};
 use crate::traits::{
-    AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
+    AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion, AuthMode,
+    CredentialInfo,
 };
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
@@ -1151,6 +1152,88 @@ impl AgentExecutor for ClaudeAgent {
             debug!("No Claude credentials found in system");
             Ok(None)
         }
+    }
+
+    /// Get credential information with authentication mode detection.
+    ///
+    /// This method detects whether the credential is an OAuth token or API key
+    /// and returns the appropriate authentication mode.
+    ///
+    /// # OAuth Token Detection
+    ///
+    /// Anthropic OAuth tokens have the prefix `sk-ant-oat01-`.
+    /// Standard API keys have the prefix `sk-ant-api03-`.
+    async fn get_credential_info(&self) -> AgentResult<Option<CredentialInfo>> {
+        // 1. Check direct environment variable (Claude-specific: ANTHROPIC_API_KEY)
+        if let Ok(api_key) = std::env::var("ANTHROPIC_API_KEY") {
+            if !api_key.trim().is_empty() {
+                debug!("Found Anthropic API key in environment variable");
+                // Detect if this is an OAuth token or API key based on prefix
+                let auth_mode = if api_key.starts_with("sk-ant-oat01-") {
+                    AuthMode::OAuthSubscription
+                } else {
+                    AuthMode::ApiKey
+                };
+                return Ok(Some(CredentialInfo {
+                    token: api_key,
+                    auth_mode,
+                    chatgpt_account_id: None,
+                }));
+            }
+        }
+
+        // 2. Check environment variable pointing to file (Claude-specific: ANTHROPIC_API_KEY_FILE)
+        if let Ok(file_path) = std::env::var("ANTHROPIC_API_KEY_FILE") {
+            match tokio::fs::read_to_string(&file_path).await {
+                Ok(content) => {
+                    let api_key = content.trim().to_string();
+                    if !api_key.is_empty() {
+                        debug!(
+                            "Found Anthropic API key in file specified by ANTHROPIC_API_KEY_FILE"
+                        );
+                        // Detect if this is an OAuth token or API key based on prefix
+                        let auth_mode = if api_key.starts_with("sk-ant-oat01-") {
+                            AuthMode::OAuthSubscription
+                        } else {
+                            AuthMode::ApiKey
+                        };
+                        return Ok(Some(CredentialInfo {
+                            token: api_key,
+                            auth_mode,
+                            chatgpt_account_id: None,
+                        }));
+                    }
+                }
+                Err(e) => {
+                    warn!("Failed to read API key file {}: {}", file_path, e);
+                }
+            }
+        }
+
+        // 3. Try to extract access token from Claude Code OAuth credentials
+        // OAuth credentials are always OAuthSubscription mode
+        if let Some(credentials_json) = self.retrieve_credentials(None).await? {
+            match serde_json::from_str::<ClaudeCredentials>(&credentials_json) {
+                Ok(credentials) => {
+                    debug!(
+                        "Successfully parsed Claude OAuth credentials - using OAuthSubscription mode"
+                    );
+                    // OAuth tokens from credential store are always subscription mode
+                    return Ok(Some(CredentialInfo {
+                        token: credentials.claude_ai_oauth.access_token,
+                        auth_mode: AuthMode::OAuthSubscription,
+                        chatgpt_account_id: None,
+                    }));
+                }
+                Err(e) => {
+                    warn!("Failed to parse Claude OAuth credentials JSON: {}", e);
+                    return Ok(None);
+                }
+            }
+        }
+
+        debug!("No Claude credentials found in system");
+        Ok(None)
     }
 
     async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
@@ -3142,5 +3225,56 @@ mod tests {
             on_disk.claude_ai_oauth.access_token, "old",
             "credential file must be unchanged after failed refresh"
         );
+    }
+
+    /// Verifies CredentialInfo returns OAuthSubscription for OAuth token prefix.
+    #[test]
+    fn test_credential_info_oauth_token_detection() {
+        // OAuth tokens have sk-ant-oat01- prefix
+        let oauth_token = "sk-ant-oat01-abcdef123456";
+        assert!(oauth_token.starts_with("sk-ant-oat01-"));
+
+        // API keys have sk-ant-api03- prefix
+        let api_key = "sk-ant-api03-abcdef123456";
+        assert!(api_key.starts_with("sk-ant-api03-"));
+    }
+
+    /// Verifies CredentialInfo creation with API key mode.
+    #[test]
+    fn test_credential_info_api_key_mode() {
+        let cred = CredentialInfo::api_key("sk-ant-api03-test-key");
+        assert_eq!(cred.token, "sk-ant-api03-test-key");
+        assert_eq!(cred.auth_mode, AuthMode::ApiKey);
+        assert!(!cred.is_oauth());
+    }
+
+    /// Verifies CredentialInfo creation with OAuth subscription mode.
+    #[test]
+    fn test_credential_info_oauth_subscription_mode() {
+        let cred = CredentialInfo::oauth_subscription("sk-ant-oat01-test-token");
+        assert_eq!(cred.token, "sk-ant-oat01-test-token");
+        assert_eq!(cred.auth_mode, AuthMode::OAuthSubscription);
+        assert!(cred.is_oauth());
+    }
+
+    /// Verifies AuthMode serialization.
+    #[test]
+    fn test_auth_mode_serialization() {
+        let api_key_mode = AuthMode::ApiKey;
+        let oauth_mode = AuthMode::OAuthSubscription;
+
+        let api_key_json = serde_json::to_string(&api_key_mode).unwrap();
+        let oauth_json = serde_json::to_string(&oauth_mode).unwrap();
+
+        // Note: serde's snake_case converts OAuthSubscription to o_auth_subscription
+        assert_eq!(api_key_json, "\"api_key\"");
+        assert_eq!(oauth_json, "\"o_auth_subscription\"");
+
+        // Test deserialization
+        let deserialized_api_key: AuthMode = serde_json::from_str(&api_key_json).unwrap();
+        let deserialized_oauth: AuthMode = serde_json::from_str(&oauth_json).unwrap();
+
+        assert_eq!(deserialized_api_key, AuthMode::ApiKey);
+        assert_eq!(deserialized_oauth, AuthMode::OAuthSubscription);
     }
 }

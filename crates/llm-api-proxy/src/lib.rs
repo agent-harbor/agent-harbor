@@ -12,11 +12,19 @@ pub mod openai_responses_types;
 pub mod proxy;
 pub mod routing;
 pub mod scenario;
+pub mod subscription_mode;
 pub mod translation_common;
 
-pub use config::ProxyConfig;
+pub use config::{AuthMode, ProxyConfig};
 pub use error::{Error, Result};
 pub use proxy::LlmApiProxy;
+
+/// Subscription credential proxying support
+pub use subscription_mode::{
+    build_anthropic_oauth_headers, build_openai_chatgpt_headers, get_subscription_endpoint,
+    is_anthropic_api_key, is_anthropic_oauth_token, transform_request_tool_names,
+    transform_tool_name,
+};
 
 /// Version information
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use llm_api_proxy::{
-    config::{ProviderConfig, ProxyConfig, ScenarioConfig},
+    config::{AuthMode, ProviderConfig, ProxyConfig, ScenarioConfig},
     converters::ApiFormat,
     proxy::{
         ModelMapping, ProviderDefinition, ProxyMode, ProxyRequest, SessionConfig, SessionManager,
@@ -1528,6 +1528,7 @@ async fn test_session_preparation_and_retrieval() {
         name: "anthropic".to_string(),
         base_url: "https://api.anthropic.com".to_string(),
         headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
+        auth_mode: AuthMode::default(),
     }];
 
     // Create test model mappings
@@ -1569,6 +1570,7 @@ async fn test_session_config_deduplication() {
         name: "anthropic".to_string(),
         base_url: "https://api.anthropic.com".to_string(),
         headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
+        auth_mode: AuthMode::default(),
     }];
 
     let model_mappings = vec![ModelMapping {
@@ -1614,6 +1616,7 @@ async fn test_session_end() {
         name: "anthropic".to_string(),
         base_url: "https://api.anthropic.com".to_string(),
         headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
+        auth_mode: AuthMode::default(),
     }];
 
     let model_mappings = vec![ModelMapping {
@@ -1652,6 +1655,7 @@ async fn test_session_model_routing_substring_matching() {
             name: "anthropic".to_string(),
             base_url: "https://api.anthropic.com".to_string(),
             headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
+            auth_mode: AuthMode::default(),
         },
         ProviderDefinition {
             name: "openai".to_string(),
@@ -1660,6 +1664,7 @@ async fn test_session_model_routing_substring_matching() {
                 "authorization".to_string(),
                 "Bearer openai-key".to_string(),
             )]),
+            auth_mode: AuthMode::default(),
         },
     ];
 
@@ -1698,6 +1703,7 @@ async fn test_session_model_routing_substring_matching() {
                     weight: 1,
                     rate_limit_rpm: None,
                     timeout_seconds: None,
+                    auth_mode: AuthMode::default(),
                 },
             ),
             (
@@ -1714,6 +1720,7 @@ async fn test_session_model_routing_substring_matching() {
                     weight: 1,
                     rate_limit_rpm: None,
                     timeout_seconds: None,
+                    auth_mode: AuthMode::default(),
                 },
             ),
         ]),
@@ -1764,6 +1771,7 @@ async fn test_session_model_routing_priority() {
             name: "anthropic".to_string(),
             base_url: "https://api.anthropic.com".to_string(),
             headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
+            auth_mode: AuthMode::default(),
         },
         ProviderDefinition {
             name: "special".to_string(),
@@ -1772,6 +1780,7 @@ async fn test_session_model_routing_priority() {
                 "authorization".to_string(),
                 "Bearer special-key".to_string(),
             )]),
+            auth_mode: AuthMode::default(),
         },
     ];
 
@@ -1801,6 +1810,7 @@ async fn test_session_model_routing_priority() {
                     weight: 1,
                     rate_limit_rpm: None,
                     timeout_seconds: None,
+                    auth_mode: AuthMode::default(),
                 },
             ),
             (
@@ -1814,6 +1824,7 @@ async fn test_session_model_routing_priority() {
                     weight: 1,
                     rate_limit_rpm: None,
                     timeout_seconds: None,
+                    auth_mode: AuthMode::default(),
                 },
             ),
         ]),
@@ -1860,6 +1871,7 @@ async fn test_session_model_routing_default_fallback() {
             name: "anthropic".to_string(),
             base_url: "https://api.anthropic.com".to_string(),
             headers: HashMap::from([("authorization".to_string(), "Bearer test-key".to_string())]),
+            auth_mode: AuthMode::default(),
         },
         ProviderDefinition {
             name: "openai".to_string(),
@@ -1868,6 +1880,7 @@ async fn test_session_model_routing_default_fallback() {
                 "authorization".to_string(),
                 "Bearer openai-key".to_string(),
             )]),
+            auth_mode: AuthMode::default(),
         },
     ];
 
@@ -1890,6 +1903,7 @@ async fn test_session_model_routing_default_fallback() {
                     weight: 1,
                     rate_limit_rpm: None,
                     timeout_seconds: None,
+                    auth_mode: AuthMode::default(),
                 },
             ),
             (
@@ -1903,6 +1917,7 @@ async fn test_session_model_routing_default_fallback() {
                     weight: 1,
                     rate_limit_rpm: None,
                     timeout_seconds: None,
+                    auth_mode: AuthMode::default(),
                 },
             ),
         ]),
