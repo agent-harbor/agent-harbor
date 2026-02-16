@@ -9,9 +9,11 @@
 //! - Configuration integration with precedence rules
 //! - Validation routines for account names and agent types
 //! - Encryption support for sensitive credentials
+//! - Health verification with telemetry collection (M6)
 pub mod config;
 pub mod crypto;
 pub mod error;
+pub mod health;
 pub mod registry;
 pub mod storage;
 pub mod types;
@@ -24,8 +26,14 @@ pub use crypto::{
     encrypt_credential_data, generate_salt, rotate_account_key,
 };
 pub use error::{Error, Result};
+pub use health::{
+    AccountHealthResult, HealthCheckOptions, HealthCheckSummary, check_account_health,
+    check_health_status, get_verify_interval, should_verify_on_start,
+};
 pub use registry::AccountRegistry;
-pub use types::{Account, AccountStatus, AgentSoftware};
+pub use types::{
+    Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult,
+};
 
 /// Test utilities for logging and fixtures
 pub mod test_utils {

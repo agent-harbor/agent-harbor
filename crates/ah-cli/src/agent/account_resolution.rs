@@ -19,8 +19,9 @@ use tracing::{debug, info, warn};
 /// Result of account resolution, indicating how credentials should be obtained.
 #[derive(Debug, Clone)]
 pub enum ResolvedCredentials {
-    /// Use a specific stored account with credentials copied from the registry
-    Account(Account),
+    /// Use a specific stored account with credentials copied from the registry.
+    /// Boxed to avoid large enum variant size difference (Account includes telemetry).
+    Account(Box<Account>),
     /// No stored account - fall back to environment variables / existing behavior
     EnvironmentFallback,
 }
@@ -85,7 +86,7 @@ pub async fn resolve_account(
                 "Using explicitly specified account '{}' for {:?}",
                 account.name, agent
             );
-            return Ok(ResolvedCredentials::Account(account));
+            return Ok(ResolvedCredentials::Account(Box::new(account)));
         }
 
         // Try by alias or name across all agents (account implies agent type)
@@ -96,7 +97,7 @@ pub async fn resolve_account(
                 "Using account '{}' (implies agent {:?})",
                 account.name, account.agent
             );
-            return Ok(ResolvedCredentials::Account(account));
+            return Ok(ResolvedCredentials::Account(Box::new(account)));
         }
 
         // Account not found - this is an error for explicit specification
@@ -118,7 +119,7 @@ pub async fn resolve_account(
                 "Using account '{}' from task metadata for {:?}",
                 account.name, agent
             );
-            return Ok(ResolvedCredentials::Account(account));
+            return Ok(ResolvedCredentials::Account(Box::new(account)));
         }
 
         // Task hint not found - warn but continue
@@ -142,7 +143,7 @@ pub async fn resolve_account(
                 "Using default account '{}' for {:?} from config",
                 account.name, agent
             );
-            return Ok(ResolvedCredentials::Account(account));
+            return Ok(ResolvedCredentials::Account(Box::new(account)));
         }
 
         // Also check by alias
@@ -152,7 +153,7 @@ pub async fn resolve_account(
                     "Using default account '{}' for {:?} from config (via alias)",
                     account.name, agent
                 );
-                return Ok(ResolvedCredentials::Account(account));
+                return Ok(ResolvedCredentials::Account(Box::new(account)));
             }
         }
 
@@ -181,7 +182,7 @@ pub async fn resolve_account(
                 "Using only active account '{}' for {:?}",
                 account.name, agent
             );
-            Ok(ResolvedCredentials::Account(account))
+            Ok(ResolvedCredentials::Account(Box::new(account)))
         }
         _ => {
             // Multiple accounts - sort by last_used and potentially prompt
@@ -199,7 +200,7 @@ pub async fn resolve_account(
                 "Using most recently used account '{}' for {:?} (non-interactive)",
                 account.name, agent
             );
-            Ok(ResolvedCredentials::Account(account))
+            Ok(ResolvedCredentials::Account(Box::new(account)))
         }
     }
 }
@@ -243,14 +244,14 @@ async fn prompt_account_selection(accounts: &[Account]) -> Result<ResolvedCreden
             "User selected default (most recent) account '{}'",
             account.name
         );
-        return Ok(ResolvedCredentials::Account(account));
+        return Ok(ResolvedCredentials::Account(Box::new(account)));
     }
 
     match input.parse::<usize>() {
         Ok(n) if n >= 1 && n <= accounts.len() => {
             let account = accounts[n - 1].clone();
             info!("User selected account '{}'", account.name);
-            Ok(ResolvedCredentials::Account(account))
+            Ok(ResolvedCredentials::Account(Box::new(account)))
         }
         _ => {
             anyhow::bail!(
@@ -447,7 +448,7 @@ mod tests {
     #[test]
     fn test_effective_agent_from_account() {
         let account = make_account("test", AgentSoftware::Claude, AccountStatus::Active);
-        let resolved = ResolvedCredentials::Account(account);
+        let resolved = ResolvedCredentials::Account(Box::new(account));
 
         // Even if CLI specified Codex, account's type (Claude) takes precedence
         let effective = effective_agent_for_account(AgentSoftware::Codex, &resolved);

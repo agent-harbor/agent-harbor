@@ -1259,7 +1259,7 @@ impl AgentStartArgs {
         match resolved_credentials {
             ResolvedCredentials::Account(account) => {
                 // Copy credentials from registry to agent home directory
-                self.copy_registry_credentials(account, &home_dir).await?;
+                self.copy_registry_credentials(account.as_ref(), &home_dir).await?;
 
                 // Disable default credential copying since we've already set them up
                 config = config.copy_credentials(false);
