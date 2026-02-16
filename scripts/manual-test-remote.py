@@ -834,18 +834,25 @@ def run_smoke_validation(remote_info: Dict[str, object]) -> None:
                 len(items),
                 sessions_endpoint,
             )
+            # Under the session-centric API, newly-created sessions start as
+            # "queued" (the loop driver transitions them to "running").  Accept
+            # any non-terminal status as evidence that the mock server created
+            # the session successfully.
+            active_statuses = {"queued", "running"}
             active = [
                 item
                 for item in items
-                if isinstance(item, dict) and item.get("status") == "running"
+                if isinstance(item, dict) and item.get("status") in active_statuses
             ]
             if server_type.lower().startswith("mock"):
                 if not active:
                     raise RuntimeError(
-                        "Smoke validation expected at least one running session in mock dataset"
+                        "Smoke validation expected at least one active session in mock dataset"
                     )
                 logging.info(
-                    "Smoke validation: %d session(s) reporting status=running", len(active)
+                    "Smoke validation: %d active session(s) (statuses: %s)",
+                    len(active),
+                    ", ".join(sorted({item.get("status", "?") for item in active})),
                 )
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"Smoke validation failed for {sessions_endpoint}: {exc}") from exc

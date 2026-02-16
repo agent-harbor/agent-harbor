@@ -109,11 +109,10 @@ fn manual_remote_smoke_rest() {
 
 /// Verifies manual-test-remote.py runs successfully in mock mode.
 ///
-/// NOTE: This test is ignored because the task endpoints are now stubs that return
-/// NotImplemented. The loop driver now manages tasks at a higher layer.
-/// TODO: Update manual-test-remote.py to use the session-centric API.
+/// Under the session-centric API, `create_sample_task` creates sessions with
+/// `status: "queued"` (the loop driver would transition them to `running`).
+/// The smoke validator accepts any non-terminal status as success.
 #[test]
-#[ignore = "Task endpoints are now stubs - manual-test-remote.py needs redesign for session-centric API"]
 fn manual_remote_smoke_mock() {
     let root = project_root();
     let script = root.join("scripts/manual-test-remote.py");
@@ -167,8 +166,8 @@ fn manual_remote_smoke_mock() {
     let log_contents =
         fs::read_to_string(&script_log).expect("unable to read manual-test script log");
     assert!(
-        log_contents.contains("status=running"),
-        "expected script log to mention running sessions"
+        log_contents.contains("active session(s)"),
+        "expected script log to confirm active sessions were found"
     );
 }
 
