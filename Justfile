@@ -309,6 +309,64 @@ test-nix-install-reset:
     echo "Reset all store paths to null in $INSTALL_NIX"
     git diff --no-color "$INSTALL_NIX" 2>/dev/null || true
 
+# Run Nix installation tests against a local store-paths.json (uses current branch's paths)
+# This generates store-paths.json for the current branch and serves it locally, then runs tests.
+# This avoids hitting the production URL and ensures tests use the correct store paths.
+#
+# Examples:
+#   just test-nix-install-local                    # Test all distros using local store-paths
+#   just test-nix-install-local ubuntu:24.04       # Test specific distro
+#   just test-nix-install-local --watch fedora:41  # Watch mode with local store-paths
+test-nix-install-local +ARGS="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    # Generate store-paths.json locally
+    LOCAL_DIR="{{root-dir}}/tests/nix-install-test/.local-server"
+    mkdir -p "$LOCAL_DIR"
+
+    echo "Generating local store-paths.json..."
+    just generate-store-paths latest "$LOCAL_DIR"
+
+    # Find an available port
+    PORT=8888
+    while netstat -tuln 2>/dev/null | grep -q ":$PORT "; do
+        PORT=$((PORT + 1))
+        if [[ $PORT -gt 9000 ]]; then
+            echo "Error: Could not find an available port between 8888 and 9000"
+            exit 1
+        fi
+    done
+
+    LOCAL_URL="http://host.docker.internal:$PORT"
+    echo "Starting local HTTP server on $LOCAL_URL..."
+
+    # Start Python HTTP server in background
+    cd "$LOCAL_DIR"
+    python3 -m http.server $PORT &
+    SERVER_PID=$!
+    cd - >/dev/null
+
+    # Cleanup function
+    cleanup() {
+        echo "Stopping local HTTP server..."
+        kill $SERVER_PID 2>/dev/null || true
+        rm -rf "$LOCAL_DIR"
+    }
+    trap cleanup EXIT
+
+    # Wait for server to start
+    sleep 1
+    if ! curl -fsSL "$LOCAL_URL/store-paths.json" >/dev/null 2>&1; then
+        echo "Error: Local HTTP server failed to start"
+        exit 1
+    fi
+    echo "Local server ready: $LOCAL_URL/store-paths.json"
+
+    # Run tests with local INSTALL_BASE_URL
+    echo ""
+    echo "Running tests with INSTALL_BASE_URL=$LOCAL_URL..."
+    INSTALL_BASE_URL="$LOCAL_URL" {{root-dir}}/tests/nix-install-test/docker-test.sh {{ARGS}}
 
 [doc('Run a command to clean the repository of untracked files')]
 clean:
