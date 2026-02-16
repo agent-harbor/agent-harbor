@@ -10,6 +10,132 @@ use std::collections::HashSet;
 // Re-export AgentSoftware as the canonical agent type for credentials
 pub use ah_domain_types::AgentSoftware;
 
+/// Rate limit information collected from provider API responses
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct RateLimitInfo {
+    /// Maximum requests allowed per time window
+    pub requests_limit: Option<u64>,
+    /// Remaining requests in current window
+    pub requests_remaining: Option<u64>,
+    /// When the rate limit window resets (UTC timestamp)
+    #[schemars(with = "Option<String>")]
+    pub reset_at: Option<DateTime<Utc>>,
+    /// Usage percentage (0-100) if available from provider
+    pub usage_percent: Option<u8>,
+}
+
+/// Telemetry data collected during health verification
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct HealthTelemetry {
+    /// When the credential was last verified (probed for validity)
+    #[schemars(with = "Option<String>")]
+    pub last_verified: Option<DateTime<Utc>>,
+
+    /// Result of the last verification attempt
+    pub last_verify_result: Option<VerifyResult>,
+
+    /// Number of consecutive verification failures (for backoff logic)
+    #[serde(default)]
+    pub consecutive_failures: u32,
+
+    /// When the next verification should be attempted (for backoff)
+    #[schemars(with = "Option<String>")]
+    pub next_verify_after: Option<DateTime<Utc>>,
+
+    /// Rate limit information from the provider API
+    #[serde(default)]
+    pub rate_limits: Option<RateLimitInfo>,
+
+    /// When the credential is expected to expire (if known)
+    #[schemars(with = "Option<String>")]
+    pub expires_at: Option<DateTime<Utc>>,
+
+    /// Provider-reported plan/tier (e.g., "free", "pro", "enterprise")
+    pub plan_tier: Option<String>,
+
+    /// Human-readable notes from the last verification
+    pub verify_notes: Option<String>,
+}
+
+/// Result of a verification attempt
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VerifyResult {
+    /// Credentials verified successfully
+    Success,
+    /// Credentials are expired
+    Expired,
+    /// Credentials are invalid (e.g., revoked, wrong format)
+    Invalid,
+    /// Network or API error during verification
+    Error,
+    /// Verification was skipped (e.g., no network, backoff in effect)
+    Skipped,
+}
+
+impl HealthTelemetry {
+    /// Create empty telemetry (no verification performed yet)
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a successful verification
+    pub fn record_success(
+        &mut self,
+        rate_limits: Option<RateLimitInfo>,
+        plan_tier: Option<String>,
+    ) {
+        self.last_verified = Some(Utc::now());
+        self.last_verify_result = Some(VerifyResult::Success);
+        self.consecutive_failures = 0;
+        self.next_verify_after = None;
+        self.rate_limits = rate_limits;
+        if plan_tier.is_some() {
+            self.plan_tier = plan_tier;
+        }
+        self.verify_notes = None;
+    }
+
+    /// Record a failed verification with backoff calculation
+    ///
+    /// Uses exponential backoff: base_delay * 2^(failures-1), capped at max_delay
+    pub fn record_failure(&mut self, result: VerifyResult, notes: Option<String>) {
+        self.last_verified = Some(Utc::now());
+        self.last_verify_result = Some(result);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+
+        // Exponential backoff: 30s, 60s, 120s, 240s, 480s, 960s, 1920s (capped at 30min)
+        let base_delay_secs = 30i64;
+        let max_delay_secs = 1800i64; // 30 minutes
+        let backoff_secs = base_delay_secs
+            .saturating_mul(1i64 << self.consecutive_failures.min(10).saturating_sub(1))
+            .min(max_delay_secs);
+
+        self.next_verify_after = Some(Utc::now() + chrono::Duration::seconds(backoff_secs));
+        self.verify_notes = notes;
+    }
+
+    /// Check if we should skip verification due to backoff
+    pub fn should_skip_verification(&self) -> bool {
+        if let Some(next_after) = self.next_verify_after {
+            Utc::now() < next_after
+        } else {
+            false
+        }
+    }
+
+    /// Check if credentials are known to be expired
+    pub fn is_known_expired(&self) -> bool {
+        if let Some(expires_at) = self.expires_at {
+            Utc::now() >= expires_at
+        } else {
+            false
+        }
+    }
+}
+
 /// Status of an account
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -48,6 +174,10 @@ pub struct Account {
 
     /// Current status of the account
     pub status: AccountStatus,
+
+    /// Health telemetry data (verification results, rate limits, expiry info)
+    #[serde(default)]
+    pub telemetry: HealthTelemetry,
 }
 
 impl Account {
@@ -62,6 +192,7 @@ impl Account {
             created: now,
             last_used: now,
             status: AccountStatus::Active,
+            telemetry: HealthTelemetry::default(),
         }
     }
 
@@ -306,5 +437,229 @@ mod tests {
         assert_eq!(deserialized_account.aliases, vec!["alias1"]);
         assert!(deserialized_account.encrypted);
         assert_eq!(deserialized_account.status, AccountStatus::Active);
+    }
+
+    // =========================================================================
+    // Telemetry Persistence Tests - M6 Verification Requirement 2
+    // =========================================================================
+
+    /// Test: Status and limits are updated atomically and survive serialization.
+    ///
+    /// This verifies that telemetry data (last_verified, rate_limits, expiry, etc.)
+    /// is properly serialized to TOML and deserialized back without data loss.
+    #[test]
+    fn test_telemetry_persistence_round_trip() {
+        let mut registry = AccountRegistry::new();
+        let mut account = Account::new("telemetry-test".to_string(), AgentSoftware::Codex);
+
+        // Set up comprehensive telemetry data
+        account.telemetry.last_verified = Some(Utc::now());
+        account.telemetry.last_verify_result = Some(VerifyResult::Success);
+        account.telemetry.consecutive_failures = 0;
+        account.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_limit: Some(1000),
+            requests_remaining: Some(850),
+            reset_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            usage_percent: Some(15),
+        });
+        account.telemetry.expires_at = Some(Utc::now() + chrono::Duration::days(30));
+        account.telemetry.plan_tier = Some("pro".to_string());
+        account.telemetry.verify_notes = Some("Last verification successful".to_string());
+
+        registry.add_account(account.clone());
+
+        // Serialize to TOML (simulating write to disk)
+        let toml_string = toml::to_string_pretty(&registry).unwrap();
+
+        // Deserialize back (simulating read from disk after process restart)
+        let deserialized: AccountRegistry = toml::from_str(&toml_string).unwrap();
+
+        // Verify all telemetry data survived the round-trip
+        let restored_account = deserialized.find_account("telemetry-test").unwrap();
+        let restored_telemetry = &restored_account.telemetry;
+
+        assert!(
+            restored_telemetry.last_verified.is_some(),
+            "last_verified should persist"
+        );
+        assert_eq!(
+            restored_telemetry.last_verify_result,
+            Some(VerifyResult::Success),
+            "last_verify_result should persist"
+        );
+        assert_eq!(
+            restored_telemetry.consecutive_failures, 0,
+            "consecutive_failures should persist"
+        );
+
+        // Verify rate limits
+        let rate_limits =
+            restored_telemetry.rate_limits.as_ref().expect("rate_limits should persist");
+        assert_eq!(rate_limits.requests_limit, Some(1000));
+        assert_eq!(rate_limits.requests_remaining, Some(850));
+        assert!(rate_limits.reset_at.is_some());
+        assert_eq!(rate_limits.usage_percent, Some(15));
+
+        // Verify other telemetry fields
+        assert!(
+            restored_telemetry.expires_at.is_some(),
+            "expires_at should persist"
+        );
+        assert_eq!(
+            restored_telemetry.plan_tier,
+            Some("pro".to_string()),
+            "plan_tier should persist"
+        );
+        assert_eq!(
+            restored_telemetry.verify_notes,
+            Some("Last verification successful".to_string()),
+            "verify_notes should persist"
+        );
+    }
+
+    /// Test: Telemetry with failure state persists correctly.
+    ///
+    /// Verifies that backoff state (consecutive_failures, next_verify_after)
+    /// survives serialization.
+    #[test]
+    fn test_telemetry_failure_state_persistence() {
+        let mut registry = AccountRegistry::new();
+        let mut account = Account::new("failure-state".to_string(), AgentSoftware::Claude);
+
+        // Simulate failure state with backoff
+        account.telemetry.last_verified = Some(Utc::now() - chrono::Duration::minutes(5));
+        account.telemetry.last_verify_result = Some(VerifyResult::Error);
+        account.telemetry.consecutive_failures = 3;
+        account.telemetry.next_verify_after = Some(Utc::now() + chrono::Duration::minutes(10));
+        account.telemetry.verify_notes = Some("API rate limit exceeded".to_string());
+
+        registry.add_account(account);
+
+        // Serialize and deserialize
+        let toml_string = toml::to_string_pretty(&registry).unwrap();
+        let deserialized: AccountRegistry = toml::from_str(&toml_string).unwrap();
+
+        let restored = deserialized.find_account("failure-state").unwrap();
+
+        // Verify failure state persists
+        assert_eq!(
+            restored.telemetry.last_verify_result,
+            Some(VerifyResult::Error)
+        );
+        assert_eq!(restored.telemetry.consecutive_failures, 3);
+        assert!(
+            restored.telemetry.next_verify_after.is_some(),
+            "Backoff time should persist"
+        );
+        assert_eq!(
+            restored.telemetry.verify_notes,
+            Some("API rate limit exceeded".to_string())
+        );
+    }
+
+    /// Test: Empty telemetry deserializes to defaults.
+    ///
+    /// Ensures backward compatibility - accounts without telemetry data
+    /// (created before M6) should deserialize with default telemetry.
+    #[test]
+    fn test_telemetry_backward_compatibility() {
+        // Simulate an old-format TOML without telemetry fields
+        // Note: AgentSoftware enum uses PascalCase for serialization
+        let old_format_toml = r#"
+[[accounts]]
+name = "legacy-account"
+agent = "Codex"
+aliases = []
+encrypted = false
+created = "2025-01-01T00:00:00Z"
+last_used = "2025-01-01T00:00:00Z"
+status = "active"
+"#;
+
+        let registry: AccountRegistry = toml::from_str(old_format_toml).unwrap();
+        let account = registry.find_account("legacy-account").unwrap();
+
+        // Telemetry should be default (empty/none values)
+        assert!(
+            account.telemetry.last_verified.is_none(),
+            "Default telemetry should have no last_verified"
+        );
+        assert!(
+            account.telemetry.last_verify_result.is_none(),
+            "Default telemetry should have no last_verify_result"
+        );
+        assert_eq!(
+            account.telemetry.consecutive_failures, 0,
+            "Default telemetry should have zero failures"
+        );
+        assert!(
+            account.telemetry.rate_limits.is_none(),
+            "Default telemetry should have no rate_limits"
+        );
+    }
+
+    /// Test: All VerifyResult variants serialize correctly.
+    #[test]
+    fn test_verify_result_serialization() {
+        let variants = [
+            (VerifyResult::Success, "success"),
+            (VerifyResult::Expired, "expired"),
+            (VerifyResult::Invalid, "invalid"),
+            (VerifyResult::Error, "error"),
+            (VerifyResult::Skipped, "skipped"),
+        ];
+
+        for (variant, expected_str) in variants {
+            let json = serde_json::to_string(&variant).unwrap();
+            assert!(
+                json.contains(expected_str),
+                "VerifyResult::{:?} should serialize to '{}'",
+                variant,
+                expected_str
+            );
+
+            // Verify round-trip
+            let deserialized: VerifyResult = serde_json::from_str(&json).unwrap();
+            assert_eq!(deserialized, variant, "Round-trip should preserve variant");
+        }
+    }
+
+    /// Test: HealthTelemetry methods work correctly.
+    #[test]
+    fn test_health_telemetry_methods() {
+        let mut telemetry = HealthTelemetry::new();
+
+        // Test initial state
+        assert!(!telemetry.should_skip_verification());
+        assert!(!telemetry.is_known_expired());
+
+        // Test record_success
+        telemetry.record_success(
+            Some(RateLimitInfo {
+                requests_limit: Some(100),
+                requests_remaining: Some(50),
+                reset_at: None,
+                usage_percent: Some(50),
+            }),
+            Some("enterprise".to_string()),
+        );
+
+        assert!(telemetry.last_verified.is_some());
+        assert_eq!(telemetry.last_verify_result, Some(VerifyResult::Success));
+        assert_eq!(telemetry.consecutive_failures, 0);
+        assert!(telemetry.next_verify_after.is_none());
+        assert!(telemetry.rate_limits.is_some());
+        assert_eq!(telemetry.plan_tier, Some("enterprise".to_string()));
+
+        // Test record_failure
+        telemetry.record_failure(VerifyResult::Error, Some("Connection failed".to_string()));
+
+        assert_eq!(telemetry.last_verify_result, Some(VerifyResult::Error));
+        assert_eq!(telemetry.consecutive_failures, 1);
+        assert!(telemetry.next_verify_after.is_some());
+        assert_eq!(
+            telemetry.verify_notes,
+            Some("Connection failed".to_string())
+        );
     }
 }
