@@ -28,6 +28,12 @@ use crate::{
     view_model::{MouseAction, Msg as ViewModelMsg, ViewModel, input::InputState},
 };
 
+/// Dashboard tick interval for background polling work (loading state, etc.).
+///
+/// A 100ms cadence keeps UI state updates responsive while cutting idle wakeups
+/// significantly compared to a 16ms frame-style tick.
+const DASHBOARD_TICK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Run the dashboard application with injected dependencies
 pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::error::Error>> {
     // Install signal handler for graceful shutdown
@@ -94,8 +100,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // Create channels for event handling
     let (tx_ev, rx_ev) = chan::unbounded::<Event>();
 
-    // Use coalescing tick channel that never builds a backlog
-    let rx_tick = chan::tick(Duration::from_millis(16));
+    // Use a coalescing tick channel that never builds a backlog.
+    // This tick is for background polling, not frame rendering.
+    let rx_tick = chan::tick(DASHBOARD_TICK_INTERVAL);
 
     // Event reader thread
     thread::spawn(move || {
@@ -471,6 +478,15 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
 
                 if view_model.take_exit_request() {
                     break;
+                }
+
+                // Skip refresh work when there is no redraw request and no task-card
+                // activity waiting to be surfaced.
+                if !view_model.needs_redraw
+                    && !view_model.needs_full_clear
+                    && !view_model.has_pending_task_events()
+                {
+                    continue;
                 }
 
                 refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
