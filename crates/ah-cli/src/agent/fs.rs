@@ -19,6 +19,26 @@ use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tracing::debug;
+
+fn is_expected_provider_unavailable_error(err: &ah_fs_snapshots::Error) -> bool {
+    match err {
+        ah_fs_snapshots::Error::Provider { message } => {
+            message.contains("No suitable provider found")
+                || message.contains(" is not available for ")
+                || message.contains(" provider is not enabled ")
+                || message.contains("Snapshots are disabled")
+        }
+        _ => false,
+    }
+}
+
+fn should_suppress_snapshot_hook_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<ah_fs_snapshots::Error>()
+            .is_some_and(is_expected_provider_unavailable_error)
+    })
+}
 /// JSON output for filesystem status
 #[derive(Serialize, Deserialize, Clone)]
 struct FsCapabilitiesJson {
@@ -433,8 +453,11 @@ impl AgentFsCommands {
         let result = match ah_snapshot_service::take_snapshot(request).await {
             Ok(r) => r,
             Err(e) => {
-                debug!("Snapshot skipped: {:#}", e);
-                return Ok(());
+                if should_suppress_snapshot_hook_error(&e) {
+                    debug!("Snapshot skipped (provider unavailable): {:#}", e);
+                    return Ok(());
+                }
+                return Err(e);
             }
         };
 
@@ -960,5 +983,88 @@ impl AgentFsCommands {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_expected_provider_unavailable_error, should_suppress_snapshot_hook_error};
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_cli_fs_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create log file");
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn suppresses_known_provider_unavailable_errors() {
+        let mut log = TestLog::new("suppresses_known_provider_unavailable_errors");
+        let err = ah_fs_snapshots::Error::provider(
+            "Requested provider AgentFs is not available for /tmp",
+        );
+        let suppress = is_expected_provider_unavailable_error(&err);
+        let _ = writeln!(log.file, "suppress={suppress}, err={err}");
+        assert!(
+            suppress,
+            "expected unavailable provider error to be suppressed"
+        );
+    }
+
+    #[test]
+    fn does_not_suppress_unexpected_provider_failures() {
+        let mut log = TestLog::new("does_not_suppress_unexpected_provider_failures");
+        let err = anyhow::Error::from(ah_fs_snapshots::Error::provider(
+            "daemon responded with malformed metadata payload",
+        ));
+        let suppress = should_suppress_snapshot_hook_error(&err);
+        let _ = writeln!(log.file, "suppress={suppress}, err={err:#}");
+        assert!(!suppress, "unexpected provider errors must propagate");
+    }
+
+    #[test]
+    fn does_not_suppress_non_provider_errors() {
+        let mut log = TestLog::new("does_not_suppress_non_provider_errors");
+        let err = anyhow::Error::from(ah_fs_snapshots::Error::snapshot_creation(
+            "permission denied creating snapshot",
+        ));
+        let suppress = should_suppress_snapshot_hook_error(&err);
+        let _ = writeln!(log.file, "suppress={suppress}, err={err:#}");
+        assert!(!suppress, "non-provider errors must propagate");
     }
 }
