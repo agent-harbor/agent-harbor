@@ -36,6 +36,16 @@ pub enum Error {
     #[error("Rate limit exceeded: {message}")]
     RateLimit { message: String },
 
+    #[error("All credentials exhausted for provider {provider}: {message}")]
+    CredentialsExhausted { provider: String, message: String },
+
+    #[error("Credential error for {provider}: {status} - {message}")]
+    CredentialError {
+        provider: String,
+        status: u16,
+        message: String,
+    },
+
     #[error("Serialization error: {source}")]
     Serialization {
         #[from]

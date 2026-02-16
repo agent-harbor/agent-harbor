@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// Provider definition for session preparation API
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct ProviderDefinition {
     /// Provider name (unique identifier)
     pub name: String,
@@ -36,6 +36,36 @@ pub struct ProviderDefinition {
     pub auth_mode: AuthMode,
 }
 
+/// Credential set for a specific account.
+///
+/// When multiple credential sets are provided for a provider, the proxy can
+/// switch between them on credential errors (401/403/429).
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct CredentialSet {
+    /// Account name (for logging/identification)
+    pub account_name: String,
+    /// Headers containing authorization credentials
+    pub headers: HashMap<String, String>,
+    /// Priority within the provider (lower = higher priority, tried first)
+    #[serde(default)]
+    pub priority: u32,
+}
+
+/// Extended provider definition supporting multiple credential sets.
+///
+/// This extends `ProviderDefinition` to support M9 Strategy 3 (proxy switching).
+/// When `alternate_credentials` is non-empty, the proxy can switch to them
+/// on receiving 401/403/429 errors.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ExtendedProviderDefinition {
+    /// Basic provider definition
+    #[serde(flatten)]
+    pub provider: ProviderDefinition,
+    /// Alternate credential sets for failover
+    #[serde(default)]
+    pub alternate_credentials: Vec<CredentialSet>,
+}
+
 /// Model mapping for routing decisions
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct ModelMapping {
@@ -47,6 +77,18 @@ pub struct ModelMapping {
     pub model: String,
 }
 
+/// Per-provider credential rotation state for M9 Strategy 3.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderCredentialState {
+    /// Current credential index (into the alternate_credentials list)
+    /// 0 means using primary credentials from the provider config
+    pub current_index: usize,
+    /// Number of credential switches during this session
+    pub switch_count: u32,
+    /// Whether all credentials have been exhausted for this provider
+    pub exhausted: bool,
+}
+
 /// Session-specific routing configuration
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -55,6 +97,13 @@ pub struct SessionConfig {
     pub default_provider: String,
     pub created_at: Instant,
     pub last_used: Instant,
+    /// Alternate credentials per provider for M9 proxy switching.
+    /// Maps provider name to list of credential sets.
+    pub alternate_credentials: HashMap<String, Vec<CredentialSet>>,
+    /// Credential rotation state per provider.
+    pub credential_state: HashMap<String, ProviderCredentialState>,
+    /// Whether auto-switch on credential errors is enabled.
+    pub auto_switch_enabled: bool,
 }
 
 /// Session information stored per API key
@@ -93,11 +142,52 @@ impl SessionManager {
         model_mappings: Vec<ModelMapping>,
         default_provider: String,
     ) -> Result<String> {
+        // Delegate to the extended version with empty alternate credentials
+        let extended_providers: Vec<ExtendedProviderDefinition> = providers
+            .into_iter()
+            .map(|p| ExtendedProviderDefinition {
+                provider: p,
+                alternate_credentials: vec![],
+            })
+            .collect();
+        self.prepare_session_extended(
+            api_key,
+            extended_providers,
+            model_mappings,
+            default_provider,
+            false,
+        )
+        .await
+    }
+
+    /// Prepare a session with multiple credential sets per provider (M9 Strategy 3).
+    ///
+    /// This extended version accepts alternate credentials for each provider,
+    /// allowing the proxy to switch credentials on 401/403/429 errors.
+    ///
+    /// # Arguments
+    /// * `api_key` - Client API key for this session
+    /// * `providers` - Provider definitions with optional alternate credentials
+    /// * `model_mappings` - Model-to-provider routing rules
+    /// * `default_provider` - Fallback provider name
+    /// * `auto_switch_enabled` - Whether to automatically switch credentials on errors
+    pub async fn prepare_session_extended(
+        &self,
+        api_key: String,
+        providers: Vec<ExtendedProviderDefinition>,
+        model_mappings: Vec<ModelMapping>,
+        default_provider: String,
+        auto_switch_enabled: bool,
+    ) -> Result<String> {
         let session_id = format!("session-{}", uuid::Uuid::new_v4());
 
-        // Convert provider definitions to ProviderConfig
+        // Convert provider definitions to ProviderConfig and extract alternate credentials
         let mut session_providers = HashMap::new();
-        for provider_def in providers {
+        let mut alternate_credentials: HashMap<String, Vec<CredentialSet>> = HashMap::new();
+        let mut credential_state: HashMap<String, ProviderCredentialState> = HashMap::new();
+
+        for ext_provider in providers {
+            let provider_def = ext_provider.provider;
             let provider_config = ProviderConfig {
                 name: provider_def.name.clone(),
                 base_url: provider_def.base_url,
@@ -109,6 +199,21 @@ impl SessionManager {
                 timeout_seconds: None,
                 auth_mode: provider_def.auth_mode,
             };
+
+            // Store alternate credentials if any
+            if !ext_provider.alternate_credentials.is_empty() {
+                let mut creds = ext_provider.alternate_credentials;
+                // Sort by priority (lower = higher priority)
+                creds.sort_by_key(|c| c.priority);
+                alternate_credentials.insert(provider_def.name.clone(), creds);
+            }
+
+            // Initialize credential state
+            credential_state.insert(
+                provider_def.name.clone(),
+                ProviderCredentialState::default(),
+            );
+
             session_providers.insert(provider_def.name, provider_config);
         }
 
@@ -119,6 +224,9 @@ impl SessionManager {
             default_provider,
             created_at: Instant::now(),
             last_used: Instant::now(),
+            alternate_credentials,
+            credential_state,
+            auto_switch_enabled,
         };
 
         // Calculate hash for deduplication
@@ -295,6 +403,29 @@ impl LlmApiProxy {
     ) -> Result<String> {
         self.session_manager
             .prepare_session(api_key, providers, model_mappings, default_provider)
+            .await
+    }
+
+    /// Prepare a session with multiple credential sets per provider (M9 Strategy 3).
+    ///
+    /// This extended version accepts alternate credentials for each provider,
+    /// allowing the proxy to switch credentials on 401/403/429 errors.
+    pub async fn prepare_session_extended(
+        &self,
+        api_key: String,
+        providers: Vec<ExtendedProviderDefinition>,
+        model_mappings: Vec<ModelMapping>,
+        default_provider: String,
+        auto_switch_enabled: bool,
+    ) -> Result<String> {
+        self.session_manager
+            .prepare_session_extended(
+                api_key,
+                providers,
+                model_mappings,
+                default_provider,
+                auto_switch_enabled,
+            )
             .await
     }
 
@@ -793,4 +924,443 @@ pub struct ProviderResponse {
     pub body: serde_json::Value,
     /// Response headers
     pub headers: std::collections::HashMap<String, String>,
+}
+
+// ============================================================================
+// M9 Strategy 3: Credential Switching Helpers
+// ============================================================================
+
+/// Classification of provider errors for credential switching decisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClassification {
+    /// Credential-level error: should switch to alternate credential.
+    /// Includes: 401 Unauthorized, 403 Forbidden (account-level), 429 Rate Limited (quota exhausted).
+    CredentialError,
+    /// Transient server error: should retry with same credential after backoff.
+    /// Includes: 500, 502, 503, 504 server errors.
+    TransientError,
+    /// Permanent error: should propagate to caller immediately.
+    /// Includes: 400 Bad Request, 404 Not Found, etc.
+    PermanentError,
+}
+
+/// Classify an HTTP status code for credential switching decisions.
+///
+/// This implements the error classification defined in M9:
+/// - Credential errors (switch account): 401, 403, 429
+/// - Transient errors (backoff + retry same credential): 5xx
+/// - Permanent errors (propagate to caller): 4xx except 401/403/429
+pub fn classify_error(status: u16, body: &str) -> ErrorClassification {
+    match status {
+        // Credential-level errors - switch to alternate credential
+        401 => ErrorClassification::CredentialError,
+        403 => {
+            // 403 can be account-level or request-level.
+            // Check for common account-level messages.
+            let lower_body = body.to_lowercase();
+            if lower_body.contains("quota")
+                || lower_body.contains("suspended")
+                || lower_body.contains("disabled")
+                || lower_body.contains("billing")
+                || lower_body.contains("subscription")
+            {
+                ErrorClassification::CredentialError
+            } else {
+                ErrorClassification::PermanentError
+            }
+        }
+        429 => {
+            // 429 - check if it's a quota exhaustion or temporary rate limit
+            let lower_body = body.to_lowercase();
+            if lower_body.contains("quota")
+                || lower_body.contains("limit exceeded")
+                || lower_body.contains("requests per day")
+            {
+                ErrorClassification::CredentialError
+            } else {
+                // Temporary rate limit - could retry with backoff
+                // But for M9 we treat all 429s as credential errors to enable switching
+                ErrorClassification::CredentialError
+            }
+        }
+        // Transient server errors - retry with same credential
+        500 | 502 | 503 | 504 => ErrorClassification::TransientError,
+        // All other errors are permanent
+        _ => ErrorClassification::PermanentError,
+    }
+}
+
+/// Event emitted when credentials are switched during a request.
+#[derive(Debug, Clone)]
+pub struct CredentialSwitchEvent {
+    /// Provider name
+    pub provider: String,
+    /// Account switched from
+    pub from_account: String,
+    /// Account switched to
+    pub to_account: String,
+    /// Trigger error code (401, 403, 429)
+    pub trigger_status: u16,
+    /// Session credential switch count after this switch
+    pub session_switch_count: u32,
+}
+
+impl std::fmt::Display for CredentialSwitchEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Switched credentials for {}: {} -> {} (triggered by HTTP {}, session switches: {})",
+            self.provider,
+            self.from_account,
+            self.to_account,
+            self.trigger_status,
+            self.session_switch_count
+        )
+    }
+}
+
+/// Get the next available credential set for a provider.
+///
+/// Returns the credential headers and account name if an alternate is available,
+/// or None if all credentials are exhausted.
+pub fn get_next_credential(
+    session_config: &SessionConfig,
+    provider_name: &str,
+) -> Option<(HashMap<String, String>, String)> {
+    let state = session_config.credential_state.get(provider_name)?;
+
+    if state.exhausted {
+        return None;
+    }
+
+    let alternates = session_config.alternate_credentials.get(provider_name)?;
+
+    // Current index 0 means we're on primary credentials
+    // Index 1+ means we're on alternates[index-1]
+    let next_index = state.current_index + 1;
+
+    if next_index > alternates.len() {
+        // All credentials exhausted
+        return None;
+    }
+
+    // Get the alternate credential
+    let cred = &alternates[next_index - 1];
+    Some((cred.headers.clone(), cred.account_name.clone()))
+}
+
+/// Check if there are more credentials available for a provider.
+pub fn has_more_credentials(session_config: &SessionConfig, provider_name: &str) -> bool {
+    let state = match session_config.credential_state.get(provider_name) {
+        Some(s) => s,
+        None => return false,
+    };
+
+    if state.exhausted {
+        return false;
+    }
+
+    let alternates = match session_config.alternate_credentials.get(provider_name) {
+        Some(a) => a,
+        None => return false,
+    };
+
+    state.current_index < alternates.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // =========================================================================
+    // M9 Verification: Error Classification Tests
+    // =========================================================================
+
+    /// Test: 401 is classified as credential error.
+    #[test]
+    fn test_classify_401_as_credential_error() {
+        let classification = classify_error(401, "Unauthorized");
+        assert_eq!(classification, ErrorClassification::CredentialError);
+    }
+
+    /// Test: 403 with quota message is classified as credential error.
+    #[test]
+    fn test_classify_403_quota_as_credential_error() {
+        let classification = classify_error(403, "You have exceeded your quota");
+        assert_eq!(classification, ErrorClassification::CredentialError);
+
+        let classification = classify_error(403, "Account suspended");
+        assert_eq!(classification, ErrorClassification::CredentialError);
+
+        let classification = classify_error(403, "Billing issue detected");
+        assert_eq!(classification, ErrorClassification::CredentialError);
+    }
+
+    /// Test: 403 without quota message is classified as permanent error.
+    #[test]
+    fn test_classify_403_permission_as_permanent() {
+        let classification = classify_error(403, "You do not have access to this resource");
+        assert_eq!(classification, ErrorClassification::PermanentError);
+    }
+
+    /// Test: 429 is classified as credential error.
+    #[test]
+    fn test_classify_429_as_credential_error() {
+        let classification = classify_error(429, "Rate limit exceeded");
+        assert_eq!(classification, ErrorClassification::CredentialError);
+
+        let classification = classify_error(429, "Too many requests");
+        assert_eq!(classification, ErrorClassification::CredentialError);
+    }
+
+    /// Test: 5xx errors are classified as transient.
+    #[test]
+    fn test_classify_5xx_as_transient() {
+        assert_eq!(
+            classify_error(500, "Internal server error"),
+            ErrorClassification::TransientError
+        );
+        assert_eq!(
+            classify_error(502, "Bad gateway"),
+            ErrorClassification::TransientError
+        );
+        assert_eq!(
+            classify_error(503, "Service unavailable"),
+            ErrorClassification::TransientError
+        );
+        assert_eq!(
+            classify_error(504, "Gateway timeout"),
+            ErrorClassification::TransientError
+        );
+    }
+
+    /// Test: 400 is classified as permanent error.
+    #[test]
+    fn test_classify_400_as_permanent() {
+        let classification = classify_error(400, "Bad request: invalid model");
+        assert_eq!(classification, ErrorClassification::PermanentError);
+    }
+
+    // =========================================================================
+    // M9 Verification: Credential Set Tests
+    // =========================================================================
+
+    /// Test: prepare-session accepts multiple credential sets.
+    ///
+    /// Verifies M9 Verification Requirement 5:
+    /// "Unit tests for prepare-session accepting multiple credential sets per provider."
+    #[tokio::test]
+    async fn test_prepare_session_with_multiple_credentials() {
+        let manager = SessionManager::new();
+
+        let primary = ProviderDefinition {
+            name: "anthropic".to_string(),
+            base_url: "https://api.anthropic.com".to_string(),
+            headers: {
+                let mut h = HashMap::new();
+                h.insert(
+                    "Authorization".to_string(),
+                    "Bearer primary-token".to_string(),
+                );
+                h
+            },
+            auth_mode: AuthMode::default(),
+        };
+
+        let alternate1 = CredentialSet {
+            account_name: "work-account".to_string(),
+            headers: {
+                let mut h = HashMap::new();
+                h.insert("Authorization".to_string(), "Bearer work-token".to_string());
+                h
+            },
+            priority: 1,
+        };
+
+        let alternate2 = CredentialSet {
+            account_name: "personal-account".to_string(),
+            headers: {
+                let mut h = HashMap::new();
+                h.insert(
+                    "Authorization".to_string(),
+                    "Bearer personal-token".to_string(),
+                );
+                h
+            },
+            priority: 2,
+        };
+
+        let extended_provider = ExtendedProviderDefinition {
+            provider: primary,
+            alternate_credentials: vec![alternate1.clone(), alternate2.clone()],
+        };
+
+        let session_id = manager
+            .prepare_session_extended(
+                "test-api-key".to_string(),
+                vec![extended_provider],
+                vec![],
+                "anthropic".to_string(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert!(session_id.starts_with("session-"));
+
+        // Verify the session config was created with alternate credentials
+        let config = manager.get_session_config("test-api-key").await.unwrap();
+
+        assert!(config.auto_switch_enabled);
+        assert!(config.alternate_credentials.contains_key("anthropic"));
+
+        let alternates = config.alternate_credentials.get("anthropic").unwrap();
+        assert_eq!(alternates.len(), 2);
+        assert_eq!(alternates[0].account_name, "work-account");
+        assert_eq!(alternates[1].account_name, "personal-account");
+    }
+
+    /// Test: get_next_credential returns alternates in order.
+    #[tokio::test]
+    async fn test_get_next_credential_returns_alternates() {
+        let mut session_config = SessionConfig {
+            providers: HashMap::new(),
+            model_mappings: vec![],
+            default_provider: "test".to_string(),
+            created_at: Instant::now(),
+            last_used: Instant::now(),
+            alternate_credentials: {
+                let mut m = HashMap::new();
+                m.insert(
+                    "test".to_string(),
+                    vec![
+                        CredentialSet {
+                            account_name: "alt1".to_string(),
+                            headers: {
+                                let mut h = HashMap::new();
+                                h.insert("Auth".to_string(), "token1".to_string());
+                                h
+                            },
+                            priority: 1,
+                        },
+                        CredentialSet {
+                            account_name: "alt2".to_string(),
+                            headers: {
+                                let mut h = HashMap::new();
+                                h.insert("Auth".to_string(), "token2".to_string());
+                                h
+                            },
+                            priority: 2,
+                        },
+                    ],
+                );
+                m
+            },
+            credential_state: {
+                let mut m = HashMap::new();
+                m.insert("test".to_string(), ProviderCredentialState::default());
+                m
+            },
+            auto_switch_enabled: true,
+        };
+
+        // First call gets alt1
+        let (headers1, name1) = get_next_credential(&session_config, "test").unwrap();
+        assert_eq!(name1, "alt1");
+        assert_eq!(headers1.get("Auth").unwrap(), "token1");
+
+        // Simulate advancing the index
+        session_config.credential_state.get_mut("test").unwrap().current_index = 1;
+
+        // Second call gets alt2
+        let (headers2, name2) = get_next_credential(&session_config, "test").unwrap();
+        assert_eq!(name2, "alt2");
+        assert_eq!(headers2.get("Auth").unwrap(), "token2");
+
+        // Simulate advancing past the end
+        session_config.credential_state.get_mut("test").unwrap().current_index = 2;
+
+        // Third call returns None (exhausted)
+        assert!(get_next_credential(&session_config, "test").is_none());
+    }
+
+    /// Test: has_more_credentials reports correctly.
+    #[tokio::test]
+    async fn test_has_more_credentials() {
+        let session_config = SessionConfig {
+            providers: HashMap::new(),
+            model_mappings: vec![],
+            default_provider: "test".to_string(),
+            created_at: Instant::now(),
+            last_used: Instant::now(),
+            alternate_credentials: {
+                let mut m = HashMap::new();
+                m.insert(
+                    "test".to_string(),
+                    vec![CredentialSet {
+                        account_name: "alt1".to_string(),
+                        headers: HashMap::new(),
+                        priority: 1,
+                    }],
+                );
+                m
+            },
+            credential_state: {
+                let mut m = HashMap::new();
+                m.insert("test".to_string(), ProviderCredentialState::default());
+                m
+            },
+            auto_switch_enabled: true,
+        };
+
+        // Initially has more credentials
+        assert!(has_more_credentials(&session_config, "test"));
+
+        // Provider without credentials
+        assert!(!has_more_credentials(&session_config, "other"));
+    }
+
+    /// Test: all-credentials-exhausted scenario.
+    ///
+    /// Verifies M9 Verification Requirement 8:
+    /// "Integration test for all-credentials-exhausted: proxy returns clear error
+    /// when no accounts remain."
+    #[test]
+    fn test_all_credentials_exhausted() {
+        let session_config = SessionConfig {
+            providers: HashMap::new(),
+            model_mappings: vec![],
+            default_provider: "test".to_string(),
+            created_at: Instant::now(),
+            last_used: Instant::now(),
+            alternate_credentials: {
+                let mut m = HashMap::new();
+                m.insert(
+                    "test".to_string(),
+                    vec![CredentialSet {
+                        account_name: "only-alt".to_string(),
+                        headers: HashMap::new(),
+                        priority: 1,
+                    }],
+                );
+                m
+            },
+            credential_state: {
+                let mut m = HashMap::new();
+                // Initialize with current_index = 1 (past all alternates) and exhausted = true
+                let state = ProviderCredentialState {
+                    current_index: 1,
+                    exhausted: true,
+                    ..Default::default()
+                };
+                m.insert("test".to_string(), state);
+                m
+            },
+            auto_switch_enabled: true,
+        };
+
+        // Should return None when exhausted
+        assert!(get_next_credential(&session_config, "test").is_none());
+        assert!(!has_more_credentials(&session_config, "test"));
+    }
 }

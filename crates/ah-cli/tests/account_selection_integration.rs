@@ -12,9 +12,10 @@
 //! Each test creates unique log files per AGENTS guidelines.
 
 use ah_credentials::{
-    config::CredentialsConfig,
+    config::{CredentialsConfig, SelectionStrategy},
+    rotation::{RotationState, load_rotation_state, save_rotation_state},
     storage::save_registry,
-    types::{Account, AccountRegistry, AccountStatus, AgentSoftware},
+    types::{Account, AccountRegistry, AccountStatus, AgentSoftware, RateLimitInfo},
 };
 use assert_cmd::prelude::*;
 use std::path::PathBuf;
@@ -56,6 +57,21 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         default_accounts: Default::default(),
         auto_verify: Default::default(),
         crypto: Default::default(),
+        selection_strategy: SelectionStrategy::Default,
+        proxy_auto_switch: false,
+        base_config_dir: None,
+        ah_home_override: None,
+    }
+}
+
+fn config_with_strategy(home: &TempDir, strategy: SelectionStrategy) -> CredentialsConfig {
+    CredentialsConfig {
+        storage_path: Some(home.path().join("credentials")),
+        default_accounts: Default::default(),
+        auto_verify: Default::default(),
+        crypto: Default::default(),
+        selection_strategy: strategy,
+        proxy_auto_switch: false,
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -522,6 +538,314 @@ fn credentials_use_hierarchical_layout() -> Result<(), Box<dyn std::error::Error
         account_dir.is_dir(),
         "Account should have its own directory"
     );
+
+    Ok(())
+}
+
+// =============================================================================
+// M9 Verification: Selection Strategy Tests
+// =============================================================================
+
+/// Tests rotation state file is created and persists across calls.
+///
+/// Verifies M9 Verification Requirement 2:
+/// "Unit tests for round-robin persistence: rotation index survives process restart."
+#[test]
+fn rotation_state_persists_to_disk() -> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let cfg = config_for(&home);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        // Ensure credentials directory exists
+        let storage_dir = cfg.storage_dir().unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        // Create and save rotation state
+        let mut state = RotationState::new();
+        state.set_index(&AgentSoftware::Claude, 3);
+        state.set_index(&AgentSoftware::Codex, 7);
+        save_rotation_state(&cfg, &state).await.unwrap();
+
+        // Verify file exists
+        let state_file = cfg.rotation_state_file().unwrap();
+        assert!(state_file.exists(), "Rotation state file should be created");
+
+        // Load state back (simulating process restart)
+        let loaded = load_rotation_state(&cfg).await.unwrap();
+        assert_eq!(
+            loaded.get_index(&AgentSoftware::Claude),
+            3,
+            "Claude index should persist"
+        );
+        assert_eq!(
+            loaded.get_index(&AgentSoftware::Codex),
+            7,
+            "Codex index should persist"
+        );
+    });
+
+    let log_path = write_test_log(
+        "rotation_state_persistence",
+        b"Rotation state persisted successfully",
+    );
+    assert!(log_path.exists());
+
+    Ok(())
+}
+
+/// Tests selection strategy config option is recognized.
+///
+/// Verifies M9 Verification Requirement 9:
+/// "Config parsing tests for new options."
+#[test]
+fn selection_strategy_config_parsing() -> Result<(), Box<dyn std::error::Error>> {
+    // Test round-robin strategy parsing
+    let toml_round_robin = r#"
+selection-strategy = "round-robin"
+"#;
+    let parsed: CredentialsConfig = toml::from_str(toml_round_robin)?;
+    assert_eq!(parsed.selection_strategy, SelectionStrategy::RoundRobin);
+
+    // Test highest-limit strategy parsing
+    let toml_highest_limit = r#"
+selection-strategy = "highest-limit"
+"#;
+    let parsed: CredentialsConfig = toml::from_str(toml_highest_limit)?;
+    assert_eq!(parsed.selection_strategy, SelectionStrategy::HighestLimit);
+
+    // Test default strategy parsing
+    let toml_default = r#"
+selection-strategy = "default"
+"#;
+    let parsed: CredentialsConfig = toml::from_str(toml_default)?;
+    assert_eq!(parsed.selection_strategy, SelectionStrategy::Default);
+
+    // Test proxy-auto-switch parsing
+    let toml_proxy_switch = r#"
+proxy-auto-switch = true
+"#;
+    let parsed: CredentialsConfig = toml::from_str(toml_proxy_switch)?;
+    assert!(parsed.proxy_auto_switch);
+
+    let log_path = write_test_log("selection_strategy_config", b"Config parsing successful");
+    assert!(log_path.exists());
+
+    Ok(())
+}
+
+/// Tests round-robin selection cycles through accounts correctly.
+///
+/// Verifies M9 Verification Requirement 1:
+/// "Unit tests for round-robin selection: cycles through N accounts in order,
+/// wraps around, skips inactive accounts."
+#[test]
+fn round_robin_selection_cycles_through_accounts() -> Result<(), Box<dyn std::error::Error>> {
+    use ah_cli::agent::credential_selection::select_credential;
+
+    let home = TempDir::new()?;
+    let cfg = config_with_strategy(&home, SelectionStrategy::RoundRobin);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        // Ensure storage directory exists
+        let storage_dir = cfg.storage_dir().unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        // Create test accounts
+        let accounts = vec![
+            Account::new("account-a".to_string(), AgentSoftware::Claude),
+            Account::new("account-b".to_string(), AgentSoftware::Claude),
+            Account::new("account-c".to_string(), AgentSoftware::Claude),
+        ];
+
+        // First selection should be account-a (index 0)
+        let sel1 = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(sel1.account.name, "account-a", "First should be account-a");
+
+        // Second selection should be account-b (index 1)
+        let sel2 = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(sel2.account.name, "account-b", "Second should be account-b");
+
+        // Third selection should be account-c (index 2)
+        let sel3 = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(sel3.account.name, "account-c", "Third should be account-c");
+
+        // Fourth selection should wrap to account-a (index 0)
+        let sel4 = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(
+            sel4.account.name, "account-a",
+            "Fourth should wrap to account-a"
+        );
+    });
+
+    let log_path = write_test_log("round_robin_cycles", b"Round-robin cycling successful");
+    assert!(log_path.exists());
+
+    Ok(())
+}
+
+/// Tests highest-limit selection picks account with most remaining quota.
+///
+/// Verifies M9 Verification Requirement 3:
+/// "Unit tests for highest-limit selection: picks account with most remaining quota"
+#[test]
+fn highest_limit_selection_picks_most_remaining() -> Result<(), Box<dyn std::error::Error>> {
+    use ah_cli::agent::credential_selection::select_credential;
+
+    let home = TempDir::new()?;
+    let cfg = config_with_strategy(&home, SelectionStrategy::HighestLimit);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        // Ensure storage directory exists
+        let storage_dir = cfg.storage_dir().unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        // Create accounts with different remaining quotas
+        let mut low_quota = Account::new("low-quota".to_string(), AgentSoftware::Codex);
+        low_quota.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_limit: Some(1000),
+            requests_remaining: Some(100),
+            reset_at: None,
+            usage_percent: Some(90),
+        });
+
+        let mut high_quota = Account::new("high-quota".to_string(), AgentSoftware::Codex);
+        high_quota.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_limit: Some(1000),
+            requests_remaining: Some(900),
+            reset_at: None,
+            usage_percent: Some(10),
+        });
+
+        let mut mid_quota = Account::new("mid-quota".to_string(), AgentSoftware::Codex);
+        mid_quota.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_limit: Some(1000),
+            requests_remaining: Some(500),
+            reset_at: None,
+            usage_percent: Some(50),
+        });
+
+        let accounts = vec![low_quota, high_quota, mid_quota];
+
+        // Should pick high-quota account
+        let selection = select_credential(&cfg, &AgentSoftware::Codex, &accounts).await.unwrap();
+
+        assert_eq!(
+            selection.account.name, "high-quota",
+            "Should select account with highest remaining quota"
+        );
+    });
+
+    let log_path = write_test_log(
+        "highest_limit_selection",
+        b"Highest-limit selection successful",
+    );
+    assert!(log_path.exists());
+
+    Ok(())
+}
+
+/// Tests highest-limit tie-breaking uses least-recently-used.
+///
+/// Verifies M9 Verification Requirement 4:
+/// "Unit tests for tie-breaking in highest-limit: equal quotas resolved by
+/// least-recently-used."
+#[test]
+fn highest_limit_tie_breaks_by_lru() -> Result<(), Box<dyn std::error::Error>> {
+    use ah_cli::agent::credential_selection::select_credential;
+    use chrono::Utc;
+
+    let home = TempDir::new()?;
+    let cfg = config_with_strategy(&home, SelectionStrategy::HighestLimit);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        // Ensure storage directory exists
+        let storage_dir = cfg.storage_dir().unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        // Create accounts with equal quotas but different last_used times
+        let mut recently_used = Account::new("recently-used".to_string(), AgentSoftware::Claude);
+        recently_used.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_limit: Some(1000),
+            requests_remaining: Some(500),
+            reset_at: None,
+            usage_percent: None,
+        });
+        recently_used.last_used = Utc::now();
+        recently_used.created = recently_used.last_used - chrono::Duration::hours(1);
+
+        let mut older_used = Account::new("older-used".to_string(), AgentSoftware::Claude);
+        older_used.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_limit: Some(1000),
+            requests_remaining: Some(500), // Same quota
+            reset_at: None,
+            usage_percent: None,
+        });
+        older_used.last_used = Utc::now() - chrono::Duration::days(1);
+        older_used.created = older_used.last_used - chrono::Duration::hours(1);
+
+        let accounts = vec![recently_used, older_used];
+
+        // Should pick older-used account (least recently used wins tie-break)
+        let selection = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+
+        assert_eq!(
+            selection.account.name, "older-used",
+            "Equal quotas should be tie-broken by least recently used"
+        );
+    });
+
+    let log_path = write_test_log("highest_limit_tiebreak", b"Tie-breaking by LRU successful");
+    assert!(log_path.exists());
+
+    Ok(())
+}
+
+/// Tests highest-limit falls back to round-robin when no limit data available.
+///
+/// Verifies M9 Verification Requirement 3 (fallback behavior):
+/// "falls back to round-robin when no limit data available."
+#[test]
+fn highest_limit_fallback_to_round_robin() -> Result<(), Box<dyn std::error::Error>> {
+    use ah_cli::agent::credential_selection::{SelectionReason, select_credential};
+
+    let home = TempDir::new()?;
+    let cfg = config_with_strategy(&home, SelectionStrategy::HighestLimit);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async {
+        // Ensure storage directory exists
+        let storage_dir = cfg.storage_dir().unwrap();
+        std::fs::create_dir_all(&storage_dir).unwrap();
+
+        // Create accounts without any limit data
+        let accounts = vec![
+            Account::new("no-data-a".to_string(), AgentSoftware::Codex),
+            Account::new("no-data-b".to_string(), AgentSoftware::Codex),
+        ];
+
+        // Should fallback to round-robin
+        let selection = select_credential(&cfg, &AgentSoftware::Codex, &accounts).await.unwrap();
+
+        // Verify fallback reason
+        match selection.reason {
+            SelectionReason::FallbackRoundRobin { .. } => {
+                // Expected behavior
+            }
+            other => {
+                panic!("Expected FallbackRoundRobin reason, got {:?}", other);
+            }
+        }
+    });
+
+    let log_path = write_test_log(
+        "highest_limit_fallback",
+        b"Fallback to round-robin successful",
+    );
+    assert!(log_path.exists());
 
     Ok(())
 }

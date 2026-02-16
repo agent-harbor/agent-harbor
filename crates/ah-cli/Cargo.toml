@@ -154,6 +154,7 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+toml = { workspace = true }
 tonic = { version = "0.14", features = ["transport", "codegen"] }
 tonic-prost = "0.14"
 tower = "0.5"

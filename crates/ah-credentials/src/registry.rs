@@ -143,6 +143,19 @@ impl AccountRegistry {
         registry.accounts_for_agent(agent).into_iter().cloned().collect()
     }
 
+    /// Get active accounts for a specific agent software type.
+    ///
+    /// Returns only accounts with `AccountStatus::Active`, sorted by `last_used`
+    /// (most recently used first) for consistent ordering.
+    ///
+    /// This method is designed for credential selection strategies (M9):
+    /// - Round-robin: cycle through returned accounts in order
+    /// - Highest-limit: compare telemetry data across returned accounts
+    pub async fn active_accounts_for_agent(&self, agent: &AgentSoftware) -> Vec<Account> {
+        let registry = self.registry.read().await;
+        registry.active_accounts_for_agent(agent).into_iter().cloned().collect()
+    }
+
     /// Get all accounts
     pub async fn all_accounts(&self) -> Vec<Account> {
         let registry = self.registry.read().await;

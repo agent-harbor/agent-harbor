@@ -5,6 +5,7 @@
 pub mod access_point;
 pub mod account_resolution;
 pub mod audit;
+pub mod credential_selection;
 pub mod enroll;
 pub mod followers;
 pub mod fs;

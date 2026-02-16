@@ -1728,6 +1728,9 @@ async fn test_session_model_routing_substring_matching() {
         default_provider: "anthropic".to_string(),
         created_at: std::time::Instant::now(),
         last_used: std::time::Instant::now(),
+        alternate_credentials: Default::default(),
+        credential_state: Default::default(),
+        auto_switch_enabled: false,
     };
 
     let router = DynamicRouter::new_from_session(session_config).await.unwrap();
@@ -1832,6 +1835,9 @@ async fn test_session_model_routing_priority() {
         default_provider: "anthropic".to_string(),
         created_at: std::time::Instant::now(),
         last_used: std::time::Instant::now(),
+        alternate_credentials: Default::default(),
+        credential_state: Default::default(),
+        auto_switch_enabled: false,
     };
 
     let router = DynamicRouter::new_from_session(session_config).await.unwrap();
@@ -1925,6 +1931,9 @@ async fn test_session_model_routing_default_fallback() {
         default_provider: "openai".to_string(), // Set OpenAI as default
         created_at: std::time::Instant::now(),
         last_used: std::time::Instant::now(),
+        alternate_credentials: Default::default(),
+        credential_state: Default::default(),
+        auto_switch_enabled: false,
     };
 
     let router = DynamicRouter::new_from_session(session_config).await.unwrap();

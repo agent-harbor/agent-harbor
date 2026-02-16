@@ -11,7 +11,10 @@
 //! 5. Interactive prompt (if multiple accounts, no default)
 //! 6. Fallback to environment variables (existing behavior)
 
-use ah_credentials::{Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig};
+use crate::agent::credential_selection::select_credential;
+use ah_credentials::{
+    Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig, SelectionStrategy,
+};
 use anyhow::{Context, Result};
 use std::io::Write;
 use tracing::{debug, info, warn};
@@ -185,22 +188,28 @@ pub async fn resolve_account(
             Ok(ResolvedCredentials::Account(Box::new(account)))
         }
         _ => {
-            // Multiple accounts - sort by last_used and potentially prompt
+            // Multiple accounts - apply selection strategy or prompt
             let mut sorted = active_accounts;
             sorted.sort_by(|a, b| b.last_used.cmp(&a.last_used));
 
-            // Priority 5: Interactive prompt if allowed
-            if resolution_config.allow_interactive && atty::is(atty::Stream::Stdin) {
+            // Priority 5: Interactive prompt if allowed and using default strategy
+            if resolution_config.allow_interactive
+                && atty::is(atty::Stream::Stdin)
+                && credentials_config.selection_strategy == SelectionStrategy::Default
+            {
                 return prompt_account_selection(&sorted).await;
             }
 
-            // Non-interactive: use most recently used
-            let account = sorted.into_iter().next().unwrap();
+            // Non-interactive or non-default strategy: use configured selection strategy
+            let selected = select_credential(credentials_config, agent, &sorted)
+                .await
+                .context("Failed to select credential")?;
+
             info!(
-                "Using most recently used account '{}' for {:?} (non-interactive)",
-                account.name, agent
+                "Using account '{}' for {:?} ({})",
+                selected.account.name, agent, selected.reason
             );
-            Ok(ResolvedCredentials::Account(Box::new(account)))
+            Ok(ResolvedCredentials::Account(Box::new(selected.account)))
         }
     }
 }

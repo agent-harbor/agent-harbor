@@ -15,12 +15,13 @@ pub mod crypto;
 pub mod error;
 pub mod health;
 pub mod registry;
+pub mod rotation;
 pub mod storage;
 pub mod types;
 pub mod validation;
 
 /// Re-export key types for convenience
-pub use config::CredentialsConfig;
+pub use config::{CredentialsConfig, SelectionStrategy};
 pub use crypto::{
     KdfParams, KeyCache, decrypt_credential_data, derive_key_from_passphrase,
     encrypt_credential_data, generate_salt, rotate_account_key,
@@ -31,6 +32,7 @@ pub use health::{
     check_health_status, get_verify_interval, should_verify_on_start,
 };
 pub use registry::AccountRegistry;
+pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use types::{
     Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult,
 };

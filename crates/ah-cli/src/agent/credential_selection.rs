@@ -1,0 +1,605 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Credential selection strategies for multi-account management.
+//!
+//! This module implements M9 of the Credentials Management spec:
+//! - Strategy 1: Session Round-Robin - cycles through active accounts
+//! - Strategy 2: Highest-Limit Selection - picks account with most remaining quota
+//!
+//! These strategies operate at session creation time (in `ah-cli`) to select which
+//! credential account to use. They complement the M5 account resolution priority chain.
+//!
+//! Strategy 3 (On-the-fly Proxy Switching) is implemented in `llm-api-proxy`.
+
+use ah_credentials::{
+    Account, AccountRegistry, AgentSoftware, CredentialsConfig, RateLimitInfo, SelectionStrategy,
+    advance_and_save, load_rotation_state,
+};
+use anyhow::{Context, Result};
+use tracing::{debug, info, warn};
+
+/// Result of credential selection.
+#[derive(Debug, Clone)]
+pub struct SelectedCredential {
+    /// The selected account.
+    pub account: Account,
+    /// Reason for selection (for logging/debugging).
+    pub reason: SelectionReason,
+}
+
+/// Reason why an account was selected.
+#[derive(Debug, Clone)]
+pub enum SelectionReason {
+    /// Only one active account available.
+    OnlyAccount,
+    /// Selected via round-robin rotation.
+    RoundRobin { index: usize, total: usize },
+    /// Selected for having the highest remaining limit.
+    HighestLimit { remaining: u64 },
+    /// Fallback to round-robin because no limit data was available.
+    FallbackRoundRobin { index: usize, total: usize },
+    /// Fallback to most-recently-used when strategies don't apply.
+    MostRecentlyUsed,
+}
+
+impl std::fmt::Display for SelectionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SelectionReason::OnlyAccount => write!(f, "only active account"),
+            SelectionReason::RoundRobin { index, total } => {
+                write!(f, "round-robin ({}/{})", index + 1, total)
+            }
+            SelectionReason::HighestLimit { remaining } => {
+                write!(f, "highest limit ({} remaining)", remaining)
+            }
+            SelectionReason::FallbackRoundRobin { index, total } => {
+                write!(f, "fallback round-robin ({}/{})", index + 1, total)
+            }
+            SelectionReason::MostRecentlyUsed => write!(f, "most recently used"),
+        }
+    }
+}
+
+/// Select an account based on the configured strategy.
+///
+/// This function implements the M9 selection strategies:
+/// - `Default`: Use the most recently used account (existing M5 behavior)
+/// - `RoundRobin`: Cycle through active accounts in order
+/// - `HighestLimit`: Pick the account with the largest remaining quota
+///
+/// # Arguments
+/// * `config` - Credentials configuration containing the strategy setting
+/// * `agent` - The agent type to select credentials for
+/// * `active_accounts` - List of active accounts for this agent (pre-filtered)
+///
+/// # Returns
+/// The selected credential and the reason for selection.
+pub async fn select_credential(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    active_accounts: &[Account],
+) -> Result<SelectedCredential> {
+    match active_accounts.len() {
+        0 => anyhow::bail!("No active accounts available for {:?}", agent),
+        1 => {
+            let account = active_accounts[0].clone();
+            debug!(
+                account = %account.name,
+                agent = %agent.cli_arg(),
+                "Single active account, using directly"
+            );
+            Ok(SelectedCredential {
+                account,
+                reason: SelectionReason::OnlyAccount,
+            })
+        }
+        _ => {
+            // Multiple accounts - apply strategy
+            match config.selection_strategy {
+                SelectionStrategy::Default => select_most_recently_used(active_accounts),
+                SelectionStrategy::RoundRobin => {
+                    select_round_robin(config, agent, active_accounts).await
+                }
+                SelectionStrategy::HighestLimit => {
+                    select_highest_limit(config, agent, active_accounts).await
+                }
+            }
+        }
+    }
+}
+
+/// Select the most recently used account (default M5 behavior).
+fn select_most_recently_used(accounts: &[Account]) -> Result<SelectedCredential> {
+    // Accounts should already be sorted by last_used descending from active_accounts_for_agent
+    let account = accounts
+        .first()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("No accounts available"))?;
+
+    debug!(
+        account = %account.name,
+        last_used = %account.last_used,
+        "Selected most recently used account"
+    );
+
+    Ok(SelectedCredential {
+        account,
+        reason: SelectionReason::MostRecentlyUsed,
+    })
+}
+
+/// Select account via round-robin rotation.
+///
+/// The rotation index is persisted in `rotation-state.toml` to ensure
+/// consistent cycling across process restarts.
+async fn select_round_robin(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    accounts: &[Account],
+) -> Result<SelectedCredential> {
+    let count = accounts.len();
+
+    // Get the next index and advance the state atomically
+    let index = advance_and_save(config, agent, count)
+        .await
+        .context("Failed to advance rotation state")?;
+
+    let account = accounts
+        .get(index)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Invalid rotation index {}", index))?;
+
+    info!(
+        account = %account.name,
+        agent = %agent.cli_arg(),
+        index = index,
+        total = count,
+        "Selected account via round-robin"
+    );
+
+    Ok(SelectedCredential {
+        account,
+        reason: SelectionReason::RoundRobin {
+            index,
+            total: count,
+        },
+    })
+}
+
+/// Select account with the highest remaining quota.
+///
+/// Uses cached telemetry data from M6 auto-verification. When no limit data
+/// is available for any account, falls back to round-robin.
+async fn select_highest_limit(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    accounts: &[Account],
+) -> Result<SelectedCredential> {
+    // Collect accounts with their remaining quota
+    let mut accounts_with_limits: Vec<(&Account, Option<u64>)> = accounts
+        .iter()
+        .map(|a| (a, compute_remaining_quota(&a.telemetry.rate_limits)))
+        .collect();
+
+    // Check if any account has limit data
+    let has_any_limits = accounts_with_limits.iter().any(|(_, r)| r.is_some());
+
+    if !has_any_limits {
+        // No limit data available - fall back to round-robin
+        warn!(
+            agent = %agent.cli_arg(),
+            "No limit data available for any account, falling back to round-robin. \
+             Run 'ah credentials verify' to populate usage data."
+        );
+        let count = accounts.len();
+        let index = advance_and_save(config, agent, count)
+            .await
+            .context("Failed to advance rotation state")?;
+        let account = accounts[index].clone();
+
+        return Ok(SelectedCredential {
+            account,
+            reason: SelectionReason::FallbackRoundRobin {
+                index,
+                total: count,
+            },
+        });
+    }
+
+    // Sort by remaining quota descending, then by last_used ascending (prefer least-recently-used for ties)
+    accounts_with_limits.sort_by(|(a1, r1), (a2, r2)| {
+        // Accounts without limit data go to the end
+        match (r1, r2) {
+            (Some(rem1), Some(rem2)) => {
+                // Primary: higher remaining quota first
+                match rem2.cmp(rem1) {
+                    std::cmp::Ordering::Equal => {
+                        // Tie-breaker: prefer least recently used
+                        a1.last_used.cmp(&a2.last_used)
+                    }
+                    other => other,
+                }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less, // Accounts with data first
+            (None, Some(_)) => std::cmp::Ordering::Greater, // Accounts without data last
+            (None, None) => a1.last_used.cmp(&a2.last_used), // Tie-break by LRU
+        }
+    });
+
+    let (selected_account, remaining) = accounts_with_limits
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("No accounts available"))?;
+
+    let account = (*selected_account).clone();
+    let remaining_value = remaining.unwrap_or(0);
+
+    info!(
+        account = %account.name,
+        agent = %agent.cli_arg(),
+        remaining = remaining_value,
+        "Selected account with highest remaining limit"
+    );
+
+    Ok(SelectedCredential {
+        account,
+        reason: SelectionReason::HighestLimit {
+            remaining: remaining_value,
+        },
+    })
+}
+
+/// Compute remaining quota from rate limit info.
+///
+/// Returns `requests_remaining` if available.
+fn compute_remaining_quota(rate_limits: &Option<RateLimitInfo>) -> Option<u64> {
+    rate_limits.as_ref().and_then(|rl| rl.requests_remaining)
+}
+
+/// Mark an account as used after selection.
+///
+/// This updates the `last_used` timestamp in the registry.
+pub async fn mark_account_used(registry: &AccountRegistry, account_name: &str) -> Result<()> {
+    registry
+        .mark_account_used(account_name)
+        .await
+        .context("Failed to update last_used timestamp")?;
+    registry.save().await.context("Failed to save registry")?;
+    Ok(())
+}
+
+/// Get the next account that would be selected by round-robin without advancing.
+///
+/// This is useful for previewing which account would be selected.
+pub async fn peek_round_robin_selection(
+    config: &CredentialsConfig,
+    agent: &AgentSoftware,
+    accounts: &[Account],
+) -> Result<Option<Account>> {
+    if accounts.is_empty() {
+        return Ok(None);
+    }
+
+    let state = load_rotation_state(config).await?;
+    let index = state.peek_next_index(agent, accounts.len());
+
+    Ok(accounts.get(index).cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_credentials::{AccountStatus, RateLimitInfo};
+    use chrono::Utc;
+    use tempfile::TempDir;
+
+    fn make_test_config(temp_dir: &TempDir) -> CredentialsConfig {
+        CredentialsConfig {
+            ah_home_override: Some(temp_dir.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        }
+    }
+
+    fn make_account(name: &str, agent: AgentSoftware) -> Account {
+        let mut account = Account::new(name.to_string(), agent);
+        account.status = AccountStatus::Active;
+        account
+    }
+
+    fn make_account_with_limit(name: &str, agent: AgentSoftware, remaining: u64) -> Account {
+        let mut account = make_account(name, agent);
+        account.telemetry.rate_limits = Some(RateLimitInfo {
+            requests_limit: Some(1000),
+            requests_remaining: Some(remaining),
+            reset_at: None,
+            usage_percent: None,
+        });
+        account
+    }
+
+    async fn setup_storage(temp_dir: &TempDir) {
+        let storage_dir = temp_dir.path().join("credentials");
+        tokio::fs::create_dir_all(&storage_dir).await.unwrap();
+    }
+
+    // =========================================================================
+    // M9 Verification: Round-Robin Selection Tests
+    // =========================================================================
+
+    /// Test: Cycles through N accounts in order, wraps around.
+    ///
+    /// Verifies M9 Verification Requirement 1:
+    /// "Unit tests for round-robin selection: cycles through N accounts in order,
+    /// wraps around, skips inactive accounts."
+    #[tokio::test]
+    async fn test_round_robin_cycles_through_accounts() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::RoundRobin;
+
+        let accounts = vec![
+            make_account("account-1", AgentSoftware::Claude),
+            make_account("account-2", AgentSoftware::Claude),
+            make_account("account-3", AgentSoftware::Claude),
+        ];
+
+        // First selection: should get account-1 (index 0)
+        let sel1 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(sel1.account.name, "account-1");
+
+        // Second selection: should get account-2 (index 1)
+        let sel2 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(sel2.account.name, "account-2");
+
+        // Third selection: should get account-3 (index 2)
+        let sel3 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(sel3.account.name, "account-3");
+
+        // Fourth selection: should wrap to account-1 (index 0)
+        let sel4 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert_eq!(sel4.account.name, "account-1");
+    }
+
+    /// Test: Inactive accounts are skipped.
+    ///
+    /// Note: Inactive accounts should be filtered out BEFORE calling select_credential.
+    /// This test verifies that the selection works correctly with pre-filtered accounts.
+    #[tokio::test]
+    async fn test_round_robin_uses_only_active_accounts() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::RoundRobin;
+
+        // Only active accounts passed in
+        let accounts = vec![
+            make_account("active-1", AgentSoftware::Codex),
+            make_account("active-2", AgentSoftware::Codex),
+        ];
+
+        // Should cycle between the two active accounts only
+        let sel1 = select_credential(&config, &AgentSoftware::Codex, &accounts).await.unwrap();
+        let sel2 = select_credential(&config, &AgentSoftware::Codex, &accounts).await.unwrap();
+        let sel3 = select_credential(&config, &AgentSoftware::Codex, &accounts).await.unwrap();
+
+        assert_eq!(sel1.account.name, "active-1");
+        assert_eq!(sel2.account.name, "active-2");
+        assert_eq!(sel3.account.name, "active-1"); // Wrapped
+    }
+
+    /// Test: Single account is used directly without rotation.
+    #[tokio::test]
+    async fn test_single_account_no_rotation() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::RoundRobin;
+
+        let accounts = vec![make_account("only-one", AgentSoftware::Claude)];
+
+        let selection =
+            select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+
+        assert_eq!(selection.account.name, "only-one");
+        assert!(matches!(selection.reason, SelectionReason::OnlyAccount));
+    }
+
+    // =========================================================================
+    // M9 Verification: Highest-Limit Selection Tests
+    // =========================================================================
+
+    /// Test: Picks account with most remaining quota.
+    ///
+    /// Verifies M9 Verification Requirement 3:
+    /// "Unit tests for highest-limit selection: picks account with most remaining quota"
+    #[tokio::test]
+    async fn test_highest_limit_picks_highest_remaining() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::HighestLimit;
+
+        let accounts = vec![
+            make_account_with_limit("low", AgentSoftware::Claude, 100),
+            make_account_with_limit("high", AgentSoftware::Claude, 900),
+            make_account_with_limit("medium", AgentSoftware::Claude, 500),
+        ];
+
+        let selection =
+            select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+
+        assert_eq!(selection.account.name, "high");
+        assert!(matches!(
+            selection.reason,
+            SelectionReason::HighestLimit { remaining: 900 }
+        ));
+    }
+
+    /// Test: Tie-breaking uses least-recently-used.
+    ///
+    /// Verifies M9 Verification Requirement 4:
+    /// "Unit tests for tie-breaking in highest-limit: equal quotas resolved by
+    /// least-recently-used."
+    #[tokio::test]
+    async fn test_highest_limit_tie_breaking_by_lru() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::HighestLimit;
+
+        let mut accounts = vec![
+            make_account_with_limit("recent", AgentSoftware::Codex, 500),
+            make_account_with_limit("older", AgentSoftware::Codex, 500),
+        ];
+
+        // Make "older" have an older last_used time
+        accounts[0].last_used = Utc::now();
+        accounts[1].last_used = Utc::now() - chrono::Duration::days(1);
+        // Fix created times
+        accounts[0].created = accounts[0].last_used - chrono::Duration::hours(1);
+        accounts[1].created = accounts[1].last_used - chrono::Duration::hours(1);
+
+        let selection = select_credential(&config, &AgentSoftware::Codex, &accounts).await.unwrap();
+
+        // Should pick "older" because it was used less recently
+        assert_eq!(selection.account.name, "older");
+    }
+
+    /// Test: Falls back to round-robin when no limit data available.
+    ///
+    /// Verifies M9 Verification Requirement 3 (fallback behavior):
+    /// "Unit tests for highest-limit selection: ... falls back to round-robin
+    /// when no limit data available."
+    #[tokio::test]
+    async fn test_highest_limit_fallback_to_round_robin() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::HighestLimit;
+
+        // Accounts without any limit data
+        let accounts = vec![
+            make_account("account-a", AgentSoftware::Claude),
+            make_account("account-b", AgentSoftware::Claude),
+            make_account("account-c", AgentSoftware::Claude),
+        ];
+
+        // First selection - fallback to round-robin
+        let sel1 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        assert!(matches!(
+            sel1.reason,
+            SelectionReason::FallbackRoundRobin { .. }
+        ));
+
+        // Should cycle through accounts
+        let sel2 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel3 = select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+
+        // Verify cycling (exact order depends on starting index)
+        let names: Vec<_> = [sel1, sel2, sel3].iter().map(|s| s.account.name.clone()).collect();
+        assert!(names.contains(&"account-a".to_string()));
+        assert!(names.contains(&"account-b".to_string()));
+        assert!(names.contains(&"account-c".to_string()));
+    }
+
+    /// Test: Accounts with limit data preferred over those without.
+    #[tokio::test]
+    async fn test_highest_limit_prefers_accounts_with_data() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let mut config = make_test_config(&temp_dir);
+        config.selection_strategy = SelectionStrategy::HighestLimit;
+
+        let accounts = vec![
+            make_account("no-data", AgentSoftware::Claude),
+            make_account_with_limit("has-data", AgentSoftware::Claude, 100),
+        ];
+
+        let selection =
+            select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+
+        // Should prefer account with limit data even if remaining is low
+        assert_eq!(selection.account.name, "has-data");
+    }
+
+    // =========================================================================
+    // Default Strategy Tests
+    // =========================================================================
+
+    /// Test: Default strategy uses most recently used.
+    #[tokio::test]
+    async fn test_default_strategy_uses_most_recent() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let config = make_test_config(&temp_dir);
+        // selection_strategy defaults to Default
+
+        let mut accounts = vec![
+            make_account("older", AgentSoftware::Claude),
+            make_account("newer", AgentSoftware::Claude),
+        ];
+
+        // Make "newer" more recently used
+        accounts[0].last_used = Utc::now() - chrono::Duration::days(1);
+        accounts[0].created = accounts[0].last_used - chrono::Duration::hours(1);
+        accounts[1].last_used = Utc::now();
+        accounts[1].created = accounts[1].last_used - chrono::Duration::hours(1);
+
+        // Sort by last_used descending (as active_accounts_for_agent would)
+        accounts.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+
+        let selection =
+            select_credential(&config, &AgentSoftware::Claude, &accounts).await.unwrap();
+
+        assert_eq!(selection.account.name, "newer");
+        assert!(matches!(
+            selection.reason,
+            SelectionReason::MostRecentlyUsed
+        ));
+    }
+
+    // =========================================================================
+    // Edge Cases
+    // =========================================================================
+
+    /// Test: Empty accounts returns error.
+    #[tokio::test]
+    async fn test_empty_accounts_error() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let config = make_test_config(&temp_dir);
+
+        let accounts: Vec<Account> = vec![];
+
+        let result = select_credential(&config, &AgentSoftware::Claude, &accounts).await;
+        assert!(result.is_err());
+    }
+
+    /// Test: peek_round_robin_selection doesn't advance state.
+    #[tokio::test]
+    async fn test_peek_does_not_advance() {
+        let temp_dir = TempDir::new().unwrap();
+        setup_storage(&temp_dir).await;
+        let config = make_test_config(&temp_dir);
+
+        let accounts = vec![
+            make_account("a", AgentSoftware::Claude),
+            make_account("b", AgentSoftware::Claude),
+        ];
+
+        // Peek multiple times
+        let peek1 = peek_round_robin_selection(&config, &AgentSoftware::Claude, &accounts)
+            .await
+            .unwrap();
+        let peek2 = peek_round_robin_selection(&config, &AgentSoftware::Claude, &accounts)
+            .await
+            .unwrap();
+
+        // Should return the same account each time
+        assert_eq!(
+            peek1.as_ref().map(|a| &a.name),
+            peek2.as_ref().map(|a| &a.name)
+        );
+    }
+}

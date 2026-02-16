@@ -28,6 +28,8 @@ impl TestCredentialsFixture {
             default_accounts: Default::default(),
             auto_verify: Default::default(),
             crypto: Default::default(),
+            selection_strategy: Default::default(),
+            proxy_auto_switch: false,
             base_config_dir: None,
             ah_home_override: None,
         };
