@@ -12,7 +12,9 @@ use crate::terminal::{self, TerminalConfig};
 use crate::theme::Theme;
 use crate::view::TuiDependencies;
 use crate::view_model::autocomplete::AutocompleteDependencies;
-use crate::view_model::session_viewer_model::{GutterConfig, GutterPosition, SessionViewerMsg};
+use crate::view_model::session_viewer_model::{
+    GutterConfig, GutterPosition, SessionViewerMsg, switch_to_dashboard_window_sync,
+};
 use crate::view_model::task_execution::AgentActivityRow;
 use crate::viewer::{
     ViewerConfig, build_session_viewer_view_model, handle_mouse_click_for_view,
@@ -82,6 +84,46 @@ fn compute_display_area_for_pty(outer_cols: u16, outer_rows: u16, gutter_width: 
     let cols = outer_cols.saturating_sub(4).saturating_sub(gutter_width).max(1);
     let rows = outer_rows.saturating_sub(1).max(1);
     (cols, rows)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscAction {
+    DismissTaskEntryOverlay,
+    ExitSearch,
+    InterruptAgent,
+    ExitRecorder,
+}
+
+/// If the child has produced output recently, treat ESC as an interrupt first.
+/// Otherwise (quiet/idle), allow immediate exit+refocus on first ESC.
+const ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS: u64 = 1200;
+
+/// Determine how an ESC keypress should be handled in the live recorder viewer.
+///
+/// The order matters:
+/// 1. Dismiss instruction overlay first.
+/// 2. Exit search mode second.
+/// 3. Exit recorder only when previously armed by ESC (after Ctrl+C) or when
+///    the child has already exited, or when the pane is currently idle
+///    (no recent PTY output).
+/// 4. Otherwise (agent actively producing output), treat ESC as an interrupt
+///    request (Ctrl+C).
+fn resolve_esc_action(
+    task_entry_visible: bool,
+    search_active: bool,
+    exit_confirmation_armed: bool,
+    exited: bool,
+    has_recent_output: bool,
+) -> EscAction {
+    if task_entry_visible {
+        EscAction::DismissTaskEntryOverlay
+    } else if search_active {
+        EscAction::ExitSearch
+    } else if exit_confirmation_armed || exited || !has_recent_output {
+        EscAction::ExitRecorder
+    } else {
+        EscAction::InterruptAgent
+    }
 }
 
 /// Record an agent session with PTY capture
@@ -1033,6 +1075,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Set when the user explicitly ESC-exits. Skips the post-recording activity UI
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
+    let mut last_pty_output_at = std::time::Instant::now();
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
     if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
@@ -1114,34 +1157,50 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     //      switch to dashboard + kill + exit
                                     forward_to_pty = false;
                                     call_view_model_update = false;
-
-                                    if view_model.task_entry_visible {
-                                        view_model.cancel_instruction_overlay();
-                                    } else if view_model.search_state.is_some() {
-                                        view_model.exit_search();
-                                    } else if exit_confirmation_armed || exited {
-                                        // Agent is not running (was interrupted or already exited).
-                                        // Kill the process and exit the recorder loop.
-                                        // TODO: switch tmux client to dashboard before exiting
-                                        // (attempted via switch-client but doesn't reliably work
-                                        // from a child process of the dying pane).
-                                        info!("ESC pressed, stopping agent and exiting");
-                                        if !exited {
-                                            if let Err(e) = session.kill_child() {
-                                                error!("Failed to kill child process: {}", e);
-                                            }
+                                    let has_recent_output = last_pty_output_at.elapsed()
+                                        <= std::time::Duration::from_millis(
+                                            ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS,
+                                        );
+                                    match resolve_esc_action(
+                                        view_model.task_entry_visible,
+                                        view_model.search_state.is_some(),
+                                        exit_confirmation_armed,
+                                        exited,
+                                        has_recent_output,
+                                    ) {
+                                        EscAction::DismissTaskEntryOverlay => {
+                                            view_model.cancel_instruction_overlay();
                                         }
-                                        esc_exit_requested = true;
-                                        exited = true;
-                                        break;
-                                    } else {
-                                        // Agent is running — interrupt with Ctrl+C, stay in pane.
-                                        info!("ESC pressed, sending Ctrl+C to agent");
-                                        let _ = session.write_input(&[0x03]);
-                                        exit_confirmation_armed = true;
-                                        view_model.exit_confirmation_armed = true;
-                                        view_model.status_bar.exit_confirmation_message =
-                                            Some("Press ESC again to close and return to dashboard".to_string());
+                                        EscAction::ExitSearch => {
+                                            view_model.exit_search();
+                                        }
+                                        EscAction::ExitRecorder => {
+                                            // Agent is not running (was interrupted or already exited).
+                                            // Return focus to dashboard first, then terminate this recorder pane.
+                                            info!(
+                                                "ESC pressed, switching focus to dashboard and exiting recorder"
+                                            );
+                                            switch_to_dashboard_window_sync();
+                                            if !exited {
+                                                if let Err(e) = session.kill_child() {
+                                                    error!("Failed to kill child process: {}", e);
+                                                }
+                                            }
+                                            esc_exit_requested = true;
+                                            exited = true;
+                                            break;
+                                        }
+                                        EscAction::InterruptAgent => {
+                                            // Agent is running — interrupt with Ctrl+C, stay in pane.
+                                            info!("ESC pressed, sending Ctrl+C to agent");
+                                            let _ = session.write_input(&[0x03]);
+                                            exit_confirmation_armed = true;
+                                            view_model.exit_confirmation_armed = true;
+                                            view_model.status_bar.exit_confirmation_message = Some(
+                                                "Press ESC again to close and return to dashboard"
+                                                    .to_string(),
+                                            );
+                                        }
                                     }
                                 }
 
@@ -1427,6 +1486,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                     Some(pty_event) => {
                         needs_redraw = true;
+                        if matches!(pty_event, PtyEvent::Data(_)) {
+                            last_pty_output_at = std::time::Instant::now();
+                        }
                         // Process PTY event through the pipeline: AHR writer -> TerminalState
                         if let Err(e) = session.process_pty_event(pty_event.clone()) {
                             error!(error = %e, "Failed to process PTY event");
@@ -1826,6 +1888,93 @@ fn output_csv(branch_points: &ah_recorder::BranchPointsResult) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod esc_action_tests {
+    use super::{EscAction, resolve_esc_action};
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_tui_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create log file");
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn esc_prioritizes_dismissing_task_overlay() {
+        let mut log = TestLog::new("esc_prioritizes_dismissing_task_overlay");
+        let action = resolve_esc_action(true, true, true, true, true);
+        let _ = writeln!(log.file, "action={action:?}");
+        assert_eq!(action, EscAction::DismissTaskEntryOverlay);
+    }
+
+    #[test]
+    fn esc_exits_search_before_interrupt_or_exit() {
+        let mut log = TestLog::new("esc_exits_search_before_interrupt_or_exit");
+        let action = resolve_esc_action(false, true, true, false, true);
+        let _ = writeln!(log.file, "action={action:?}");
+        assert_eq!(action, EscAction::ExitSearch);
+    }
+
+    #[test]
+    fn esc_exits_recorder_when_confirmation_is_armed() {
+        let mut log = TestLog::new("esc_exits_recorder_when_confirmation_is_armed");
+        let action = resolve_esc_action(false, false, true, false, true);
+        let _ = writeln!(log.file, "action={action:?}");
+        assert_eq!(action, EscAction::ExitRecorder);
+    }
+
+    #[test]
+    fn esc_interrupts_agent_on_first_press() {
+        let mut log = TestLog::new("esc_interrupts_agent_on_first_press");
+        let action = resolve_esc_action(false, false, false, false, true);
+        let _ = writeln!(log.file, "action={action:?}");
+        assert_eq!(action, EscAction::InterruptAgent);
+    }
+
+    #[test]
+    fn esc_exits_directly_when_agent_is_idle() {
+        let mut log = TestLog::new("esc_exits_directly_when_agent_is_idle");
+        let action = resolve_esc_action(false, false, false, false, false);
+        let _ = writeln!(log.file, "action={action:?}");
+        assert_eq!(action, EscAction::ExitRecorder);
+    }
 }
 
 #[cfg(test)]
