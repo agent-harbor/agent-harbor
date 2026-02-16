@@ -10617,6 +10617,11 @@ impl ViewModel {
         }
     }
 
+    /// Returns whether task-card redraw signals are pending.
+    pub fn has_pending_task_events(&self) -> bool {
+        self.task_events_dirty
+    }
+
     /// Load initial tasks from the TaskManager
     pub async fn load_initial_tasks(&mut self) -> Result<(), String> {
         let (draft_infos, task_executions) = self.task_manager.get_initial_tasks().await;

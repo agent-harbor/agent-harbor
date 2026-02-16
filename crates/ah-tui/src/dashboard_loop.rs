@@ -28,6 +28,12 @@ use crate::{
     view_model::{MouseAction, Msg as ViewModelMsg, ViewModel, input::InputState},
 };
 
+/// Dashboard tick interval for background polling work (loading state, etc.).
+///
+/// A 100ms cadence keeps UI state updates responsive while cutting idle wakeups
+/// significantly compared to a 16ms frame-style tick.
+const DASHBOARD_TICK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Run the dashboard application with injected dependencies
 pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::error::Error>> {
     // Install signal handler for graceful shutdown
@@ -94,8 +100,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // Create channels for event handling
     let (tx_ev, rx_ev) = chan::unbounded::<Event>();
 
-    // Use coalescing tick channel that never builds a backlog
-    let rx_tick = chan::tick(Duration::from_millis(16));
+    // Use a coalescing tick channel that never builds a backlog.
+    // This tick is for background polling, not frame rendering.
+    let rx_tick = chan::tick(DASHBOARD_TICK_INTERVAL);
 
     // Event reader thread
     thread::spawn(move || {
@@ -104,11 +111,6 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
             let _ = tx_ev.send(ev);
         }
     });
-
-    // Tick counter for periodic forced full redraws. Every ~5 seconds (312 ticks
-    // at 16ms) we force a full clear+redraw cycle to flush any accumulated terminal
-    // drift (e.g. from tmux reattach, startup race, or external writes to stdout).
-    let mut tick_count: u32 = 0;
 
     // Main event loop
     loop {
@@ -474,15 +476,17 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     error!("Failed to sync mouse capture setting: {}", error);
                 }
 
-                // Periodic forced full redraw every ~5 seconds to flush stale cells
-                tick_count = tick_count.wrapping_add(1);
-                if tick_count.is_multiple_of(312) {
-                    view_model.needs_full_clear = true;
-                    view_model.needs_redraw = true;
-                }
-
                 if view_model.take_exit_request() {
                     break;
+                }
+
+                // Skip refresh work when there is no redraw request and no task-card
+                // activity waiting to be surfaced.
+                if !view_model.needs_redraw
+                    && !view_model.needs_full_clear
+                    && !view_model.has_pending_task_events()
+                {
+                    continue;
                 }
 
                 refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
