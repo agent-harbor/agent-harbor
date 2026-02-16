@@ -720,6 +720,20 @@ bench-tui *args:
 bench-record-stdout *args:
     python3 crates/ah-tui/scripts/record_stdout_benchmark.py {{args}}
 
+# Formal macro benchmark: keypress->visible p50/p95/p99 + idle-resume in tmux.
+# Produces per-run logs and suite summary under .checkpoint/logs/tmux-macro-latency/
+bench-tui-macro-latency *args:
+    python3 crates/ah-tui/scripts/tmux_macro_latency_benchmark.py {{args}}
+
+# Agent Harbor regression gate for macro latency KPI.
+# Uses baseline thresholds from crates/ah-tui/scripts/baselines/tmux_macro_latency_baseline.json
+bench-tui-macro-latency-regression *args:
+    python3 crates/ah-tui/scripts/tmux_macro_latency_benchmark.py --preset agent-harbor-dashboard --idle-minutes 5 --check-baseline {{args}}
+
+# Cross-tool macro comparison (Agent Harbor vs Codex CLI vs Claude Code).
+bench-tui-macro-latency-competitors *args:
+    python3 crates/ah-tui/scripts/tmux_macro_latency_benchmark.py --preset agent-harbor-dashboard --preset codex-cli --preset claude-code --idle-minutes 5 {{args}}
+
 # Run DHAT heap profiling — renders 100 frames, writes dhat-heap.json
 # View at https://nnethercote.github.io/dh_view/dh_view.html
 profile-tui-heap:

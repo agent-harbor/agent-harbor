@@ -1,0 +1,12 @@
+{
+  "generated_at_utc": "2026-02-15T00:00:00Z",
+  "metrics_max_ms": {
+    "idle_resume_median_ms": 25.0,
+    "keypress_p50_median_ms": 20.0,
+    "keypress_p95_median_ms": 25.0,
+    "keypress_p99_median_ms": 30.0
+  },
+  "pad_ms": 0.0,
+  "preset": "agent-harbor-dashboard",
+  "source_suite_json": ".checkpoint/logs/tmux-latency-repeats/2026-02-14-repeats-4x-5min-tmux-1771063462/suite.log"
+}
