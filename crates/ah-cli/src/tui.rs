@@ -5,6 +5,7 @@
 
 use crate::SubcommandOverrides;
 use crate::repo::resolve_repository_path;
+use ah_config_types::repositories::{LocalProviderConfig, RepositoriesConfig};
 use ah_core::{
     DefaultWorkspaceTermsEnumerator, MultiplexerChoice, RemoteWorkspaceFilesEnumerator,
     WorkspaceFilesEnumerator, WorkspaceTermsEnumerator, determine_multiplexer_choice,
@@ -14,6 +15,7 @@ use ah_domain_types::task::{TaskExecution, TaskInfo};
 use ah_mux::detection;
 use ah_mux_core::{Multiplexer, WindowOptions};
 use ah_repo::VcsRepo;
+use ah_repo_providers::LocalProvider;
 use ah_rest_client::AuthConfig;
 use ah_tui::dashboard_loop::run_dashboard;
 use ah_tui::settings::Settings;
@@ -23,6 +25,7 @@ use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerat
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Args, Subcommand, ValueEnum};
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -372,6 +375,65 @@ impl SubcommandOverrides for TuiArgs {
     }
 }
 
+fn load_repositories_config() -> RepositoriesConfig {
+    crate::config::load_config(None, None, None)
+        .ok()
+        .and_then(|config_result| config_result.resolved_json.get("repositories").cloned())
+        .and_then(|value| serde_json::from_value::<RepositoriesConfig>(value).ok())
+        .unwrap_or_default()
+}
+
+fn create_local_provider(config: &LocalProviderConfig) -> LocalProvider {
+    let scan_paths = if config.scan_paths.is_empty() {
+        vec![
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("~")).join("code"),
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from("~")).join("projects"),
+        ]
+    } else {
+        config.scan_paths.iter().map(PathBuf::from).collect()
+    };
+
+    let mut provider = LocalProvider::new(scan_paths);
+    provider = provider.with_max_depth(config.max_depth);
+    provider = provider.with_exclude_patterns(config.exclude_patterns.clone());
+    provider = provider.with_follow_symlinks(config.follow_symlinks);
+    provider
+}
+
+async fn create_local_repositories_enumerator(
+    db_manager: &ah_core::DatabaseManager,
+    repositories_config: &RepositoriesConfig,
+) -> Result<ah_core::LocalRepositoriesEnumerator> {
+    let registry_config = ah_core::RepositoryRegistryConfig {
+        cache_ttl: repositories_config.cache_ttl(),
+        max_cached_repos: repositories_config.max_cached_repos,
+        max_cached_vcs_repos: repositories_config.max_cached_vcs_repos,
+    };
+
+    let registry = ah_core::RepositoryRegistry::new(db_manager.database().clone(), registry_config)
+        .map_err(|err| anyhow::anyhow!("Failed to create local repository registry: {err}"))?;
+
+    if repositories_config.local.enabled {
+        let provider = create_local_provider(&repositories_config.local);
+        registry.register_provider(Arc::new(provider));
+
+        if repositories_config.local.scan_on_startup {
+            match registry.discover_all().await {
+                Ok(discovered_count) => {
+                    tracing::info!(discovered_count, "Repository startup scan completed");
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "Repository startup scan failed");
+                }
+            }
+        }
+    }
+
+    Ok(ah_core::LocalRepositoriesEnumerator::new(Arc::new(
+        registry,
+    )))
+}
+
 impl TuiArgs {
     /// Run the TUI command
     pub async fn run(
@@ -382,6 +444,7 @@ impl TuiArgs {
         config: &crate::config::Config,
     ) -> Result<()> {
         let tui_config = config.tui().clone();
+        let repositories_config = config.repositories().cloned();
         match self.subcommand {
             Some(TuiSubcommands::Dashboard {
                 ref remote_server,
@@ -397,6 +460,7 @@ impl TuiArgs {
                     None,
                     fs_snapshots,
                     experimental_features,
+                    repositories_config.clone(),
                     tui_config,
                 )
                 .await?;
@@ -428,8 +492,14 @@ impl TuiArgs {
             }
             None => {
                 // Main TUI command - handle multiplexer session management
-                self.run_with_multiplexer(repo, fs_snapshots, experimental_features, tui_config)
-                    .await
+                self.run_with_multiplexer(
+                    repo,
+                    fs_snapshots,
+                    experimental_features,
+                    repositories_config,
+                    tui_config,
+                )
+                .await
             }
         }
     }
@@ -440,6 +510,7 @@ impl TuiArgs {
         repo: Option<String>,
         fs_snapshots: Option<FsSnapshotsType>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
+        repositories_config: Option<RepositoriesConfig>,
         tui_config: TuiConfig,
     ) -> Result<()> {
         let fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
@@ -472,6 +543,7 @@ impl TuiArgs {
                     multiplexer_type,
                     Some(fs_snapshots),
                     Some(experimental_features),
+                    repositories_config.clone(),
                     tui_config,
                 )
                 .await?;
@@ -489,6 +561,7 @@ impl TuiArgs {
                     None,
                     Some(fs_snapshots),
                     Some(experimental_features),
+                    repositories_config.clone(),
                     tui_config,
                 )
                 .await?;
@@ -1206,10 +1279,12 @@ impl TuiArgs {
         multiplexer: Option<ah_domain_types::MultiplexerType>,
         fs_snapshots: Option<FsSnapshotsType>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
+        repositories_config: Option<RepositoriesConfig>,
         tui_config: ah_tui::tui_config::TuiConfig,
     ) -> Result<TuiDependencies> {
         let fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let experimental_features = experimental_features.unwrap_or_default();
+        let repositories_config = repositories_config.unwrap_or_else(load_repositories_config);
 
         // Validate arguments
         if api_key.is_some() && bearer_token.is_some() {
@@ -1432,10 +1507,10 @@ impl TuiArgs {
                 std::process::exit(1);
             });
 
-            // Create local enumerators for local mode
+            // Create local enumerators for local mode. This wires local provider discovery
+            // into dashboard startup so scan_paths/scan_on_startup are honored.
             let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
-                ah_core::LocalRepositoriesEnumerator::from_db_manager(&db_manager)
-                    .expect("Failed to create local repositories enumerator"),
+                create_local_repositories_enumerator(&db_manager, &repositories_config).await?,
             );
             let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
                 Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));
@@ -1462,9 +1537,11 @@ impl TuiArgs {
     pub async fn get_headless_record_dependencies(
         repo: Option<String>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
+        repositories_config: Option<RepositoriesConfig>,
         tui_config: ah_tui::tui_config::TuiConfig,
     ) -> Result<TuiDependencies> {
         let experimental_features = experimental_features.unwrap_or_default();
+        let repositories_config = repositories_config.unwrap_or_else(load_repositories_config);
 
         // Get workspace directory for repository detection
         let workspace_dir = if let Some(repo_path) = repo {
@@ -1504,8 +1581,7 @@ impl TuiArgs {
         );
 
         let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
-            ah_core::LocalRepositoriesEnumerator::from_db_manager(&db_manager)
-                .expect("Failed to create local repositories enumerator"),
+            create_local_repositories_enumerator(&db_manager, &repositories_config).await?,
         );
         let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> =
             Arc::new(ah_core::LocalBranchesEnumerator::new(db_manager.clone()));
@@ -1537,6 +1613,7 @@ impl TuiArgs {
         multiplexer: Option<ah_domain_types::MultiplexerType>,
         fs_snapshots: Option<FsSnapshotsType>,
         experimental_features: Option<Vec<ExperimentalFeature>>,
+        repositories_config: Option<RepositoriesConfig>,
         tui_config: ah_tui::tui_config::TuiConfig,
     ) -> Result<TuiDependencies> {
         Self::get_tui_dependencies(
@@ -1547,6 +1624,7 @@ impl TuiArgs {
             multiplexer,
             fs_snapshots,
             experimental_features,
+            repositories_config,
             tui_config,
         )
         .await
@@ -1556,6 +1634,8 @@ impl TuiArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_core::RepositoriesEnumerator;
+    use ah_local_db::connection::Database;
     use std::sync::{Mutex, OnceLock};
 
     #[cfg(unix)]
@@ -1900,6 +1980,64 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         assert!(
             !cmd.contains("--multiplexer"),
             "multiplexer must never appear in the dashboard command"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_scan_discovers_local_repositories_from_configured_paths() {
+        let scan_root = tempfile::tempdir().expect("scan root");
+        let repo_dir = scan_root.path().join("repo-a");
+        std::fs::create_dir_all(&repo_dir).expect("create repo directory");
+        ah_repo::test_helpers::initialize_git_repo(&repo_dir).expect("initialize git repo");
+
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let db_manager = ah_core::DatabaseManager::with_database(db);
+
+        let mut repositories_config = RepositoriesConfig::default();
+        repositories_config.local.enabled = true;
+        repositories_config.local.scan_on_startup = true;
+        repositories_config.local.scan_paths = vec![scan_root.path().display().to_string()];
+        repositories_config.local.max_depth = 3;
+
+        let enumerator = create_local_repositories_enumerator(&db_manager, &repositories_config)
+            .await
+            .expect("create enumerator");
+
+        let repositories = enumerator.list_repositories().await;
+        let expected_path = repo_dir
+            .canonicalize()
+            .expect("canonical repo path")
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            repositories.iter().any(|repo| repo.path == expected_path),
+            "expected startup scan to include configured repository path"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_scan_can_be_disabled() {
+        let scan_root = tempfile::tempdir().expect("scan root");
+        let repo_dir = scan_root.path().join("repo-b");
+        std::fs::create_dir_all(&repo_dir).expect("create repo directory");
+        ah_repo::test_helpers::initialize_git_repo(&repo_dir).expect("initialize git repo");
+
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let db_manager = ah_core::DatabaseManager::with_database(db);
+
+        let mut repositories_config = RepositoriesConfig::default();
+        repositories_config.local.enabled = true;
+        repositories_config.local.scan_on_startup = false;
+        repositories_config.local.scan_paths = vec![scan_root.path().display().to_string()];
+        repositories_config.local.max_depth = 3;
+
+        let enumerator = create_local_repositories_enumerator(&db_manager, &repositories_config)
+            .await
+            .expect("create enumerator");
+
+        assert!(
+            enumerator.list_repositories().await.is_empty(),
+            "expected no repositories when startup scanning is disabled"
         );
     }
 }
