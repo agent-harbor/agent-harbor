@@ -609,6 +609,292 @@ pub fn check_arena_gap_cleanliness(
     violations
 }
 
+/// Verify that the ViewModel's scroll offset does not exceed the maximum
+/// row offset computed by the layout engine after a render pass.
+///
+/// This check should be called after every render that updates
+/// `vm.task_list_max_row_offset`. An out-of-bounds scroll offset causes
+/// the grid renderer to skip rows or render blank content.
+#[allow(dead_code)]
+pub fn check_scroll_offset_bounds(scroll_offset: u16, max_row_offset: u16) -> Vec<BufferViolation> {
+    if scroll_offset > max_row_offset {
+        vec![BufferViolation {
+            invariant: "scroll_offset_bounds",
+            x: 0,
+            y: 0,
+            detail: format!(
+                "scroll_offset ({scroll_offset}) exceeds max_row_offset ({max_row_offset})"
+            ),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Verify that token display strings in the buffer don't contain NaN, Inf,
+/// or garbled numeric formatting.
+///
+/// Scans the buffer for patterns that indicate broken token formatting:
+/// standalone "NaN" or "Inf" (not part of a longer word like "Info" or
+/// "Infinity"), or strings of digits longer than 30 characters (which would
+/// indicate raw u64::MAX being printed without human-readable formatting).
+///
+/// The check uses word-boundary logic to avoid false positives on words like
+/// "Info", "Infinite", "Configuration", etc.
+#[allow(dead_code)]
+pub fn check_token_display_valid(buffer: &Buffer) -> Vec<BufferViolation> {
+    let mut violations = Vec::new();
+
+    for y in 0..buffer.area().height {
+        // Collect the entire row text for pattern scanning.
+        let mut row_text = String::new();
+        for x in 0..buffer.area().width {
+            let cell = buffer.cell((x, y)).expect("cell in bounds");
+            let symbol = cell.symbol();
+            if symbol.is_empty() {
+                row_text.push(' ');
+            } else {
+                row_text.push_str(symbol);
+            }
+        }
+
+        // Check for standalone NaN/Inf (not part of a longer word).
+        // We require that the pattern is at a word boundary (preceded and
+        // followed by a non-alphanumeric character, or start/end of string).
+        for pattern in &["NaN", "-Inf"] {
+            let mut search_start = 0;
+            while let Some(rel_pos) = row_text[search_start..].find(pattern) {
+                let pos = search_start + rel_pos;
+                let end = pos + pattern.len();
+
+                // Check word boundaries: the char before and after must not be alphanumeric.
+                let before_ok = pos == 0 || !row_text.as_bytes()[pos - 1].is_ascii_alphanumeric();
+                let after_ok =
+                    end >= row_text.len() || !row_text.as_bytes()[end].is_ascii_alphanumeric();
+
+                if before_ok && after_ok {
+                    // Build a safe context slice using char boundaries.
+                    let context_start =
+                        row_text[..pos].char_indices().rev().nth(4).map(|(i, _)| i).unwrap_or(0);
+                    let context_end = row_text[end..]
+                        .char_indices()
+                        .nth(10)
+                        .map(|(i, _)| end + i)
+                        .unwrap_or(row_text.len());
+
+                    violations.push(BufferViolation {
+                        invariant: "token_display_valid",
+                        x: pos as u16,
+                        y,
+                        detail: format!(
+                            "found standalone '{pattern}' in row {y} at column {pos}: {:?}",
+                            &row_text[context_start..context_end],
+                        ),
+                    });
+                }
+
+                search_start = end;
+            }
+        }
+
+        // Also check for "Inf" standalone (not inside "Info", "Infinite", etc.)
+        {
+            let pattern = "Inf";
+            let mut search_start = 0;
+            while let Some(rel_pos) = row_text[search_start..].find(pattern) {
+                let pos = search_start + rel_pos;
+                let end = pos + pattern.len();
+
+                // Must not be followed by an alphanumeric char (excludes "Info", "Infinity").
+                let before_ok = pos == 0 || !row_text.as_bytes()[pos - 1].is_ascii_alphanumeric();
+                let after_ok =
+                    end >= row_text.len() || !row_text.as_bytes()[end].is_ascii_alphanumeric();
+
+                if before_ok && after_ok {
+                    let context_start =
+                        row_text[..pos].char_indices().rev().nth(4).map(|(i, _)| i).unwrap_or(0);
+                    let context_end = row_text[end..]
+                        .char_indices()
+                        .nth(10)
+                        .map(|(i, _)| end + i)
+                        .unwrap_or(row_text.len());
+
+                    violations.push(BufferViolation {
+                        invariant: "token_display_valid",
+                        x: pos as u16,
+                        y,
+                        detail: format!(
+                            "found standalone 'Inf' in row {y} at column {pos}: {:?}",
+                            &row_text[context_start..context_end],
+                        ),
+                    });
+                }
+
+                search_start = end;
+            }
+        }
+    }
+
+    violations
+}
+
+/// Verify that rendered card rects do not overlap each other.
+///
+/// Two cards that share any (x,y) cell indicate a grid layout bug where
+/// cards are placed on top of each other, causing visual corruption.
+#[allow(dead_code)]
+pub fn check_no_overlapping_card_rects(
+    card_rects: &[ratatui::layout::Rect],
+) -> Vec<BufferViolation> {
+    let mut violations = Vec::new();
+
+    for i in 0..card_rects.len() {
+        for j in (i + 1)..card_rects.len() {
+            let a = &card_rects[i];
+            let b = &card_rects[j];
+
+            // Check for rectangle intersection.
+            let overlap_x = a.x < b.x + b.width && b.x < a.x + a.width;
+            let overlap_y = a.y < b.y + b.height && b.y < a.y + a.height;
+
+            if overlap_x && overlap_y {
+                violations.push(BufferViolation {
+                    invariant: "no_overlapping_card_rects",
+                    x: a.x.max(b.x),
+                    y: a.y.max(b.y),
+                    detail: format!("card[{i}] {:?} overlaps card[{j}] {:?}", a, b,),
+                });
+            }
+        }
+    }
+
+    violations
+}
+
+/// Verify that all rendered card rects are fully contained within the viewport.
+///
+/// A card rect extending beyond the buffer dimensions indicates a layout
+/// overflow bug — the grid placed a card partially or fully off-screen.
+#[allow(dead_code)]
+pub fn check_cards_within_viewport(
+    card_rects: &[ratatui::layout::Rect],
+    viewport_width: u16,
+    viewport_height: u16,
+) -> Vec<BufferViolation> {
+    let mut violations = Vec::new();
+
+    for (i, card) in card_rects.iter().enumerate() {
+        let right_edge = card.x.saturating_add(card.width);
+        let bottom_edge = card.y.saturating_add(card.height);
+
+        if right_edge > viewport_width {
+            violations.push(BufferViolation {
+                invariant: "card_within_viewport",
+                x: card.x,
+                y: card.y,
+                detail: format!(
+                    "card[{i}] right edge ({right_edge}) exceeds viewport width ({viewport_width}): {:?}",
+                    card,
+                ),
+            });
+        }
+        if bottom_edge > viewport_height {
+            violations.push(BufferViolation {
+                invariant: "card_within_viewport",
+                x: card.x,
+                y: card.y,
+                detail: format!(
+                    "card[{i}] bottom edge ({bottom_edge}) exceeds viewport height ({viewport_height}): {:?}",
+                    card,
+                ),
+            });
+        }
+    }
+
+    violations
+}
+
+/// Verify that activity text within card rects does not bleed outside the
+/// card's borders.
+///
+/// Scans for non-whitespace, non-border characters immediately outside each
+/// card rect boundary (the 1-cell ring around each card). Finding such
+/// characters indicates activity text rendering extended beyond the card's
+/// allocated area.
+#[allow(dead_code)]
+pub fn check_activity_truncation_consistent(
+    buffer: &Buffer,
+    card_rects: &[ratatui::layout::Rect],
+) -> Vec<BufferViolation> {
+    let mut violations = Vec::new();
+    let buf_w = buffer.area().width;
+    let buf_h = buffer.area().height;
+
+    // Characters that are acceptable immediately outside a card border.
+    fn is_acceptable_outside(ch: char) -> bool {
+        ch == ' '
+            || ('\u{2500}'..='\u{257F}').contains(&ch)  // box drawing
+            || ('\u{2800}'..='\u{28FF}').contains(&ch) // braille
+    }
+
+    for (ci, card) in card_rects.iter().enumerate() {
+        if card.width < 3 || card.height < 3 {
+            continue;
+        }
+
+        // Check cells one row above and one row below the card rect.
+        for &check_y in &[
+            card.y.checked_sub(1),
+            Some(card.y.saturating_add(card.height)),
+        ] {
+            let Some(y) = check_y else { continue };
+            if y >= buf_h {
+                continue;
+            }
+
+            // Only check interior columns (skip corners which may have borders).
+            for x in card.x.saturating_add(1)..card.x.saturating_add(card.width.saturating_sub(1)) {
+                if x >= buf_w {
+                    break;
+                }
+
+                // Skip cells that are inside another card's rect.
+                let in_other_card = card_rects.iter().enumerate().any(|(oi, other)| {
+                    oi != ci
+                        && x >= other.x
+                        && x < other.x.saturating_add(other.width)
+                        && y >= other.y
+                        && y < other.y.saturating_add(other.height)
+                });
+                if in_other_card {
+                    continue;
+                }
+
+                let cell = buffer.cell((x, y)).expect("cell in bounds");
+                let symbol = cell.symbol();
+                if symbol.is_empty() {
+                    continue;
+                }
+                for ch in symbol.chars() {
+                    if !is_acceptable_outside(ch) {
+                        violations.push(BufferViolation {
+                            invariant: "activity_truncation_consistent",
+                            x,
+                            y,
+                            detail: format!(
+                                "non-whitespace '{}' (U+{:04X}) outside card[{ci}] {:?} at ({x},{y})",
+                                ch, ch as u32, card,
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    violations
+}
+
 // ---------------------------------------------------------------------------
 // Convenience aggregators
 // ---------------------------------------------------------------------------

@@ -13,7 +13,7 @@ use ah_domain_types::{
 };
 use ah_tui::tui_config::TuiConfig;
 use ah_tui::view_model::task_execution::{
-    TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
+    ArenaTaskViewModel, TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
 };
 use ah_tui::view_model::{AgentActivityRow, TaskExecutionFocusState};
 
@@ -523,4 +523,444 @@ pub fn make_task_cards_with_activity(
             }))
         })
         .collect()
+}
+
+/// Build a ViewModel in the most degenerate state: zero repos, zero branches,
+/// zero models, zero draft cards. This exercises all "empty collection" code
+/// paths including modal opening on empty lists and navigation when there is
+/// nothing to focus.
+#[allow(dead_code)]
+pub fn build_view_model_empty() -> ViewModel {
+    let mut vm = build_view_model();
+    vm.available_repositories.clear();
+    vm.raw_repositories.clear();
+    vm.available_branches.clear();
+    vm.available_models.clear();
+    // Delete all draft cards — the default builder creates one.
+    vm.draft_cards.clear();
+    // Reset focus to filter bar since there are no cards to focus.
+    vm.change_focus(ah_tui::view_model::DashboardFocusState::FilterBarLine);
+    vm
+}
+
+/// Build a ViewModel with custom [`Settings`] for settings-driven fuzz tests.
+///
+/// This is like `build_view_model()` but allows the caller to inject a
+/// fully randomized `Settings` struct (from `arb_settings()`) to exercise
+/// rendering paths that depend on settings values.
+#[allow(dead_code)]
+pub fn build_view_model_with_settings(settings: Settings) -> ViewModel {
+    build_view_model_with_terms_and_settings(vec![], settings)
+}
+
+/// Build a ViewModel with custom [`Settings`] and [`TuiConfig`].
+///
+/// Combines both configuration surfaces for maximum permutation coverage.
+#[allow(dead_code)]
+pub fn build_view_model_with_config(settings: Settings, tui_config: TuiConfig) -> ViewModel {
+    let workspace_files: Arc<dyn ah_core::WorkspaceFilesEnumerator> =
+        Arc::new(TestWorkspaceFilesEnumerator::new(vec![
+            "src/main.rs".to_string(),
+            "Cargo.toml".to_string(),
+        ]));
+    let workspace_workflows: Arc<dyn ah_workflows::WorkspaceWorkflowsEnumerator> =
+        Arc::new(TestWorkspaceWorkflowsEnumerator::new(vec![
+            "test-workflow".to_string(),
+        ]));
+    let workspace_terms: Arc<dyn ah_core::WorkspaceTermsEnumerator> = Arc::new(
+        ah_core::DefaultWorkspaceTermsEnumerator::new(Arc::clone(&workspace_files)),
+    );
+    let task_manager = Arc::new(ah_rest_mock_client::MockRestClient::new());
+    let mock_client = ah_rest_mock_client::MockRestClient::new();
+    let repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator> = Arc::new(
+        ah_core::RemoteRepositoriesEnumerator::new(mock_client.clone(), "http://test".to_string()),
+    );
+    let branches_enumerator: Arc<dyn ah_core::BranchesEnumerator> = Arc::new(
+        ah_core::RemoteBranchesEnumerator::new(mock_client, "http://test".to_string()),
+    );
+    let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> =
+        Arc::new(ah_core::agent_catalog::MockAgentsEnumerator::new(
+            ah_core::agent_catalog::RemoteAgentCatalog::default_catalog(),
+        ));
+    let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+
+    let mut vm = ViewModel::new_with_background_loading_and_current_repo(
+        workspace_files,
+        workspace_workflows,
+        workspace_terms,
+        task_manager,
+        repositories_enumerator,
+        branches_enumerator,
+        agents_enumerator,
+        settings,
+        tui_config,
+        None,
+        ui_tx,
+    );
+
+    let catalog = ah_core::agent_catalog::RemoteAgentCatalog::default_catalog();
+    vm.available_models =
+        catalog.agents.into_iter().map(|metadata| metadata.to_agent_choice()).collect();
+
+    vm
+}
+
+/// Create task cards using diverse [`AgentSoftware`] types.
+///
+/// `count` cards are created, cycling through the provided `agents` slice.
+/// This ensures all 13 agent types' icons and labels render correctly.
+#[allow(dead_code)]
+pub fn make_task_cards_with_diverse_agents(
+    count: usize,
+    agents: &[AgentSoftware],
+) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
+    (0..count)
+        .map(|i| {
+            let software = agents[i % agents.len()];
+            let agent_choice = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software,
+                    version: "latest".to_string(),
+                },
+                model: format!("model-{}", i),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: Some(format!("{:?}-{}", software, i)),
+                acp_stdio_launch_command: None,
+            };
+
+            let task = TaskExecution {
+                id: format!("diverse-{:04}", i),
+                repository: "test-repo".to_string(),
+                branch: "main".to_string(),
+                agents: vec![agent_choice.clone()],
+                state: TaskState::Running,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                activity: vec![],
+                delivery_status: vec![],
+                working_dir: None,
+            };
+
+            let metadata = TaskMetadataViewModel {
+                repository: task.repository.clone(),
+                branch: task.branch.clone(),
+                models: vec![agent_choice],
+                state: TaskState::Running,
+                timestamp: "00:00".to_string(),
+                delivery_indicators: String::new(),
+            };
+
+            Arc::new(Mutex::new(TaskExecutionViewModel {
+                id: task.id.clone(),
+                task,
+                title: format!("{:?} Agent Task {}", software, i),
+                metadata,
+                info: Default::default(),
+                height: 6,
+                card_type: TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: "Pause | Delete".to_string(),
+                },
+                recent_output: vec![],
+                arena_originated: false,
+                battle_complete: false,
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
+                last_tool_use_event: None,
+                token_usage: Default::default(),
+            }))
+        })
+        .collect()
+}
+
+/// Create task cards with extreme activity entry counts (100–1000+ per card).
+///
+/// Exercises rendering truncation, scroll calculations, and buffer allocation
+/// when cards have far more activity entries than can be displayed.
+#[allow(dead_code)]
+pub fn make_task_cards_with_extreme_activity(
+    count: usize,
+    activity_per_card: usize,
+) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
+    (0..count)
+        .map(|i| {
+            let agent_choice = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "opus".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: Some("Claude Opus".to_string()),
+                acp_stdio_launch_command: None,
+            };
+
+            let mut activity_entries = Vec::with_capacity(activity_per_card);
+            for j in 0..activity_per_card {
+                let entry = match j % 3 {
+                    0 => AgentActivityRow::AgentThought {
+                        thought: format!("Deep analysis step {} for module {}", j, i),
+                    },
+                    1 => AgentActivityRow::ToolUse {
+                        tool_name: "bash".to_string(),
+                        tool_execution_id: format!("extreme-{i}-{j}"),
+                        last_line: Some(format!("running command {j}")),
+                        completed: j % 2 == 0,
+                        status: if j % 2 == 0 {
+                            ToolStatus::Completed
+                        } else {
+                            ToolStatus::Started
+                        },
+                        pipeline: None,
+                        start_time: std::time::Instant::now(),
+                        end_time: if j % 2 == 0 {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        },
+                    },
+                    _ => AgentActivityRow::AgentEdit {
+                        file_path: format!("src/extreme_{j}.rs"),
+                        lines_added: j + 1,
+                        lines_removed: j.saturating_sub(1),
+                        description: Some(format!("extreme edit {j}")),
+                    },
+                };
+                activity_entries.push(entry);
+            }
+
+            let task = TaskExecution {
+                id: format!("extreme-activity-{:04}", i),
+                repository: "test-repo".to_string(),
+                branch: "main".to_string(),
+                agents: vec![agent_choice.clone()],
+                state: TaskState::Running,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                activity: vec![],
+                delivery_status: vec![],
+                working_dir: None,
+            };
+
+            let metadata = TaskMetadataViewModel {
+                repository: task.repository.clone(),
+                branch: task.branch.clone(),
+                models: vec![agent_choice],
+                state: TaskState::Running,
+                timestamp: "00:00".to_string(),
+                delivery_indicators: String::new(),
+            };
+
+            let height = (3 + activity_entries.len() + 1).min(20) as u16;
+
+            Arc::new(Mutex::new(TaskExecutionViewModel {
+                id: task.id.clone(),
+                task,
+                title: format!(
+                    "Extreme Activity Task {} ({} entries)",
+                    i, activity_per_card
+                ),
+                metadata,
+                info: Default::default(),
+                height,
+                card_type: TaskCardType::Active {
+                    activity_entries,
+                    pause_delete_buttons: "Pause | Delete".to_string(),
+                },
+                recent_output: vec![],
+                arena_originated: false,
+                battle_complete: false,
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
+                last_tool_use_event: None,
+                token_usage: Default::default(),
+            }))
+        })
+        .collect()
+}
+
+/// Create task cards with u64 boundary token values.
+///
+/// Tests token formatting with extreme values: 0, u64::MAX/2, and u64::MAX.
+/// These exercise `format_tokens()` for overflow, display-width calculations
+/// with large numbers, and the token progress bar rendering.
+#[allow(dead_code)]
+pub fn make_task_cards_with_token_boundaries(
+    count: usize,
+) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
+    let token_values = [0u64, 1, u64::MAX / 2, u64::MAX - 1, u64::MAX];
+
+    (0..count)
+        .map(|i| {
+            let input_tokens = token_values[i % token_values.len()];
+            let output_tokens = token_values[(i + 1) % token_values.len()];
+
+            let agent_choice = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: Some("GPT-5".to_string()),
+                acp_stdio_launch_command: None,
+            };
+
+            let task = TaskExecution {
+                id: format!("token-boundary-{:04}", i),
+                repository: "test-repo".to_string(),
+                branch: "main".to_string(),
+                agents: vec![agent_choice.clone()],
+                state: TaskState::Running,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                activity: vec![],
+                delivery_status: vec![],
+                working_dir: None,
+            };
+
+            let metadata = TaskMetadataViewModel {
+                repository: task.repository.clone(),
+                branch: task.branch.clone(),
+                models: vec![agent_choice],
+                state: TaskState::Running,
+                timestamp: "00:00".to_string(),
+                delivery_indicators: String::new(),
+            };
+
+            Arc::new(Mutex::new(TaskExecutionViewModel {
+                id: task.id.clone(),
+                task,
+                title: format!("Token boundary: in={} out={}", input_tokens, output_tokens),
+                metadata,
+                info: Default::default(),
+                height: 6,
+                card_type: TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: "Pause | Delete".to_string(),
+                },
+                recent_output: vec![],
+                arena_originated: false,
+                battle_complete: false,
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: input_tokens,
+                estimated_output_tokens: output_tokens,
+                collapsed_winner_session_id: None,
+                last_tool_use_event: None,
+                token_usage: Default::default(),
+            }))
+        })
+        .collect()
+}
+
+/// Create an arena task card with configurable left and right agent software.
+///
+/// Unlike the `make_arena_task_card` in interleaved tests (which hardcodes
+/// Claude vs Codex), this factory allows any agent pair, enabling tests that
+/// cover all 13 × 13 agent type combinations.
+#[allow(dead_code)]
+pub fn make_arena_task_card_with_agents(
+    task_id: &str,
+    left_software: AgentSoftware,
+    right_software: AgentSoftware,
+) -> Arc<Mutex<TaskExecutionViewModel>> {
+    let left = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: left_software,
+            version: "latest".to_string(),
+        },
+        model: format!("{:?}-model", left_software),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some(format!("{:?}", left_software)),
+        acp_stdio_launch_command: None,
+    };
+    let right = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: right_software,
+            version: "latest".to_string(),
+        },
+        model: format!("{:?}-model", right_software),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some(format!("{:?}", right_software)),
+        acp_stdio_launch_command: None,
+    };
+
+    let task = TaskExecution {
+        id: task_id.to_string(),
+        repository: "test-repo".to_string(),
+        branch: "main".to_string(),
+        agents: vec![left, right],
+        state: TaskState::Running,
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
+        activity: vec![],
+        delivery_status: vec![],
+        working_dir: None,
+    };
+
+    let mut arena = ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");
+    arena.set_session_ids(&[
+        format!("session-left-{}", task_id),
+        format!("session-right-{}", task_id),
+    ]);
+
+    let metadata = TaskMetadataViewModel {
+        repository: task.repository.clone(),
+        branch: task.branch.clone(),
+        models: task.agents.clone(),
+        state: task.state,
+        timestamp: "00:00".to_string(),
+        delivery_indicators: String::new(),
+    };
+
+    Arc::new(Mutex::new(TaskExecutionViewModel {
+        id: task_id.to_string(),
+        task,
+        title: format!("Arena: {:?} vs {:?}", left_software, right_software),
+        metadata,
+        info: Default::default(),
+        height: 10,
+        card_type: TaskCardType::Active {
+            activity_entries: vec![],
+            pause_delete_buttons: "Pause | Delete".to_string(),
+        },
+        recent_output: vec![],
+        arena_originated: false,
+        battle_complete: false,
+        arena: Some(arena),
+        launch_command: None,
+        focus_element: TaskExecutionFocusState::None,
+        needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
+        collapsed_winner_session_id: None,
+        last_tool_use_event: None,
+        token_usage: Default::default(),
+    }))
 }
