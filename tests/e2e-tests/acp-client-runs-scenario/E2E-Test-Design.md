@@ -986,8 +986,8 @@ different dimensions based on what they're testing:
 
 **Why MockAgent is sufficient for some infrastructure tests:**
 
-1. **Sandbox enforcement** happens at the process level (cgroups, namespaces).
-   The bwrap wrapper doesn't know or care which agent binary is inside - it
+1. **Sandbox enforcement** happens at the process level (cgroups, namespaces, seccomp).
+   The sandbox (`ah-sandbox`) doesn't know or care which agent binary is inside - it
    applies the same restrictions regardless of agent type.
 
 2. **FS isolation** happens at the filesystem level (git worktrees, overlay mounts,
@@ -1037,13 +1037,13 @@ Real agent tests (in `matrix_native_tui.rs` and `live_*.rs`) verify:
 
 The following combinations MUST be tested to ensure production code paths work:
 
-| Code Path                 | Test Configuration     | What It Verifies                       |
-| ------------------------- | ---------------------- | -------------------------------------- |
-| ACP Protocol (mock-agent) | RestApi + MockAgent    | ACP client, file ops, terminal ops     |
-| TTY Capture               | RestApi + Real Agent   | PTY spawn, output capture, SSE events  |
-| Command Trace Shim        | RestApi + Real Agent   | Shim injection, process tracing, SSE   |
-| Session File Capture      | NativeTui + Real Agent | Session watchers, file format parsing  |
-| Sandbox + FS Isolation    | RestApi + MockAgent    | bwrap, worktrees, overlays (any agent) |
+| Code Path                 | Test Configuration     | What It Verifies                            |
+| ------------------------- | ---------------------- | ------------------------------------------- |
+| ACP Protocol (mock-agent) | RestApi + MockAgent    | ACP client, file ops, terminal ops          |
+| TTY Capture               | RestApi + Real Agent   | PTY spawn, output capture, SSE events       |
+| Command Trace Shim        | RestApi + Real Agent   | Shim injection, process tracing, SSE        |
+| Session File Capture      | NativeTui + Real Agent | Session watchers, file format parsing       |
+| Sandbox + FS Isolation    | RestApi + MockAgent    | ah-sandbox, worktrees, overlays (any agent) |
 
 #### Future Expansion
 
