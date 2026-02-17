@@ -76,7 +76,7 @@ const BOLD_UNSELECTED_BUTTONS: bool = false;
 fn render_header(
     frame: &mut Frame<'_>,
     area: Rect,
-    _theme: &Theme,
+    theme: &Theme,
     _view_model: &mut ViewModel,
     cache: &mut ViewCache,
     _hit_registry: &mut HitTestRegistry<MouseAction>,
@@ -131,7 +131,7 @@ fn render_header(
     }
 
     // Fallback to ASCII logo
-    render_agent_harbor_ascii_logo(frame, content_area);
+    render_agent_harbor_ascii_logo(frame, content_area, theme);
 }
 
 /// Main rendering function - transforms ViewModel to Ratatui widgets

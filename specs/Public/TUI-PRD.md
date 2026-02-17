@@ -876,6 +876,7 @@ The TUI follows Charm (Bubble Tea/Lip Gloss) design principles with multiple the
   - Catppuccin variants (Latte, Frappe, Macchiato, Mocha)
   - Other popular dark themes (Nord, Dracula, Solarized Dark, etc.)
   - High contrast accessibility theme
+- **Brand Identity**: See [Brand-Style-Guide.md](Brand-Style-Guide.md) for logo, gradient colors, and usage rules
 - **Rounded borders**: `BorderType::Rounded` on all cards and components
 - **Proper padding**: Generous spacing with `Padding::new()` for breathing room
 - **Powerline-style titles**: ` Title ` glyphs for card headers

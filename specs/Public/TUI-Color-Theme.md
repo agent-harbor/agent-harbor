@@ -81,6 +81,40 @@ The default theme is based on **Catppuccin Mocha**, optimized for dark terminal 
 - **Secondary/Meta**: `muted` - Timestamps, file paths, size indicators, dimmed history.
 - **Headers**: `blue (primary)` or `green (accent)` depending on context (Action vs View).
 
+## Brand / Logo Colors
+
+The ASCII logo diamond uses a 12-color cyan-blue gradient. These colors are
+part of the `Theme` struct and can be overridden in custom TOML theme files.
+See [Brand-Style-Guide.md](Brand-Style-Guide.md) for the full logo specification.
+
+| Index | Default (Hex) | Position         |
+| :---- | :------------ | :--------------- |
+| 1     | `#76C6FA`     | Top              |
+| 2     | `#75FBF6`     | Row 2, left      |
+| 3     | `#81C9FA`     | Row 2, center    |
+| 4     | `#94CCF9`     | Row 2, right     |
+| 5     | `#69C2F9`     | Row 3, left      |
+| 6     | `#79C7F9`     | Row 3, mid-left  |
+| 7     | `#A3CFFA`     | Row 3, mid-right |
+| 8     | `#BBD3FA`     | Row 3, right     |
+| 9     | `#86CAF9`     | Row 4, left      |
+| 10    | `#9BCDFA`     | Row 4, center    |
+| 11    | `#B4D2FA`     | Row 4, right     |
+| 12    | `#ABD1FA`     | Bottom           |
+
+**Logo text**: `#FCFFFE` (near-white)
+
+### TOML Override Example
+
+```toml
+logo-text = "#FFFFFF"
+logo-gradient = [
+  "#76C6FA", "#75FBF6", "#81C9FA", "#94CCF9",
+  "#69C2F9", "#79C7F9", "#A3CFFA", "#BBD3FA",
+  "#86CAF9", "#9BCDFA", "#B4D2FA", "#ABD1FA"
+]
+```
+
 ## Spinners
 
 Spinners are animated indicators used to show active processes or pending states. They are defined by a named sequence of characters (frames), a color, and a timing interval.
