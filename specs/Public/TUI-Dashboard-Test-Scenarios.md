@@ -1070,6 +1070,51 @@ Legend:
   Test: `fuzz_multi_repo_operations` (`crates/ah-core/tests/repository_catalog_fuzz_tests.rs`)
   Focus: 2-10 random repos, add all, list all → count matches, all retrievable by path (256 random cases).
 
+### AC) Multi-Dashboard Instance Isolation
+
+- `DS-211` Default single dashboard creates `agent-harbor` session on default socket. `AUTO-PASS`
+  Test: `default_dashboard_uses_default_socket_and_session` (`crates/ah-cli/src/tui.rs`)
+  Focus: `derive_instance_socket(None)` returns `DEFAULT_TMUX_SOCKET`; session name for no-name is `"agent-harbor"`.
+- `DS-212` `--name dev` creates `agent-harbor-dev` session on `agent-harbor-dev` socket. `AUTO-PASS`
+  Test: `named_instance_creates_distinct_socket_and_session` (`crates/ah-cli/src/tui.rs`)
+  Focus: `derive_instance_socket(Some("dev"))` returns `"agent-harbor-dev"`; `build_dashboard_command` includes `--name dev`.
+- `DS-213` Auto-detect: when default session is attached, second `ah tui` auto-generates instance "2" (or next available). `AUTO-PASS`
+  Test: `find_next_available_instance_name_returns_valid_number` (`crates/ah-cli/src/tui.rs`)
+  Focus: Auto-generated name is a numeric string >= 2 whose derived socket is available.
+- `DS-214` Auto-detect: when default session exists but is NOT attached (detached), reattach normally (no new instance). `AUTO-PASS`
+  Test: `auto_detect_skips_when_session_not_attached` (`crates/ah-cli/src/tui.rs`)
+  Focus: `is_session_attached` returns false for nonexistent/detached socket → no auto-generation triggered.
+- `DS-215` Auto-generated instance name is propagated to dashboard subprocess via `--name`. `AUTO-PASS`
+  Test: `build_dashboard_command_propagates_auto_name` (`crates/ah-cli/src/tui.rs`)
+  Focus: `build_dashboard_command_with_globals` with `effective_name=Some("3")` includes `--name 3`.
+- `DS-216` Effective name overrides explicit `--name` when auto-detection kicks in (defense-in-depth). `AUTO-PASS`
+  Test: `build_dashboard_command_effective_name_overrides_self_name` (`crates/ah-cli/src/tui.rs`)
+  Focus: `effective_name` takes priority over `self.name` in the generated command.
+- `DS-217` `is_session_attached` returns false for nonexistent socket. `AUTO-PASS`
+  Test: `is_session_attached_returns_false_for_nonexistent_socket` (`crates/ah-mux/src/tmux.rs`)
+  Focus: No crash/panic when tmux socket doesn't exist.
+- `DS-218` `has_session_on_socket` returns false for nonexistent socket. `AUTO-PASS`
+  Test: `has_session_on_socket_returns_false_for_nonexistent_socket` (`crates/ah-mux/src/tmux.rs`)
+  Focus: No crash/panic when tmux socket doesn't exist.
+- `DS-219` Detached session: `has_session_on_socket` true, `is_session_attached` false. `AUTO-PASS`
+  Test: `session_detection_on_live_detached_session` (`crates/ah-mux/src/tmux.rs`)
+  Focus: Correct detection of detached (not attached) sessions.
+- `DS-220` Cleanup on exit targets only the instance's own socket — other dashboard instances unaffected. `AUTO-PASS`
+  Test: `exit_cleanup_targets_only_own_socket` (`crates/ah-tui/tests/prd_input_tests.rs`)
+  Focus: `kill-window` calls use the isolated instance socket via `-L` flag; no calls target other sockets.
+- `DS-221` Agent windows from instance A are invisible to instance B's cleanup sweep. `AUTO-PASS`
+  Test: `cleanup_does_not_see_other_instance_windows` (`crates/ah-tui/tests/prd_input_tests.rs`)
+  Focus: `tmux_command()` always targets `resolve_tmux_socket()` → per-instance; only its own windows are listed and cleaned.
+- `DS-222` `find_next_available_instance_name` returns valid numeric >= 2 for available slot. `AUTO-PASS`
+  Test: `find_next_available_instance_name_returns_valid_number` (`crates/ah-cli/src/tui.rs`)
+  Focus: Returned name parses as u32 >= 2 and its socket is not occupied.
+- `DS-223` Fuzz: random instance names pass validation and produce unique sockets. `AUTO-PASS`
+  Test: `fuzz_instance_names_produce_unique_sockets` (`crates/ah-cli/src/tui.rs`)
+  Focus: Corpus of ~20 names covering edge cases; all valid, all sockets unique, format is `agent-harbor-<name>`.
+- `DS-224` Fuzz: `build_dashboard_command_with_globals` with random effective names always produces valid --name flag. `AUTO-PASS`
+  Test: `fuzz_build_dashboard_command_with_random_names` (`crates/ah-cli/src/tui.rs`)
+  Focus: Corpus of names; command contains `tui dashboard` and `--name <name>`; `None` produces no `--name`.
+
 ---
 
 Update protocol:

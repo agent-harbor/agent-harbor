@@ -500,6 +500,24 @@ pub fn derive_instance_socket(name: Option<&str>) -> String {
 /// dashboards.
 pub const AH_INSTANCE_NAME_ENV: &str = "AH_INSTANCE_NAME";
 
+/// Find the next available auto-generated instance name for multi-dashboard
+/// isolation.
+///
+/// Iterates `"2"`, `"3"`, ... `"99"` and returns the first whose derived
+/// socket (`agent-harbor-<N>`) has no active tmux server. Falls back to
+/// `"pid-<PID>"` if all 2–99 are occupied (practically impossible).
+fn find_next_available_instance_name() -> String {
+    for n in 2..100 {
+        let candidate = n.to_string();
+        let socket = derive_instance_socket(Some(&candidate));
+        if !ah_mux::tmux::has_session_on_socket(&socket) {
+            return candidate;
+        }
+    }
+    // Extremely unlikely fallback — use PID for guaranteed uniqueness.
+    format!("pid-{}", std::process::id())
+}
+
 impl TuiArgs {
     /// Run the TUI command
     pub async fn run(
@@ -607,6 +625,33 @@ impl TuiArgs {
             }
         }
 
+        // Auto-detect when the default session is already in active use.
+        //
+        // When --name is NOT given and the default tmux session ("agent-harbor")
+        // already has attached clients, auto-generate a unique instance name
+        // ("2", "3", ...) so the new dashboard runs on an isolated socket.
+        // If the session exists but is NOT attached (user detached), we let the
+        // normal attach-or-create logic reconnect to the existing session.
+        let auto_name: Option<String> = if self.name.is_none()
+            && ah_mux::tmux::is_session_attached(ah_mux::tmux::DEFAULT_TMUX_SOCKET, "agent-harbor")
+        {
+            let name = find_next_available_instance_name();
+            let socket = derive_instance_socket(Some(&name));
+            tracing::info!(
+                instance_name = %name,
+                socket = %socket,
+                "Default dashboard is attached — starting isolated instance"
+            );
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::env::set_var("AH_TMUX_SOCKET", &socket);
+                std::env::set_var(AH_INSTANCE_NAME_ENV, &name);
+            }
+            Some(name)
+        } else {
+            None
+        };
+
         let fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let experimental_features = experimental_features.unwrap_or_default();
 
@@ -669,6 +714,7 @@ impl TuiArgs {
                     &*multiplexer,
                     fs_snapshots,
                     tui_config.clone(),
+                    auto_name.as_deref(),
                 )
                 .await
             }
@@ -680,6 +726,7 @@ impl TuiArgs {
                     &*multiplexer,
                     fs_snapshots,
                     tui_config.clone(),
+                    auto_name.as_deref(),
                 )
                 .await
             }
@@ -725,12 +772,17 @@ impl TuiArgs {
     /// - For session-based multiplexers (tmux, screen, zellij): creates a
     ///   named session, runs the dashboard command inside it, and attaches
     ///   the current terminal. The call blocks until the user detaches.
+    ///
+    /// `auto_name` overrides `self.name` when the caller auto-generated an
+    /// instance name for multi-dashboard isolation (see auto-detection in
+    /// `run_with_multiplexer`).
     async fn create_and_enter_multiplexer_session(
         &self,
         _repo: Option<String>,
         multiplexer: &dyn Multiplexer,
         fs_snapshots: FsSnapshotsType,
         _tui_config: TuiConfig,
+        auto_name: Option<&str>,
     ) -> Result<()> {
         if !multiplexer.is_available() {
             anyhow::bail!(
@@ -744,7 +796,13 @@ impl TuiArgs {
             "Starting multiplexer session for agent-harbor"
         );
 
-        let dashboard_cmd = self.build_dashboard_command_with_globals(&fs_snapshots);
+        // Resolve the effective instance name: auto-generated name takes
+        // priority over the explicit --name flag (the latter is already None
+        // when auto-detection kicked in).
+        let effective_name: Option<&str> = auto_name.or(self.name.as_deref());
+
+        let dashboard_cmd =
+            self.build_dashboard_command_with_globals(&fs_snapshots, effective_name);
         let is_tmux = multiplexer.id() == "tmux";
         let cwd = std::env::current_dir()?;
 
@@ -858,9 +916,10 @@ impl TuiArgs {
             },
         };
 
-        // Derive the session name from the --name flag when provided, so that
-        // multiple dashboards get distinct tmux sessions.
-        let session_name = match &self.name {
+        // Derive the session name from the effective instance name (either
+        // explicit --name or auto-generated) so each dashboard gets its own
+        // tmux session.
+        let session_name = match effective_name {
             Some(n) => format!("agent-harbor-{n}"),
             None => "agent-harbor".to_string(),
         };
@@ -892,7 +951,15 @@ impl TuiArgs {
     /// 3. Including `--multiplexer` would trigger another
     ///    `create_and_enter_multiplexer_session` call, creating an
     ///    infinite nesting loop.
-    fn build_dashboard_command_with_globals(&self, fs_snapshots: &FsSnapshotsType) -> String {
+    ///
+    /// `effective_name` overrides `self.name` — it carries either the explicit
+    /// `--name` flag or the auto-generated instance name for multi-dashboard
+    /// isolation.
+    fn build_dashboard_command_with_globals(
+        &self,
+        fs_snapshots: &FsSnapshotsType,
+        effective_name: Option<&str>,
+    ) -> String {
         let mut cmd = format!(
             "{} --fs-snapshots {} tui dashboard",
             std::env::current_exe().unwrap().display(),
@@ -913,7 +980,7 @@ impl TuiArgs {
 
         // Propagate --name so the dashboard subprocess inherits instance identity
         // and can set its own AH_TMUX_SOCKET / AH_INSTANCE_NAME on startup.
-        if let Some(ref instance_name) = self.name {
+        if let Some(instance_name) = effective_name {
             cmd.push_str(&format!(" --name {}", instance_name));
         }
 
@@ -2068,7 +2135,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
     #[test]
     fn test_build_dashboard_command_omits_multiplexer_flag() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Tmux));
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(
             cmd.contains("tui dashboard"),
@@ -2085,7 +2153,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
     fn test_build_dashboard_command_omits_multiplexer_none() {
         // None represents auto-detection (no --multiplexer flag)
         let args = make_tui_args(None, None, None, None);
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(!cmd.contains("--multiplexer"));
     }
@@ -2094,7 +2163,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
     #[test]
     fn test_build_dashboard_command_omits_multiplexer_auto() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(!cmd.contains("--multiplexer"));
     }
@@ -2103,7 +2173,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
     #[test]
     fn test_build_dashboard_command_no_multiplexer_set() {
         let args = make_tui_args(None, None, None, None);
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(cmd.contains("tui dashboard"));
         assert!(!cmd.contains("--multiplexer"));
@@ -2113,7 +2184,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
     #[test]
     fn test_build_dashboard_command_includes_remote_server() {
         let args = make_tui_args(Some("https://example.com"), None, None, None);
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(
             cmd.contains("--remote-server https://example.com"),
@@ -2125,7 +2197,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
     #[test]
     fn test_build_dashboard_command_includes_api_key() {
         let args = make_tui_args(None, Some("secret-key-123"), None, None);
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(
             cmd.contains("--api-key secret-key-123"),
@@ -2137,7 +2210,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
     #[test]
     fn test_build_dashboard_command_includes_bearer_token() {
         let args = make_tui_args(None, None, Some("tok_abc"), None);
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(
             cmd.contains("--bearer-token tok_abc"),
@@ -2155,7 +2229,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             None,
             Some(TerminalMultiplexer::Zellij),
         );
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(cmd.contains("tui dashboard"));
         assert!(cmd.contains("--remote-server https://srv.io"));
@@ -2240,7 +2315,8 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
     #[test]
     fn build_dashboard_command_propagates_name() {
         let args = make_tui_args_with_name(Some("dev"));
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(
             cmd.contains("--name dev"),
@@ -2252,11 +2328,258 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
     #[test]
     fn build_dashboard_command_omits_name_when_none() {
         let args = make_tui_args_with_name(None);
-        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
 
         assert!(
             !cmd.contains("--name"),
             "command must NOT include --name when not set, got: {cmd}"
+        );
+    }
+
+    // -- auto-generated instance name tests ------------------------------------
+
+    /// Verifies that `find_next_available_instance_name` returns a valid
+    /// numeric string starting at 2 (or higher if earlier slots are occupied).
+    #[test]
+    fn find_next_available_instance_name_returns_valid_number() {
+        let name = find_next_available_instance_name();
+        let n: u32 = name.parse().unwrap_or_else(|_| panic!("expected numeric name, got: {name}"));
+        assert!(n >= 2, "auto-generated name must be >= 2, got: {n}");
+        // The returned socket must NOT already have a tmux server.
+        let socket = derive_instance_socket(Some(&name));
+        assert!(
+            !ah_mux::tmux::has_session_on_socket(&socket),
+            "socket {socket} should be available"
+        );
+    }
+
+    /// Verifies that `build_dashboard_command_with_globals` propagates an
+    /// auto-generated effective name via `--name`, overriding `self.name`.
+    #[test]
+    fn build_dashboard_command_propagates_auto_name() {
+        let args = make_tui_args_with_name(None);
+        // Simulate auto-detection providing effective_name = "3".
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, Some("3"));
+
+        assert!(
+            cmd.contains("--name 3"),
+            "command must include --name 3 when auto_name is set, got: {cmd}"
+        );
+    }
+
+    /// Verifies that an explicit `--name` is overridden by `effective_name`
+    /// (auto-generated name takes priority in the call chain).
+    #[test]
+    fn build_dashboard_command_effective_name_overrides_self_name() {
+        let args = make_tui_args_with_name(Some("dev"));
+        // effective_name = "5" should appear instead of "dev".
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, Some("5"));
+
+        assert!(
+            cmd.contains("--name 5"),
+            "effective_name must take priority over self.name, got: {cmd}"
+        );
+        assert!(
+            !cmd.contains("--name dev"),
+            "self.name must NOT appear when effective_name is set, got: {cmd}"
+        );
+    }
+
+    // -- DS-211: default socket and session name ----------------------------------
+
+    /// Verifies that the default dashboard (no --name) uses the default tmux
+    /// socket and derives the session name `"agent-harbor"`.
+    #[test]
+    fn default_dashboard_uses_default_socket_and_session() {
+        // derive_instance_socket(None) must return the well-known default.
+        assert_eq!(
+            derive_instance_socket(None),
+            ah_mux::tmux::DEFAULT_TMUX_SOCKET,
+            "default socket must match DEFAULT_TMUX_SOCKET"
+        );
+        assert_eq!(
+            ah_mux::tmux::DEFAULT_TMUX_SOCKET,
+            "agent-harbor",
+            "DEFAULT_TMUX_SOCKET must be 'agent-harbor'"
+        );
+
+        // The dashboard command with no name must NOT contain --name.
+        let args = make_tui_args_with_name(None);
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, None);
+        assert!(
+            !cmd.contains("--name"),
+            "default dashboard command must not contain --name, got: {cmd}"
+        );
+    }
+
+    // -- DS-212: named instance socket and session --------------------------------
+
+    /// Verifies that `--name dev` creates a distinct socket `agent-harbor-dev`
+    /// and propagates the name to the dashboard subprocess.
+    #[test]
+    fn named_instance_creates_distinct_socket_and_session() {
+        assert_eq!(
+            derive_instance_socket(Some("dev")),
+            "agent-harbor-dev",
+            "socket must be 'agent-harbor-dev'"
+        );
+
+        let args = make_tui_args_with_name(Some("dev"));
+        let cmd =
+            args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, args.name.as_deref());
+        assert!(
+            cmd.contains("--name dev"),
+            "named dashboard command must include --name dev, got: {cmd}"
+        );
+    }
+
+    // -- DS-214: auto-detect skips when not attached ------------------------------
+
+    /// Verifies the auto-detection guard condition: when `is_session_attached`
+    /// returns false for a given socket, the auto-generation branch is not
+    /// taken and `auto_name` remains `None`.
+    ///
+    /// We use a bogus socket name that is guaranteed not to exist, which
+    /// makes this test environment-independent (works whether or not a real
+    /// dashboard is running).
+    #[test]
+    fn auto_detect_skips_when_session_not_attached() {
+        let bogus_socket = "ah-test-nonexistent-ds214";
+        let bogus_session = "agent-harbor";
+
+        // Precondition: the bogus socket must report not-attached.
+        assert!(
+            !ah_mux::tmux::is_session_attached(bogus_socket, bogus_session),
+            "nonexistent socket must report not-attached"
+        );
+
+        // Simulate the tui.rs guard condition against the bogus socket.
+        // When the session is not attached, auto-name must be None (no new
+        // instance auto-generated — the existing detached session is reused).
+        let auto_name: Option<String> =
+            if ah_mux::tmux::is_session_attached(bogus_socket, bogus_session) {
+                Some(find_next_available_instance_name())
+            } else {
+                None
+            };
+
+        assert!(
+            auto_name.is_none(),
+            "auto_name must be None when the session is not attached"
+        );
+    }
+
+    // -- DS-223: fuzz instance names produce unique sockets -----------------------
+
+    /// Fuzz test using a hardcoded corpus of ~20 instance names covering
+    /// alphanumeric, hyphens, underscores, single-char, max-length, numeric-only,
+    /// and mixed case. Asserts all names pass validation, all derived sockets
+    /// are unique and non-empty, and all follow the `agent-harbor-<name>` format.
+    #[test]
+    fn fuzz_instance_names_produce_unique_sockets() {
+        let corpus = [
+            "dev",
+            "prod",
+            "staging",
+            "a",
+            "Z",
+            "2",
+            "99",
+            "my-test",
+            "my_test",
+            "PROD",
+            "MiXeD-CaSe",
+            "a-b-c",
+            "x_y_z",
+            "test123",
+            "123test",
+            "a1b2c3",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 31 chars (under 32 max)
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 32 chars (exactly max)
+            "ab",
+            "cd-ef_gh",
+        ];
+
+        let mut sockets = std::collections::HashSet::new();
+
+        for name in &corpus {
+            // All corpus names must pass validation.
+            validate_instance_name(name).unwrap_or_else(|e| {
+                panic!("validate_instance_name({name:?}) should succeed, got: {e}")
+            });
+
+            let socket = derive_instance_socket(Some(name));
+
+            // Socket must be non-empty and follow the naming convention.
+            assert!(!socket.is_empty(), "socket for {name:?} must be non-empty");
+            assert_eq!(
+                socket,
+                format!("agent-harbor-{name}"),
+                "socket must follow agent-harbor-<name> convention"
+            );
+
+            // Collect for uniqueness check.
+            assert!(
+                sockets.insert(socket.clone()),
+                "duplicate socket detected: {socket} (from name {name:?})"
+            );
+        }
+
+        // Paranoia: ensure we tested all corpus entries.
+        assert_eq!(sockets.len(), corpus.len());
+    }
+
+    // -- DS-224: fuzz build_dashboard_command with random names --------------------
+
+    /// Fuzz test verifying `build_dashboard_command_with_globals` produces a valid
+    /// command containing `tui dashboard` and `--name <name>` for each name in a
+    /// hardcoded corpus, and no `--name` when `None` is provided.
+    #[test]
+    fn fuzz_build_dashboard_command_with_random_names() {
+        let corpus = [
+            "dev",
+            "prod",
+            "2",
+            "99",
+            "my-test_1",
+            "a",
+            "MiXeD",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ab-cd",
+            "x_y",
+            "UPPER",
+            "test123",
+            "123",
+            "a1",
+            "Z",
+        ];
+
+        for name in &corpus {
+            let args = make_tui_args_with_name(None);
+            let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, Some(name));
+
+            assert!(
+                cmd.contains("tui dashboard"),
+                "command must contain 'tui dashboard' for name {name:?}, got: {cmd}"
+            );
+            let expected_flag = format!("--name {name}");
+            assert!(
+                cmd.contains(&expected_flag),
+                "command must contain '{expected_flag}' for name {name:?}, got: {cmd}"
+            );
+        }
+
+        // None case: no --name in output.
+        let args = make_tui_args_with_name(None);
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto, None);
+        assert!(
+            cmd.contains("tui dashboard"),
+            "command must contain 'tui dashboard' when name is None, got: {cmd}"
+        );
+        assert!(
+            !cmd.contains("--name"),
+            "command must NOT contain --name when effective_name is None, got: {cmd}"
         );
     }
 

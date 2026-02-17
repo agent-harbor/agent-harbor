@@ -4746,6 +4746,137 @@ fi
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
+    // -- DS-220: exit cleanup targets only own socket -----------------------------
+
+    /// Verifies that exit cleanup (take_exit_request) only issues tmux commands
+    /// against the instance's own isolated socket — never against a different
+    /// dashboard's socket. The fake tmux logs all invocations; we check that
+    /// every `-L` flag targets the expected test socket.
+    #[test]
+    fn exit_cleanup_targets_only_own_socket() {
+        let _env_guard = env_lock().lock().expect("env lock");
+
+        let mut vm = new_view_model();
+        vm.exit_requested = true;
+
+        // The fake tmux will log all calls including `-L <socket>` args.
+        let (
+            fake_tmux_dir,
+            fake_tmux_log,
+            _path_guard,
+            _tmux_guard,
+            _tmux_socket_guard,
+            _fake_log_guard,
+        ) = setup_fake_tmux_for_delete_and_exit_tests(
+            "sess:0:ah-task-task-1\nsess:1:ah-tasks\n",
+            "",
+            "",
+        );
+
+        assert!(
+            vm.take_exit_request(),
+            "take_exit_request should return true"
+        );
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        // Every tmux invocation must use `-L ah-test-fake-tmux` (the
+        // TMUX_TEST_SOCKET set by setup_fake_tmux_for_delete_and_exit_tests).
+        // This proves cleanup is scoped to the instance's own socket.
+        for line in tmux_log.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            assert!(
+                line.contains("-L ah-test-fake-tmux"),
+                "every tmux call must target the instance socket (-L ah-test-fake-tmux), \
+                 but found line without it: {line:?} (log: {log_hint})"
+            );
+        }
+
+        // Verify cleanup actually happened (not a vacuous pass).
+        assert!(
+            tmux_log.contains("list-windows"),
+            "expected at least one list-windows call (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    // -- DS-221: other instance's windows are invisible to cleanup ----------------
+
+    /// Verifies that cleanup only kills windows returned by `list-windows` on
+    /// the instance's own socket. Windows from another dashboard instance
+    /// (running on a different socket) are simply invisible — they are never
+    /// listed and therefore never killed. This tests the socket isolation
+    /// guarantee: `tmux_command()` always targets `resolve_tmux_socket()`.
+    #[test]
+    fn cleanup_does_not_see_other_instance_windows() {
+        let _env_guard = env_lock().lock().expect("env lock");
+
+        let mut vm = new_view_model();
+        push_completed_task_card(&mut vm, "task-A", "Task A");
+        vm.exit_requested = true;
+
+        // list-windows returns ONLY instance A's windows (task-A, ah-tasks).
+        // Instance B's windows (e.g. task-B on a different socket) are
+        // invisible because tmux_command() scopes to the per-instance socket.
+        let (
+            fake_tmux_dir,
+            fake_tmux_log,
+            _path_guard,
+            _tmux_guard,
+            _tmux_socket_guard,
+            _fake_log_guard,
+        ) = setup_fake_tmux_for_delete_and_exit_tests(
+            "sess:0:ah-task-task-A\nsess:1:ah-tasks\nsess:2:shell\n",
+            "",
+            "",
+        );
+
+        assert!(
+            vm.take_exit_request(),
+            "take_exit_request should return true"
+        );
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        // Cleanup must kill instance A's AH windows.
+        assert!(
+            tmux_log.contains("kill-window -t sess:0"),
+            "expected cleanup of ah-task-task-A (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("kill-window -t sess:1"),
+            "expected cleanup of ah-tasks (log: {log_hint})"
+        );
+
+        // Non-AH windows must not be killed.
+        assert!(
+            !tmux_log.contains("kill-window -t sess:2"),
+            "non-AH window 'shell' must not be touched (log: {log_hint})"
+        );
+
+        // No reference to any other socket — cleanup is fully scoped.
+        // (The only socket appearing in logs should be ah-test-fake-tmux.)
+        for line in tmux_log.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            assert!(
+                !line.contains("-L agent-harbor-"),
+                "cleanup must not reference another instance's socket, \
+                 but found: {line:?} (log: {log_hint})"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
     /// Verifies delete task handles focus adjustment to next available element.
     #[test]
     fn delete_current_task_handles_focus_adjustment() {
