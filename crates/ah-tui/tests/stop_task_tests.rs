@@ -211,6 +211,8 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: None,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }
@@ -281,6 +283,8 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: None,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }

@@ -44,7 +44,9 @@ use crate::view::draft_card;
 use crate::view::header::render_agent_harbor_ascii_logo;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
-use crate::view_model::task_execution::{ArenaOutcome, format_elapsed, format_tokens};
+use crate::view_model::task_execution::{
+    ArenaOutcome, format_elapsed, format_time_breakdown, format_tokens,
+};
 use crate::view_model::{DashboardFocusState, TaskCardType};
 use crate::view_model::{
     DraftSaveState, TaskEntryViewModel, TaskExecutionFocusState, TaskExecutionViewModel,
@@ -765,21 +767,34 @@ fn render_compact_task_card(
     let is_battle_complete = card.battle_complete;
     let is_reprompt_state = state == TaskState::Paused;
     let is_completion_state = matches!(state, TaskState::Completed | TaskState::Merged);
+    let is_failed_state = state == TaskState::Failed;
+    let is_cancelled_state = state == TaskState::Cancelled;
     let border_color = if is_selected {
         theme.primary
     } else if is_reprompt_state {
         // Strong visual cue: idle == needs reprompt.
         theme.warning
+    } else if is_battle_complete && is_failed_state {
+        // Arena battle finished with failure — red border.
+        theme.error
     } else if is_battle_complete {
-        // Distinct border for non-interactive arena battles that finished.
-        theme.primary
+        // Arena battle finished successfully — green border.
+        theme.success
     } else if is_completion_state {
         // Strong visual cue: completed/merged cards should be immediately noticeable.
         theme.success
+    } else if is_failed_state || is_cancelled_state {
+        // Failed or cancelled cards get red border to signal error state.
+        theme.error
     } else {
         theme.dim_border
     };
-    let card_bg = if is_reprompt_state || is_completion_state || is_battle_complete {
+    let card_bg = if is_reprompt_state
+        || is_completion_state
+        || is_battle_complete
+        || is_failed_state
+        || is_cancelled_state
+    {
         theme.surface
     } else {
         theme.bg
@@ -791,16 +806,25 @@ fn render_compact_task_card(
         TaskState::Failed if is_battle_complete => "⚔ ",
         TaskState::Merged => "✓ [MERGED] ",
         TaskState::Failed => "✗ ",
-        TaskState::Cancelled => "⏸ ",
+        TaskState::Cancelled => "✗ ",
         TaskState::Paused => "⏸ [IDLE] ",
         _ => "",
     };
     let title = format!("{}{}", title_prefix, card.title);
-    let title_style = if is_reprompt_state || is_completion_state || is_battle_complete {
+    let title_style = if is_reprompt_state
+        || is_completion_state
+        || is_battle_complete
+        || is_failed_state
+        || is_cancelled_state
+    {
         let color = if is_reprompt_state {
             theme.warning
+        } else if is_battle_complete && is_failed_state {
+            theme.error
         } else if is_battle_complete {
-            theme.primary
+            theme.success
+        } else if is_failed_state || is_cancelled_state {
+            theme.error
         } else {
             theme.success
         };
@@ -840,12 +864,12 @@ fn render_compact_task_card(
         }
         TaskState::Stopping => ("●", theme.warning, "Stopping"),
         TaskState::Stopped => ("■", theme.muted, "Stopped"),
-        TaskState::Completed if is_battle_complete => ("⚔", theme.primary, "Battle Complete"),
+        TaskState::Completed if is_battle_complete => ("⚔", theme.success, "Battle Complete"),
         TaskState::Completed => ("✓", theme.success, "Completed"),
         TaskState::Merged => ("✓", theme.success, "Merged"),
-        TaskState::Failed if is_battle_complete => ("⚔", theme.primary, "Battle Complete"),
+        TaskState::Failed if is_battle_complete => ("⚔", theme.error, "Battle Failed"),
         TaskState::Failed => ("✗", theme.error, "Failed"),
-        TaskState::Cancelled => ("⏸", theme.warning, "Cancelled"),
+        TaskState::Cancelled => ("✗", theme.error, "Cancelled"),
         TaskState::Draft => ("◌", theme.muted, "Draft"),
     };
 
@@ -854,7 +878,12 @@ fn render_compact_task_card(
         state_icon, state_label, card.metadata.timestamp
     );
 
-    let status_style = if is_reprompt_state || is_completion_state || is_battle_complete {
+    let status_style = if is_reprompt_state
+        || is_completion_state
+        || is_battle_complete
+        || is_failed_state
+        || is_cancelled_state
+    {
         Style::default().fg(state_color).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(state_color).add_modifier(Modifier::DIM)
@@ -1251,12 +1280,14 @@ fn render_compact_task_card(
                         ));
 
                         let now = chrono::Utc::now();
-                        let elapsed_str = card
-                            .elapsed(now)
-                            .map(format_elapsed)
-                            .unwrap_or_else(|| "—".to_string());
+                        let time_str = if let Some(total) = card.elapsed(now) {
+                            let running = card.running_duration(now);
+                            format_time_breakdown(total, running, false)
+                        } else {
+                            "—".to_string()
+                        };
                         let out_tokens = format_tokens(card.estimated_output_tokens);
-                        let metrics_line = format!("⏱ {}  ↓{}", elapsed_str, out_tokens);
+                        let metrics_line = format!("⏱ {}  ↓{}", time_str, out_tokens);
                         lines.push((
                             metrics_line,
                             Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
@@ -1274,10 +1305,14 @@ fn render_compact_task_card(
                     }
                     // Also show final metrics for completed/merged cards
                     let now = chrono::Utc::now();
-                    let elapsed_str =
-                        card.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
+                    let time_str = if let Some(total) = card.elapsed(now) {
+                        let running = card.running_duration(now);
+                        format_time_breakdown(total, running, false)
+                    } else {
+                        "—".to_string()
+                    };
                     let out_tokens = format_tokens(card.estimated_output_tokens);
-                    let metrics_line = format!("⏱ {}  ↓{}", elapsed_str, out_tokens);
+                    let metrics_line = format!("⏱ {}  ↓{}", time_str, out_tokens);
                     lines.push((
                         metrics_line,
                         Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
@@ -1391,8 +1426,15 @@ fn render_arena_side(
                     false,
                 )
             } else {
+                // State-aware borders: highlight completed/failed sides before
+                // a winner is picked so the user can see which side finished.
+                let state_border = match side.state {
+                    TaskState::Completed | TaskState::Merged => theme.success,
+                    TaskState::Failed | TaskState::Cancelled => theme.error,
+                    _ => theme.border,
+                };
                 (
-                    theme.border,
+                    state_border,
                     "Keep",
                     Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
                     true,
@@ -1418,7 +1460,18 @@ fn render_arena_side(
         width: inner.width,
         height: 1,
     };
-    let agent_label = side.agent.display_name();
+    let agent_name = side.agent.display_name();
+    // Prefix agent name with a state indicator icon for visual hierarchy.
+    let (state_icon, _icon_color) = match side.state {
+        TaskState::Completed | TaskState::Merged => ("✓ ", theme.success),
+        TaskState::Failed | TaskState::Cancelled => ("✗ ", theme.error),
+        TaskState::Running | TaskState::Pausing | TaskState::Resuming | TaskState::Stopping => {
+            ("● ", theme.warning)
+        }
+        TaskState::Queued | TaskState::Provisioning => ("◌ ", theme.muted),
+        _ => ("", theme.muted),
+    };
+    let agent_label = format!("{}{}", state_icon, agent_name);
     let show_metrics_inline = inner.height <= 1;
     let left_text = if show_metrics_inline {
         // Compact metrics inline when the arena side pane is too short for a
@@ -1426,9 +1479,9 @@ fn render_arena_side(
         // of the last log line, because token counts are more informative than
         // a truncated output snippet.
         let now = chrono::Utc::now();
-        let elapsed_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
+        let time_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
         let out_tokens = format_tokens(side.estimated_output_tokens);
-        format!("{} | {} {}out", agent_label, elapsed_str, out_tokens)
+        format!("{} | {} {}out", agent_label, time_str, out_tokens)
     } else {
         agent_label
     };
@@ -1476,9 +1529,14 @@ fn render_arena_side(
     if inner.height >= 2 {
         let metrics_y = inner.y.saturating_add(1);
         let now = chrono::Utc::now();
-        let elapsed_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
+        let time_str = if let Some(total) = side.elapsed(now) {
+            let running = side.running_duration(now);
+            format_time_breakdown(total, running, true)
+        } else {
+            "—".to_string()
+        };
         let out_tokens = format_tokens(side.estimated_output_tokens);
-        let metrics_text = format!("{} | {}out", elapsed_str, out_tokens);
+        let metrics_text = format!("{} | {}out", time_str, out_tokens);
 
         let metrics_row = Rect {
             x: inner.x,
@@ -1493,33 +1551,74 @@ fn render_arena_side(
         );
     }
 
-    // Render recent output lines below the metrics row so the user can see
-    // agent responses in the arena panes (especially important in non-interactive mode).
-    if inner.height >= 3 {
-        let output_start_y = inner.y.saturating_add(2);
-        let max_output_lines = (inner.height.saturating_sub(2)) as usize;
-        // Take the most recent lines, preserving chronological order.
-        let output_lines: Vec<&str> = side
-            .recent_output
-            .iter()
-            .rev()
-            .take(max_output_lines)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(|s| s.as_str())
-            .collect();
-        for (idx, line) in output_lines.into_iter().enumerate() {
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(line, inner.width as usize))
-                    .style(Style::default().fg(theme.muted)),
-                Rect {
-                    x: inner.x,
-                    y: output_start_y + idx as u16,
-                    width: inner.width,
-                    height: 1,
-                },
-            );
+    // Thin separator line between metrics and output for visual hierarchy.
+    let has_separator = inner.height >= 4;
+    if has_separator {
+        let sep_y = inner.y.saturating_add(2);
+        let separator = "─".repeat(inner.width as usize);
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&separator, inner.width as usize))
+                .style(Style::default().fg(theme.dim_border)),
+            Rect {
+                x: inner.x,
+                y: sep_y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+    }
+
+    // Render recent output lines below the metrics/separator row so the user
+    // can see agent responses in the arena panes (especially non-interactive mode).
+    let output_rows_needed = if has_separator { 4 } else { 3 };
+    if inner.height >= output_rows_needed {
+        let output_start_y = inner.y.saturating_add(if has_separator { 3 } else { 2 });
+        let max_output_lines =
+            (inner.height.saturating_sub(if has_separator { 3 } else { 2 })) as usize;
+
+        if side.recent_output.is_empty() {
+            // Show a placeholder when no output has arrived yet.
+            let placeholder = match side.state {
+                TaskState::Running => "Waiting for response...",
+                TaskState::Queued | TaskState::Provisioning => "Queued...",
+                _ => "",
+            };
+            if !placeholder.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(truncate_to_width(placeholder, inner.width as usize))
+                        .style(Style::default().fg(theme.muted).add_modifier(Modifier::DIM)),
+                    Rect {
+                        x: inner.x,
+                        y: output_start_y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
+            }
+        } else {
+            // Take the most recent lines, preserving chronological order.
+            let output_lines: Vec<&str> = side
+                .recent_output
+                .iter()
+                .rev()
+                .take(max_output_lines)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|s| s.as_str())
+                .collect();
+            for (idx, line) in output_lines.into_iter().enumerate() {
+                frame.render_widget(
+                    Paragraph::new(truncate_to_width(line, inner.width as usize))
+                        .style(Style::default().fg(theme.muted)),
+                    Rect {
+                        x: inner.x,
+                        y: output_start_y + idx as u16,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
+            }
         }
     }
 
@@ -1739,6 +1838,29 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, them
         footer_area = horizontal_chunks[1];
     }
 
+    // Build the right-aligned token summary (only shown when there are tokens).
+    let token_summary = if view_model.footer.session_output_tokens > 0 {
+        format!(
+            "↓ {} total out",
+            format_tokens(view_model.footer.session_output_tokens)
+        )
+    } else {
+        String::new()
+    };
+    let token_width = UnicodeWidthStr::width(token_summary.as_str()) as u16;
+
+    // Split footer area: [shortcuts | spacer | token_summary | 2px right pad]
+    let (shortcuts_area, token_area) =
+        if !token_summary.is_empty() && footer_area.width > token_width + 4 {
+            let chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(1), Constraint::Length(token_width + 2)])
+                .split(footer_area);
+            (chunks[0], Some(chunks[1]))
+        } else {
+            (footer_area, None)
+        };
+
     let mut spans: Vec<Span> = Vec::new();
     let bullet = " • ";
 
@@ -1781,8 +1903,18 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view_model: &ViewModel, them
 
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
-        footer_area,
+        shortcuts_area,
     );
+
+    // Render right-aligned token summary if there's room.
+    if let Some(token_rect) = token_area {
+        frame.render_widget(
+            Paragraph::new(token_summary)
+                .style(Style::default().fg(theme.muted).bg(theme.bg))
+                .alignment(ratatui::layout::Alignment::Right),
+            token_rect,
+        );
+    }
 }
 
 /// Format a DraftSaveState for display.
