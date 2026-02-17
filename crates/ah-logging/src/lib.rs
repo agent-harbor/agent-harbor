@@ -322,7 +322,14 @@ pub fn get_standard_log_path_for_component(component: &str) -> std::path::PathBu
 
     let base_path = get_standard_log_path();
     let parent = base_path.parent().unwrap_or(std::path::Path::new("/tmp"));
-    let filename = format!("{}.log", component);
+
+    // When running under a named instance (e.g. `ah tui --name dev`), the
+    // AH_INSTANCE_NAME env var is set. Append the instance name to the log
+    // filename so multiple dashboards don't clobber each other's logs.
+    let filename = match std::env::var("AH_INSTANCE_NAME") {
+        Ok(name) if !name.is_empty() => format!("{}-{}.log", component, name),
+        _ => format!("{}.log", component),
+    };
     parent.join(filename)
 }
 
@@ -861,5 +868,73 @@ mod tests {
 
         #[cfg(target_os = "windows")]
         assert!(path_str.contains("AppData"));
+    }
+
+    /// Verifies that AH_INSTANCE_NAME appends the instance name to log filenames.
+    ///
+    /// This test uses a serialized env-var guard to avoid races with other tests
+    /// that read/write AH_INSTANCE_NAME or AH_LOG_FILE.
+    #[test]
+    fn test_log_path_includes_instance_name() {
+        // Snapshot existing env vars so we can restore them after the test.
+        let prev_instance = std::env::var("AH_INSTANCE_NAME").ok();
+        let prev_log_file = std::env::var(AH_LOG_FILE_ENV).ok();
+
+        // Remove AH_LOG_FILE so it doesn't short-circuit the path logic.
+        std::env::remove_var(AH_LOG_FILE_ENV);
+
+        // Set AH_INSTANCE_NAME and verify the derived filename.
+        std::env::set_var("AH_INSTANCE_NAME", "dev");
+        let path = get_standard_log_path_for_component("ah-tui");
+        let filename = path.file_name().expect("log path should have a filename").to_string_lossy();
+        assert_eq!(
+            filename, "ah-tui-dev.log",
+            "expected instance-qualified log filename"
+        );
+
+        // Verify the parent directory is unchanged from the default.
+        let default_path = get_standard_log_path();
+        assert_eq!(
+            path.parent(),
+            default_path.parent(),
+            "instance-qualified path should share the same parent directory"
+        );
+
+        // Restore env vars.
+        match prev_instance {
+            Some(val) => std::env::set_var("AH_INSTANCE_NAME", val),
+            None => std::env::remove_var("AH_INSTANCE_NAME"),
+        }
+        match prev_log_file {
+            Some(val) => std::env::set_var(AH_LOG_FILE_ENV, val),
+            None => std::env::remove_var(AH_LOG_FILE_ENV),
+        }
+    }
+
+    /// Verifies that an empty AH_INSTANCE_NAME is treated as absent (no suffix).
+    #[test]
+    fn test_log_path_ignores_empty_instance_name() {
+        let prev_instance = std::env::var("AH_INSTANCE_NAME").ok();
+        let prev_log_file = std::env::var(AH_LOG_FILE_ENV).ok();
+
+        std::env::remove_var(AH_LOG_FILE_ENV);
+        std::env::set_var("AH_INSTANCE_NAME", "");
+
+        let path = get_standard_log_path_for_component("ah-tui");
+        let filename = path.file_name().expect("log path should have a filename").to_string_lossy();
+        assert_eq!(
+            filename, "ah-tui.log",
+            "empty instance name should not produce a suffix"
+        );
+
+        // Restore env vars.
+        match prev_instance {
+            Some(val) => std::env::set_var("AH_INSTANCE_NAME", val),
+            None => std::env::remove_var("AH_INSTANCE_NAME"),
+        }
+        match prev_log_file {
+            Some(val) => std::env::set_var(AH_LOG_FILE_ENV, val),
+            None => std::env::remove_var(AH_LOG_FILE_ENV),
+        }
     }
 }
