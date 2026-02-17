@@ -125,10 +125,15 @@ This applies to both ACP protocol tests and Native TUI tests:
 
 **What is mocked:**
 
-- LLM API responses (via scenario YAML files loaded by LLM API Proxy)
+- LLM API responses (via scenario YAML files loaded by LLM API Proxy for real agents)
+- Mock-agent can also play scenario files directly without LLM API Proxy
 
-**Implementation:** Scenario playback engine in `crates/llm-api-proxy/src/scenario/mod.rs`.
-Converts scenario timeline events to OpenAI/Anthropic API responses via content-based matching.
+**Implementation:** Two scenario playback mechanisms:
+
+1. LLM API Proxy (`crates/llm-api-proxy/src/scenario/mod.rs`) - converts scenario
+   events to OpenAI/Anthropic API responses for real agents
+2. Mock-agent (`crates/mock-agent/src/executor.rs`) - plays scenarios directly via
+   ACP protocol, used for infrastructure testing without real agents
 
 **What runs for real:**
 
