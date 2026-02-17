@@ -980,24 +980,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
         // Set up terminal for rendering.
         //
-        // Mouse capture is intentionally DISABLED. When crossterm's EnableMouseCapture
-        // is active, the pane's mouse_any_flag is set and tmux forwards all mouse events
-        // to the application instead of handling them. This prevents:
-        //   - Text selection via tmux copy-mode (drag to select, release to keep)
-        //   - tmux's WheelUpPane copy-mode entry for scroll
+        // Mouse capture is ON so crossterm receives all mouse events directly.
+        // This prevents tmux from intercepting scroll events and entering
+        // copy-mode (which would show the tmux scrollback buffer instead of
+        // the session viewer's virtual frame scrollback).
         //
-        // With mouse capture OFF, tmux handles mouse events directly through the
-        // bindings installed by install_tmux_mouse_pane_navigation_bindings():
-        //   - MouseDrag1Pane → copy-mode -M (text selection)
-        //   - WheelUpPane → copy-mode + scroll replay
-        //   - MouseDown1Pane → select-pane (click to focus)
+        // The Event::Mouse handler below routes scroll events:
+        //   - has_local_scrollback = true → session viewer frame scrollback
+        //     (MouseScrollUp / MouseScrollDown messages)
+        //   - has_local_scrollback = false → forwards as PageUp/PageDown to
+        //     the agent PTY
         //
-        // Keyboard scroll (PageUp/PageDown) still works through the session viewer's
-        // own frame scrollback system for browsing agent TUI history.
+        // Text selection: users can Shift+drag to bypass application mouse
+        // tracking, which is the standard behavior in Ghostty, Alacritty,
+        // iTerm2, and other modern terminal emulators.
         let mut config = TerminalConfig::minimal();
         debug!("Setting up terminal");
         config.install_signal_handlers = false; // We already set up signal handlers above
-        config.mouse_capture = false;
+        config.mouse_capture = true;
         // Bracketed paste must remain enabled for the viewer terminal so that
         // crossterm continues to aggregate paste input into Event::Paste.
         // The initial setup_terminal above already sent EnableBracketedPaste
