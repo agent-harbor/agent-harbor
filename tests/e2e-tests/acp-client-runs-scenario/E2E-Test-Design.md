@@ -1,7 +1,14 @@
-# ACP Client Runs Scenario - Technical Design
+# E2E Test Infrastructure - Technical Design
 
 This document describes the technical architecture of the E2E test infrastructure
-for validating Agent Client Protocol (ACP) compliance across multiple AI coding agents.
+for validating AI coding agent integration. The tests cover multiple concerns:
+
+- **Agent Protocol Compliance**: ACP (Agent Client Protocol) and native TUI modes
+- **REST API Integration**: Full HTTP/SSE event pipeline with real tool execution
+- **Sandbox Enforcement**: Network isolation, secrets protection, process containment
+- **Filesystem Isolation**: Working copy modes (git_worktree, overlay, ZFS/Btrfs snapshots)
+- **Event Capture**: TTY output parsing, command tracing, session file watching
+- **Cross-Agent Parity**: Same scenarios tested across OpenCode, Codex, Claude Code, Goose
 
 > **Note:** This document provides architectural overview. For full understanding,
 > follow the implementation references linked throughout. Key entry points:
@@ -12,6 +19,7 @@ for validating Agent Client Protocol (ACP) compliance across multiple AI coding 
 > - **LLM API Proxy**: `crates/llm-api-proxy/src/scenario/mod.rs`
 > - **Session Watchers**: `crates/ah-agents/src/session_watchers/`
 > - **Task Execution**: `crates/ah-core/src/task_executor.rs`
+> - **Sandbox/FS Isolation**: `crates/ah-sandbox/`, `crates/ah-fs-snapshots/`
 > - **E2E Test Harnesses**: `tests/e2e-tests/acp-client-runs-scenario/src/`
 
 ## Table of Contents
@@ -28,8 +36,8 @@ for validating Agent Client Protocol (ACP) compliance across multiple AI coding 
 
 ## Architecture Overview
 
-The test infrastructure validates ACP protocol compliance through a unified abstraction
-that supports multiple delivery mechanisms:
+The test infrastructure validates agent integration through a unified abstraction
+that supports multiple delivery mechanisms and verification dimensions:
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
