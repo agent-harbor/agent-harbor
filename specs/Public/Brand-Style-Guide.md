@@ -171,21 +171,23 @@ below. The text is rendered in bold near-white.
 
 The diamond pattern uses a 12-color cyan-blue gradient, numbered by position
 (top-to-bottom, left-to-right within each row):
+Source of truth: public Figma node `3:969`
+(`https://www.figma.com/design/z4M3yYAIgvMtSfCTYALXP7/%F0%9F%94%B7-agent-harbor?node-id=3-969`).
 
 | Index | Hex       | RGB               | Position         |
 | :---- | :-------- | :---------------- | :--------------- |
-| c1    | `#76C6FA` | `(118, 198, 250)` | Top              |
-| c2    | `#75FBF6` | `(117, 251, 246)` | Row 2, left      |
-| c3    | `#81C9FA` | `(129, 201, 250)` | Row 2, center    |
-| c4    | `#94CCF9` | `(148, 204, 249)` | Row 2, right     |
-| c5    | `#69C2F9` | `(105, 194, 249)` | Row 3, left      |
-| c6    | `#79C7F9` | `(121, 199, 249)` | Row 3, mid-left  |
-| c7    | `#A3CFFA` | `(163, 207, 250)` | Row 3, mid-right |
-| c8    | `#BBD3FA` | `(187, 211, 250)` | Row 3, right     |
-| c9    | `#86CAF9` | `(134, 202, 249)` | Row 4, left      |
-| c10   | `#9BCDFA` | `(155, 205, 250)` | Row 4, center    |
-| c11   | `#B4D2FA` | `(180, 210, 250)` | Row 4, right     |
-| c12   | `#ABD1FA` | `(171, 209, 250)` | Bottom           |
+| c1    | `#6792FF` | `(103, 146, 255)` | Top              |
+| c2    | `#5C8AFF` | `(92, 138, 255)`  | Row 2, left      |
+| c3    | `#5284FF` | `(82, 132, 255)`  | Row 2, center    |
+| c4    | `#497CFF` | `(73, 124, 255)`  | Row 2, right     |
+| c5    | `#5082FF` | `(80, 130, 255)`  | Row 3, left      |
+| c6    | `#477BFF` | `(71, 123, 255)`  | Row 3, mid-left  |
+| c7    | `#336EFF` | `(51, 110, 255)`  | Row 3, mid-right |
+| c8    | `#2A68FF` | `(42, 104, 255)`  | Row 3, right     |
+| c9    | `#326DFF` | `(50, 109, 255)`  | Row 4, left      |
+| c10   | `#2867FF` | `(40, 103, 255)`  | Row 4, center    |
+| c11   | `#1F61FF` | `(31, 97, 255)`   | Row 4, right     |
+| c12   | `#1359FF` | `(19, 89, 255)`   | Bottom           |
 
 **Logo text color**: `#FCFFFE` / `(252, 255, 254)` — near-white.
 
@@ -198,9 +200,9 @@ custom TOML theme files:
 ```toml
 logo-text = "#FFFFFF"
 logo-gradient = [
-  "#76C6FA", "#75FBF6", "#81C9FA", "#94CCF9",
-  "#69C2F9", "#79C7F9", "#A3CFFA", "#BBD3FA",
-  "#86CAF9", "#9BCDFA", "#B4D2FA", "#ABD1FA"
+  "#6792FF", "#5C8AFF", "#5284FF", "#497CFF",
+  "#5082FF", "#477BFF", "#336EFF", "#2A68FF",
+  "#326DFF", "#2867FF", "#1F61FF", "#1359FF"
 ]
 ```
 

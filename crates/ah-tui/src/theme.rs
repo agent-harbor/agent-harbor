@@ -244,21 +244,21 @@ impl Default for Theme {
             search_current_match_bg: Color::Rgb(180, 140, 50), // Brighter amber for current match
             search_current_match_fg: Color::Rgb(10, 15, 26), // Dark text for contrast (tracks bg)
 
-            // Brand logo gradient — cyan-blue diamond pattern
-            // See specs/Public/Brand-Style-Guide.md for position descriptions.
+            // Brand logo gradient — sampled from the public Figma logo mark
+            // node 3:969 and mapped to the 12 ASCII dot positions.
             logo_gradient: [
-                Color::Rgb(118, 198, 250), // c1  - top
-                Color::Rgb(117, 251, 246), // c2  - row 2 left
-                Color::Rgb(129, 201, 250), // c3  - row 2 center
-                Color::Rgb(148, 204, 249), // c4  - row 2 right
-                Color::Rgb(105, 194, 249), // c5  - row 3 left
-                Color::Rgb(121, 199, 249), // c6  - row 3 center-left
-                Color::Rgb(163, 207, 250), // c7  - row 3 center-right
-                Color::Rgb(187, 211, 250), // c8  - row 3 right
-                Color::Rgb(134, 202, 249), // c9  - row 4 left
-                Color::Rgb(155, 205, 250), // c10 - row 4 center
-                Color::Rgb(180, 210, 250), // c11 - row 4 right
-                Color::Rgb(171, 209, 250), // c12 - bottom
+                Color::Rgb(103, 146, 255), // c1  - top
+                Color::Rgb(92, 138, 255),  // c2  - row 2 left
+                Color::Rgb(82, 132, 255),  // c3  - row 2 center
+                Color::Rgb(73, 124, 255),  // c4  - row 2 right
+                Color::Rgb(80, 130, 255),  // c5  - row 3 left
+                Color::Rgb(71, 123, 255),  // c6  - row 3 center-left
+                Color::Rgb(51, 110, 255),  // c7  - row 3 center-right
+                Color::Rgb(42, 104, 255),  // c8  - row 3 right
+                Color::Rgb(50, 109, 255),  // c9  - row 4 left
+                Color::Rgb(40, 103, 255),  // c10 - row 4 center
+                Color::Rgb(31, 97, 255),   // c11 - row 4 right
+                Color::Rgb(19, 89, 255),   // c12 - bottom
             ],
             logo_text: Color::Rgb(252, 255, 254), // near-white for "agent harbor" text
 

@@ -89,21 +89,23 @@ dark backgrounds, optimized for dark terminal environments. See
 The ASCII logo diamond uses a 12-color cyan-blue gradient. These colors are
 part of the `Theme` struct and can be overridden in custom TOML theme files.
 See [Brand-Style-Guide.md](Brand-Style-Guide.md) for the full logo specification.
+Source of truth: public Figma node `3:969`
+(`https://www.figma.com/design/z4M3yYAIgvMtSfCTYALXP7/%F0%9F%94%B7-agent-harbor?node-id=3-969`).
 
 | Index | Default (Hex) | Position         |
 | :---- | :------------ | :--------------- |
-| 1     | `#76C6FA`     | Top              |
-| 2     | `#75FBF6`     | Row 2, left      |
-| 3     | `#81C9FA`     | Row 2, center    |
-| 4     | `#94CCF9`     | Row 2, right     |
-| 5     | `#69C2F9`     | Row 3, left      |
-| 6     | `#79C7F9`     | Row 3, mid-left  |
-| 7     | `#A3CFFA`     | Row 3, mid-right |
-| 8     | `#BBD3FA`     | Row 3, right     |
-| 9     | `#86CAF9`     | Row 4, left      |
-| 10    | `#9BCDFA`     | Row 4, center    |
-| 11    | `#B4D2FA`     | Row 4, right     |
-| 12    | `#ABD1FA`     | Bottom           |
+| 1     | `#6792FF`     | Top              |
+| 2     | `#5C8AFF`     | Row 2, left      |
+| 3     | `#5284FF`     | Row 2, center    |
+| 4     | `#497CFF`     | Row 2, right     |
+| 5     | `#5082FF`     | Row 3, left      |
+| 6     | `#477BFF`     | Row 3, mid-left  |
+| 7     | `#336EFF`     | Row 3, mid-right |
+| 8     | `#2A68FF`     | Row 3, right     |
+| 9     | `#326DFF`     | Row 4, left      |
+| 10    | `#2867FF`     | Row 4, center    |
+| 11    | `#1F61FF`     | Row 4, right     |
+| 12    | `#1359FF`     | Bottom           |
 
 **Logo text**: `#FCFFFE` (near-white)
 
@@ -112,9 +114,9 @@ See [Brand-Style-Guide.md](Brand-Style-Guide.md) for the full logo specification
 ```toml
 logo-text = "#FFFFFF"
 logo-gradient = [
-  "#76C6FA", "#75FBF6", "#81C9FA", "#94CCF9",
-  "#69C2F9", "#79C7F9", "#A3CFFA", "#BBD3FA",
-  "#86CAF9", "#9BCDFA", "#B4D2FA", "#ABD1FA"
+  "#6792FF", "#5C8AFF", "#5284FF", "#497CFF",
+  "#5082FF", "#477BFF", "#336EFF", "#2A68FF",
+  "#326DFF", "#2867FF", "#1F61FF", "#1359FF"
 ]
 ```
 
