@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Command;
@@ -350,11 +351,8 @@ async fn main() -> Result<()> {
     let git_head = git_rev_parse_head(&repo);
     let fs_used_before = statvfs_used_bytes(&repo);
     let zfs_dataset = zfs_dataset_for_path(&out_dir);
-    let (zfs_used_bytes_before, zfs_logicalused_bytes_before) = zfs_dataset
-        .as_deref()
-        .and_then(zfs_used_bytes)
-        .map(|(used, logicalused)| (Some(used), Some(logicalused)))
-        .unwrap_or((None, None));
+    let (zfs_used_bytes_before, zfs_logicalused_bytes_before) =
+        zfs_used_bytes_with_settle(zfs_dataset.as_deref(), "before").await;
     let hostfs_root =
         if args.strategy == Strategy::Ah && args.fs_snapshots.is_agentfs() && !args.no_du {
             hostfs_root_for_disk_accounting()
@@ -517,11 +515,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     }
 
     let fs_used_after_prime = statvfs_used_bytes(repo);
-    let (zfs_used_after_prime, zfs_logicalused_after_prime) = zfs_dataset
-        .as_deref()
-        .and_then(zfs_used_bytes)
-        .map(|(used, logicalused)| (Some(used), Some(logicalused)))
-        .unwrap_or((None, None));
+    let (zfs_used_after_prime, zfs_logicalused_after_prime) =
+        zfs_used_bytes_with_settle(zfs_dataset.as_deref(), "after_prime").await;
     let hostfs_used_after_prime = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     let mut cleanup_errors: Vec<String> = Vec::new();
@@ -629,11 +624,8 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     }
 
     let fs_used_before_cleanup = statvfs_used_bytes(repo);
-    let (zfs_used_before_cleanup, zfs_logicalused_before_cleanup) = zfs_dataset
-        .as_deref()
-        .and_then(zfs_used_bytes)
-        .map(|(used, logicalused)| (Some(used), Some(logicalused)))
-        .unwrap_or((None, None));
+    let (zfs_used_before_cleanup, zfs_logicalused_before_cleanup) =
+        zfs_used_bytes_with_settle(zfs_dataset.as_deref(), "before_cleanup").await;
     let hostfs_used_before_cleanup = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     if !args.keep_workspaces {
@@ -641,15 +633,14 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     }
 
     let fs_used_after_cleanup = statvfs_used_bytes(repo);
-    let (zfs_used_after_cleanup, zfs_logicalused_after_cleanup) = zfs_dataset
-        .as_deref()
-        .and_then(zfs_used_bytes)
-        .map(|(used, logicalused)| (Some(used), Some(logicalused)))
-        .unwrap_or((None, None));
+    let (zfs_used_after_cleanup, zfs_logicalused_after_cleanup) =
+        zfs_used_bytes_with_settle(zfs_dataset.as_deref(), "after_cleanup").await;
     let hostfs_used_after_cleanup = hostfs_root.as_ref().and_then(|path| du_disk_used_bytes(path));
 
     let fs_used_delta_before_cleanup = match (fs_used_before, fs_used_before_cleanup) {
-        (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
+        (Some(before), Some(before_cleanup)) => {
+            Some((before_cleanup as i64 - before as i64).max(0))
+        }
         _ => None,
     };
 
@@ -661,7 +652,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     let fs_used_delta_before_cleanup_since_prime =
         match (fs_used_after_prime, fs_used_before_cleanup) {
             (Some(after_prime), Some(before_cleanup)) => {
-                Some(before_cleanup as i64 - after_prime as i64)
+                Some((before_cleanup as i64 - after_prime as i64).max(0))
             }
             _ => None,
         };
@@ -673,7 +664,9 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     };
 
     let zfs_used_delta_before_cleanup = match (zfs_used_before, zfs_used_before_cleanup) {
-        (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
+        (Some(before), Some(before_cleanup)) => {
+            Some((before_cleanup as i64 - before as i64).max(0))
+        }
         _ => None,
     };
 
@@ -685,7 +678,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     let zfs_used_delta_before_cleanup_since_prime =
         match (zfs_used_after_prime, zfs_used_before_cleanup) {
             (Some(after_prime), Some(before_cleanup)) => {
-                Some(before_cleanup as i64 - after_prime as i64)
+                Some((before_cleanup as i64 - after_prime as i64).max(0))
             }
             _ => None,
         };
@@ -699,7 +692,9 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
         };
 
     let hostfs_used_delta_before_cleanup = match (hostfs_used_before, hostfs_used_before_cleanup) {
-        (Some(before), Some(before_cleanup)) => Some(before_cleanup as i64 - before as i64),
+        (Some(before), Some(before_cleanup)) => {
+            Some((before_cleanup as i64 - before as i64).max(0))
+        }
         _ => None,
     };
 
@@ -711,7 +706,7 @@ async fn run_benchmark(run: BenchmarkRun<'_>) -> Result<()> {
     let hostfs_used_delta_before_cleanup_since_prime =
         match (hostfs_used_after_prime, hostfs_used_before_cleanup) {
             (Some(after_prime), Some(before_cleanup)) => {
-                Some(before_cleanup as i64 - after_prime as i64)
+                Some((before_cleanup as i64 - after_prime as i64).max(0))
             }
             _ => None,
         };
@@ -2294,6 +2289,138 @@ fn zfs_used_bytes(dataset: &str) -> Option<(u64, u64)> {
     Some((used, logicalused))
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum CommandTimeoutResult {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+}
+
+async fn run_command_status_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<CommandTimeoutResult> {
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    let mut child = cmd.spawn().context("Failed to spawn child process")?;
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => Ok(CommandTimeoutResult::Exited(
+            status.context("Failed to wait for child process")?,
+        )),
+        Err(_) => {
+            // Best-effort kill; still reap to avoid zombies.
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Ok(CommandTimeoutResult::TimedOut)
+        }
+    }
+}
+
+fn env_bool(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    let v = raw.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "1" | "true" | "yes" | "y" | "on" => Some(true),
+        "0" | "false" | "no" | "n" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    let raw = std::env::var(name).ok()?;
+    raw.trim().parse::<u64>().ok()
+}
+
+async fn zfs_wait_deleteq_best_effort(dataset: &str, stage: &str) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dataset, stage);
+        return;
+    }
+
+    // ZFS `used` accounting can decrease asynchronously after large deletes (deleteq drain / TXG
+    // timing). Without a settle step, `used_delta_*` can go negative, making disk metrics
+    // meaningless. `zfs wait -t deleteq` provides a principled way to wait for the delete queue.
+    //
+    // Docs: `man zfs-wait` / `zfs help wait`
+    // Default off: waiting for deleteq to *fully* drain can take a long time when there are open
+    // handles to unlinked files, and it can dominate short benchmarks.
+    let enabled = env_bool("WSBENCH_ZFS_WAIT_DELETEQ").unwrap_or(false);
+    if !enabled {
+        return;
+    }
+
+    // Only useful for baseline/final accounting points.
+    if stage != "before" && stage != "after_cleanup" {
+        return;
+    }
+
+    let timeout_seconds = env_u64("WSBENCH_ZFS_WAIT_DELETEQ_TIMEOUT_SECONDS").unwrap_or(10);
+    let timeout = Duration::from_secs(timeout_seconds);
+
+    let mut cmd = Command::new("zfs");
+    cmd.args(["wait", "-t", "deleteq"]).arg(dataset);
+
+    match run_command_status_with_timeout(cmd, timeout).await {
+        Ok(CommandTimeoutResult::Exited(status)) => {
+            if !status.success() {
+                tracing::warn!(
+                    dataset,
+                    stage,
+                    status = %status,
+                    "zfs wait -t deleteq failed; ZFS disk usage metrics may be noisy"
+                );
+            }
+        }
+        Ok(CommandTimeoutResult::TimedOut) => {
+            tracing::warn!(
+                dataset,
+                stage,
+                timeout_seconds,
+                "zfs wait -t deleteq timed out; ZFS disk usage metrics may be noisy"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                dataset,
+                stage,
+                "zfs wait -t deleteq failed to run; ZFS disk usage metrics may be noisy: {}",
+                err
+            );
+        }
+    }
+}
+
+async fn zfs_used_bytes_with_settle(
+    dataset: Option<&str>,
+    stage: &str,
+) -> (Option<u64>, Option<u64>) {
+    let Some(dataset) = dataset else {
+        return (None, None);
+    };
+
+    zfs_wait_deleteq_best_effort(dataset, stage).await;
+
+    // Best-effort stability poll (handles TXG/propagation timing even when deleteq is empty).
+    let polls = env_u64("WSBENCH_ZFS_USED_STABILITY_POLLS").unwrap_or(5).min(50) as usize;
+    let sleep_ms = env_u64("WSBENCH_ZFS_USED_STABILITY_SLEEP_MS").unwrap_or(200).clamp(0, 5_000);
+    if polls > 1 && sleep_ms > 0 {
+        let mut last = zfs_used_bytes(dataset);
+        for _ in 0..polls {
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+            let cur = zfs_used_bytes(dataset);
+            if cur.is_some() && cur == last {
+                break;
+            }
+            last = cur;
+        }
+    }
+
+    zfs_used_bytes(dataset)
+        .map(|(used, logicalused)| (Some(used), Some(logicalused)))
+        .unwrap_or((None, None))
+}
+
 #[cfg(target_os = "linux")]
 fn install_linux_parent_death_signal() -> Result<()> {
     // Ensure we are terminated if our parent (e.g. `cargo run`) is killed, so we don't
@@ -2490,14 +2617,72 @@ fn working_copy_config_str(mode: WorkingCopyMode) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::Args;
+    use super::*;
+    use chrono::Utc;
     use clap::Parser;
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn write_log(test_name: &str) -> PathBuf {
+        let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
+        let path =
+            std::env::temp_dir().join(format!("workspace-bench-{test_name}-{timestamp}.log"));
+        let mut file = File::create(&path).expect("log file");
+        writeln!(file, "test:{test_name} timestamp:{timestamp}").expect("write log");
+        path
+    }
 
     #[test]
     fn parse_prime_only_allows_missing_command() {
+        let _log_path = write_log("parse_prime_only_allows_missing_command");
         let args =
             Args::try_parse_from(["workspace_bench", "--prime-only"]).expect("parse should work");
         assert!(args.prime_only);
         assert!(args.command.is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_command_status_with_timeout_exits_successfully() {
+        let _log_path = write_log("run_command_status_with_timeout_exits_successfully");
+        let cmd = Command::new("true");
+        let result =
+            run_command_status_with_timeout(cmd, Duration::from_secs(5)).await.expect("run");
+        match result {
+            CommandTimeoutResult::Exited(status) => assert!(status.success()),
+            CommandTimeoutResult::TimedOut => panic!("expected exited, got timed out"),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_command_status_with_timeout_times_out() {
+        let _log_path = write_log("run_command_status_with_timeout_times_out");
+        let mut cmd = Command::new("bash");
+        cmd.args(["-lc", "sleep 5"]);
+        let result = run_command_status_with_timeout(cmd, Duration::from_millis(50))
+            .await
+            .expect("run");
+        assert_eq!(result, CommandTimeoutResult::TimedOut);
+    }
+
+    #[test]
+    fn env_bool_parses_expected_values() {
+        let _log_path = write_log("env_bool_parses_expected_values");
+
+        std::env::set_var("WSBENCH_TEST_BOOL", "1");
+        assert_eq!(env_bool("WSBENCH_TEST_BOOL"), Some(true));
+        std::env::set_var("WSBENCH_TEST_BOOL", "0");
+        assert_eq!(env_bool("WSBENCH_TEST_BOOL"), Some(false));
+        std::env::set_var("WSBENCH_TEST_BOOL", "true");
+        assert_eq!(env_bool("WSBENCH_TEST_BOOL"), Some(true));
+        std::env::set_var("WSBENCH_TEST_BOOL", "false");
+        assert_eq!(env_bool("WSBENCH_TEST_BOOL"), Some(false));
+        std::env::set_var("WSBENCH_TEST_BOOL", "yes");
+        assert_eq!(env_bool("WSBENCH_TEST_BOOL"), Some(true));
+        std::env::set_var("WSBENCH_TEST_BOOL", "no");
+        assert_eq!(env_bool("WSBENCH_TEST_BOOL"), Some(false));
+
+        std::env::remove_var("WSBENCH_TEST_BOOL");
+        assert_eq!(env_bool("WSBENCH_TEST_BOOL"), None);
     }
 }

@@ -348,6 +348,24 @@ impl GitProvider {
         shadow_repo: &Path,
         label: Option<&str>,
     ) -> Result<String> {
+        fn apply_default_git_identity(cmd: &mut Command) {
+            // `git commit-tree` requires an author/committer identity. In sandboxed or CI-like
+            // environments, global git config may be absent, so provide stable defaults when the
+            // caller hasn't set identity via env.
+            if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
+                cmd.env("GIT_AUTHOR_NAME", "Agent Harbor");
+            }
+            if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
+                cmd.env("GIT_AUTHOR_EMAIL", "agent-harbor@example.invalid");
+            }
+            if std::env::var_os("GIT_COMMITTER_NAME").is_none() {
+                cmd.env("GIT_COMMITTER_NAME", "Agent Harbor");
+            }
+            if std::env::var_os("GIT_COMMITTER_EMAIL").is_none() {
+                cmd.env("GIT_COMMITTER_EMAIL", "agent-harbor@example.invalid");
+            }
+        }
+
         // Create a temporary index for staging changes
         let temp_index = tempfile::NamedTempFile::new().map_err(|e| {
             ah_fs_snapshots_traits::Error::provider(format!("Failed to create temp index: {}", e))
@@ -453,15 +471,16 @@ impl GitProvider {
         let tree_hash = String::from_utf8_lossy(&tree_output.stdout).trim().to_string();
         commit_tree_args.push(&tree_hash);
 
-        let commit_output = Command::new("git")
+        let mut commit_cmd = Command::new("git");
+        commit_cmd
             .args(&commit_tree_args)
             .current_dir(shadow_repo)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| {
-                ah_fs_snapshots_traits::Error::provider(format!("Failed to create commit: {}", e))
-            })?;
+            .stderr(Stdio::piped());
+        apply_default_git_identity(&mut commit_cmd);
+        let commit_output = commit_cmd.output().map_err(|e| {
+            ah_fs_snapshots_traits::Error::provider(format!("Failed to create commit: {}", e))
+        })?;
 
         if !commit_output.status.success() {
             let stderr = String::from_utf8_lossy(&commit_output.stderr);
@@ -929,6 +948,39 @@ impl FsSnapshotProvider for GitProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_repo::test_helpers::{GitRepoConfig, initialize_git_repo_with_config};
+    use serial_test::serial;
+    use std::fs;
+    use tempfile::TempDir;
+
+    struct EnvGuard {
+        previous: Vec<(String, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&str, Option<&str>)]) -> Self {
+            let mut previous = Vec::with_capacity(vars.len());
+            for (key, value) in vars {
+                previous.push((key.to_string(), std::env::var(key).ok()));
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.previous.drain(..) {
+                match value {
+                    Some(v) => std::env::set_var(&key, v),
+                    None => std::env::remove_var(&key),
+                }
+            }
+        }
+    }
 
     /// Verifies that GitProvider is created with correct kind.
     #[test]
@@ -1093,5 +1145,43 @@ mod tests {
             capabilities.metadata.is_empty(),
             "non-viable provider should not populate metadata"
         );
+    }
+
+    /// Verifies snapshot commits can be created without relying on global git config identity.
+    #[test]
+    #[serial]
+    fn snapshot_now_works_without_global_git_identity() {
+        let temp_home = TempDir::new().expect("temp home");
+        let global_cfg = temp_home.path().join("gitconfig");
+        fs::write(&global_cfg, "").expect("write empty gitconfig");
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some(temp_home.path().to_str().expect("utf-8 home"))),
+            (
+                "GIT_CONFIG_GLOBAL",
+                Some(global_cfg.to_str().expect("utf-8 cfg")),
+            ),
+            ("GIT_CONFIG_NOSYSTEM", Some("1")),
+            ("GIT_AUTHOR_NAME", None),
+            ("GIT_AUTHOR_EMAIL", None),
+            ("GIT_COMMITTER_NAME", None),
+            ("GIT_COMMITTER_EMAIL", None),
+        ]);
+
+        let repo = TempDir::new().expect("temp repo");
+        initialize_git_repo_with_config(
+            repo.path(),
+            &GitRepoConfig::new().create_initial_commit(true),
+        )
+        .expect("init git repo");
+
+        fs::write(repo.path().join("foo.txt"), "hello").expect("write foo");
+
+        let provider = GitProvider::new();
+        let ws = provider
+            .prepare_writable_workspace(repo.path(), WorkingCopyMode::InPlace)
+            .expect("workspace");
+        let snap = provider.snapshot_now(&ws, Some("test-snap")).expect("snapshot");
+        assert_eq!(snap.provider, SnapshotProviderKind::Git);
+        assert!(!snap.id.is_empty());
     }
 }

@@ -192,7 +192,21 @@ impl AgentLauncher {
 
         // Build command with config environment variable
         let mut cmd = Command::new(AgentType::OpenCode.binary_name());
-        cmd.arg("acp").env("OPENCODE_CONFIG", &config_path);
+        cmd.arg("acp")
+            // Ensure OpenCode uses only the test-generated config.
+            .env("OPENCODE_CONFIG", &config_path)
+            // Isolate from any user config/auth and avoid cross-test interference.
+            .env("HOME", &self.working_dir)
+            // Avoid flaky startup due to file watcher native bindings.
+            //
+            // OpenCode 1.1.23 references `OPENCODE_LIBC` as a global identifier when
+            // loading `@parcel/watcher-*` on Linux; disabling the file watcher avoids
+            // `ReferenceError: OPENCODE_LIBC is not defined` during ACP runs.
+            .env("OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER", "1")
+            // Reduce network/IO during tests.
+            .env("OPENCODE_DISABLE_LSP_DOWNLOAD", "1")
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+            .env("OPENCODE_DISABLE_MODELS_FETCH", "1");
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

@@ -97,6 +97,75 @@ pub fn provider_for(path: &Path) -> Result<Box<dyn FsSnapshotProvider>> {
     best_provider.ok_or_else(|| Error::provider("No suitable provider found"))
 }
 
+/// Return a provider for an explicit kind.
+///
+/// This is useful when a higher layer has already selected a provider (e.g. session/workspace
+/// provisioning) and wants stable behavior regardless of the host filesystem.
+pub fn provider_for_kind(
+    kind: SnapshotProviderKind,
+    path: &Path,
+) -> Result<Box<dyn FsSnapshotProvider>> {
+    // Validate the path first so explicit kinds can't be used to target system directories.
+    validate_destination_path(path)?;
+
+    match kind {
+        SnapshotProviderKind::Auto => provider_for(path),
+        SnapshotProviderKind::Disable => Err(Error::provider("Snapshot provider disabled")),
+        SnapshotProviderKind::Zfs => {
+            #[cfg(feature = "zfs")]
+            {
+                Ok(Box::new(ZfsProvider::new()))
+            }
+            #[cfg(not(feature = "zfs"))]
+            {
+                let _ = path;
+                Err(Error::provider(
+                    "ZFS provider not compiled; enable the `zfs` feature",
+                ))
+            }
+        }
+        SnapshotProviderKind::Btrfs => {
+            #[cfg(feature = "btrfs")]
+            {
+                Ok(Box::new(BtrfsProvider::new()))
+            }
+            #[cfg(not(feature = "btrfs"))]
+            {
+                let _ = path;
+                Err(Error::provider(
+                    "Btrfs provider not compiled; enable the `btrfs` feature",
+                ))
+            }
+        }
+        SnapshotProviderKind::AgentFs => {
+            #[cfg(feature = "agentfs")]
+            {
+                Ok(Box::new(AgentFsProvider::new()))
+            }
+            #[cfg(not(feature = "agentfs"))]
+            {
+                let _ = path;
+                Err(Error::provider(
+                    "AgentFS provider not compiled; enable the `agentfs` feature",
+                ))
+            }
+        }
+        SnapshotProviderKind::Git => {
+            #[cfg(feature = "git")]
+            {
+                Ok(Box::new(GitProvider::new()))
+            }
+            #[cfg(not(feature = "git"))]
+            {
+                let _ = path;
+                Err(Error::provider(
+                    "Git provider not compiled; enable the `git` feature",
+                ))
+            }
+        }
+    }
+}
+
 /// Validate a destination path for workspace creation.
 fn validate_destination_path(dest: &Path) -> Result<()> {
     // Check if the destination path can be created as a directory

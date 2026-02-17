@@ -8,7 +8,7 @@
 //! the `ah agent fs snapshot` CLI (`ah-snapshot-service::take_snapshot`) so the
 //! logic lives in a lower-layer crate and can be shared by other entrypoints.
 
-use ah_fs_snapshots::{SnapshotRef, provider_for};
+use ah_fs_snapshots::{SnapshotProviderKind, SnapshotRef, provider_for_kind};
 use ah_rest_api_contract::{Session, SessionDiffEvent, SessionEvent, SessionToolStatus};
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
@@ -86,6 +86,9 @@ pub async fn create_snapshot(
 
     let label = build_label(session, event);
     let mut request = SnapshotRequest::from_workspace(&session.workspace.mount_path);
+    request.provider_kind = Some(parse_snapshot_provider_kind(
+        &session.workspace.snapshot_provider,
+    ));
     request.label = Some(label.clone());
 
     let result = take_snapshot(request).await?;
@@ -137,6 +140,24 @@ fn build_label(session: &Session, event: &SessionEvent) -> String {
     }
 }
 
+fn parse_snapshot_provider_kind(raw: &str) -> SnapshotProviderKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => SnapshotProviderKind::Auto,
+        "zfs" => SnapshotProviderKind::Zfs,
+        "btrfs" => SnapshotProviderKind::Btrfs,
+        "agentfs" | "agent-fs" => SnapshotProviderKind::AgentFs,
+        "git" => SnapshotProviderKind::Git,
+        "disable" | "disabled" | "none" => SnapshotProviderKind::Disable,
+        other => {
+            tracing::warn!(
+                snapshot_provider = other,
+                "Unknown snapshot provider; falling back to auto"
+            );
+            SnapshotProviderKind::Auto
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DiffPlan {
     path: PathBuf,
@@ -161,7 +182,7 @@ async fn build_diff_plan(
     let abs_path = workspace.join(&rel_path);
 
     let mut old_text: Option<String> = None;
-    if let Ok(provider) = provider_for(workspace) {
+    if let Ok(provider) = provider_for_kind(previous_snapshot.provider.clone(), workspace) {
         match provider.mount_readonly(previous_snapshot) {
             Ok(mount) => {
                 let candidate = mount.join(&rel_path);
@@ -171,6 +192,11 @@ async fn build_diff_plan(
                 debug!(error = %err, snapshot_id = %previous_snapshot.id, "Failed to mount previous snapshot for diff");
             }
         }
+    } else {
+        debug!(
+            snapshot_provider = ?previous_snapshot.provider,
+            "Failed to instantiate snapshot provider for diff"
+        );
     }
 
     let new_text = read_file_lossy(&abs_path);
