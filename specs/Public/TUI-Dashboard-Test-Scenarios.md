@@ -1177,19 +1177,26 @@ Legend:
   Test: `format_time_breakdown_no_idle_shows_total_only` and related tests (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: `battle_complete` cards with `Completed`/`Merged` state → green (`theme.success`) border; with `Failed` state → red (`theme.error`) border; `TaskState::Cancelled` → red border. Title prefix for failed battle shows "⚔ " with "Battle Failed" label; cancelled cards use "✗" icon with `theme.error` color (was `theme.warning`).
   Focus: `render_task_card()` border_color, title_style, state_icon logic.
-- `DS-226` Arena side panes show "Waiting for response..." placeholder when output is empty. `LIVE-QA-PENDING`
+- `DS-226` Arena side panes show "Waiting for response..." placeholder when output is empty. `AUTO-PASS`
+  Test: `arena_side_running_with_no_output_has_empty_recent_output`, `arena_side_queued_has_empty_recent_output`, `arena_side_output_replaces_placeholder_after_log` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Arena pane for a Running side with no Log events yet → renders `"Waiting for response..."` in dim muted text. Queued side → renders `"Queued..."`. Once first output arrives → placeholder is replaced by actual output.
   Focus: `render_arena_side()` output area, `side.recent_output.is_empty()` branch.
-- `DS-227` Arena side panes show state indicator icons and metrics separator. `LIVE-QA-PENDING`
+- `DS-227` Arena side panes show state indicator icons and metrics separator. `AUTO-PASS`
+  Test: `arena_side_state_transitions_for_icon_display`, `arena_side_failed_state_for_error_icon`, `arena_sides_independent_states_for_border_colors` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Running arena side → "● AgentName" in header (warning color). Completed side → "✓ AgentName" (success). Failed side → "✗ AgentName" (error). Arena panes with height ≥ 4 show a thin `─` separator between metrics row and output. Completed/failed sides use state-aware border colors (green/red) when no winner is picked yet.
   Focus: `render_arena_side()` header row, border color logic, separator rendering.
 - `DS-228` Cards display running/idle time breakdown. `AUTO-PASS`
   Test: `non_arena_card_tracks_running_time_single_segment`, `non_arena_card_tracks_running_time_with_pause`, `non_arena_card_running_duration_includes_in_progress`, `arena_side_tracks_running_time`, `arena_side_running_duration_helper` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Card that ran 2m34s with a 1m14s pause → shows `"⏱ 2m 34s (run 1m 20s idle 1m 14s) ↓5.2K"`. Card with no pause → shows just `"⏱ 2m 34s ↓5.2K"` (no breakdown). Arena sides use compact format `"2m 34s (1m 20s/1m 14s)"`. `format_time_breakdown()` clamps running to total to prevent negative idle.
   Focus: `cumulative_running`/`last_running_start` tracking in `process_task_event`, `format_time_breakdown()`, view rendering.
-- `DS-229` Footer displays session-wide total output tokens. `LIVE-QA-PENDING`
+- `DS-229` Footer displays session-wide total output tokens. `AUTO-PASS`
+  Test: `session_output_tokens_from_non_arena_card`, `session_output_tokens_from_arena_sides`, `session_output_tokens_zero_when_no_events`, `session_output_tokens_accumulate_across_events` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Multiple running/completed tasks accumulating output tokens → footer right side shows `"↓ 42.3K total out"` in muted style. With 0 tokens → no token display. `FooterViewModel.session_output_tokens` aggregated from all `task_cards` including arena sides.
   Focus: `compute_session_output_tokens()`, `render_footer()` right-aligned token summary.
+- `DS-230` Async broadcast events trigger immediate UI redraw in arena mode. `AUTO-PASS`
+  Test: `broadcast_log_event_sets_needs_redraw` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Async broadcast event loop (session events from running agents) processes a Log event → `card.needs_redraw` is set → `broadcast_events_dirty` `AtomicBool` is set → main loop's `process_pending_task_events()` picks up the flag on the next 16ms tick and triggers a UI redraw. Previously, only synchronous `task_events_dirty` was checked, causing arena output to appear delayed until the next user interaction.
+  Focus: `broadcast_events_dirty: Arc<AtomicBool>` in both `dashboard_model.rs` and `agents_selector_model.rs`; `process_pending_task_events()` checks both flags.
 
 ---
 

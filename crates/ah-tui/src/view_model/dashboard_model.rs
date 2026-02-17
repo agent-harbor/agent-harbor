@@ -83,6 +83,7 @@ use crossbeam_channel::Sender as UiSender;
 use futures::stream::StreamExt;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -1525,6 +1526,7 @@ impl ViewModel {
             if tokio::runtime::Handle::try_current().is_ok() {
                 let task_manager_for_events = Arc::clone(&self.task_manager);
                 let settings_for_events = self.settings.clone();
+                let broadcast_dirty_flag = Arc::clone(&self.broadcast_events_dirty);
 
                 tokio::spawn(async move {
                     // Launch each agent instance as a separate task SEQUENTIALLY
@@ -1572,6 +1574,7 @@ impl ViewModel {
                                     let task_card_for_session = Arc::clone(&task_card_arc);
                                     let settings_for_session = settings_clone.clone();
                                     let session_id = session_id.clone();
+                                    let dirty_flag = Arc::clone(&broadcast_dirty_flag);
 
                                     tokio::spawn(async move {
                                         tracing::info!(
@@ -1606,6 +1609,10 @@ impl ViewModel {
                                                         &settings_for_session,
                                                     );
                                                 }
+                                                // Signal the main loop that a broadcast event
+                                                // arrived so process_pending_task_events() doesn't
+                                                // skip the card scan.
+                                                dirty_flag.store(true, Ordering::Release);
                                             }
                                             Err(
                                                 tokio::sync::broadcast::error::RecvError::Closed,
@@ -2283,12 +2290,16 @@ pub struct ViewModel {
     pub needs_redraw: bool,     // Flag to indicate when UI needs to be redrawn
     pub needs_full_clear: bool, // Flag to indicate when terminal buffer needs complete clearing (e.g., after closing modal)
 
-    /// Set by `process_task_event()` when an event is dispatched to a task card.
-    /// Checked by `process_pending_task_events()` to skip the mutex iteration on
-    /// tick frames where no synchronous events arrived. Events from the async
-    /// broadcast channel (session event loops) set `needs_redraw` on individual
-    /// cards directly, so the scan still runs when this flag is true.
+    /// Set by `process_task_event()` when a synchronous event is dispatched.
+    /// Checked by `process_pending_task_events()` to skip the mutex scan
+    /// when no events arrived since the last tick.
     task_events_dirty: bool,
+    /// Shared flag set by async broadcast event loops (spawned tokio tasks)
+    /// when they process a session event. This complements `task_events_dirty`
+    /// which only covers synchronous events — without this flag, arena output
+    /// from the broadcast channel would not trigger a redraw until the next
+    /// user interaction.
+    broadcast_events_dirty: Arc<AtomicBool>,
 
     #[allow(unused)]
     pending_bubbled_operation: Option<KeyboardOperation>,
@@ -2727,6 +2738,7 @@ impl ViewModel {
             // left over from the alternate screen switch or tmux reattach.
             needs_full_clear: true,
             task_events_dirty: false,
+            broadcast_events_dirty: Arc::new(AtomicBool::new(false)),
             pending_bubbled_operation: None,
             bubbled_operation_consumed: false,
         };
@@ -6169,14 +6181,15 @@ impl ViewModel {
     /// Process any pending task events (non-blocking).
     /// Check if any task cards need redrawing due to recent event processing.
     ///
-    /// Uses `task_events_dirty` as a fast-path hint: when no synchronous events
-    /// arrived via `process_task_event()` since the last tick, the potentially
-    /// expensive mutex-scan over all task cards is skipped. Async broadcast
-    /// events (session event loops) set `needs_redraw` directly on individual
-    /// cards AND are also routed through `process_task_event`, so the flag
-    /// captures both paths.
+    /// Checks two independent dirty flags:
+    /// - `task_events_dirty`: set by synchronous `process_task_event()` calls
+    /// - `broadcast_events_dirty`: set by async broadcast event loops (spawned
+    ///   tokio tasks) when they process session events directly on task cards
+    ///
+    /// If neither flag is set, the mutex scan over task cards is skipped.
     pub fn process_pending_task_events(&mut self) {
-        if !self.task_events_dirty {
+        let broadcast_dirty = self.broadcast_events_dirty.swap(false, Ordering::Acquire);
+        if !self.task_events_dirty && !broadcast_dirty {
             return;
         }
         self.task_events_dirty = false;
