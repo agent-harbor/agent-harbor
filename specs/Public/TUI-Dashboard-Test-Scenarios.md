@@ -968,6 +968,45 @@ Legend:
   the values in the parsed args struct.
   Focus: start.rs, record.rs, env var leakage, test isolation, task manager socket.
 
+## AB) Repository Catalog Startup Population
+
+- `DS-185` Legacy repos table alone does not populate repository catalog. `AUTO-PASS`
+  Test: `test_repos_table_alone_does_not_populate_catalog` (`crates/ah-core/tests/repository_catalog_startup_tests.rs`)
+  Scenario: Create a VCS repo, call `get_or_create_repo()`, then list repositories via
+  `LocalRepositoriesEnumerator`. The list is empty — proves the regression existed.
+  Focus: DatabaseManager, RepositoryRegistry, repos → repository_catalog bridging gap.
+- `DS-186` ensure_in_repository_catalog populates catalog. `AUTO-PASS`
+  Test: `test_ensure_in_repository_catalog_populates_catalog` (`crates/ah-core/tests/repository_catalog_startup_tests.rs`)
+  Scenario: Call `ensure_in_repository_catalog()` then list via enumerator → 1 repo with correct name/path.
+  Focus: DatabaseManager::ensure_in_repository_catalog, RepositoryRegistry integration.
+- `DS-187` ensure_in_repository_catalog is idempotent. `AUTO-PASS`
+  Test: `test_ensure_in_repository_catalog_idempotent` (`crates/ah-core/tests/repository_catalog_startup_tests.rs`)
+  Scenario: Call `ensure_in_repository_catalog()` twice → exactly 1 repo (not 2).
+  Focus: Upsert semantics, RepositoryRegistry touch vs add.
+- `DS-188` ensure_in_repository_catalog touches existing entry. `AUTO-PASS`
+  Test: `test_ensure_in_repository_catalog_touches_existing` (`crates/ah-core/tests/repository_catalog_startup_tests.rs`)
+  Scenario: Call twice with 10ms delay → `last_accessed` timestamp is updated.
+  Focus: RepositoryRegistry touch, timestamp monotonicity.
+- `DS-189` Full startup flow makes repo visible to enumerator. `AUTO-PASS`
+  Test: `test_startup_flow_makes_repo_visible_to_enumerator` (`crates/ah-core/tests/repository_catalog_startup_tests.rs`)
+  Scenario: Call both `get_or_create_repo()` AND `ensure_in_repository_catalog()` (mirroring tui.rs startup) → enumerator finds repo with correct fields.
+  Focus: Full TUI startup path, DatabaseManager + RepositoryRegistry integration.
+- `DS-190` Repository catalog proptest: add/get roundtrip. `AUTO-PASS`
+  Test: `fuzz_add_then_get_by_path_roundtrip` (`crates/ah-core/tests/repository_catalog_fuzz_tests.rs`)
+  Focus: RepositoryRegistry add → get_by_path roundtrip invariant (256 random cases).
+- `DS-191` Repository catalog proptest: add/list inclusion. `AUTO-PASS`
+  Test: `fuzz_add_then_list_includes_repo` (`crates/ah-core/tests/repository_catalog_fuzz_tests.rs`)
+  Focus: RepositoryRegistry list_all includes added repo (256 random cases).
+- `DS-192` Repository catalog proptest: duplicate add rejected. `AUTO-PASS`
+  Test: `fuzz_duplicate_add_is_rejected` (`crates/ah-core/tests/repository_catalog_fuzz_tests.rs`)
+  Focus: RepositoryRegistry enforces uniqueness by primary key (256 random cases).
+- `DS-193` Repository catalog proptest: touch idempotency. `AUTO-PASS`
+  Test: `fuzz_touch_is_idempotent` (`crates/ah-core/tests/repository_catalog_fuzz_tests.rs`)
+  Focus: Touch N times → still 1 repo, last_accessed non-decreasing (256 random cases).
+- `DS-194` Repository catalog proptest: multi-repo operations. `AUTO-PASS`
+  Test: `fuzz_multi_repo_operations` (`crates/ah-core/tests/repository_catalog_fuzz_tests.rs`)
+  Focus: 2-10 random repos, add all, list all → count matches, all retrievable by path (256 random cases).
+
 ---
 
 Update protocol:

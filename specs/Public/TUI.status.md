@@ -27,6 +27,7 @@ Total estimated timeline: 12-16 weeks (broken into major phases with parallel de
 | Persistence (last selections, theme)                                  | ⏳ Pending (T3.10) | Implement local-db-backed persistence & tests.                                                                                                                                             |
 | Autocomplete in editor (/@ menus)                                     | ✅ Met (T4.2)      | Full inline autocomplete with tui-textarea fork, nucleo matching, and comprehensive tests implemented.                                                                                     |
 | Theming & accessibility (high-contrast)                               | ⏳ Pending (T4.3)  | Themes described in PRD; add implementation & a11y tests.                                                                                                                                  |
+| Arena Mode (side-by-side agent comparison)                            | ✅ Met (T4.8)      | Toggle, opponent auto-selection, non-interactive/interactive modes, collapse, 60+ tests. See T4.8 milestone.                                                                               |
 | Task-centric dashboard UI                                             | ⏳ Pending (T3.5)  | Complete dashboard implementation with task cards and branding.                                                                                                                            |
 | Task creation → multiplexer launch workflow                           | 🟡 Partial (T3.6)  | Task creation launches into mux panes; shared `ah-tasks` window avoids splitting dashboard; PATH injection + TERM wrapping implemented.                                                    |
 
@@ -1142,6 +1143,56 @@ This dual approach ensures the TUI works correctly both as a user interface (Str
 **Verification Criteria**
 
 - Goldens and state assertions cover theme + focus traversal on 80x24 and 120x40.
+
+### T4.8 Arena Mode ✅ **IMPLEMENTED** (February 2026)
+
+**Deliverables**
+
+- ✅ Side-by-side agent comparison mode with two agents from different providers working on the same task
+- ✅ Arena toggle button (`⚔ ARENA`) on draft cards with availability detection
+- ✅ Automatic opponent selection with cross-provider preference ordering (Claude↔Codex priority)
+- ✅ Opponent model selector UI element for manual override
+- ✅ Arena card rendering: split left/right panes with per-side status, output, timing, and token counts
+- ✅ Winner selection via "Keep Left"/"Keep Right" clickable hit zones
+- ✅ Arena collapse: winner-to-single-card conversion with metrics preservation
+- ✅ Force-collapse for immediate cleanup scenarios
+- ✅ Non-interactive arena mode (default): agents run to completion on single prompt, both panes persist
+- ✅ Interactive arena mode: repromptable agents, winner selection kills loser and collapses arena
+- ✅ `arena-non-interactive` configuration key in `[agent]` section with Settings dialog integration
+- ✅ Non-interactive arena forces `AgentUiStyle::Native` for visible terminal output
+- ✅ Battle-complete detection: `⚔` prefix, primary border on terminal arena cards
+- ✅ Token display with `↑in ↓out` format and K/M suffixes on arena side panes
+- ✅ Per-side elapsed time tracking
+- ✅ Arena event routing via `side_for_session_id()` with late-binding session assignment
+- ✅ Combined arena card state derivation via `derive_arena_card_state()`
+
+**Outstanding / Not Yet Implemented**
+
+- ⏳ Arena workspace isolation settings UI (CoW/worktree toggle for arena-specific defaults) — metadata field exists, no settings UI
+- ⏳ Direct CLI launch path (`ah task --arena`) for scripted/CI arena comparisons
+- ⏳ "Merge" (third-agent) arena mode
+- ⏳ Personal leaderboard integration (per-model arena win/loss tracking)
+
+**Key Source Files**
+
+- `crates/ah-tui/src/view_model/arena.rs` — Opponent selection logic (`pick_arena_opponent`, `refresh_arena_state`)
+- `crates/ah-tui/src/view_model/task_execution.rs` — `ArenaTaskViewModel`, `ArenaSideViewModel`, `derive_arena_card_state()`, arena event processing, collapse semantics
+- `crates/ah-tui/src/view_model/task_entry.rs` — `CardFocusElement::ArenaModeButton`, `ArenaOpponentModelSelector`, `arena_mode_enabled/available/opponent` fields
+- `crates/ah-tui/src/view_model/dashboard_model.rs` — `launch_task()` arena path, keep actions
+- `crates/ah-tui/src/view/dashboard_view.rs` — `render_arena_task_contents()`, `render_arena_side()`, hit zones
+- `crates/ah-tui/src/view/draft_card.rs` — `⚔ ARENA` button rendering and layout
+- `crates/ah-tui/src/settings.rs` — `arena_non_interactive()` configuration
+
+**Automated Tests** (60+ tests across multiple files)
+
+- `crates/ah-tui/tests/arena_opponent_defaults_tests.rs` — Opponent selection, cross-provider pairing (DS-024, DS-025, DS-026)
+- `crates/ah-tui/tests/dashboard_hit_zones_tests.rs` — Arena keep-left/keep-right hit zones (DS-008)
+- `crates/ah-tui/tests/stop_task_tests.rs` — Arena keep marks loser without stop/clear (DS-051)
+- `crates/ah-tui/tests/prd_input_tests.rs` — Arena unzoomed pane visibility (DS-013)
+- `crates/ah-tui/src/view_model/task_execution.rs` (inline tests) — 40+ arena state machine tests covering collapse, force-collapse, non-interactive terminal states, token accumulation, winner preservation (DS-175 through DS-184)
+- `crates/ah-core/src/local_task_manager.rs` (inline tests) — Arena launch sequences, single-after-arena regression (DS-059, DS-061)
+
+**Test Scenarios**: DS-008, DS-013, DS-022, DS-024–DS-026, DS-051, DS-059, DS-061, DS-117–DS-131, DS-175–DS-184
 
 ### Exit Criteria for Inline Auto-Completion (Ship-Ready)
 
