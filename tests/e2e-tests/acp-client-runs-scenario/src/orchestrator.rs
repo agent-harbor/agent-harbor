@@ -206,15 +206,42 @@ impl TestOrchestrator {
         agent_type: AgentType,
         backend_style: Option<&str>,
     ) -> Result<ProxyHandle> {
+        self.spawn_proxy_for_agent_with_options(
+            scenario_file,
+            port,
+            agent_type,
+            backend_style,
+            None,
+        )
+        .await
+    }
+
+    /// Spawn LLM API Proxy with additional options including request logging.
+    ///
+    /// # Arguments
+    /// * `scenario_file` - Path to the scenario YAML file
+    /// * `port` - Port to listen on
+    /// * `agent_type` - Type of agent to configure the proxy for
+    /// * `backend_style` - Optional backend style (openai, anthropic)
+    /// * `request_log` - Optional path for request/response logging
+    pub async fn spawn_proxy_for_agent_with_options(
+        &mut self,
+        scenario_file: impl AsRef<Path>,
+        port: u16,
+        agent_type: AgentType,
+        backend_style: Option<&str>,
+        request_log: Option<&Path>,
+    ) -> Result<ProxyHandle> {
         let scenario_file = scenario_file.as_ref();
         let agent_type_str = agent_type.proxy_agent_type();
 
         info!(
-            "Spawning LLM API Proxy on port {} with scenario: {} (agent_type: {}, backend_style: {:?})",
+            "Spawning LLM API Proxy on port {} with scenario: {} (agent_type: {}, backend_style: {:?}, request_log: {:?})",
             port,
             scenario_file.display(),
             agent_type_str,
-            backend_style
+            backend_style,
+            request_log
         );
 
         // Verify scenario file exists
@@ -235,6 +262,11 @@ impl TestOrchestrator {
         // Add backend style if specified
         if let Some(style) = backend_style {
             cmd.arg("--backend-style").arg(style);
+        }
+
+        // Add request logging if specified
+        if let Some(log_path) = request_log {
+            cmd.arg("--request-log").arg(log_path);
         }
 
         // Spawn with timeout

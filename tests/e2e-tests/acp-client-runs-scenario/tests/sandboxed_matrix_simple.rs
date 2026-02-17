@@ -64,6 +64,7 @@ async fn test_simple_text_across_working_copy_modes() {
         execution_modes: vec![
             acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::RestApi,
         ],
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {

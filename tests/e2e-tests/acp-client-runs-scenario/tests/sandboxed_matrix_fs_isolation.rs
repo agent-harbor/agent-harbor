@@ -670,6 +670,7 @@ async fn test_write_isolation_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        ..Default::default()
     };
 
     info!(
@@ -770,6 +771,7 @@ async fn test_read_through_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -840,6 +842,7 @@ async fn test_multi_file_operations_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -931,6 +934,7 @@ async fn test_cleanup_verification_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -1026,6 +1030,7 @@ async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -1127,6 +1132,7 @@ async fn test_git_worktree_isolation_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        ..Default::default()
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)
@@ -1180,6 +1186,7 @@ async fn test_overlay_isolation_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        ..Default::default()
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)
@@ -1256,6 +1263,7 @@ async fn test_snapshot_isolation_via_rest_api() {
         // Use RestApi mode for FS isolation tests (full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![ExecutionMode::RestApi],
+        ..Default::default()
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)

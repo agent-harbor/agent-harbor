@@ -150,6 +150,19 @@ pub struct SandboxedMatrixConfig {
     /// Note: MockAgent only supports DirectAcp and RestApi modes.
     /// Real agents support all three modes.
     pub execution_modes: Vec<ExecutionMode>,
+
+    /// Base directory for logs.
+    ///
+    /// When set, each cell creates a subdirectory named after the configuration:
+    /// `{log_dir}/{agent}_{mode}_{profile}_{exec_mode}/`
+    ///
+    /// Components write debug-level logs to files within this directory:
+    /// - `mock-agent.log` - Mock agent logs
+    /// - `rest-server.log` - REST server logs (captured stderr)
+    /// - `llm-api-proxy-requests.jsonl` - LLM API Proxy request/response logs
+    ///
+    /// On test failure, the log directory path is printed for debugging.
+    pub log_dir: Option<PathBuf>,
 }
 
 impl Default for SandboxedMatrixConfig {
@@ -161,6 +174,7 @@ impl Default for SandboxedMatrixConfig {
             timeout: Duration::from_secs(60),
             // Default to DirectAcp for backwards compatibility
             execution_modes: vec![ExecutionMode::DirectAcp],
+            log_dir: None,
         }
     }
 }
@@ -248,6 +262,19 @@ impl SandboxedMatrixConfig {
         self
     }
 
+    /// Set the base directory for component logs.
+    ///
+    /// When set, each matrix cell creates a subdirectory with debug-level logs:
+    /// - `mock-agent.log` - Mock agent logs
+    /// - `rest-server.log` - REST server logs
+    /// - `llm-api-proxy-requests.jsonl` - LLM API Proxy request/response logs
+    ///
+    /// On test failure, the log directory path is printed for debugging.
+    pub fn with_log_dir(mut self, log_dir: impl Into<PathBuf>) -> Self {
+        self.log_dir = Some(log_dir.into());
+        self
+    }
+
     /// Get the total number of cells in the matrix.
     ///
     /// This is agents × working_copy_modes × sandbox_profiles × execution_modes.
@@ -313,6 +340,14 @@ pub struct SandboxedCellResult {
 
     /// Overall outcome.
     pub outcome: CellOutcome,
+
+    /// Directory containing debug logs for this cell.
+    ///
+    /// When set, contains:
+    /// - `mock-agent.log` - Mock agent debug logs
+    /// - `rest-server.log` - REST server logs
+    /// - `llm-api-proxy-requests.jsonl` - Request/response logs
+    pub log_dir: Option<PathBuf>,
 }
 
 impl SandboxedCellResult {
@@ -333,6 +368,7 @@ impl SandboxedCellResult {
             fs_verification: None,
             sandbox_verification: None,
             outcome: CellOutcome::Skipped { reason },
+            log_dir: None,
         }
     }
 
@@ -353,6 +389,29 @@ impl SandboxedCellResult {
             fs_verification: None,
             sandbox_verification: None,
             outcome: CellOutcome::Failed { error },
+            log_dir: None,
+        }
+    }
+
+    /// Create a new failed result with a log directory.
+    pub fn failed_with_logs(
+        agent: AgentType,
+        working_copy_mode: String,
+        sandbox_profile: SandboxProfile,
+        execution_mode: ExecutionMode,
+        error: String,
+        log_dir: PathBuf,
+    ) -> Self {
+        Self {
+            agent,
+            working_copy_mode,
+            sandbox_profile,
+            execution_mode,
+            events: Vec::new(),
+            fs_verification: None,
+            sandbox_verification: None,
+            outcome: CellOutcome::Failed { error },
+            log_dir: Some(log_dir),
         }
     }
 }
@@ -481,6 +540,11 @@ impl SandboxedMatrixResults {
                 }
                 CellOutcome::Failed { error } => {
                     report.push_str(&format!("FAIL: {}\n", error));
+                    // Print log directory on failure for debugging
+                    if let Some(ref log_dir) = cell.log_dir {
+                        report
+                            .push_str(&format!("  --> Logs available at: {}\n", log_dir.display()));
+                    }
                 }
             }
         }
@@ -531,6 +595,7 @@ pub async fn run_sandboxed_matrix_test(
                         config.timeout,
                         *exec_mode,
                         &caps,
+                        config.log_dir.as_deref(),
                     )
                     .await;
 
@@ -547,6 +612,7 @@ pub async fn run_sandboxed_matrix_test(
 }
 
 /// Run a single matrix cell.
+#[allow(clippy::too_many_arguments)]
 async fn run_matrix_cell(
     scenario_path: &Path,
     agent: AgentType,
@@ -555,11 +621,34 @@ async fn run_matrix_cell(
     timeout: Duration,
     execution_mode: ExecutionMode,
     caps: &TestFilesystemCapabilities,
+    base_log_dir: Option<&Path>,
 ) -> SandboxedCellResult {
     info!(
         "Running cell: agent={:?}, mode={}, profile={}, exec={:?}",
         agent, working_copy_mode, sandbox_profile, execution_mode
     );
+
+    // Create cell-specific log directory if logging is enabled
+    let cell_log_dir = if let Some(base) = base_log_dir {
+        let cell_name = format!(
+            "{:?}_{}_{}_{:?}",
+            agent, working_copy_mode, sandbox_profile, execution_mode
+        );
+        let cell_dir = base.join(&cell_name);
+        if let Err(e) = std::fs::create_dir_all(&cell_dir) {
+            warn!(
+                "Failed to create log directory {}: {}",
+                cell_dir.display(),
+                e
+            );
+            None
+        } else {
+            info!("Cell logs will be written to: {}", cell_dir.display());
+            Some(cell_dir)
+        }
+    } else {
+        None
+    };
 
     // Check if mode is available
     if !caps.is_mode_available(working_copy_mode) {
@@ -870,6 +959,7 @@ async fn run_matrix_cell(
                 timeout,
                 agent,
                 commit_hash.as_deref(), // Pass commit hash for workspace provisioning
+                cell_log_dir.as_deref(), // Pass log directory for debug logs
             )
             .await
         }
@@ -1206,6 +1296,7 @@ async fn run_matrix_cell(
         fs_verification,
         sandbox_verification,
         outcome,
+        log_dir: cell_log_dir,
     }
 }
 
@@ -1562,6 +1653,7 @@ async fn run_scenario_harness(
 ///
 /// After task creation, we query the session to get the provisioned workspace path
 /// for verification purposes.
+#[allow(clippy::too_many_arguments)]
 async fn run_scenario_via_rest_api(
     scenario_path: &Path,
     source_path: &Path,
@@ -1570,6 +1662,7 @@ async fn run_scenario_via_rest_api(
     timeout: Duration,
     agent: AgentType,
     commit_hash: Option<&str>,
+    log_dir: Option<&Path>,
 ) -> Result<(Vec<TestEvent>, PathBuf)> {
     // Load the scenario to get the initial prompt
     let scenario = ah_scenario_format::Scenario::from_file(scenario_path)
@@ -1603,8 +1696,17 @@ async fn run_scenario_via_rest_api(
             .with_spawn_timeout(Duration::from_secs(30))
             .with_health_check_timeout(Duration::from_secs(10));
 
+        // Construct request log path if log_dir is provided
+        let request_log_path = log_dir.map(|dir| dir.join("llm-api-proxy-requests.jsonl"));
+
         let proxy = orchestrator
-            .spawn_proxy_for_agent(scenario_path, proxy_port, agent, None)
+            .spawn_proxy_for_agent_with_options(
+                scenario_path,
+                proxy_port,
+                agent,
+                None,
+                request_log_path.as_deref(),
+            )
             .await
             .context("Failed to spawn LLM API Proxy")?;
 
@@ -1643,6 +1745,11 @@ async fn run_scenario_via_rest_api(
             builder = builder.sandbox_config(sandbox_config);
         }
 
+        // Add log directory for debug logging
+        if let Some(dir) = log_dir {
+            builder = builder.log_dir(dir);
+        }
+
         let harness = builder
             .build()
             .await
@@ -1669,6 +1776,11 @@ async fn run_scenario_via_rest_api(
         // Configure sandbox if not disabled
         if let Some(sandbox_config) = sandbox_profile.to_config() {
             builder = builder.sandbox_config(sandbox_config);
+        }
+
+        // Add log directory for debug logging
+        if let Some(dir) = log_dir {
+            builder = builder.log_dir(dir);
         }
 
         let harness = builder.build().await.context("Failed to build REST task harness")?;
@@ -2029,6 +2141,7 @@ mod tests {
             fs_verification: None,
             sandbox_verification: None,
             outcome: CellOutcome::Passed,
+            log_dir: None,
         });
 
         // Add a skipped cell
@@ -2075,6 +2188,7 @@ mod tests {
             fs_verification: None,
             sandbox_verification: None,
             outcome: CellOutcome::Passed,
+            log_dir: None,
         });
 
         results.add_cell(SandboxedCellResult {
@@ -2089,6 +2203,7 @@ mod tests {
             fs_verification: None,
             sandbox_verification: None,
             outcome: CellOutcome::Passed,
+            log_dir: None,
         });
 
         assert!(results.has_event_parity());

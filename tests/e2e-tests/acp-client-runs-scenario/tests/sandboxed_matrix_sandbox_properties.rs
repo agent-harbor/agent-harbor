@@ -419,6 +419,7 @@ async fn test_combined_fs_and_sandbox_via_rest_api() {
         timeout: Duration::from_secs(180), // Longer timeout for full matrix with real agents
         // Use RestApi mode for sandbox tests (full server integration)
         execution_modes: vec![ExecutionMode::RestApi],
+        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {

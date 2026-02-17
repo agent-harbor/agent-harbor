@@ -239,6 +239,11 @@ pub struct RestTaskHarness {
     /// commit of the repository passed as workspace_path.
     commit_hash: Option<String>,
 
+    /// Directory for component debug logs.
+    ///
+    /// When set, mock-agent logs are written to `{log_dir}/mock-agent.log`.
+    log_dir: Option<PathBuf>,
+
     /// REST server instance (spawned when needed)
     server: Option<Server>,
 
@@ -309,6 +314,7 @@ impl RestTaskHarness {
             working_copy_mode: None,
             sandbox_config: None,
             commit_hash: None,
+            log_dir: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -343,6 +349,7 @@ impl RestTaskHarness {
             working_copy_mode: None,
             sandbox_config: None,
             commit_hash: None,
+            log_dir: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -364,17 +371,33 @@ impl RestTaskHarness {
     }
 
     /// Build the ACP launch command based on the current spawn mode.
+    ///
+    /// If `log_dir` is set, adds logging parameters:
+    /// - `--log-level debug --log-file {log_dir}/mock-agent.log`
     fn build_launch_command(&self) -> Result<AcpLaunchCommand> {
         match &self.spawn_mode {
             SpawnMode::Simulation { scenario_path } => {
                 // Simulation mode: use mock-agent with scenario file
-                let mock_agent_cmd = format!("mock-agent --scenario {}", scenario_path.display());
+                let mut mock_agent_cmd =
+                    format!("mock-agent --scenario {}", scenario_path.display());
+
+                // Add logging parameters if log_dir is set
+                if let Some(ref log_dir) = self.log_dir {
+                    let log_file = log_dir.join("mock-agent.log");
+                    mock_agent_cmd.push_str(&format!(
+                        " --log-level debug --log-file {}",
+                        log_file.display()
+                    ));
+                }
+
                 info!("Simulation mode agent command: {}", mock_agent_cmd);
                 AcpLaunchCommand::from_command_string(&mock_agent_cmd)
                     .map_err(|e| anyhow::anyhow!("Failed to parse mock-agent command: {}", e))
             }
             SpawnMode::RealAgent { agent_command, .. } => {
                 // Real agent mode: use the configured command
+                // Note: logging parameters for real agents are handled by the caller
+                // (e.g., via LLM API Proxy configuration)
                 info!("Real agent mode command: {}", agent_command);
                 AcpLaunchCommand::from_command_string(agent_command)
                     .map_err(|e| anyhow::anyhow!("Failed to parse agent command: {}", e))
@@ -1032,6 +1055,13 @@ pub struct RestTaskHarnessBuilder {
     /// Required by TaskExecutor for workspace provisioning. Should be the HEAD
     /// commit of the repository passed as workspace_path.
     commit_hash: Option<String>,
+
+    /// Directory for component debug logs.
+    ///
+    /// When set, mock-agent and other components write debug-level logs to files:
+    /// - `mock-agent.log` - Mock agent logs (--log-level debug --log-file)
+    /// - `rest-server.log` - REST server logs (captured stderr)
+    log_dir: Option<PathBuf>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -1047,6 +1077,7 @@ impl RestTaskHarnessBuilder {
             working_copy_mode: None,
             sandbox_config: None,
             commit_hash: None,
+            log_dir: None,
         }
     }
 
@@ -1078,6 +1109,7 @@ impl RestTaskHarnessBuilder {
             working_copy_mode: None,
             sandbox_config: None,
             commit_hash: None,
+            log_dir: None,
         }
     }
 
@@ -1091,6 +1123,7 @@ impl RestTaskHarnessBuilder {
             working_copy_mode: None,
             sandbox_config: None,
             commit_hash: None,
+            log_dir: None,
         }
     }
 
@@ -1184,6 +1217,25 @@ impl RestTaskHarnessBuilder {
         self
     }
 
+    /// Set the directory for component debug logs.
+    ///
+    /// When set, components write debug-level logs to files in this directory:
+    /// - `mock-agent.log` - Mock agent logs (--log-level debug --log-file)
+    /// - `rest-server.log` - REST server logs (captured stderr)
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .log_dir("/tmp/test-logs")
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn log_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.log_dir = Some(dir.into());
+        self
+    }
+
     /// Set a network-isolated sandbox profile.
     ///
     /// Convenience method that creates a sandbox configuration with network
@@ -1259,6 +1311,7 @@ impl RestTaskHarnessBuilder {
                     working_copy_mode: self.working_copy_mode,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
+                    log_dir: self.log_dir,
                     server: None,
                     server_addr: None,
                     rest_client: None,
@@ -1289,6 +1342,7 @@ impl RestTaskHarnessBuilder {
                     working_copy_mode: self.working_copy_mode,
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
+                    log_dir: self.log_dir,
                     server: None,
                     server_addr: None,
                     rest_client: None,
