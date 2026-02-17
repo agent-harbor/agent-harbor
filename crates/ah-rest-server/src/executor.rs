@@ -62,6 +62,7 @@ impl SnapshotCache {
     }
 
     /// Get snapshot path for a repository and commit, if it exists
+    #[allow(dead_code)]
     fn get_snapshot(&self, repo_url: &str, commit: &str) -> Option<PathBuf> {
         self.entries
             .get(&(repo_url.to_string(), commit.to_string()))
@@ -592,9 +593,33 @@ impl TaskExecutor {
         );
         info!("Starting task {}: provisioning", session_id);
 
+        // Determine working copy mode for workspace event emission.
+        // The snapshot_provider field stores the requested mode (e.g., "in_place", "git_worktree", "overlay").
+        let working_copy_mode_str = &internal_session.session.workspace.snapshot_provider;
+        let needs_async_provisioning = !working_copy_mode_str.is_empty()
+            && working_copy_mode_str != "in_place"
+            && working_copy_mode_str != "in-place";
+
+        // Emit workspace provisioning event for async provisioning modes.
+        // This allows clients to track provisioning progress via SSE.
+        if needs_async_provisioning {
+            let _ = self
+                .session_store
+                .add_session_event(
+                    session_id,
+                    SessionEvent::workspace_provisioning(
+                        working_copy_mode_str,
+                        None,
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+        }
+
         // Provision workspace
-        let snapshot_id = match self.provision_workspace(&internal_session.session).await {
-            Ok(snapshot_id) => snapshot_id,
+        let provisioned_workspace = match self.provision_workspace(&internal_session.session).await
+        {
+            Ok(workspace_path) => workspace_path,
             Err(e) => {
                 error!(
                     "Workspace provisioning failed for task {}: {}",
@@ -602,6 +627,22 @@ impl TaskExecutor {
                 );
                 internal_session.session.status = SessionStatus::Failed;
                 self.session_store.update_session(session_id, &internal_session).await?;
+
+                // Emit workspace error event if provisioning was attempted
+                if needs_async_provisioning {
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            session_id,
+                            SessionEvent::workspace_error(
+                                working_copy_mode_str,
+                                None,
+                                &e.to_string(),
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
+                }
 
                 // Send status event so clients know the task failed
                 let _ = self
@@ -617,6 +658,41 @@ impl TaskExecutor {
                 return Err(e);
             }
         };
+
+        // If workspace was provisioned, update session's mount_path with the new path
+        if let Some(ref workspace_path) = provisioned_workspace {
+            internal_session.session.workspace.mount_path =
+                workspace_path.to_string_lossy().to_string();
+            self.session_store.update_session(session_id, &internal_session).await?;
+            info!(
+                "Updated session {} mount_path to: {}",
+                session_id,
+                workspace_path.display()
+            );
+        }
+
+        // Emit workspace ready event after successful provisioning.
+        let mount_path = &internal_session.session.workspace.mount_path;
+        if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
+            let provider = match working_copy_mode_str.as_str() {
+                "overlay" | "cow_overlay" | "cow-overlay" => "agentfs",
+                "snapshot" => "zfs", // Could be btrfs, but we use zfs as default
+                "git_worktree" | "worktree" => "git",
+                _ => "none",
+            };
+            let _ = self
+                .session_store
+                .add_session_event(
+                    session_id,
+                    SessionEvent::workspace_ready(
+                        mount_path,
+                        working_copy_mode_str,
+                        provider,
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+        }
 
         // Transition to running and start the process
         internal_session.session.status = SessionStatus::Running;
@@ -723,6 +799,8 @@ impl TaskExecutor {
 
         // Start the agent process with sandbox and ACP configuration.
         // REST API execution is always headless since there's no terminal attached.
+        // Note: snapshot_id is None because workspace provisioning is done via `ah agent workspace prepare`
+        // and the workspace path is already available in session.workspace.mount_path.
         let handle = self
             .agent_executor
             .spawn_agent_process_with_env(
@@ -734,7 +812,7 @@ impl TaskExecutor {
                 Some(&std::path::PathBuf::from(
                     &internal_session.session.workspace.mount_path,
                 )),
-                snapshot_id,
+                None, // snapshot_id: not needed, workspace is pre-provisioned
                 Some(tm_socket),
                 Some(session_socket_path),
                 env_vars,
@@ -1022,79 +1100,114 @@ impl TaskExecutor {
 
     /// Provision workspace for the task
     ///
-    /// This implements the snapshot caching strategy:
-    /// 1. Check if workspace is already prepared (mount_path is set and exists)
-    /// 2. Check if snapshot exists for the commit
-    /// 3. If yes, mount it as workspace
-    /// 4. If no, acquire lock, checkout commit, let agent create snapshot
-    async fn provision_workspace(&self, session: &Session) -> Result<Option<String>> {
-        // Check if workspace is already prepared (for tests with pre-existing local directories)
-        // This allows tests to set workspace_path in CreateTaskRequest and skip provisioning
-        let mount_path = &session.workspace.mount_path;
-        if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
-            let path = PathBuf::from(mount_path);
-            if path.exists() && path.is_dir() {
-                info!(
-                    "Using pre-provisioned workspace at {} (skipping provisioning)",
-                    mount_path
-                );
-                return Ok(None);
-            }
+    /// This implements workspace provisioning for different working copy modes:
+    /// - `in_place`: Use source directory directly (no provisioning needed)
+    /// - `git_worktree`: Create git worktree via `ah agent workspace prepare`
+    /// - `overlay`: Create COW overlay via `ah agent workspace prepare`
+    /// - `snapshot`: Create filesystem snapshot via `ah agent workspace prepare`
+    ///
+    /// Returns the provisioned workspace path which should be stored in session.workspace.mount_path.
+    async fn provision_workspace(&self, session: &Session) -> Result<Option<PathBuf>> {
+        let working_copy_mode = &session.workspace.snapshot_provider;
+        let source_path = &session.workspace.mount_path;
+
+        // For in_place mode, no provisioning needed - use source directory directly
+        if working_copy_mode.is_empty()
+            || working_copy_mode == "in_place"
+            || working_copy_mode == "in-place"
+        {
+            info!("Using in_place mode, no workspace provisioning needed");
+            return Ok(None);
         }
 
-        // Get repository and commit information
-        let repo_url = session.vcs.repo_url.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("Repository URL is required for workspace provisioning")
-        })?;
-        let commit =
-            session.vcs.commit.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("Commit hash is required for workspace provisioning")
-            })?;
-
-        // Check if we have a cached snapshot
-        let snapshot_path = {
-            let cache = self.snapshot_cache.read().await;
-            cache.get_snapshot(repo_url, commit).clone()
-        };
-
-        if let Some(_snapshot_path) = snapshot_path {
-            info!("Using cached snapshot for {}@{}", repo_url, commit);
-            let snapshot_id = format!("{}@{}", repo_url, commit);
-            return Ok(Some(snapshot_id));
+        // For other modes, we need to call `ah agent workspace prepare` to provision
+        // an isolated workspace (git worktree, overlay, or snapshot)
+        if source_path.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Source path (workspace.mount_path) is required for {} mode",
+                working_copy_mode
+            ));
         }
 
-        // No snapshot found, need to provision workspace
+        let source = PathBuf::from(source_path);
+        if !source.exists() {
+            return Err(anyhow::anyhow!(
+                "Source path {} does not exist",
+                source_path
+            ));
+        }
+
         info!(
-            "No snapshot found for {}@{}, provisioning workspace",
-            repo_url, commit
+            "Provisioning workspace: mode={}, source={}",
+            working_copy_mode,
+            source.display()
         );
 
-        // Acquire provisioning lock to prevent concurrent provisioning
-        let _lock = self.provisioning_lock.lock().await;
-
-        // Double-check cache in case another task provisioned it while we waited
-        let snapshot_path = {
-            let cache = self.snapshot_cache.read().await;
-            cache.get_snapshot(repo_url, commit).clone()
+        // Map working copy mode names from API format to CLI format
+        // API uses: "git_worktree", "overlay", "snapshot"
+        // CLI expects: "worktree", "cow-overlay", "auto"
+        let cli_mode = match working_copy_mode.as_str() {
+            "git_worktree" => "worktree",
+            "overlay" => "cow-overlay",
+            "snapshot" => "auto", // Let CLI auto-detect for snapshot mode
+            other => other,       // Pass through any other values
         };
 
-        if let Some(_snapshot_path) = snapshot_path {
-            info!(
-                "Snapshot became available during lock wait for {}@{}",
-                repo_url, commit
-            );
-            let snapshot_id = format!("{}@{}", repo_url, commit);
-            return Ok(Some(snapshot_id));
+        // Find the ah binary
+        let ah_path = ah_core::agent_executor::ah_full_path().map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to find 'ah' binary for workspace provisioning: {}",
+                e
+            )
+        })?;
+
+        // Build the workspace prepare command
+        let mut cmd = tokio::process::Command::new(&ah_path);
+        cmd.arg("agent")
+            .arg("workspace")
+            .arg("prepare")
+            .arg("--json")
+            .arg("--working-copy")
+            .arg(cli_mode)
+            .arg("--cwd")
+            .arg(&source);
+
+        debug!("Executing workspace prepare: {:?}", cmd);
+
+        // Execute and capture output
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to execute workspace prepare command: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!(
+                "Workspace prepare failed: {}",
+                stderr.trim()
+            ));
         }
 
-        // Perform checkout and initial build
-        self.checkout_and_prepare_workspace(repo_url, commit).await?;
+        // Parse JSON output using the shared WorkspacePrepareOutput type
+        let stdout = String::from_utf8(output.stdout)
+            .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in workspace prepare output: {}", e))?;
 
-        // The agent will create the initial snapshot during execution
-        Ok(None)
+        let workspace_output: ah_domain_types::WorkspacePrepareOutput =
+            serde_json::from_str(&stdout)
+                .map_err(|e| anyhow::anyhow!("Failed to parse workspace prepare JSON: {}", e))?;
+
+        info!(
+            "Provisioned workspace at: {} (mode: {}, provider: {})",
+            workspace_output.exec_path.display(),
+            workspace_output.working_copy,
+            workspace_output.provider
+        );
+
+        Ok(Some(workspace_output.exec_path))
     }
 
     /// Checkout repository and prepare workspace for agent execution
+    #[allow(dead_code)]
     async fn checkout_and_prepare_workspace(&self, repo_url: &str, commit: &str) -> Result<()> {
         // Use the test filesystem instead of cloning real repositories
         // The test filesystem is mounted at /Volumes/AH_test_zfs/test_dataset
@@ -1140,6 +1253,7 @@ impl TaskExecutor {
     }
 
     /// Create a minimal test repository structure
+    #[allow(dead_code)]
     fn create_test_repository_structure(&self, workspace_path: &Path) -> Result<()> {
         // Create basic directory structure
         std::fs::create_dir_all(workspace_path.join("src"))?;
