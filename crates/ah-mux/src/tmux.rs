@@ -67,6 +67,59 @@ pub fn tmux_command() -> Command {
     cmd
 }
 
+/// Check whether a named tmux session on the given socket has at least one
+/// attached client.
+///
+/// Uses `tmux -L <socket> list-sessions -F "#{session_name}:#{session_attached}"`
+/// to inspect the attachment count. Returns `false` if the socket doesn't
+/// exist, the session doesn't exist, or tmux is not installed.
+pub fn is_session_attached(socket: &str, session_name: &str) -> bool {
+    let output = Command::new("tmux")
+        .args([
+            "-L",
+            socket,
+            "list-sessions",
+            "-F",
+            "#{session_name}:#{session_attached}",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+
+    let output = match output {
+        Ok(o) if o.status.success() => o,
+        _ => return false,
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        // Each line is "session_name:attached_count"
+        if let Some((name, count_str)) = line.rsplit_once(':') {
+            if name == session_name {
+                let attached: u32 = count_str.trim().parse().unwrap_or(0);
+                return attached > 0;
+            }
+        }
+    }
+
+    false
+}
+
+/// Check whether any session exists on the given tmux socket.
+///
+/// Uses `tmux -L <socket> has-session` (no `-t` filter) which succeeds when at
+/// least one session is present on the server. Returns `false` if the socket
+/// doesn't exist, the server has no sessions, or tmux is not installed.
+pub fn has_session_on_socket(socket: &str) -> bool {
+    Command::new("tmux")
+        .args(["-L", socket, "has-session"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn redact_tmux_args(args: &[&str]) -> Vec<String> {
     let mut redacted: Vec<String> = Vec::with_capacity(args.len());
     let mut redact_next_env = false;
@@ -2243,6 +2296,81 @@ mod tests {
             !has_session_2,
             "start_session should NOT create a new session when already inside any tmux session"
         );
+    }
+
+    // -- is_session_attached / has_session_on_socket tests ---------------------
+
+    /// Verifies that `is_session_attached` returns false for a socket that
+    /// doesn't exist (no tmux server is running on it).
+    #[test]
+    fn is_session_attached_returns_false_for_nonexistent_socket() {
+        let mut log = TestLog::new("is_session_attached_returns_false_for_nonexistent_socket");
+        let socket = format!("ah-test-no-exist-{}", std::process::id());
+        let result = is_session_attached(&socket, "agent-harbor");
+        let _ = writeln!(log.file, "socket={socket} result={result}");
+        assert!(
+            !result,
+            "is_session_attached must return false when the tmux socket does not exist"
+        );
+    }
+
+    /// Verifies that `has_session_on_socket` returns false for a socket that
+    /// doesn't exist (no tmux server is running on it).
+    #[test]
+    fn has_session_on_socket_returns_false_for_nonexistent_socket() {
+        let mut log = TestLog::new("has_session_on_socket_returns_false_for_nonexistent_socket");
+        let socket = format!("ah-test-no-exist-{}", std::process::id());
+        let result = has_session_on_socket(&socket);
+        let _ = writeln!(log.file, "socket={socket} result={result}");
+        assert!(
+            !result,
+            "has_session_on_socket must return false when the tmux socket does not exist"
+        );
+    }
+
+    /// Verifies that `has_session_on_socket` returns true for a socket that has
+    /// at least one session, and that `is_session_attached` returns false for a
+    /// detached session (created with `new-session -d`).
+    #[test]
+    fn session_detection_on_live_detached_session() {
+        skip_in_ci!("tmux not available in CI environment");
+        let mut log = TestLog::new("session_detection_on_live_detached_session");
+
+        let socket = format!("ah-test-detect-{}", std::process::id());
+        let session = "detect-test";
+
+        // Create a detached session on an isolated socket.
+        let status = Command::new("tmux")
+            .args(["-L", &socket, "new-session", "-d", "-s", session])
+            .status();
+        let _ = writeln!(log.file, "new-session status: {status:?}");
+
+        let created = status.map(|s| s.success()).unwrap_or(false);
+        if !created {
+            let _ = writeln!(log.file, "SKIP: could not create tmux session");
+            return;
+        }
+
+        // has_session_on_socket should be true now.
+        let has = has_session_on_socket(&socket);
+        let _ = writeln!(log.file, "has_session_on_socket={has}");
+        assert!(
+            has,
+            "has_session_on_socket must return true for a live socket"
+        );
+
+        // is_session_attached should be false — session is detached.
+        let attached = is_session_attached(&socket, session);
+        let _ = writeln!(log.file, "is_session_attached={attached}");
+        assert!(
+            !attached,
+            "is_session_attached must return false for a detached session"
+        );
+
+        // Clean up.
+        let _ = Command::new("tmux")
+            .args(["-L", &socket, "kill-session", "-t", session])
+            .output();
     }
 }
 
