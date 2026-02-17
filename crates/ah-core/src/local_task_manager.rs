@@ -576,9 +576,29 @@ fn log_indicates_waiting_for_user_input(message: &str) -> bool {
 
 /// Returns `true` if the log line contains markers indicating the agent is
 /// actively working (e.g. "Working(...)" spinner or "esc to interrupt").
+///
+/// Excludes Claude Code's permission/status bar which contains "esc to interrupt"
+/// as UI chrome, not as a genuine agent activity indicator.
 fn log_indicates_agent_turn_active(message: &str) -> bool {
+    if log_is_claude_code_status_bar(message) {
+        return false;
+    }
     let lower = message.to_ascii_lowercase();
     lower.contains("esc to interrupt") || lower.contains("working(")
+}
+
+/// Returns `true` if the line is Claude Code's permission/status bar.
+///
+/// Claude Code renders a persistent status bar at the bottom of the terminal:
+///   `⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ctrl+t to hide tasks`
+///
+/// This bar starts with `⏵` (U+23F5, BLACK MEDIUM RIGHT-POINTING TRIANGLE) and
+/// contains "esc to interrupt" as UI chrome. Without this filter the ANSI-stripped
+/// output would trigger false Running transitions from the "esc to interrupt" text.
+fn log_is_claude_code_status_bar(message: &str) -> bool {
+    let trimmed = message.trim_start();
+    // The bar always starts with ⏵⏵ (two play triangles)
+    trimmed.starts_with('\u{23F5}')
 }
 
 /// Returns `true` if the message contains a Codex-style prompt hint
@@ -607,16 +627,55 @@ fn log_is_user_reprompt_line(message: &str) -> bool {
 
 /// Returns `true` if the line is an agent activity status line starting with
 /// a bullet character (e.g. `•`, `·`, `*`, `●`).
+///
+/// Excludes Claude Code's turn-completion summary lines (e.g. "✻ Brewed for 1m 53s")
+/// which start with a bullet character but signal turn completion, not activity.
 fn log_is_agent_activity_status_line(message: &str) -> bool {
     let trimmed = message.trim_start();
     let Some(first) = trimmed.chars().next() else {
         return false;
     };
 
-    matches!(
+    if !matches!(
         first,
         '•' | '·' | '*' | '✻' | '✢' | '✽' | '✶' | '✳' | '✴' | '✸' | '●'
-    )
+    ) {
+        return false;
+    }
+
+    // Claude Code prints "✻ Brewed for Xm Ys" (or "Moonwalking…" summary variants)
+    // as turn-completion summaries. These must NOT be treated as activity markers.
+    if log_is_claude_code_completion_summary(message) {
+        return false;
+    }
+
+    true
+}
+
+/// Returns `true` if the line is a Claude Code turn-completion summary.
+///
+/// Claude Code prints a timing summary when a turn finishes:
+///   `✻ Brewed for 1m 53s`
+///   `✶ Moonwalking… (1m 53s · ↓8.0k tokens)`
+///
+/// These lines start with one of Claude Code's rotating bullet characters but
+/// signal turn completion, not ongoing activity. Without this filter they
+/// trigger false Running transitions via `log_is_agent_activity_status_line`.
+///
+/// Detection: a bullet-prefixed line containing "brewed for" or ending with a
+/// duration + token count pattern like "(Xm Ys · ↓N tokens)".
+fn log_is_claude_code_completion_summary(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    // "✻ Brewed for 1m 53s" — the most common completion summary
+    if lower.contains("brewed for") {
+        return true;
+    }
+    // Bullet + timing summary: "✶ Moonwalking… (1m 53s · ↓8.0k tokens)"
+    // The parenthesized timing pattern with "tokens" at the end is distinctive.
+    if lower.contains("tokens)") || lower.contains("tokens ·") {
+        return true;
+    }
+    false
 }
 
 /// Returns `true` if the line contains a Claude Code idle prompt hint.
@@ -632,38 +691,67 @@ fn log_contains_claude_code_prompt_hint(message: &str) -> bool {
 /// Detects Claude Code turn completion from two adjacent PTY lines.
 ///
 /// Claude Code signals turn completion by printing an answer line (usually
-/// `●`-prefixed) followed by either:
+/// bullet-prefixed with `●`, `✻`, `✶`, etc.) followed by either:
 /// - A horizontal separator line (`───...`) and then the `❯` prompt, or
 /// - The `❯` prompt directly after the answer.
 ///
 /// Since the PTY extractor may merge or split these across lines, we detect:
-/// 1. Current line is the `❯` prompt AND previous was an answer or separator
-/// 2. Current line contains both `●` answer and `❯` prompt (merged line)
+/// 1. Current line is the `❯` prompt AND previous was an answer, separator,
+///    completion summary, or status bar (all non-prompt, non-activity contexts
+///    that precede the idle prompt during screen redraws)
+/// 2. Current line contains both a bullet answer and `❯` prompt (merged line)
 fn log_indicates_claude_code_turn_complete(previous_message: Option<&str>, message: &str) -> bool {
     // Claude Code's prompt character
     let is_claude_prompt = log_contains_claude_code_prompt_hint(message);
 
     if is_claude_prompt {
-        // If this is a prompt line and the previous was an answer or separator, it's idle
         if let Some(prev) = previous_message {
             let prev_trimmed = prev.trim_start();
-            let prev_is_answer = prev_trimmed.starts_with('●');
+            // Any of Claude Code's rotating bullet characters as answer prefix.
+            let prev_is_answer = prev_trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '●' | '✻' | '✢' | '✽' | '✶' | '✳' | '✴' | '✸'));
             // Horizontal separator lines are all `─` characters (U+2500)
             let prev_is_separator = prev_trimmed.len() > 3
                 && prev_trimmed.chars().all(|c| c == '─' || c == '—' || c == '-');
-            if prev_is_answer || prev_is_separator {
+            // Claude Code status bar (non-activity line that precedes `❯` in screen order)
+            let prev_is_status_bar = log_is_claude_code_status_bar(prev);
+            // Claude Code completion summary (e.g. "✻ Brewed for 1m 53s")
+            let prev_is_completion = log_is_claude_code_completion_summary(prev);
+            if prev_is_answer || prev_is_separator || prev_is_status_bar || prev_is_completion {
                 return true;
             }
+        }
+
+        // Standalone `❯` prompt without recognized context: still treat as idle.
+        // Claude Code's screen redraws can produce the `❯` line after arbitrary
+        // content lines (tool output, tips, etc.). The bare `❯` prompt is an
+        // unambiguous idle signal — it only appears when the agent is waiting.
+        //
+        // Guard: only trigger when no previous line, or previous is NOT a user
+        // prompt (to avoid double-firing on repeated `❯` lines).
+        if !previous_message.is_some_and(log_contains_claude_code_prompt_hint) {
+            return true;
         }
     }
 
     // Single merged line containing both answer bullet and prompt
     let trimmed = message.trim_start();
-    if trimmed.starts_with('●') && message.contains('❯') {
+    if log_is_claude_code_answer_bullet(trimmed) && message.contains('❯') {
         return true;
     }
 
     false
+}
+
+/// Returns `true` if the trimmed line starts with one of Claude Code's answer
+/// bullet characters (`●`, `✻`, `✢`, `✽`, `✶`, `✳`, `✴`, `✸`).
+fn log_is_claude_code_answer_bullet(trimmed: &str) -> bool {
+    trimmed
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '●' | '✻' | '✢' | '✽' | '✶' | '✳' | '✴' | '✸'))
 }
 
 /// Returns `true` if the message is a "bare" running marker — a line that
@@ -3559,8 +3647,9 @@ pub type LocalTaskManager = GenericLocalTaskManager<Box<dyn Multiplexer + Send +
 #[cfg(test)]
 mod tests {
     use super::{
-        PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template, log_is_user_prompt_line,
-        partial_running_is_stale_artifact, resolve_user_shell,
+        PtyLineExtractor, PtyStatusClassifier, expand_user_shell_template,
+        log_is_claude_code_completion_summary, log_is_claude_code_status_bar,
+        log_is_user_prompt_line, partial_running_is_stale_artifact, resolve_user_shell,
     };
     use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;
@@ -6528,6 +6617,270 @@ mod tests {
             Some(TaskState::Running),
             "Claude Code bullet activity after idle should resume Running"
         );
+    }
+
+    // ── Claude Code status transition regression tests ─────────────────────
+    //
+    // These tests reproduce the three bugs observed in live dashboard sessions
+    // where Claude Code agents showed incorrect Running status:
+    //
+    //   Bug 1: "✻ Brewed for 1m 53s" triggered Running (summary ≠ activity)
+    //   Bug 2: "⏵⏵ bypass permissions on...esc to interrupt" triggered Running
+    //          (status bar UI chrome ≠ agent activity)
+    //   Bug 3: Standalone "❯" prompt failed to trigger Paused when the
+    //          previous line wasn't ●-prefixed or a separator
+
+    #[test]
+    fn claude_code_brewed_for_does_not_trigger_running() {
+        let mut log = TestLog::new("claude_code_brewed_for_does_not_trigger_running");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Agent goes idle via prompt
+        let _ = classifier.classify_line("● I've completed the analysis.");
+        let r_idle = classifier.classify_line("❯ ");
+        let _ = writeln!(log.file, "idle: {r_idle:?}");
+        assert_eq!(r_idle, Some(TaskState::Paused));
+
+        // "✻ Brewed for 1m 53s" is a turn-completion summary, NOT activity.
+        // Bug: it was triggering Running because ✻ matched bullet characters.
+        let r_brewed = classifier.classify_line("✻ Brewed for 1m 53s");
+        let _ = writeln!(log.file, "brewed: {r_brewed:?}");
+        assert_eq!(
+            r_brewed, None,
+            "\"Brewed for\" summary should NOT trigger Running"
+        );
+        assert_eq!(classifier.current_state, TaskState::Paused);
+    }
+
+    #[test]
+    fn claude_code_brewed_for_is_completion_summary() {
+        let mut log = TestLog::new("claude_code_brewed_for_is_completion_summary");
+
+        assert!(
+            log_is_claude_code_completion_summary("✻ Brewed for 1m 53s"),
+            "should detect 'Brewed for' pattern"
+        );
+        assert!(
+            log_is_claude_code_completion_summary("✶ Moonwalking… (1m 53s · ↓8.0k tokens)"),
+            "should detect duration+tokens pattern"
+        );
+        assert!(
+            !log_is_claude_code_completion_summary("✻ Hatching…"),
+            "should NOT match bare spinner without completion markers"
+        );
+        assert!(
+            !log_is_claude_code_completion_summary("● Writing file tests/new_test.rs"),
+            "should NOT match regular activity lines"
+        );
+        let _ = writeln!(log.file, "all assertions passed");
+    }
+
+    #[test]
+    fn claude_code_status_bar_does_not_trigger_running() {
+        let mut log = TestLog::new("claude_code_status_bar_does_not_trigger_running");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Agent goes idle via prompt
+        let _ = classifier.classify_line("● I've completed the analysis.");
+        let r_idle = classifier.classify_line("❯ ");
+        assert_eq!(r_idle, Some(TaskState::Paused));
+
+        // Claude Code's permission/status bar contains "esc to interrupt" as
+        // UI chrome. Bug: this was triggering a false Running transition.
+        let status_bar = "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ctrl+t to hide tasks";
+        let r_bar = classifier.classify_line(status_bar);
+        let _ = writeln!(log.file, "status_bar: {r_bar:?}");
+        assert_eq!(
+            r_bar, None,
+            "Claude Code status bar should NOT trigger Running"
+        );
+        assert_eq!(classifier.current_state, TaskState::Paused);
+    }
+
+    #[test]
+    fn claude_code_status_bar_is_detected() {
+        let mut log = TestLog::new("claude_code_status_bar_is_detected");
+
+        assert!(
+            log_is_claude_code_status_bar(
+                "  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"
+            ),
+            "should detect status bar with esc to interrupt"
+        );
+        assert!(
+            log_is_claude_code_status_bar("⏵⏵ bypass permissions on (shift+tab to cycle)"),
+            "should detect status bar without esc to interrupt"
+        );
+        assert!(
+            !log_is_claude_code_status_bar("● Working on the task"),
+            "should NOT match regular activity"
+        );
+        assert!(
+            !log_is_claude_code_status_bar("· Hatching… (0s • esc to interrupt)"),
+            "should NOT match spinner line"
+        );
+        let _ = writeln!(log.file, "all assertions passed");
+    }
+
+    #[test]
+    fn claude_code_standalone_prompt_triggers_paused_regardless_of_prev() {
+        let mut log =
+            TestLog::new("claude_code_standalone_prompt_triggers_paused_regardless_of_prev");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Simulate the exact sequence from the live bug:
+        // 1. The classifier is Running
+        // 2. A status bar line arrives (prev_line set to status bar)
+        // 3. "✻ Brewed for 1m 53s" arrives (prev_line set to summary)
+        // 4. "❯" arrives — should trigger Paused even though prev is NOT ●-prefixed or separator
+        let _ = classifier.classify_line("  ⏵⏵ bypass permissions on (shift+tab to cycle)");
+        let _ = classifier.classify_line("✻ Brewed for 1m 53s");
+        let _ = writeln!(log.file, "after brewed: {:?}", classifier.current_state);
+        // Brewed summary is NOT activity, so state should still be Running
+        // (not changed from initial)
+        assert_eq!(
+            classifier.current_state,
+            TaskState::Running,
+            "state should still be Running (brewed doesn't trigger Paused itself)"
+        );
+
+        let r_prompt = classifier.classify_line("❯ ");
+        let _ = writeln!(log.file, "standalone_prompt: {r_prompt:?}");
+        assert_eq!(
+            r_prompt,
+            Some(TaskState::Paused),
+            "standalone ❯ should trigger Paused even when prev is 'Brewed for...'"
+        );
+    }
+
+    #[test]
+    fn claude_code_live_bug_full_sequence_no_stuck_running() {
+        // Reproduces the exact PTY line sequence from the live "terminal benchmark"
+        // session that left the card stuck on Running.
+        //
+        // The original bug: the last status transition was Running from
+        // "✻ Brewed for 1m 53s", and the following "❯" prompt didn't trigger
+        // Paused because the previous line was the status bar, not ●-prefixed
+        // or a separator.
+        let mut log = TestLog::new("claude_code_live_bug_full_sequence_no_stuck_running");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Screen redraw #1: Claude Code finishes working, emits screen content
+        let _ = classifier.classify_line("What would you like to do with this branch?");
+        let r_summary = classifier.classify_line("✶Moonwalking…(1m53s·↓8.0ktokens)");
+        let _ = writeln!(log.file, "summary: {r_summary:?}");
+        // Completion summary should NOT trigger Running (it's not activity)
+        assert_ne!(
+            r_summary,
+            Some(TaskState::Running),
+            "completion summary should not trigger Running"
+        );
+
+        let _ = classifier.classify_line("⎿ Tip:Use/memorytoviewandmanageClaudememory");
+        // Long separator line (546 chars in production, shorter here for test)
+        let _ = classifier.classify_line(
+            "──────────────────────────────────────────────────────────────────────────────────",
+        );
+        let r1 = classifier.classify_line("❯");
+        let _ = writeln!(log.file, "prompt after separator: {r1:?}");
+        assert_eq!(
+            r1,
+            Some(TaskState::Paused),
+            "prompt after separator should trigger Paused"
+        );
+
+        // Screen redraw #2: lower portion of screen
+        let _ = classifier.classify_line(
+            "──────────────────────────────────────────────────────────────────────────────────",
+        );
+        let _ = classifier.classify_line("  ⏵⏵ bypass permissions on (shift+tab to cycle)");
+
+        // Screen redraw #3 (final): this is where the original bug occurred.
+        // "✻ Brewed for 1m 53s" was classified as activity → Running.
+        // Then "❯" didn't trigger Paused because prev was the status bar.
+        let r_brewed = classifier.classify_line("✻ Brewed for 1m 53s");
+        let _ = writeln!(log.file, "brewed: {r_brewed:?}");
+        assert_ne!(
+            r_brewed,
+            Some(TaskState::Running),
+            "Brewed summary must NOT trigger Running"
+        );
+
+        // The ❯ prompt after Brewed must trigger Paused (or maintain it).
+        // The key fix: standalone ❯ triggers Paused regardless of prev line.
+        let r_final = classifier.classify_line("❯");
+        let _ = writeln!(
+            log.file,
+            "final prompt: {r_final:?}, state: {:?}",
+            classifier.current_state
+        );
+        assert_eq!(
+            classifier.current_state,
+            TaskState::Paused,
+            "final state must be Paused — the agent is idle at the ❯ prompt"
+        );
+    }
+
+    #[test]
+    fn claude_code_no_oscillation_during_screen_redraw() {
+        // Reproduces the rapid Paused→Running→Paused oscillation from the
+        // live session at 14:13:59 where the status bar caused a false Running.
+        let mut log = TestLog::new("claude_code_no_oscillation_during_screen_redraw");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Agent finishes, separator + prompt → Paused
+        let _ = classifier.classify_line(
+            "──────────────────────────────────────────────────────────────────────────────────",
+        );
+        let r_idle = classifier.classify_line("❯");
+        let _ = writeln!(log.file, "idle: {r_idle:?}");
+        assert_eq!(r_idle, Some(TaskState::Paused));
+
+        // Status bar with "esc to interrupt" — must NOT cause Running
+        let r_bar = classifier
+            .classify_line("  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt");
+        let _ = writeln!(log.file, "status_bar: {r_bar:?}");
+        assert_eq!(r_bar, None, "status bar should not oscillate to Running");
+        assert_eq!(classifier.current_state, TaskState::Paused);
+
+        // Then the agent actually resumes with a genuine activity marker
+        let r_resume = classifier.classify_line("·Moonwalking…thinking");
+        let _ = writeln!(log.file, "resume: {r_resume:?}");
+        assert_eq!(
+            r_resume,
+            Some(TaskState::Running),
+            "genuine activity should resume Running"
+        );
+    }
+
+    #[test]
+    fn claude_code_genuine_activity_still_triggers_running() {
+        // Verify that real Claude Code activity markers still trigger Running
+        // after the status bar fix.
+        let mut log = TestLog::new("claude_code_genuine_activity_still_triggers_running");
+        let mut classifier = PtyStatusClassifier::new(TaskState::Running);
+
+        // Go idle
+        let _ = classifier.classify_line("● I've completed the analysis.");
+        let _ = classifier.classify_line("❯ ");
+        assert_eq!(classifier.current_state, TaskState::Paused);
+
+        // Genuine spinner line
+        let r1 = classifier.classify_line("· Hatching… (0s • esc to interrupt)");
+        let _ = writeln!(log.file, "spinner: {r1:?}");
+        assert_eq!(r1, Some(TaskState::Running));
+
+        // Go idle again
+        let _ = classifier.classify_line(
+            "──────────────────────────────────────────────────────────────────────────────────",
+        );
+        let _ = classifier.classify_line("❯");
+        assert_eq!(classifier.current_state, TaskState::Paused);
+
+        // Genuine bullet activity
+        let r2 = classifier.classify_line("● Bash(ls -la)");
+        let _ = writeln!(log.file, "bash_activity: {r2:?}");
+        assert_eq!(r2, Some(TaskState::Running));
     }
 
     // ── Partial line classification tests ──────────────────────────────────
