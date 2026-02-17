@@ -11,6 +11,56 @@ For methodology and how to reproduce, see [TUI-Profiling-Guide.md](TUI-Profiling
 For the research that motivated this work, see
 [TUI-Rendering-Optimization-Research.md](TUI-Rendering-Optimization-Research.md).
 
+## Reprofile (Post-Rebase Benchmarks) — 2026-02-16
+
+Working-tree baseline refresh on branch `tui-linux-dashboard-optimization`.
+
+### Per-Frame Allocation Counts (Steady-State Diff Frames)
+
+From `just profile-tui-alloc`:
+
+<!-- markdownlint-disable MD060 -->
+
+| Config                   | Allocs |  Bytes |
+| ------------------------ | -----: | -----: |
+| Empty (0 cards), 160x40  |     13 | 0.7 KB |
+| 1 card, 160x40           |     13 | 0.7 KB |
+| 4 cards, 160x40          |     13 | 0.7 KB |
+| 8 cards, 160x40          |     13 | 0.7 KB |
+| 4 cards, 188x45 (4K)     |     13 | 0.7 KB |
+| 4 cards, 80x24 (minimal) |     13 | 0.7 KB |
+
+<!-- markdownlint-enable MD060 -->
+
+### Responsiveness (Event-to-Render Latency)
+
+From `just bench-tui -- event_to_render` at 160x40 with 4 cards:
+
+| Action              |             Median |
+| ------------------- | -----------------: |
+| Character input     | 242.8 µs (0.24 ms) |
+| Tab focus cycling   | 240.8 µs (0.24 ms) |
+| Scroll with 8 cards | 293.1 µs (0.29 ms) |
+
+### DHAT Summary (100 Frames, 160x40, 4 Cards)
+
+From `just profile-tui-heap`:
+
+- Total: 1,774,978 bytes in 4,401 blocks
+- Peak live: 1,206,889 bytes in 624 blocks
+- End residual: 0 bytes in 0 blocks
+
+### Differential Rendering (Frame 2+)
+
+From `just bench-tui -- multi_frame_diff` with 4 cards and 3 activity entries:
+
+| Viewport | Diff Frame (Median) |
+| -------- | ------------------: |
+| 80x24    |               93 µs |
+| 120x32   |              120 µs |
+| 160x40   |              168 µs |
+| 188x45   |              203 µs |
+
 ## Reprofile (Draft Card Scratch Reuse + Profiling Harness Cleanup) — 2026-02-15
 
 Working-tree baseline refresh on branch `tui-linux-dashboard-optimization`.

@@ -157,19 +157,23 @@ Harbor row from the same run setup**, not deltas vs `bench-tui`.
 
 ### Keypress -> Visible Update Latency (tmux capture-pane)
 
-| Date       | Tool         | Version                     | Pane (WxH) | Action | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Notes                                                          |
-| ---------- | ------------ | --------------------------- | ---------- | ------ | ------: | -------: | -------: | -------: | -------------------------------------------------------------- |
-| 2026-02-16 | Agent Harbor | git:9da2e8905               | 160x40     | a      |      50 |     4.44 |    18.73 |    20.04 | canonical suite median over 3 runs; idle=5.0min                |
-| 2026-02-16 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah | 160x40     | a      |      50 |    27.98 |    32.40 |    33.60 | canonical suite median over 3 runs; idle=5.0min                |
-| 2026-02-16 | Claude Code  | 2.1.15 (Claude Code)        | 160x40     | a      |      50 |    23.79 |    39.18 |    39.58 | canonical suite median over 3 runs; idle=5.0min                |
-| 2026-02-14 | Agent Harbor | git:62699bcd4               | 160x40     | a      |      50 |    14.99 |    19.05 |    20.11 | isolated AH_HOME/AH_SOCKET_DIR + TMUX_TEST_SOCKET; idle=5.0min |
-| 2026-02-14 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah | 160x40     | a      |      50 |    26.40 |    30.96 |    31.94 | idle=5.0min                                                    |
-| 2026-02-14 | Claude Code  | 2.1.15 (Claude Code)        | 160x40     | a      |      50 |    14.41 |    18.62 |    19.01 | idle=5.0min                                                    |
+| Date       | Tool         | Version                     | Pane (WxH) | Action | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Notes                                                            |
+| ---------- | ------------ | --------------------------- | ---------- | ------ | ------: | -------: | -------: | -------: | ---------------------------------------------------------------- |
+| 2026-02-16 | Agent Harbor | git:004c04d6c               | 160x40     | a      |      50 |     5.27 |    10.55 |    11.07 | median over 3 runs; idle=5.0min; startup_wait=5s; timeout=2000ms |
+| 2026-02-16 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah | 160x40     | a      |      50 |    17.73 |    21.52 |    21.81 | median over 3 runs; idle=5.0min; startup_wait=5s; timeout=2000ms |
+| 2026-02-16 | Agent Harbor | git:9da2e8905               | 160x40     | a      |      50 |     4.44 |    18.73 |    20.04 | canonical suite median over 3 runs; idle=5.0min                  |
+| 2026-02-16 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah | 160x40     | a      |      50 |    27.98 |    32.40 |    33.60 | canonical suite median over 3 runs; idle=5.0min                  |
+| 2026-02-16 | Claude Code  | 2.1.15 (Claude Code)        | 160x40     | a      |      50 |    23.79 |    39.18 |    39.58 | canonical suite median over 3 runs; idle=5.0min                  |
+| 2026-02-14 | Agent Harbor | git:62699bcd4               | 160x40     | a      |      50 |    14.99 |    19.05 |    20.11 | isolated AH_HOME/AH_SOCKET_DIR + TMUX_TEST_SOCKET; idle=5.0min   |
+| 2026-02-14 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah | 160x40     | a      |      50 |    26.40 |    30.96 |    31.94 | idle=5.0min                                                      |
+| 2026-02-14 | Claude Code  | 2.1.15 (Claude Code)        | 160x40     | a      |      50 |    14.41 |    18.62 |    19.01 | idle=5.0min                                                      |
 
 ### Idle-Resume Latency (DS-147 class)
 
 | Date       | Tool         | Version                     | Pane (WxH) | Idle (min) | Samples | p50 (ms) | p95 (ms) | p99 (ms) | Notes                                                          |
 | ---------- | ------------ | --------------------------- | ---------- | ---------: | ------: | -------: | -------: | -------: | -------------------------------------------------------------- |
+| 2026-02-16 | Agent Harbor | git:004c04d6c               | 160x40     |          5 |       1 |     4.25 |     4.25 |     4.25 | median over 3 runs; startup_wait=5s; timeout=2000ms            |
+| 2026-02-16 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah | 160x40     |          5 |       1 |    21.31 |    21.31 |    21.31 | median over 3 runs; startup_wait=5s; timeout=2000ms            |
 | 2026-02-16 | Agent Harbor | git:9da2e8905               | 160x40     |          5 |       1 |    13.45 |    13.45 |    13.45 | canonical suite median over 3 runs                             |
 | 2026-02-16 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah | 160x40     |          5 |       1 |    27.29 |    27.29 |    27.29 | canonical suite median over 3 runs                             |
 | 2026-02-16 | Claude Code  | 2.1.15 (Claude Code)        | 160x40     |          5 |       1 |    18.89 |    18.89 |    18.89 | canonical suite median over 3 runs                             |
@@ -181,6 +185,7 @@ Harbor row from the same run setup**, not deltas vs `bench-tui`.
 
 | Date       | Tool         | Version                     | Duration (s) | RSS mean/max (MB) | CPU mean/max (%) | FDs max | Ctx switches/s | Notes                                                                        |
 | ---------- | ------------ | --------------------------- | -----------: | ----------------: | ---------------: | ------: | -------------: | ---------------------------------------------------------------------------- |
+| 2026-02-16 | Agent Harbor | git:004c04d6c               |           20 |       19.9 / 20.3 |        0.2 / 0.2 |      15 |              6 | headless `ah agent record --cols 160 --rows 40 sleep 600`                    |
 | 2026-02-14 | Agent Harbor | git:9d3c37142               |           20 |       21.3 / 21.3 |          3.3 / 5 |      24 |             64 | tmux 160x40; `target/release/ah agent record --cols 160 --rows 40 sleep 600` |
 | 2026-02-14 | Agent Harbor | git:0cb187db9               |           20 |       29.1 / 29.1 |          0.3 / 1 |      24 |             59 | tmux 160x40; same scenario, with record-viewer redraw gating                 |
 | 2026-02-14 | Codex CLI    | codex-cli 0.64.0-alpha.5-ah |           20 |       21.7 / 21.7 |          0.0 / 0 |     N/A |              0 | tmux 160x40; `codex` launched idle (no input)                                |
