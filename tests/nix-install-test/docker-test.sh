@@ -235,6 +235,14 @@ run_ci_test() {
     if [ -n "$cached_img" ]; then
       image_to_use="$cached_img"
       info "Using cached base image: $cached_img"
+      # Verify the image actually exists
+      if ! docker image inspect "$cached_img" >/dev/null 2>&1; then
+        error "Cached image $cached_img does not exist in Docker!"
+        echo "Available images:"
+        docker images | grep ah-test-base || true
+        info "Falling back to original image: $distro"
+        image_to_use="$distro"
+      fi
     else
       info "No cached image found, using original: $distro"
     fi

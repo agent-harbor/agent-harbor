@@ -249,8 +249,17 @@ jobs:
       - name: Load cached images
         if: ${{ github.event.inputs.cache_packages != 'false' }}
         run: |
+          echo "::group::Before load - Docker images"
+          docker images | grep ah-test-base || echo "No ah-test-base images found"
+          echo "::endgroup::"
           if [ -f /tmp/.docker-cache/${{ matrix.safe_name }}.tar ]; then
-            docker load < /tmp/.docker-cache/${{ matrix.safe_name }}.tar || true
+            echo "Loading cached image from /tmp/.docker-cache/${{ matrix.safe_name }}.tar"
+            docker load < /tmp/.docker-cache/${{ matrix.safe_name }}.tar
+            echo "::group::After load - Docker images"
+            docker images | grep ah-test-base || echo "No ah-test-base images found"
+            echo "::endgroup::"
+          else
+            echo "No cached tar file found at /tmp/.docker-cache/${{ matrix.safe_name }}.tar"
           fi
 
       - name: Pre-build cached base image
@@ -258,14 +267,29 @@ jobs:
         run: |
           # Build the cached base image for this distro
           ./tests/nix-install-test/docker-test.sh --build-cache ${{ matrix.distro }}
+          echo "::group::After build-cache - Docker images"
+          docker images | grep ah-test-base || echo "No ah-test-base images found"
+          echo "::endgroup::"
 
       - name: Save cached images
         if: ${{ github.event.inputs.cache_packages != 'false' }}
         run: |
           mkdir -p /tmp/.docker-cache
+          echo "::group::Before save - Docker images"
+          docker images | grep ah-test-base || echo "No ah-test-base images found"
+          echo "::endgroup::"
+          echo "Looking for image: ah-test-base-${{ matrix.safe_name }}"
           CACHED_IMG=$(docker images -q ah-test-base-${{ matrix.safe_name }} 2>/dev/null || true)
           if [ -n "$CACHED_IMG" ]; then
+            echo "Found image ID: $CACHED_IMG"
             docker save ah-test-base-${{ matrix.safe_name }} > /tmp/.docker-cache/${{ matrix.safe_name }}.tar
+            echo "Image saved to /tmp/.docker-cache/${{ matrix.safe_name }}.tar"
+            ls -lh /tmp/.docker-cache/${{ matrix.safe_name }}.tar
+          else
+            echo "ERROR: Image ah-test-base-${{ matrix.safe_name }} not found!"
+            echo "Available images:"
+            docker images
+            exit 1
           fi
 
       - name: Test Nix installation
@@ -274,6 +298,9 @@ jobs:
           CACHE_PACKAGES: ${{ github.event.inputs.cache_packages != 'false' }}
           INSTALL_BASE_URL: ${{ needs.compute-branch-alias.outputs.install-base-url }}
         run: |
+          echo "::group::Before test - Docker images"
+          docker images | grep ah-test-base || echo "No ah-test-base images found"
+          echo "::endgroup::"
           CACHE_FLAG=""
           if [ "${CACHE_PACKAGES}" != "false" ]; then
             CACHE_FLAG="--cache-packages"
