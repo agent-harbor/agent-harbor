@@ -900,20 +900,6 @@ impl TestHarness for RestTaskHarness {
         Ok(events)
     }
 
-    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()> {
-        info!(
-            "RestTaskHarness: inject_tool_result({}, {})",
-            tool_id, result
-        );
-
-        // TODO: Implement tool result injection through REST API
-        // This would use POST /api/v1/sessions/{id}/tool-result or similar endpoint
-
-        warn!("RestTaskHarness: tool result injection not yet implemented");
-
-        Ok(())
-    }
-
     fn last_stop_reason(&self) -> Option<StopReason> {
         self.last_stop_reason
     }

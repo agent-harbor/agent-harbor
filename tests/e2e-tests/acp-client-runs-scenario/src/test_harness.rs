@@ -82,9 +82,8 @@ use std::time::Duration;
 ///
 /// 1. Create harness with configuration
 /// 2. Send prompts via `send_prompt()` to initiate agent interactions
-/// 3. Inject tool results via `inject_tool_result()` if tools are called
-/// 4. Check final state via `last_stop_reason()`
-/// 5. Cleanup resources via `cleanup()`
+/// 3. Check final state via `last_stop_reason()`
+/// 4. Cleanup resources via `cleanup()`
 ///
 /// # Event Collection
 ///
@@ -121,29 +120,6 @@ pub trait TestHarness: Send + Sync {
     /// - Event collection times out
     /// - The underlying agent process crashes
     async fn send_prompt(&mut self, prompt: &str) -> Result<Vec<TestEvent>>;
-
-    /// Inject a tool result for a pending tool call.
-    ///
-    /// When the agent makes a tool call, the harness may need to provide the
-    /// result back to the agent. This method injects a tool result for a
-    /// specific tool execution.
-    ///
-    /// # Arguments
-    ///
-    /// * `tool_id` - The execution ID of the tool call to respond to
-    /// * `result` - The result data to provide (format depends on tool)
-    ///
-    /// # Returns
-    ///
-    /// Ok(()) if the result was successfully injected.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - The tool_id is not recognized (no pending call with that ID)
-    /// - The result format is invalid
-    /// - The agent is not waiting for tool results
-    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()>;
 
     /// Get the last stop reason reported by the agent.
     ///
@@ -220,8 +196,8 @@ pub enum TestEvent {
     /// Agent initiated a tool call.
     ///
     /// This event occurs when the agent decides to use a tool (e.g., read_file,
-    /// bash, edit_file). The harness may need to provide a result via
-    /// `inject_tool_result()`.
+    /// bash, edit_file). Tool results are provided automatically by the test
+    /// infrastructure (ACP Client executes tools, or agent executes directly).
     ToolUse {
         /// Name of the tool being called
         name: String,

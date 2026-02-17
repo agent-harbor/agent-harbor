@@ -521,20 +521,6 @@ impl TestHarness for LocalTaskHarness {
         Ok(events)
     }
 
-    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()> {
-        info!(
-            "LocalTaskHarness: inject_tool_result({}, {})",
-            tool_id, result
-        );
-
-        // TODO: Implement tool result injection through task manager
-        // This would use the task_manager's input injection mechanism
-
-        warn!("LocalTaskHarness: tool result injection not yet implemented");
-
-        Ok(())
-    }
-
     fn last_stop_reason(&self) -> Option<StopReason> {
         self.last_stop_reason
     }

@@ -1243,22 +1243,6 @@ impl TestHarness for NativeTuiHarness {
         Ok(events)
     }
 
-    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()> {
-        info!(
-            "NativeTuiHarness: inject_tool_result({}, {})",
-            tool_id, result
-        );
-
-        // In native TUI mode, tool results are typically handled automatically
-        // by the agent. If manual injection is needed, we'd need to send
-        // specific keystrokes or commands to the PTY.
-        warn!("NativeTuiHarness: Tool result injection in native TUI mode is agent-specific");
-
-        // For now, we don't support manual tool result injection
-        // The agent should handle tool execution autonomously
-        Ok(())
-    }
-
     fn last_stop_reason(&self) -> Option<StopReason> {
         *self.last_stop_reason.lock().unwrap()
     }

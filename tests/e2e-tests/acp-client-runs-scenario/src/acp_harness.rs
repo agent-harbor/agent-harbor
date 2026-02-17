@@ -65,7 +65,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use tracing::{debug, info, warn};
+use tracing::info;
 
 /// ACP Client Harness implementation of TestHarness.
 ///
@@ -202,22 +202,6 @@ impl TestHarness for AcpClientHarness {
 
         info!("Collected {} events", events.len());
         Ok(events)
-    }
-
-    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()> {
-        debug!(
-            "Injecting tool result for tool_id={}: {} bytes",
-            tool_id,
-            result.len()
-        );
-
-        // Tool result injection is handled automatically by TestAcpClient
-        // responding to agent requests (read_text_file, create_terminal, etc.)
-        // This method is a no-op for ACP client harness as the protocol
-        // handles tool results through the Client trait implementation
-
-        warn!("inject_tool_result called but ACP client handles tool results automatically");
-        Ok(())
     }
 
     fn last_stop_reason(&self) -> Option<acp::StopReason> {

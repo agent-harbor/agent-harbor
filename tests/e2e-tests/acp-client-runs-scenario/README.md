@@ -34,7 +34,7 @@ For technical architecture details, see [E2E-Test-Design.md](E2E-Test-Design.md)
 | ----------------- | -------- | --------------------------------------------------------------------------- |
 | TestHarness trait | Complete | Full abstraction in `test_harness.rs`                                       |
 | AcpClientHarness  | Partial  | Works for real agents; builder has LocalSet issues; cannot use MockAgent    |
-| LocalTaskHarness  | Complete | Works with mock-agent; `inject_tool_result()` not yet implemented           |
+| LocalTaskHarness  | Complete | Works with mock-agent                                                       |
 | RestTaskHarness   | Complete | Uses DefaultServerDependencies; executes real tools via ACP                 |
 | Harness Matrix    | Complete | Parity tests pass for LocalTask + RestTask; AcpClient skipped for MockAgent |
 
@@ -46,11 +46,6 @@ For technical architecture details, see [E2E-Test-Design.md](E2E-Test-Design.md)
 
 2. **Multi-turn Conversations**: Limited support - prompt injection beyond initial launch
    requires further implementation work.
-
-Note: The `inject_tool_result()` method in TestHarness is a placeholder for an optional
-"simulation mode" where tool results could be scripted instead of executed. This is NOT
-needed for normal integration tests - `TestAcpClient` handles tool execution automatically
-by responding to agent ACP requests (read_text_file, create_terminal, etc.).
 
 ## Quick Start
 

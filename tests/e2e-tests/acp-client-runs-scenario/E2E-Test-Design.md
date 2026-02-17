@@ -226,29 +226,20 @@ pub trait TestHarness: Send + Sync {
 
     /// Clean up resources (processes, connections, temp files)
     async fn cleanup(&mut self) -> Result<()>;
-
-    /// DEPRECATED: Inject a tool result for a pending tool call
-    /// This method exists for historical reasons but is not used.
-    /// In the "Mock Only the LLM" architecture, tools execute for real.
-    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()>;
 }
 ```
 
 The `?Send` bound allows harnesses that use `!Send` futures (required for AcpClientHarness
 which uses `LocalSet` for its async runtime).
 
-**Note on `inject_tool_result`:** This method is vestigial from an earlier design where
-tests might inject fake tool results. In the current architecture, tool results come from
-real execution:
+**Note on tool results:** In the "Mock Only the LLM" architecture, tool results come from
+real execution - there is no method to inject fake tool results:
 
 - **ACP mode**: The ACP Client (`TestAcpClient`) implements tool handlers that actually
   execute file operations, terminal commands, etc.
 - **Mock-agent**: Scenario files specify what tool calls the agent makes; the ACP Client
   executes them for real.
 - **Native TUI**: Agents execute tools directly.
-
-All harness implementations log a warning and return `Ok(())` when this method is called.
-It should be removed in a future cleanup.
 
 ### TestEvent Enum
 
