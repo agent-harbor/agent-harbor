@@ -21,17 +21,25 @@ fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
 }
 
-/// Test simple text scenario across available working copy modes.
+/// Test simple text scenario across available working copy modes AND agents.
 ///
 /// This test verifies that a basic text-only scenario produces consistent
-/// results across all available working copy modes.
+/// results across all available working copy modes and agent types.
+///
+/// # Agent Matrix
+///
+/// The test runs with all available agents:
+/// - MockAgent (always available, reads scenarios directly)
+/// - OpenCode (requires LLM API Proxy)
+/// - Codex (requires LLM API Proxy)
+/// - ClaudeCode (requires LLM API Proxy)
+/// - Goose (requires LLM API Proxy)
+///
+/// Agents that are not installed are automatically skipped.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simple_text_across_working_copy_modes() {
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
-
-    // Skip if no advanced capabilities available
-    // (basic modes always available)
 
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
     if !scenario_path.exists() {
@@ -42,18 +50,27 @@ async fn test_simple_text_across_working_copy_modes() {
         return;
     }
 
+    // Get all available agents - this includes MockAgent plus any real agents
+    // that are installed (OpenCode, Codex, ClaudeCode, Goose) with LLM API Proxy
+    let available_agents = caps.available_agents();
+    info!(
+        "Testing with {} available agents: {:?}",
+        available_agents.len(),
+        available_agents
+    );
+
     // Use REST API execution mode to test full integration including
     // workspace provisioning via TaskExecutor. This is important for
     // overlay and snapshot modes which require proper workspace setup.
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: caps
             .available_working_copy_modes()
             .into_iter()
             .map(String::from)
             .collect(),
         sandbox_profiles: vec![SandboxProfile::Disabled],
-        timeout: Duration::from_secs(30),
+        timeout: Duration::from_secs(60), // Longer timeout for real agents
         execution_mode: acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::RestApi,
     };
 

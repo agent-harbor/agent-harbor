@@ -626,6 +626,17 @@ fn assert_matrix_results(
 /// 3. Agent writes go directly to source in in_place mode (control)
 /// 4. Events are delivered via SSE and match scenario expectations
 ///
+/// # Agent Matrix
+///
+/// The test runs with all available agents:
+/// - MockAgent (always available, reads scenarios directly)
+/// - OpenCode (requires LLM API Proxy)
+/// - Codex (requires LLM API Proxy)
+/// - ClaudeCode (requires LLM API Proxy)
+/// - Goose (requires LLM API Proxy)
+///
+/// Agents that are not installed are automatically skipped.
+///
 /// Reference: T16.2 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_isolation_via_rest_api() {
@@ -655,12 +666,21 @@ async fn test_write_isolation_via_rest_api() {
         return;
     }
 
+    // Get all available agents - includes MockAgent plus any real agents
+    // that are installed (OpenCode, Codex, ClaudeCode, Goose) with LLM API Proxy
+    let available_agents = caps.available_agents();
+    info!(
+        "Testing with {} available agents: {:?}",
+        available_agents.len(),
+        available_agents
+    );
+
     // Test with Disabled sandbox to focus on FS isolation
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
-        timeout: Duration::from_secs(120), // Longer timeout for REST API
+        timeout: Duration::from_secs(120), // Longer timeout for REST API and real agents
         execution_mode: ExecutionMode::RestApi, // Use REST API path!
     };
 
@@ -726,6 +746,10 @@ async fn test_write_isolation_via_rest_api() {
 /// This test verifies that seeded files in the source directory are accessible
 /// through all working copy modes when accessed by the agent.
 ///
+/// # Agent Matrix
+///
+/// Tests with all available agents (MockAgent + real agents with LLM API Proxy).
+///
 /// Reference: T18.3 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_read_through_via_rest_api() {
@@ -748,8 +772,16 @@ async fn test_read_through_via_rest_api() {
     let modes = get_all_working_copy_modes(&caps);
     info!("Testing read-through for modes: {:?}", modes);
 
+    // Get all available agents
+    let available_agents = caps.available_agents();
+    info!(
+        "Testing with {} available agents: {:?}",
+        available_agents.len(),
+        available_agents
+    );
+
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
@@ -862,6 +894,10 @@ async fn test_multi_file_operations_via_rest_api() {
 /// This test verifies that no stale mounts, worktrees, or other isolation
 /// artifacts remain after scenario completion.
 ///
+/// # Agent Matrix
+///
+/// Tests with all available agents to ensure cleanup works regardless of agent type.
+///
 /// Reference: T16.10-12 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_cleanup_verification_via_rest_api() {
@@ -898,8 +934,16 @@ async fn test_cleanup_verification_via_rest_api() {
 
     info!("Testing cleanup for modes: {:?}", modes);
 
+    // Get all available agents
+    let available_agents = caps.available_agents();
+    info!(
+        "Testing with {} available agents: {:?}",
+        available_agents.len(),
+        available_agents
+    );
+
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
@@ -952,9 +996,22 @@ async fn test_cleanup_verification_via_rest_api() {
 /// This is the COMPREHENSIVE matrix test that exercises ALL combinations of:
 /// - Working copy modes (in_place, git_worktree, overlay, snapshot)
 /// - Sandbox profiles (Disabled, NetworkIsolated, WithNetwork)
+/// - Agent types (MockAgent + real agents with LLM API Proxy)
 ///
 /// This verifies that both FS isolation and sandbox configuration work correctly
-/// when configured via the REST API.
+/// when configured via the REST API for ALL agent types.
+///
+/// # Agent Matrix
+///
+/// The test runs with all available agents:
+/// - MockAgent (always available, reads scenarios directly)
+/// - OpenCode (requires LLM API Proxy)
+/// - Codex (requires LLM API Proxy)
+/// - ClaudeCode (requires LLM API Proxy)
+/// - Goose (requires LLM API Proxy)
+///
+/// This ensures working copy modes and sandbox profiles work consistently
+/// across different agent implementations.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
     init_tracing();
@@ -974,21 +1031,24 @@ async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
 
     let modes = get_all_working_copy_modes(&caps);
     let profiles = get_sandbox_profiles(&caps);
+    let available_agents = caps.available_agents();
 
     info!(
-        "Running FULL matrix: {} modes × {} profiles = {} cells",
+        "Running FULL matrix: {} agents × {} modes × {} profiles = {} cells",
+        available_agents.len(),
         modes.len(),
         profiles.len(),
-        modes.len() * profiles.len()
+        available_agents.len() * modes.len() * profiles.len()
     );
+    info!("  Agents: {:?}", available_agents);
     info!("  Modes: {:?}", modes);
     info!("  Profiles: {:?}", profiles);
 
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: modes,
         sandbox_profiles: profiles,
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(180), // Longer timeout for full matrix with real agents
         execution_mode: ExecutionMode::RestApi,
     };
 
@@ -1168,13 +1228,31 @@ async fn test_overlay_isolation_via_rest_api() {
 }
 
 /// Test snapshot mode specifically via REST API (ZFS or Btrfs).
+///
+/// # Note
+///
+/// This test is currently **ignored** because the ZFS working copy provider
+/// (snapshot mode for working copies) is not yet implemented. The ZFS provider
+/// returns "ZFS worktree mode not implemented - use CowOverlay".
+///
+/// When the ZFS/Btrfs working copy providers are implemented:
+/// 1. Remove the `#[ignore]` attribute
+/// 2. Update `TestFilesystemCapabilities::is_mode_available()` to return true for "snapshot"
+/// 3. Update `TestFilesystemCapabilities::available_working_copy_modes()` to include "snapshot"
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "ZFS/Btrfs snapshot working copy mode not yet implemented"]
 async fn test_snapshot_isolation_via_rest_api() {
     init_tracing();
 
     let caps = TestFilesystemCapabilities::detect();
     if !caps.zfs_ready && !caps.btrfs_ready {
         warn!("SKIP: Neither ZFS nor Btrfs snapshot capability available");
+        return;
+    }
+
+    // Check if snapshot mode is available (currently always false)
+    if !caps.is_mode_available("snapshot") {
+        warn!("SKIP: Snapshot working copy mode not available (not yet implemented)");
         return;
     }
 

@@ -11,7 +11,6 @@
 //! - T16.6: Secrets protection verification
 //! - T16.7-8: Process/resource isolation
 
-use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::sandboxed_matrix_runner::{
     SandboxedMatrixConfig, run_sandboxed_matrix_test,
 };
@@ -30,6 +29,11 @@ fn scenarios_dir() -> PathBuf {
 ///
 /// This test verifies that network access is correctly blocked when
 /// the NetworkIsolated sandbox profile is used.
+///
+/// # Agent Matrix
+///
+/// Tests with all available agents to ensure network isolation works
+/// consistently across different agent implementations.
 ///
 /// Reference: T16.5 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
@@ -51,12 +55,20 @@ async fn test_network_isolation() {
         return;
     }
 
+    // Get all available agents
+    let available_agents = caps.available_agents();
+    info!(
+        "Testing network isolation with {} agents: {:?}",
+        available_agents.len(),
+        available_agents
+    );
+
     // Test both isolated and with-network profiles
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated, SandboxProfile::WithNetwork],
-        timeout: Duration::from_secs(45),
+        timeout: Duration::from_secs(60), // Longer timeout for real agents
         ..Default::default()
     };
 
@@ -101,6 +113,11 @@ async fn test_network_isolation() {
 /// This test verifies that access to sensitive directories (e.g., ~/.ssh)
 /// is correctly blocked when sandbox is enabled.
 ///
+/// # Agent Matrix
+///
+/// Tests with all available agents to ensure secrets protection works
+/// consistently across different agent implementations.
+///
 /// Reference: T16.6 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_secrets_protection() {
@@ -120,12 +137,20 @@ async fn test_secrets_protection() {
         return;
     }
 
+    // Get all available agents
+    let available_agents = caps.available_agents();
+    info!(
+        "Testing secrets protection with {} agents: {:?}",
+        available_agents.len(),
+        available_agents
+    );
+
     // Test isolated and disabled profiles to verify difference
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated, SandboxProfile::Disabled],
-        timeout: Duration::from_secs(30),
+        timeout: Duration::from_secs(60), // Longer timeout for real agents
         ..Default::default()
     };
 
@@ -160,6 +185,11 @@ async fn test_secrets_protection() {
 ///
 /// This test verifies that sandbox isolation works correctly regardless
 /// of the working copy mode being used.
+///
+/// # Agent Matrix
+///
+/// Tests with all available agents to ensure sandbox+working copy mode
+/// combinations work consistently across different agent implementations.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sandbox_with_working_copy_modes() {
     let caps = TestFilesystemCapabilities::detect();
@@ -186,11 +216,19 @@ async fn test_sandbox_with_working_copy_modes() {
         .map(String::from)
         .collect();
 
+    // Get all available agents
+    let available_agents = caps.available_agents();
+    info!(
+        "Testing sandbox with working copy modes using {} agents: {:?}",
+        available_agents.len(),
+        available_agents
+    );
+
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated],
-        timeout: Duration::from_secs(30),
+        timeout: Duration::from_secs(60), // Longer timeout for real agents
         ..Default::default()
     };
 
@@ -218,6 +256,11 @@ async fn test_sandbox_with_working_copy_modes() {
 /// the NetworkIsolated sandbox profile is used. In an isolated sandbox,
 /// `ps aux` should show only a small number of processes.
 ///
+/// # Agent Matrix
+///
+/// Tests with all available agents to ensure process isolation works
+/// consistently across different agent implementations.
+///
 /// Reference: T16.7 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
 async fn test_process_isolation() {
@@ -237,12 +280,20 @@ async fn test_process_isolation() {
         return;
     }
 
+    // Get all available agents
+    let available_agents = caps.available_agents();
+    info!(
+        "Testing process isolation with {} agents: {:?}",
+        available_agents.len(),
+        available_agents
+    );
+
     // Test isolated and disabled profiles to verify difference
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated, SandboxProfile::Disabled],
-        timeout: Duration::from_secs(30),
+        timeout: Duration::from_secs(60), // Longer timeout for real agents
         ..Default::default()
     };
 
@@ -277,9 +328,14 @@ async fn test_process_isolation() {
 ///
 /// This test verifies that when sandbox is disabled, no restrictions
 /// are applied (baseline behavior).
+///
+/// # Agent Matrix
+///
+/// Tests with all available agents to verify baseline behavior works
+/// consistently across different agent implementations.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_disabled_sandbox_allows_all() {
-    let _caps = TestFilesystemCapabilities::detect();
+    let caps = TestFilesystemCapabilities::detect();
 
     let scenario_path = scenarios_dir().join("sandbox_verification/network_check.yaml");
     if !scenario_path.exists() {
@@ -290,11 +346,19 @@ async fn test_disabled_sandbox_allows_all() {
         return;
     }
 
+    // Get all available agents
+    let available_agents = caps.available_agents();
+    info!(
+        "Testing disabled sandbox with {} agents: {:?}",
+        available_agents.len(),
+        available_agents
+    );
+
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
-        timeout: Duration::from_secs(30),
+        timeout: Duration::from_secs(60), // Longer timeout for real agents
         ..Default::default()
     };
 
@@ -328,6 +392,15 @@ async fn test_disabled_sandbox_allows_all() {
 ///
 /// This test uses the combined scenario that performs both FS writes and
 /// network access attempts, then verifies BOTH properties are correctly enforced.
+///
+/// # Agent Matrix
+///
+/// Tests with all available agents:
+/// - MockAgent (always available, reads scenarios directly)
+/// - OpenCode (requires LLM API Proxy)
+/// - Codex (requires LLM API Proxy)
+/// - ClaudeCode (requires LLM API Proxy)
+/// - Goose (requires LLM API Proxy)
 ///
 /// References:
 /// - T16.2 from test-agentfs-sandbox.sh: Write isolation
@@ -373,16 +446,20 @@ async fn test_combined_fs_and_sandbox_via_rest_api() {
         modes.push("git_worktree".to_string());
     }
 
+    // Get all available agents
+    let available_agents = caps.available_agents();
+
     info!(
-        "Running COMBINED FS+sandbox test: {} modes × NetworkIsolated profile via REST API",
+        "Running COMBINED FS+sandbox test: {} agents × {} modes × NetworkIsolated profile via REST API",
+        available_agents.len(),
         modes.len()
     );
 
     let config = SandboxedMatrixConfig {
-        agents: vec![AgentType::MockAgent],
+        agents: available_agents,
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated],
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(180), // Longer timeout for full matrix with real agents
         execution_mode: ExecutionMode::RestApi, // Use REST API for full integration
     };
 

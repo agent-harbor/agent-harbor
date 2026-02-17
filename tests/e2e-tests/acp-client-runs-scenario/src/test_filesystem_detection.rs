@@ -373,6 +373,19 @@ impl TestFilesystemCapabilities {
     /// Returns a list of working copy modes that can be used in matrix testing.
     /// The list always includes `in_place` and `git_worktree` as they have no
     /// special requirements beyond standard tools.
+    ///
+    /// # Note on Snapshot Mode
+    ///
+    /// The "snapshot" working copy mode (using ZFS/Btrfs as a worktree-like provider)
+    /// is NOT included because the ZFS worktree provider is not yet implemented.
+    /// ZFS returns "ZFS worktree mode not implemented - use CowOverlay".
+    ///
+    /// When ZFS/Btrfs working copy providers are implemented, add:
+    /// ```ignore
+    /// if self.zfs_ready || self.btrfs_ready {
+    ///     modes.push("snapshot");
+    /// }
+    /// ```
     pub fn available_working_copy_modes(&self) -> Vec<&'static str> {
         let mut modes = vec!["in_place", "git_worktree"];
 
@@ -380,21 +393,24 @@ impl TestFilesystemCapabilities {
             modes.push("overlay");
         }
 
-        // Snapshot mode requires either ZFS or Btrfs
-        if self.zfs_ready || self.btrfs_ready {
-            modes.push("snapshot");
-        }
+        // NOTE: "snapshot" mode is NOT included because the ZFS worktree provider
+        // is not yet implemented. See ZfsProvider::get_working_copy() which returns
+        // "ZFS worktree mode not implemented - use CowOverlay".
 
         modes
     }
 
     /// Check if a specific working copy mode is available.
+    ///
+    /// Note: "snapshot" mode always returns false because the ZFS worktree
+    /// provider is not yet implemented.
     pub fn is_mode_available(&self, mode: &str) -> bool {
         match mode {
             "in_place" => true,
             "git_worktree" => self.git_ready,
             "overlay" => self.agentfs_ready,
-            "snapshot" => self.zfs_ready || self.btrfs_ready,
+            // "snapshot" mode is NOT available - ZFS worktree provider not implemented
+            "snapshot" => false,
             _ => false,
         }
     }
@@ -414,11 +430,33 @@ impl TestFilesystemCapabilities {
 
     /// Get available agent types for matrix testing.
     ///
-    /// Always includes MockAgent. Real agents are included only if:
-    /// 1. Their binary is available
-    /// 2. The LLM API Proxy is available (required for mocking LLM responses)
+    /// By default, only MockAgent is returned for fast CI testing.
+    /// Set `E2E_TEST_REAL_AGENTS=1` to include real agents (OpenCode, Codex, etc.)
+    /// which require the LLM API Proxy and take longer to execute.
+    ///
+    /// # Environment Variable
+    ///
+    /// - `E2E_TEST_REAL_AGENTS=1`: Include all available real agents
+    /// - `E2E_TEST_REAL_AGENTS=0` or unset: Only MockAgent (default)
+    ///
+    /// # Real Agent Requirements
+    ///
+    /// Real agents are only included if:
+    /// 1. `E2E_TEST_REAL_AGENTS=1` is set
+    /// 2. Their binary is available
+    /// 3. The LLM API Proxy is available (required for mocking LLM responses)
     pub fn available_agents(&self) -> Vec<AgentType> {
         let mut agents = vec![AgentType::MockAgent];
+
+        // Check if real agents are enabled via environment variable
+        let real_agents_enabled = std::env::var("E2E_TEST_REAL_AGENTS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        if !real_agents_enabled {
+            tracing::debug!("Real agents disabled (set E2E_TEST_REAL_AGENTS=1 to enable)");
+            return agents;
+        }
 
         // Real agents require the LLM API Proxy
         if self.llm_proxy_available {
