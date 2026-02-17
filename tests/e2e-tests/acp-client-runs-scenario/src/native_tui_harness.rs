@@ -295,6 +295,13 @@ impl NativeTuiHarness {
         self.capture_terminal_output
     }
 
+    /// Get the working directory for the test.
+    ///
+    /// Returns the path where the agent is running and creating files.
+    pub fn working_dir(&self) -> &Path {
+        &self.working_dir
+    }
+
     /// Get events derived from terminal output using the output matcher.
     ///
     /// This method processes the captured terminal output through the output

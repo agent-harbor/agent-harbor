@@ -75,6 +75,7 @@ use tracing::{debug, info, warn};
 use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::fs_verification::{CleanupVerifier, FsVerificationResult, FsVerifier};
+use crate::native_tui_harness::NativeTuiHarnessBuilder;
 use crate::orchestrator::TestOrchestrator;
 use crate::port_allocator::allocate_port;
 use crate::rest_task_harness::RestTaskHarnessBuilder;
@@ -103,6 +104,20 @@ pub enum ExecutionMode {
     /// - Working copy mode configuration via REST API
     /// - Full event streaming via SSE
     RestApi,
+
+    /// Native TUI mode - spawn agent in native terminal mode with LLM API Proxy.
+    ///
+    /// This tests the agent's native terminal interface:
+    /// LLM API Proxy → Agent (Native TUI) → Session File → Events
+    ///
+    /// Enables testing of:
+    /// - Native agent behavior without ACP protocol
+    /// - Session file event capture
+    /// - Real terminal I/O patterns
+    ///
+    /// Note: Sandbox and working copy modes work with NativeTUI but require
+    /// the agent to be started within the configured environment.
+    NativeTui,
 }
 
 /// Configuration for sandboxed matrix testing.
@@ -188,6 +203,15 @@ impl SandboxedMatrixConfig {
     /// REST API → TaskExecutor → ACP bridge → agent
     pub fn with_rest_api(mut self) -> Self {
         self.execution_mode = ExecutionMode::RestApi;
+        self
+    }
+
+    /// Use Native TUI execution mode.
+    ///
+    /// This tests the agent's native terminal interface:
+    /// LLM API Proxy → Agent (Native TUI) → Session File → Events
+    pub fn with_native_tui(mut self) -> Self {
+        self.execution_mode = ExecutionMode::NativeTui;
         self
     }
 
@@ -656,6 +680,53 @@ async fn run_matrix_cell(
                 }
             }
         }
+        ExecutionMode::NativeTui => {
+            // NativeTUI mode: we run the agent directly in the workspace
+            // The agent handles workspace setup internally (like in_place mode for now)
+            // Future: integrate with workspace provisioning for isolation modes
+            match working_copy_mode {
+                "in_place" => source_dir.path().to_path_buf(),
+                "git_worktree" => {
+                    // Create a git worktree from source into workspace
+                    let worktree_path = workspace_dir.path().join("worktree");
+                    let output = std::process::Command::new("git")
+                        .args(["worktree", "add", worktree_path.to_str().unwrap(), "HEAD"])
+                        .current_dir(source_dir.path())
+                        .output();
+
+                    match output {
+                        Ok(out) if out.status.success() => {
+                            debug!(
+                                "Created git worktree at {} for NativeTUI",
+                                worktree_path.display()
+                            );
+                            worktree_path
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            return SandboxedCellResult::failed(
+                                agent,
+                                working_copy_mode.to_string(),
+                                sandbox_profile,
+                                format!("Failed to create git worktree for NativeTUI: {}", stderr),
+                            );
+                        }
+                        Err(e) => {
+                            return SandboxedCellResult::failed(
+                                agent,
+                                working_copy_mode.to_string(),
+                                sandbox_profile,
+                                format!("Failed to run git worktree for NativeTUI: {}", e),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    // For other modes, use the workspace_dir directly
+                    workspace_dir.path().to_path_buf()
+                }
+            }
+        }
     };
 
     // Create verifiers (initially with best-guess workspace path)
@@ -696,6 +767,10 @@ async fn run_matrix_cell(
             )
             .await
         }
+        ExecutionMode::NativeTui => {
+            // Native TUI mode: spawn agent in PTY with LLM API Proxy
+            run_scenario_via_native_tui(scenario_path, &actual_workspace_path, timeout, agent).await
+        }
     };
 
     let (events, actual_workspace, harness_error) = match harness_result {
@@ -705,7 +780,25 @@ async fn run_matrix_cell(
                 events.len(),
                 workspace.display()
             );
-            (events, Some(workspace), None)
+
+            // Check if the task failed (indicated by a Failed status event)
+            // This can happen when workspace provisioning fails or the agent errors out
+            let task_failed = events.iter().any(|e| {
+                matches!(
+                    e,
+                    TestEvent::Status {
+                        state: crate::test_harness::TestState::Failed,
+                        ..
+                    }
+                )
+            });
+
+            if task_failed {
+                warn!("Task failed (detected from events)");
+                (events, Some(workspace), Some("Task failed".to_string()))
+            } else {
+                (events, Some(workspace), None)
+            }
         }
         Err(e) => {
             // Log detailed error for debugging
@@ -1494,6 +1587,86 @@ async fn run_scenario_via_rest_api(
     // The harness will be dropped when it goes out of scope, but that's OK because we've
     // already captured the workspace path. The worktree cleanup in run_matrix_cell will
     // handle the actual cleanup AFTER verification.
+
+    Ok((events, effective_workspace))
+}
+
+/// Run a scenario via Native TUI mode.
+///
+/// This spawns the agent in Native TUI mode (without ACP protocol) and uses
+/// the LLM API Proxy to provide scripted responses. Events are captured by
+/// watching the agent's session file.
+///
+/// # Architecture
+///
+/// ```text
+/// LLM API Proxy (port) ← Agent (Native TUI Mode)
+///                              │
+///                              └── Session File → SessionFileWatcher → Events
+/// ```
+///
+/// # Parameters
+///
+/// - `scenario_path`: Path to the scenario YAML file
+/// - `workspace_path`: Working directory for the agent
+/// - `timeout`: Maximum execution time
+/// - `agent`: Agent type to test
+async fn run_scenario_via_native_tui(
+    scenario_path: &Path,
+    workspace_path: &Path,
+    timeout: Duration,
+    agent: AgentType,
+) -> Result<(Vec<TestEvent>, PathBuf)> {
+    info!(
+        "Running scenario '{}' via Native TUI (timeout: {:?}, agent: {:?})",
+        scenario_path.display(),
+        timeout,
+        agent
+    );
+
+    // Check if this agent supports Native TUI mode
+    if !agent.supports_native_tui() {
+        return Err(anyhow::anyhow!(
+            "Agent {:?} does not support Native TUI mode",
+            agent
+        ));
+    }
+
+    // MockAgent doesn't support Native TUI mode - it only works via ACP
+    if agent == AgentType::MockAgent {
+        return Err(anyhow::anyhow!(
+            "MockAgent does not support Native TUI mode. Use DirectAcp or RestApi execution mode."
+        ));
+    }
+
+    // Build the Native TUI harness
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path.to_path_buf())
+        .agent_type(agent)
+        .working_dir(workspace_path.to_path_buf())
+        .timeout(timeout)
+        .idle_timeout(Duration::from_secs(10))
+        .build()
+        .await
+        .context("Failed to build Native TUI harness")?;
+
+    // Get initial prompt from scenario
+    let scenario = ah_scenario_format::Scenario::from_file(scenario_path)
+        .context("Failed to load scenario")?;
+    let initial_prompt = scenario
+        .initial_prompt
+        .clone()
+        .unwrap_or_else(|| "Execute the task".to_string());
+
+    // Send prompt and collect events
+    let events = harness
+        .send_prompt(&initial_prompt)
+        .await
+        .context("Failed to run scenario via Native TUI")?;
+
+    debug!("Native TUI execution collected {} events", events.len());
+
+    // Get the effective working directory
+    let effective_workspace = harness.working_dir().to_path_buf();
 
     Ok((events, effective_workspace))
 }

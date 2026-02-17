@@ -293,6 +293,32 @@ impl AgentType {
         true
     }
 
+    /// Check if this agent type supports Native TUI mode
+    ///
+    /// Native TUI mode runs the agent in its native terminal interface without
+    /// the ACP protocol. Events are captured by watching the agent's session file.
+    ///
+    /// # Returns
+    /// `true` if the agent supports Native TUI mode
+    ///
+    /// # Supported Agents
+    /// - OpenCode: Full native TUI support with session file
+    /// - ClaudeCode: Full native TUI support with session file
+    /// - Codex: Full native TUI support with session file
+    /// - Goose: Native TUI support (uses session file or terminal output)
+    ///
+    /// # Unsupported Agents
+    /// - MockAgent: Only works via ACP protocol (no native mode)
+    pub fn supports_native_tui(&self) -> bool {
+        match self {
+            AgentType::OpenCode => true,
+            AgentType::Codex => true,
+            AgentType::ClaudeCode => true,
+            AgentType::Goose => true,
+            AgentType::MockAgent => false, // MockAgent only works via ACP
+        }
+    }
+
     /// Get the reason why an agent is not testable, if applicable
     ///
     /// # Returns
