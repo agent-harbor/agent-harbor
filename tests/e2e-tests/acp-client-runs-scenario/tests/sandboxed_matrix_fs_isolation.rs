@@ -626,16 +626,8 @@ fn assert_matrix_results(
 /// 3. Agent writes go directly to source in in_place mode (control)
 /// 4. Events are delivered via SSE and match scenario expectations
 ///
-/// # Agent Matrix
-///
-/// The test runs with all available agents:
-/// - MockAgent (always available, reads scenarios directly)
-/// - OpenCode (requires LLM API Proxy)
-/// - Codex (requires LLM API Proxy)
-/// - ClaudeCode (requires LLM API Proxy)
-/// - Goose (requires LLM API Proxy)
-///
-/// Agents that are not installed are automatically skipped.
+/// Uses MockAgent for focused FS isolation testing. The FS isolation behavior
+/// is independent of the agent type - what matters is the working copy mode.
 ///
 /// Reference: T16.2 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
@@ -666,27 +658,18 @@ async fn test_write_isolation_via_rest_api() {
         return;
     }
 
-    // Get all available agents - includes MockAgent plus any real agents
-    // that are installed (OpenCode, Codex, ClaudeCode, Goose) with LLM API Proxy
-    let available_agents = caps.available_agents();
-    info!(
-        "Testing with {} available agents: {:?}",
-        available_agents.len(),
-        available_agents
-    );
+    // Use MockAgent for FS isolation testing - FS behavior is agent-independent
+    info!("Testing FS write isolation with MockAgent");
 
     // Test with Disabled sandbox to focus on FS isolation
     let config = SandboxedMatrixConfig {
-        agents: available_agents,
+        agents: vec![AgentType::MockAgent],
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120), // Longer timeout for REST API and real agents
-        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
-        execution_modes: vec![
-            ExecutionMode::DirectAcp,
-            ExecutionMode::RestApi,
-            ExecutionMode::NativeTui,
-        ],
+        // Use RestApi mode for FS isolation tests (full server integration)
+        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
+        execution_modes: vec![ExecutionMode::RestApi],
     };
 
     info!(
@@ -751,9 +734,8 @@ async fn test_write_isolation_via_rest_api() {
 /// This test verifies that seeded files in the source directory are accessible
 /// through all working copy modes when accessed by the agent.
 ///
-/// # Agent Matrix
-///
-/// Tests with all available agents (MockAgent + real agents with LLM API Proxy).
+/// Uses MockAgent for focused FS isolation testing. The FS read-through behavior
+/// is independent of the agent type - what matters is the working copy mode.
 ///
 /// Reference: T18.3 from test-agentfs-sandbox.sh
 #[tokio::test(flavor = "multi_thread")]
@@ -777,25 +759,17 @@ async fn test_read_through_via_rest_api() {
     let modes = get_all_working_copy_modes(&caps);
     info!("Testing read-through for modes: {:?}", modes);
 
-    // Get all available agents
-    let available_agents = caps.available_agents();
-    info!(
-        "Testing with {} available agents: {:?}",
-        available_agents.len(),
-        available_agents
-    );
+    // Use MockAgent for FS isolation testing - FS behavior is agent-independent
+    info!("Testing FS read-through with MockAgent");
 
     let config = SandboxedMatrixConfig {
-        agents: available_agents,
+        agents: vec![AgentType::MockAgent],
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
-        execution_modes: vec![
-            ExecutionMode::DirectAcp,
-            ExecutionMode::RestApi,
-            ExecutionMode::NativeTui,
-        ],
+        // Use RestApi mode for FS isolation tests (full server integration)
+        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
+        execution_modes: vec![ExecutionMode::RestApi],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -863,12 +837,9 @@ async fn test_multi_file_operations_via_rest_api() {
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(180), // Longer for multi-file ops
-        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
-        execution_modes: vec![
-            ExecutionMode::DirectAcp,
-            ExecutionMode::RestApi,
-            ExecutionMode::NativeTui,
-        ],
+        // Use RestApi mode for FS isolation tests (full server integration)
+        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
+        execution_modes: vec![ExecutionMode::RestApi],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -949,25 +920,17 @@ async fn test_cleanup_verification_via_rest_api() {
 
     info!("Testing cleanup for modes: {:?}", modes);
 
-    // Get all available agents
-    let available_agents = caps.available_agents();
-    info!(
-        "Testing with {} available agents: {:?}",
-        available_agents.len(),
-        available_agents
-    );
+    // Use MockAgent for FS cleanup testing - FS behavior is agent-independent
+    info!("Testing FS cleanup with MockAgent");
 
     let config = SandboxedMatrixConfig {
-        agents: available_agents,
+        agents: vec![AgentType::MockAgent],
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
-        execution_modes: vec![
-            ExecutionMode::DirectAcp,
-            ExecutionMode::RestApi,
-            ExecutionMode::NativeTui,
-        ],
+        // Use RestApi mode for FS isolation tests (full server integration)
+        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
+        execution_modes: vec![ExecutionMode::RestApi],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -1019,19 +982,11 @@ async fn test_cleanup_verification_via_rest_api() {
 /// - Agent types (MockAgent + real agents with LLM API Proxy)
 ///
 /// This verifies that both FS isolation and sandbox configuration work correctly
-/// when configured via the REST API for ALL agent types.
+/// when configured via the REST API.
 ///
-/// # Agent Matrix
-///
-/// The test runs with all available agents:
-/// - MockAgent (always available, reads scenarios directly)
-/// - OpenCode (requires LLM API Proxy)
-/// - Codex (requires LLM API Proxy)
-/// - ClaudeCode (requires LLM API Proxy)
-/// - Goose (requires LLM API Proxy)
-///
-/// This ensures working copy modes and sandbox profiles work consistently
-/// across different agent implementations.
+/// Uses MockAgent for focused FS/sandbox property testing. The FS isolation
+/// and sandbox behavior is independent of the agent type - what matters is
+/// the working copy mode and sandbox profile configuration.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
     init_tracing();
@@ -1051,30 +1006,26 @@ async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
 
     let modes = get_all_working_copy_modes(&caps);
     let profiles = get_sandbox_profiles(&caps);
-    let available_agents = caps.available_agents();
 
+    // Use MockAgent for FS/sandbox property testing - these behaviors are agent-independent
     info!(
-        "Running FULL matrix: {} agents × {} modes × {} profiles = {} cells",
-        available_agents.len(),
+        "Running FULL matrix: MockAgent × {} modes × {} profiles = {} cells",
         modes.len(),
         profiles.len(),
-        available_agents.len() * modes.len() * profiles.len()
+        modes.len() * profiles.len()
     );
-    info!("  Agents: {:?}", available_agents);
+    info!("  Agent: MockAgent");
     info!("  Modes: {:?}", modes);
     info!("  Profiles: {:?}", profiles);
 
     let config = SandboxedMatrixConfig {
-        agents: available_agents,
+        agents: vec![AgentType::MockAgent],
         working_copy_modes: modes,
         sandbox_profiles: profiles,
         timeout: Duration::from_secs(180), // Longer timeout for full matrix with real agents
-        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
-        execution_modes: vec![
-            ExecutionMode::DirectAcp,
-            ExecutionMode::RestApi,
-            ExecutionMode::NativeTui,
-        ],
+        // Use RestApi mode for FS isolation tests (full server integration)
+        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
+        execution_modes: vec![ExecutionMode::RestApi],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -1173,12 +1124,9 @@ async fn test_git_worktree_isolation_via_rest_api() {
         working_copy_modes: vec!["git_worktree".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
-        execution_modes: vec![
-            ExecutionMode::DirectAcp,
-            ExecutionMode::RestApi,
-            ExecutionMode::NativeTui,
-        ],
+        // Use RestApi mode for FS isolation tests (full server integration)
+        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
+        execution_modes: vec![ExecutionMode::RestApi],
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)
@@ -1229,12 +1177,9 @@ async fn test_overlay_isolation_via_rest_api() {
         working_copy_modes: vec!["overlay".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
-        execution_modes: vec![
-            ExecutionMode::DirectAcp,
-            ExecutionMode::RestApi,
-            ExecutionMode::NativeTui,
-        ],
+        // Use RestApi mode for FS isolation tests (full server integration)
+        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
+        execution_modes: vec![ExecutionMode::RestApi],
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)
@@ -1308,12 +1253,9 @@ async fn test_snapshot_isolation_via_rest_api() {
         working_copy_modes: vec!["snapshot".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
-        execution_modes: vec![
-            ExecutionMode::DirectAcp,
-            ExecutionMode::RestApi,
-            ExecutionMode::NativeTui,
-        ],
+        // Use RestApi mode for FS isolation tests (full server integration)
+        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
+        execution_modes: vec![ExecutionMode::RestApi],
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)

@@ -584,6 +584,17 @@ async fn run_matrix_cell(
     }
 
     // Check if execution mode is compatible with agent
+    // DirectAcp mode only supports MockAgent (it spawns mock-agent directly)
+    if execution_mode == ExecutionMode::DirectAcp && agent != AgentType::MockAgent {
+        return SandboxedCellResult::skipped(
+            agent,
+            working_copy_mode.to_string(),
+            sandbox_profile,
+            execution_mode,
+            format!("DirectAcp mode only supports MockAgent, not {:?}", agent),
+        );
+    }
+
     // MockAgent doesn't support NativeTui mode
     if execution_mode == ExecutionMode::NativeTui && !agent.supports_native_tui() {
         return SandboxedCellResult::skipped(

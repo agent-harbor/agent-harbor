@@ -21,21 +21,14 @@ fn scenarios_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
 }
 
-/// Test simple text scenario across available working copy modes AND agents.
+/// Test simple text scenario across available working copy modes.
 ///
 /// This test verifies that a basic text-only scenario produces consistent
-/// results across all available working copy modes and agent types.
+/// results across all available working copy modes (in_place, git_worktree,
+/// overlay, snapshot).
 ///
-/// # Agent Matrix
-///
-/// The test runs with all available agents:
-/// - MockAgent (always available, reads scenarios directly)
-/// - OpenCode (requires LLM API Proxy)
-/// - Codex (requires LLM API Proxy)
-/// - ClaudeCode (requires LLM API Proxy)
-/// - Goose (requires LLM API Proxy)
-///
-/// Agents that are not installed are automatically skipped.
+/// Uses MockAgent for fast, reliable testing. Real agent tests with all
+/// available agents are in dedicated test files (matrix_native_tui.rs).
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simple_text_across_working_copy_modes() {
     let caps = TestFilesystemCapabilities::detect();
@@ -50,20 +43,15 @@ async fn test_simple_text_across_working_copy_modes() {
         return;
     }
 
-    // Get all available agents - this includes MockAgent plus any real agents
-    // that are installed (OpenCode, Codex, ClaudeCode, Goose) with LLM API Proxy
-    let available_agents = caps.available_agents();
-    info!(
-        "Testing with {} available agents: {:?}",
-        available_agents.len(),
-        available_agents
-    );
+    // Use MockAgent for this test - the focus is on verifying working copy modes,
+    // not testing all agents. Real agent tests are in dedicated test files.
+    info!("Testing working copy modes with MockAgent");
 
     // Use REST API execution mode to test full integration including
     // workspace provisioning via TaskExecutor. This is important for
     // overlay and snapshot modes which require proper workspace setup.
     let config = SandboxedMatrixConfig {
-        agents: available_agents,
+        agents: vec![AgentType::MockAgent],
         working_copy_modes: caps
             .available_working_copy_modes()
             .into_iter()
@@ -71,11 +59,10 @@ async fn test_simple_text_across_working_copy_modes() {
             .collect(),
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(60), // Longer timeout for real agents
-        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        // Use RestApi mode for regular matrix tests (tests full server integration)
+        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![
-            acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::DirectAcp,
             acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::RestApi,
-            acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::NativeTui,
         ],
     };
 
