@@ -907,6 +907,63 @@ impl Client for TestAcpClient {
 }
 ```
 
+## Test Entry Points
+
+This section explains the main test entry points and how to run them.
+
+### Running Tests
+
+```bash
+# Run all E2E tests in this crate
+just test-rust-single acp_client_runs_scenario
+
+# Run a specific test by name (partial match)
+just test-rust-single test_simple_text_across_working_copy_modes
+
+# Run tests matching a pattern
+just test-rust-single sandboxed_matrix
+```
+
+### Primary Test Categories
+
+| Category               | Entry Point                              | Description                                                                                                          |
+| ---------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| **Sandboxed Matrix**   | `sandboxed_matrix_simple.rs`             | Tests scenarios across working copy modes (in_place, git_worktree, overlay, snapshot) with FS isolation verification |
+| **FS Isolation**       | `sandboxed_matrix_fs_isolation.rs`       | Verifies filesystem isolation properties across modes                                                                |
+| **Sandbox Properties** | `sandboxed_matrix_sandbox_properties.rs` | Tests sandbox security properties (network isolation, secrets protection)                                            |
+| **REST Integration**   | `rest_task_harness_tests.rs`             | Tests REST API + SSE event pipeline with real tool execution                                                         |
+| **Local Task**         | `local_task_harness_tests.rs`            | Tests task manager socket event forwarding                                                                           |
+| **ACP Direct**         | `acp_harness_tests.rs`                   | Tests direct ACP JSON-RPC communication                                                                              |
+| **Native TUI**         | `native_tui_parity.rs`                   | Tests native TUI mode with PTY + session file watching                                                               |
+| **Matrix Parity**      | `matrix_harness_parity.rs`               | Verifies event parity across harness types                                                                           |
+| **Live E2E**           | `live_*.rs`                              | Full integration tests with real agents                                                                              |
+
+### Key Entry Points by Use Case
+
+**Testing workspace provisioning and isolation:**
+
+```bash
+just test-rust-single sandboxed_matrix_simple
+```
+
+**Testing sandbox security enforcement:**
+
+```bash
+just test-rust-single sandboxed_matrix_sandbox_properties
+```
+
+**Testing REST API full stack:**
+
+```bash
+just test-rust-single rest_task_harness_tests
+```
+
+**Testing native TUI mode (Claude Code, OpenCode):**
+
+```bash
+just test-rust-single native_tui_parity
+```
+
 ## Source File Organization
 
 ```
@@ -923,6 +980,11 @@ src/
 ├── # Matrix Testing
 ├── matrix_runner.rs           # Agent matrix runner
 ├── harness_matrix.rs          # Harness parity testing
+├── sandboxed_matrix_runner.rs # Multi-dimensional matrix (agents x modes x sandbox)
+│
+├── # Filesystem Verification
+├── fs_verification.rs         # FS isolation verification (seed, verify_write_isolation)
+├── test_filesystem_detection.rs # Detect available FS capabilities (ZFS, Btrfs, etc.)
 │
 ├── # Agent Support
 ├── agent_types.rs             # AgentType enum, capabilities, behaviors
@@ -956,21 +1018,34 @@ src/
     └── acp_client_handle.rs   # ACP client process management
 
 tests/
-├── # Matrix Tests
+├── # Sandboxed Matrix Tests (PRIMARY ENTRY POINTS for FS/sandbox testing)
+├── sandboxed_matrix_simple.rs           # Working copy modes verification
+├── sandboxed_matrix_fs_isolation.rs     # FS isolation property tests
+├── sandboxed_matrix_sandbox_properties.rs # Sandbox security tests
+│
+├── # Matrix Tests (agent compatibility)
 ├── matrix_simple.rs           # Basic prompt/response
 ├── matrix_tools.rs            # Tool invocation
 ├── matrix_multi_turn.rs       # Multi-turn conversations
 ├── matrix_thinking.rs         # Thinking blocks
 ├── matrix_advanced.rs         # Cancellation, modes, permissions
 ├── matrix_harness_parity.rs   # Event parity across harnesses
-├── matrix_native_tui.rs       # Native TUI mode testing (PTY + session files)
+├── matrix_native_tui.rs       # Native TUI mode testing
 │
 ├── # Harness Tests
 ├── acp_harness_tests.rs       # ACP client harness validation
 ├── local_task_harness_tests.rs
 ├── rest_task_harness_tests.rs
+├── native_tui_harness_tests.rs
+├── native_tui_parity.rs       # Native TUI event parity
 │
-├── # Live E2E Tests
+├── # REST API Tests
+├── rest_api_sandbox_matrix.rs  # REST API sandbox matrix
+├── rest_sandbox_properties.rs  # REST sandbox property verification
+├── rest_workspace_modes.rs     # REST workspace mode tests
+├── rest_task_tool_execution.rs # Tool execution via REST
+│
+├── # Live E2E Tests (require real agents)
 ├── live_simple.rs             # Basic integration
 ├── live_tools.rs              # Tool execution
 ├── live_multi_turn.rs         # Conversation continuity
