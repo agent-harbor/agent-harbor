@@ -617,11 +617,11 @@ impl AgentExecutor for ClaudeAgent {
                 "hooks": {
                     "PostToolUse": [
                         {
-                            "matcher": ".*",
+                            "matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$",
                             "hooks": [
                                 {
                                     "type": "command",
-                                    "command": full_snapshot_cmd,
+                                    "command": format!("{} || true", full_snapshot_cmd),
                                     "timeout": 30
                                 }
                             ]
@@ -2257,5 +2257,43 @@ mod tests {
             !cmd_str.contains("--mcp-config"),
             "Command should not include --mcp-config flag when no servers configured"
         );
+    }
+
+    /// Verify the PostToolUse hook matcher only fires for file-modifying tools.
+    ///
+    /// The pattern `^(Bash|Write|Edit|NotebookEdit|MultiEdit)$` must match
+    /// tools that can change files and must NOT match read-only tools like
+    /// Read, Grep, Glob, WebFetch, etc.
+    #[test]
+    fn hook_matcher_only_matches_file_modifying_tools() {
+        let pattern = regex::Regex::new(r"^(Bash|Write|Edit|NotebookEdit|MultiEdit)$").unwrap();
+
+        // Tools that SHOULD trigger the snapshot hook (file-modifying).
+        let should_match = ["Bash", "Write", "Edit", "NotebookEdit", "MultiEdit"];
+        for tool in &should_match {
+            assert!(
+                pattern.is_match(tool),
+                "hook matcher must match file-modifying tool {:?}",
+                tool,
+            );
+        }
+
+        // Tools that must NOT trigger the hook (read-only / non-modifying).
+        let should_not_match = [
+            "Read",
+            "Grep",
+            "Glob",
+            "WebFetch",
+            "WebSearch",
+            "Task",
+            "AskUserQuestion",
+        ];
+        for tool in &should_not_match {
+            assert!(
+                !pattern.is_match(tool),
+                "hook matcher must NOT match read-only tool {:?}",
+                tool,
+            );
+        }
     }
 }

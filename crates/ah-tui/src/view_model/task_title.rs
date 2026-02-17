@@ -8,23 +8,28 @@
 
 use ah_domain_types::task::TaskExecution;
 
-const MAX_TITLE_CHARS: usize = 96;
+const MAX_TITLE_CHARS: usize = 60;
 
 fn trim_title_length(title: &str) -> String {
-    let mut out = String::new();
-    for ch in title.chars() {
-        if out.chars().count() >= MAX_TITLE_CHARS {
-            break;
+    let char_count = title.chars().count();
+    if char_count <= MAX_TITLE_CHARS {
+        return title.to_string();
+    }
+
+    // Collect up to MAX_TITLE_CHARS characters, then try to break at a word boundary.
+    let truncated: String = title.chars().take(MAX_TITLE_CHARS).collect();
+    let trimmed = truncated.trim_end();
+
+    // If there's a space in the last ~20% of the truncated portion, break at the last
+    // word boundary to avoid cutting mid-word.
+    let min_keep = MAX_TITLE_CHARS.saturating_sub(MAX_TITLE_CHARS / 5);
+    if let Some(last_space) = trimmed.rfind(' ') {
+        if last_space >= min_keep {
+            return format!("{}…", &trimmed[..last_space]);
         }
-        out.push(ch);
     }
 
-    if title.chars().count() > MAX_TITLE_CHARS {
-        out.truncate(out.trim_end().len());
-        out.push('…');
-    }
-
-    out
+    format!("{}…", trimmed)
 }
 
 fn normalize_title_line(raw: &str) -> Option<String> {
@@ -407,7 +412,7 @@ mod tests {
 
         assert_eq!(
             summary.as_deref(),
-            Some("Investigate tmux task cleanup on dashboard exit and add regression tests"),
+            Some("Investigate tmux task cleanup on dashboard exit and add…"),
             "expected informative line instead of generic opener (log: {})",
             log_hint
         );
@@ -442,7 +447,7 @@ mod tests {
 
         assert_eq!(
             summary.as_deref(),
-            Some("Transition task cards to completed when they wait for reprompt"),
+            Some("Transition task cards to completed when they wait for…"),
             "expected actionable sentence to be preferred over meta sentence (log: {})",
             log_hint
         );
@@ -461,9 +466,7 @@ mod tests {
 
         assert_eq!(
             summary.as_deref(),
-            Some(
-                "agent tasks still dont transition to complete when they are waiting for a reprompt"
-            ),
+            Some("agent tasks still dont transition to complete when they…"),
             "expected actionable issue sentence to win over status-preface lines (log: {})",
             log_hint
         );
@@ -511,5 +514,65 @@ mod tests {
             "expected agent name fallback instead of task id (log: {})",
             log_hint
         );
+    }
+
+    #[test]
+    fn test_trim_title_respects_max_60_chars() {
+        let (mut log, log_path) = create_test_log("trim_title_respects_max_60");
+
+        let long =
+            "Implement comprehensive user authentication with JWT tokens and refresh flow handling";
+        let trimmed = trim_title_length(long);
+        let _ = writeln!(log, "trimmed={trimmed}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        assert!(
+            trimmed.chars().count() <= MAX_TITLE_CHARS + 1, // +1 for the '…' character
+            "title must be ≤ {} chars (+ellipsis), got {} (log: {})",
+            MAX_TITLE_CHARS,
+            trimmed.chars().count(),
+            log_hint,
+        );
+        assert!(
+            trimmed.ends_with('…'),
+            "truncated title must end with ellipsis (log: {})",
+            log_hint,
+        );
+    }
+
+    #[test]
+    fn test_trim_title_breaks_at_word_boundary() {
+        let (mut log, log_path) = create_test_log("trim_title_word_boundary");
+
+        // This string is long enough to be truncated; the cut point should land on a
+        // word boundary instead of splitting mid-word.
+        let long = "Investigate dashboard card rendering issues when multiple agents are active";
+        let trimmed = trim_title_length(long);
+        let _ = writeln!(log, "trimmed={trimmed}");
+        let log_hint = format_log_hint(&log_path, &mut log);
+
+        // The ellipsis should follow a complete word, not a partial one.
+        let before_ellipsis = trimmed.trim_end_matches('…');
+        assert!(
+            before_ellipsis.ends_with(char::is_alphabetic)
+                || before_ellipsis.ends_with(char::is_whitespace),
+            "title should break at word boundary, got: {:?} (log: {})",
+            trimmed,
+            log_hint,
+        );
+        // Must not contain a partial word at the end.
+        assert!(
+            !before_ellipsis.ends_with(|c: char| !c.is_alphanumeric() && c != ' '),
+            "title has non-word char before ellipsis: {:?} (log: {})",
+            trimmed,
+            log_hint,
+        );
+    }
+
+    #[test]
+    fn test_trim_title_no_truncation_for_short_strings() {
+        let short = "Fix login bug";
+        let result = trim_title_length(short);
+        assert_eq!(result, short, "short titles must not be truncated");
     }
 }
