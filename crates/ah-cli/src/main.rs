@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
             TuiArgs::get_headless_record_dependencies(
                 cli.repo.clone(),
                 cli.experimental_features.clone(),
+                config.repositories().cloned(),
                 config.tui().clone(),
             )
             .await
@@ -99,6 +100,7 @@ async fn main() -> Result<()> {
                 None,
                 cli.fs_snapshots.clone(),
                 cli.experimental_features.clone(),
+                config.repositories().cloned(),
                 config.tui().clone(),
             )
             .await

@@ -77,6 +77,61 @@ fn repository_modal_accepts_directory_path_input() {
 }
 
 #[test]
+fn repository_modal_accepts_bare_relative_directory_path_input() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_modal_accepts_bare_relative_directory_path_input");
+
+    let relative_dir = tempfile::Builder::new()
+        .prefix("repo-selector-relative-path-")
+        .tempdir_in(".")
+        .expect("tempdir in cwd");
+    let relative_name = relative_dir
+        .path()
+        .file_name()
+        .expect("directory name")
+        .to_string_lossy()
+        .to_string();
+    let expected_path = relative_dir
+        .path()
+        .canonicalize()
+        .expect("canonical path")
+        .to_string_lossy()
+        .to_string();
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    if let Some(card) = vm.draft_cards.get_mut(0) {
+        card.focus_element = CardFocusElement::RepositorySelector;
+    }
+
+    vm.open_modal(ModalState::RepositorySearch);
+    for ch in relative_name.chars() {
+        vm.handle_char_input(ch);
+    }
+
+    writeln!(log, "typed relative path: {}", relative_name).expect("write log");
+
+    let enter_event = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+    let handled =
+        vm.handle_keyboard_operation(KeyboardOperation::ActivateCurrentItem, &enter_event);
+    writeln!(log, "activate_current_item handled: {}", handled).expect("write log");
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    assert!(handled, "expected Enter to be handled (log: {})", log_hint);
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "expected modal to close after accepting relative path (log: {})",
+        log_hint
+    );
+    assert_eq!(
+        vm.draft_cards[0].repository, expected_path,
+        "expected selected repo to resolve to canonical path (log: {})",
+        log_hint
+    );
+}
+
+#[test]
 fn repository_modal_rejects_nonexistent_directory_path_input() {
     let (mut log, log_path) =
         common::create_test_log("repository_modal_rejects_nonexistent_path_input");
@@ -283,6 +338,62 @@ fn repository_modal_suggests_directories_for_typed_path_prefix() {
     assert!(
         !option_texts.iter().any(|text| text.ends_with("beta.txt")),
         "files must not be shown in directory suggestions (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn repository_modal_suggests_directories_for_bare_relative_prefix() {
+    let (mut log, log_path) =
+        common::create_test_log("repository_modal_bare_relative_prefix_suggest");
+
+    let relative_dir = tempfile::Builder::new()
+        .prefix("repo-selector-relative-suggest-")
+        .tempdir_in(".")
+        .expect("tempdir in cwd");
+    let relative_name = relative_dir
+        .path()
+        .file_name()
+        .expect("directory name")
+        .to_string_lossy()
+        .to_string();
+    let typed_prefix: String = relative_name
+        .chars()
+        .take(relative_name.chars().count().saturating_sub(1))
+        .collect();
+    assert!(!typed_prefix.is_empty(), "typed prefix should not be empty");
+
+    let mut vm = common::build_view_model_with_repos();
+    vm.focus_element = DashboardFocusState::DraftTask(0);
+    vm.open_modal(ModalState::RepositorySearch);
+    for ch in typed_prefix.chars() {
+        vm.handle_char_input(ch);
+    }
+
+    let modal = vm.active_modal.as_ref().expect("repository modal should remain open");
+    let option_texts = modal
+        .filtered_options
+        .iter()
+        .filter_map(|option| match option {
+            FilteredOption::Option { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    let expected_path = relative_dir
+        .path()
+        .canonicalize()
+        .expect("canonical path")
+        .to_string_lossy()
+        .to_string();
+
+    writeln!(log, "typed_prefix={typed_prefix}").expect("write log");
+    writeln!(log, "option_texts={option_texts:?}").expect("write log");
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        option_texts.contains(&expected_path.as_str()),
+        "expected canonical directory suggestion for bare relative prefix (log: {})",
         log_hint
     );
 }

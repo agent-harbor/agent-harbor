@@ -7,6 +7,7 @@
 //! configurations using Serde flattening. Configuration is loaded once at
 //! application startup and distributed to subsystems as typed objects.
 
+use ah_config_types::repositories::RepositoriesConfig;
 use ah_config_types::research::ResearchConfig;
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::task_config::TaskConfig;
@@ -33,6 +34,9 @@ pub struct Config {
 
     // Repository/project configuration
     pub repo: Option<RepoConfig>,
+
+    /// Multi-repository catalog/discovery configuration.
+    pub repositories: Option<RepositoriesConfig>,
 
     // Browser automation configuration
     #[serde(flatten)]
@@ -173,6 +177,11 @@ impl Config {
         self.repo.as_ref()
     }
 
+    /// Get multi-repository discovery configuration
+    pub fn repositories(&self) -> Option<&RepositoriesConfig> {
+        self.repositories.as_ref()
+    }
+
     /// Get browser automation configuration
     pub fn browser_automation(&self) -> &BrowserAutomationConfig {
         &self.browser_automation
@@ -301,6 +310,7 @@ mod tests {
                     task_runner: Some("just".to_string()),
                 }),
             }),
+            repositories: None,
             browser_automation: BrowserAutomationConfig {
                 enabled: Some(true),
                 profile: Some("work".to_string()),
@@ -350,6 +360,7 @@ mod tests {
             config.repo().unwrap().supported_agents.as_deref(),
             Some("all")
         );
+        assert!(config.repositories().is_none());
         assert_eq!(config.browser_automation().enabled, Some(true));
         assert_eq!(config.fs_snapshots().provider.as_deref(), Some("zfs"));
         assert_eq!(

@@ -3416,23 +3416,60 @@ impl ViewModel {
                     // Apply selected repository to the current draft card
                     // Track if we need to load branches for a new repo (determined inside card borrow)
                     let mut new_repo_for_branch_load: Option<String> = None;
+                    let normalized_selection =
+                        resolve_existing_directory_from_modal_input(&selected_option)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| selected_option.clone());
 
                     if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                         let mut repo_changed = false;
-                        let selected_repo = selected_option;
+                        let mut selected_repo_for_branch_lookup: Option<String> = None;
                         if let Some(card) = self.draft_cards.get_mut(idx) {
-                            if card.repository != selected_repo {
-                                card.repository = selected_repo.clone();
-                                repo_changed = true;
-                            }
+                            // Look up the repository info from our mapping
+                            // The mapping stores (path, id) for each display string
+                            // We use the path (not display name) because task manager requires a valid filesystem path
+                            let new_repo_path = if let Some((path, id)) =
+                                self.repository_display_to_info.get(&selected_option)
+                            {
+                                if card.repository != *path {
+                                    repo_changed = true;
+                                }
+                                card.repository = path.clone();
+                                card.repository_id = Some(id.clone());
+                                Some(path.clone())
+                            } else {
+                                // Fallback: typed/selected filesystem path (manual entry or
+                                // directory suggestion) that is not in the catalog mapping.
+                                if card.repository != normalized_selection {
+                                    repo_changed = true;
+                                }
+                                card.repository = normalized_selection.clone();
+                                card.repository_id = None;
+                                Some(normalized_selection.clone())
+                            };
+                            // Clear the missing flag since user just selected a valid repo
+                            card.repository_catalog_missing = false;
+
+                            // Reset branch to placeholder - branch loading will be triggered after
+                            // the card borrow is dropped to satisfy the borrow checker.
+                            card.branch = "-".to_string();
+                            card.branch_icon = crate::view_model::BranchIcon::default();
+                            card.branch_state = crate::view_model::BranchState::default();
+                            card.branch_ahead_behind = None;
+                            card.branch_missing = false;
+
                             card.focus_element = CardFocusElement::TaskDescription;
 
                             // Store the repo path for branch loading after we drop the card borrow
+                            selected_repo_for_branch_lookup = new_repo_path.clone();
                             new_repo_for_branch_load = new_repo_path;
                         }
                         if repo_changed {
                             self.mark_draft_dirty(idx);
-                            self.request_branches_for_repository(selected_repo);
+                            if let Some(repo_path) = selected_repo_for_branch_lookup {
+                                self.request_branches_for_repository(repo_path);
+                            }
                         }
                     }
 
@@ -11630,25 +11667,25 @@ fn build_branch_search_options(
 
 fn suggested_directories_for_input(input: &str) -> Vec<String> {
     let trimmed = input.trim();
-    if trimmed.is_empty() || !looks_like_path(trimmed) {
+    if trimmed.is_empty() {
         return Vec::new();
     }
 
     let expanded = expand_tilde(trimmed);
-    let (scan_root, prefix) =
-        if trimmed.ends_with('/') || trimmed.ends_with('\\') || expanded.is_dir() {
-            (expanded.clone(), String::new())
-        } else {
-            let Some(parent) = expanded.parent() else {
-                return Vec::new();
-            };
-            let prefix = expanded
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            (parent.to_path_buf(), prefix)
-        };
+    let Some((scan_root, prefix)) = split_path_scan_root_and_prefix(&expanded, trimmed) else {
+        return Vec::new();
+    };
+
+    // Support bare relative path prefixes (e.g. "repo", "proj") only when they
+    // actually match at least one child directory in the current parent path.
+    if !looks_like_path(trimmed)
+        && !expanded.is_dir()
+        && (prefix.is_empty()
+            || !scan_root.is_dir()
+            || !has_matching_child_directory(&scan_root, &prefix))
+    {
+        return Vec::new();
+    }
 
     if !scan_root.is_dir() {
         return Vec::new();
@@ -11656,7 +11693,7 @@ fn suggested_directories_for_input(input: &str) -> Vec<String> {
 
     let mut suggestions = Vec::new();
     if expanded.is_dir() {
-        suggestions.push(expanded.to_string_lossy().to_string());
+        suggestions.push(normalize_directory_path(&expanded));
     }
 
     let mut children = Vec::new();
@@ -11673,7 +11710,7 @@ fn suggested_directories_for_input(input: &str) -> Vec<String> {
                 continue;
             }
 
-            children.push(path.to_string_lossy().to_string());
+            children.push(normalize_directory_path(&path));
         }
     }
 
@@ -11693,11 +11730,9 @@ fn build_repository_search_options(
     let mut seen = std::collections::HashSet::new();
     let mut ordered = Vec::new();
 
-    if looks_like_path(query_trimmed) {
-        for directory in suggested_directories_for_input(query_trimmed) {
-            if seen.insert(directory.clone()) {
-                ordered.push(directory);
-            }
+    for directory in suggested_directories_for_input(query_trimmed) {
+        if seen.insert(directory.clone()) {
+            ordered.push(directory);
         }
     }
 
@@ -11817,19 +11852,61 @@ fn resolve_existing_directory_from_modal_input(input: &str) -> Result<Option<Str
         return Ok(None);
     }
 
-    if !looks_like_path(trimmed) {
-        return Ok(None);
-    }
-
     let expanded = expand_tilde(trimmed);
     if expanded.is_dir() {
-        return Ok(Some(expanded.to_string_lossy().to_string()));
+        return Ok(Some(normalize_directory_path(&expanded)));
+    }
+
+    if !looks_like_path(trimmed) {
+        return Ok(None);
     }
 
     Err(format!(
         "Directory does not exist: {}",
         expanded.to_string_lossy()
     ))
+}
+
+fn split_path_scan_root_and_prefix(
+    expanded: &std::path::Path,
+    raw_input: &str,
+) -> Option<(std::path::PathBuf, String)> {
+    if raw_input.ends_with('/') || raw_input.ends_with('\\') || expanded.is_dir() {
+        return Some((expanded.to_path_buf(), String::new()));
+    }
+
+    let parent = expanded.parent()?;
+    let scan_root = if parent.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        parent.to_path_buf()
+    };
+    let prefix = expanded
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    Some((scan_root, prefix))
+}
+
+fn has_matching_child_directory(scan_root: &std::path::Path, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+
+    std::fs::read_dir(scan_root).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.path().is_dir()
+                && entry.file_name().to_string_lossy().to_ascii_lowercase().starts_with(prefix)
+        })
+    })
+}
+
+fn normalize_directory_path(path: &std::path::Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_string()
 }
 
 fn looks_like_path(value: &str) -> bool {
