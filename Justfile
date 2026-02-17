@@ -1490,7 +1490,7 @@ generate-store-paths VERSION="latest" OUTPUT_DIR="apps/docs.agent-harbor.com/pub
 
     # Get store paths for each platform by evaluating the derivation
     # Input-addressed derivations have deterministic paths based on inputs
-    PLATFORMS=("x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin")
+    PLATFORMS=("x86_64-linux" "aarch64-darwin")
 
     # Build the JSON object using jq -n (null input) with a filter
     # This accumulates all platform paths into a single object
