@@ -58,6 +58,7 @@ jobs:
 
       - name: Build and push devshell to Cachix
         run: |
+          set -euo pipefail
           nix build .#devShells.${{ matrix.system }}.default -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
   # ============================================================================
@@ -92,6 +93,8 @@ jobs:
 
       - name: Build and push the main AH Nix package to Cachix
         run: |
+          set -euo pipefail
+
           # Get output path without building
           OUT_PATH=$(nix eval --raw .#packages.${{ matrix.system }}.default.outPath 2>/dev/null) || {
             echo "Failed to evaluate, falling back to build..."
