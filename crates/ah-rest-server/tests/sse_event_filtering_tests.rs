@@ -297,6 +297,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::UserInput(_) => "UserInput",
         SessionEvent::Plan(_) => "Plan",
         SessionEvent::TurnComplete(_) => "TurnComplete",
+        SessionEvent::Workspace(_) => "Workspace",
     }
 }
 

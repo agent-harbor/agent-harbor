@@ -505,6 +505,64 @@ Additional event types for agent activity:
 
 `diff` events are emitted automatically whenever the passthrough recorder detects a completed file write: Harbor takes a snapshot, computes the diff against the previous snapshot for the touched file, and streams the diff over SSE (and ACP). Clients can render these diffs immediately without re-fetching files. For very large files, Harbor may send truncated diffs along with a hint to fetch the full diff via `GET /api/v1/sessions/{id}/diff/{file}`.
 
+**Workspace Lifecycle Events:**
+
+```json
+{
+  "type": "workspace",
+  "status": "provisioning",
+  "workingCopyMode": "overlay",
+  "provider": "agentfs",
+  "ts": "2025-01-01T12:00:00Z"
+}
+```
+
+```json
+{
+  "type": "workspace",
+  "status": "ready",
+  "mountPath": "/tmp/ah-workspace-01HVZ6K9T1...",
+  "workingCopyMode": "overlay",
+  "provider": "agentfs",
+  "ts": "2025-01-01T12:00:05Z"
+}
+```
+
+```json
+{
+  "type": "workspace",
+  "status": "error",
+  "workingCopyMode": "overlay",
+  "provider": "agentfs",
+  "error": "AgentFS daemon not running",
+  "ts": "2025-01-01T12:00:05Z"
+}
+```
+
+**Design Rationale for Async Workspace Provisioning:**
+
+Workspace provisioning is performed asynchronously for several important reasons:
+
+1. **Time-Consuming Operations**: Workspace provisioning can involve time-consuming operations such as:
+   - Creating ZFS/Btrfs filesystem snapshots
+   - Setting up OverlayFS mounts via AgentFS daemon
+   - Cloning git worktrees
+   - Provisioning devcontainers
+
+2. **HTTP Timeout Constraints**: These operations may exceed typical HTTP infrastructure timeouts (e.g., load balancers, proxies, and client libraries often timeout after 30-60 seconds). Making the task creation endpoint wait for provisioning could cause spurious failures.
+
+3. **Progressive Status Updates**: By emitting workspace lifecycle events via SSE, clients receive real-time visibility into provisioning progress and can display appropriate UI feedback.
+
+**Client Integration Pattern:**
+
+Clients that need to wait for workspace provisioning to complete should:
+
+1. Subscribe to the session's SSE event stream (`GET /api/v1/sessions/{id}/events`)
+2. Wait for a `workspace` event with `status: "ready"` before performing workspace-dependent operations
+3. Handle `status: "error"` events gracefully with appropriate error messages
+
+The `mountPath` field in the `ready` event provides the actual filesystem path where the isolated workspace is mounted, which may differ from the source repository path depending on the `workingCopyMode` used.
+
 **Large diff truncation rules**
 
 - A diff is considered “large” when either payload exceeds **64 KiB** or contains more than **2,000 lines**. This keeps SSE payloads efficient while still surfacing actionable information.
@@ -1999,6 +2057,7 @@ SSE event taxonomy for sessions:
 ```json
 { "type": "status",  "status": "provisioning", "ts": "..." }
 { "type": "log",     "level": "info", "message": "Running tests...", "ts": "..." }
+{ "type": "workspace", "status": "provisioning|ready|error", "mountPath": "...", "workingCopyMode": "overlay|snapshot|git_worktree|in_place", "provider": "agentfs|zfs|btrfs|git", "error": "...", "ts": "..." }
 { "type": "moment",  "snapshotId": "snap-01H...", "note": "post-fence", "ts": "..." }
 { "type": "delivery", "mode": "pr", "url": "https://github.com/.../pull/123", "ts": "..." }
 { "type": "fenceStarted",  "snapshotId": "snap-01H...", "ts": "..." }

@@ -11,6 +11,7 @@ use ah_domain_types::{TaskExecution, TaskInfo, TaskState};
 
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
+use std::path::PathBuf;
 use std::pin::Pin;
 use tokio::sync::broadcast;
 
@@ -308,6 +309,60 @@ where
                 output_tokens: event.output_tokens,
                 ts: datetime_ts,
             },
+            ah_rest_api_contract::SessionEvent::Workspace(event) => {
+                // Convert workspace events based on status
+                match event.status {
+                    ah_rest_api_contract::types::WorkspaceStatus::Ready => {
+                        let working_dir = event
+                            .mount_path
+                            .as_ref()
+                            .map(|b| PathBuf::from(String::from_utf8_lossy(b).to_string()))
+                            .unwrap_or_default();
+                        let working_copy = event
+                            .working_copy_mode
+                            .as_ref()
+                            .map(|b| String::from_utf8_lossy(b).to_string())
+                            .unwrap_or_default();
+                        let provider = event
+                            .provider
+                            .as_ref()
+                            .map(|b| String::from_utf8_lossy(b).to_string())
+                            .unwrap_or_default();
+                        SessionEvent::WorkspacePrepared {
+                            working_dir,
+                            working_copy,
+                            provider,
+                            ts: datetime_ts,
+                        }
+                    }
+                    ah_rest_api_contract::types::WorkspaceStatus::Provisioning => {
+                        let mode = event
+                            .working_copy_mode
+                            .as_ref()
+                            .map(|b| String::from_utf8_lossy(b).to_string())
+                            .unwrap_or_else(|| "unknown".to_string());
+                        SessionEvent::Log {
+                            level: LogLevel::Info,
+                            message: format!("Workspace provisioning started (mode: {})", mode),
+                            tool_execution_id: None,
+                            ts: datetime_ts,
+                        }
+                    }
+                    ah_rest_api_contract::types::WorkspaceStatus::Error => {
+                        let error_msg = event
+                            .error
+                            .as_ref()
+                            .map(|b| String::from_utf8_lossy(b).to_string())
+                            .unwrap_or_else(|| "Unknown error".to_string());
+                        SessionEvent::Log {
+                            level: LogLevel::Error,
+                            message: format!("Workspace provisioning failed: {}", error_msg),
+                            tool_execution_id: None,
+                            ts: datetime_ts,
+                        }
+                    }
+                }
+            }
         }
     }
 }

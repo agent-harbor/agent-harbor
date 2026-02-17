@@ -1171,6 +1171,30 @@ impl SessionStore for AcpBridgeSessionStore {
                             "Spawning ACP agent for session"
                         );
 
+                        // Emit workspace provisioning event if workspace config is present
+                        // and mode is not in_place (which doesn't require async provisioning)
+                        let needs_provisioning = workspace_config
+                            .as_ref()
+                            .is_some_and(|cfg| cfg.working_copy_mode != "in_place");
+                        if needs_provisioning {
+                            let mode = workspace_config
+                                .as_ref()
+                                .map(|c| c.working_copy_mode.as_str())
+                                .unwrap_or("unknown");
+                            let _ = self
+                                .inner
+                                .store
+                                .add_session_event(
+                                    session_id,
+                                    SessionEvent::workspace_provisioning(
+                                        mode,
+                                        None,
+                                        current_timestamp(),
+                                    ),
+                                )
+                                .await;
+                        }
+
                         // Spawn the agent with workspace provisioning if configured
                         match self
                             .spawn_agent_for_session(
@@ -1196,6 +1220,31 @@ impl SessionStore for AcpBridgeSessionStore {
                                         "Updated session workspace path"
                                     );
                                 }
+
+                                // Emit workspace ready event
+                                let mode = workspace_config
+                                    .as_ref()
+                                    .map(|c| c.working_copy_mode.as_str())
+                                    .unwrap_or("in_place");
+                                let provider = match mode {
+                                    "overlay" => "agentfs",
+                                    "snapshot" => "zfs", // or btrfs, but we don't know here
+                                    "git_worktree" => "git",
+                                    _ => "none",
+                                };
+                                let _ = self
+                                    .inner
+                                    .store
+                                    .add_session_event(
+                                        session_id,
+                                        SessionEvent::workspace_ready(
+                                            &workspace_path.to_string_lossy(),
+                                            mode,
+                                            provider,
+                                            current_timestamp(),
+                                        ),
+                                    )
+                                    .await;
                             }
                             Err(e) => {
                                 tracing::error!(
@@ -1203,6 +1252,28 @@ impl SessionStore for AcpBridgeSessionStore {
                                     error = %e,
                                     "Failed to spawn ACP agent for session"
                                 );
+
+                                // Emit workspace error event if workspace provisioning was attempted
+                                if needs_provisioning {
+                                    let mode = workspace_config
+                                        .as_ref()
+                                        .map(|c| c.working_copy_mode.as_str())
+                                        .unwrap_or("unknown");
+                                    let _ = self
+                                        .inner
+                                        .store
+                                        .add_session_event(
+                                            session_id,
+                                            SessionEvent::workspace_error(
+                                                mode,
+                                                None,
+                                                &e.to_string(),
+                                                current_timestamp(),
+                                            ),
+                                        )
+                                        .await;
+                                }
+
                                 // Update session status to failed
                                 let _ = self
                                     .inner

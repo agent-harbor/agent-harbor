@@ -562,10 +562,22 @@ impl RestTaskHarness {
         let session_id = response.session_ids[0].clone();
         info!("Task created successfully with session ID: {}", session_id);
 
-        // Query the session to get the provisioned workspace path
-        // The server updates workspace.mount_path after provisioning
+        // Query the session to get the provisioned workspace path.
+        // The server provisions the workspace synchronously during create_task,
+        // so by the time the REST call returns, the session should have the
+        // updated mount_path.
+        //
+        // For async provisioning modes (overlay, snapshot, git_worktree), the
+        // workspace events are emitted during task creation but may not be
+        // received by broadcast since we subscribe after the events are sent.
+        // Instead, we query the session directly which has the definitive state.
         if let Ok(session) = rest_client.get_session(&session_id).await {
             let mount_path = &session.workspace.mount_path;
+            info!(
+                "Session workspace mount_path: '{}' (mode: {:?})",
+                mount_path, self.working_copy_mode
+            );
+
             if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
                 let provisioned_path = PathBuf::from(mount_path);
                 if provisioned_path.exists() {
@@ -575,12 +587,19 @@ impl RestTaskHarness {
                     );
                     self.worktree_path = Some(provisioned_path);
                 } else {
-                    debug!(
-                        "Workspace path {} does not exist yet, using working_dir",
+                    warn!(
+                        "Workspace path {} does not exist, using working_dir",
                         mount_path
                     );
                 }
+            } else {
+                debug!(
+                    "No provisioned workspace path, using working_dir: {}",
+                    self.working_dir.display()
+                );
             }
+        } else {
+            warn!("Failed to query session {}, using working_dir", session_id);
         }
 
         self.session_id = Some(session_id);

@@ -76,6 +76,15 @@ pub fn session_event_to_notification(
                 stop_reason, evt.input_tokens, evt.output_tokens
             ))
         }
+        ApiSessionEvent::Workspace(evt) => {
+            let status = match evt.status {
+                ah_rest_api_contract::types::WorkspaceStatus::Provisioning => "provisioning",
+                ah_rest_api_contract::types::WorkspaceStatus::Ready => "ready",
+                ah_rest_api_contract::types::WorkspaceStatus::Error => "error",
+            };
+            let path = evt.mount_path.as_ref().map(|p| bytes_to_string(p)).unwrap_or_default();
+            agent_chunk(&format!("WORKSPACE: {} ({})", status, path))
+        }
     };
 
     SessionNotification {
@@ -840,6 +849,22 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "outputTokens": evt.output_tokens,
             "timestamp": evt.timestamp,
         }),
+        ApiSessionEvent::Workspace(evt) => {
+            let status = match evt.status {
+                ah_rest_api_contract::types::WorkspaceStatus::Provisioning => "provisioning",
+                ah_rest_api_contract::types::WorkspaceStatus::Ready => "ready",
+                ah_rest_api_contract::types::WorkspaceStatus::Error => "error",
+            };
+            json!({
+                "type": "workspace",
+                "status": status,
+                "mountPath": evt.mount_path.as_ref().map(|p| bytes_to_string(p)),
+                "workingCopyMode": evt.working_copy_mode.as_ref().map(|m| bytes_to_string(m)),
+                "provider": evt.provider.as_ref().map(|p| bytes_to_string(p)),
+                "error": evt.error.as_ref().map(|e| bytes_to_string(e)),
+                "timestamp": evt.timestamp,
+            })
+        }
     }
 }
 

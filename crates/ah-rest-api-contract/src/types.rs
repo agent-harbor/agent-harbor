@@ -995,6 +995,58 @@ pub struct SessionTurnCompleteEvent {
     pub timestamp: u64,
 }
 
+/// Workspace lifecycle status
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[ssz(enum_behaviour = "tag")]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStatus {
+    /// Workspace provisioning has started
+    Provisioning,
+    /// Workspace is ready for use
+    Ready,
+    /// Workspace provisioning failed
+    Error,
+}
+
+/// Workspace lifecycle event
+///
+/// Emitted during workspace provisioning to track the state of isolated workspaces
+/// (overlay, snapshot, git_worktree modes). Clients should wait for `WorkspaceStatus::Ready`
+/// before assuming the workspace is available at the specified mount path.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionWorkspaceEvent {
+    /// Current workspace status
+    pub status: WorkspaceStatus,
+    /// Mount path where the workspace is available (set when status is Ready)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<Vec<u8>>,
+    /// Working copy mode used (e.g., "overlay", "git_worktree", "snapshot", "in_place")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_copy_mode: Option<Vec<u8>>,
+    /// Snapshot provider used (e.g., "agentfs", "zfs", "btrfs", "git")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Vec<u8>>,
+    /// Error message (set when status is Error)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Vec<u8>>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
 /// Diff event emitted after automatic snapshotting
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -1065,6 +1117,8 @@ pub enum SessionEvent {
     Plan(SessionPlanEvent),
     /// LLM turn completion event with stop reason and token usage
     TurnComplete(SessionTurnCompleteEvent),
+    /// Workspace lifecycle event (provisioning, ready, error)
+    Workspace(SessionWorkspaceEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -1097,6 +1151,7 @@ impl SessionEvent {
             SessionEvent::UserInput(event) => event.timestamp,
             SessionEvent::Plan(event) => event.timestamp,
             SessionEvent::TurnComplete(event) => event.timestamp,
+            SessionEvent::Workspace(event) => event.timestamp,
         }
     }
 
@@ -1305,6 +1360,66 @@ impl SessionEvent {
             stop_reason: stop_reason.as_bytes().to_vec(),
             input_tokens,
             output_tokens,
+            timestamp,
+        })
+    }
+
+    /// Create a workspace provisioning event.
+    ///
+    /// Emitted when workspace provisioning begins for async working copy modes
+    /// (overlay, snapshot, git_worktree).
+    pub fn workspace_provisioning(
+        working_copy_mode: &str,
+        provider: Option<&str>,
+        timestamp: u64,
+    ) -> Self {
+        Self::Workspace(SessionWorkspaceEvent {
+            status: WorkspaceStatus::Provisioning,
+            mount_path: None,
+            working_copy_mode: Some(working_copy_mode.as_bytes().to_vec()),
+            provider: provider.map(|s| s.as_bytes().to_vec()),
+            error: None,
+            timestamp,
+        })
+    }
+
+    /// Create a workspace ready event.
+    ///
+    /// Emitted when workspace provisioning completes successfully.
+    /// The mount_path field contains the actual filesystem path where the
+    /// isolated workspace is mounted.
+    pub fn workspace_ready(
+        mount_path: &str,
+        working_copy_mode: &str,
+        provider: &str,
+        timestamp: u64,
+    ) -> Self {
+        Self::Workspace(SessionWorkspaceEvent {
+            status: WorkspaceStatus::Ready,
+            mount_path: Some(mount_path.as_bytes().to_vec()),
+            working_copy_mode: Some(working_copy_mode.as_bytes().to_vec()),
+            provider: Some(provider.as_bytes().to_vec()),
+            error: None,
+            timestamp,
+        })
+    }
+
+    /// Create a workspace error event.
+    ///
+    /// Emitted when workspace provisioning fails. The error field contains
+    /// a description of what went wrong.
+    pub fn workspace_error(
+        working_copy_mode: &str,
+        provider: Option<&str>,
+        error: &str,
+        timestamp: u64,
+    ) -> Self {
+        Self::Workspace(SessionWorkspaceEvent {
+            status: WorkspaceStatus::Error,
+            mount_path: None,
+            working_copy_mode: Some(working_copy_mode.as_bytes().to_vec()),
+            provider: provider.map(|s| s.as_bytes().to_vec()),
+            error: Some(error.as_bytes().to_vec()),
             timestamp,
         })
     }
