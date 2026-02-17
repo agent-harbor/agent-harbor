@@ -50,6 +50,21 @@ pub fn get_default_mount_point() -> String {
     ah_domain_types::get_default_mount_point().to_string_lossy().to_string()
 }
 
+/// Get the platform-specific default FUSE runtime directory.
+///
+/// This is a convenience function that delegates to `DaemonPaths::default().fuse_runtime_dir()`.
+///
+/// The FUSE runtime directory stores daemon state files (config, logs, pid, status)
+/// and must be separate from the FUSE mount point to avoid being shadowed.
+///
+/// In production mode, returns a well-known system path shared across all workspaces.
+/// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
+///
+/// The path can be overridden via the `AGENTFS_FUSE_RUNTIME_DIR` environment variable.
+pub fn get_default_fuse_runtime_dir() -> String {
+    ah_domain_types::get_default_fuse_runtime_dir().to_string_lossy().to_string()
+}
+
 /// Client for communicating with the filesystem snapshots daemon.
 #[derive(Clone, Debug)]
 pub struct DaemonClient {

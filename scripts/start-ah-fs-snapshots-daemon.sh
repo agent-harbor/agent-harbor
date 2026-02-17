@@ -63,10 +63,22 @@ else
   SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
 fi
 
+# Worktree-isolated FUSE runtime directory: compute BEFORE running sudo.
+# The FUSE runtime directory stores daemon state (config, logs, pid, status)
+# and must be worktree-specific to prevent conflicts between parallel dev worktrees.
+if [ -n "${AGENTFS_FUSE_RUNTIME_DIR:-}" ]; then
+  FUSE_RUNTIME_DIR="$AGENTFS_FUSE_RUNTIME_DIR"
+else
+  FUSE_RUNTIME_DIR="$("$CLI_BIN" print-fuse-runtime-dir)"
+fi
+
 # Ensure socket directory exists and is private
 SOCKET_DIR="$(dirname "$SOCKET_PATH")"
 mkdir -p "$SOCKET_DIR"
 chmod 700 "$SOCKET_DIR" || true
+
+# Ensure FUSE runtime directory exists
+mkdir -p "$FUSE_RUNTIME_DIR"
 
 # Check if daemon is already running
 if "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
@@ -82,6 +94,7 @@ fi
 
 echo "Launching AH filesystem snapshots daemon with sudo (debug logging to file)..."
 echo "Socket: $SOCKET_PATH"
+echo "FUSE runtime: $FUSE_RUNTIME_DIR"
 echo "Stop it with: just stop-ah-fs-snapshots-daemon"
 echo "Logs: $LOG_DIR/ah-fs-snapshots-daemon.log (platform-default if dir missing)"
 
@@ -89,6 +102,7 @@ sudo -b \
   AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
   AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
   AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+  AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
   "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
   >/dev/null 2>&1
 

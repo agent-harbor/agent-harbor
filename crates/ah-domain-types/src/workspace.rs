@@ -203,6 +203,29 @@ impl DaemonPaths {
             self.mount_base.join(&self.mount_prefix)
         }
     }
+
+    /// Get the FUSE runtime directory path, applying worktree isolation if in dev mode.
+    ///
+    /// The FUSE runtime directory stores daemon state files (config, logs, pid, status)
+    /// and must be separate from the FUSE mount point to avoid being shadowed.
+    ///
+    /// The path can be overridden via `AGENTFS_FUSE_RUNTIME_DIR` env var.
+    pub fn fuse_runtime_dir(&self) -> PathBuf {
+        // Check for explicit override first
+        if let Ok(runtime_dir) = std::env::var("AGENTFS_FUSE_RUNTIME_DIR") {
+            return PathBuf::from(runtime_dir);
+        }
+
+        // Put the runtime directory inside the socket base directory, which is already
+        // worktree-isolated. This keeps all daemon files together.
+        let base = if let Some(suffix) = get_worktree_suffix() {
+            self.socket_base.join(suffix)
+        } else {
+            self.socket_base.clone()
+        };
+
+        base.join("fuse-runtime")
+    }
 }
 
 /// Get the default daemon socket path for the current platform and mode.
@@ -217,6 +240,13 @@ pub fn get_default_socket_path() -> PathBuf {
 /// This is a convenience function that uses `DaemonPaths::default().mount_point()`.
 pub fn get_default_mount_point() -> PathBuf {
     DaemonPaths::default().mount_point()
+}
+
+/// Get the default FUSE runtime directory for the current platform and mode.
+///
+/// This is a convenience function that uses `DaemonPaths::default().fuse_runtime_dir()`.
+pub fn get_default_fuse_runtime_dir() -> PathBuf {
+    DaemonPaths::default().fuse_runtime_dir()
 }
 
 #[cfg(test)]
