@@ -688,6 +688,32 @@ This would test:
 - Recording file format (.ahr) generation
 - PTY wrapper integration with real agents
 
+**Useful Assertions:**
+
+The most valuable assertions would verify consistency across multiple event sources
+at each snapshot boundary:
+
+| Source                   | What to Verify                                          |
+| ------------------------ | ------------------------------------------------------- |
+| Scenario events          | Expected LLM requests/responses from scenario file      |
+| AHR recording            | Captured PTY output, timing, and snapshot markers       |
+| Agent session files      | Agent-specific JSONL entries at snapshot time           |
+| Snapshot indicator lines | Line numbers where `ah agent record` inserts indicators |
+
+**Consistency Checks:**
+
+1. **Event Parity**: Events from scenario file should match events captured in both
+   the AHR recording and the agent's session files at each snapshot
+
+2. **Snapshot Line Verification**: The lines where snapshot indicators appear in the
+   AHR recording should match expected positions based on scenario structure
+
+3. **Temporal Ordering**: Events across all sources should have consistent ordering
+   relative to snapshot boundaries
+
+4. **Content Matching**: Tool calls, responses, and thinking blocks should have
+   matching content across scenario expectations, AHR capture, and session files
+
 ## Matrix Testing Infrastructure
 
 ### Agent Matrix (`matrix_runner.rs`)
