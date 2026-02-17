@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/dashboard_view_render.rs
+assertion_line: 716
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗
@@ -8,7 +9,7 @@ expression: snapshot
 ║│test-repo • main                                         │  │test-repo • main                                         │║
 ║│● Running • 00:00                Info Logs Open Interrupt│  │● Running • 00:00                Info Logs Open Interrupt│║
 ║│GPT-5                                                    │  │GPT-5                                                    │║
-║│⏱ —  ↑0 ↓0                                               │  │⏱ —  ↑0 ↓0                                               │║
+║│⏱ —  ↓0                                                  │  │⏱ —  ↓0                                                  │║
 ║└────────────────────────╭┤ Select Branch — agent-harbor ├────────────────────────────────────╮────────────────────────┘║
 ║                         │                                                                    │                         ║
 ║                         │ Type to search branches...                                 + New   │                         ║

@@ -1255,10 +1255,8 @@ fn render_compact_task_card(
                             .elapsed(now)
                             .map(format_elapsed)
                             .unwrap_or_else(|| "—".to_string());
-                        let in_tokens = format_tokens(card.estimated_input_tokens);
                         let out_tokens = format_tokens(card.estimated_output_tokens);
-                        let metrics_line =
-                            format!("⏱ {}  ↑{} ↓{}", elapsed_str, in_tokens, out_tokens);
+                        let metrics_line = format!("⏱ {}  ↓{}", elapsed_str, out_tokens);
                         lines.push((
                             metrics_line,
                             Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
@@ -1278,9 +1276,8 @@ fn render_compact_task_card(
                     let now = chrono::Utc::now();
                     let elapsed_str =
                         card.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
-                    let in_tokens = format_tokens(card.estimated_input_tokens);
                     let out_tokens = format_tokens(card.estimated_output_tokens);
-                    let metrics_line = format!("⏱ {}  ↑{} ↓{}", elapsed_str, in_tokens, out_tokens);
+                    let metrics_line = format!("⏱ {}  ↓{}", elapsed_str, out_tokens);
                     lines.push((
                         metrics_line,
                         Style::default().fg(theme.muted).add_modifier(Modifier::DIM),
@@ -1425,17 +1422,13 @@ fn render_arena_side(
     let show_metrics_inline = inner.height <= 1;
     let left_text = if show_metrics_inline {
         // Compact metrics inline when the arena side pane is too short for a
-        // separate metrics row. Shows "AgentName | 1m23s 0in 123out" instead
+        // separate metrics row. Shows "AgentName | 1m23s 123out" instead
         // of the last log line, because token counts are more informative than
         // a truncated output snippet.
         let now = chrono::Utc::now();
         let elapsed_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
-        let in_tokens = format_tokens(side.estimated_input_tokens);
         let out_tokens = format_tokens(side.estimated_output_tokens);
-        format!(
-            "{} | {} {}in {}out",
-            agent_label, elapsed_str, in_tokens, out_tokens
-        )
+        format!("{} | {} {}out", agent_label, elapsed_str, out_tokens)
     } else {
         agent_label
     };
@@ -1484,9 +1477,8 @@ fn render_arena_side(
         let metrics_y = inner.y.saturating_add(1);
         let now = chrono::Utc::now();
         let elapsed_str = side.elapsed(now).map(format_elapsed).unwrap_or_else(|| "—".to_string());
-        let in_tokens = format_tokens(side.estimated_input_tokens);
         let out_tokens = format_tokens(side.estimated_output_tokens);
-        let metrics_text = format!("{} | {}in {}out", elapsed_str, in_tokens, out_tokens);
+        let metrics_text = format!("{} | {}out", elapsed_str, out_tokens);
 
         let metrics_row = Rect {
             x: inner.x,
