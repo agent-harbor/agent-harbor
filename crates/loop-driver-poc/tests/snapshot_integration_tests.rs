@@ -532,6 +532,11 @@ async fn test_snapshot_rate_limiting() {
 /// - Only Git provider is available (which doesn't support full restore)
 /// - Snapshot manager cannot be created
 /// - Snapshot creation fails
+///
+/// Note: This is an E2E test that depends on host filesystem setup (ZFS/Btrfs) and the ability to
+/// create/restore snapshots. Keep it ignored by default so `just test-rust` is runnable on typical
+/// dev machines without special privileges/configuration.
+#[ignore]
 #[tokio::test]
 async fn e2e_snapshot_restore_after_failure() {
     // This test needs a proper CoW filesystem (ZFS/Btrfs/AgentFS)

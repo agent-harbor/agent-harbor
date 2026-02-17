@@ -97,23 +97,20 @@ pub fn provider_for(path: &Path) -> Result<Box<dyn FsSnapshotProvider>> {
     best_provider.ok_or_else(|| Error::provider("No suitable provider found"))
 }
 
-/// Return a specific provider kind for a given path.
+/// Return a provider for an explicit kind.
 ///
-/// This differs from [`provider_for`] by honoring the requested provider kind
-/// even when a "better" provider (higher capability score) is available.
+/// This is useful when a higher layer has already selected a provider (e.g. session/workspace
+/// provisioning) and wants stable behavior regardless of the host filesystem.
 pub fn provider_for_kind(
-    path: &Path,
     kind: SnapshotProviderKind,
+    path: &Path,
 ) -> Result<Box<dyn FsSnapshotProvider>> {
-    // Validate the path first
+    // Validate the path first so explicit kinds can't be used to target system directories.
     validate_destination_path(path)?;
 
-    if matches!(kind, SnapshotProviderKind::Auto) {
-        return provider_for(path);
-    }
-
     let provider: Box<dyn FsSnapshotProvider> = match kind {
-        SnapshotProviderKind::Auto => unreachable!("handled above"),
+        SnapshotProviderKind::Auto => return provider_for(path),
+        SnapshotProviderKind::Disable => return Err(Error::provider("Snapshot provider disabled")),
         SnapshotProviderKind::Zfs => {
             #[cfg(feature = "zfs")]
             {
@@ -121,7 +118,9 @@ pub fn provider_for_kind(
             }
             #[cfg(not(feature = "zfs"))]
             {
-                return Err(Error::provider("ZFS provider is not enabled in this build"));
+                return Err(Error::provider(
+                    "ZFS provider not compiled; enable the `zfs` feature",
+                ));
             }
         }
         SnapshotProviderKind::Btrfs => {
@@ -132,7 +131,7 @@ pub fn provider_for_kind(
             #[cfg(not(feature = "btrfs"))]
             {
                 return Err(Error::provider(
-                    "Btrfs provider is not enabled in this build",
+                    "Btrfs provider not compiled; enable the `btrfs` feature",
                 ));
             }
         }
@@ -144,7 +143,7 @@ pub fn provider_for_kind(
             #[cfg(not(feature = "agentfs"))]
             {
                 return Err(Error::provider(
-                    "AgentFS provider is not enabled in this build",
+                    "AgentFS provider not compiled; enable the `agentfs` feature",
                 ));
             }
         }
@@ -155,11 +154,10 @@ pub fn provider_for_kind(
             }
             #[cfg(not(feature = "git"))]
             {
-                return Err(Error::provider("Git provider is not enabled in this build"));
+                return Err(Error::provider(
+                    "Git provider not compiled; enable the `git` feature",
+                ));
             }
-        }
-        SnapshotProviderKind::Disable => {
-            return Err(Error::provider("Snapshots are disabled"));
         }
     };
 

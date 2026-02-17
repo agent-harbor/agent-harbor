@@ -84,18 +84,19 @@ pub async fn create_snapshot(
         _ => None,
     };
 
-    let label = build_label(session, event);
-    let mut request = SnapshotRequest::from_workspace(&session.workspace.mount_path);
-    request.label = Some(label.clone());
-    request.provider = parse_snapshot_provider(&session.workspace.snapshot_provider);
-
-    if matches!(request.provider, SnapshotProviderKind::Disable) {
+    let provider_kind = parse_snapshot_provider_kind(&session.workspace.snapshot_provider);
+    if matches!(provider_kind, SnapshotProviderKind::Disable) {
         debug!(
             session_id = %session.id,
             "Skipping auto snapshot because workspace snapshot provider is disabled"
         );
         return Ok(None);
     }
+
+    let label = build_label(session, event);
+    let mut request = SnapshotRequest::from_workspace(&session.workspace.mount_path);
+    request.provider_kind = Some(provider_kind);
+    request.label = Some(label.clone());
 
     let result = take_snapshot(request).await?;
     let snapshot = result.snapshot.clone();
@@ -146,6 +147,24 @@ fn build_label(session: &Session, event: &SessionEvent) -> String {
     }
 }
 
+fn parse_snapshot_provider_kind(raw: &str) -> SnapshotProviderKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => SnapshotProviderKind::Auto,
+        "zfs" => SnapshotProviderKind::Zfs,
+        "btrfs" => SnapshotProviderKind::Btrfs,
+        "agentfs" | "agent-fs" => SnapshotProviderKind::AgentFs,
+        "git" => SnapshotProviderKind::Git,
+        "disable" | "disabled" | "none" => SnapshotProviderKind::Disable,
+        other => {
+            tracing::warn!(
+                snapshot_provider = other,
+                "Unknown snapshot provider; falling back to auto"
+            );
+            SnapshotProviderKind::Auto
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct DiffPlan {
     path: PathBuf,
@@ -170,7 +189,7 @@ async fn build_diff_plan(
     let abs_path = workspace.join(&rel_path);
 
     let mut old_text: Option<String> = None;
-    if let Ok(provider) = provider_for_kind(workspace, previous_snapshot.provider.clone()) {
+    if let Ok(provider) = provider_for_kind(previous_snapshot.provider.clone(), workspace) {
         match provider.mount_readonly(previous_snapshot) {
             Ok(mount) => {
                 let candidate = mount.join(&rel_path);
@@ -180,6 +199,11 @@ async fn build_diff_plan(
                 debug!(error = %err, snapshot_id = %previous_snapshot.id, "Failed to mount previous snapshot for diff");
             }
         }
+    } else {
+        debug!(
+            snapshot_provider = ?previous_snapshot.provider,
+            "Failed to instantiate snapshot provider for diff"
+        );
     }
 
     let new_text = read_file_lossy(&abs_path);
@@ -205,18 +229,6 @@ async fn build_diff_plan(
         new_text_tail: diff_parts.new_tail,
         truncated: diff_parts.truncated,
     })
-}
-
-fn parse_snapshot_provider(value: &str) -> SnapshotProviderKind {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" => SnapshotProviderKind::Auto,
-        "zfs" => SnapshotProviderKind::Zfs,
-        "btrfs" => SnapshotProviderKind::Btrfs,
-        "agentfs" | "agent_fs" | "agent-fs" => SnapshotProviderKind::AgentFs,
-        "git" => SnapshotProviderKind::Git,
-        "disable" | "none" => SnapshotProviderKind::Disable,
-        _ => SnapshotProviderKind::Auto,
-    }
 }
 
 #[derive(Default)]

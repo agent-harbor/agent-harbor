@@ -29,6 +29,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # Binaries
 AH_BINARY="${AH_BINARY:-$REPO_ROOT/target/debug/ah}"
 DAEMONCTL_BIN="${DAEMONCTL_BIN:-$REPO_ROOT/target/debug/ah-fs-snapshots-daemonctl}"
+if [ ! -x "$DAEMONCTL_BIN" ] && [ -x "$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl" ]; then
+  DAEMONCTL_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
+fi
 LOG_DIR="${LOG_DIR:-$REPO_ROOT/logs/agentfs-sandbox-$(date +%Y%m%d-%H%M%S)}"
 
 # Configuration - worktree-isolated mount point (must match daemon startup)
@@ -36,6 +39,8 @@ LOG_DIR="${LOG_DIR:-$REPO_ROOT/logs/agentfs-sandbox-$(date +%Y%m%d-%H%M%S)}"
 # paths to avoid conflicts when multiple worktrees have their own daemon instances.
 if [ -n "${AGENTFS_MOUNT:-}" ]; then
   : # Use explicit override
+elif [ -n "${AGENTFS_FUSE_MOUNT_POINT:-}" ]; then
+  AGENTFS_MOUNT="$AGENTFS_FUSE_MOUNT_POINT"
 elif [ -x "$DAEMONCTL_BIN" ] && AGENTFS_MOUNT="$("$DAEMONCTL_BIN" print-mount-point 2>/dev/null)"; then
   : # Successfully obtained worktree-isolated mount point from daemonctl
 elif [ -n "${XDG_RUNTIME_DIR:-}" ]; then
@@ -53,6 +58,8 @@ AGENTFS_SOCKET_LIVE=0
 # Use daemonctl to compute the worktree-isolated socket path when available.
 if [ -n "${AGENTFS_SOCKET:-}" ]; then
   : # explicit override
+elif [ -n "${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}" ]; then
+  AGENTFS_SOCKET="$AH_FS_SNAPSHOTS_DAEMON_SOCKET"
 elif [ -n "${AGENTFS_FUSE_SOCKET_PATH:-}" ]; then
   AGENTFS_SOCKET="$AGENTFS_FUSE_SOCKET_PATH"
 elif [ -n "${AGENTFS_INTERPOSE_SOCKET:-}" ]; then
@@ -208,6 +215,75 @@ PY
   return $rc
 }
 
+# Ensure the AgentFS FUSE mount is available when running with the `agentfs` snapshot provider.
+# This avoids flakiness in `cargo nextest` runs where other tests may unmount FUSE via the daemon
+# and not restore it before the external harness tests execute.
+ensure_agentfs_fuse_mount() {
+  local stage="${1:-unknown}"
+
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    # macOS sandbox tests typically run in interpose mode and don't require a FUSE mount.
+    return 0
+  fi
+
+  if [[ $AGENTFS_SOCKET_LIVE -ne 1 ]]; then
+    return 1
+  fi
+
+  if [[ -f "$AGENTFS_CONTROL" ]]; then
+    AGENTFS_MOUNT_AVAILABLE=1
+    return 0
+  fi
+
+  if [[ ! -x "$DAEMONCTL_BIN" ]]; then
+    log_warn "Daemonctl not available at $DAEMONCTL_BIN; cannot mount AgentFS FUSE (stage=$stage)"
+    return 1
+  fi
+
+  mkdir -p "$AGENTFS_MOUNT" || true
+
+  log_info "AgentFS control file missing; attempting to mount FUSE via daemonctl (stage=$stage)"
+  log_info "  socket: $AGENTFS_SOCKET"
+  log_info "  mount:  $AGENTFS_MOUNT"
+
+  local mount_out
+  local mount_rc=0
+
+  # Mount as the current user. When the daemon runs as root (common for ZFS support), it must
+  # still be able to observe the mount to detect readiness; `--allow-root` ensures root can see
+  # `.agentfs/control` for the readiness check even when the mount is user-private.
+  mount_out=$(
+    "$DAEMONCTL_BIN" --socket-path "$AGENTFS_SOCKET" fuse mount \
+      --mount-point "$AGENTFS_MOUNT" \
+      --uid "$(id -u)" \
+      --gid "$(id -g)" \
+      --allow-root \
+      2>&1
+  ) || mount_rc=$?
+
+  if [[ $mount_rc -ne 0 ]]; then
+    log_warn "daemonctl fuse mount failed (rc=$mount_rc, stage=$stage). Output:"
+    log_warn "$mount_out"
+    AGENTFS_MOUNT_AVAILABLE=0
+    return 1
+  fi
+
+  # Wait briefly for the control file to appear (daemon may report success before FUSE is usable).
+  local deadline=$((SECONDS + 10))
+  while [[ $SECONDS -lt $deadline ]]; do
+    if [[ -f "$AGENTFS_CONTROL" ]]; then
+      AGENTFS_MOUNT_AVAILABLE=1
+      log_info "AgentFS FUSE mount is ready"
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  log_warn "AgentFS FUSE mount did not become ready (missing $AGENTFS_CONTROL, stage=$stage)"
+  AGENTFS_MOUNT_AVAILABLE=0
+  return 1
+}
+
 # Workspace selection helper. Returns workspace path on stdout.
 # If require_mount=1 and the AgentFS mount is not available, returns 2.
 select_workspace_for_provider() {
@@ -345,36 +421,17 @@ PY
     log_info "AgentFS supervisor socket not found at $AGENTFS_SOCKET (will rely on provider auto-discovery)"
   fi
 
-  # Best-effort auto-mount on Linux when the daemon is reachable but the mount/control file
-  # is missing. This keeps `cargo test` workflows green on developer machines without
-  # requiring a manual pre-step.
-  if [[ "$(uname -s)" == "Linux" && $AGENTFS_MOUNT_AVAILABLE -eq 0 && $AGENTFS_SOCKET_LIVE -eq 1 ]]; then
-    local daemonctl="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
-    local mount_log="$LOG_DIR/auto-mount.log"
-
-    if [[ -x "$daemonctl" ]] && command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
-      log_info "Attempting to mount AgentFS FUSE via daemonctl (logs: $mount_log)"
-      if sudo "$daemonctl" --socket-path "$AGENTFS_SOCKET" fuse mount \
-        --mount-point "$AGENTFS_MOUNT" \
-        --backstore in-memory \
-        >"$mount_log" 2>&1; then
-        # Re-check control file accessibility after mount.
-        if command -v python3 >/dev/null 2>&1; then
-          if python3 - "$AGENTFS_CONTROL" <<'PY' >/dev/null 2>&1; then
-import sys
-path = sys.argv[1]
-with open(path, "rb") as f:
-    f.read(0)
-PY
-            AGENTFS_MOUNT_AVAILABLE=1
-          fi
-        elif [[ -f "$AGENTFS_CONTROL" ]]; then
-          AGENTFS_MOUNT_AVAILABLE=1
-        fi
-      else
-        log_warn "Auto-mount failed; continuing in mountless mode"
-      fi
+  # If we're running with the AgentFS snapshot provider, try to ensure FUSE is mounted.
+  # This keeps the external harness tests robust even when other tests unmount FUSE.
+  local wants_agentfs=0
+  for p in "${SANDBOX_PROVIDERS[@]}"; do
+    if [[ "$p" == "agentfs" ]]; then
+      wants_agentfs=1
+      break
     fi
+  done
+  if [[ $wants_agentfs -eq 1 ]]; then
+    ensure_agentfs_fuse_mount "check_prerequisites" || true
   fi
 
   log_pass "Binary check satisfied"
@@ -1518,7 +1575,8 @@ test_network_isolation() {
   # with only loopback available. External network access should fail.
   local output
   local exit_code=0
-  output=$(run_sandbox "$test_log" -- timeout 5 bash -c "curl -s --connect-timeout 3 https://example.com" 2>&1) || exit_code=$?
+  # Use plain HTTP to avoid TLS/CA issues in minimal test environments.
+  output=$(run_sandbox "$test_log" -- timeout 5 bash -c "curl -sS --connect-timeout 3 http://example.com" 2>&1) || exit_code=$?
 
   # Check if namespace operations actually failed (permissions issue)
   if is_namespace_failure "$output"; then
@@ -1570,7 +1628,8 @@ test_network_egress_enabled() {
   # The sandbox should be able to reach external hosts
   local output
   local exit_code=0
-  output=$(run_sandbox "$test_log" --allow-network yes -- timeout 15 bash -c "curl -s --connect-timeout 8 https://example.com" 2>&1) || exit_code=$?
+  # Use plain HTTP to avoid TLS/CA issues in minimal test environments.
+  output=$(run_sandbox "$test_log" --allow-network yes -- timeout 15 bash -c "curl -sS --connect-timeout 8 http://example.com" 2>&1) || exit_code=$?
 
   # Check if namespace operations actually failed (permissions issue)
   if is_namespace_failure "$output"; then
