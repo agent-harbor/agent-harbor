@@ -74,7 +74,7 @@ that supports multiple delivery mechanisms and verification dimensions:
 1. **Protocol-Independent Testing**: Write tests once, run across all delivery mechanisms
 2. **Agent-Aware Assertions**: Handle known quirks and behavioral differences per agent
 3. **Event Parity Validation**: Verify same scenario produces equivalent events everywhere
-4. **Graceful Degradation**: Skip unavailable agents/harnesses instead of failing
+4. **Fail-Fast on Misconfiguration**: Unavailable agents/harnesses indicate environment errors that must be addressed
 5. **Process Lifecycle Management**: Clean startup and shutdown with timeout handling
 
 ### Test Architecture Philosophy: Mock Only the LLM
