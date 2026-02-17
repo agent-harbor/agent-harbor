@@ -430,35 +430,37 @@ impl TestFilesystemCapabilities {
 
     /// Get available agent types for matrix testing.
     ///
-    /// By default, only MockAgent is returned for fast CI testing.
-    /// Set `E2E_TEST_REAL_AGENTS=1` to include real agents (OpenCode, Codex, etc.)
-    /// which require the LLM API Proxy and take longer to execute.
+    /// Returns all available agents including:
+    /// - MockAgent (always included)
+    /// - Real agents (OpenCode, Codex, ClaudeCode, Goose) when their binaries
+    ///   and the LLM API Proxy are available
     ///
     /// # Environment Variable
     ///
-    /// - `E2E_TEST_REAL_AGENTS=1`: Include all available real agents
-    /// - `E2E_TEST_REAL_AGENTS=0` or unset: Only MockAgent (default)
+    /// - `E2E_SKIP_REAL_AGENTS=1`: Skip real agents (MockAgent only)
     ///
-    /// # Real Agent Requirements
+    /// Real agents are automatically included when available. Use the environment
+    /// variable to disable them in specific CI environments if needed.
     ///
-    /// Real agents are only included if:
-    /// 1. `E2E_TEST_REAL_AGENTS=1` is set
-    /// 2. Their binary is available
-    /// 3. The LLM API Proxy is available (required for mocking LLM responses)
+    /// # Agent Requirements
+    ///
+    /// Real agents are included if:
+    /// 1. Their binary is available in PATH
+    /// 2. The LLM API Proxy is available (required for mocking LLM responses)
     pub fn available_agents(&self) -> Vec<AgentType> {
         let mut agents = vec![AgentType::MockAgent];
 
-        // Check if real agents are enabled via environment variable
-        let real_agents_enabled = std::env::var("E2E_TEST_REAL_AGENTS")
+        // Check if real agents should be skipped via environment variable
+        let skip_real_agents = std::env::var("E2E_SKIP_REAL_AGENTS")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
-        if !real_agents_enabled {
-            tracing::debug!("Real agents disabled (set E2E_TEST_REAL_AGENTS=1 to enable)");
+        if skip_real_agents {
+            tracing::debug!("Real agents disabled via E2E_SKIP_REAL_AGENTS=1");
             return agents;
         }
 
-        // Real agents require the LLM API Proxy
+        // Include real agents when their binaries and LLM proxy are available
         if self.llm_proxy_available {
             if self.opencode_available {
                 agents.push(AgentType::OpenCode);
