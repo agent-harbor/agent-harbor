@@ -257,7 +257,7 @@ jobs:
         if: ${{ github.event.inputs.cache_packages != 'false' }}
         run: |
           # Build the cached base image for this distro
-          ./tests/nix-install-test/docker-test.sh --cache-packages ${{ matrix.distro }} 2>&1 || true
+          ./tests/nix-install-test/docker-test.sh --build-cache ${{ matrix.distro }}
 
       - name: Save cached images
         if: ${{ github.event.inputs.cache_packages != 'false' }}
