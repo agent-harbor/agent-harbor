@@ -1,0 +1,327 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Nix CI Workflow
+# Consolidates Nix builds, dev shells, install script deployment, and distro tests.
+# All jobs use native GitHub Actions dependencies (no busy loops/polling).
+
+name: Nix CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      distros:
+        description: 'Distros to test (comma-separated, or "all")'
+        required: true
+        default: 'all'
+      cache_packages:
+        description: 'Enable package caching'
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  # ============================================================================
+  # Job 1: Build dev shells for all supported platforms
+  # ============================================================================
+  build-devshell:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux (NixOS, self-hosted)
+            runner: [self-hosted, nixos, x86-64-v3]
+            system: x86_64-linux
+          - name: aarch64-linux (NixOS, self-hosted)
+            runner: [self-hosted, nixos, aarch64]
+            system: aarch64-linux
+          - name: x86_64-darwin (macOS, self-hosted)
+            runner: [self-hosted, nix-darwin]
+            system: x86_64-darwin
+          - name: aarch64-darwin (macOS, self-hosted)
+            runner: [self-hosted, nix-darwin]
+            system: aarch64-darwin
+
+    name: Build devshell | ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
+
+      - name: Build and push devshell to Cachix
+        run: |
+          nix build .#devShells.${{ matrix.system }}.default -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+
+  # ============================================================================
+  # Job 2: Build Nix packages for all supported platforms
+  # ============================================================================
+  build-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux (NixOS, self-hosted)
+            runner: [self-hosted, nixos, x86-64-v3]
+            system: x86_64-linux
+          - name: aarch64-linux (NixOS, self-hosted)
+            runner: [self-hosted, nixos, aarch64]
+            system: aarch64-linux
+          - name: x86_64-darwin (macOS, self-hosted)
+            runner: [self-hosted, nix-darwin]
+            system: x86_64-darwin
+          - name: aarch64-darwin (macOS, self-hosted)
+            runner: [self-hosted, nix-darwin]
+            system: aarch64-darwin
+
+    name: Build package | ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
+
+      - name: Build and push the main AH Nix package to Cachix
+        run: |
+          nix build .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+
+  # ============================================================================
+  # Job 3: Compute branch alias for Cloudflare preview URL
+  # Needed by deploy-install-script and distro tests
+  # ============================================================================
+  compute-branch-alias:
+    runs-on: ubuntu-latest
+    outputs:
+      branch-alias: ${{ steps.branch-alias.outputs.alias }}
+      install-base-url: ${{ steps.branch-alias.outputs.install_base_url }}
+    steps:
+      - name: Compute branch alias for Cloudflare Pages
+        id: branch-alias
+        run: |
+          # Cloudflare Pages transforms branch names for preview URLs:
+          # 1. Lowercase
+          # 2. Replace non-alphanumeric chars with '-'
+          # 3. Trim leading/trailing '-'
+          # 4. Truncate to 28 chars max
+          # See: https://developers.cloudflare.com/pages/platform/preview-exports/
+
+          # Determine branch name based on trigger type
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            BRANCH="${{ github.ref_name }}"
+          else
+            BRANCH="${{ github.head_ref || github.ref_name }}"
+          fi
+
+          ALIAS=$(echo "$BRANCH" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]/-/g; s/^-+//; s/-+$//')
+          ALIAS="${ALIAS:0:28}"
+          ALIAS=$(echo "$ALIAS" | sed -E 's/-+$//')
+          echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
+          echo "Branch: $BRANCH → Alias: $ALIAS"
+
+          # Compute the install base URL
+          # For main branch, use the production URL
+          # For PRs/other branches, use the branch-specific preview URL
+          if [[ "$BRANCH" == "main" ]]; then
+            INSTALL_URL="https://install.agent-harbor.com"
+          else
+            INSTALL_URL="https://${ALIAS}.agent-harbor-install.pages.dev"
+          fi
+          echo "install_base_url=$INSTALL_URL" >> "$GITHUB_OUTPUT"
+          echo "Install Base URL: $INSTALL_URL"
+
+  # ============================================================================
+  # Job 4: Deploy Install Script to Cloudflare Pages
+  # Depends on package builds (for store-paths.json generation) and branch alias
+  # ============================================================================
+  deploy-install-script:
+    name: Deploy Install with Nix Script
+    needs:
+      - build-package
+      - compute-branch-alias
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    timeout-minutes: 10
+    outputs:
+      deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Generate install script
+        env:
+          BRANCH_ALIAS: ${{ needs.compute-branch-alias.outputs.branch-alias }}
+          IS_PR: ${{ github.head_ref != '' }}
+        run: |
+          mkdir -p apps/docs.agent-harbor.com/public
+          if [[ "$IS_PR" == "true" ]]; then
+            just generate-install-script apps/docs.agent-harbor.com/public \
+              --base-url "https://${BRANCH_ALIAS}.agent-harbor-install.pages.dev"
+          else
+            just generate-install-script apps/docs.agent-harbor.com/public
+          fi
+          just generate-store-paths latest apps/docs.agent-harbor.com/public
+
+      - name: Deploy Install Script to Cloudflare Pages
+        id: deploy-site
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+
+  # ============================================================================
+  # Job 5: Generate the distro test matrix
+  # Depends on install script deployment (for the URL to test against)
+  # ============================================================================
+  generate-test-matrix:
+    needs:
+      - deploy-install-script
+      - compute-branch-alias
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.generate.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate test matrix
+        id: generate
+        run: |
+          MATRIX=$(./tests/nix-install-test/docker-test.sh --ci-matrix ${{ github.event.inputs.distros }})
+          # Output for debugging
+          echo "Generated matrix:"
+          echo "$MATRIX" | jq .
+          # Write to GITHUB_OUTPUT using delimiter syntax for multiline support
+          delimiter=$(openssl rand -hex 8)
+          echo "matrix<<${delimiter}" >> "$GITHUB_OUTPUT"
+          echo "$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "${delimiter}" >> "$GITHUB_OUTPUT"
+
+  # ============================================================================
+  # Job 6: Test each distro in parallel using the matrix
+  # Depends on matrix generation and install script deployment
+  # ============================================================================
+  test-distro:
+    needs:
+      - generate-test-matrix
+      - compute-branch-alias
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Cache the base images with native dependencies
+      - name: Cache Docker layers
+        uses: actions/cache@v4
+        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        with:
+          path: /tmp/.docker-cache
+          key: docker-cache-${{ matrix.safe_name }}-${{ github.sha }}
+          restore-keys: |
+            docker-cache-${{ matrix.safe_name }}-
+
+      - name: Load cached images
+        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        run: |
+          if [ -f /tmp/.docker-cache/${{ matrix.safe_name }}.tar ]; then
+            docker load < /tmp/.docker-cache/${{ matrix.safe_name }}.tar || true
+          fi
+
+      - name: Pre-build cached base image
+        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        run: |
+          # Build the cached base image for this distro
+          ./tests/nix-install-test/docker-test.sh --cache-packages ${{ matrix.distro }} 2>&1 || true
+
+      - name: Save cached images
+        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        run: |
+          mkdir -p /tmp/.docker-cache
+          CACHED_IMG=$(docker images -q ah-test-base-${{ matrix.safe_name }} 2>/dev/null || true)
+          if [ -n "$CACHED_IMG" ]; then
+            docker save ah-test-base-${{ matrix.safe_name }} > /tmp/.docker-cache/${{ matrix.safe_name }}.tar
+          fi
+
+      - name: Test Nix installation
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CACHE_PACKAGES: ${{ github.event.inputs.cache_packages != 'false' }}
+          INSTALL_BASE_URL: ${{ needs.compute-branch-alias.outputs.install-base-url }}
+        run: |
+          CACHE_FLAG=""
+          if [ "${CACHE_PACKAGES}" != "false" ]; then
+            CACHE_FLAG="--cache-packages"
+          fi
+          echo "Testing with INSTALL_BASE_URL: ${INSTALL_BASE_URL}"
+          ./tests/nix-install-test/docker-test.sh --ci $CACHE_FLAG ${{ matrix.distro }}
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.safe_name }}
+          path: /tmp/tmp.*/test.log
+          retention-days: 7
+
+  # ============================================================================
+  # Job 7: Summary
+  # ============================================================================
+  summary:
+    needs:
+      - build-devshell
+      - build-package
+      - deploy-install-script
+      - test-distro
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test Summary
+        run: |
+          echo "## Nix CI Results" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Job | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Build Devshells | ${{ needs.build-devshell.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build Packages | ${{ needs.build-package.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Deploy Install Script | ${{ needs.deploy-install-script.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Distro Tests | ${{ needs.test-distro.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Install Base URL:** ${{ needs.deploy-install-script.outputs.deployment-url }}" >> $GITHUB_STEP_SUMMARY

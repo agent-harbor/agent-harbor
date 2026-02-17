@@ -95,177 +95,14 @@ jobs:
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
       NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
 
-  # Job 5: Wait for package builds in CI (PR triggers only)
-  # This polls the GitHub API to wait for the specific package build jobs
-  # (build-and-cache-ah-package for x86_64-linux and aarch64-darwin) to complete.
-  # Only the install script deployment needs this - other sites can deploy immediately.
-  wait-for-package-builds:
-    runs-on: ubuntu-latest
-    # Skip this for manual triggers and workflow_run triggers
-    if: ${{ github.event_name == 'pull_request' }}
-    steps:
-      - name: Wait for package build jobs
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "⏳ Waiting for package build jobs to complete..."
+  # Note: Install script deployment has been moved to nix-ci.yml
 
-          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
-          echo "Looking for CI workflow run for SHA: $HEAD_SHA"
-
-          # Job names to wait for (matrix jobs from build-and-cache-ah-package)
-          # These must match the 'name:' field in ci.yml exactly
-          REQUIRED_JOBS=(
-            "Build package | x86_64-linux (NixOS, self-hosted)"
-            "Build package | aarch64-darwin (macOS, self-hosted)"
-          )
-
-          # Poll for up to 60 minutes (360 iterations, 10 seconds each)
-          for i in {1..360}; do
-            # First, find the workflow run for this SHA
-            RUNS_RESPONSE=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
-              -H "Accept: application/vnd.github.v3+json" \
-              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&per_page=10")
-
-            RUN_ID=$(echo "$RUNS_RESPONSE" | jq -r '.workflow_runs[0].id // empty')
-
-            if [ -z "$RUN_ID" ]; then
-              echo "  ($i/360) No CI workflow run found yet - waiting..."
-              sleep 10
-              continue
-            fi
-
-            # Query the jobs for this workflow run
-            JOBS_RESPONSE=$(curl -s -H "Authorization: token $GITHUB_TOKEN" \
-              -H "Accept: application/vnd.github.v3+json" \
-              "https://api.github.com/repos/${{ github.repository }}/actions/runs/$RUN_ID/jobs?per_page=100")
-
-            # Check status of each required job
-            ALL_COMPLETED=true
-            ALL_SUCCESS=true
-
-            for job_name in "${REQUIRED_JOBS[@]}"; do
-              # Use jq to find the job by name and get its status
-              JOB_STATUS=$(echo "$JOBS_RESPONSE" | jq -r --arg name "$job_name" '.jobs[] | select(.name == $name) | .status // empty')
-              JOB_CONCLUSION=$(echo "$JOBS_RESPONSE" | jq -r --arg name "$job_name" '.jobs[] | select(.name == $name) | .conclusion // empty')
-
-              if [ -z "$JOB_STATUS" ]; then
-                echo "  ($i/360) Job '$job_name' not found yet..."
-                ALL_COMPLETED=false
-                ALL_SUCCESS=false
-                break
-              fi
-
-              if [ "$JOB_STATUS" != "completed" ]; then
-                echo "  ($i/360) Job '$job_name' status: $JOB_STATUS - waiting..."
-                ALL_COMPLETED=false
-                ALL_SUCCESS=false
-                break
-              fi
-
-              if [ "$JOB_CONCLUSION" != "success" ]; then
-                echo "❌ Job '$job_name' failed with conclusion: $JOB_CONCLUSION"
-                ALL_SUCCESS=false
-                break
-              fi
-
-              echo "  ✅ Job '$job_name' completed successfully"
-            done
-
-            if [ "$ALL_COMPLETED" = true ] && [ "$ALL_SUCCESS" = true ]; then
-              echo "✅ All package build jobs completed successfully"
-              exit 0
-            fi
-
-            if [ "$ALL_SUCCESS" = false ] && [ -n "$JOB_CONCLUSION" ]; then
-              exit 1
-            fi
-
-            sleep 10
-          done
-
-          echo "❌ Timeout waiting for package build jobs"
-          exit 1
-
-  # Job 6: Deploy Install Script
-  deploy-install-script:
-    name: Deploy Install with Nix Script
-    needs: wait-for-package-builds
-    # Skip dependency on wait-for-package-builds for manual triggers and workflow_run
-    if: ${{ always() && (github.event_name != 'pull_request' || needs.wait-for-package-builds.result == 'success') }}
-    runs-on: [self-hosted, nixos, x86-64-v3]
-    timeout-minutes: 10
-    outputs:
-      deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
-
-      - name: Compute branch alias for Cloudflare Pages
-        id: branch-alias
-        run: |
-          # Cloudflare Pages transforms branch names for preview URLs:
-          # 1. Lowercase
-          # 2. Replace non-alphanumeric chars with '-'
-          # 3. Trim leading/trailing '-'
-          # 4. Truncate to 28 chars max
-          # See: https://developers.cloudflare.com/pages/platform/preview-exports/
-          BRANCH="${{ github.head_ref || github.ref_name }}"
-          ALIAS=$(echo "$BRANCH" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]/-/g; s/^-+//; s/-+$//')
-          ALIAS="${ALIAS:0:28}"
-          ALIAS=$(echo "$ALIAS" | sed -E 's/-+$//')
-          echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
-          echo "Branch: $BRANCH → Alias: $ALIAS"
-
-      - name: Generate install script
-        env:
-          BRANCH_ALIAS: ${{ steps.branch-alias.outputs.alias }}
-          IS_PR: ${{ github.head_ref != '' }}
-        run: |
-          mkdir -p apps/docs.agent-harbor.com/public
-          if [[ "$IS_PR" == "true" ]]; then
-            just generate-install-script apps/docs.agent-harbor.com/public \
-              --base-url "https://${BRANCH_ALIAS}.agent-harbor-install.pages.dev"
-          else
-            just generate-install-script apps/docs.agent-harbor.com/public
-          fi
-          just generate-store-paths latest apps/docs.agent-harbor.com/public
-
-      - name: Deploy Install Script to Cloudflare Pages
-        id: deploy-site
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
-
-  # Job 7: Comment deployment links on PR
+  # Job 5: Comment deployment links on PR
   comment-deployments:
     name: Comment all deployment links
     runs-on: ubuntu-latest
     if: github.event.pull_request.number && always()
-    needs:
-      [
-        deploy-docs-site,
-        deploy-webui,
-        deploy-webui-storybook,
-        deploy-website,
-        deploy-install-script,
-      ]
+    needs: [deploy-docs-site, deploy-webui, deploy-webui-storybook, deploy-website]
     permissions:
       pull-requests: write
     steps:
@@ -284,4 +121,4 @@ jobs:
             | WebUI | ${{ needs.deploy-webui.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
             | WebUI Storybook | ${{ needs.deploy-webui-storybook.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
             | Website | ${{ needs.deploy-website.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
-            | Install Script | ${{ needs.deploy-install-script.outputs.deployment-url }}/install.sh | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
+            | Install Script | See `nix-ci.yml` workflow → Deploy Install with Nix Script | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |

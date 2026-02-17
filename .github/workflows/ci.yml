@@ -81,65 +81,7 @@ jobs:
           auto-push: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-  build-and-cache-devshell:
-    strategy:
-      matrix:
-        include:
-          - name: x86_64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, x86-64-v3]
-            system: x86_64-linux
-          - name: aarch64-darwin (macOS, self-hosted)
-            runner: [self-hosted, nix-darwin]
-            system: aarch64-darwin
-
-    name: Build devshell | ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          push-to-cache: true
-
-      - name: Build and push devshell to Cachix
-        run: |
-          nix build .#devShells.${{ matrix.system }}.default -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
-
-  build-and-cache-ah-package:
-    strategy:
-      matrix:
-        include:
-          - name: x86_64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, x86-64-v3]
-            system: x86_64-linux
-          - name: aarch64-darwin (macOS, self-hosted)
-            runner: [self-hosted, nix-darwin]
-            system: aarch64-darwin
-
-    name: Build package | ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          push-to-cache: true
-
-      - name: Build and push the main AH Nix package to Cachix
-        run: |
-          nix build .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+  # Note: Nix builds (devshells and packages) have been moved to nix-ci.yml
 
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
