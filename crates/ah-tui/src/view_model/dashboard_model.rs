@@ -2146,6 +2146,9 @@ struct AutoSaveRequestPayload {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FooterViewModel {
     pub shortcuts: Vec<KeyboardShortcut>,
+    /// Session-wide total output tokens aggregated across all task cards
+    /// (including arena sides). Displayed in the footer as a right-aligned summary.
+    pub session_output_tokens: u64,
 }
 
 /// Status bar presentation
@@ -5826,7 +5829,30 @@ impl ViewModel {
             }
         }
 
-        FooterViewModel { shortcuts }
+        // Aggregate output tokens across all task cards (including arena sides).
+        let session_output_tokens = self.compute_session_output_tokens();
+
+        FooterViewModel {
+            shortcuts,
+            session_output_tokens,
+        }
+    }
+
+    /// Sum estimated output tokens from all task cards, including arena side panes.
+    fn compute_session_output_tokens(&self) -> u64 {
+        let mut total: u64 = 0;
+        for card_arc in &self.task_cards {
+            if let Ok(card) = card_arc.lock() {
+                if let Some(ref arena) = card.arena {
+                    // For arena cards, count each side's tokens separately.
+                    total = total.saturating_add(arena.left.estimated_output_tokens);
+                    total = total.saturating_add(arena.right.estimated_output_tokens);
+                } else {
+                    total = total.saturating_add(card.estimated_output_tokens);
+                }
+            }
+        }
+        total
     }
 
     /// Update the footer based on current focus state
@@ -6175,6 +6201,8 @@ impl ViewModel {
                     }
                 }
             }
+            // Refresh session-wide token total in the footer.
+            self.footer.session_output_tokens = self.compute_session_output_tokens();
             self.needs_redraw = true;
         }
     }
@@ -6971,6 +6999,8 @@ fn create_task_card_from_execution(
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: None,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
@@ -7188,6 +7218,8 @@ fn create_task_card_view_models(
                         stopped_at: None,
                         estimated_input_tokens: 0,
                         estimated_output_tokens: 0,
+                        cumulative_running: chrono::Duration::zero(),
+                        last_running_start: None,
                         collapsed_winner_session_id: None,
                         last_tool_use_event: None,
                         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
@@ -7614,7 +7646,10 @@ fn create_footer_view_model(
         }
     }
 
-    FooterViewModel { shortcuts }
+    FooterViewModel {
+        shortcuts,
+        session_output_tokens: 0,
+    }
 }
 
 fn create_status_bar_view_model(

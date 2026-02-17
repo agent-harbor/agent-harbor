@@ -112,6 +112,8 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                cumulative_running: chrono::Duration::zero(),
+                last_running_start: None,
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
@@ -200,6 +202,8 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: None,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
@@ -1189,16 +1193,15 @@ proptest! {
         vm.task_cards = cards;
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
-        let card_ids: Vec<String> = vm
-            .task_cards
-            .iter()
-            .map(|c| c.lock().unwrap().id.clone())
-            .collect();
-
         let mut key_idx = 0;
 
         for (pair_idx, events) in tool_pairs.iter().enumerate() {
-            let target_card = pair_idx % card_ids.len();
+            // Key events (e.g. Ctrl+K = delete) may remove cards, so use
+            // the current task_cards length rather than the initial snapshot.
+            if vm.task_cards.is_empty() {
+                break;
+            }
+            let target_card = pair_idx % vm.task_cards.len();
 
             // Send the correlated events to the target card.
             for event in events {

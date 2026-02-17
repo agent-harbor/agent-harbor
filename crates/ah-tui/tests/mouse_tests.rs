@@ -348,6 +348,8 @@ mod tests {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
             token_usage: Default::default(),

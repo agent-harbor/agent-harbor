@@ -41,6 +41,10 @@ pub struct ArenaSideViewModel {
     pub estimated_input_tokens: u64,
     /// Estimated output tokens produced (from OutputStats.estimated_tokens).
     pub estimated_output_tokens: u64,
+    /// Cumulative time spent in the Running state (across pause/resume cycles).
+    pub cumulative_running: chrono::Duration,
+    /// When the most recent Running period started (None when not running).
+    pub last_running_start: Option<DateTime<Utc>>,
 }
 
 impl ArenaSideViewModel {
@@ -53,6 +57,15 @@ impl ArenaSideViewModel {
         let start = self.started_at?;
         let end = self.stopped_at.unwrap_or(now);
         Some(end.signed_duration_since(start))
+    }
+
+    /// Compute the total running duration including any in-progress running period.
+    pub fn running_duration(&self, now: DateTime<Utc>) -> chrono::Duration {
+        let mut total = self.cumulative_running;
+        if let Some(start) = self.last_running_start {
+            total += now.signed_duration_since(start);
+        }
+        total
     }
 }
 
@@ -68,6 +81,33 @@ pub fn format_elapsed(duration: chrono::Duration) -> String {
         format!("{}m {:02}s", minutes, seconds)
     } else {
         format!("{}s", seconds)
+    }
+}
+
+/// Format a time breakdown showing total with running/idle split.
+///
+/// If idle time is zero (never paused), returns just the total elapsed.
+/// Otherwise returns e.g. `"2m 34s (run 1m 20s idle 1m 14s)"`.
+/// For compact mode (arena sides), returns `"2m 34s (1m 20s/1m 14s)"`.
+pub fn format_time_breakdown(
+    total: chrono::Duration,
+    running: chrono::Duration,
+    compact: bool,
+) -> String {
+    let total_str = format_elapsed(total);
+    // Clamp running to total to avoid negative idle from timing jitter.
+    let clamped_running = if running > total { total } else { running };
+    let idle = total - clamped_running;
+    // Only show breakdown if there has been measurable idle time (>= 1 second).
+    if idle.num_seconds() <= 0 {
+        return total_str;
+    }
+    let run_str = format_elapsed(clamped_running);
+    let idle_str = format_elapsed(idle);
+    if compact {
+        format!("{} ({}/{})", total_str, run_str, idle_str)
+    } else {
+        format!("{} (run {} idle {})", total_str, run_str, idle_str)
     }
 }
 
@@ -111,6 +151,8 @@ impl ArenaTaskViewModel {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                cumulative_running: chrono::Duration::zero(),
+                last_running_start: None,
             },
             right: ArenaSideViewModel {
                 agent: agents[1].clone(),
@@ -122,6 +164,8 @@ impl ArenaTaskViewModel {
                 stopped_at: None,
                 estimated_input_tokens: 0,
                 estimated_output_tokens: 0,
+                cumulative_running: chrono::Duration::zero(),
+                last_running_start: None,
             },
         })
     }
@@ -666,6 +710,10 @@ pub struct TaskExecutionViewModel {
     pub estimated_input_tokens: u64,
     /// Estimated output tokens produced (from OutputStats.estimated_tokens).
     pub estimated_output_tokens: u64,
+    /// Cumulative time spent in the Running state (across pause/resume cycles).
+    pub cumulative_running: chrono::Duration,
+    /// When the most recent Running period started (None when not running).
+    pub last_running_start: Option<DateTime<Utc>>,
     /// After arena collapse, the session_id of the winning agent.
     /// Used to filter out stale events from the loser's broadcast channel
     /// that may arrive after the arena has been collapsed to a single view.
@@ -706,6 +754,15 @@ impl TaskExecutionViewModel {
         let start = self.started_at?;
         let end = self.stopped_at.unwrap_or(now);
         Some(end.signed_duration_since(start))
+    }
+
+    /// Compute the total running duration including any in-progress running period.
+    pub fn running_duration(&self, now: DateTime<Utc>) -> chrono::Duration {
+        let mut total = self.cumulative_running;
+        if let Some(start) = self.last_running_start {
+            total += now.signed_duration_since(start);
+        }
+        total
     }
 
     pub fn set_arena_session_ids(&mut self, session_ids: &[String]) {
@@ -769,6 +826,8 @@ impl TaskExecutionViewModel {
         let winner_stopped_at = winner.stopped_at;
         let winner_input_tokens = winner.estimated_input_tokens;
         let winner_output_tokens = winner.estimated_output_tokens;
+        let winner_cumulative_running = winner.cumulative_running;
+        let winner_last_running_start = winner.last_running_start;
         let winner_session_id = winner.session_id.clone();
         let winner_agent = winner.agent.clone();
         self.recent_output = winner.recent_output.clone();
@@ -796,6 +855,8 @@ impl TaskExecutionViewModel {
         self.stopped_at = winner_stopped_at;
         self.estimated_input_tokens = winner_input_tokens;
         self.estimated_output_tokens = winner_output_tokens;
+        self.cumulative_running = winner_cumulative_running;
+        self.last_running_start = winner_last_running_start;
 
         // Ensure the card type reflects the winner's state. If the loser's
         // terminal status briefly set card_type to Completed/Merged before
@@ -846,6 +907,8 @@ impl TaskExecutionViewModel {
         let winner_stopped_at = winner.stopped_at;
         let winner_input_tokens = winner.estimated_input_tokens;
         let winner_output_tokens = winner.estimated_output_tokens;
+        let winner_cumulative_running = winner.cumulative_running;
+        let winner_last_running_start = winner.last_running_start;
         let winner_session_id = winner.session_id.clone();
         let winner_agent = winner.agent.clone();
         self.recent_output = winner.recent_output.clone();
@@ -876,6 +939,8 @@ impl TaskExecutionViewModel {
         self.stopped_at = winner_stopped_at;
         self.estimated_input_tokens = winner_input_tokens;
         self.estimated_output_tokens = winner_output_tokens;
+        self.cumulative_running = winner_cumulative_running;
+        self.last_running_start = winner_last_running_start;
 
         // Ensure correct card type.
         let is_final = matches!(
@@ -1055,6 +1120,19 @@ impl TaskExecutionViewModel {
                     | TaskState::Cancelled
                     | TaskState::Stopped
             );
+
+            // Track running/idle time: accumulate running duration on exit from Running.
+            if incoming_state == TaskState::Running && self.last_running_start.is_none() {
+                self.last_running_start = Some(*ts);
+            } else if incoming_state != TaskState::Running {
+                if let Some(start) = self.last_running_start.take() {
+                    let segment = ts.signed_duration_since(start);
+                    if segment > chrono::Duration::zero() {
+                        self.cumulative_running += segment;
+                    }
+                }
+            }
+
             if is_terminal {
                 self.stopped_at = Some(*ts);
             }
@@ -1332,6 +1410,19 @@ impl TaskExecutionViewModel {
                             | TaskState::Cancelled
                             | TaskState::Stopped
                     );
+
+                    // Track running/idle time: accumulate running duration on exit.
+                    if side_vm.state == TaskState::Running && side_vm.last_running_start.is_none() {
+                        side_vm.last_running_start = Some(*ts);
+                    } else if side_vm.state != TaskState::Running {
+                        if let Some(start) = side_vm.last_running_start.take() {
+                            let segment = ts.signed_duration_since(start);
+                            if segment > chrono::Duration::zero() {
+                                side_vm.cumulative_running += segment;
+                            }
+                        }
+                    }
+
                     if is_terminal {
                         side_vm.stopped_at = Some(*ts);
                     }
@@ -2394,6 +2485,8 @@ mod tests {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
             token_usage: Default::default(),
@@ -2829,6 +2922,8 @@ mod tests {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
         };
         assert!(side.elapsed(Utc::now()).is_none());
     }
@@ -2856,6 +2951,8 @@ mod tests {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
         };
         let elapsed = side.elapsed(Utc::now()).unwrap();
         // Should be approximately 10 seconds (±1s for test timing).
@@ -2886,6 +2983,8 @@ mod tests {
             stopped_at: Some(stop),
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
         };
         let elapsed = side.elapsed(Utc::now()).unwrap();
         assert_eq!(elapsed.num_seconds(), 30);
@@ -3205,6 +3304,8 @@ mod tests {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
             token_usage: Default::default(),
@@ -6820,5 +6921,183 @@ mod tests {
         card.process_task_event(event, &settings);
 
         assert_eq!(card.metadata.repository, "other-project");
+    }
+
+    // -----------------------------------------------------------------------
+    // format_time_breakdown tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn format_time_breakdown_no_idle_shows_total_only() {
+        let total = chrono::Duration::seconds(154);
+        let running = chrono::Duration::seconds(154);
+        assert_eq!(format_time_breakdown(total, running, false), "2m 34s");
+        assert_eq!(format_time_breakdown(total, running, true), "2m 34s");
+    }
+
+    #[test]
+    fn format_time_breakdown_with_idle_verbose() {
+        let total = chrono::Duration::seconds(154);
+        let running = chrono::Duration::seconds(80);
+        assert_eq!(
+            format_time_breakdown(total, running, false),
+            "2m 34s (run 1m 20s idle 1m 14s)"
+        );
+    }
+
+    #[test]
+    fn format_time_breakdown_with_idle_compact() {
+        let total = chrono::Duration::seconds(154);
+        let running = chrono::Duration::seconds(80);
+        assert_eq!(
+            format_time_breakdown(total, running, true),
+            "2m 34s (1m 20s/1m 14s)"
+        );
+    }
+
+    #[test]
+    fn format_time_breakdown_clamps_running_to_total() {
+        // If running > total (jitter), should show total only with no negative idle.
+        let total = chrono::Duration::seconds(100);
+        let running = chrono::Duration::seconds(105);
+        assert_eq!(format_time_breakdown(total, running, false), "1m 40s");
+    }
+
+    #[test]
+    fn format_time_breakdown_zero_total() {
+        let total = chrono::Duration::seconds(0);
+        let running = chrono::Duration::seconds(0);
+        assert_eq!(format_time_breakdown(total, running, false), "0s");
+    }
+
+    #[test]
+    fn format_time_breakdown_sub_second_idle_hidden() {
+        // Less than 1 second of idle time should not show breakdown.
+        let total = chrono::Duration::milliseconds(5500);
+        let running = chrono::Duration::milliseconds(5100);
+        assert_eq!(format_time_breakdown(total, running, false), "5s");
+    }
+
+    // -----------------------------------------------------------------------
+    // Running/idle time tracking (non-arena cards)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn non_arena_card_tracks_running_time_single_segment() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+
+        // Transition to Running.
+        card.process_task_event(status_event_at(TaskState::Running, t0), &settings);
+        assert!(card.last_running_start.is_some());
+        assert_eq!(card.cumulative_running.num_seconds(), 0);
+
+        // Transition to Completed 30s later.
+        let t1 = t0 + chrono::Duration::seconds(30);
+        card.process_task_event(status_event_at(TaskState::Completed, t1), &settings);
+        assert!(card.last_running_start.is_none());
+        assert_eq!(card.cumulative_running.num_seconds(), 30);
+    }
+
+    #[test]
+    fn non_arena_card_tracks_running_time_with_pause() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now();
+
+        // Run for 20s, then pause for 10s, then run for 15s, then complete.
+        card.process_task_event(status_event_at(TaskState::Running, t0), &settings);
+
+        let t1 = t0 + chrono::Duration::seconds(20);
+        card.process_task_event(status_event_at(TaskState::Paused, t1), &settings);
+        assert_eq!(card.cumulative_running.num_seconds(), 20);
+        assert!(card.last_running_start.is_none());
+
+        let t2 = t1 + chrono::Duration::seconds(10);
+        card.process_task_event(status_event_at(TaskState::Running, t2), &settings);
+        assert!(card.last_running_start.is_some());
+
+        let t3 = t2 + chrono::Duration::seconds(15);
+        card.process_task_event(status_event_at(TaskState::Completed, t3), &settings);
+        assert_eq!(card.cumulative_running.num_seconds(), 35);
+    }
+
+    #[test]
+    fn non_arena_card_running_duration_includes_in_progress() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        let t0 = Utc::now() - chrono::Duration::seconds(20);
+
+        card.process_task_event(status_event_at(TaskState::Running, t0), &settings);
+
+        // running_duration at "now" should include the in-progress segment.
+        let dur = card.running_duration(Utc::now());
+        assert!(dur.num_seconds() >= 19 && dur.num_seconds() <= 22);
+    }
+
+    // -----------------------------------------------------------------------
+    // Running/idle time tracking (arena sides)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn arena_side_tracks_running_time() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+        let t0 = Utc::now();
+
+        // Left side starts running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Running, t0),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert!(arena.left.last_running_start.is_some());
+
+        // Left side completes 25s later.
+        let t1 = t0 + chrono::Duration::seconds(25);
+        card.process_task_event_for_session(
+            "session-left",
+            status_event_at(TaskState::Paused, t1),
+            &settings,
+        );
+
+        // In non-interactive mode, Paused is remapped to Completed.
+        let arena = card.arena.as_ref().unwrap();
+        assert!(arena.left.last_running_start.is_none());
+        assert_eq!(arena.left.cumulative_running.num_seconds(), 25);
+    }
+
+    #[test]
+    fn arena_side_running_duration_helper() {
+        let start = Utc::now() - chrono::Duration::seconds(10);
+        let side = ArenaSideViewModel {
+            agent: AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "opus".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            session_id: None,
+            state: TaskState::Running,
+            outcome: ArenaOutcome::Running,
+            recent_output: vec![],
+            started_at: Some(start),
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::seconds(5),
+            last_running_start: Some(start),
+        };
+        // Should be cumulative(5) + in-progress(~10) = ~15s
+        let dur = side.running_duration(Utc::now());
+        assert!(dur.num_seconds() >= 14 && dur.num_seconds() <= 17);
     }
 }
