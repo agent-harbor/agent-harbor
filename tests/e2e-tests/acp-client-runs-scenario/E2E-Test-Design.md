@@ -674,6 +674,163 @@ assert!(results.has_parity());
 - **AcpClient is skipped** when using MockAgent (requires real agents)
 - Event count threshold is 50% to accommodate architectural differences between harnesses
 
+### Sandboxed Matrix Runner (`sandboxed_matrix_runner.rs`)
+
+The sandboxed matrix runner extends matrix testing to support multiple dimensions:
+
+- **Agent types** (MockAgent, OpenCode, Codex, ClaudeCode, Goose)
+- **Working copy modes** (in_place, git_worktree, overlay, snapshot)
+- **Sandbox profiles** (Disabled, NetworkIsolated, WithNetwork)
+- **Execution modes** (DirectAcp, RestApi, NativeTui)
+
+#### Execution Modes
+
+The runner supports three execution modes that control how scenarios are executed:
+
+**1. DirectAcp Mode**
+
+```
+┌──────────────┐     ACP JSON-RPC     ┌──────────────┐
+│ Test Runner  │◀────(stdin/stdout)───▶│ mock-agent   │
+│              │                       │              │
+│ ACP Client   │                       │ Reads        │
+│ (direct)     │                       │ scenario.yaml│
+└──────────────┘                       └──────────────┘
+```
+
+- Test spawns mock-agent directly as a child process
+- Communication via ACP JSON-RPC over stdin/stdout
+- mock-agent reads scenario file directly (no LLM API Proxy needed)
+- **Only supports MockAgent** - real agents need LLM API Proxy for mock responses
+
+**2. RestApi Mode**
+
+```
+┌──────────────┐   HTTP/SSE   ┌──────────────┐   ACP    ┌──────────────┐
+│ Test Runner  │◀────────────▶│ REST Server  │◀────────▶│ Agent        │
+│              │              │              │          │ (any type)   │
+│ RestTask     │              │ TaskExecutor │          │              │
+│ Harness      │              │ + ACP Client │          │              │
+└──────────────┘              └──────────────┘          └──────────────┘
+                                     │
+                                     ▼
+                              ┌──────────────┐
+                              │ Real         │
+                              │ Filesystem   │
+                              │ Operations   │
+                              └──────────────┘
+```
+
+- Test creates task via REST API (POST /api/v1/tasks)
+- REST Server spawns agent via TaskExecutor
+- For MockAgent: reads scenario directly
+- For real agents: REST Server also spawns LLM API Proxy
+- Events delivered via SSE (Server-Sent Events)
+- Tests the full production code path including sandbox and working copy modes
+- **Supports all agent types**
+
+**3. NativeTui Mode**
+
+```
+┌──────────────┐   PTY input   ┌──────────────┐   HTTP   ┌──────────────┐
+│ Test Runner  │──────────────▶│ Agent        │◀────────▶│ LLM API      │
+│              │               │ (native TUI) │          │ Proxy        │
+│ NativeTui    │               │              │          │ (mock LLM)   │
+│ Harness      │               │              │          │              │
+└──────────────┘               └──────┬───────┘          └──────────────┘
+       ▲                              │
+       │                              ▼
+       │                       ┌──────────────┐
+       └───────────────────────│ Session File │
+         file watch (events)   │ (~/.agent/)  │
+                               └──────────────┘
+```
+
+- Test spawns agent in its native terminal mode (as end users would)
+- Agent connects to LLM API Proxy for mock responses
+- Events captured by watching agent's session files
+- Tests agent behavior WITHOUT ACP protocol
+- **Only supports real agents** - MockAgent has no native TUI mode
+
+#### Agent × Execution Mode Compatibility
+
+| Agent      | DirectAcp | RestApi | NativeTui | Notes                                   |
+| ---------- | --------- | ------- | --------- | --------------------------------------- |
+| MockAgent  | ✓         | ✓       | ✗         | No native TUI - reads scenarios via ACP |
+| OpenCode   | ✗         | ✓       | ✓         | Needs LLM API Proxy for mock responses  |
+| Codex      | ✗         | ✓       | ✓         | Needs LLM API Proxy for mock responses  |
+| ClaudeCode | ✗         | ✓       | ✓         | Needs LLM API Proxy for mock responses  |
+| Goose      | ✗         | ✓       | ✓         | Needs LLM API Proxy for mock responses  |
+
+**Why DirectAcp doesn't support real agents:**
+
+DirectAcp mode spawns the agent directly without setting up LLM API Proxy.
+Real agents would make actual LLM API calls, which is non-deterministic and
+expensive. The test infrastructure could be extended to spawn the proxy for
+DirectAcp mode, but currently the simpler RestApi mode provides equivalent
+coverage with better integration testing.
+
+**Why NativeTui doesn't support MockAgent:**
+
+MockAgent is designed for ACP protocol testing - it reads scenario files and
+produces ACP messages. It doesn't have a native terminal interface. NativeTui
+mode is specifically for testing real agents in their native mode (as users
+experience them).
+
+### Test Matrix Coverage
+
+The sandboxed matrix tests verify specific properties. Different tests focus on
+different dimensions based on what they're testing:
+
+#### Current Test Scope Decisions
+
+| Test Category      | Agents Used | Execution Modes     | Reasoning                                                  |
+| ------------------ | ----------- | ------------------- | ---------------------------------------------------------- |
+| FS Isolation       | MockAgent   | RestApi             | FS isolation is agent-independent; RestApi tests full path |
+| Sandbox Properties | MockAgent   | RestApi             | Sandbox enforcement is agent-independent                   |
+| Working Copy Modes | MockAgent   | RestApi             | Mode provisioning is agent-independent                     |
+| Agent Behavior     | All agents  | RestApi + NativeTui | Agent-specific behavior requires real agents               |
+
+**Why MockAgent is sufficient for infrastructure tests:**
+
+1. **Sandbox enforcement** happens at the process level (cgroups, namespaces).
+   The bwrap wrapper doesn't know or care which agent binary is inside - it
+   applies the same restrictions regardless of agent type.
+
+2. **FS isolation** happens at the filesystem level (git worktrees, overlay mounts,
+   ZFS/Btrfs snapshots). The isolation layer doesn't know what process is writing
+   files - it isolates writes regardless of source.
+
+3. **Working copy provisioning** happens before the agent starts. The REST server
+   creates the worktree/overlay/snapshot, then spawns the agent inside it.
+
+Testing these properties with all 5 agents × 4 modes × 2 profiles × 3 execution
+modes = 120 cells would take 30-60 minutes and provide no additional coverage
+for infrastructure properties.
+
+#### What IS Tested by Real Agents
+
+Real agent tests (in `matrix_native_tui.rs` and `live_*.rs`) verify:
+
+- Agent-specific LLM API translation (OpenAI vs Anthropic styles)
+- Session file format and event capture
+- Native TUI interaction patterns
+- Agent-specific quirks and behaviors
+
+#### Combinations NOT Tested (and Why)
+
+| Combination                           | Reason Not Tested                                            |
+| ------------------------------------- | ------------------------------------------------------------ |
+| DirectAcp + Real Agents               | Would need proxy setup; RestApi provides equivalent coverage |
+| NativeTui + MockAgent                 | MockAgent has no native TUI; it's an ACP-only test agent     |
+| All agents × All modes × All profiles | Combinatorial explosion; infrastructure is agent-independent |
+
+#### Future Expansion
+
+If agent-specific sandbox or FS behavior is discovered, the test matrix can be
+expanded to include real agents for those specific scenarios. The infrastructure
+supports it - it's just a configuration change in the test files.
+
 ## Agent Types and Capabilities
 
 ### Supported Agents
