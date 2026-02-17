@@ -82,6 +82,7 @@ pub mod proxy_handle;
 pub mod rest_task_harness;
 pub mod sandbox_verification;
 pub mod sandboxed_matrix_runner;
+pub mod session_seeding;
 pub mod terminal;
 pub mod test_event_matcher;
 pub mod test_filesystem_detection;

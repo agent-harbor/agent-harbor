@@ -233,6 +233,13 @@ pub struct NativeTuiHarness {
 
     /// Path to the generated OpenCode config file (for `opencode run` mode)
     opencode_config_path: Mutex<Option<PathBuf>>,
+
+    /// Session ID from seeded historical events (for session continuation testing)
+    ///
+    /// When a scenario contains a `sessionStart` boundary marker, events before
+    /// the boundary are pre-written to the agent's session file. This ID is then
+    /// used with `--continue`/`--resume` flags to load the historical context.
+    seeded_session_id: Option<String>,
 }
 
 impl NativeTuiHarness {
@@ -247,6 +254,7 @@ impl NativeTuiHarness {
         idle_timeout: Duration,
         proxy_port: u16,
         capture_terminal_output: bool,
+        seeded_session_id: Option<String>,
     ) -> Self {
         // Get output matcher if capture is enabled
         let output_matcher = if capture_terminal_output {
@@ -278,6 +286,7 @@ impl NativeTuiHarness {
             output_matcher,
             agent_spawned_at: Mutex::new(None),
             opencode_config_path: Mutex::new(None),
+            seeded_session_id,
         }
     }
 
@@ -589,6 +598,15 @@ impl NativeTuiHarness {
                 cmd = CommandBuilder::new("claude");
                 cmd.env("ANTHROPIC_BASE_URL", &base_url);
                 cmd.env("ANTHROPIC_API_KEY", "test-session");
+
+                // If we have a seeded session, use --continue to load it
+                // This enables session continuation testing where historical events
+                // are pre-written to the session file
+                if let Some(ref session_id) = self.seeded_session_id {
+                    info!("Using seeded session for Claude Code: {}", session_id);
+                    cmd.arg("--continue");
+                    cmd.arg(session_id);
+                }
             }
             AgentType::Goose => {
                 // Goose native mode
@@ -787,6 +805,18 @@ impl NativeTuiHarness {
                     Ok(t) => t,
                     Err(_) => continue,
                 };
+
+                // When we have a seeded session, always use that session file
+                // (it was created before spawning, so we can't filter by timestamp)
+                if let Some(ref session_id) = self.seeded_session_id {
+                    let expected_name = format!("{}.jsonl", session_id);
+                    let file_name =
+                        path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+                    if file_name == expected_name {
+                        debug!("Found seeded session file: {}", path.display());
+                        return Ok(Some(path));
+                    }
+                }
 
                 // Skip files modified before the agent was spawned (they're from previous sessions)
                 if let Some(spawned_at) = *self.agent_spawned_at.lock().unwrap() {
@@ -1313,6 +1343,8 @@ impl NativeTuiHarnessBuilder {
 
     /// Build the harness.
     pub async fn build(self) -> Result<NativeTuiHarness> {
+        use crate::session_seeding::SessionSeeder;
+
         // Load scenario
         let scenario =
             Scenario::from_file(&self.scenario_path).context("Failed to load scenario")?;
@@ -1328,6 +1360,19 @@ impl NativeTuiHarnessBuilder {
             portpicker::pick_unused_port().unwrap_or(18090)
         });
 
+        // Perform session seeding for agents that support it
+        // If the scenario has historical events (before sessionStart), seed them
+        let seeded_session_id = match self.agent_type {
+            AgentType::ClaudeCode => {
+                let seeder = SessionSeeder::new(&working_dir);
+                seeder
+                    .seed_claude_code_session(&scenario)
+                    .context("Failed to seed Claude Code session")?
+            }
+            // Other agents: session seeding not yet implemented
+            _ => None,
+        };
+
         Ok(NativeTuiHarness::new(
             self.agent_type,
             scenario,
@@ -1337,6 +1382,7 @@ impl NativeTuiHarnessBuilder {
             self.idle_timeout,
             proxy_port,
             self.capture_terminal_output,
+            seeded_session_id,
         ))
     }
 }
