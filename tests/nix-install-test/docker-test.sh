@@ -125,39 +125,40 @@ trap cleanup_on_exit EXIT TERM
 # CI mode detection
 ci_mode=""
 
+# All logging functions output to stderr so they don't pollute function return values
 info() {
   if [ -n "$ci_mode" ]; then
-    echo "[INFO] $*"
+    echo "[INFO] $*" >&2
   else
-    echo -e "${BLUE}[INFO]${NC} $*"
+    echo -e "${BLUE}[INFO]${NC} $*" >&2
   fi
 }
 warn() {
   if [ -n "$ci_mode" ]; then
-    echo "[WARN] $*"
+    echo "[WARN] $*" >&2
   else
-    echo -e "${YELLOW}[WARN]${NC} $*"
+    echo -e "${YELLOW}[WARN]${NC} $*" >&2
   fi
 }
 error() {
   if [ -n "$ci_mode" ]; then
-    echo "[ERROR] $*"
+    echo "[ERROR] $*" >&2
   else
-    echo -e "${RED}[ERROR]${NC} $*"
+    echo -e "${RED}[ERROR]${NC} $*" >&2
   fi
 }
 success() {
   if [ -n "$ci_mode" ]; then
-    echo "[PASS] $*"
+    echo "[PASS] $*" >&2
   else
-    echo -e "${GREEN}[PASS]${NC} $*"
+    echo -e "${GREEN}[PASS]${NC} $*" >&2
   fi
 }
 fail() {
   if [ -n "$ci_mode" ]; then
-    echo "[FAIL] $*"
+    echo "[FAIL] $*" >&2
   else
-    echo -e "${RED}[FAIL]${NC} $*"
+    echo -e "${RED}[FAIL]${NC} $*" >&2
   fi
 }
 die() {
@@ -667,9 +668,9 @@ get_cached_base_image() {
       echo "$cache_tag"
       return 0
     else
-      warn "Cached image $cache_tag exists but is corrupted, rebuilding..."
-      # Remove the corrupted image
-      docker rmi "$cache_tag" >/dev/null 2>&1 || true
+      warn "Cached image $cache_tag exists but is corrupted, rebuilding..." >&2
+      # Remove the corrupted image (redirect all output to stderr so it doesn't pollute return value)
+      docker rmi "$cache_tag" >&2 || true
     fi
   fi
 
@@ -682,10 +683,19 @@ get_cached_base_image() {
 
   # Create container, install packages, commit as new image
   local container_name="${CONTAINER_PREFIX}cache-build-$(date +%s)"
-  if ! docker run -d --name "$container_name" "$distro" /bin/sh -c "while true; do sleep 1; done" 2>/dev/null; then
+  info "Creating container $container_name from $distro..."
+  # Redirect docker output to stderr so it appears in logs (not captured by caller)
+  if ! docker run -d --name "$container_name" "$distro" /bin/sh -c "while true; do sleep 1; done" >&2; then
+    warn "First run attempt failed, trying fallback..." >&2
     # Fallback: try with sleep
-    docker run -d --name "$container_name" "$distro" sleep 3600 >/dev/null 2>&1 || true
+    if ! docker run -d --name "$container_name" "$distro" sleep 3600 >&2; then
+      error "Failed to create container from $distro" >&2
+      rm -rf "$tmpdir"
+      echo "$distro"
+      return 1
+    fi
   fi
+  info "Container created, waiting for it to start..." >&2
 
   # Wait for container to be running (max 30 seconds)
   local wait_count=0
@@ -699,19 +709,48 @@ get_cached_base_image() {
     wait_count=$((wait_count + 1))
   done
 
+  # Verify container is actually running
+  local final_state
+  final_state=$(docker inspect -f '{{.State.Status}}' "$container_name" 2>/dev/null || echo "unknown")
+  if [ "$final_state" != "running" ]; then
+    error "Container $container_name is not running (state: $final_state)" >&2
+    docker logs "$container_name" | tail -10 >&2 || true
+    docker rm -f "$container_name" >&2 || true
+    rm -rf "$tmpdir"
+    echo "$distro"
+    return 1
+  fi
+
   # Copy and run setup script
   docker cp "$tmpdir/setup.sh" "$container_name:/setup.sh"
-  if docker exec "$container_name" /bin/sh /setup.sh; then
+  info "Running setup script in container..." >&2
+  if docker exec "$container_name" /bin/sh /setup.sh >&2; then
     docker commit "$container_name" "$cache_tag" >/dev/null
-    info "Cached base image created: $cache_tag"
-    echo "$cache_tag"
+    # Verify the image was actually created (with retry)
+    local image_ok=false
+    for _ in 1 2 3; do
+      if docker image inspect "$cache_tag" >/dev/null 2>&1; then
+        info "Cached base image created: $cache_tag" >&2
+        image_ok=true
+        break
+      fi
+      sleep 1
+    done
+    if [ "$image_ok" = "true" ]; then
+      echo "$cache_tag"
+    else
+      warn "docker commit succeeded but image $cache_tag not found!" >&2
+      echo "$distro"
+    fi
   else
-    warn "Failed to build cache, using original: $distro"
+    warn "Failed to build cache for $distro (exit code: $?)" >&2
+    # Show the last lines of container logs for debugging
+    docker logs "$container_name" | tail -20 >&2 || true
     echo "$distro"
   fi
 
-  # Cleanup
-  docker rm -f "$container_name" >/dev/null 2>&1 || true
+  # Cleanup (redirect to stderr so it doesn't pollute function return value)
+  docker rm -f "$container_name" >&2 || true
   rm -rf "$tmpdir"
 }
 
@@ -1559,16 +1598,33 @@ build_cache_only() {
     local cache_tag
     cache_tag=$(get_cached_base_image "$distro")
 
+    echo "DEBUG: get_cached_base_image returned: '$cache_tag'" >&2
+
     if [ -n "$cache_tag" ]; then
-      if docker image inspect "$cache_tag" >/dev/null 2>&1; then
+      # Retry inspect a few times in case of race condition
+      local inspect_ok=false
+      for _ in 1 2 3; do
+        echo "DEBUG: Checking docker image inspect '$cache_tag' (attempt $_)" >&2
+        if docker image inspect "$cache_tag" >/dev/null 2>&1; then
+          echo "DEBUG: docker image inspect succeeded" >&2
+          inspect_ok=true
+          break
+        fi
+        echo "DEBUG: docker image inspect failed, retrying..." >&2
+        sleep 1
+      done
+      if [ "$inspect_ok" = "true" ]; then
         success "Cache ready for $distro: $cache_tag"
         ((built++)) || true
       else
-        fail "Failed to build cache for $distro"
+        fail "Failed to verify cache for $distro (tag: $cache_tag)"
+        echo "DEBUG: All docker image inspect attempts failed" >&2
+        echo "DEBUG: Available images:" >&2
+        docker images | grep ah-test-base >&2 || true
         ((failed++)) || true
       fi
     else
-      fail "Failed to get cache tag for $distro"
+      fail "Failed to get cache tag for $distro (empty result)"
       ((failed++)) || true
     fi
   done
