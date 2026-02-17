@@ -8,8 +8,9 @@
 //! generation and validation logic.
 
 use ah_core::{LogLevel, SessionEvent};
-use ah_domain_types::TaskState;
-use ah_tui::settings::KeyboardOperation;
+use ah_domain_types::{AgentSoftware, TaskState};
+use ah_tui::settings::{FontStyle, KeyboardOperation, SelectionDialogStyle, Settings};
+use ah_tui::tui_config::TuiConfig;
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, ModalState, MouseAction, ViewModel};
 use chrono::Utc;
@@ -291,6 +292,360 @@ pub fn arb_session_event() -> impl Strategy<Value = SessionEvent> {
             description: if desc.is_empty() { None } else { Some(desc) },
             ts: Utc::now(),
         }),
+    ]
+}
+
+/// Generate a random [`AgentSoftware`] variant from all 13 supported agent types.
+///
+/// Covers: Codex, Claude, Copilot, Gemini, Opencode, Qwen, CursorCli, Goose,
+/// Acp, CloudCodex, CloudCopilot, CloudCursor, CloudJules. Each agent type
+/// has a distinct icon/label in the dashboard, so this exercises all rendering
+/// paths for agent card diversity.
+#[allow(dead_code)]
+pub fn arb_agent_software() -> impl Strategy<Value = AgentSoftware> {
+    prop_oneof![
+        Just(AgentSoftware::Codex),
+        Just(AgentSoftware::Claude),
+        Just(AgentSoftware::Copilot),
+        Just(AgentSoftware::Gemini),
+        Just(AgentSoftware::Opencode),
+        Just(AgentSoftware::Qwen),
+        Just(AgentSoftware::CursorCli),
+        Just(AgentSoftware::Goose),
+        Just(AgentSoftware::Acp),
+        Just(AgentSoftware::CloudCodex),
+        Just(AgentSoftware::CloudCopilot),
+        Just(AgentSoftware::CloudCursor),
+        Just(AgentSoftware::CloudJules),
+    ]
+}
+
+/// Generate a randomized [`Settings`] struct with all fields varying.
+///
+/// This exercises code paths that depend on settings values: `activity_rows=0`
+/// (no activity section), `font_style=Ascii` (fallback symbols instead of
+/// emoji), `workspace_suggestions=false` (no autocomplete), etc.
+///
+/// Fields that take `Option<T>` are generated with a mix of `None` (inherit
+/// default) and `Some(random_value)` to exercise both branches.
+#[allow(dead_code)]
+pub fn arb_settings() -> impl Strategy<Value = Settings> {
+    (
+        proptest::option::of(0usize..=50), // active_sessions_activity_rows
+        proptest::option::of(prop_oneof![
+            // font_style
+            Just(FontStyle::Unicode),
+            Just(FontStyle::NerdFont),
+            Just(FontStyle::Ascii),
+        ]),
+        proptest::option::of(prop_oneof![
+            // selection_dialog_style
+            Just(SelectionDialogStyle::Modal),
+            Just(SelectionDialogStyle::Inline),
+            Just(SelectionDialogStyle::Default),
+        ]),
+        proptest::option::of(proptest::bool::ANY), // autocomplete_show_border
+        proptest::option::of(proptest::bool::ANY), // workspace_suggestions
+        proptest::option::of(proptest::bool::ANY), // workspace_terms_menu
+        proptest::option::of(proptest::bool::ANY), // mouse_enabled
+        proptest::option::of(proptest::bool::ANY), // agent_allow_network
+        proptest::option::of(proptest::bool::ANY), // agent_record_sessions
+        proptest::option::of(proptest::bool::ANY), // agent_arena_non_interactive
+    )
+        .prop_map(
+            |(
+                activity_rows,
+                font_style,
+                dialog_style,
+                autocomplete_border,
+                ws_suggestions,
+                ws_terms_menu,
+                mouse,
+                allow_net,
+                record,
+                arena_non_interactive,
+            )| {
+                Settings {
+                    active_sessions_activity_rows: activity_rows,
+                    font_style,
+                    selection_dialog_style: dialog_style,
+                    autocomplete_show_border: autocomplete_border,
+                    workspace_suggestions: ws_suggestions,
+                    workspace_terms_menu: ws_terms_menu,
+                    mouse_enabled: mouse,
+                    agent_allow_network: allow_net,
+                    agent_record_sessions: record,
+                    agent_arena_non_interactive: arena_non_interactive,
+                    ..Default::default()
+                }
+            },
+        )
+}
+
+/// Generate a randomized [`TuiConfig`] struct with key rendering fields varying.
+///
+/// Exercises configuration-driven rendering: `high_contrast`, `activity_lines_count`,
+/// `word_wrap`, theme selection, and font style overrides.
+#[allow(dead_code)]
+pub fn arb_tui_config() -> impl Strategy<Value = TuiConfig> {
+    (
+        proptest::option::of(proptest::bool::ANY), // high_contrast
+        proptest::option::of(0usize..=50),         // activity_lines_count
+        proptest::option::of(proptest::bool::ANY), // word_wrap
+        proptest::option::of(prop_oneof![
+            // theme
+            Just("default".to_string()),
+            Just("high_contrast".to_string()),
+        ]),
+        proptest::option::of(prop_oneof![
+            // tui_font_style
+            Just("unicode".to_string()),
+            Just("nerdfont".to_string()),
+            Just("ascii".to_string()),
+        ]),
+        proptest::option::of(proptest::bool::ANY), // mouse_interaction
+    )
+        .prop_map(
+            |(high_contrast, activity_lines, word_wrap, theme, font_style, mouse)| TuiConfig {
+                high_contrast,
+                activity_lines_count: activity_lines,
+                word_wrap,
+                theme,
+                tui_font_style: font_style,
+                mouse_interaction: mouse,
+                ..Default::default()
+            },
+        )
+}
+
+/// Generate adversarial task titles that exercise title truncation edge cases.
+///
+/// Produces titles at and around `MAX_TITLE_CHARS` (96 chars), including:
+/// - Empty title (0 chars)
+/// - Exactly at the boundary (96 chars)
+/// - One char over (97 chars)
+/// - Very long (200+ chars)
+/// - CJK characters (display width 2 per char, so 48 CJK chars = 96 display cols)
+/// - Titles with embedded newlines (should be replaced or stripped by the renderer)
+#[allow(dead_code)]
+pub fn arb_task_title() -> impl Strategy<Value = String> {
+    prop_oneof![
+        // Empty title
+        Just(String::new()),
+        // Short ASCII title
+        "[a-zA-Z0-9 ]{1,20}",
+        // Exactly 96 chars (MAX_TITLE_CHARS boundary)
+        Just("A".repeat(96)),
+        // One char over the boundary
+        Just("B".repeat(97)),
+        // Very long title (200+ chars)
+        Just("C".repeat(250)),
+        // CJK title (each char is display width 2, so 48 = 96 display columns)
+        Just("\u{4E00}".repeat(48)),
+        // CJK title one over boundary (49 chars = 98 display columns)
+        Just("\u{4E00}".repeat(49)),
+        // Title with embedded newlines
+        Just("Line one\nLine two\nLine three".to_string()),
+        // Title with tabs and mixed whitespace
+        Just("Tab\there\t\tand spaces".to_string()),
+        // Title with emoji (variable display width)
+        Just("\u{1F600}\u{1F604}\u{1F609} Emoji task \u{1F680}".to_string()),
+    ]
+}
+
+/// Generate a correlated ToolUse + ToolResult event pair with matching execution IDs.
+///
+/// This fills the gap in `arb_session_event()` which intentionally excludes
+/// tool-related events because they require correlated `tool_execution_id`.
+/// This strategy produces a vec of exactly 2 events: a `SessionEvent::Log` with
+/// a ToolUse-style `tool_execution_id`, followed by a second `SessionEvent::Log`
+/// completing the same execution.
+#[allow(dead_code)]
+pub fn arb_tool_correlated_events() -> impl Strategy<Value = Vec<SessionEvent>> {
+    (
+        "[a-z]{3,8}".prop_map(|s| format!("tool-exec-{s}")),
+        arb_short_string(),
+        arb_short_string(),
+    )
+        .prop_map(|(exec_id, msg1, msg2)| {
+            vec![
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!("Starting: {msg1}"),
+                    tool_execution_id: Some(exec_id.clone()),
+                    ts: Utc::now(),
+                },
+                SessionEvent::Log {
+                    level: LogLevel::Info,
+                    message: format!("Completed: {msg2}"),
+                    tool_execution_id: Some(exec_id),
+                    ts: Utc::now(),
+                },
+            ]
+        })
+}
+
+/// Generate a large viewport suitable for 4K+ rendering tests.
+///
+/// Produces viewports in the range (240,60) to (480,120), well beyond the
+/// standard `DASHBOARD_VIEWPORTS` which top out at (188,45). These extreme
+/// sizes exercise grid layout overflow, column count calculations at wide
+/// terminals, and buffer allocation limits.
+#[allow(dead_code)]
+pub fn arb_large_viewport() -> impl Strategy<Value = (u16, u16)> {
+    (240u16..=480, 60u16..=120)
+}
+
+/// Generate a random settings dialog operation for fuzzing the Settings modal.
+///
+/// Covers all interactive paths within the settings dialog:
+/// - Tab switching (General, Keyboard, Agent, ActiveAgents)
+/// - Field navigation (up/down within a tab)
+/// - Scope cycling (User → Project → RepoUser → System)
+/// - Value toggling (for boolean fields)
+/// - Escape (dismiss dialog)
+///
+/// These operations map to the `SettingsDialogState` methods: `next_tab()`,
+/// `previous_tab()`, `navigate_up()`, `navigate_down()`, `cycle_current_field()`.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum SettingsDialogOp {
+    /// Switch to the next tab.
+    NextTab,
+    /// Switch to the previous tab.
+    PrevTab,
+    /// Navigate to the next field within the current tab.
+    FieldDown,
+    /// Navigate to the previous field within the current tab.
+    FieldUp,
+    /// Cycle the current field's value forward (for enum/bool fields).
+    CycleForward,
+    /// Cycle the current field's value backward.
+    CycleBackward,
+    /// Toggle scope selector focus.
+    ToggleScopeFocus,
+    /// Press Escape (dismiss dialog or exit scope selector).
+    Escape,
+    /// Press Enter (confirm/activate current field).
+    Enter,
+}
+
+#[allow(dead_code)]
+pub fn arb_settings_dialog_op() -> impl Strategy<Value = SettingsDialogOp> {
+    prop_oneof![
+        Just(SettingsDialogOp::NextTab),
+        Just(SettingsDialogOp::PrevTab),
+        Just(SettingsDialogOp::FieldDown),
+        Just(SettingsDialogOp::FieldUp),
+        Just(SettingsDialogOp::CycleForward),
+        Just(SettingsDialogOp::CycleBackward),
+        Just(SettingsDialogOp::ToggleScopeFocus),
+        Just(SettingsDialogOp::Escape),
+        Just(SettingsDialogOp::Enter),
+    ]
+}
+
+/// Generate a complete [`KeyboardOperation`] from all 82 variants.
+///
+/// This extends `arb_keyboard_operation()` (which covers the 31 most common
+/// variants) to include every defined operation, catching handlers that
+/// silently ignore or panic on rare operations.
+#[allow(dead_code)]
+pub fn arb_keyboard_operation_extended() -> impl Strategy<Value = KeyboardOperation> {
+    prop_oneof![
+        // === Cursor Movement (19) ===
+        Just(KeyboardOperation::MoveToBeginningOfLine),
+        Just(KeyboardOperation::MoveToEndOfLine),
+        Just(KeyboardOperation::MoveForwardOneCharacter),
+        Just(KeyboardOperation::MoveBackwardOneCharacter),
+        Just(KeyboardOperation::MoveToNextLine),
+        Just(KeyboardOperation::MoveToPreviousLine),
+        Just(KeyboardOperation::MoveForwardOneWord),
+        Just(KeyboardOperation::MoveBackwardOneWord),
+        Just(KeyboardOperation::MoveToBeginningOfSentence),
+        Just(KeyboardOperation::MoveToEndOfSentence),
+        Just(KeyboardOperation::ScrollDownOneScreen),
+        Just(KeyboardOperation::ScrollUpOneScreen),
+        Just(KeyboardOperation::RecenterScreenOnCursor),
+        Just(KeyboardOperation::MoveToBeginningOfDocument),
+        Just(KeyboardOperation::MoveToEndOfDocument),
+        Just(KeyboardOperation::MoveToBeginningOfParagraph),
+        Just(KeyboardOperation::MoveToEndOfParagraph),
+        Just(KeyboardOperation::GoToLineNumber),
+        Just(KeyboardOperation::MoveToMatchingParenthesis),
+        // === Editing and Deletion (22) ===
+        Just(KeyboardOperation::DeleteCharacterForward),
+        Just(KeyboardOperation::DeleteCharacterBackward),
+        Just(KeyboardOperation::DeleteWordForward),
+        Just(KeyboardOperation::DeleteWordBackward),
+        Just(KeyboardOperation::DeleteToEndOfLine),
+        Just(KeyboardOperation::DeleteToBeginningOfLine),
+        Just(KeyboardOperation::Cut),
+        Just(KeyboardOperation::Copy),
+        Just(KeyboardOperation::Paste),
+        Just(KeyboardOperation::CycleThroughClipboard),
+        Just(KeyboardOperation::TransposeCharacters),
+        Just(KeyboardOperation::TransposeWords),
+        Just(KeyboardOperation::Undo),
+        Just(KeyboardOperation::Redo),
+        Just(KeyboardOperation::OpenNewLine),
+        Just(KeyboardOperation::IndentOrComplete),
+        Just(KeyboardOperation::MoveToNextField),
+        Just(KeyboardOperation::MoveToPreviousField),
+        Just(KeyboardOperation::DismissOverlay),
+        Just(KeyboardOperation::ToggleInsertMode),
+        Just(KeyboardOperation::IncrementValue),
+        Just(KeyboardOperation::DecrementValue),
+        // === Text Transformation (5) ===
+        Just(KeyboardOperation::UppercaseWord),
+        Just(KeyboardOperation::LowercaseWord),
+        Just(KeyboardOperation::CapitalizeWord),
+        Just(KeyboardOperation::JustifyParagraph),
+        Just(KeyboardOperation::JoinLines),
+        // === Session Viewer (2) ===
+        Just(KeyboardOperation::MoveToNextSnapshot),
+        Just(KeyboardOperation::MoveToPreviousSnapshot),
+        // === Formatting (3) ===
+        Just(KeyboardOperation::Bold),
+        Just(KeyboardOperation::Italic),
+        Just(KeyboardOperation::Underline),
+        // === Code Editing (6) ===
+        Just(KeyboardOperation::ToggleComment),
+        Just(KeyboardOperation::DuplicateLineSelection),
+        Just(KeyboardOperation::MoveLineUp),
+        Just(KeyboardOperation::MoveLineDown),
+        Just(KeyboardOperation::IndentRegion),
+        Just(KeyboardOperation::DedentRegion),
+        // === Search and Replace (6) ===
+        Just(KeyboardOperation::IncrementalSearchForward),
+        Just(KeyboardOperation::IncrementalSearchBackward),
+        Just(KeyboardOperation::FindAndReplace),
+        Just(KeyboardOperation::FindAndReplaceWithRegex),
+        Just(KeyboardOperation::FindNext),
+        Just(KeyboardOperation::FindPrevious),
+        // === Mark and Region (3) ===
+        Just(KeyboardOperation::SetMark),
+        Just(KeyboardOperation::SelectWordUnderCursor),
+        Just(KeyboardOperation::SelectAll),
+        // === Navigation (4) ===
+        Just(KeyboardOperation::NavigateUp),
+        Just(KeyboardOperation::NavigateDown),
+        Just(KeyboardOperation::NavigateLeft),
+        Just(KeyboardOperation::NavigateRight),
+        // === Application Actions (10) ===
+        Just(KeyboardOperation::DraftNewTask),
+        Just(KeyboardOperation::ShowLaunchOptions),
+        Just(KeyboardOperation::LaunchAndFocus),
+        Just(KeyboardOperation::LaunchInSplitView),
+        Just(KeyboardOperation::LaunchInSplitViewAndFocus),
+        Just(KeyboardOperation::LaunchInHorizontalSplit),
+        Just(KeyboardOperation::LaunchInVerticalSplit),
+        Just(KeyboardOperation::ActivateCurrentItem),
+        Just(KeyboardOperation::DeleteCurrentTask),
+        Just(KeyboardOperation::FocusDashboard),
+        // === Global Navigation (2) ===
+        Just(KeyboardOperation::OpenRepositorySwitcher),
+        Just(KeyboardOperation::OpenBranchSwitcher),
     ]
 }
 

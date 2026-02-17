@@ -1145,3 +1145,140 @@ proptest! {
         }
     }
 }
+
+// ===========================================================================
+// Extended interleaved tests: tool-correlated events, high-frequency storms
+// ===========================================================================
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 4096,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: send correlated ToolUse/ToolResult event pairs (matching
+    /// tool_execution_id) to task cards, interleaved with keyboard navigation.
+    ///
+    /// The existing arb_session_event() intentionally excludes tool events
+    /// because they require correlated IDs. This test fills that gap by
+    /// using arb_tool_correlated_events() to generate matched pairs.
+    ///
+    /// Targets bugs where:
+    /// - ToolUse starts a spinner/progress indicator that is never cleared
+    ///   by the matching ToolResult
+    /// - Mismatched tool_execution_ids cause activity entries to accumulate
+    ///   without bound
+    /// - last_tool_use_event tracking breaks when multiple tool pairs overlap
+    #[test]
+    fn fuzz_interleaved_tool_correlated_events(
+        tool_pairs in proptest::collection::vec(
+            support::proptest_strategies::arb_tool_correlated_events(),
+            5..20
+        ),
+        keys in proptest::collection::vec(arb_key_event(), 10..40)
+    ) {
+        let theme = Theme::default();
+        let settings = Settings::default();
+        let mut vm = common::build_view_model();
+
+        let cards = make_active_task_cards(4);
+        vm.task_cards = cards;
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        let card_ids: Vec<String> = vm
+            .task_cards
+            .iter()
+            .map(|c| c.lock().unwrap().id.clone())
+            .collect();
+
+        let mut key_idx = 0;
+
+        for (pair_idx, events) in tool_pairs.iter().enumerate() {
+            let target_card = pair_idx % card_ids.len();
+
+            // Send the correlated events to the target card.
+            for event in events {
+                let card_arc = &vm.task_cards[target_card];
+                let mut card = card_arc.lock().unwrap();
+                card.process_task_event(event.clone(), &settings);
+            }
+
+            // Interleave with navigation keys.
+            for _ in 0..2 {
+                if key_idx < keys.len() {
+                    let _ = vm.handle_key_event(keys[key_idx]);
+                    key_idx += 1;
+                }
+            }
+
+            assert_focus_valid(&vm);
+        }
+
+        // Final render.
+        let buffer = render_dashboard_buffer(&mut vm, 160, 40, &theme);
+        assert_buffer_invariants(&buffer, "tool_correlated_events final");
+        assert_draft_focus_valid(&vm);
+    }
+
+    /// Fuzz: event storm — deliver 10x the normal event rate per operation
+    /// round. Each step sends 10 session events to random cards before a
+    /// single key event. This exercises the scenario where the event bus
+    /// delivers a burst of queued events between UI frames.
+    ///
+    /// Targets bugs where:
+    /// - Activity entry vectors grow unboundedly during event bursts
+    /// - Rapid state transitions (Running→Paused→Running×10) leave stale
+    ///   status indicators
+    /// - Card heights change multiple times between renders, causing stale
+    ///   grid layout
+    #[test]
+    fn fuzz_interleaved_high_frequency_events(
+        events_per_round in proptest::collection::vec(
+            proptest::collection::vec(arb_session_event(), 5..15),
+            20..60
+        ),
+        keys in proptest::collection::vec(arb_key_event(), 20..60)
+    ) {
+        let theme = Theme::default();
+        let settings = Settings::default();
+        let mut vm = common::build_view_model();
+
+        let cards = make_active_task_cards(6);
+        vm.task_cards = cards;
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        for (round, (events_batch, key)) in
+            events_per_round.iter().zip(keys.iter()).enumerate()
+        {
+            // Deliver the event burst to random cards.
+            for (ei, event) in events_batch.iter().enumerate() {
+                let target = (round * 3 + ei) % vm.task_cards.len();
+                let card_arc = &vm.task_cards[target];
+                let mut card = card_arc.lock().unwrap();
+                card.process_task_event(event.clone(), &settings);
+            }
+
+            // Single key event.
+            let _ = vm.handle_key_event(*key);
+            assert_focus_valid(&vm);
+
+            // Render every 10 rounds.
+            if (round + 1) % 10 == 0 {
+                let buffer = render_dashboard_buffer(&mut vm, 160, 40, &theme);
+                assert_buffer_invariants(
+                    &buffer,
+                    &format!("high_freq_events render round #{}", round + 1),
+                );
+            }
+        }
+
+        // Final render.
+        let buffer = render_dashboard_buffer(&mut vm, 160, 40, &theme);
+        assert_buffer_invariants(&buffer, "high_freq_events final");
+        assert_draft_focus_valid(&vm);
+    }
+}

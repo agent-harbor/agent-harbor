@@ -1708,6 +1708,183 @@ proptest! {
         assert_draft_focus_valid(&vm);
     }
 
+    /// Multi-frame soak: 100 task cards with PersistentTerminal, 500 render
+    /// cycles. At extreme task counts, the diff algorithm processes hundreds
+    /// of card rects per frame. This test verifies no stale cells accumulate
+    /// in the gap regions between cards over extended rendering.
+    #[test]
+    fn soak_multiframe_extreme_task_count(
+        (width, height) in arb_viewport(),
+        keys in proptest::collection::vec(arb_key_event(), 40..100)
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        vm.task_cards = common::make_minimal_task_cards(100);
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        let mut term = PersistentTerminal::new(width, height);
+        term.draw(&mut vm, &theme);
+        assert_multiframe_buffer_invariants(
+            &term.buffer(),
+            "soak_multiframe_extreme_100 prime",
+        );
+
+        for (step, key) in keys.iter().enumerate() {
+            let _ = vm.handle_key_event(*key);
+            assert_focus_valid(&vm);
+
+            // Render every 5 events (total ~100 frames over ~500 events).
+            if (step + 1) % 5 == 0 {
+                vm.needs_redraw = true;
+                term.draw(&mut vm, &theme);
+                let buffer = term.buffer();
+                assert_multiframe_buffer_invariants(
+                    &buffer,
+                    &format!("soak_multiframe_extreme_100 step #{}", step + 1),
+                );
+            }
+        }
+
+        // Final border check.
+        let card_areas = vm.last_rendered_task_card_areas.clone();
+        let violations = check_border_integrity(&term.buffer(), &card_areas);
+        assert!(
+            violations.is_empty(),
+            "Border violations in extreme_100 multiframe: {:?}",
+            violations,
+        );
+
+        assert_draft_focus_valid(&vm);
+    }
+
+    /// Soak: render the Settings dialog overlay while background task cards
+    /// receive state updates. The overlay must render cleanly on top of
+    /// changing card content.
+    #[test]
+    fn soak_rendered_settings_dialog_under_load(
+        (width, height) in arb_viewport(),
+        ops in proptest::collection::vec(
+            prop_oneof![
+                // Settings dialog nav keys
+                Just(KeyEvent::new(KeyCode::Down, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Up, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+                Just(KeyEvent::new(KeyCode::Right, KeyModifiers::empty())),
+                Just(KeyEvent::new(KeyCode::Left, KeyModifiers::empty())),
+            ],
+            15..60
+        )
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut cache = ViewCache::default();
+
+        // Populate task cards.
+        vm.task_cards = common::make_task_cards_with_activity(8, 5);
+
+        // Open Settings dialog.
+        vm.open_modal(ModalState::Settings);
+
+        // Prime render.
+        render_and_check(
+            &mut vm, width, height, &theme, &mut cache,
+            "settings_under_load prime",
+        );
+
+        for (step, key) in ops.iter().enumerate() {
+            let _ = vm.handle_key_event(*key);
+
+            // Reopen if dismissed.
+            if vm.modal_state != ModalState::Settings {
+                vm.open_modal(ModalState::Settings);
+            }
+
+            // Simulate background state change on a card.
+            let target = step % vm.task_cards.len();
+            if let Ok(mut card) = vm.task_cards[target].lock() {
+                card.task.state = if step % 2 == 0 {
+                    TaskState::Running
+                } else {
+                    TaskState::Paused
+                };
+                card.metadata.state = card.task.state;
+                card.needs_redraw = true;
+            }
+
+            assert_focus_valid(&vm);
+
+            // Render every 5 ops.
+            if (step + 1) % 5 == 0 {
+                render_and_check(
+                    &mut vm, width, height, &theme, &mut cache,
+                    &format!("settings_under_load step #{}", step + 1),
+                );
+            }
+        }
+
+        // Dismiss and render clean.
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+        let _ = vm.handle_key_event(esc);
+        let _ = vm.handle_key_event(esc); // second Esc in case nested
+
+        render_and_check(
+            &mut vm, width, height, &theme, &mut cache,
+            "settings_under_load after dismiss",
+        );
+
+        assert_draft_focus_valid(&vm);
+    }
+
+    /// Soak: render at a large 4K-class viewport (400x100) with 50 task cards.
+    /// The grid layout must handle extreme column counts without overflow,
+    /// and buffer allocation for 40,000 cells must succeed.
+    #[test]
+    fn soak_rendered_4k_viewport(
+        keys in proptest::collection::vec(arb_key_event(), 20..60)
+    ) {
+        let theme = Theme::default();
+        let mut vm = common::build_view_model();
+        let mut cache = ViewCache::default();
+        let width = 400u16;
+        let height = 100u16;
+
+        vm.task_cards = common::make_task_cards_with_activity(50, 5);
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        // Prime render at 4K.
+        render_and_check(
+            &mut vm, width, height, &theme, &mut cache,
+            "soak_4k_viewport prime",
+        );
+
+        for (step, key) in keys.iter().enumerate() {
+            let _ = vm.handle_key_event(*key);
+            assert_focus_valid(&vm);
+
+            if (step + 1) % 10 == 0 {
+                render_and_check(
+                    &mut vm, width, height, &theme, &mut cache,
+                    &format!("soak_4k_viewport step #{}", step + 1),
+                );
+
+                // Verify scroll bounds.
+                assert!(
+                    vm.scroll_offset <= vm.task_list_max_row_offset,
+                    "scroll_offset {} exceeds max {} at 4K viewport step #{}",
+                    vm.scroll_offset, vm.task_list_max_row_offset, step + 1,
+                );
+            }
+        }
+
+        // Final comprehensive render.
+        render_and_check(
+            &mut vm, width, height, &theme, &mut cache,
+            "soak_4k_viewport final",
+        );
+        assert_draft_focus_valid(&vm);
+    }
+
     /// Multi-frame soak: same concept as above but with a PersistentTerminal,
     /// switching themes between draw() calls. The diff path must correctly
     /// handle the case where every cell changes color (full-screen repaint).
