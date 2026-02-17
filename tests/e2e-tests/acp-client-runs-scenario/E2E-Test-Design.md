@@ -46,7 +46,6 @@ that supports multiple delivery mechanisms and verification dimensions:
 │  ┌─────────────────────────────────────────────────────────────────────┐   │
 │  │                      TestHarness Trait                               │   │
 │  │  • send_prompt(prompt) → Vec<TestEvent>                             │   │
-│  │  • inject_tool_result(tool_id, result)                              │   │
 │  │  • last_stop_reason() → Option<StopReason>                          │   │
 │  │  • cleanup()                                                         │   │
 │  └──────────────────────┬──────────────────────────────────────────────┘   │
@@ -222,19 +221,34 @@ pub trait TestHarness: Send + Sync {
     /// Send a prompt and collect all resulting events
     async fn send_prompt(&mut self, prompt: &str) -> Result<Vec<TestEvent>>;
 
-    /// Inject a tool result for a pending tool call
-    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()>;
-
     /// Get the stop reason from the last prompt response
     fn last_stop_reason(&self) -> Option<StopReason>;
 
     /// Clean up resources (processes, connections, temp files)
     async fn cleanup(&mut self) -> Result<()>;
+
+    /// DEPRECATED: Inject a tool result for a pending tool call
+    /// This method exists for historical reasons but is not used.
+    /// In the "Mock Only the LLM" architecture, tools execute for real.
+    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()>;
 }
 ```
 
 The `?Send` bound allows harnesses that use `!Send` futures (required for AcpClientHarness
 which uses `LocalSet` for its async runtime).
+
+**Note on `inject_tool_result`:** This method is vestigial from an earlier design where
+tests might inject fake tool results. In the current architecture, tool results come from
+real execution:
+
+- **ACP mode**: The ACP Client (`TestAcpClient`) implements tool handlers that actually
+  execute file operations, terminal commands, etc.
+- **Mock-agent**: Scenario files specify what tool calls the agent makes; the ACP Client
+  executes them for real.
+- **Native TUI**: Agents execute tools directly.
+
+All harness implementations log a warning and return `Ok(())` when this method is called.
+It should be removed in a future cleanup.
 
 ### TestEvent Enum
 
@@ -344,8 +358,7 @@ path for testing ACP protocol compliance.
 
 **Tool Execution**: When the agent invokes tools (e.g., read_text_file, create_terminal),
 `TestAcpClient` handles these requests automatically by actually executing them on the
-test filesystem. The `inject_tool_result()` method is a placeholder for optional
-simulation mode and is NOT used in normal integration tests.
+test filesystem.
 
 ### 2. LocalTaskHarness (Task Manager Socket)
 
@@ -404,9 +417,6 @@ recording and event forwarding infrastructure.
 
 - **Multi-turn conversations limited**: Prompt injection beyond initial launch
   requires further implementation work.
-
-Note: `inject_tool_result()` is not implemented because it's not needed - mock-agent
-handles tool execution internally when used with this harness.
 
 ### 3. RestTaskHarness (REST API + SSE)
 
@@ -489,10 +499,6 @@ creates that file. This makes these true E2E tests with real side-effects.
 - Unique SQLite database per test cell prevents cross-test interference
 - Supports sandbox configuration via `CreateTaskRequest.sandbox`
 - Supports working copy modes via `CreateTaskRequest.working_copy_mode`
-
-Note: `inject_tool_result()` is not implemented because mock-agent handles tool
-execution internally - our ACP client executes real operations based on mock-agent's
-scenario-driven requests.
 
 ### 4. NativeTuiHarness (PTY + Session File Watching)
 
