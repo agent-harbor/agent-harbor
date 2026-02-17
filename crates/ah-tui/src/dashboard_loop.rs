@@ -413,6 +413,12 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     ViewModel::best_effort_kill_all_ah_tmux_windows();
     ViewModel::best_effort_kill_all_ah_tmux_sessions();
 
+    // Restore terminal state (LeaveAlternateScreen, DisableRawMode, etc.) BEFORE killing
+    // our own tmux session. Killing the session closes stdout/stderr, so any escape
+    // sequences written afterwards can't reach the terminal — they get buffered and
+    // dumped as gibberish when the parent shell regains control.
+    terminal::cleanup_terminal();
+
     // If we're running inside a tmux session, kill our own session as a final cleanup step.
     // This prevents orphaned tmux server processes when the dashboard was launched via
     // `create_and_enter_multiplexer_session` (the common path from `ah tui`).
@@ -433,9 +439,6 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
             }
         }
     }
-
-    // Ensure cleanup happens
-    terminal::cleanup_terminal();
 
     Ok(())
 }
