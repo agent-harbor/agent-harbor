@@ -105,11 +105,6 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
         }
     });
 
-    // Tick counter for periodic forced full redraws. Every ~5 seconds (312 ticks
-    // at 16ms) we force a full clear+redraw cycle to flush any accumulated terminal
-    // drift (e.g. from tmux reattach, startup race, or external writes to stdout).
-    let mut tick_count: u32 = 0;
-
     // Main event loop
     loop {
         // Check if we should exit due to interrupt signal
@@ -401,13 +396,6 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                     view_model.settings.mouse_enabled(),
                 ) {
                     error!("Failed to sync mouse capture setting: {}", error);
-                }
-
-                // Periodic forced full redraw every ~5 seconds to flush stale cells
-                tick_count = tick_count.wrapping_add(1);
-                if tick_count.is_multiple_of(312) {
-                    view_model.needs_full_clear = true;
-                    view_model.needs_redraw = true;
                 }
 
                 if view_model.take_exit_request() {
