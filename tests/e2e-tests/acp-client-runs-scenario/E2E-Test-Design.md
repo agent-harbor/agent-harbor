@@ -3,6 +3,17 @@
 This document describes the technical architecture of the E2E test infrastructure
 for validating Agent Client Protocol (ACP) compliance across multiple AI coding agents.
 
+> **Note:** This document provides architectural overview. For full understanding,
+> follow the implementation references linked throughout. Key entry points:
+>
+> - **ACP Protocol**: `crates/ah-agents/src/acp_session.rs`, `crates/ah-rest-server/src/acp_client.rs`
+> - **TTY Capture**: `crates/ah-recorder/src/passthrough_recorder.rs`
+> - **Command Tracing**: `crates/ah-command-trace-shim/src/lib.rs`
+> - **LLM API Proxy**: `crates/llm-api-proxy/src/scenario/mod.rs`
+> - **Session Watchers**: `crates/ah-agents/src/session_watchers/`
+> - **Task Execution**: `crates/ah-core/src/task_executor.rs`
+> - **E2E Test Harnesses**: `tests/e2e-tests/acp-client-runs-scenario/src/`
+
 ## Table of Contents
 
 - [Architecture Overview](#architecture-overview)
@@ -90,6 +101,9 @@ These integration tests mock **only the LLM Provider** - everything else execute
 
 - LLM API responses (via scenario YAML files loaded by LLM API Proxy)
 
+**Implementation:** Scenario playback engine in `crates/llm-api-proxy/src/scenario/mod.rs`.
+Converts scenario timeline events to OpenAI/Anthropic API responses via content-based matching.
+
 **What runs for real:**
 
 - Agent binary (OpenCode, Codex, Claude Code, Goose)
@@ -155,6 +169,11 @@ client decides HOW to run it and provides the results back.
 
 - An **HTTP server** for RestTaskManager (serves REST API)
 - An **ACP Client** for mock-agent (executes tools the agent requests)
+
+**Implementation:** `AcpAgentSession` in `crates/ah-agents/src/acp_session.rs` manages the
+agent subprocess and translates ACP messages to `SessionEvent`. The REST Server's ACP client
+is in `crates/ah-rest-server/src/acp_client.rs`. Mock-agent's scenario executor is
+`ScenarioAgent` in `crates/mock-agent/src/executor.rs`.
 
 ## Test Harness Abstraction
 
@@ -505,6 +524,10 @@ Unlike the other harnesses that use ACP protocol, NativeTuiHarness:
 | Codex      | `~/.codex/sessions/YYYY/MM/DD/{session-id}.rollout.jsonl`        |
 | Goose      | `~/.local/share/goose/sessions/YYYYMMDD_HHMMSS.jsonl`            |
 
+**Implementation:** Session watchers in `crates/ah-agents/src/session_watchers/`:
+`ClaudeCodeSessionWatcher`, `CodexSessionWatcher`, `OpenCodeSessionWatcher`.
+Each uses `IncrementalJsonlParser` to track file offsets and parse new entries.
+
 **Path Encoding for Claude Code:**
 
 Claude Code encodes project paths by replacing `/` with `-`, keeping the leading dash:
@@ -683,6 +706,11 @@ The sandboxed matrix runner extends matrix testing to support multiple dimension
 - **Sandbox profiles** (Disabled, NetworkIsolated, WithNetwork)
 - **Execution modes** (DirectAcp, RestApi, NativeTui)
 
+**Implementation:** `SandboxedMatrixConfig` and `ExecutionMode` enum in
+`tests/e2e-tests/acp-client-runs-scenario/src/sandboxed_matrix_runner.rs`.
+Working copy modes map to `WorkingCopyMode` in `crates/ah-domain-types/src/fs_snapshots.rs`.
+Task execution via `TaskExecutor` trait in `crates/ah-core/src/task_executor.rs`.
+
 #### Execution Modes
 
 The runner supports three execution modes that control how scenarios are executed:
@@ -780,6 +808,14 @@ Key architecture points:
 - TTY output must be parsed to show snapshot markers at correct positions
 - Command trace shim enables subprocess monitoring without modifying agents
 - All channels feed into event correlation for unified SSE event stream
+
+**Implementation:**
+
+- PTY capture: `PassthroughRecorder` in `crates/ah-recorder/src/passthrough_recorder.rs`
+- Command trace shim: `crates/ah-command-trace-shim/src/lib.rs` (hooks `execve`/`posix_spawn`)
+- Proto messages: `CommandStart`, `CommandChunk`, `CommandEnd` in `crates/ah-command-trace-proto/`
+- Proxy notifications: `crates/llm-api-proxy/src/notification_socket.rs`
+- Session watchers: `crates/ah-agents/src/session_watchers/` (per-agent JSONL parsers)
 
 - Test creates task via REST API (POST /api/v1/tasks)
 - Events delivered via SSE (Server-Sent Events)
@@ -1013,6 +1049,10 @@ pub trait AgentBehavior: Send + Sync {
 | OpenCode | Permission request timing | Proactive   | On-demand     |
 
 ## Event Flow and Conversion
+
+**Implementation:** `SessionEvent` enum in `crates/ah-core/src/task_manager.rs` is the core
+event type. `TestEvent` in `tests/e2e-tests/acp-client-runs-scenario/src/test_harness.rs`
+provides protocol-agnostic representation for test assertions.
 
 ### ACP → TestEvent
 
