@@ -42,6 +42,9 @@ async fn test_simple_text_across_working_copy_modes() {
         return;
     }
 
+    // Use REST API execution mode to test full integration including
+    // workspace provisioning via TaskExecutor. This is important for
+    // overlay and snapshot modes which require proper workspace setup.
     let config = SandboxedMatrixConfig {
         agents: vec![AgentType::MockAgent],
         working_copy_modes: caps
@@ -51,7 +54,7 @@ async fn test_simple_text_across_working_copy_modes() {
             .collect(),
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(30),
-        ..Default::default()
+        execution_mode: acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::RestApi,
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {

@@ -699,7 +699,14 @@ async fn run_matrix_cell(
     };
 
     let (events, actual_workspace, harness_error) = match harness_result {
-        Ok((events, workspace)) => (events, Some(workspace), None),
+        Ok((events, workspace)) => {
+            debug!(
+                "Harness completed: events={}, workspace={}",
+                events.len(),
+                workspace.display()
+            );
+            (events, Some(workspace), None)
+        }
         Err(e) => {
             // Log detailed error for debugging
             warn!("Harness failed: {:?}", e);
@@ -820,23 +827,120 @@ async fn run_matrix_cell(
 
     // NOW clean up the working copy AFTER verification
     // Use actual_workspace (from harness result) if available, as it contains the
-    // server-provisioned worktree path for REST API mode
-    if working_copy_mode == "git_worktree" {
-        let worktree_to_remove = actual_workspace.as_ref().unwrap_or(&actual_workspace_path);
-        // Only remove if it's different from source (i.e., it's actually a worktree)
-        if worktree_to_remove != source_dir.path() {
-            if let Err(e) = std::process::Command::new("git")
-                .args([
-                    "worktree",
-                    "remove",
-                    "--force",
-                    worktree_to_remove.to_str().unwrap_or(""),
-                ])
-                .current_dir(source_dir.path())
-                .output()
-            {
-                warn!("Failed to remove git worktree: {}", e);
+    // server-provisioned worktree path for REST API mode.
+    //
+    // This cleanup is needed for ANY mode that creates an isolated workspace, not just git_worktree.
+    // When `ah agent workspace prepare` runs, it may create a worktree as fallback for any mode.
+    //
+    // IMPORTANT: The CLI may create worktrees in ~/.cache/ah/git-worktrees/ which is NOT tracked
+    // by the source repo. We need to handle this case specially.
+    let worktree_to_remove = actual_workspace.as_ref().unwrap_or(&actual_workspace_path);
+
+    // Only remove if it's different from source (i.e., it's actually a worktree/isolated workspace)
+    if working_copy_mode != "in_place" && worktree_to_remove != source_dir.path() {
+        debug!(
+            "Cleaning up worktree: {} (source: {})",
+            worktree_to_remove.display(),
+            source_dir.path().display()
+        );
+
+        // For worktree cleanup, the correct approach is:
+        // 1. First try `git worktree remove <path>` from the SOURCE repo (not from within the worktree)
+        // 2. If that fails, remove the directory and then run `git worktree prune`
+        //
+        // NOTE: `git worktree remove .` from within the worktree does NOT work - you must
+        // specify the worktree path from the main repo's perspective.
+
+        // First, try the proper git worktree remove from the source repo
+        let git_result = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                worktree_to_remove.to_str().unwrap_or(""),
+            ])
+            .current_dir(source_dir.path())
+            .output();
+
+        match git_result {
+            Ok(output) if output.status.success() => {
+                debug!(
+                    "Cleaned up git worktree via 'git worktree remove': {}",
+                    worktree_to_remove.display()
+                );
             }
+            Ok(output) => {
+                // Git worktree remove failed - this can happen if:
+                // - The path is not a worktree (overlay/snapshot modes)
+                // - Git doesn't recognize the worktree reference
+                // Fall back to directory removal + prune
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                debug!(
+                    "git worktree remove failed ({}), trying directory removal",
+                    stderr.trim()
+                );
+
+                if worktree_to_remove.exists() {
+                    if let Err(e) = std::fs::remove_dir_all(worktree_to_remove) {
+                        warn!(
+                            "Failed to remove worktree directory {}: {}",
+                            worktree_to_remove.display(),
+                            e
+                        );
+                    } else {
+                        debug!(
+                            "Removed worktree directory: {}",
+                            worktree_to_remove.display()
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Failed to execute git worktree remove: {}", e);
+                // Try directory removal as fallback
+                if worktree_to_remove.exists() {
+                    let _ = std::fs::remove_dir_all(worktree_to_remove);
+                }
+            }
+        }
+
+        // Always run git worktree prune to clean up any dangling references
+        // This is essential for:
+        // - Worktrees whose directories were removed directly (rm -rf)
+        // - Worktrees in global locations (~/.cache/ah/git-worktrees/)
+        // - Any broken worktree references
+        let prune_result = std::process::Command::new("git")
+            .args(["worktree", "prune", "-v"])
+            .current_dir(source_dir.path())
+            .output();
+
+        match prune_result {
+            Ok(output) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if !stdout.is_empty() {
+                    debug!("git worktree prune output: {}", stdout.trim());
+                }
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!("git worktree prune failed: {}", stderr.trim());
+            }
+            Err(e) => {
+                warn!("Failed to execute git worktree prune: {}", e);
+            }
+        }
+
+        // Verify the worktree was actually cleaned up
+        if worktree_to_remove.exists() {
+            warn!(
+                "Worktree directory still exists after cleanup: {}",
+                worktree_to_remove.display()
+            );
+        } else {
+            debug!(
+                "Worktree directory successfully removed: {}",
+                worktree_to_remove.display()
+            );
         }
     }
 
