@@ -3850,6 +3850,14 @@ exit {}
         // Set AH_HOME for database operations
         cmd.env("AH_HOME", ah_home_dir.path());
 
+        // Pass the daemon socket path from the test's worktree context.
+        // Without this, the subprocess would try to find a daemon socket based on
+        // the test repo's path (agent_start_fs_test), which doesn't have its own daemon.
+        // We want it to use the daemon running for this development worktree.
+        let daemon_socket = ah_domain_types::get_default_socket_path();
+        cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket);
+        eprintln!("Using daemon socket: {}", daemon_socket.display());
+
         let output = cmd.output()?;
         let status = output.status;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -3888,35 +3896,17 @@ exit {}
         // The demo scenario should create 2 checkpoints (one for each agentToolUse step)
         let provider = ah_fs_snapshots::provider_for(&repo_dir)?;
 
-        // Try to list snapshots - this may fail if daemon is not running
+        // Try to list snapshots - this requires the daemon to be running
         match provider.list_snapshots(&repo_dir) {
             Ok(snapshots) => {
                 eprintln!("Found {} snapshots for the session", snapshots.len());
 
                 // The demo scenario creates snapshots for agentToolUse events
                 // With the daemon running, it may create additional snapshots (initial, etc.)
-                //
-                // Note: If 0 snapshots are found, this likely means the ZFS snapshot daemon
-                // is not running or the checkpoint command failed silently. Rather than
-                // failing the test (which would make CI unstable), we log a warning and
-                // consider this a "soft pass" - the agent execution itself worked correctly.
-                if snapshots.is_empty() {
-                    eprintln!(
-                        "⚠️  Warning: No snapshots found. This may indicate the ZFS snapshot \
-                        daemon is not running or checkpoint commands failed. \
-                        Run `just start-snapshot-daemon` to enable snapshot creation."
-                    );
-                    eprintln!(
-                        "✓ Agent execution completed successfully, but no snapshots were created"
-                    );
-                    // Clean up and return early - this is not a test failure
-                    let _ = std::fs::remove_dir_all(&repo_dir);
-                    return Ok(());
-                }
-
                 assert!(
                     snapshots.len() >= 2,
-                    "Demo scenario should create at least 2 snapshots, found {}",
+                    "Demo scenario should create at least 2 snapshots, found {}. \
+                    Make sure the daemon is running: just restart-ah-fs-snapshots-daemon",
                     snapshots.len()
                 );
 
@@ -4350,6 +4340,11 @@ exit {}
                     format!("http://127.0.0.1:{}/v1", server_port),
                 )
                 .env("CODEX_API_KEY", "mock-key")
+                // Pass daemon socket from dev worktree context (test repo has different workspace ID)
+                .env(
+                    "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+                    ah_domain_types::get_default_socket_path(),
+                )
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
 
