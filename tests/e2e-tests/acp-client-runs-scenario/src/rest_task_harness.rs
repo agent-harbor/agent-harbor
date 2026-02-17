@@ -586,6 +586,8 @@ impl RestTaskHarness {
                         provisioned_path.display()
                     );
                     self.worktree_path = Some(provisioned_path);
+                    // Store the source path for cleanup - the original repo is at working_dir
+                    self.source_path = Some(self.working_dir.clone());
                 } else {
                     warn!(
                         "Workspace path {} does not exist, using working_dir",
@@ -629,6 +631,28 @@ impl RestTaskHarness {
             match event_result {
                 Ok(Ok(task_event)) => {
                     debug!("Received task event: {:?}", task_event);
+
+                    // Capture workspace path from WorkspacePrepared event
+                    // This is the authoritative source for the provisioned workspace path
+                    // since workspace provisioning happens asynchronously after task creation.
+                    if let ah_core::task_manager::SessionEvent::WorkspacePrepared {
+                        ref working_dir,
+                        ..
+                    } = task_event
+                    {
+                        info!(
+                            "Received WorkspacePrepared event with path: {}",
+                            working_dir.display()
+                        );
+                        if working_dir.exists() && working_dir != &self.working_dir {
+                            self.worktree_path = Some(working_dir.clone());
+                            self.source_path = Some(self.working_dir.clone());
+                            info!(
+                                "Updated worktree_path from WorkspacePrepared event: {}",
+                                working_dir.display()
+                            );
+                        }
+                    }
 
                     // Convert SessionEvent to TestEvent
                     if let Some(test_event) = self.convert_session_event(task_event) {
@@ -764,7 +788,22 @@ impl RestTaskHarness {
             SessionEvent::SandboxCommandStarted { .. } => None,
             SessionEvent::SandboxCommandCompleted { .. } => None,
             SessionEvent::RawAcpMessage { .. } => None,
-            SessionEvent::WorkspacePrepared { .. } => None,
+
+            // Workspace lifecycle events - convert to TestEvent::Workspace
+            // The core SessionEvent has WorkspacePrepared which represents a "ready" state
+            SessionEvent::WorkspacePrepared {
+                working_dir,
+                working_copy,
+                provider,
+                ts,
+            } => Some(TestEvent::Workspace {
+                status: "ready".to_string(),
+                mount_path: Some(working_dir.to_string_lossy().to_string()),
+                working_copy_mode: Some(working_copy),
+                provider: Some(provider),
+                error: None,
+                ts,
+            }),
             // Fine-grained command trace events
             SessionEvent::CommandStart { .. } => None,
             SessionEvent::CommandChunk { .. } => None,

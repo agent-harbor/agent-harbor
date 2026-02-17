@@ -299,6 +299,7 @@ fn event_type_name(event: &TestEvent) -> &'static str {
         TestEvent::FileEdit { .. } => "file_edit",
         TestEvent::FileRead { .. } => "file_read",
         TestEvent::Thinking { .. } => "thinking",
+        TestEvent::Workspace { .. } => "workspace",
     }
 }
 

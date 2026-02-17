@@ -88,6 +88,12 @@ pub enum ExpectedTestEvent {
     /// Expected status transition
     Status { state: TestState },
 
+    /// Expected workspace lifecycle event
+    Workspace {
+        /// Expected status: "provisioning", "ready", or "error"
+        status: String,
+    },
+
     /// Scenario completion
     Complete,
 }
@@ -140,6 +146,9 @@ pub struct TestEventMatcher {
     /// Matched events count (for diagnostics)
     matched_count: usize,
 
+    /// Whether workspace is ready (for provisioned modes)
+    workspace_ready: bool,
+
     /// Unmatched events (received but not expected)
     /// Reserved for future use when strict validation mode is implemented
     #[allow(dead_code)]
@@ -178,6 +187,7 @@ impl TestEventMatcher {
             completion_received: false,
             last_state: None,
             matched_count: 0,
+            workspace_ready: false,
             unmatched_events: Vec::new(),
         }
     }
@@ -364,6 +374,7 @@ impl TestEventMatcher {
             TestEvent::FileEdit { path, .. } => self.match_file_edit(path),
             TestEvent::FileRead { path, .. } => self.match_file_read(path),
             TestEvent::Status { state, .. } => self.match_status(state),
+            TestEvent::Workspace { status, .. } => self.match_workspace(status),
         }
     }
 
@@ -580,6 +591,38 @@ impl TestEventMatcher {
                 self.matched_count += 1;
                 debug!("Matched completion event");
             }
+        }
+
+        Ok(())
+    }
+
+    /// Match a workspace lifecycle event
+    fn match_workspace(&mut self, status: &str) -> Result<(), TestError> {
+        debug!("Received Workspace: {}", status);
+
+        // Track workspace ready state
+        if status == "ready" {
+            self.workspace_ready = true;
+        }
+
+        // Find matching expected workspace event
+        let pos = self.expected_queue.iter().position(|e| {
+            if let ExpectedTestEvent::Workspace {
+                status: expected_status,
+            } = e
+            {
+                expected_status == status
+            } else {
+                false
+            }
+        });
+
+        if let Some(pos) = pos {
+            self.expected_queue.remove(pos);
+            self.matched_count += 1;
+            debug!("Matched workspace event: {}", status);
+        } else {
+            debug!("Received workspace event '{}' (tracking)", status);
         }
 
         Ok(())

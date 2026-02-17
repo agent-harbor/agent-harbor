@@ -299,6 +299,31 @@ pub enum TestEvent {
         #[serde(with = "chrono::serde::ts_seconds")]
         ts: DateTime<Utc>,
     },
+
+    /// Workspace lifecycle event.
+    ///
+    /// This represents workspace provisioning status changes (provisioning,
+    /// ready, error). Used to track async workspace setup for overlay,
+    /// snapshot, and git_worktree modes.
+    Workspace {
+        /// Status: "provisioning", "ready", or "error"
+        status: String,
+        /// Mount path (set when status is "ready")
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mount_path: Option<String>,
+        /// Working copy mode (e.g., "overlay", "snapshot", "git_worktree")
+        #[serde(skip_serializing_if = "Option::is_none")]
+        working_copy_mode: Option<String>,
+        /// Provider (e.g., "agentfs", "zfs", "git")
+        #[serde(skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        /// Error message (set when status is "error")
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// Timestamp when this event occurred
+        #[serde(with = "chrono::serde::ts_seconds")]
+        ts: DateTime<Utc>,
+    },
 }
 
 impl TestEvent {
@@ -313,7 +338,8 @@ impl TestEvent {
             | TestEvent::Thinking { ts, .. }
             | TestEvent::Status { ts, .. }
             | TestEvent::FileEdit { ts, .. }
-            | TestEvent::FileRead { ts, .. } => *ts,
+            | TestEvent::FileRead { ts, .. }
+            | TestEvent::Workspace { ts, .. } => *ts,
         }
     }
 
@@ -327,6 +353,7 @@ impl TestEvent {
             TestEvent::Status { .. } => "status",
             TestEvent::FileEdit { .. } => "file_edit",
             TestEvent::FileRead { .. } => "file_read",
+            TestEvent::Workspace { .. } => "workspace",
         }
     }
 }

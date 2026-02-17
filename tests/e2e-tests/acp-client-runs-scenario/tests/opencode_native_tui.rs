@@ -205,6 +205,9 @@ async fn test_opencode_native_tui_e2e() -> Result<()> {
             TestEvent::FileRead { path, .. } => {
                 info!("  Event[{}]: FileRead - {}", i, path);
             }
+            TestEvent::Workspace { status, .. } => {
+                info!("  Event[{}]: Workspace - {}", i, status);
+            }
         }
     }
 
