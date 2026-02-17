@@ -1086,6 +1086,33 @@ impl TaskExecutionViewModel {
             }
         }
 
+        // Detect branch switches from ToolUse events (Bash/shell tool invocations).
+        // This is the primary detection path for TUI dashboards: ToolUse events
+        // arrive via the broadcast channel (convert_api_session_event), whereas
+        // SandboxCommandStarted / CommandStart events are emitted through separate
+        // channels (AcpSession internal sinks, CommandTraceBridge) that never reach
+        // the TUI's broadcast receiver.
+        if let SessionEvent::ToolUse {
+            tool_name,
+            tool_args,
+            ..
+        } = &event
+        {
+            if is_bash_like_tool(tool_name) {
+                if let Some(command) = tool_args.get("command").and_then(|v| v.as_str()) {
+                    if let Some(branch) = detect_branch_from_command(command) {
+                        debug!(
+                            "Branch switch detected (ToolUse) for task {}: {}",
+                            self.id, branch
+                        );
+                        self.metadata.branch = branch.clone();
+                        self.info.source_branch = Some(branch);
+                        self.needs_redraw = true;
+                    }
+                }
+            }
+        }
+
         // Track recent output for display on completed cards.
         // Strip ANSI escape sequences from log messages before storing: raw ANSI
         // codes rendered by Paragraph::new() appear as garbled visible text.
@@ -1401,6 +1428,30 @@ impl TaskExecutionViewModel {
                     );
                     self.metadata.repository = repo_label;
                     self.needs_redraw = true;
+                }
+            }
+        }
+
+        // Detect branch switches from ToolUse events in arena mode.
+        // Same rationale as the non-arena path: ToolUse events reach the TUI
+        // broadcast channel while SandboxCommandStarted / CommandStart do not.
+        if let SessionEvent::ToolUse {
+            tool_name,
+            tool_args,
+            ..
+        } = &event
+        {
+            if is_bash_like_tool(tool_name) {
+                if let Some(command) = tool_args.get("command").and_then(|v| v.as_str()) {
+                    if let Some(branch) = detect_branch_from_command(command) {
+                        debug!(
+                            "Branch switch detected (arena ToolUse) for task {}: {}",
+                            self.id, branch
+                        );
+                        self.metadata.branch = branch.clone();
+                        self.info.source_branch = Some(branch);
+                        self.needs_redraw = true;
+                    }
                 }
             }
         }
@@ -2313,6 +2364,21 @@ fn derive_arena_card_state(arena: &ArenaTaskViewModel, _settings: &Settings) -> 
     } else {
         TaskState::Running
     }
+}
+
+/// Check whether a tool name corresponds to a shell/bash-like tool.
+///
+/// Agent frameworks use varying names for shell execution tools. Claude Code
+/// uses `"Bash"`, Codex uses `"shell"`, and other frameworks may use
+/// `"execute"`, `"terminal"`, or `"run_command"`. The match is
+/// case-insensitive so casing variations are handled uniformly.
+fn is_bash_like_tool(tool_name: &str) -> bool {
+    let lower = tool_name.to_ascii_lowercase();
+    lower == "bash"
+        || lower == "shell"
+        || lower == "execute"
+        || lower == "terminal"
+        || lower == "run_command"
 }
 
 fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {
@@ -7612,5 +7678,174 @@ mod tests {
             card.metadata.repository, "workspace-project",
             "Arena card should update repo from WorkspacePrepared"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // DS-231/DS-232 (revised): Branch/repo detection via ToolUse events
+    //
+    // The primary event path for TUI dashboards is ToolUse events from the
+    // broadcast channel (convert_api_session_event). SandboxCommandStarted
+    // and CommandStart events are emitted through separate channels that
+    // never reach the TUI's broadcast receiver.
+    // -----------------------------------------------------------------------
+
+    /// Non-arena cards detect branch switches from ToolUse events with
+    /// bash-like tool names and a `command` field in tool_args.
+    #[test]
+    fn non_arena_card_detects_branch_from_tooluse() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        assert_eq!(card.metadata.branch, "main");
+
+        card.process_task_event(
+            SessionEvent::ToolUse {
+                tool_name: "Bash".to_string(),
+                tool_args: serde_json::json!({
+                    "command": "git checkout feature/tooluse-branch"
+                }),
+                tool_execution_id: "exec-tu-branch".to_string(),
+                status: ToolStatus::Started,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.branch, "feature/tooluse-branch",
+            "Non-arena card should detect branch from ToolUse Bash command"
+        );
+        assert_eq!(
+            card.info.source_branch.as_deref(),
+            Some("feature/tooluse-branch")
+        );
+    }
+
+    /// Arena cards detect branch switches from ToolUse events.
+    #[test]
+    fn arena_card_detects_branch_from_tooluse() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+        assert_eq!(card.metadata.branch, "main");
+
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::ToolUse {
+                tool_name: "Bash".to_string(),
+                tool_args: serde_json::json!({
+                    "command": "git switch -c arena/tooluse-branch"
+                }),
+                tool_execution_id: "exec-at-branch".to_string(),
+                status: ToolStatus::Started,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.branch, "arena/tooluse-branch",
+            "Arena card should detect branch from ToolUse Bash command"
+        );
+        assert_eq!(
+            card.info.source_branch.as_deref(),
+            Some("arena/tooluse-branch")
+        );
+    }
+
+    /// ToolUse-based branch detection works with lowercase tool names
+    /// (e.g. Codex uses "shell" rather than "Bash").
+    #[test]
+    fn tooluse_branch_detection_handles_lowercase_tool_name() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event(
+            SessionEvent::ToolUse {
+                tool_name: "shell".to_string(),
+                tool_args: serde_json::json!({
+                    "command": "git checkout -b hotfix/urgent"
+                }),
+                tool_execution_id: "exec-shell-1".to_string(),
+                status: ToolStatus::Started,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.branch, "hotfix/urgent",
+            "Branch detection should work with lowercase shell tool names"
+        );
+    }
+
+    /// ToolUse events from non-bash tools (e.g. Write, Read) should NOT
+    /// trigger branch detection.
+    #[test]
+    fn tooluse_branch_detection_ignores_non_bash_tools() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+        assert_eq!(card.metadata.branch, "main");
+
+        card.process_task_event(
+            SessionEvent::ToolUse {
+                tool_name: "Write".to_string(),
+                tool_args: serde_json::json!({
+                    "command": "git checkout feature/sneaky"
+                }),
+                tool_execution_id: "exec-write-1".to_string(),
+                status: ToolStatus::Started,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.branch, "main",
+            "Write tool should not trigger branch detection even if args contain git commands"
+        );
+    }
+
+    /// ToolUse bash events without a `command` field should not panic.
+    #[test]
+    fn tooluse_branch_detection_handles_missing_command_field() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+
+        card.process_task_event(
+            SessionEvent::ToolUse {
+                tool_name: "Bash".to_string(),
+                tool_args: serde_json::json!({
+                    "input": "git checkout no-command-field"
+                }),
+                tool_execution_id: "exec-no-cmd".to_string(),
+                status: ToolStatus::Started,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.branch, "main",
+            "Missing 'command' key should be silently ignored"
+        );
+    }
+
+    /// is_bash_like_tool covers the expected tool name variants.
+    #[test]
+    fn is_bash_like_tool_coverage() {
+        // Positive cases
+        assert!(is_bash_like_tool("Bash"));
+        assert!(is_bash_like_tool("bash"));
+        assert!(is_bash_like_tool("BASH"));
+        assert!(is_bash_like_tool("shell"));
+        assert!(is_bash_like_tool("Shell"));
+        assert!(is_bash_like_tool("execute"));
+        assert!(is_bash_like_tool("terminal"));
+        assert!(is_bash_like_tool("run_command"));
+        // Negative cases
+        assert!(!is_bash_like_tool("Write"));
+        assert!(!is_bash_like_tool("Read"));
+        assert!(!is_bash_like_tool("Glob"));
+        assert!(!is_bash_like_tool("Edit"));
+        assert!(!is_bash_like_tool(""));
     }
 }

@@ -1197,18 +1197,19 @@ Legend:
   Test: `broadcast_log_event_sets_needs_redraw` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Async broadcast event loop (session events from running agents) processes a Log event → `card.needs_redraw` is set → `broadcast_events_dirty` `AtomicBool` is set → main loop's `process_pending_task_events()` picks up the flag on the next 16ms tick and triggers a UI redraw. Previously, only synchronous `task_events_dirty` was checked, causing arena output to appear delayed until the next user interaction.
   Focus: `broadcast_events_dirty: Arc<AtomicBool>` in both `dashboard_model.rs` and `agents_selector_model.rs`; `process_pending_task_events()` checks both flags.
-- `DS-231` Arena cards detect branch switches from agent commands. `AUTO-PASS`
-  Test: `arena_card_detects_branch_switch_from_sandbox_command`, `arena_card_detects_branch_switch_from_command_start` (`crates/ah-tui/src/view_model/task_execution.rs`)
-  Scenario: Arena side agent runs `git checkout feature/arena-fix` → card metadata.branch updates to `"feature/arena-fix"`. Works for both `SandboxCommandStarted` (full shell command) and `CommandStart` (kernel trace shim). Previously only non-arena cards detected branch switches.
-  Focus: `process_task_event_arena()` branch detection via `detect_branch_from_command()` and `detect_branch_from_args()`.
+- `DS-231` Branch detection via ToolUse events (primary TUI path). `AUTO-PASS`
+  Test: `non_arena_card_detects_branch_from_tooluse`, `arena_card_detects_branch_from_tooluse`, `tooluse_branch_detection_*` (3 edge-case tests), `is_bash_like_tool_coverage` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Also includes fallback tests: `arena_card_detects_branch_switch_from_sandbox_command`, `arena_card_detects_branch_switch_from_command_start`.
+  Scenario: Agent runs `git checkout feature/branch` via a Bash `ToolUse` event. The card's `metadata.branch` updates. This is the primary detection path because `ToolUse` events arrive via the broadcast channel (`convert_api_session_event`), whereas `SandboxCommandStarted` / `CommandStart` events are emitted through separate channels (ACP session sinks, CommandTraceBridge) that never reach the TUI broadcast receiver. The `is_bash_like_tool()` helper matches "Bash", "shell", "execute", "terminal", and "run_command" (case-insensitive). Non-bash tools (Write, Read) are ignored.
+  Focus: `process_task_event()` and `process_task_event_arena()` ToolUse handling; `is_bash_like_tool()` + `detect_branch_from_command()`.
 - `DS-232` Arena cards update repository from working directory changes. `AUTO-PASS`
   Test: `arena_card_updates_repo_from_sandbox_cwd`, `arena_card_updates_repo_from_command_start_cwd`, `arena_card_updates_repo_from_workspace_prepared` (`crates/ah-tui/src/view_model/task_execution.rs`)
-  Scenario: Arena side agent changes working directory (e.g. `cd /home/user/other-project`) → card metadata.repository updates to `"other-project"`. Detects cwd from `SandboxCommandStarted`, `CommandStart`, and `WorkspacePrepared` events. Previously only non-arena cards tracked repo changes.
+  Scenario: Arena side agent changes working directory (e.g. `cd /home/user/other-project`) via `SandboxCommandStarted`, `CommandStart`, or `WorkspacePrepared` events. Card `metadata.repository` updates to `"other-project"`.
   Focus: `process_task_event_arena()` repo detection via `repo_label_from_path()`.
-- `DS-233` Secondary dashboard truecolor support for detached tmux sessions. `AUTO-PASS`
+- `DS-233` Secondary dashboard truecolor: pre-attach terminal-features setup. `AUTO-PASS`
   Test: `install_truecolor_sets_multiple_entries_when_no_client_attached` (`crates/ah-cli/src/tui.rs`)
-  Scenario: Secondary `--name` dashboard creates a detached tmux session (`new-session -d`). The dashboard process starts before a client attaches, so the client terminal name query returns empty. Previously, the code fell back to `$TERM` (e.g. "tmux-256color") and set `terminal-features` only for that type. When the client attached with a different TERM (e.g. "xterm-256color"), the RGB feature did not apply and colors appeared washed-out. Fix: when no client is attached and the environment hints at true-color, set `terminal-features` RGB for all common terminal types.
-  Focus: `install_tmux_truecolor_support()` in `crates/ah-cli/src/tui.rs`, client terminal name race with session attachment.
+  Scenario: Secondary `--name` dashboard creates a detached tmux session (`new-session -d`). The launcher now sets `terminal-features` for all common truecolor terminal types **before** the client attaches via `attach-session`. Previously, the inner dashboard's `install_tmux_truecolor_support()` raced with `attach-session`: if the client attached first, tmux evaluated capabilities without RGB and colors appeared washed-out. The pre-attach approach (`install_tmux_truecolor_pre_attach()`) starts the tmux server and sets the option before any client connects, eliminating the race.
+  Focus: `install_tmux_truecolor_pre_attach()` in `create_and_enter_multiplexer_session()` (launcher path), `install_tmux_truecolor_support()` (inner dashboard path, kept as defense-in-depth).
 
 ---
 
