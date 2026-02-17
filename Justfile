@@ -718,6 +718,11 @@ bench-tui *args:
 bench-record-stdout *args:
     python3 crates/ah-tui/scripts/record_stdout_benchmark.py {{args}}
 
+# Benchmark pure Codex CLI sandbox stdout handling under the same heavy workload
+# (1 GiB x 10 by default) for apples-to-apples throughput/RSS comparisons.
+bench-codex-stdout *args:
+    python3 crates/ah-tui/scripts/record_stdout_benchmark.py --driver codex-sandbox-linux {{args}}
+
 # Formal macro benchmark: keypress->visible p50/p95/p99 + idle-resume in tmux.
 # Produces per-run logs and suite summary under .checkpoint/logs/tmux-macro-latency/
 bench-tui-macro-latency *args:

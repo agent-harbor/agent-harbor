@@ -1,86 +1,114 @@
 # Recorder Stdout Benchmark
 
-This benchmark measures heavy stdout throughput and memory usage for:
+This benchmark measures heavy stdout throughput and process RSS for two drivers:
 
-- `ah agent record --headless`
+- `ah-record`: `ah agent record --headless`
+- `codex-sandbox-linux`: `codex sandbox linux`
 
-It is intended to baseline the current implementation before stdout-path optimizations
-(such as reducing copies/allocations in the PTY event pipeline).
+## Tweet-Equivalent Workload Spec
 
-## Workload
+Workload (exact command string):
 
-Default workload (Claude Bash-style stress shape):
+```bash
+for i in $(seq 1 10); do dd if=/dev/zero bs=1M count=1024 status=none; done
+```
 
-- 1 GiB to stdout per iteration
+Spec details:
+
 - 10 iterations
-- 10 GiB total
+- 1024 MiB per iteration (1 GiB)
+- 10 GiB total bytes written to stdout per run
 
-Producer command inside the recorder:
+## Commands
 
-```bash
-bash -lc 'for i in $(seq 1 10); do dd if=/dev/zero bs=1M count=1024 status=none; done'
-```
-
-## Command
+Agent Harbor:
 
 ```bash
-just bench-record-stdout
+just bench-record-stdout --runs 4 --iterations 10 --chunk-mb 1024 --timeout-s 1800
 ```
 
-Optional smaller/faster run while iterating:
+Pure Codex (same stdout producer workload):
+
+```bash
+just bench-codex-stdout --runs 4 --iterations 10 --chunk-mb 1024 --timeout-s 1800
+```
+
+Optional smaller/faster smoke run:
 
 ```bash
 just bench-record-stdout --runs 1 --iterations 2 --chunk-mb 256
+just bench-codex-stdout --runs 1 --iterations 2 --chunk-mb 256
 ```
 
 ## Output Artifacts
 
-The benchmark writes artifacts to:
+Each run writes:
 
 - `.checkpoint/logs/record-stdout-bench/<date>-<time>-<pid>/suite.json`
 - `.checkpoint/logs/record-stdout-bench/<date>-<time>-<pid>/run-XX/rss_samples.tsv`
 - `.checkpoint/logs/record-stdout-bench/<date>-<time>-<pid>/run-XX/stderr.log` (only when non-empty)
 - `.checkpoint/logs/record-stdout-bench/<date>-<time>-<pid>/run-XX/run.sh`
 
+Check fidelity in `suite.json`:
+
+- `params.iterations == 10`
+- `params.chunk_mb == 1024`
+- `results[*].bytes_total == 10737418240`
+- `results[*].command` contains the exact loop above
+
 Metrics reported:
 
 - wall-clock elapsed time
 - throughput (GiB/s)
-- peak RSS of the `ah` process (sampled from `/proc/<pid>/status`)
-- last observed RSS before process exit (closer to a `ps -o rss` snapshot)
+- peak RSS of the benchmarked process (sampled from `/proc/<pid>/status`)
+- last observed RSS before process exit
 
 Optional flag:
 
-- `--post-work-sleep-s <seconds>`: keeps the benchmarked process alive briefly after
-  writing stdout so RSS can be sampled in a quasi-steady state before exit.
+- `--post-work-sleep-s <seconds>`: keeps the process alive after writing stdout so RSS can be sampled before exit.
 
-## Current Baseline (2026-02-15)
+## Latest Results (2026-02-17)
 
-Commit: `62699bcd4`
+Commit benchmarked: `ede4bedd5`
+
+### Agent Harbor (`ah-record`)
 
 Command:
 
 ```bash
-just bench-record-stdout --runs 5 --iterations 10 --chunk-mb 1024 --timeout-s 1800
+just bench-record-stdout --runs 4 --iterations 10 --chunk-mb 1024 --timeout-s 1800
 ```
 
-Artifact root:
+Artifacts:
 
-- `.checkpoint/logs/record-stdout-bench/2026-02-15-2026-02-15-082637-1594498/`
+- `.checkpoint/logs/record-stdout-bench/2026-02-17-2026-02-17-082437-2156045/`
 
-Summary (5 runs, 10 GiB each):
+Summary (4 runs):
 
-- elapsed mean/median: `12.15s / 12.05s`
-- throughput mean/median: `0.82 GiB/s / 0.83 GiB/s`
-- peak RSS mean/median: `18.8 MB / 18.6 MB`
-- last RSS mean/median: `18.8 MB / 18.6 MB`
+- elapsed mean/median: `17.76s / 18.81s`
+- throughput mean/median: `0.58 GiB/s / 0.53 GiB/s`
+- peak RSS mean/median: `27.8 MB / 27.3 MB`
+- last RSS mean/median: `21.7 MB / 21.7 MB`
 
-Per-run:
+### Pure Codex (`codex-sandbox-linux`)
 
-| Run | Elapsed (s) | Throughput (GiB/s) | Peak RSS (MB) | Last RSS (MB) |
-| --- | ----------: | -----------------: | ------------: | ------------: |
-| 1   |       12.75 |               0.78 |         18.57 |         18.57 |
-| 2   |       11.75 |               0.85 |         18.59 |         18.59 |
-| 3   |       12.05 |               0.83 |         19.30 |         19.30 |
-| 4   |       11.84 |               0.84 |         18.65 |         18.65 |
-| 5   |       12.36 |               0.81 |         18.70 |         18.70 |
+Command:
+
+```bash
+just bench-codex-stdout --runs 4 --iterations 10 --chunk-mb 1024 --timeout-s 1800
+```
+
+Artifacts:
+
+- `.checkpoint/logs/record-stdout-bench/2026-02-17-2026-02-17-082554-2177836/`
+
+Summary (4 runs):
+
+- elapsed mean/median: `0.24s / 0.25s`
+- throughput mean/median: `42.06 GiB/s / 39.67 GiB/s`
+- peak RSS mean/median: `9.9 MB / 9.9 MB`
+- last RSS mean/median: `9.9 MB / 9.9 MB`
+
+Interpretation note:
+
+- `codex-sandbox-linux` measures the Codex sandbox command path, not the interactive Codex TUI render loop.

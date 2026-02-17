@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 """
-Benchmark heavy stdout handling for `ah agent record --headless`.
+Benchmark heavy stdout handling for terminal tooling.
 
 This benchmark mirrors the workload described in Claude Code's Bash-tool optimization post:
 writing a large amount of data to stdout repeatedly.
@@ -15,7 +15,7 @@ Workload:
 Metrics:
   - Wall-clock elapsed time
   - Throughput (GiB/s)
-  - Peak RSS of the `ah` process via /proc/<pid>/status sampling
+  - Peak RSS of the benchmarked process via /proc/<pid>/status sampling
 
 Artifacts:
   - suite.json (all run metadata + summary)
@@ -29,6 +29,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import statistics
 import subprocess
 import time
@@ -38,6 +39,7 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 DEFAULT_AH_BIN = REPO_ROOT / "target" / "release" / "ah"
+DEFAULT_CODEX_BIN = "codex"
 DEFAULT_OUTPUT_ROOT = REPO_ROOT / ".checkpoint" / "logs" / "record-stdout-bench"
 
 
@@ -72,6 +74,8 @@ def shell_quote_argv(argv: list[str]) -> str:
 @dataclass
 class RunResult:
     run_index: int
+    driver: str
+    tool: str
     exit_code: int | None
     timed_out: bool
     elapsed_s: float
@@ -117,7 +121,9 @@ def workload_shell_command(iterations: int, chunk_mb: int, post_work_sleep_s: fl
 def run_once(
     run_index: int,
     *,
+    driver: str,
     ah_bin: pathlib.Path,
+    codex_bin: str,
     iterations: int,
     chunk_mb: int,
     cols: int,
@@ -130,39 +136,47 @@ def run_once(
     run_dir = output_root / f"run-{run_index:02d}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    state_dir = run_dir / "state"
-    (state_dir / "ah_home").mkdir(parents=True, exist_ok=True)
-    (state_dir / "sockets").mkdir(parents=True, exist_ok=True)
-
     workload = workload_shell_command(iterations, chunk_mb, post_work_sleep_s)
-    cmd = [
-        str(ah_bin),
-        "agent",
-        "record",
-        "--headless",
-        "--cols",
-        str(cols),
-        "--rows",
-        str(rows),
-        "--",
-        "bash",
-        "-lc",
-        workload,
-    ]
-
-    (run_dir / "run.sh").write_text(
-        "#!/usr/bin/env bash\n"
-        "set -euo pipefail\n"
-        f"AH_HOME={shlex.quote(str(state_dir / 'ah_home'))} "
-        f"AH_SOCKET_DIR={shlex.quote(str(state_dir / 'sockets'))} "
-        f"{shell_quote_argv(cmd)} > /dev/null\n",
-        encoding="utf-8",
-    )
-    (run_dir / "run.sh").chmod(0o755)
-
     env = os.environ.copy()
-    env["AH_HOME"] = str(state_dir / "ah_home")
-    env["AH_SOCKET_DIR"] = str(state_dir / "sockets")
+    if driver == "ah-record":
+        state_dir = run_dir / "state"
+        (state_dir / "ah_home").mkdir(parents=True, exist_ok=True)
+        (state_dir / "sockets").mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(ah_bin),
+            "agent",
+            "record",
+            "--headless",
+            "--cols",
+            str(cols),
+            "--rows",
+            str(rows),
+            "--",
+            "bash",
+            "-lc",
+            workload,
+        ]
+        env["AH_HOME"] = str(state_dir / "ah_home")
+        env["AH_SOCKET_DIR"] = str(state_dir / "sockets")
+        tool_name = "Agent Harbor"
+    elif driver == "codex-sandbox-linux":
+        cmd = [codex_bin, "sandbox", "linux", "bash", "-lc", workload]
+        tool_name = "Codex CLI (sandbox linux)"
+    else:
+        raise ValueError(f"unsupported driver: {driver}")
+
+    run_script_lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
+    if driver == "ah-record":
+        run_script_lines.append(f"AH_HOME={shlex.quote(env['AH_HOME'])}")
+        run_script_lines.append(f"AH_SOCKET_DIR={shlex.quote(env['AH_SOCKET_DIR'])}")
+        run_script_lines.append(
+            "AH_HOME=${AH_HOME} AH_SOCKET_DIR=${AH_SOCKET_DIR} "
+            f"{shell_quote_argv(cmd)} > /dev/null"
+        )
+    else:
+        run_script_lines.append(f"{shell_quote_argv(cmd)} > /dev/null")
+    (run_dir / "run.sh").write_text("\n".join(run_script_lines) + "\n", encoding="utf-8")
+    (run_dir / "run.sh").chmod(0o755)
 
     start = time.monotonic()
     proc = subprocess.Popen(
@@ -226,6 +240,8 @@ def run_once(
 
     return RunResult(
         run_index=run_index,
+        driver=driver,
+        tool=tool_name,
         exit_code=proc.returncode,
         timed_out=timed_out,
         elapsed_s=elapsed_s,
@@ -264,7 +280,14 @@ def summarize(results: list[RunResult]) -> Summary:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser()
+    p.add_argument(
+        "--driver",
+        choices=["ah-record", "codex-sandbox-linux"],
+        default="ah-record",
+        help="Execution driver to benchmark.",
+    )
     p.add_argument("--ah-bin", type=pathlib.Path, default=DEFAULT_AH_BIN)
+    p.add_argument("--codex-bin", type=str, default=DEFAULT_CODEX_BIN)
     p.add_argument("--runs", type=int, default=1)
     p.add_argument("--iterations", type=int, default=10)
     p.add_argument("--chunk-mb", type=int, default=1024)
@@ -296,18 +319,29 @@ def main() -> int:
         raise SystemExit("--chunk-mb must be > 0")
 
     ah_bin = args.ah_bin.resolve()
-    if not ah_bin.exists():
+    if args.driver == "ah-record" and not ah_bin.exists():
         raise SystemExit(f"ah binary not found: {ah_bin}")
+    if args.driver == "codex-sandbox-linux":
+        codex_path = shutil.which(args.codex_bin)
+        if codex_path is None:
+            raise SystemExit(f"codex binary not found in PATH: {args.codex_bin}")
+    else:
+        codex_path = None
 
     output_root = args.output_dir / f"{now_utc_date()}-{now_local_ts()}-{os.getpid()}"
     output_root.mkdir(parents=True, exist_ok=True)
 
     results: list[RunResult] = []
     for i in range(1, args.runs + 1):
-        print(f"[run {i}/{args.runs}] benchmarking ah agent record stdout path...", flush=True)
+        print(
+            f"[run {i}/{args.runs}] benchmarking {args.driver} stdout path...",
+            flush=True,
+        )
         result = run_once(
             i,
+            driver=args.driver,
             ah_bin=ah_bin,
+            codex_bin=codex_path or args.codex_bin,
             iterations=args.iterations,
             chunk_mb=args.chunk_mb,
             cols=args.cols,
@@ -336,7 +370,10 @@ def main() -> int:
             ["git", "rev-parse", "--short", "HEAD"], cwd=str(REPO_ROOT), text=True
         )
         .strip(),
+        "driver": args.driver,
+        "tool": results[0].tool if results else "",
         "ah_bin": str(ah_bin),
+        "codex_bin": codex_path or args.codex_bin,
         "params": {
             "runs": args.runs,
             "iterations": args.iterations,
