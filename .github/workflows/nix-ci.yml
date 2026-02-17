@@ -92,7 +92,23 @@ jobs:
 
       - name: Build and push the main AH Nix package to Cachix
         run: |
-          nix build .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+          # Get output path without building
+          OUT_PATH=$(nix eval --raw .#packages.${{ matrix.system }}.default.outPath 2>/dev/null) || {
+            echo "Failed to evaluate, falling back to build..."
+            nix build -L .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+            exit 0
+          }
+
+          echo "Output path: $OUT_PATH"
+
+          # Check if path exists in Cachix without downloading
+          if nix path-info --store "https://${{ vars.CACHIX_CACHE }}.cachix.org" "$OUT_PATH" >/dev/null 2>&1; then
+            echo "Package already in Cachix, skipping build and upload"
+            exit 0
+          fi
+
+          echo "Package not in Cachix, building and pushing..."
+          nix build -L .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
   # ============================================================================
   # Job 3: Compute branch alias for Cloudflare preview URL
