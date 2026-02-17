@@ -127,3 +127,57 @@ fn test_dashboard_default_draft_sanitizes_cross_provider_defaults_and_effort_suf
         "expected sanitized Codex model id to avoid effort suffixes (log: {log_hint})",
     );
 }
+
+/// DS-030: Claude Opus 4.6 must appear in the available_models list populated
+/// from the default agent catalog. This ensures the fallback labeling (before
+/// ACP model probing completes) includes Claude Opus.
+#[test]
+fn test_default_fallback_labels_include_claude_opus() {
+    let (mut log, log_path) =
+        common::create_test_log("default_fallback_labels_include_claude_opus");
+
+    let vm = common::build_view_model();
+
+    let _ = writeln!(log, "available_models count={}", vm.available_models.len());
+    for (i, model) in vm.available_models.iter().enumerate() {
+        let _ = writeln!(
+            log,
+            "  [{}] software={:?} model={} display_name={:?}",
+            i, model.agent.software, model.model, model.display_name
+        );
+    }
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    // Must contain at least one Claude Opus entry
+    let has_claude_opus = vm.available_models.iter().any(|m| {
+        m.agent.software == AgentSoftware::Claude
+            && m.display_name.as_ref().is_some_and(|name| name.contains("Opus"))
+    });
+    assert!(
+        has_claude_opus,
+        "expected available_models to include Claude Opus in fallback labels (log: {log_hint})",
+    );
+
+    // Verify the display name matches the expected format
+    let opus_entry = vm
+        .available_models
+        .iter()
+        .find(|m| {
+            m.agent.software == AgentSoftware::Claude
+                && m.display_name.as_ref().is_some_and(|name| name.contains("Opus"))
+        })
+        .unwrap_or_else(|| panic!("Claude Opus not found in available_models (log: {log_hint})"));
+
+    let _ = writeln!(
+        log,
+        "Found Claude Opus: display_name={:?} model={}",
+        opus_entry.display_name, opus_entry.model
+    );
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+
+    assert!(
+        opus_entry.display_name.as_ref().unwrap().contains("Claude Opus"),
+        "expected display name to contain 'Claude Opus'; got {:?} (log: {log_hint})",
+        opus_entry.display_name,
+    );
+}
