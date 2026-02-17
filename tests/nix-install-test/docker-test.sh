@@ -660,10 +660,17 @@ get_cached_base_image() {
   local cache_tag
   cache_tag=$(get_cache_tag "$distro")
 
-  # Check if cached image exists
+  # Check if cached image exists and is valid (can run a basic command)
   if docker image inspect "$cache_tag" >/dev/null 2>&1; then
-    echo "$cache_tag"
-    return 0
+    # Verify the image is not corrupted by running a simple command
+    if docker run --rm "$cache_tag" /bin/sh -c "echo 'valid'" >/dev/null 2>&1; then
+      echo "$cache_tag"
+      return 0
+    else
+      warn "Cached image $cache_tag exists but is corrupted, rebuilding..."
+      # Remove the corrupted image
+      docker rmi "$cache_tag" >/dev/null 2>&1 || true
+    fi
   fi
 
   # Build cached image
