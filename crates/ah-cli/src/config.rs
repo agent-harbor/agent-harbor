@@ -1116,6 +1116,7 @@ editor = "vim"
             api_key: Some("test-key".to_string()),
             bearer_token: None,
             multiplexer: Some(TerminalMultiplexer::Tmux),
+            name: None,
             subcommand: None,
         };
 
@@ -1199,6 +1200,7 @@ editor = "vim"
             api_key: None,
             bearer_token: None,
             multiplexer: None,
+            name: None,
             subcommand: None,
         };
 

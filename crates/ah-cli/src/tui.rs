@@ -231,6 +231,18 @@ pub struct TuiArgs {
     )]
     pub(crate) multiplexer: Option<TerminalMultiplexer>,
 
+    /// Named instance for multi-dashboard isolation.
+    ///
+    /// Derives a separate tmux socket (`agent-harbor-<name>`), session name, and
+    /// log file so multiple dashboards can run side-by-side without interference.
+    /// For example, `--name dev` creates a fully isolated dev dashboard alongside
+    /// the default one.
+    #[arg(
+        long,
+        help = "Named instance for running multiple isolated dashboards (e.g. --name dev)"
+    )]
+    pub(crate) name: Option<String>,
+
     #[command(subcommand)]
     pub subcommand: Option<TuiSubcommands>,
 }
@@ -254,6 +266,14 @@ pub enum TuiSubcommands {
             help = "JWT bearer token for authenticating with the remote server"
         )]
         bearer_token: Option<String>,
+
+        /// Named instance (propagated from parent `tui --name`).
+        ///
+        /// When set, `AH_TMUX_SOCKET` and `AH_INSTANCE_NAME` are injected into the
+        /// environment so that log files and tmux socket resolution honour the instance
+        /// name even when the dashboard subcommand is invoked directly.
+        #[arg(long, help = "Named instance for multi-dashboard isolation")]
+        name: Option<String>,
     },
     /// Run the ACP client TUI that wraps an external ACP binary
     AcpClient {
@@ -343,6 +363,7 @@ impl SubcommandOverrides for TuiArgs {
                     remote_server,
                     api_key,
                     bearer_token,
+                    name: _,
                 } => {
                     // Dashboard subcommand inherits TUI config path
                     if let Some(ref rs) = remote_server {
@@ -434,6 +455,51 @@ async fn create_local_repositories_enumerator(
     )))
 }
 
+/// Maximum allowed length for a `--name` instance identifier.
+const MAX_INSTANCE_NAME_LEN: usize = 32;
+
+/// Validate a `--name` instance identifier.
+///
+/// Accepted: non-empty, alphanumeric plus hyphens and underscores, max 32 characters.
+/// The name is used to derive tmux socket names and log filenames, so it must be
+/// filesystem-safe and reasonably short.
+pub fn validate_instance_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        anyhow::bail!("--name must not be empty");
+    }
+    if name.len() > MAX_INSTANCE_NAME_LEN {
+        anyhow::bail!(
+            "--name must be at most {} characters (got {})",
+            MAX_INSTANCE_NAME_LEN,
+            name.len()
+        );
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        anyhow::bail!(
+            "--name may only contain ASCII alphanumeric characters, hyphens, and underscores"
+        );
+    }
+    Ok(())
+}
+
+/// Derive the tmux socket name for a given instance name.
+///
+/// Returns `agent-harbor-<name>` when a name is provided, or the default
+/// `agent-harbor` socket name otherwise.
+pub fn derive_instance_socket(name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("agent-harbor-{n}"),
+        None => ah_mux::tmux::DEFAULT_TMUX_SOCKET.to_string(),
+    }
+}
+
+/// Environment variable holding the active instance name.
+///
+/// When set, logging and other subsystems append this name to resource
+/// identifiers (e.g. log filenames) to avoid collisions between concurrent
+/// dashboards.
+pub const AH_INSTANCE_NAME_ENV: &str = "AH_INSTANCE_NAME";
+
 impl TuiArgs {
     /// Run the TUI command
     pub async fn run(
@@ -450,7 +516,21 @@ impl TuiArgs {
                 ref remote_server,
                 ref api_key,
                 ref bearer_token,
+                ref name,
             }) => {
+                // If --name was passed (either directly or propagated from the
+                // parent `ah tui --name`), inject the instance isolation env vars
+                // so that log paths and tmux socket resolution pick them up.
+                if let Some(ref instance_name) = name {
+                    validate_instance_name(instance_name)?;
+                    let socket = derive_instance_socket(Some(instance_name));
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        std::env::set_var("AH_TMUX_SOCKET", &socket);
+                        std::env::set_var(AH_INSTANCE_NAME_ENV, instance_name);
+                    }
+                }
+
                 // Run dashboard directly
                 let deps = Self::create_dashboard_dependencies(
                     repo,
@@ -513,6 +593,20 @@ impl TuiArgs {
         repositories_config: Option<RepositoriesConfig>,
         tui_config: TuiConfig,
     ) -> Result<()> {
+        // Validate and apply --name isolation before any multiplexer/env detection.
+        // Setting AH_TMUX_SOCKET early ensures `resolve_tmux_socket()` picks up the
+        // derived socket in all downstream paths. AH_INSTANCE_NAME is read by the
+        // logging subsystem to isolate log files.
+        if let Some(ref instance_name) = self.name {
+            validate_instance_name(instance_name)?;
+            let socket = derive_instance_socket(Some(instance_name));
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::env::set_var("AH_TMUX_SOCKET", &socket);
+                std::env::set_var(AH_INSTANCE_NAME_ENV, instance_name);
+            }
+        }
+
         let fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
         let experimental_features = experimental_features.unwrap_or_default();
 
@@ -764,11 +858,18 @@ impl TuiArgs {
             },
         };
 
+        // Derive the session name from the --name flag when provided, so that
+        // multiple dashboards get distinct tmux sessions.
+        let session_name = match &self.name {
+            Some(n) => format!("agent-harbor-{n}"),
+            None => "agent-harbor".to_string(),
+        };
+
         // Start (or attach to) the multiplexer session with the dashboard
         // command.  For session-based multiplexers this blocks until the
         // user detaches; for terminal emulators it returns immediately.
         multiplexer
-            .start_session("agent-harbor", Some(&dashboard_cmd), &window_opts)
+            .start_session(&session_name, Some(&dashboard_cmd), &window_opts)
             .map_err(|e| anyhow::anyhow!("Failed to start multiplexer session: {}", e))?;
 
         tracing::info!(
@@ -808,6 +909,12 @@ impl TuiArgs {
 
         if let Some(ref bearer_token) = self.bearer_token {
             cmd.push_str(&format!(" --bearer-token {}", bearer_token));
+        }
+
+        // Propagate --name so the dashboard subprocess inherits instance identity
+        // and can set its own AH_TMUX_SOCKET / AH_INSTANCE_NAME on startup.
+        if let Some(ref instance_name) = self.name {
+            cmd.push_str(&format!(" --name {}", instance_name));
         }
 
         cmd
@@ -1939,6 +2046,19 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             api_key: api_key.map(|s| s.to_string()),
             bearer_token: bearer_token.map(|s| s.to_string()),
             multiplexer,
+            name: None,
+            subcommand: None,
+        }
+    }
+
+    /// Helper to create `TuiArgs` with an instance name.
+    fn make_tui_args_with_name(name: Option<&str>) -> TuiArgs {
+        TuiArgs {
+            remote_server: None,
+            api_key: None,
+            bearer_token: None,
+            multiplexer: None,
+            name: name.map(|s| s.to_string()),
             subcommand: None,
         }
     }
@@ -2043,6 +2163,100 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         assert!(
             !cmd.contains("--multiplexer"),
             "multiplexer must never appear in the dashboard command"
+        );
+    }
+
+    // -- validate_instance_name tests -------------------------------------------
+
+    /// Verifies that valid instance names are accepted by the validator.
+    #[test]
+    fn validate_instance_name_accepts_valid_names() {
+        assert!(validate_instance_name("dev").is_ok());
+        assert!(validate_instance_name("my-test_1").is_ok());
+        assert!(validate_instance_name("PROD").is_ok());
+        assert!(validate_instance_name("a").is_ok());
+        // Max length (32 chars)
+        let max_name = "a".repeat(MAX_INSTANCE_NAME_LEN);
+        assert!(validate_instance_name(&max_name).is_ok());
+    }
+
+    /// Verifies that empty instance names are rejected.
+    #[test]
+    fn validate_instance_name_rejects_empty() {
+        let err = validate_instance_name("").unwrap_err();
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "expected empty rejection, got: {err}"
+        );
+    }
+
+    /// Verifies that instance names exceeding the max length are rejected.
+    #[test]
+    fn validate_instance_name_rejects_too_long() {
+        let long_name = "a".repeat(MAX_INSTANCE_NAME_LEN + 1);
+        let err = validate_instance_name(&long_name).unwrap_err();
+        assert!(
+            err.to_string().contains("at most"),
+            "expected length rejection, got: {err}"
+        );
+    }
+
+    /// Verifies that instance names with special characters are rejected.
+    #[test]
+    fn validate_instance_name_rejects_special_chars() {
+        for bad in &["has space", "foo/bar", "foo.bar", "foo@bar", "café"] {
+            let err = validate_instance_name(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("alphanumeric"),
+                "expected char rejection for '{bad}', got: {err}"
+            );
+        }
+    }
+
+    // -- derive_instance_socket tests -------------------------------------------
+
+    /// Verifies that derive_instance_socket produces the correct socket name.
+    #[test]
+    fn derive_instance_socket_with_name() {
+        assert_eq!(derive_instance_socket(Some("dev")), "agent-harbor-dev");
+        assert_eq!(
+            derive_instance_socket(Some("my-test_1")),
+            "agent-harbor-my-test_1"
+        );
+    }
+
+    /// Verifies that derive_instance_socket returns the default when no name is given.
+    #[test]
+    fn derive_instance_socket_without_name() {
+        assert_eq!(
+            derive_instance_socket(None),
+            ah_mux::tmux::DEFAULT_TMUX_SOCKET
+        );
+    }
+
+    // -- build_dashboard_command --name propagation tests -----------------------
+
+    /// Verifies that --name is propagated to the dashboard subcommand.
+    #[test]
+    fn build_dashboard_command_propagates_name() {
+        let args = make_tui_args_with_name(Some("dev"));
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(
+            cmd.contains("--name dev"),
+            "command must include --name dev, got: {cmd}"
+        );
+    }
+
+    /// Verifies that --name is absent when no instance name is set.
+    #[test]
+    fn build_dashboard_command_omits_name_when_none() {
+        let args = make_tui_args_with_name(None);
+        let cmd = args.build_dashboard_command_with_globals(&FsSnapshotsType::Auto);
+
+        assert!(
+            !cmd.contains("--name"),
+            "command must NOT include --name when not set, got: {cmd}"
         );
     }
 
