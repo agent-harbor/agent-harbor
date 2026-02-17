@@ -460,7 +460,12 @@ async fn test_combined_fs_and_sandbox_via_rest_api() {
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::NetworkIsolated],
         timeout: Duration::from_secs(180), // Longer timeout for full matrix with real agents
-        execution_mode: ExecutionMode::RestApi, // Use REST API for full integration
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {

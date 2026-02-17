@@ -71,7 +71,12 @@ async fn test_simple_text_across_working_copy_modes() {
             .collect(),
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(60), // Longer timeout for real agents
-        execution_mode: acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::RestApi,
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::DirectAcp,
+            acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::RestApi,
+            acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::NativeTui,
+        ],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {

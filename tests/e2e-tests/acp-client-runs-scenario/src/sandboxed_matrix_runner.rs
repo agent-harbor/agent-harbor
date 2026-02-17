@@ -86,11 +86,12 @@ use crate::test_harness::{TestEvent, TestHarness};
 /// Execution mode for running scenarios.
 ///
 /// Controls how scenarios are executed in the matrix tests.
+/// All three modes are comparable in execution time when running the same scenarios.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExecutionMode {
     /// Direct ACP mode - spawn mock-agent directly and communicate via ACP.
     ///
-    /// This is faster but doesn't test REST server integration.
+    /// Tests the ACP protocol with mock-agent but not REST server integration.
     #[default]
     DirectAcp,
 
@@ -137,11 +138,18 @@ pub struct SandboxedMatrixConfig {
     /// Timeout for each cell execution.
     pub timeout: Duration,
 
-    /// Execution mode for running scenarios.
+    /// Execution modes for running scenarios.
     ///
-    /// - `DirectAcp`: Spawn mock-agent directly (faster, but no REST integration test)
+    /// When multiple modes are specified, each cell runs with each mode,
+    /// adding another dimension to the test matrix.
+    ///
+    /// - `DirectAcp`: Spawn mock-agent directly (tests ACP protocol only)
     /// - `RestApi`: Use REST server with --acp-agent-cmd (full integration test)
-    pub execution_mode: ExecutionMode,
+    /// - `NativeTui`: Spawn agent in native TUI mode via LLM API Proxy
+    ///
+    /// Note: MockAgent only supports DirectAcp and RestApi modes.
+    /// Real agents support all three modes.
+    pub execution_modes: Vec<ExecutionMode>,
 }
 
 impl Default for SandboxedMatrixConfig {
@@ -151,7 +159,8 @@ impl Default for SandboxedMatrixConfig {
             working_copy_modes: vec!["in_place".to_string(), "git_worktree".to_string()],
             sandbox_profiles: vec![SandboxProfile::Disabled],
             timeout: Duration::from_secs(60),
-            execution_mode: ExecutionMode::default(),
+            // Default to DirectAcp for backwards compatibility
+            execution_modes: vec![ExecutionMode::DirectAcp],
         }
     }
 }
@@ -188,36 +197,65 @@ impl SandboxedMatrixConfig {
         self
     }
 
-    /// Set the execution mode.
+    /// Set a single execution mode (replaces existing modes).
     ///
-    /// - `DirectAcp`: Spawn mock-agent directly (faster, but no REST integration test)
+    /// - `DirectAcp`: Spawn mock-agent directly (tests ACP protocol only)
     /// - `RestApi`: Use REST server with --acp-agent-cmd (full integration test)
+    /// - `NativeTui`: Spawn agent in native TUI mode via LLM API Proxy
     pub fn with_execution_mode(mut self, mode: ExecutionMode) -> Self {
-        self.execution_mode = mode;
+        self.execution_modes = vec![mode];
         self
     }
 
-    /// Use REST API execution mode.
+    /// Set multiple execution modes (adds another dimension to the matrix).
+    pub fn with_execution_modes(mut self, modes: Vec<ExecutionMode>) -> Self {
+        self.execution_modes = modes;
+        self
+    }
+
+    /// Add REST API execution mode to the matrix.
     ///
     /// This tests the full flow:
     /// REST API → TaskExecutor → ACP bridge → agent
     pub fn with_rest_api(mut self) -> Self {
-        self.execution_mode = ExecutionMode::RestApi;
+        if !self.execution_modes.contains(&ExecutionMode::RestApi) {
+            self.execution_modes.push(ExecutionMode::RestApi);
+        }
         self
     }
 
-    /// Use Native TUI execution mode.
+    /// Add Native TUI execution mode to the matrix.
     ///
     /// This tests the agent's native terminal interface:
     /// LLM API Proxy → Agent (Native TUI) → Session File → Events
     pub fn with_native_tui(mut self) -> Self {
-        self.execution_mode = ExecutionMode::NativeTui;
+        if !self.execution_modes.contains(&ExecutionMode::NativeTui) {
+            self.execution_modes.push(ExecutionMode::NativeTui);
+        }
+        self
+    }
+
+    /// Set all supported execution modes for comprehensive testing.
+    ///
+    /// This includes DirectAcp, RestApi, and NativeTui.
+    /// Note: NativeTui mode is skipped for MockAgent as it doesn't support native mode.
+    pub fn with_all_execution_modes(mut self) -> Self {
+        self.execution_modes = vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ];
         self
     }
 
     /// Get the total number of cells in the matrix.
+    ///
+    /// This is agents × working_copy_modes × sandbox_profiles × execution_modes.
     pub fn total_cells(&self) -> usize {
-        self.agents.len() * self.working_copy_modes.len() * self.sandbox_profiles.len()
+        self.agents.len()
+            * self.working_copy_modes.len()
+            * self.sandbox_profiles.len()
+            * self.execution_modes.len()
     }
 }
 
@@ -249,7 +287,7 @@ impl CellOutcome {
     }
 }
 
-/// Result of a single matrix cell (one combination of agent × mode × profile).
+/// Result of a single matrix cell (one combination of agent × mode × profile × execution_mode).
 #[derive(Debug, Clone)]
 pub struct SandboxedCellResult {
     /// Agent type tested.
@@ -260,6 +298,9 @@ pub struct SandboxedCellResult {
 
     /// Sandbox profile tested.
     pub sandbox_profile: SandboxProfile,
+
+    /// Execution mode used.
+    pub execution_mode: ExecutionMode,
 
     /// Events captured during execution.
     pub events: Vec<TestEvent>,
@@ -280,12 +321,14 @@ impl SandboxedCellResult {
         agent: AgentType,
         working_copy_mode: String,
         sandbox_profile: SandboxProfile,
+        execution_mode: ExecutionMode,
         reason: String,
     ) -> Self {
         Self {
             agent,
             working_copy_mode,
             sandbox_profile,
+            execution_mode,
             events: Vec::new(),
             fs_verification: None,
             sandbox_verification: None,
@@ -298,12 +341,14 @@ impl SandboxedCellResult {
         agent: AgentType,
         working_copy_mode: String,
         sandbox_profile: SandboxProfile,
+        execution_mode: ExecutionMode,
         error: String,
     ) -> Self {
         Self {
             agent,
             working_copy_mode,
             sandbox_profile,
+            execution_mode,
             events: Vec::new(),
             fs_verification: None,
             sandbox_verification: None,
@@ -423,8 +468,8 @@ impl SandboxedMatrixResults {
 
         for cell in &self.cells {
             report.push_str(&format!(
-                "[{:?}][{}][{}]: ",
-                cell.agent, cell.working_copy_mode, cell.sandbox_profile
+                "[{:?}][{}][{}][{:?}]: ",
+                cell.agent, cell.working_copy_mode, cell.sandbox_profile, cell.execution_mode
             ));
 
             match &cell.outcome {
@@ -447,7 +492,8 @@ impl SandboxedMatrixResults {
 /// Run a sandboxed matrix test.
 ///
 /// This function executes a scenario across all combinations of agents,
-/// working copy modes, and sandbox profiles specified in the configuration.
+/// working copy modes, sandbox profiles, and execution modes specified
+/// in the configuration.
 ///
 /// # Arguments
 ///
@@ -462,9 +508,10 @@ pub async fn run_sandboxed_matrix_test(
     config: &SandboxedMatrixConfig,
 ) -> Result<SandboxedMatrixResults> {
     info!(
-        "Running sandboxed matrix test: scenario={}, cells={}",
+        "Running sandboxed matrix test: scenario={}, cells={}, exec_modes={:?}",
         scenario_path.display(),
-        config.total_cells()
+        config.total_cells(),
+        config.execution_modes
     );
 
     let caps = TestFilesystemCapabilities::detect();
@@ -475,18 +522,20 @@ pub async fn run_sandboxed_matrix_test(
     for agent in &config.agents {
         for mode in &config.working_copy_modes {
             for profile in &config.sandbox_profiles {
-                let cell = run_matrix_cell(
-                    scenario_path,
-                    *agent,
-                    mode,
-                    *profile,
-                    config.timeout,
-                    config.execution_mode,
-                    &caps,
-                )
-                .await;
+                for exec_mode in &config.execution_modes {
+                    let cell = run_matrix_cell(
+                        scenario_path,
+                        *agent,
+                        mode,
+                        *profile,
+                        config.timeout,
+                        *exec_mode,
+                        &caps,
+                    )
+                    .await;
 
-                results.add_cell(cell);
+                    results.add_cell(cell);
+                }
             }
         }
     }
@@ -518,6 +567,7 @@ async fn run_matrix_cell(
             agent,
             working_copy_mode.to_string(),
             sandbox_profile,
+            execution_mode,
             format!("Working copy mode '{}' not available", working_copy_mode),
         );
     }
@@ -528,8 +578,46 @@ async fn run_matrix_cell(
             agent,
             working_copy_mode.to_string(),
             sandbox_profile,
+            execution_mode,
             "Sandbox provider not available".to_string(),
         );
+    }
+
+    // Check if execution mode is compatible with agent
+    // MockAgent doesn't support NativeTui mode
+    if execution_mode == ExecutionMode::NativeTui && !agent.supports_native_tui() {
+        return SandboxedCellResult::skipped(
+            agent,
+            working_copy_mode.to_string(),
+            sandbox_profile,
+            execution_mode,
+            format!(
+                "Agent {:?} does not support NativeTui execution mode",
+                agent
+            ),
+        );
+    }
+
+    // For NativeTui mode, check if required binaries are available
+    if execution_mode == ExecutionMode::NativeTui {
+        if !caps.llm_proxy_available {
+            return SandboxedCellResult::skipped(
+                agent,
+                working_copy_mode.to_string(),
+                sandbox_profile,
+                execution_mode,
+                "NativeTui mode requires llm-api-proxy".to_string(),
+            );
+        }
+        if !caps.is_agent_available(agent) {
+            return SandboxedCellResult::skipped(
+                agent,
+                working_copy_mode.to_string(),
+                sandbox_profile,
+                execution_mode,
+                format!("Agent {:?} binary not available", agent),
+            );
+        }
     }
 
     // Create temporary directories for source and workspace.
@@ -555,6 +643,7 @@ async fn run_matrix_cell(
                 agent,
                 working_copy_mode.to_string(),
                 sandbox_profile,
+                execution_mode,
                 format!("Failed to create source directory: {}", e),
             );
         }
@@ -567,6 +656,7 @@ async fn run_matrix_cell(
                 agent,
                 working_copy_mode.to_string(),
                 sandbox_profile,
+                execution_mode,
                 format!("Failed to create workspace directory: {}", e),
             );
         }
@@ -578,6 +668,7 @@ async fn run_matrix_cell(
             agent,
             working_copy_mode.to_string(),
             sandbox_profile,
+            execution_mode,
             format!("Failed to initialize git repo: {}", e),
         );
     }
@@ -661,6 +752,7 @@ async fn run_matrix_cell(
                                 agent,
                                 working_copy_mode.to_string(),
                                 sandbox_profile,
+                                execution_mode,
                                 format!("Failed to create git worktree: {}", stderr),
                             );
                         }
@@ -669,6 +761,7 @@ async fn run_matrix_cell(
                                 agent,
                                 working_copy_mode.to_string(),
                                 sandbox_profile,
+                                execution_mode,
                                 format!("Failed to run git worktree: {}", e),
                             );
                         }
@@ -708,6 +801,7 @@ async fn run_matrix_cell(
                                 agent,
                                 working_copy_mode.to_string(),
                                 sandbox_profile,
+                                execution_mode,
                                 format!("Failed to create git worktree for NativeTUI: {}", stderr),
                             );
                         }
@@ -716,6 +810,7 @@ async fn run_matrix_cell(
                                 agent,
                                 working_copy_mode.to_string(),
                                 sandbox_profile,
+                                execution_mode,
                                 format!("Failed to run git worktree for NativeTUI: {}", e),
                             );
                         }
@@ -1095,6 +1190,7 @@ async fn run_matrix_cell(
         agent,
         working_copy_mode: working_copy_mode.to_string(),
         sandbox_profile,
+        execution_mode,
         events,
         fs_verification,
         sandbox_verification,
@@ -1917,6 +2013,7 @@ mod tests {
             agent: AgentType::MockAgent,
             working_copy_mode: "in_place".to_string(),
             sandbox_profile: SandboxProfile::Disabled,
+            execution_mode: ExecutionMode::DirectAcp,
             events: vec![],
             fs_verification: None,
             sandbox_verification: None,
@@ -1928,6 +2025,7 @@ mod tests {
             AgentType::OpenCode,
             "overlay".to_string(),
             SandboxProfile::Disabled,
+            ExecutionMode::DirectAcp,
             "Mode not available".to_string(),
         ));
 
@@ -1936,6 +2034,7 @@ mod tests {
             AgentType::MockAgent,
             "git_worktree".to_string(),
             SandboxProfile::NetworkIsolated,
+            ExecutionMode::DirectAcp,
             "Test error".to_string(),
         ));
 
@@ -1957,6 +2056,7 @@ mod tests {
             agent: AgentType::MockAgent,
             working_copy_mode: "in_place".to_string(),
             sandbox_profile: SandboxProfile::Disabled,
+            execution_mode: ExecutionMode::DirectAcp,
             events: vec![TestEvent::Text {
                 content: "test".to_string(),
                 ts: chrono::Utc::now(),
@@ -1970,6 +2070,7 @@ mod tests {
             agent: AgentType::MockAgent,
             working_copy_mode: "git_worktree".to_string(),
             sandbox_profile: SandboxProfile::Disabled,
+            execution_mode: ExecutionMode::DirectAcp,
             events: vec![TestEvent::Text {
                 content: "test".to_string(),
                 ts: chrono::Utc::now(),

@@ -681,7 +681,12 @@ async fn test_write_isolation_via_rest_api() {
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120), // Longer timeout for REST API and real agents
-        execution_mode: ExecutionMode::RestApi, // Use REST API path!
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ],
     };
 
     info!(
@@ -785,7 +790,12 @@ async fn test_read_through_via_rest_api() {
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        execution_mode: ExecutionMode::RestApi,
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -853,7 +863,12 @@ async fn test_multi_file_operations_via_rest_api() {
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(180), // Longer for multi-file ops
-        execution_mode: ExecutionMode::RestApi,
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -947,7 +962,12 @@ async fn test_cleanup_verification_via_rest_api() {
         working_copy_modes: modes,
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        execution_mode: ExecutionMode::RestApi,
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -1049,7 +1069,12 @@ async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
         working_copy_modes: modes,
         sandbox_profiles: profiles,
         timeout: Duration::from_secs(180), // Longer timeout for full matrix with real agents
-        execution_mode: ExecutionMode::RestApi,
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ],
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -1148,7 +1173,12 @@ async fn test_git_worktree_isolation_via_rest_api() {
         working_copy_modes: vec!["git_worktree".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        execution_mode: ExecutionMode::RestApi,
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ],
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)
@@ -1199,7 +1229,12 @@ async fn test_overlay_isolation_via_rest_api() {
         working_copy_modes: vec!["overlay".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        execution_mode: ExecutionMode::RestApi,
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ],
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)
@@ -1273,7 +1308,12 @@ async fn test_snapshot_isolation_via_rest_api() {
         working_copy_modes: vec!["snapshot".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
-        execution_mode: ExecutionMode::RestApi,
+        // Run all execution modes - NativeTUI is skipped for MockAgent, runs for real agents
+        execution_modes: vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ],
     };
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)
