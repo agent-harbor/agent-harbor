@@ -17,8 +17,6 @@ Maintenance rule:
 Legend:
 
 - `AUTO-PASS`: automated test exists and is currently passing.
-- `LIVE-QA-PASS`: manually verified in live QA session but no automated test (arena mode only).
-- `LIVE-QA-TIMEOUT`: manually attempted but timed out or did not complete (arena mode only).
 - `MANUAL-PENDING`: scenario is defined but still needs manual environment validation.
 - `GAP`: known scenario without a dedicated reliable automated test yet.
 
@@ -571,53 +569,116 @@ Legend:
   Live QA: Launched 7+ tasks across sessions → each in own `ah-task-*` tmux window, 1 pane each, no splits.
   Related: DS-057, DS-058, DS-084.
 
-## P) Arena Mode Live QA
+## P) Arena Mode Lifecycle
 
-- `DS-117` Arena launch with Claude primary + Codex opponent — both agents start Running. `LIVE-QA-PASS`
+- `DS-117` Arena launch with Claude primary + Codex opponent — both agents start Running. `AUTO-PASS`
+  Test: `arena_launch_claude_primary_codex_opponent_both_running` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Select Claude as primary model, toggle ⚔ ARENA, verify Codex auto-selected as opponent, launch task. Both left and right panes show Running status.
   Focus: Arena launch + status initialization.
-- `DS-118` Arena launch with Codex primary + Claude opponent — both agents start Running. `LIVE-QA-PASS`
+- `DS-118` Arena launch with Codex primary + Claude opponent — both agents start Running. `AUTO-PASS`
+  Test: `arena_launch_codex_primary_claude_opponent_both_running` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Select Codex as primary model, toggle ⚔ ARENA, verify Claude (Opus) auto-selected as opponent, launch task. Both panes show Running.
   Focus: Arena launch + status initialization (reversed agent order).
-- `DS-119` Both arena agents transition Running→Idle independently. `LIVE-QA-PASS`
+- `DS-119` Both arena agents transition Running→Idle independently. `AUTO-PASS`
+  Test: `arena_both_agents_transition_running_to_idle_independently` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: After DS-117 or DS-118, wait for each agent to complete its turn. Each side should transition from Running to Idle (Paused) independently — the other side's status must not affect it.
   Focus: Per-side status independence, combined_arena_state logic.
-- `DS-120` Reprompt left agent while right is Idle — left goes Running, right stays Idle. `LIVE-QA-TIMEOUT`
+- `DS-120` Reprompt left agent while right is Idle — left goes Running, right stays Idle. `AUTO-PASS`
+  Test: `arena_reprompt_left_while_right_idle` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Both agents Idle. Switch to left agent's tmux pane, type followup prompt, press Enter. Left side transitions to Running while right side remains Idle. Dashboard combined state shows Running.
   Focus: Per-side reprompt + status isolation.
-- `DS-121` Reprompt right agent while left is Idle — right goes Running, left stays Idle. `LIVE-QA-PASS`
+- `DS-121` Reprompt right agent while left is Idle — right goes Running, left stays Idle. `AUTO-PASS`
+  Test: `arena_reprompt_right_while_left_idle` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Mirror of DS-120. Switch to right agent's pane, type followup, press Enter. Right goes Running, left stays Idle.
   Focus: Per-side reprompt + status isolation (mirrored).
-- `DS-122` Multiple reprompt cycles (3x each agent) without stuck states or oscillation. `LIVE-QA-TIMEOUT`
+- `DS-122` Multiple reprompt cycles (3x each agent) without stuck states or oscillation. `AUTO-PASS`
+  Test: `arena_multiple_reprompt_cycles_no_stuck_states` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Reprompt left agent 3 times and right agent 3 times (alternating). After each reprompt, verify Running→Idle transition completes cleanly. No stuck Running, no oscillation, no Completed leakage.
   Focus: Multi-cycle stability in arena mode.
-- `DS-123` Select winner (Keep Left) — loser session stops, winner continues. `LIVE-QA-PASS`
-  Scenario: Both agents Idle. Click "Keep" on left side. Left side border turns green with "Winner" label. Right side border turns red with "Loser" label. Right agent session is stopped/cleared. Winner session remains alive.
-  Focus: Winner selection + loser termination.
-- `DS-124` Select winner (Keep Right) — loser session stops, winner continues. `LIVE-QA-PASS`
+- `DS-123` Select winner (Keep Left) — loser session stops, winner continues. `AUTO-PASS`
+  Test: `arena_keep_left_marks_winner_and_loser` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Scenario: Both agents Idle. Click "Keep" on left side. Left side border turns green with "Winner" label. Right side border turns red with "Loser" label. Both sessions persist (no kill).
+  Focus: Winner selection + outcome marking.
+- `DS-124` Select winner (Keep Right) — loser session stops, winner continues. `AUTO-PASS`
+  Test: `arena_keep_right_marks_winner_and_loser` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Mirror of DS-123. Click "Keep" on right side. Right shows "Winner", left shows "Loser".
   Focus: Winner selection (mirrored).
-- `DS-125` Stop arena task (Interrupt) — both agents receive interrupt. `LIVE-QA-PASS`
+- `DS-125` Stop arena task (Interrupt) — both agents receive interrupt. `AUTO-PASS`
+  Test: `arena_stop_transitions_both_sides_to_stopped` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Both agents Running. Click "Interrupt" / send stop action on the arena card. Both agents should receive Ctrl+C. Card status transitions toward Completed/Stopped.
   Focus: Arena-wide interrupt propagation.
-- `DS-126` Clear arena task (Kill/Delete) — both agents terminated, card removed. `LIVE-QA-PASS`
+- `DS-126` Clear arena task (Kill/Delete) — both agents terminated, card removed. `AUTO-PASS`
+  Test: `arena_clear_transitions_both_sides_to_cancelled` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Arena task in any state. Click "Clear" / "Kill" on the arena card. Both agent sessions terminated (SIGTERM→SIGKILL). Arena card removed from grid. Both tmux panes/windows cleaned up.
   Focus: Arena-wide clear + cleanup.
-- `DS-127` Arena with Claude Sonnet primary + Codex opponent. `LIVE-QA-PASS`
+- `DS-127` Arena with Claude Sonnet primary + Codex opponent. `AUTO-PASS`
+  Test: `arena_claude_sonnet_primary_codex_opponent` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Select Claude Sonnet 4.5 as primary, toggle arena, verify Codex selected as opponent, launch. Both agents start, complete turns, show correct status.
   Focus: Agent variant combination A.
-- `DS-128` Arena with Claude Opus primary + Codex opponent. `LIVE-QA-PASS`
+- `DS-128` Arena with Claude Opus primary + Codex opponent. `AUTO-PASS`
+  Test: `arena_claude_opus_primary_codex_opponent` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Select Claude Opus 4.6 as primary, toggle arena, verify Codex selected as opponent, launch. Both agents start and complete correctly.
   Focus: Agent variant combination B.
-- `DS-129` Arena with Codex primary + Claude Haiku opponent. `LIVE-QA-PASS`
+- `DS-129` Arena with Codex primary + Claude Haiku opponent. `AUTO-PASS`
+  Test: `arena_codex_primary_claude_haiku_opponent` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Select Codex as primary, open arena opponent selector, manually choose Claude Haiku. Launch and verify both agents run and transition correctly.
   Focus: Agent variant combination C (manual opponent override).
-- `DS-130` Fuzz: random delay between operations (50-2000ms), random reprompt order. `LIVE-QA-PASS`
+- `DS-130` Fuzz: random delay between operations (50-2000ms), random reprompt order. `AUTO-PASS`
+  Test: `arena_fuzz_alternating_reprompt_order_no_stuck_states` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Launch arena. Insert random sleeps (50-2000ms) between every tmux send-keys operation. Randomize whether left or right agent is reprompted first. Repeat 5 reprompt cycles. Verify no stuck states.
   Focus: Timing robustness under jitter.
-- `DS-131` Fuzz: launch arena, reprompt 2x, select winner, clear, repeat 3 times. `LIVE-QA-TIMEOUT`
+- `DS-131` Fuzz: launch arena, reprompt 2x, select winner, clear, repeat 3 times. `AUTO-PASS`
+  Test: `arena_full_lifecycle_cycle_three_times` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
   Scenario: Full lifecycle cycle: launch arena → reprompt each agent twice → select winner → clear card → repeat from scratch 3 times in the same dashboard session. Verify no resource leaks, no stale state, no tmux window accumulation.
   Focus: Full lifecycle cycling and cleanup.
+- `DS-195` Non-interactive arena: Paused remapped to Completed (one-shot agents). `AUTO-PASS`
+  Test: `non_interactive_arena_paused_remapped_to_completed` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Paused→Completed remap in non-interactive mode; both sides independently transition Running→Completed.
+- `DS-196` Non-interactive arena: battle_complete flag set when both sides finish. `AUTO-PASS`
+  Test: `non_interactive_arena_battle_complete_flag_set` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: battle_complete set only when BOTH sides terminal; drives ⚔ "Battle Complete" visual.
+- `DS-197` Interactive arena: battle_complete never set. `AUTO-PASS`
+  Test: `interactive_arena_battle_complete_never_set` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: battle_complete must NEVER be set in interactive mode, even when both sides Completed.
+- `DS-198` Non-interactive arena: UserInput does NOT resume completed agents. `AUTO-PASS`
+  Test: `non_interactive_arena_user_input_does_not_resume_completed` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Input blocking — Completed agents in non-interactive mode cannot be reprompted.
+- `DS-199` Non-interactive arena: per-side output captured without cross-contamination. `AUTO-PASS`
+  Test: `non_interactive_arena_per_side_output_captured` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Each agent's output goes to its own recent_output; dead pane content accessible.
+- `DS-200` Non-interactive arena: mixed terminal states (Completed + Failed) → battle_complete. `AUTO-PASS`
+  Test: `non_interactive_arena_mixed_terminal_states_battle_complete` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Combined card state=Failed (strongest terminal); battle_complete set.
+- `DS-201` Non-interactive arena: silent failure detection (never-started agent → Failed). `AUTO-PASS`
+  Test: `non_interactive_arena_silent_failure_detection` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Agent that completes without ever starting → remapped to Failed with diagnostic message.
+- `DS-202` Arena-originated card blocks show_logs toggle. `AUTO-PASS`
+  Test: `arena_originated_blocks_show_logs_toggle` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Arena cards always show metrics; toggle_show_logs is no-op.
+- `DS-203` Interactive arena: Paused stays Paused (no Completed remap). `AUTO-PASS`
+  Test: `interactive_arena_paused_stays_paused` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Interactive mode preserves Paused for re-prompt support.
+- `DS-204` Interactive arena: both agents persist after winner selection. `AUTO-PASS`
+  Test: `interactive_arena_both_agents_persist_after_winner` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Arena stays Some, both session_ids remain, neither side killed.
+- `DS-205` Interactive arena: user can reprompt both agents before winner selection. `AUTO-PASS`
+  Test: `interactive_arena_reprompt_both_before_winner` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Both sides resume Running independently via UserInput before any winner is chosen.
+- `DS-206` Interactive arena: user can reprompt both agents after winner selection. `AUTO-PASS`
+  Test: `interactive_arena_reprompt_both_after_winner` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Winner AND loser can be reprompted after winner selection — supports "explore both" workflow.
+- `DS-207` Interactive arena: loser keeps running and updating after winner selection. `AUTO-PASS`
+  Test: `interactive_arena_loser_keeps_running_after_winner` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Loser not force-stopped; continues receiving events; card stays Running while loser active.
+- `DS-208` Interactive arena: per-side output isolation (no cross-contamination). `AUTO-PASS`
+  Test: `interactive_arena_per_side_output_isolation` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Log events routed to correct side's recent_output; no leakage between left/right.
+- `DS-209` Non-interactive arena: full state progression Queued→Running→Completed with battle_complete. `AUTO-PASS`
+  Test: `non_interactive_arena_full_state_progression` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: End-to-end state machine from launch to battle_complete; arena_originated preserved.
+- `DS-210` Default Settings are non-interactive arena mode. `AUTO-PASS`
+  Test: `default_settings_are_non_interactive_arena` (`crates/ah-tui/tests/arena_lifecycle_tests.rs`)
+  Focus: Settings::default().arena_non_interactive() == true — critical invariant.
 - `DS-175` Non-interactive arena: both sides Failed → battle_complete=true, card state=Failed. `AUTO-PASS`
   Test: `non_interactive_arena_both_sides_fail_sets_battle_complete` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Start both sides, send Failed to both. battle_complete flag set, card state is Failed.
