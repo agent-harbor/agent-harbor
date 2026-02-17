@@ -169,6 +169,13 @@ pub struct Theme {
     pub search_current_match_bg: Color, // Background for current/focused match
     pub search_current_match_fg: Color, // Foreground for current/focused match
 
+    // Brand logo colors — the cyan-blue gradient used for the ASCII/image logo.
+    // These are the 12 circle colors in the diamond pattern, numbered top-to-bottom,
+    // left-to-right. See specs/Public/Brand-Style-Guide.md for the full logo spec.
+    pub logo_gradient: [Color; 12],
+    /// Near-white color used for the "agent harbor" text next to the logo diamond.
+    pub logo_text: Color,
+
     // Spinners
     pub spinners: HashMap<String, Spinner>,
 }
@@ -236,6 +243,24 @@ impl Default for Theme {
             search_current_match_bg: Color::Rgb(180, 140, 50), // Brighter amber for current match
             search_current_match_fg: Color::Rgb(20, 20, 30), // Dark text for contrast
 
+            // Brand logo gradient — cyan-blue diamond pattern
+            // See specs/Public/Brand-Style-Guide.md for position descriptions.
+            logo_gradient: [
+                Color::Rgb(118, 198, 250), // c1  - top
+                Color::Rgb(117, 251, 246), // c2  - row 2 left
+                Color::Rgb(129, 201, 250), // c3  - row 2 center
+                Color::Rgb(148, 204, 249), // c4  - row 2 right
+                Color::Rgb(105, 194, 249), // c5  - row 3 left
+                Color::Rgb(121, 199, 249), // c6  - row 3 center-left
+                Color::Rgb(163, 207, 250), // c7  - row 3 center-right
+                Color::Rgb(187, 211, 250), // c8  - row 3 right
+                Color::Rgb(134, 202, 249), // c9  - row 4 left
+                Color::Rgb(155, 205, 250), // c10 - row 4 center
+                Color::Rgb(180, 210, 250), // c11 - row 4 right
+                Color::Rgb(171, 209, 250), // c12 - bottom
+            ],
+            logo_text: Color::Rgb(252, 255, 254), // near-white for "agent harbor" text
+
             spinners,
         }
     }
@@ -285,6 +310,10 @@ impl Theme {
             search_match_fg: Color::Rgb(3, 7, 18),   // slate-950 (dark for contrast)
             search_current_match_bg: Color::Rgb(245, 158, 11), // amber-400 (brighter)
             search_current_match_fg: Color::Rgb(3, 7, 18), // slate-950 (dark for contrast)
+
+            // High contrast uses the same logo gradient (it's brand identity)
+            logo_gradient: default.logo_gradient,
+            logo_text: Color::Rgb(226, 232, 240), // slate-200 for consistency
 
             spinners: default.spinners,
         }
@@ -392,6 +421,20 @@ impl Theme {
             "diff-remove-hl",
         )?;
 
+        // Brand logo colors
+        apply(&mut theme.logo_text, overrides.logo_text, "logo-text")?;
+        if let Some(gradient) = overrides.logo_gradient {
+            if gradient.len() != 12 {
+                return Err(ThemeLoadError::InvalidColor {
+                    field: "logo-gradient".to_string(),
+                    details: format!("expected exactly 12 colors, got {}", gradient.len()),
+                });
+            }
+            for (i, val) in gradient.into_iter().enumerate() {
+                theme.logo_gradient[i] = parse_color(val, &format!("logo-gradient[{}]", i))?;
+            }
+        }
+
         // Apply spinner overrides
         if let Some(spinner_overrides) = overrides.spinners {
             let mut sequences = HashMap::new();
@@ -487,6 +530,8 @@ impl Theme {
             "search-current-match-fg" | "search_current_match_fg" => {
                 Some(self.search_current_match_fg)
             }
+            // Brand logo colors
+            "logo-text" | "logo_text" => Some(self.logo_text),
             _ => None,
         }
     }
@@ -609,6 +654,9 @@ struct ThemeOverrides {
     diff_remove_bg: Option<ColorValue>,
     diff_add_hl: Option<ColorValue>,
     diff_remove_hl: Option<ColorValue>,
+    // Brand logo colors
+    logo_text: Option<ColorValue>,
+    logo_gradient: Option<Vec<ColorValue>>,
     spinners: Option<SpinnerOverrides>,
 }
 
