@@ -285,8 +285,9 @@ install_pacman() {
   SUDO=$(maybe_sudo)
 
   # Build command preview for confirmation
+  # Note: -Syu performs full system upgrade to avoid partial upgrade conflicts
   local commands="echo \"[agent-harbor]\\nSigLevel = Optional TrustAll\\nServer = ${ARCH_REPO_URL}/\$arch/\$repo\" >> /etc/pacman.conf
-pacman -Sy
+pacman -Syu
 pacman -S --noconfirm ${PACKAGE_VARIANT}"
 
   if ! confirm_package_manager_install "Pacman" "Arch Linux package manager" "$commands"; then
@@ -300,8 +301,9 @@ pacman -S --noconfirm ${PACKAGE_VARIANT}"
     echo -e "\n[agent-harbor]\nSigLevel = Optional TrustAll\nServer = ${ARCH_REPO_URL}/\$arch/\$repo" | ${SUDO} tee -a /etc/pacman.conf >/dev/null
   fi
 
-  info "Updating package database..."
-  ${SUDO} pacman -Sy
+  info "Updating package database and upgrading system..."
+  # Use -Syu to avoid partial upgrade conflicts (libgcc/libstdc++ vs gcc-libs)
+  ${SUDO} pacman -Syu --noconfirm
 
   info "Installing ${PACKAGE_VARIANT}..."
   ${SUDO} pacman -S --noconfirm "$PACKAGE_VARIANT"
