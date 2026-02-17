@@ -367,24 +367,21 @@ fn test_collapse_button_segment() {
 fn test_theme_dim_colors() {
     let theme = Theme::default();
 
-    // Verify dim_text exists and has expected PRD value
-    // PRD specifies dim_text as Color::Rgb(90, 95, 110) for Catppuccin Mocha
-    let expected_dim_text = Color::Rgb(90, 95, 110);
+    // Verify dim_text exists and has expected value per Agent Harbor brand palette
+    let expected_dim_text = Color::Rgb(75, 85, 99);
     assert_eq!(
         theme.dim_text, expected_dim_text,
-        "Theme::default() dim_text should be RGB(90, 95, 110) per PRD specification"
+        "Theme::default() dim_text should be RGB(75, 85, 99) per brand specification"
     );
 
-    // Verify dim_border exists and has expected PRD value
-    // PRD specifies dim_border as Color::Rgb(45, 47, 60) for Catppuccin Mocha
-    let expected_dim_border = Color::Rgb(45, 47, 60);
+    // Verify dim_border exists and has expected value per Agent Harbor brand palette
+    let expected_dim_border = Color::Rgb(17, 24, 39);
     assert_eq!(
         theme.dim_border, expected_dim_border,
-        "Theme::default() dim_border should be RGB(45, 47, 60) per PRD specification"
+        "Theme::default() dim_border should be RGB(17, 24, 39) per brand specification"
     );
 
-    // Verify dim_error exists and has expected PRD value
-    // PRD specifies dim_error as Color::Rgb(110, 60, 75) for Catppuccin Mocha
+    // Verify dim_error exists and has expected value (unchanged across themes)
     let expected_dim_error = Color::Rgb(110, 60, 75);
     assert_eq!(
         theme.dim_error, expected_dim_error,

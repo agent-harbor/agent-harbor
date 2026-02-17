@@ -9,24 +9,25 @@ import sys
 import textwrap
 import re
 
-# Catppuccin Mocha Colors (Modified for Desaturation)
+# Agent Harbor Brand Palette — neon-on-dark aesthetic.
+# See specs/Public/Brand-Style-Guide.md and specs/Public/TUI-Color-Theme.md.
 COLORS = {
-    "bg": (20, 20, 30), # Controlled App Background
-    "surface": (30, 30, 45), # Slightly lighter for contrast if needed
+    "bg": (10, 15, 26),          # gray-975 — deep dark background
+    "surface": (17, 24, 39),     # gray-900 — card/panel backgrounds
     "text": (205, 214, 244),
-    "muted": (127, 132, 156), # Overlay0/Subtext
-    "dim_text": (90, 95, 110), # Dimmer than muted
-    "primary": (137, 180, 250), # Blue
-    "accent": (150, 190, 150), # Desaturated Green
-    "warning": (250, 179, 135), # Peach
-    "error": (225, 105, 110), # Redder (less orange), desaturated
-    "dim_error": (110, 60, 75), # Even Dimmer Red for idle stop button
-    "border": (69, 71, 90), # Surface1
-    "dim_border": (45, 47, 60), # Even dimmer border for discarded cards
-    "command_bg": (30, 30, 46), # Surface2
-    "output_bg": (20, 20, 30), # Same as bg
-    "code_bg": (25, 25, 35), # Slightly lighter than bg for code blocks
-    "code_header_bg": (35, 35, 50), # Header for code blocks
+    "muted": (127, 132, 156),    # Overlay0/Subtext
+    "dim_text": (75, 85, 99),    # gray-600 — dimmed text
+    "primary": (0, 255, 247),    # Brand cyan #00FFF7
+    "accent": (150, 190, 150),   # Desaturated Green
+    "warning": (250, 179, 135),  # Peach
+    "error": (225, 105, 110),    # Redder (less orange), desaturated
+    "dim_error": (110, 60, 75),  # Even Dimmer Red for idle stop button
+    "border": (31, 41, 55),      # gray-800 — standard borders
+    "dim_border": (17, 24, 39),  # gray-900 — dimmed borders
+    "command_bg": (17, 24, 39),  # gray-900 — command line background
+    "output_bg": (10, 15, 26),   # Same as bg
+    "code_bg": (3, 7, 18),       # gray-950 — code block background
+    "code_header_bg": (31, 41, 55), # gray-800 — code header background
 }
 
 # Semantic Color Constants

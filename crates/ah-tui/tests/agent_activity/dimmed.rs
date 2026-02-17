@@ -377,33 +377,33 @@ fn create_timeline_for_dimming(event_count: usize) -> Vec<ah_core::SessionEvent>
 
 /// Test 1: Verify theme.dim_text color value for default theme (Catppuccin Mocha).
 ///
-/// According to the PRD specification:
-/// - Catppuccin Mocha dim_text: Color::Rgb(90, 95, 110)
+/// According to the Agent Harbor brand palette:
+/// - dim_text: Color::Rgb(75, 85, 99) (gray-600)
 #[test]
 fn test_default_theme_dim_text_color() {
     let theme = Theme::default();
 
-    // PRD specifies dim_text as Color::Rgb(90, 95, 110) for Catppuccin Mocha
-    let expected = Color::Rgb(90, 95, 110);
+    // Agent Harbor brand dim_text: gray-600
+    let expected = Color::Rgb(75, 85, 99);
     assert_eq!(
         theme.dim_text, expected,
-        "Default theme dim_text should be RGB(90, 95, 110) per PRD specification"
+        "Default theme dim_text should be RGB(75, 85, 99) per brand specification"
     );
 }
 
-/// Test 2: Verify theme.dim_border color value for default theme (Catppuccin Mocha).
+/// Test 2: Verify theme.dim_border color value for default theme (Agent Harbor brand).
 ///
-/// According to the PRD specification:
-/// - Catppuccin Mocha dim_border: Color::Rgb(45, 47, 60)
+/// According to the Agent Harbor brand palette:
+/// - dim_border: Color::Rgb(17, 24, 39) (gray-900)
 #[test]
 fn test_default_theme_dim_border_color() {
     let theme = Theme::default();
 
-    // PRD specifies dim_border as Color::Rgb(45, 47, 60) for Catppuccin Mocha
-    let expected = Color::Rgb(45, 47, 60);
+    // Agent Harbor brand dim_border: gray-900
+    let expected = Color::Rgb(17, 24, 39);
     assert_eq!(
         theme.dim_border, expected,
-        "Default theme dim_border should be RGB(45, 47, 60) per PRD specification"
+        "Default theme dim_border should be RGB(17, 24, 39) per brand specification"
     );
 }
 
@@ -1208,20 +1208,20 @@ fn test_dimmed_events_use_dim_colors() {
         "Dimmed event borders should use theme.dim_border color"
     );
 
-    // Verify that theme.dim_border matches the PRD specification
-    // Catppuccin Mocha dim_border: Color::Rgb(45, 47, 60)
+    // Verify that theme.dim_border matches the Agent Harbor brand specification
+    // Brand dim_border: gray-900
     assert_eq!(
         theme.dim_border,
-        Color::Rgb(45, 47, 60),
-        "dim_border should match PRD specification: RGB(45, 47, 60)"
+        Color::Rgb(17, 24, 39),
+        "dim_border should match brand specification: RGB(17, 24, 39)"
     );
 
-    // Verify that theme.dim_text matches the PRD specification
-    // Catppuccin Mocha dim_text: Color::Rgb(90, 95, 110)
+    // Verify that theme.dim_text matches the Agent Harbor brand specification
+    // Brand dim_text: gray-600
     assert_eq!(
         theme.dim_text,
-        Color::Rgb(90, 95, 110),
-        "dim_text should match PRD specification: RGB(90, 95, 110)"
+        Color::Rgb(75, 85, 99),
+        "dim_text should match brand specification: RGB(75, 85, 99)"
     );
 }
 

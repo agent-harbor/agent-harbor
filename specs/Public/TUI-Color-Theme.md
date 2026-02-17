@@ -10,7 +10,7 @@ In design specifications, colors are referenced using the semantic notation **`c
 
 Example: `color:primary`, `color:success`, `color:error`.
 
-The mapping from Semantic roles to actual colors is defined in the [Color Palette](#color-palette-catppuccin-mocha) section.
+The mapping from Semantic roles to actual colors is defined in the [Color Palette](#color-palette-agent-harbor-brand) section.
 
 ## Custom Color Themes
 
@@ -25,46 +25,49 @@ tui-theme = "path/to/my-theme.toml"
 
 The TOML file should define the RGB values for each semantic role.
 
-## Color Palette (Catppuccin Mocha)
+## Color Palette (Agent Harbor Brand)
 
-The default theme is based on **Catppuccin Mocha**, optimized for dark terminal environments.
+The default theme uses the **Agent Harbor brand palette** — vivid cyan on deep
+dark backgrounds, optimized for dark terminal environments. See
+[Brand-Style-Guide.md](Brand-Style-Guide.md) for the full brand identity.
 
-| Semantic Role                | Hex Code  | Description                                     |
-| :--------------------------- | :-------- | :---------------------------------------------- |
-| **base**                     | `#14141E` | Main application background                     |
-| **surface**                  | `#1E1E2D` | Card and panel backgrounds                      |
-| **text**                     | `#CDD6F4` | Primary content text                            |
-| **muted**                    | `#7F849C` | Secondary text, dim borders, metadata           |
-| **primary**                  | `#89B4FA` | Primary actions, focused states, tool execution |
-| **accent**                   | `#96BE96` | Success states, file reads, active highlights   |
-| **warning**                  | `#FAB387` | Warnings, operators, non-critical issues        |
-| **error**                    | `#E1696E` | Errors, failures, deletions                     |
-| **border**                   | `#45475A` | Standard borders                                |
-| **border_focused**           | `#89B4FA` | Active/Focused element borders                  |
-| **syntax:keyword**           | `#CBA6F7` | Keywords (e.g., `fn`, `let`, `if`)              |
-| **syntax:string**            | `#96BE96` | String literals                                 |
-| **syntax:function**          | `#89B4FA` | Function definitions and calls                  |
-| **syntax:type**              | `#F9E2AF` | Type names, classes, structs                    |
-| **syntax:variable**          | `#CDD6F4` | Variable names                                  |
-| **syntax:constant**          | `#FAB387` | Constants, numeric literals                     |
-| **syntax:comment**           | `#7F849C` | Comments                                        |
-| **code_bg**                  | `#191923` | Background for code blocks                      |
-| **tooltip_bg**               | `#232332` | Tooltip background color                        |
-| **dim_border**               | `#2D2F3C` | Dimmed border for discarded/future events       |
-| **dim_text**                 | `#5A5F6E` | Dimmed text for future events/history           |
-| **dim_error**                | `#6E3C4B` | Dimmed error color (e.g. idle stop button)      |
-| **code_header_bg**           | `#232332` | Background for code block headers               |
-| **command_bg**               | `#1E1E2E` | Background for command lines                    |
-| **output_bg**                | `#14141E` | Background for command output                   |
-| **gutter:stderr:background** | `#E1696E` | Background for stderr gutter indicator          |
-| **gutter:stderr:foreground** | `#14141E` | Foreground for stderr gutter indicator          |
-| **terminal:stdout**          | `#CDD6F4` | Standard terminal output                        |
-| **terminal:stderr**          | `#E1696E` | Standard error output                           |
-| **terminal:command**         | `#89B4FA` | Executed command text                           |
-| **terminal:success**         | `#96BE96` | Success messages                                |
-| **terminal:failure**         | `#E1696E` | Failure messages                                |
-| **terminal:warning**         | `#FAB387` | Warning messages                                |
-| **terminal:info**            | `#89B4FA` | Info messages                                   |
+| Semantic Role                | Hex Code  | Description                                      |
+| :--------------------------- | :-------- | :----------------------------------------------- |
+| **base**                     | `#0A0F1A` | Main application background (gray-975)           |
+| **surface**                  | `#111827` | Card and panel backgrounds (gray-900)            |
+| **text**                     | `#CDD6F4` | Primary content text                             |
+| **muted**                    | `#7F849C` | Secondary text, dim borders, metadata            |
+| **primary**                  | `#00FFF7` | Brand cyan — primary actions, focused states     |
+| **accent**                   | `#96BE96` | Success states, file reads, active highlights    |
+| **warning**                  | `#FAB387` | Warnings, operators, non-critical issues         |
+| **error**                    | `#E1696E` | Errors, failures, deletions                      |
+| **border**                   | `#1F2937` | Standard borders (gray-800)                      |
+| **border_focused**           | `#00FFF7` | Brand cyan — active/focused element borders      |
+| **syntax:keyword**           | `#CBA6F7` | Keywords (e.g., `fn`, `let`, `if`)               |
+| **syntax:string**            | `#96BE96` | String literals                                  |
+| **syntax:function**          | `#00FFF7` | Function definitions and calls                   |
+| **syntax:type**              | `#F9E2AF` | Type names, classes, structs                     |
+| **syntax:variable**          | `#CDD6F4` | Variable names                                   |
+| **syntax:constant**          | `#FAB387` | Constants, numeric literals                      |
+| **syntax:comment**           | `#7F849C` | Comments                                         |
+| **code_bg**                  | `#030712` | Background for code blocks (gray-950)            |
+| **tooltip_bg**               | `#1F2937` | Tooltip background color (gray-800)              |
+| **dim_border**               | `#111827` | Dimmed border for discarded/future events        |
+| **dim_text**                 | `#4B5563` | Dimmed text for future events/history (gray-600) |
+| **dim_error**                | `#6E3C4B` | Dimmed error color (e.g. idle stop button)       |
+| **code_header_bg**           | `#1F2937` | Background for code block headers (gray-800)     |
+| **command_bg**               | `#111827` | Background for command lines (gray-900)          |
+| **output_bg**                | `#0A0F1A` | Background for command output (same as base)     |
+| **gutter:stderr:background** | `#E1696E` | Background for stderr gutter indicator           |
+| **gutter:stderr:foreground** | `#0A0F1A` | Foreground for stderr gutter indicator           |
+| **shadow**                   | `#000000` | Shadow for modal overlays (pure black)           |
+| **terminal:stdout**          | `#CDD6F4` | Standard terminal output                         |
+| **terminal:stderr**          | `#E1696E` | Standard error output                            |
+| **terminal:command**         | `#00FFF7` | Executed command text                            |
+| **terminal:success**         | `#96BE96` | Success messages                                 |
+| **terminal:failure**         | `#E1696E` | Failure messages                                 |
+| **terminal:warning**         | `#FAB387` | Warning messages                                 |
+| **terminal:info**            | `#00FFF7` | Info messages                                    |
 
 ## Semantic Usage Guidelines
 
@@ -127,7 +130,7 @@ Each spinner definition consists of:
 - **Frames**: A sequence of frames to be drawn cyclically. Each frame consists of a text string and an optional specific duration.
   - **Inline Colors**: The text string supports inline semantic color tags in the format `{role}` (e.g., `{error}X{muted}Y`). These tags map to the corresponding theme colors.
 - **Interval**: The default duration (in milliseconds) for frames that do not specify their own duration.
-- **Color**: The default semantic color role used for the spinner if no inline color is specified. Must be a valid [Semantic Role](#color-palette-catppuccin-mocha).
+- **Color**: The default semantic color role used for the spinner if no inline color is specified. Must be a valid [Semantic Role](#color-palette-agent-harbor-brand).
 - **Alt**: A static string displayed when animations are disabled or in non-interactive modes. This is defined by the application and supports i18n.
 
 ### Theme Overrides

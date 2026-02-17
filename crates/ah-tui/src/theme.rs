@@ -199,35 +199,36 @@ impl Default for Theme {
         );
 
         Self {
-            // Colors aligned with scripts/tui_mockup.py Catppuccin-derived palette
-            bg: Color::Rgb(20, 20, 30),                // bg
-            surface: Color::Rgb(30, 30, 45),           // surface
-            text: Color::Rgb(205, 214, 244),           // text
-            muted: Color::Rgb(127, 132, 156),          // muted
-            primary: Color::Rgb(137, 180, 250),        // primary
-            accent: Color::Rgb(150, 190, 150),         // accent (desaturated green)
-            success: Color::Rgb(150, 190, 150),        // match accent for success
-            warning: Color::Rgb(250, 179, 135),        // warning
-            error: Color::Rgb(225, 105, 110),          // error (redder, desat)
-            border: Color::Rgb(69, 71, 90),            // border
-            border_focused: Color::Rgb(137, 180, 250), // primary for focus
+            // Colors aligned with Agent Harbor brand palette (neon-on-dark).
+            // See specs/Public/Brand-Style-Guide.md and apps/agent-harbor.com/.
+            bg: Color::Rgb(10, 15, 26), // gray-975 — deep dark background
+            surface: Color::Rgb(17, 24, 39), // gray-900 — card/panel backgrounds
+            text: Color::Rgb(205, 214, 244), // text (unchanged)
+            muted: Color::Rgb(127, 132, 156), // muted (unchanged)
+            primary: Color::Rgb(0, 255, 247), // brand cyan #00FFF7
+            accent: Color::Rgb(150, 190, 150), // accent (unchanged)
+            success: Color::Rgb(150, 190, 150), // match accent for success (unchanged)
+            warning: Color::Rgb(250, 179, 135), // warning (unchanged)
+            error: Color::Rgb(225, 105, 110), // error (unchanged)
+            border: Color::Rgb(31, 41, 55), // gray-800 — standard borders
+            border_focused: Color::Rgb(0, 255, 247), // brand cyan #00FFF7
 
-            dim_text: Color::Rgb(90, 95, 110),  // dim_text
-            dim_border: Color::Rgb(45, 47, 60), // dim_border
-            dim_error: Color::Rgb(110, 60, 75), // dim_error
+            dim_text: Color::Rgb(75, 85, 99), // gray-600 — dimmed text
+            dim_border: Color::Rgb(17, 24, 39), // gray-900 — dimmed borders
+            dim_error: Color::Rgb(110, 60, 75), // dim_error (unchanged)
 
-            code_bg: Color::Rgb(25, 25, 35),        // code_bg
-            code_header_bg: Color::Rgb(35, 35, 50), // code_header_bg
-            command_bg: Color::Rgb(30, 30, 46),     // command_bg
-            output_bg: Color::Rgb(20, 20, 30),      // output_bg
+            code_bg: Color::Rgb(3, 7, 18), // gray-950 — code block background
+            code_header_bg: Color::Rgb(31, 41, 55), // gray-800 — code header background
+            command_bg: Color::Rgb(17, 24, 39), // gray-900 — command line background
+            output_bg: Color::Rgb(10, 15, 26), // same as bg
 
-            tooltip_bg: Color::Rgb(35, 35, 50), // keep close to header for readability
-            tooltip_text: Color::Rgb(205, 214, 244), // text
+            tooltip_bg: Color::Rgb(31, 41, 55),      // gray-800
+            tooltip_text: Color::Rgb(205, 214, 244), // text (unchanged)
 
-            gutter_stderr_bg: Color::Rgb(225, 105, 110), // align stderr gutter to error
-            gutter_stderr_fg: Color::Rgb(20, 20, 30),    // same as bg for contrast
+            gutter_stderr_bg: Color::Rgb(225, 105, 110), // align stderr gutter to error (unchanged)
+            gutter_stderr_fg: Color::Rgb(10, 15, 26),    // same as bg for contrast
 
-            shadow: Color::Rgb(10, 10, 15), // shadow for modal overlays
+            shadow: Color::Rgb(0, 0, 0), // pure black — shadow for modal overlays
 
             // Diff visualization colors from tui_mockup.py lines 1100-1108
             // Background colors for diff lines
@@ -241,7 +242,7 @@ impl Default for Theme {
             search_match_bg: Color::Rgb(100, 80, 30), // Muted amber background for matches
             search_match_fg: Color::Rgb(205, 214, 244), // Normal text color for readability
             search_current_match_bg: Color::Rgb(180, 140, 50), // Brighter amber for current match
-            search_current_match_fg: Color::Rgb(20, 20, 30), // Dark text for contrast
+            search_current_match_fg: Color::Rgb(10, 15, 26), // Dark text for contrast (tracks bg)
 
             // Brand logo gradient — cyan-blue diamond pattern
             // See specs/Public/Brand-Style-Guide.md for position descriptions.

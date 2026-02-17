@@ -17,7 +17,7 @@
 //! ## Theme Color Values
 //! Catppuccin Mocha (default):
 //! - gutter_stderr_bg: Color::Rgb(225, 105, 110) - align stderr gutter to error
-//! - gutter_stderr_fg: Color::Rgb(20, 20, 30) - same as bg for contrast
+//! - gutter_stderr_fg: Color::Rgb(10, 15, 26) - same as bg for contrast
 //!
 //! Blocksense Light (high_contrast):
 //! - gutter_stderr_bg: Color::Rgb(239, 68, 68) - red-500
@@ -354,14 +354,14 @@ fn test_default_theme_gutter_stderr_bg_color() {
 /// Verifies Theme::default() has correct gutter_stderr_fg value (Catppuccin Mocha).
 ///
 /// Per TUI-Color-Theme.md:
-/// gutter_stderr_fg: Color::Rgb(20, 20, 30) - same as bg for contrast
+/// gutter_stderr_fg: Color::Rgb(10, 15, 26) - same as bg for contrast
 #[test]
 fn test_default_theme_gutter_stderr_fg_color() {
     let theme = Theme::default();
     assert_eq!(
         theme.gutter_stderr_fg,
-        Color::Rgb(20, 20, 30),
-        "Default theme gutter_stderr_fg should be RGB(20, 20, 30) per TUI-Color-Theme.md"
+        Color::Rgb(10, 15, 26),
+        "Default theme gutter_stderr_fg should be RGB(10, 15, 26) per TUI-Color-Theme.md"
     );
 }
 
