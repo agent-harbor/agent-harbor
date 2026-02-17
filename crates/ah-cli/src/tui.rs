@@ -924,6 +924,23 @@ impl TuiArgs {
             None => "agent-harbor".to_string(),
         };
 
+        // Pre-attach truecolor: ensure the tmux server has `terminal-features`
+        // entries for all common terminal types BEFORE any client connects.
+        //
+        // `start_session()` creates a detached session and then calls
+        // `attach-session` which evaluates terminal capabilities at connect
+        // time. If `terminal-features` is only set inside the dashboard
+        // process (via `install_tmux_truecolor_support`), there is a race:
+        // the client attaches before the dashboard has a chance to set the
+        // option, so tmux evaluates the client's TERM without RGB and falls
+        // back to 256 colours (visually "grayer" / washed-out colours).
+        //
+        // By starting the server and setting the option here, the setting is
+        // already in place when the first client attaches.
+        if is_tmux {
+            Self::install_tmux_truecolor_pre_attach();
+        }
+
         // Start (or attach to) the multiplexer session with the dashboard
         // command.  For session-based multiplexers this blocks until the
         // user detaches; for terminal emulators it returns immediately.
@@ -1282,6 +1299,70 @@ impl TuiArgs {
         }
 
         Ok(())
+    }
+
+    /// Set `terminal-features` for all common truecolor-capable terminal types
+    /// on the tmux server **before** any client attaches.
+    ///
+    /// Called from the launcher process (outside tmux) before `start_session()`.
+    /// This prevents the race condition where `attach-session` evaluates the
+    /// client's terminal capabilities before the inner dashboard has a chance
+    /// to call `install_tmux_truecolor_support()`.
+    ///
+    /// The function starts the tmux server (no-op if already running) and then
+    /// appends `:RGB` entries for all common terminal types. Because
+    /// `terminal-features` is a server-global option, the setting is already
+    /// in place when the first client connects via `attach-session`.
+    fn install_tmux_truecolor_pre_attach() {
+        // Ensure the tmux server is running on the AH socket. `start-server`
+        // is a no-op if the server already exists.
+        let _ = ah_mux::tmux::tmux_command().args(["start-server"]).status();
+
+        // Common terminal types that support truecolor (24-bit RGB).
+        // We set RGB for all of them because at this point we don't know
+        // which TERM the attaching client will use.
+        const COMMON_TRUECOLOR_TERMS: &[&str] = &[
+            "xterm-256color",
+            "xterm-direct",
+            "tmux-256color",
+            "screen-256color",
+            "xterm-kitty",
+            "wezterm",
+            "xterm-ghostty",
+            "alacritty",
+            "foot",
+        ];
+
+        let current = ah_mux::tmux::tmux_command()
+            .args(["show-options", "-s", "terminal-features"])
+            .output()
+            .ok()
+            .and_then(|o| {
+                if o.status.success() {
+                    Some(String::from_utf8_lossy(&o.stdout).to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+
+        for term in COMMON_TRUECOLOR_TERMS {
+            let entry = format!("{term}:RGB");
+            if current.contains(&entry) {
+                continue;
+            }
+            let status = ah_mux::tmux::tmux_command()
+                .args(["set-option", "-as", "terminal-features", &entry])
+                .status();
+            if let Ok(s) = status {
+                if !s.success() {
+                    tracing::warn!(
+                        "Pre-attach: tmux set-option failed for terminal-features entry: {}",
+                        entry
+                    );
+                }
+            }
+        }
     }
 
     fn tmux_client_termname() -> Option<String> {
