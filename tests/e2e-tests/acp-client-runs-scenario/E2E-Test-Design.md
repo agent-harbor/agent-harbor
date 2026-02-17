@@ -302,12 +302,15 @@ pub struct HarnessConfig {
 
 ## Four Delivery Mechanisms
 
-### 1. AcpClientHarness (Direct ACP)
+### 1. AcpClientHarness (Direct ACP) - Limited Utility
 
 **File**: `src/acp_harness.rs`
 
-Direct JSON-RPC communication with agents over stdio. This is the most direct
-path for testing ACP protocol compliance.
+**Status**: This harness has limited utility in its current form. See "Future Direction" below.
+
+The current implementation connects directly to an agent's ACP stdio interface,
+bypassing Agent Harbor's infrastructure entirely. While this tests raw ACP protocol
+compliance, it doesn't exercise the Agent Harbor stack.
 
 ```
 ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
@@ -316,40 +319,33 @@ path for testing ACP protocol compliance.
 │ ACP Client   │────▶│ (mock LLM)   │     │  Codex, etc) │
 │ (JSON-RPC)   │     └──────────────┘     └──────────────┘
 └──────────────┘
+        ↑
+   Direct connection bypasses Agent Harbor
 ```
-
-**Event Flow**:
-
-1. Test spawns LLM API Proxy with scenario file
-2. Test spawns agent (OpenCode, Codex, etc.) pointing to proxy
-3. Test connects via ACP JSON-RPC over agent's stdio
-4. Sends `prompt` request, receives `SessionNotification` events
-5. Converts ACP protocol messages to `TestEvent`
-
-**Key Components**:
-
-- `TestOrchestrator`: Manages proxy and agent lifecycle
-- `TestAcpClient`: Implements ACP `Client` trait for agent requests
-- `ProxyHandle`: LLM API Proxy process management
-- `AgentHandle`: Agent process management
-
-**Implementation Notes**:
-
-- Uses `tokio::task::LocalSet` because ACP futures are `!Send`
-- Requires real agent binaries (OpenCode, Codex, ClaudeCode)
-- Tests actual LLM API translation through the proxy
 
 **Known Limitations**:
 
-- **Cannot use MockAgent**: AcpClientHarness requires real agents that connect to
-  the LLM API Proxy. MockAgent reads scenarios directly and doesn't use the proxy.
-- **Builder LocalSet constraints**: `AcpHarnessBuilder.build()` has issues with
-  `block_in_place` inside LocalSet. Tests typically manually orchestrate instead
-  of using the builder directly.
+- **Bypasses Agent Harbor**: Connects directly to agent, doesn't test `ah acp` bridge
+- **Cannot use MockAgent**: Requires real agents that connect to LLM API Proxy
+- **LocalSet constraints**: Builder has issues with `block_in_place` inside LocalSet
 
-**Tool Execution**: When the agent invokes tools (e.g., read_text_file, create_terminal),
-`TestAcpClient` handles these requests automatically by actually executing them on the
-test filesystem.
+**Future Direction**: A more useful test would exercise `ah acp` - Agent Harbor's ACP
+bridge mode (see `specs/Public/CLI.md`). In this configuration:
+
+```
+┌──────────────┐     ┌──────────────┐     ┌──────────────┐     ┌──────────────┐
+│ Test Runner  │────▶│ ah acp       │────▶│ Real Agent   │────▶│ LLM API      │
+│              │     │ (ACP bridge) │     │ (upstream)   │     │ Proxy        │
+│ ACP Client   │     │              │     │              │     │ (mock LLM)   │
+│ (downstream) │     │ AH executes  │     │              │     │              │
+│              │     │ tools, etc.  │     │              │     │              │
+└──────────────┘     └──────────────┘     └──────────────┘     └──────────────┘
+```
+
+- `ah acp` acts as ACP **client** towards upstream agent (OpenCode, Codex, etc.)
+- `ah acp` acts as ACP **server** towards downstream test client
+- Agent Harbor handles tool execution, sandboxing, working copies, snapshots
+- This would test the full Agent Harbor ACP integration stack
 
 ### 2. LocalTaskHarness (Task Manager Socket)
 
