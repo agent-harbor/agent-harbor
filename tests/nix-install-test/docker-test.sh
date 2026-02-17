@@ -1361,6 +1361,7 @@ main() {
     echo "  --ci              Run in CI mode (non-interactive, plain output, single distro)"
     echo "  --ci-matrix       Output distros as JSON matrix for GitHub Actions"
     echo "  --cache-packages  Cache system packages in base images (speeds up subsequent runs)"
+    echo "  --build-cache     Build cache images only, don't run tests (for CI)"
     echo "  --clean-all       Remove ALL cached base images (DANGER: loses Gentoo cache!)"
     echo "  --clean-tests     Remove test containers only (keeps cached base images)"
     echo "  --keep-logs       Preserve log directories after test completion"
@@ -1417,6 +1418,10 @@ main() {
       ;;
     --cache-packages)
       cache_packages="1"
+      shift
+      ;;
+    --build-cache)
+      mode="build-cache"
       shift
       ;;
     --clean-all)
@@ -1519,7 +1524,42 @@ main() {
     fi
     batch_mode "${effective_distros[@]}"
     ;;
+  build-cache)
+    # Build cache images only (no test execution)
+    build_cache_only "${distros_to_test[@]}"
+    ;;
   esac
+}
+
+# Build cache images only (for CI pre-build step)
+# Usage: build_cache_only <distro1> [distro2 ...]
+build_cache_only() {
+  local distros=("$@")
+  local built=0 failed=0
+
+  info "Building package cache for ${#distros[@]} distribution(s)..."
+
+  for distro in "${distros[@]}"; do
+    info "Building cache for $distro..."
+    local cache_tag
+    cache_tag=$(get_cached_base_image "$distro")
+
+    if [ -n "$cache_tag" ]; then
+      if docker image inspect "$cache_tag" >/dev/null 2>&1; then
+        success "Cache ready for $distro: $cache_tag"
+        ((built++)) || true
+      else
+        fail "Failed to build cache for $distro"
+        ((failed++)) || true
+      fi
+    else
+      fail "Failed to get cache tag for $distro"
+      ((failed++)) || true
+    fi
+  done
+
+  info "Cache build complete: $built succeeded, $failed failed"
+  [ "$failed" -eq 0 ] || return 1
 }
 
 # Run main if executed directly
