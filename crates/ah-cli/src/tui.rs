@@ -624,22 +624,22 @@ impl TuiArgs {
             }
         }
 
-        // Auto-detect when the default session is already in active use.
+        // Auto-detect when the default session already exists.
         //
-        // When --name is NOT given and the default tmux session ("agent-harbor")
-        // already has attached clients, auto-generate a unique instance name
-        // ("2", "3", ...) so the new dashboard runs on an isolated socket.
-        // If the session exists but is NOT attached (user detached), we let the
-        // normal attach-or-create logic reconnect to the existing session.
+        // When --name is NOT given and any session exists on the default tmux
+        // socket, auto-generate a unique instance name ("2", "3", ...) so the
+        // new dashboard runs on an isolated socket. This covers both attached
+        // and detached sessions — every `ah tui` without `--name` gets a fresh
+        // instance whenever a prior default session is present.
         let auto_name: Option<String> = if self.name.is_none()
-            && ah_mux::tmux::is_session_attached(ah_mux::tmux::DEFAULT_TMUX_SOCKET, "agent-harbor")
+            && ah_mux::tmux::has_session_on_socket(ah_mux::tmux::DEFAULT_TMUX_SOCKET)
         {
             let name = find_next_available_instance_name();
             let socket = derive_instance_socket(Some(&name));
             tracing::info!(
                 instance_name = %name,
                 socket = %socket,
-                "Default dashboard is attached — starting isolated instance"
+                "Default dashboard session exists — starting isolated instance"
             );
             #[allow(clippy::disallowed_methods)]
             {
@@ -2800,39 +2800,37 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         );
     }
 
-    // -- DS-214: auto-detect skips when not attached ------------------------------
+    // -- DS-214: auto-detect skips when no session exists -------------------------
 
-    /// Verifies the auto-detection guard condition: when `is_session_attached`
-    /// returns false for a given socket, the auto-generation branch is not
-    /// taken and `auto_name` remains `None`.
+    /// Verifies the auto-detection guard condition: when `has_session_on_socket`
+    /// returns false for a nonexistent socket, the auto-generation branch is
+    /// not taken and `auto_name` remains `None`.
     ///
     /// We use a bogus socket name that is guaranteed not to exist, which
     /// makes this test environment-independent (works whether or not a real
     /// dashboard is running).
     #[test]
-    fn auto_detect_skips_when_session_not_attached() {
+    fn auto_detect_skips_when_no_session_exists() {
         let bogus_socket = "ah-test-nonexistent-ds214";
-        let bogus_session = "agent-harbor";
 
-        // Precondition: the bogus socket must report not-attached.
+        // Precondition: the bogus socket must report no session.
         assert!(
-            !ah_mux::tmux::is_session_attached(bogus_socket, bogus_session),
-            "nonexistent socket must report not-attached"
+            !ah_mux::tmux::has_session_on_socket(bogus_socket),
+            "nonexistent socket must report no session"
         );
 
         // Simulate the tui.rs guard condition against the bogus socket.
-        // When the session is not attached, auto-name must be None (no new
-        // instance auto-generated — the existing detached session is reused).
-        let auto_name: Option<String> =
-            if ah_mux::tmux::is_session_attached(bogus_socket, bogus_session) {
-                Some(find_next_available_instance_name())
-            } else {
-                None
-            };
+        // When no session exists on the socket, auto-name must be None
+        // (no auto-generation needed — this is a fresh start on the default socket).
+        let auto_name: Option<String> = if ah_mux::tmux::has_session_on_socket(bogus_socket) {
+            Some(find_next_available_instance_name())
+        } else {
+            None
+        };
 
         assert!(
             auto_name.is_none(),
-            "auto_name must be None when the session is not attached"
+            "auto_name must be None when no session exists on the socket"
         );
     }
 
