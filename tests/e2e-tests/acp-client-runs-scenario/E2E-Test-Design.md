@@ -705,67 +705,81 @@ The runner supports three execution modes that control how scenarios are execute
 
 **2. RestApi Mode**
 
-RestApi mode has two distinct sub-modes depending on the agent type:
+RestApi mode supports two agent driving modes:
 
-**2a. RestApi + MockAgent (ACP Protocol)**
+**2a. RestApi + ACP Agents (ACP Protocol)**
 
 ```
 ┌──────────────┐   HTTP/SSE   ┌──────────────┐   ACP    ┌──────────────┐
-│ Test Runner  │◀────────────▶│ REST Server  │◀────────▶│ mock-agent   │
-│              │              │              │          │              │
-│ RestTask     │              │ TaskExecutor │          │ Reads        │
-│ Harness      │              │ + ACP Client │          │ scenario.yaml│
-└──────────────┘              └──────────────┘          └──────────────┘
-                                     │
-                                     ▼
-                              ┌──────────────┐
-                              │ Real         │
-                              │ Filesystem   │
+│ Test Runner  │◀────────────▶│ REST Server  │◀────────▶│ ACP Agent    │
+│              │              │              │          │ (ACP Server) │
+│ RestTask     │              │ TaskExecutor │          │              │
+│ Harness      │              │ + ACP Client │          └──────┬───────┘
+└──────────────┘              └──────────────┘                 │
+                                     │                         ▼ (real agents only)
+                                     │                  ┌──────────────┐
+                                     ▼                  │ LLM API      │
+                              ┌──────────────┐          │ Proxy        │
+                              │ Real         │          │ (mock LLM)   │
+                              │ Filesystem   │          └──────────────┘
                               │ Operations   │
                               └──────────────┘
 ```
 
-- mock-agent communicates via ACP protocol
-- REST Server's ACP Client executes file/terminal operations
-- No LLM API Proxy needed (mock-agent reads scenarios directly)
+ACP agents implement the ACP protocol as servers. The REST Server acts as ACP client:
 
-**2b. RestApi + Real Agents (TTY Capture + Command Tracing)**
+- **mock-agent**: Reads scenario files directly (no LLM API Proxy needed)
+- **codex-acp, claude-code-acp**: Real agents implementing ACP protocol, driven via LLM API Proxy
+- REST Server's ACP Client executes file/terminal operations requested by the agent
+- **This tests the production ACP client code path**
+
+**2b. RestApi + Native TUI Agents (TTY Capture + Command Tracing)**
 
 ```
 ┌──────────────┐   HTTP/SSE   ┌──────────────┐   PTY    ┌──────────────┐
 │ Test Runner  │◀────────────▶│ REST Server  │◀────────▶│ Real Agent   │
 │              │              │              │          │ (native TUI) │
 │ RestTask     │              │ TaskExecutor │          │              │
-│ Harness      │              │ + TTY Capture│          └──────┬───────┘
-└──────────────┘              └──────┬───────┘                 │
-                                     │                         ▼
+│ Harness      │              │ + ah agent   │          └──────┬───────┘
+└──────────────┘              │   record     │                 │
+                              └──────┬───────┘                 ▼
                                      │                  ┌──────────────┐
                                      │                  │ LLM API      │
-                                     │                  │ Proxy        │
-                                     │                  │ (mock LLM)   │
-                                     │                  └──────────────┘
-                                     │
-                     ┌───────────────┴───────────────┐
-                     ▼                               ▼
-              ┌──────────────┐                ┌──────────────┐
-              │ TTY Output   │                │ Command      │
-              │ Capture      │                │ Trace Shim   │
-              │ → SSE events │                │ → SSE events │
-              └──────────────┘                └──────────────┘
+               ┌─────────────────────┼─────────────────▶│ Proxy        │
+               │                     │                  │ (mock LLM)   │
+               │ Proxy notifications │                  └──────────────┘
+               │ (tool calls, etc.)  │
+               ▼                     │
+        ┌──────────────┐             │
+        │ Event        │◀────────────┤
+        │ Correlation  │             │
+        └──────────────┘             │
+               │       ┌─────────────┴─────────────┐
+               ▼       ▼                           ▼
+        ┌──────────────┐                    ┌──────────────┐
+        │ TTY Output   │                    │ Command      │
+        │ Parsing      │                    │ Trace Shim   │
+        │ (snapshot    │                    │ (exec/spawn  │
+        │  markers)    │                    │  interception│
+        └──────────────┘                    └──────────────┘
 ```
 
-- REST Server spawns real agent in a PTY (native TUI mode)
-- Agent's TTY output is captured and translated to SSE events
-- Command executions are traced via `ah-command-trace-shim` (see Command-Execution-Tracing.md)
-- Shim intercepts `exec`/`posix_spawn` and reports process lifecycle + stdout/stderr
-- Both TTY output and command traces are delivered as SSE events
-- LLM API Proxy provides mock responses so agent behavior is deterministic
-- **This is the production code path for real agents**
+Native TUI agents run in their natural terminal mode (not ACP). Multiple monitoring channels:
 
-Key differences from NativeTui mode:
+1. **TTY Output Parsing**: Associate terminal lines with events (tool executions, file edits,
+   agent messages) for correct snapshot marker positioning (see ah-agent-record.md)
+2. **Command Trace Shim**: `ah-command-trace-shim` injected via `LD_PRELOAD` intercepts
+   `exec`/`posix_spawn` and streams process lifecycle + stdout/stderr
+3. **LLM API Proxy Notifications**: Proxy notifies monitor about tool calls, completions, etc.
+   (enables correlation even when parsing TTY output alone is ambiguous)
+4. **Session Files**: Agent-specific JSONL files (backup/verification channel)
 
-- RestApi: REST Server manages agent lifecycle, captures via TTY + shim
-- NativeTui: Test manages agent lifecycle, captures via session file watching
+Key architecture points:
+
+- `ah agent record` wraps the agent, captures PTY output with byte-perfect fidelity
+- TTY output must be parsed to show snapshot markers at correct positions
+- Command trace shim enables subprocess monitoring without modifying agents
+- All channels feed into event correlation for unified SSE event stream
 
 - Test creates task via REST API (POST /api/v1/tasks)
 - Events delivered via SSE (Server-Sent Events)
