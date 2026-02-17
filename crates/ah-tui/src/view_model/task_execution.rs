@@ -1348,6 +1348,68 @@ impl TaskExecutionViewModel {
             }
         }
 
+        // Detect branch and repository changes from arena side events.
+        // Arena cards share a single metadata display, so whichever side
+        // switches branch/repo updates the card-level metadata.
+        if let SessionEvent::WorkspacePrepared { working_dir, .. } = &event {
+            let repo_label = repo_label_from_path(working_dir);
+            if self.metadata.repository != repo_label {
+                self.metadata.repository = repo_label;
+                self.needs_redraw = true;
+            }
+        }
+        if let SessionEvent::SandboxCommandStarted { command, cwd, .. } = &event {
+            if let Some(branch) = detect_branch_from_command(command) {
+                debug!(
+                    "Branch switch detected (arena) for task {}: {}",
+                    self.id, branch
+                );
+                self.metadata.branch = branch.clone();
+                self.info.source_branch = Some(branch);
+                self.needs_redraw = true;
+            }
+            if let Some(dir) = cwd {
+                let repo_label = repo_label_from_path(dir);
+                if self.metadata.repository != repo_label {
+                    debug!(
+                        "Working dir changed (arena) for task {}: {}",
+                        self.id, repo_label
+                    );
+                    self.metadata.repository = repo_label;
+                    self.needs_redraw = true;
+                }
+            }
+        }
+        if let SessionEvent::CommandStart {
+            executable,
+            args,
+            cwd,
+            ..
+        } = &event
+        {
+            if let Some(branch) = detect_branch_from_args(executable, args) {
+                debug!(
+                    "Branch switch detected (arena cmdtrace) for task {}: {}",
+                    self.id, branch
+                );
+                self.metadata.branch = branch.clone();
+                self.info.source_branch = Some(branch);
+                self.needs_redraw = true;
+            }
+            if let Some(dir_str) = cwd {
+                let dir = std::path::PathBuf::from(dir_str);
+                let repo_label = repo_label_from_path(&dir);
+                if self.metadata.repository != repo_label {
+                    debug!(
+                        "Working dir changed (arena cmdtrace) for task {}: {}",
+                        self.id, repo_label
+                    );
+                    self.metadata.repository = repo_label;
+                    self.needs_redraw = true;
+                }
+            }
+        }
+
         if let Some(line) = summarize_event_for_dashboard(&event) {
             let max_rows = settings.activity_rows();
             if let Some(arena) = self.arena.as_mut() {
@@ -7414,6 +7476,150 @@ mod tests {
         assert!(
             card.needs_redraw(),
             "Log event via broadcast path must set needs_redraw so the main loop picks it up"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // DS-213/DS-214 arena-mode: Branch and repo tracking via arena path
+    // -----------------------------------------------------------------------
+
+    /// Arena cards detect branch switches from SandboxCommandStarted events
+    /// processed through the arena event path.
+    #[test]
+    fn arena_card_detects_branch_switch_from_sandbox_command() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+        assert_eq!(card.metadata.branch, "main");
+
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::SandboxCommandStarted {
+                execution_id: "exec-1".to_string(),
+                command: "git checkout feature/arena-fix".to_string(),
+                cwd: None,
+                session_socket_path: None,
+                shell_pid: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.branch, "feature/arena-fix",
+            "Arena card should update branch from SandboxCommandStarted"
+        );
+        assert_eq!(
+            card.info.source_branch.as_deref(),
+            Some("feature/arena-fix")
+        );
+    }
+
+    /// Arena cards detect branch switches from CommandStart events (kernel
+    /// trace shim path).
+    #[test]
+    fn arena_card_detects_branch_switch_from_command_start() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+        assert_eq!(card.metadata.branch, "main");
+
+        card.process_task_event_for_session(
+            "session-right",
+            SessionEvent::CommandStart {
+                execution_id: "exec-cs".to_string(),
+                executable: "git".to_string(),
+                args: vec![
+                    "switch".to_string(),
+                    "-c".to_string(),
+                    "fix/new-branch".to_string(),
+                ],
+                pid: 1234,
+                cwd: None,
+                parent_pid: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.branch, "fix/new-branch",
+            "Arena card should update branch from CommandStart"
+        );
+    }
+
+    /// Arena cards update repository from SandboxCommandStarted cwd.
+    #[test]
+    fn arena_card_updates_repo_from_sandbox_cwd() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+        assert_eq!(card.metadata.repository, "test-repo");
+
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::SandboxCommandStarted {
+                execution_id: "exec-2".to_string(),
+                command: "ls".to_string(),
+                cwd: Some(std::path::PathBuf::from("/home/user/other-project")),
+                session_socket_path: None,
+                shell_pid: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.repository, "other-project",
+            "Arena card should update repo from SandboxCommandStarted cwd"
+        );
+    }
+
+    /// Arena cards update repository from CommandStart cwd.
+    #[test]
+    fn arena_card_updates_repo_from_command_start_cwd() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+        assert_eq!(card.metadata.repository, "test-repo");
+
+        card.process_task_event_for_session(
+            "session-right",
+            SessionEvent::CommandStart {
+                execution_id: "exec-cs2".to_string(),
+                executable: "cargo".to_string(),
+                args: vec!["build".to_string()],
+                pid: 5678,
+                cwd: Some("/home/user/different-repo".to_string()),
+                parent_pid: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.repository, "different-repo",
+            "Arena card should update repo from CommandStart cwd"
+        );
+    }
+
+    /// Arena cards update repository from WorkspacePrepared events.
+    #[test]
+    fn arena_card_updates_repo_from_workspace_prepared() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+        assert_eq!(card.metadata.repository, "test-repo");
+
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::WorkspacePrepared {
+                working_dir: std::path::PathBuf::from("/home/user/workspace-project"),
+                working_copy: "worktree".to_string(),
+                provider: "git".to_string(),
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.metadata.repository, "workspace-project",
+            "Arena card should update repo from WorkspacePrepared"
         );
     }
 }
