@@ -127,6 +127,7 @@ notes and live QA sessions. Cross-references test scenarios in
 | Hit-zone tests                                         | EXISTS                                         | `dashboard_hit_zones_tests.rs`                          |
 | Golden snapshot tests (insta)                          | EXISTS                                         | SVG sidecars for dashboard grid                         |
 | PTY input integration                                  | EXISTS                                         | 15 sub-cases including paste, arrow keys, DEC sequences |
+| Repository catalog startup tests                       | EXISTS                                         | 5 regression + 5 proptest fuzz (DS-185–DS-194)          |
 
 ### Test Issues
 
