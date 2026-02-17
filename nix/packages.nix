@@ -34,6 +34,8 @@
       };
 
       # Rust workspace source files
+      # NOTE: Must include ALL workspace.members from Cargo.toml
+      # workspace.exclude does NOT exclude explicitly listed members!
       fs = pkgs.lib.fileset;
 
       # When webui CSR assets have been pre-built (e.g. by CI before `nix build`),
@@ -45,32 +47,29 @@
       # See: crates/ah-rest-server/src/webui_assets.rs
       webuiCsrExists = builtins.pathExists ../webui/app/dist/client;
 
-      rustWorkspaceFiles = fs.unions (
-        [
-          ../Cargo.toml
-          ../Cargo.lock
-          # FIXME: uncomment when we bring it back
-          # ../rust-toolchain.toml
-          ../clippy.toml
-          ../rustfmt.toml
-          ../src
-          ../crates
-          ../bins
-          ../tests
-          ../assets
-          ../resources
-          ../specs
-          # Windows-specific vendored dependencies (detours-rs, winfsp-sys)
-          # Required in Cargo workspace even for Linux builds
-          ../third_party
-        ]
-        ++ lib.optionals webuiCsrExists [
-          # Pre-built webui CSR static assets for rust-embed embedding.
-          # Path must match the #[folder] attribute in webui_assets.rs:
-          #   #[folder = "../../webui/app/dist/client/"]
-          ../webui/app/dist/client
-        ]
-      );
+      cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
+
+      # Convert member paths (e.g., "crates/ah-cli") to fileset paths
+      memberToPath = member: ../. + "/${member}";
+      workspaceMemberPaths = map memberToPath cargoToml.workspace.members;
+
+      # Root-level files and directories always needed for the build
+      # NOTE: ../src is NOT in workspace.members (it's the root workspace lib)
+      rootFiles = [
+        ../Cargo.toml
+        ../Cargo.lock
+        # FIXME: uncomment when we bring it back
+        # ../rust-toolchain.toml
+        ../clippy.toml
+        ../rustfmt.toml
+        ../src
+        ../assets
+        ../resources
+        ../specs
+      ];
+
+      rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths);
+
       rustWorkspaceSource = fs.toSource {
         root = ../.;
         fileset = rustWorkspaceFiles;
