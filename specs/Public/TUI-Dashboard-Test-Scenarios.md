@@ -1205,6 +1205,10 @@ Legend:
   Test: `arena_card_updates_repo_from_sandbox_cwd`, `arena_card_updates_repo_from_command_start_cwd`, `arena_card_updates_repo_from_workspace_prepared` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Arena side agent changes working directory (e.g. `cd /home/user/other-project`) → card metadata.repository updates to `"other-project"`. Detects cwd from `SandboxCommandStarted`, `CommandStart`, and `WorkspacePrepared` events. Previously only non-arena cards tracked repo changes.
   Focus: `process_task_event_arena()` repo detection via `repo_label_from_path()`.
+- `DS-233` Secondary dashboard truecolor support for detached tmux sessions. `AUTO-PASS`
+  Test: `install_truecolor_sets_multiple_entries_when_no_client_attached` (`crates/ah-cli/src/tui.rs`)
+  Scenario: Secondary `--name` dashboard creates a detached tmux session (`new-session -d`). The dashboard process starts before a client attaches, so the client terminal name query returns empty. Previously, the code fell back to `$TERM` (e.g. "tmux-256color") and set `terminal-features` only for that type. When the client attached with a different TERM (e.g. "xterm-256color"), the RGB feature did not apply and colors appeared washed-out. Fix: when no client is attached and the environment hints at true-color, set `terminal-features` RGB for all common terminal types.
+  Focus: `install_tmux_truecolor_support()` in `crates/ah-cli/src/tui.rs`, client terminal name race with session attachment.
 
 ---
 

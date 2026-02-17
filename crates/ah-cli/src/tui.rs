@@ -1195,20 +1195,27 @@ impl TuiArgs {
         //
         // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html#terminal-features
 
-        let client_termname = Self::tmux_client_termname()
-            .or_else(|| std::env::var("TERM").ok())
-            .unwrap_or_default();
-        let client_termname = client_termname.trim();
-        if client_termname.is_empty() {
-            return Ok(());
-        }
-
-        let client_term_lower = client_termname.to_ascii_lowercase();
+        // Determine whether the environment hints at truecolor support.
         let colorterm = std::env::var("COLORTERM").unwrap_or_default();
         let colorterm_lower = colorterm.to_ascii_lowercase();
         let hinted_truecolor = colorterm_lower == "truecolor"
             || colorterm_lower == "24bit"
             || colorterm_lower == "24-bit";
+
+        // Try to resolve the exact client terminal name. When this runs inside a
+        // freshly created detached session (common for secondary `--name` instances),
+        // no client is attached yet and `#{client_termname}` returns empty. In that
+        // case we fall back to $TERM (the pane's TERM, e.g. "tmux-256color").
+        let client_termname = Self::tmux_client_termname();
+        let got_real_client = client_termname.is_some();
+        let client_termname =
+            client_termname.or_else(|| std::env::var("TERM").ok()).unwrap_or_default();
+        let client_termname = client_termname.trim().to_string();
+        if client_termname.is_empty() && !hinted_truecolor {
+            return Ok(());
+        }
+
+        let client_term_lower = client_termname.to_ascii_lowercase();
         let term_likely_truecolor = hinted_truecolor
             || client_term_lower.contains("xterm")
             || client_term_lower.contains("tmux")
@@ -1222,25 +1229,56 @@ impl TuiArgs {
             return Ok(());
         }
 
-        let desired_entry = format!("{client_termname}:RGB");
+        // When we have the real client terminal, set RGB just for that type.
+        // When we only have the pane's $TERM (no client attached yet — race with
+        // `new-session -d`), set RGB for all common terminal types so that
+        // whichever TERM the client eventually uses will have RGB enabled.
+        // This prevents the "washed out colors" bug on secondary dashboards.
+        let entries: Vec<String> = if got_real_client {
+            vec![format!("{client_termname}:RGB")]
+        } else {
+            // Cover the common terminal types that support truecolor.
+            // These are the same types checked in term_likely_truecolor above.
+            [
+                "xterm-256color",
+                "xterm-direct",
+                "tmux-256color",
+                "screen-256color",
+                "xterm-kitty",
+                "wezterm",
+                "xterm-ghostty",
+                "alacritty",
+                "foot",
+            ]
+            .iter()
+            .map(|t| format!("{t}:RGB"))
+            .collect()
+        };
 
         let output = ah_mux::tmux::tmux_command()
             .args(["show-options", "-s", "terminal-features"])
             .output()
             .context("Failed to read tmux terminal-features")?;
-        if output.status.success() {
-            let current = String::from_utf8_lossy(&output.stdout);
-            if current.contains(&desired_entry) {
-                return Ok(());
-            }
-        }
+        let current = if output.status.success() {
+            String::from_utf8_lossy(&output.stdout).to_string()
+        } else {
+            String::new()
+        };
 
-        let status = ah_mux::tmux::tmux_command()
-            .args(["set-option", "-as", "terminal-features", &desired_entry])
-            .status()
-            .context("Failed to set tmux terminal-features RGB")?;
-        if !status.success() {
-            anyhow::bail!("tmux set-option failed for terminal-features RGB");
+        for entry in &entries {
+            if current.contains(entry) {
+                continue;
+            }
+            let status = ah_mux::tmux::tmux_command()
+                .args(["set-option", "-as", "terminal-features", entry])
+                .status()
+                .context("Failed to set tmux terminal-features RGB")?;
+            if !status.success() {
+                tracing::warn!(
+                    "tmux set-option failed for terminal-features entry: {}",
+                    entry
+                );
+            }
         }
 
         Ok(())
@@ -2094,6 +2132,48 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
                 "bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-selection-and-cancel"
             ),
             "expected MouseDragEnd1Pane in copy-mode-vi to use copy-selection-and-cancel (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    /// When the real client terminal name is unavailable (e.g., detached session
+    /// during secondary `--name` launch), install_tmux_truecolor_support should
+    /// set RGB terminal-features for all common terminal types so the eventual
+    /// client gets truecolor regardless of its TERM.
+    #[test]
+    fn install_truecolor_sets_multiple_entries_when_no_client_attached() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+
+        // Simulate running inside a detached tmux session: $TMUX is set (pane
+        // context exists) but tmux_client_termname() will return empty because
+        // the fake tmux's display-message output is empty. The fallback $TERM
+        // gives "tmux-256color" (typical for inner pane), and COLORTERM hints
+        // that the outer terminal supports truecolor.
+        let _tmux_guard = EnvVarGuard::set("TMUX", "/tmp/fake-tmux-socket,12345,0");
+        let _term_guard = EnvVarGuard::set("TERM", "tmux-256color");
+        let _colorterm_guard = EnvVarGuard::set("COLORTERM", "truecolor");
+
+        let result = TuiArgs::install_tmux_truecolor_support("sess");
+        assert!(result.is_ok(), "expected install to succeed: {result:?}");
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        // Should set RGB for multiple common terminal types, not just tmux-256color.
+        assert!(
+            tmux_log.contains("xterm-256color:RGB"),
+            "expected xterm-256color:RGB entry for broad client coverage (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("tmux-256color:RGB"),
+            "expected tmux-256color:RGB entry (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("screen-256color:RGB"),
+            "expected screen-256color:RGB entry (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
