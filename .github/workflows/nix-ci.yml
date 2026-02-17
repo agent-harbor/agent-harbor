@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   # ============================================================================
-  # Job 1: Build dev shells for all supported platforms
+  # Job 1: Build dev shells for supported platforms
   # ============================================================================
   build-devshell:
     strategy:
@@ -37,12 +37,6 @@ jobs:
           - name: x86_64-linux (NixOS, self-hosted)
             runner: [self-hosted, nixos, x86-64-v3]
             system: x86_64-linux
-          - name: aarch64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, aarch64]
-            system: aarch64-linux
-          - name: x86_64-darwin (macOS, self-hosted)
-            runner: [self-hosted, nix-darwin]
-            system: x86_64-darwin
           - name: aarch64-darwin (macOS, self-hosted)
             runner: [self-hosted, nix-darwin]
             system: aarch64-darwin
@@ -67,7 +61,7 @@ jobs:
           nix build .#devShells.${{ matrix.system }}.default -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
   # ============================================================================
-  # Job 2: Build Nix packages for all supported platforms
+  # Job 2: Build Nix packages for supported platforms
   # ============================================================================
   build-package:
     strategy:
@@ -77,12 +71,6 @@ jobs:
           - name: x86_64-linux (NixOS, self-hosted)
             runner: [self-hosted, nixos, x86-64-v3]
             system: x86_64-linux
-          - name: aarch64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, aarch64]
-            system: aarch64-linux
-          - name: x86_64-darwin (macOS, self-hosted)
-            runner: [self-hosted, nix-darwin]
-            system: x86_64-darwin
           - name: aarch64-darwin (macOS, self-hosted)
             runner: [self-hosted, nix-darwin]
             system: aarch64-darwin
