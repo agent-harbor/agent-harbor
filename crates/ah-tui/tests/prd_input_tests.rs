@@ -3047,6 +3047,131 @@ esac
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
+    /// DS-090: When the user has opened an agent task window (Codex/Claude pane),
+    /// mouse capture is suspended and double-click events on the draft area must
+    /// NOT spawn the "create new task" modal or any other draft-specific modal.
+    ///
+    /// This tests the `Msg::MouseClick` path (not `perform_mouse_action`) to
+    /// verify that the dashboard input handler blocks draft-targeted mouse
+    /// actions while `is_dashboard_mouse_handoff_suspended()` is true.
+    #[test]
+    fn double_click_in_agent_pane_does_not_spawn_modal() {
+        let mut vm = new_view_model();
+
+        // Add a running task card (simulates the agent whose pane is open)
+        let task = TaskExecution {
+            id: "task-1".to_string(),
+            repository: "repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5.2 Codex".to_string()),
+                acp_stdio_launch_command: None,
+            }],
+            state: TaskState::Running,
+            timestamp: "2026-02-06".to_string(),
+            activity: vec![],
+            delivery_status: vec![],
+            working_dir: None,
+        };
+        vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
+            TaskExecutionViewModel {
+                id: task.id.clone(),
+                task: task.clone(),
+                title: "Task".to_string(),
+                metadata: TaskMetadataViewModel {
+                    repository: task.repository.clone(),
+                    branch: task.branch.clone(),
+                    models: task.agents.clone(),
+                    state: task.state,
+                    timestamp: task.timestamp.clone(),
+                    delivery_indicators: String::new(),
+                },
+                info: TaskExecutionInfoViewModel::default(),
+                height: 2,
+                card_type: TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: "Pause".to_string(),
+                },
+                recent_output: Vec::new(),
+                arena_originated: false,
+                battle_complete: false,
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
+                collapsed_winner_session_id: None,
+                last_tool_use_event: None,
+                token_usage: Default::default(),
+            },
+        )));
+
+        // Focus on the existing task card and suspend mouse capture
+        // (simulates the state after OpenTaskWindow hands off to tmux)
+        vm.focus_element = DashboardFocusState::ExistingTask(0);
+        vm.selected_card = 1;
+        vm.set_dashboard_mouse_handoff_suspended(true);
+
+        // Simulate double-click on the draft textarea hit-zone. With mouse
+        // capture suspended, these Msg::MouseClick events must be blocked for
+        // draft-targeted actions.
+        let bounds = sample_bounds();
+        for _ in 0..2 {
+            vm.update(Msg::MouseClick {
+                action: MouseAction::FocusDraftTextarea(0),
+                column: 10,
+                row: 5,
+                bounds,
+            })
+            .expect("mouse click update");
+        }
+
+        assert_eq!(
+            vm.modal_state,
+            ModalState::None,
+            "draft double-click must not open any modal while mouse capture is suspended"
+        );
+
+        // Verify that modal-opening mouse actions targeting draft controls
+        // are also blocked via the Msg::MouseClick path.
+        for action in [
+            MouseAction::ActivateRepositoryModal,
+            MouseAction::ActivateBranchModal,
+            MouseAction::ActivateModelModal,
+            MouseAction::ActivateAdvancedOptionsModal,
+        ] {
+            vm.update(Msg::MouseClick {
+                action,
+                column: 2,
+                row: 1,
+                bounds,
+            })
+            .expect("mouse click update");
+        }
+
+        assert_eq!(
+            vm.modal_state,
+            ModalState::None,
+            "no draft-only modal should open while mouse capture is suspended"
+        );
+        assert_eq!(
+            vm.focus_element,
+            DashboardFocusState::ExistingTask(0),
+            "focus must remain on existing task while mouse capture is suspended"
+        );
+    }
+
     /// Verifies that moving the caret via mouse click updates the autocomplete query
     /// in the same way as keyboard navigation would.
     #[tokio::test]

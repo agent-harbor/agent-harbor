@@ -2725,3 +2725,213 @@ fn test_dashboard_switch_command_uses_specified_socket() {
 
     writeln!(log, "PASS").unwrap();
 }
+
+// ── DS-100..104 Session viewer scenario tests ────────────────────────────────
+
+/// DS-100: Frame scrollback captures screen content before a TUI frame redraw.
+/// Cursor-addressed TUI agents (Codex, Claude Code) never produce vt100
+/// scrollback. The session viewer relies on `capture_frame_to_scrollback()`
+/// to preserve pre-redraw screen content so the user can scroll back through
+/// past frames.
+#[test]
+fn frame_scrollback_captures_screen_before_redraw() {
+    use std::io::Write;
+    let (mut log, log_path) =
+        common::create_test_log("frame_scrollback_captures_screen_before_redraw");
+
+    let mut vm = create_test_view_model(80, 10, 1000);
+
+    // Feed first TUI frame: cursor-home + content
+    {
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        ts.process_data(b"\x1b[HFrame 1 line 1\r\n");
+        ts.process_data(b"Frame 1 line 2\r\n");
+        ts.process_data(b"Frame 1 line 3");
+    }
+    let _ = vm.update(SessionViewerMsg::Tick);
+
+    // Feed second TUI frame: cursor-home triggers capture of frame 1
+    {
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        ts.process_data(b"\x1b[HFrame 2 line 1\r\n");
+        ts.process_data(b"Frame 2 line 2");
+    }
+    let _ = vm.update(SessionViewerMsg::Tick);
+
+    let fs_len = vm.recording_terminal_state.borrow().frame_scrollback_line_count();
+    writeln!(log, "frame_scrollback_line_count={}", fs_len).unwrap();
+
+    assert!(
+        fs_len > 0,
+        "expected frame scrollback to capture content from frame 1 before frame 2 redraw; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    // Verify captured content contains frame 1 text
+    let ts = vm.recording_terminal_state.borrow();
+    let first_line = ts.line_content(ah_recorder::InMemoryLineIndex(0));
+    writeln!(log, "first scrollback line: {:?}", first_line).unwrap();
+    assert!(
+        first_line.contains("Frame 1"),
+        "frame scrollback should contain frame 1 content; got {:?}; log={}",
+        first_line,
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+/// DS-101: In LiveRecording mode (agent pane view), focus defaults to Terminal
+/// so that scroll keys work immediately without requiring the user to
+/// explicitly switch focus from TaskEntry.
+#[test]
+fn session_viewer_initial_focus_is_terminal_in_live_recording() {
+    use std::io::Write;
+    let (mut log, log_path) =
+        common::create_test_log("session_viewer_initial_focus_is_terminal_in_live_recording");
+
+    let vm = create_test_view_model(80, 24, 1000);
+
+    writeln!(
+        log,
+        "session_mode={:?}, focus_element={:?}",
+        vm.session_mode, vm.focus_element
+    )
+    .unwrap();
+
+    assert_eq!(
+        vm.session_mode,
+        SessionViewerMode::LiveRecording,
+        "test helper should create LiveRecording mode; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    assert_eq!(
+        vm.focus_element,
+        SessionViewerFocusState::Terminal,
+        "LiveRecording mode must default focus to Terminal so scroll keys work immediately; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+/// DS-102: ScrollUpOneScreen works correctly when auto_follow is active.
+/// The implementation must compute the current scroll position from
+/// `total_rows - viewport_height` (the bottom), not from `scroll_offset`
+/// which is 0 when auto-following.
+#[test]
+fn scroll_up_one_screen_when_auto_follow_is_on() {
+    use std::io::Write;
+    let (mut log, log_path) =
+        common::create_test_log("scroll_up_one_screen_when_auto_follow_is_on");
+
+    let mut vm = create_test_view_model(80, 24, 10_000);
+
+    // Feed enough content to create scrollable output
+    let lines: Vec<String> = (0..200).map(|i| format!("Line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut vm, &line_refs);
+
+    let viewport = vm.display_rows() as usize;
+    let total = vm.total_rows();
+    writeln!(
+        log,
+        "total_rows={}, viewport={}, auto_follow={}",
+        total, viewport, vm.auto_follow
+    )
+    .unwrap();
+
+    assert!(vm.auto_follow, "expected auto_follow to be on initially");
+    assert!(
+        total > viewport * 2,
+        "need enough content for meaningful scroll test"
+    );
+
+    // Send PageUp key to trigger ScrollUpOneScreen
+    let page_up = key_event(KeyCode::PageUp, KeyModifiers::NONE);
+    let _ = vm.update(SessionViewerMsg::Key(page_up));
+
+    writeln!(
+        log,
+        "after PageUp: auto_follow={}, scroll_offset={}",
+        vm.auto_follow,
+        vm.scroll_offset.as_usize()
+    )
+    .unwrap();
+
+    assert!(
+        !vm.auto_follow,
+        "auto_follow should be disabled after ScrollUpOneScreen; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    // The scroll position should be one page above the bottom, not at 0
+    let expected_bottom = total.saturating_sub(viewport);
+    let expected_after_scroll = expected_bottom.saturating_sub(viewport);
+    let actual_scroll = vm.scroll_offset.as_usize();
+    writeln!(
+        log,
+        "expected_bottom={}, expected_after_scroll={}, actual_scroll={}",
+        expected_bottom, expected_after_scroll, actual_scroll
+    )
+    .unwrap();
+
+    assert_eq!(
+        actual_scroll,
+        expected_after_scroll,
+        "scroll should move up one full page from the bottom (not from 0); log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+/// DS-104: Codex uses ESC[?2026h (synchronized output) as its frame boundary
+/// marker, not ESC[H. The terminal state's frame boundary detection must
+/// recognize ESC[?2026h so that frame scrollback captures Codex screen
+/// content correctly.
+#[test]
+fn codex_synchronized_output_detected_as_frame_boundary() {
+    use std::io::Write;
+    let (mut log, log_path) =
+        common::create_test_log("codex_synchronized_output_detected_as_frame_boundary");
+
+    let mut vm = create_test_view_model(80, 10, 1000);
+
+    // Feed first frame using ESC[?2026h (Codex synchronized output marker)
+    {
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        // ESC[?2026h starts a synchronized update block (Codex frame boundary)
+        ts.process_data(b"\x1b[?2026h");
+        ts.process_data(b"\x1b[1;1HCodex frame 1 line 1");
+        ts.process_data(b"\x1b[2;1HCodex frame 1 line 2");
+        ts.process_data(b"\x1b[?2026l"); // end synchronized update
+    }
+    let _ = vm.update(SessionViewerMsg::Tick);
+
+    // Feed second frame with ESC[?2026h — should capture frame 1 to scrollback
+    {
+        let mut ts = vm.recording_terminal_state.borrow_mut();
+        ts.process_data(b"\x1b[?2026h");
+        ts.process_data(b"\x1b[1;1HCodex frame 2 line 1");
+        ts.process_data(b"\x1b[2;1HCodex frame 2 line 2");
+        ts.process_data(b"\x1b[?2026l");
+    }
+    let _ = vm.update(SessionViewerMsg::Tick);
+
+    let fs_len = vm.recording_terminal_state.borrow().frame_scrollback_line_count();
+    writeln!(log, "frame_scrollback_line_count={}", fs_len).unwrap();
+
+    assert!(
+        fs_len > 0,
+        "ESC[?2026h (Codex synchronized output) must be detected as frame boundary; \
+         frame_scrollback_line_count should be > 0 after two frames; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    // Verify captured content contains frame 1 text
+    let ts = vm.recording_terminal_state.borrow();
+    let has_codex_content = (0..fs_len)
+        .any(|i| ts.line_content(ah_recorder::InMemoryLineIndex(i)).contains("Codex frame 1"));
+    writeln!(log, "has_codex_frame_1_content={}", has_codex_content).unwrap();
+    assert!(
+        has_codex_content,
+        "frame scrollback should contain Codex frame 1 content captured before frame 2; log={}",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
