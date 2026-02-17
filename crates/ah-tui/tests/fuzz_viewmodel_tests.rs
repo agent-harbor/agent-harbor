@@ -2253,3 +2253,190 @@ proptest! {
         assert_draft_focus_valid(&vm);
     }
 }
+
+// ===========================================================================
+// Extended coverage tests: settings interleave, all keyboard ops, fuzzy match
+// ===========================================================================
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256),
+        max_shrink_iters: 4096,
+        ..ProptestConfig::default()
+    })]
+
+    /// Fuzz: open and close the Settings dialog mid-navigation, interleaving
+    /// settings dialog operations with normal dashboard navigation. The ViewModel
+    /// must maintain consistent focus state when switching between settings and
+    /// dashboard interaction.
+    ///
+    /// Targets bugs where:
+    /// - Modal state becomes stale after settings dialog dismiss
+    /// - Focus element references a settings-only control after dialog closes
+    /// - Draft cards are modified during settings dialog interaction
+    #[test]
+    fn fuzz_settings_dialog_interleaved_with_navigation(
+        ops in proptest::collection::vec(
+            prop_oneof![
+                // Open Settings
+                Just(0u8),
+                // Key event (applies in whatever context is active)
+                Just(1u8),
+                // Esc (dismiss)
+                Just(2u8),
+                // Tab (tab switch in settings or field switch in dashboard)
+                Just(3u8),
+                // Down/Up navigation
+                Just(4u8),
+                // Ctrl+N (create draft — should be blocked while Settings open)
+                Just(5u8),
+                // Enter
+                Just(6u8),
+            ],
+            20..80
+        ),
+        random_keys in proptest::collection::vec(arb_key_event(), 20..80)
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+        // Add task cards for richer navigation context.
+        vm.task_cards = common::make_minimal_task_cards(5);
+
+        for (step, op) in ops.iter().enumerate() {
+            match op {
+                0 => {
+                    if vm.modal_state == ModalState::None {
+                        vm.open_modal(ModalState::Settings);
+                    }
+                }
+                1 => {
+                    if step < random_keys.len() {
+                        let _ = vm.handle_key_event(random_keys[step]);
+                    }
+                }
+                2 => {
+                    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(esc);
+                }
+                3 => {
+                    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(tab);
+                }
+                4 => {
+                    let key = if step % 2 == 0 {
+                        KeyEvent::new(KeyCode::Down, KeyModifiers::empty())
+                    } else {
+                        KeyEvent::new(KeyCode::Up, KeyModifiers::empty())
+                    };
+                    let _ = vm.handle_key_event(key);
+                }
+                5 => {
+                    let ctrl_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+                    let _ = vm.handle_key_event(ctrl_n);
+                }
+                6 => {
+                    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+                    let _ = vm.handle_key_event(enter);
+                }
+                _ => unreachable!(),
+            }
+
+            assert_focus_valid(&vm);
+            assert_modal_consistent(&vm);
+
+            // Verify settings_dialog consistency: must be Some iff modal is Settings.
+            if vm.modal_state == ModalState::Settings {
+                assert!(
+                    vm.settings_dialog.is_some(),
+                    "settings_dialog must be Some when modal is Settings (step {step})"
+                );
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+
+    /// Fuzz: exercise all 82 KeyboardOperation variants through
+    /// handle_keyboard_operation(). The existing arb_keyboard_operation()
+    /// covers only 31 common variants — this test uses the extended strategy
+    /// to cover text transformation, code editing, search/replace, mark/region,
+    /// and application action operations that are rarely triggered.
+    #[test]
+    fn fuzz_all_keyboard_operations_extended(
+        ops in proptest::collection::vec(
+            support::proptest_strategies::arb_keyboard_operation_extended(),
+            30..100
+        ),
+        keys_between in proptest::collection::vec(arb_key_event(), 0..30)
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+        vm.task_cards = common::make_minimal_task_cards(4);
+
+        let dummy = KeyEvent::new(KeyCode::Null, KeyModifiers::empty());
+
+        for (step, op) in ops.iter().enumerate() {
+            let _ = vm.handle_keyboard_operation(*op, &dummy);
+            assert_focus_valid(&vm);
+
+            // Apply an interleaved key event to change context between ops.
+            if step < keys_between.len() {
+                let _ = vm.handle_key_event(keys_between[step]);
+                assert_focus_valid(&vm);
+            }
+        }
+
+        assert_draft_focus_valid(&vm);
+    }
+
+    /// Fuzz: type adversarial Unicode characters (CJK, ZWJ sequences, BiDi
+    /// markers, combining marks) into the modal search filter. The fuzzy
+    /// matching algorithm must not panic, infinite loop, or return invalid
+    /// indices when processing multi-byte characters.
+    ///
+    /// Targets bugs where:
+    /// - `char_indices()` vs byte offsets cause slice panic
+    /// - Combining marks fuse with previous characters, changing match offsets
+    /// - ZWJ sequences are split mid-grapheme cluster
+    /// - BiDi markers cause rendering loops in the matched item display
+    #[test]
+    fn fuzz_adversarial_fuzzy_match_input(
+        chars in proptest::collection::vec(
+            support::proptest_strategies::arb_adversarial_char(),
+            10..80
+        ),
+        modal in prop_oneof![
+            Just(ModalState::RepositorySearch),
+            Just(ModalState::BranchSearch),
+            Just(ModalState::ModelSearch),
+        ],
+    ) {
+        let mut vm = common::build_view_model_with_repos();
+        // Add models so ModelSearch has items to filter.
+        vm.task_cards = common::make_minimal_task_cards(3);
+
+        // Open the modal.
+        open_modal_fuzz_safe(&mut vm, modal);
+
+        // Type adversarial characters into the search filter.
+        for ch in &chars {
+            let _ = vm.handle_char_input(*ch);
+            assert_focus_valid(&vm);
+        }
+
+        // Navigate through any filtered results.
+        for _ in 0..5 {
+            let down = KeyEvent::new(KeyCode::Down, KeyModifiers::empty());
+            let _ = vm.handle_key_event(down);
+            assert_focus_valid(&vm);
+        }
+
+        // Dismiss.
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::empty());
+        let _ = vm.handle_key_event(esc);
+
+        assert_focus_valid(&vm);
+        assert_draft_focus_valid(&vm);
+    }
+}
