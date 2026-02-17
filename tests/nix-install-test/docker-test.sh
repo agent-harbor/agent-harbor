@@ -339,7 +339,9 @@ elif command -v yum >/dev/null 2>&1; then
   yum install -y curl git xz ca-certificates
 elif command -v pacman >/dev/null 2>&1; then
   echo "  -> Using pacman (Arch)"
-  pacman -Sy --noconfirm curl git xz ca-certificates-utils
+  # Use -Syu for full system upgrade to avoid partial upgrade conflicts
+  # (e.g., libgcc/libstdc++ conflicting with existing gcc-libs)
+  pacman -Syu --noconfirm curl git xz ca-certificates-utils
 elif command -v apk >/dev/null 2>&1; then
   echo "  -> Using apk (Alpine)"
   apk add --no-cache curl git xz ca-certificates bash
@@ -459,8 +461,10 @@ generate_pkg_install_script() {
     echo "[cache] -> Using yum (RHEL/CentOS legacy)"
     yum install -y curl git xz ca-certificates
   elif command -v pacman >/dev/null 2>&1; then
-    echo "[cache] -> Using pacman (Arch)"
-    pacman -Sy --noconfirm curl git xz ca-certificates-utils
+      echo "[cache] -> Using pacman (Arch)"
+      # Use -Syu for full system upgrade to avoid partial upgrade conflicts
+      # (e.g., libgcc/libstdc++ conflicting with existing gcc-libs)
+      pacman -Syu --noconfirm curl git xz ca-certificates-utils
   elif command -v apk >/dev/null 2>&1; then
     echo "[cache] -> Using apk (Alpine)"
     apk add --no-cache curl git xz ca-certificates bash
