@@ -85,6 +85,7 @@ use futures::stream::StreamExt;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -2020,6 +2021,7 @@ impl ViewModel {
                 let settings_for_events = self.settings.clone();
                 let ui_tx = self.ui_tx.clone();
                 let task_id_for_sessions = task_id.clone();
+                let broadcast_dirty_flag = Arc::clone(&self.broadcast_events_dirty);
 
                 tokio::spawn(async move {
                     match task_manager_for_events.launch_task(params).await {
@@ -2054,6 +2056,7 @@ impl ViewModel {
                                 let task_manager_for_session = Arc::clone(&task_manager_for_events);
                                 let task_card_for_session = Arc::clone(&task_card_for_events);
                                 let settings_for_session = settings_for_events.clone();
+                                let dirty_flag = Arc::clone(&broadcast_dirty_flag);
 
                                 tokio::spawn(async move {
                                     tracing::info!(
@@ -2087,6 +2090,10 @@ impl ViewModel {
                                                         &settings_for_session,
                                                     );
                                                 }
+                                                // Signal the main loop that a broadcast event
+                                                // arrived so process_pending_task_events() doesn't
+                                                // skip the card scan.
+                                                dirty_flag.store(true, Ordering::Release);
                                             }
                                             Err(
                                                 tokio::sync::broadcast::error::RecvError::Closed,
@@ -4342,8 +4349,14 @@ pub struct ViewModel {
     pub needs_full_clear: bool, // Flag to indicate when terminal buffer needs complete clearing (e.g., after closing modal)
 
     /// Fast-path hint for `process_pending_task_events()`: skip the mutex
-    /// scan when no events arrived via `process_task_event()` since last tick.
+    /// scan when no synchronous events arrived via `process_task_event()`.
     task_events_dirty: bool,
+    /// Shared flag set by async broadcast event loops (spawned tokio tasks)
+    /// when they process a session event. Complements `task_events_dirty`
+    /// which only covers synchronous events — without this, arena output
+    /// from the broadcast channel would not trigger a redraw until the next
+    /// user interaction.
+    broadcast_events_dirty: Arc<AtomicBool>,
 
     // Temporary storage for launch options modal state during enum selection
     temp_launch_options: Option<LaunchOptionsViewModel>,
@@ -4722,6 +4735,7 @@ impl ViewModel {
             needs_redraw: true,
             needs_full_clear: false,
             task_events_dirty: false,
+            broadcast_events_dirty: Arc::new(AtomicBool::new(false)),
             temp_launch_options: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
@@ -10612,9 +10626,11 @@ impl ViewModel {
     }
 
     /// Process any pending task events (non-blocking).
-    /// Skips the mutex scan when no events arrived since the last tick.
+    /// Checks both synchronous (`task_events_dirty`) and async broadcast
+    /// (`broadcast_events_dirty`) flags before scanning task cards.
     pub fn process_pending_task_events(&mut self) {
-        if !self.task_events_dirty {
+        let broadcast_dirty = self.broadcast_events_dirty.swap(false, Ordering::Acquire);
+        if !self.task_events_dirty && !broadcast_dirty {
             return;
         }
         self.task_events_dirty = false;

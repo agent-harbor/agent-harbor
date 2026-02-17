@@ -7100,4 +7100,320 @@ mod tests {
         let dur = side.running_duration(Utc::now());
         assert!(dur.num_seconds() >= 14 && dur.num_seconds() <= 17);
     }
+
+    // -----------------------------------------------------------------------
+    // DS-226: Arena side placeholder when output is empty
+    // -----------------------------------------------------------------------
+
+    /// Arena side in Running state with no output should present an empty
+    /// `recent_output` vec that the view renders as "Waiting for response...".
+    #[test]
+    fn arena_side_running_with_no_output_has_empty_recent_output() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // Left side transitions to Running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.state, TaskState::Running);
+        assert!(
+            arena.left.recent_output.is_empty(),
+            "Running side with no Log events should have empty recent_output"
+        );
+    }
+
+    /// Arena side in Queued state with no output should present empty
+    /// `recent_output` that the view renders as "Queued...".
+    #[test]
+    fn arena_side_queued_has_empty_recent_output() {
+        let card = make_test_arena_card();
+        let arena = card.arena.as_ref().unwrap();
+        // Default state is Running (set by make_test_arena_card's TaskState::Running),
+        // but left/right sides start with the initial arena state.
+        // Verify that at minimum the recent_output starts empty.
+        assert!(
+            arena.left.recent_output.is_empty(),
+            "Side with no events yet should have empty recent_output"
+        );
+    }
+
+    /// After receiving a Log event, arena side's recent_output is no longer
+    /// empty — the placeholder should no longer be shown.
+    #[test]
+    fn arena_side_output_replaces_placeholder_after_log() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // Left side starts running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        assert!(card.arena.as_ref().unwrap().left.recent_output.is_empty());
+
+        // Send a Log event.
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::Log {
+                message: "Hello from agent".to_string(),
+                level: LogLevel::Info,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert!(
+            !arena.left.recent_output.is_empty(),
+            "After Log event, recent_output should be non-empty (placeholder replaced)"
+        );
+        assert!(arena.left.recent_output.iter().any(|s| s.contains("Hello from agent")));
+    }
+
+    // -----------------------------------------------------------------------
+    // DS-227: Arena side state icons and border colors
+    // -----------------------------------------------------------------------
+
+    /// Arena side states map to the expected display values used by the view
+    /// for rendering state indicator icons.
+    #[test]
+    fn arena_side_state_transitions_for_icon_display() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // Left → Running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        assert_eq!(card.arena.as_ref().unwrap().left.state, TaskState::Running);
+
+        // Left → Completed (via Paused in non-interactive mode).
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+        // Non-interactive mode remaps Paused to Completed.
+        assert_eq!(
+            card.arena.as_ref().unwrap().left.state,
+            TaskState::Completed,
+            "Non-interactive Paused should map to Completed for icon display"
+        );
+    }
+
+    /// Arena side transitions to Failed state for error icon display.
+    #[test]
+    fn arena_side_failed_state_for_error_icon() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Failed),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Failed,
+            "Failed side should show error icon (✗)"
+        );
+    }
+
+    /// Both sides can have independent states for state-aware border colors.
+    #[test]
+    fn arena_sides_independent_states_for_border_colors() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // Left completes, right still running.
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-right",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Paused),
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(
+            arena.left.state,
+            TaskState::Completed,
+            "Left should be Completed (green border)"
+        );
+        assert_eq!(
+            arena.right.state,
+            TaskState::Running,
+            "Right should still be Running (default border)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // DS-229: Session-wide output token aggregation
+    // -----------------------------------------------------------------------
+
+    /// Non-arena card's output tokens accumulate from Log events.
+    #[test]
+    fn session_output_tokens_from_non_arena_card() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+
+        // Log events estimate output tokens as message.len() / 4.
+        // Send a 400-byte message → ~100 tokens.
+        let message = "x".repeat(400);
+        card.process_task_event(
+            SessionEvent::Log {
+                message,
+                level: LogLevel::Info,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.estimated_output_tokens, 100,
+            "Non-arena card should accumulate output tokens from Log events"
+        );
+    }
+
+    /// Arena card's output tokens are tracked per-side.
+    #[test]
+    fn session_output_tokens_from_arena_sides() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // Left side: 800-byte Log → 200 tokens.
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::Log {
+                message: "a".repeat(800),
+                level: LogLevel::Info,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+        // Right side: 1200-byte Log → 300 tokens.
+        card.process_task_event_for_session(
+            "session-right",
+            SessionEvent::Log {
+                message: "b".repeat(1200),
+                level: LogLevel::Info,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        let arena = card.arena.as_ref().unwrap();
+        assert_eq!(arena.left.estimated_output_tokens, 200);
+        assert_eq!(arena.right.estimated_output_tokens, 300);
+        // Total across both sides should be 500.
+        let total = arena.left.estimated_output_tokens + arena.right.estimated_output_tokens;
+        assert_eq!(total, 500, "Session total should sum both arena sides");
+    }
+
+    /// Zero output tokens when no events have been processed.
+    #[test]
+    fn session_output_tokens_zero_when_no_events() {
+        let card = make_test_non_arena_card();
+        assert_eq!(
+            card.estimated_output_tokens, 0,
+            "Fresh card should have zero output tokens"
+        );
+    }
+
+    /// Multiple Log events accumulate output tokens additively.
+    #[test]
+    fn session_output_tokens_accumulate_across_events() {
+        let mut card = make_test_non_arena_card();
+        let settings = Settings::default();
+
+        // First Log: 400 bytes → 100 tokens.
+        card.process_task_event(
+            SessionEvent::Log {
+                message: "x".repeat(400),
+                level: LogLevel::Info,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+        // Second Log: 200 bytes → 50 tokens.
+        card.process_task_event(
+            SessionEvent::Log {
+                message: "y".repeat(200),
+                level: LogLevel::Info,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert_eq!(
+            card.estimated_output_tokens, 150,
+            "Output tokens should accumulate across multiple Log events"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // DS-230: Broadcast events dirty flag (immediate arena output)
+    // -----------------------------------------------------------------------
+
+    /// Verify that `needs_redraw` is set after processing a Log event
+    /// through `process_task_event_for_session` (the broadcast path).
+    #[test]
+    fn broadcast_log_event_sets_needs_redraw() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
+        card.clear_needs_redraw();
+        assert!(!card.needs_redraw());
+
+        // A Log event through the session path should set needs_redraw.
+        card.process_task_event_for_session(
+            "session-left",
+            SessionEvent::Log {
+                message: "tool output".to_string(),
+                level: LogLevel::Info,
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+            &settings,
+        );
+
+        assert!(
+            card.needs_redraw(),
+            "Log event via broadcast path must set needs_redraw so the main loop picks it up"
+        );
+    }
 }
