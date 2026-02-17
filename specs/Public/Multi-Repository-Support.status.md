@@ -93,7 +93,9 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] Index on `repo_id` in metadata table for efficient joins
   - [ ] Index on `remote_url` for remote resolution
 - [x] Implement CRUD operations in `ah-local-db` (RepositoryCatalogStore with 13 methods)
-- [ ] Write integration tests for database operations (TODO: follow-up)
+- [x] Write integration tests for database operations
+  - [x] `repository_catalog_startup_tests.rs` — 5 regression tests proving the `repos` → `repository_catalog` bridging gap and fix
+  - [x] `repository_catalog_fuzz_tests.rs` — 5 proptest fuzz tests for `RepositoryRegistry` add/get/list/touch invariants
 
 **Verification**:
 
@@ -540,6 +542,7 @@ This status document tracks the implementation of multi-repository support in Ag
 - Repository and branch buttons now display ▼ dropdown indicator for discoverability
 - **Bug fix**: In `agents_selector_model.rs`, repositories are displayed with formatted strings (emoji + padding + branch). Fixed issue where the display string was incorrectly used as the repository path, causing task launch failures. Now properly maps display string → (actual_name, id) to set correct `card.repository` and `card.repository_id` values.
 - **Bug fix**: Fixed repository selection always picking the first repo regardless of navigation. The specialized `RepositorySelectorViewModel` was updating `selected_index` correctly on arrow key navigation, but the Enter key handler in `handle_modal_operation()` was still using the legacy `active_modal.filtered_options` which wasn't being updated. Added specialized Enter handling that uses `repository_selector.filtered_repositories[selected_index]` to apply the correct selection.
+- **Bug fix** (February 2026): Empty repository selector modal on fresh TUI launches. Root cause: `DatabaseManager::get_or_create_repo()` writes to the legacy `repos` table, but `LocalRepositoriesEnumerator` reads from `repository_catalog` via `RepositoryRegistry`. Fix: Added `DatabaseManager::ensure_in_repository_catalog()` at both TUI startup paths (`crates/ah-cli/src/tui.rs`) to bridge the gap. Regression tests in `crates/ah-core/tests/repository_catalog_startup_tests.rs` (5 tests) and proptest fuzzing in `crates/ah-core/tests/repository_catalog_fuzz_tests.rs` (5 tests).
 
 #### Milestone 4.4: Status Bar Integration
 
@@ -1309,19 +1312,20 @@ This status document tracks the implementation of multi-repository support in Ag
 
 #### Milestone 8.2: Comprehensive Testing
 
-**Status**: ⬜ Not Started
+**Status**: 🟡 In Progress
 
 - [ ] Add unit tests
   - [ ] Cover all core logic
   - [ ] Test edge cases
   - [ ] Test error paths
-- [ ] Add integration tests
-  - [ ] End-to-end workflows
-  - [ ] Cross-component interactions
-  - [ ] Error recovery
-- [ ] Add property-based tests
-  - [ ] Use proptest or quickcheck
-  - [ ] Test invariants
+- [x] Add integration tests
+  - [x] `repository_catalog_startup_tests.rs` — 5 tests: repos table bridging regression, ensure_in_repository_catalog fix, idempotency, touch timestamp, full startup flow
+  - [ ] End-to-end workflows (remaining)
+  - [ ] Cross-component interactions (remaining)
+  - [ ] Error recovery (remaining)
+- [x] Add property-based tests
+  - [x] Use proptest: `repository_catalog_fuzz_tests.rs` — 5 fuzz tests (256 cases each): add/get roundtrip, add/list inclusion, duplicate rejection, touch idempotency, multi-repo invariants
+  - [x] Test invariants: uniqueness by ID, non-decreasing `last_accessed`, list completeness
 - [ ] Add UI tests
   - [ ] TUI rendering tests
   - [ ] WebUI component tests
@@ -1401,6 +1405,8 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ### Integration Tests
 
+- [x] Repository catalog startup population (`repository_catalog_startup_tests.rs`, 5 tests)
+- [x] Repository catalog proptest fuzzing (`repository_catalog_fuzz_tests.rs`, 5 fuzz tests, 256 cases each)
 - [ ] Repository discovery end-to-end
 - [ ] CLI commands
 - [ ] TUI interactions
@@ -1584,9 +1590,10 @@ This status document tracks the implementation of multi-repository support in Ag
 
 ## Change Log
 
-| Date       | Change                                                                         | Author       |
-| ---------- | ------------------------------------------------------------------------------ | ------------ |
-| 2026-02-10 | Restructured phases: Phase 4.5 → Phase 5, shifted Phases 5-7 → 6-8             | AI Assistant |
-| 2026-02-04 | Added Phase 5: Branch Management with 9 milestones                             | AI Assistant |
-| 2026-01-26 | Added architectural decision: keep `ah-repo` separate from `ah-repo-providers` | AI Assistant |
-| 2026-01-19 | Initial status document created                                                | AI Assistant |
+| Date       | Change                                                                                                                                                | Author       |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| 2026-02-16 | Added repository catalog startup regression tests (5) and proptest fuzz tests (5); fixed empty repository modal bug; updated Milestones 1.2, 4.3, 8.2 | AI Assistant |
+| 2026-02-10 | Restructured phases: Phase 4.5 → Phase 5, shifted Phases 5-7 → 6-8                                                                                    | AI Assistant |
+| 2026-02-04 | Added Phase 5: Branch Management with 9 milestones                                                                                                    | AI Assistant |
+| 2026-01-26 | Added architectural decision: keep `ah-repo` separate from `ah-repo-providers`                                                                        | AI Assistant |
+| 2026-01-19 | Initial status document created                                                                                                                       | AI Assistant |

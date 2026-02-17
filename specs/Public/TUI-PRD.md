@@ -938,6 +938,111 @@ The dialog style preference can be configured via `tui.selection-dialog-style`:
 - `inline`: Use inline dialogs for all selection interfaces where possible
 - `default`: Each dialog uses the style prescribed by the designers of the Agent Harbor interface.
 
+### Arena Mode
+
+**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Core arena flow, non-interactive mode, opponent auto-selection, keep/collapse semantics, and token display are fully implemented with 60+ automated tests and 28 DS-\* test scenarios. See [TUI-Dashboard-MVP.status.md](TUI-Dashboard-MVP.status.md) and [TUI-Dashboard-Test-Scenarios.md](TUI-Dashboard-Test-Scenarios.md) sections P and F for detailed coverage.
+
+Arena Mode enables side-by-side comparison of two AI agents working on the same task simultaneously. Users observe both agents' progress in real time and select a winner once satisfied.
+
+#### Arena Mode Activation
+
+- **Toggle Button**: A dedicated `⚔ ARENA` button appears in the draft card control row, between the model selector and the Go button.
+  - Styled with the primary theme color when enabled, muted when disabled, dimmed when unavailable.
+  - **Keyboard**: Navigate to `ArenaModeButton` focus element and press Enter to toggle.
+  - **Mouse**: Click the `⚔ ARENA` button directly.
+- **Availability**: Arena mode requires at least two connected agent providers from different software families (e.g., Claude + Codex). When only one provider is connected, the button is disabled and dimmed.
+- **Default**: Arena mode is disabled by default on new draft cards. Multi-agent selections do not implicitly enable arena mode.
+
+#### Opponent Auto-Selection
+
+When arena mode is enabled, the system automatically selects an opponent agent from a different provider:
+
+- **Primary is Codex**: Opponent preference order — Claude (Opus), Copilot, Gemini, Cursor CLI, Opencode, Goose, Qwen, generic ACP.
+- **Primary is Claude**: Opponent preference order — Codex (GPT-5.2), Copilot, Gemini, Cursor CLI, Opencode, Goose, Qwen, generic ACP.
+- **Other primary**: Opponent preference order — Codex, Claude, Copilot, Gemini, and remaining providers.
+- **Model preference**: For each provider, the system selects the most capable model (e.g., `opus`/`default` for Claude, `gpt-5.2-codex` for Codex). Falls back to any available model from the provider.
+- **Same-provider rejection**: Arena mode enforces that the primary and opponent must be from different `AgentSoftware` families. Same-provider pairings are rejected with an error.
+
+#### Opponent Model Selector
+
+- **Focus Element**: `ArenaOpponentModelSelector` appears when arena mode is enabled, allowing manual opponent override.
+- **Navigation**: Tab from the arena toggle reaches the opponent model selector before the Go button.
+- **Auto-update**: When the primary model or available catalogs change, `refresh_arena_state()` recalculates opponent availability and selection.
+
+#### Arena Launch Flow
+
+When a draft card with arena mode enabled is launched:
+
+1. **Agent pairing**: The primary agent (count=1) and opponent agent (count=1) are packaged as a two-element `launch_agents` vector.
+2. **Split mode enforcement**: If no split mode is specified, arena launches default to `SplitMode::Vertical` so both agents are visible side by side.
+3. **Non-interactive override**: When `arena_non_interactive` is true (the default), the launch forces `AgentUiStyle::Native` (instead of ACP) so agents produce visible terminal output in their panes, and sets `non_interactive: true` so agents run to completion on a single prompt.
+4. **Multiplexer layout**: Each agent gets its own tmux pane within a shared task window. The dashboard card tracks both sessions via `ArenaTaskViewModel`.
+
+#### Arena Card Display
+
+Active arena cards render in an expanded format showing both agents side by side:
+
+- **Left pane**: Primary agent — displays agent name, model, status icon, recent output lines, elapsed time, and token counts (`↑in ↓out` format with K/M suffixes).
+- **Right pane**: Opponent agent — same layout as left pane.
+- **Vertical divider**: 1-column gap between left and right arena panes.
+- **Keep buttons**: When the arena is finalized (a winner has been marked), each side shows a "Keep" button as a clickable hit zone.
+- **Battle-complete indicator**: Non-interactive arena tasks that reach a terminal state (both sides completed/failed) display a `⚔` prefix in the card title and use the primary theme border color.
+
+#### Non-Interactive vs Interactive Mode
+
+Arena mode supports two operational modes, controlled by the `agent.arena-non-interactive` configuration key:
+
+##### Non-Interactive Mode (Default: `true`)
+
+- Agents receive a single prompt and run to completion without reprompting.
+- When a side transitions from `Running` to `Paused` (turn complete), the state is remapped to `Completed` for that side.
+- Both panes persist after completion — the loser is **not** killed and the arena is **not** auto-collapsed.
+- The user can review both agents' work and select a winner at leisure.
+- `battle_complete` is set when both sides reach a terminal state (Completed, Failed, or Cancelled).
+
+##### Interactive Mode (`arena-non-interactive = false`)
+
+- Agents can be reprompted multiple times.
+- `Paused` state remains `Paused` (not remapped) — agents show as idle/waiting for reprompt.
+- Picking a winner kills the loser and collapses the arena to a single-agent card view.
+
+#### Winner Selection and Arena Collapse
+
+- **Mark winner**: Click "Keep Left" or "Keep Right" (mouse hit zones) to mark the winner. Programmatically via `mark_arena_winner(ArenaSide)`.
+- **Collapse**: `try_collapse_arena_to_winner()` converts the arena card to a normal single-agent card:
+  - Requires the arena to be finalized (winner marked) and the loser to be in a terminal state.
+  - Copies the winner's session ID, display name, agent info, token counts, and timing data to the parent card.
+  - Resets `battle_complete` and card state to match the winner's state.
+  - Sets `arena = None` — the card renders as a normal task card going forward.
+  - `arena_originated` remains `true` so metrics display continues using the arena format.
+- **Force collapse**: `force_collapse_arena()` bypasses the loser terminal state check for cases where immediate cleanup is needed.
+
+#### Arena Event Processing
+
+Arena cards route incoming `SessionEvent`s to the correct side using `side_for_session_id()`:
+
+- **Status events**: Update the per-side `TaskState`. Non-interactive mode remaps `Paused` → `Completed`. The overall card state is derived via `derive_arena_card_state()` which considers both sides and winner/loser status.
+- **Log events**: Route to the correct side's `recent_output` buffer and accumulate per-side token estimates.
+- **RawAcpMessage events**: Route to the correct side for token estimation.
+- **After collapse**: Only events from the winning session are processed; loser events are silently dropped.
+
+#### Arena Configuration
+
+```toml
+[agent]
+# Whether arena mode is non-interactive (default: true).
+# When true, arena agents run to completion on a single prompt.
+# Picking a winner does not kill the loser or collapse the arena.
+arena-non-interactive = true
+```
+
+This setting is exposed in the TUI Settings dialog under the Agent tab and can be overridden per-task in the Advanced Launch Options modal via the `arena_non_interactive` field.
+
+#### Arena Workspace Isolation _(Partial)_
+
+- **Current default**: Arena tasks launch with `WorkingCopyMode::InPlace` (same as normal tasks).
+- ⏳ **Planned**: Settings UI toggle for arena-specific workspace isolation mode (CoW overlay, git-worktree) so arena agents don't conflict by modifying the same files. The `working_copy_mode` metadata field exists in the task infrastructure but no settings UI exposes it for arena-specific defaults.
+
 ### Accessibility
 
 - **Theme Selection**: Multiple themes including high-contrast accessibility theme
