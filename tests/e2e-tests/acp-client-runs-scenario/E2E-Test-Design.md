@@ -20,6 +20,7 @@ for validating Agent Client Protocol (ACP) compliance across multiple AI coding 
 - [Test Harness Abstraction](#test-harness-abstraction)
 - [Four Delivery Mechanisms](#four-delivery-mechanisms)
 - [Matrix Testing Infrastructure](#matrix-testing-infrastructure)
+- [Debug Logging Infrastructure](#debug-logging-infrastructure)
 - [Agent Types and Capabilities](#agent-types-and-capabilities)
 - [Event Flow and Conversion](#event-flow-and-conversion)
 - [Key Components](#key-components)
@@ -951,6 +952,77 @@ The following combinations MUST be tested to ensure production code paths work:
 If agent-specific sandbox or FS behavior is discovered, the test matrix can be
 expanded to include real agents for those specific scenarios. The infrastructure
 supports it - it's just a configuration change in the test files.
+
+## Debug Logging Infrastructure
+
+Matrix tests generate detailed debug logs to aid in troubleshooting test failures while
+keeping console output minimal to preserve AI context windows.
+
+### Logging Policy
+
+Following the project's test writing guidelines:
+
+1. **Minimal console output on success**: Tests print only essential information
+2. **Log files for full detail**: Debug-level logs written to files per component
+3. **Log paths on failure**: Test failures print the log directory path so developers
+   (or AI agents) can open files directly without console flooding
+
+### Log Directory Structure
+
+When `SandboxedMatrixConfig.log_dir` is set, each matrix cell creates a subdirectory
+named after its configuration:
+
+```
+{log_dir}/
+├── MockAgent_in_place_Disabled_RestApi/
+│   ├── mock-agent.log                  # Mock agent debug logs
+│   └── llm-api-proxy-requests.jsonl    # LLM API Proxy request/response logs
+├── MockAgent_git_worktree_Disabled_RestApi/
+│   ├── mock-agent.log
+│   └── llm-api-proxy-requests.jsonl
+└── ...
+```
+
+### Log Files by Component
+
+| Component     | File                           | Contents                              |
+| ------------- | ------------------------------ | ------------------------------------- |
+| mock-agent    | `mock-agent.log`               | Debug-level agent logs (--log-level)  |
+| LLM API Proxy | `llm-api-proxy-requests.jsonl` | Request/response logs (--request-log) |
+| REST Server   | `rest-server.log`              | Server logs (captured stderr)         |
+
+### Configuration
+
+Enable logging via the builder:
+
+```rust
+let config = SandboxedMatrixConfig {
+    agents: vec![AgentType::MockAgent],
+    working_copy_modes: vec!["in_place".to_string()],
+    sandbox_profiles: vec![SandboxProfile::Disabled],
+    ..Default::default()
+}
+.with_log_dir("/tmp/test-logs");
+```
+
+**Implementation:** `SandboxedMatrixConfig.log_dir` field and `with_log_dir()` builder
+in `src/sandboxed_matrix_runner.rs`. Mock-agent logging via `--log-level debug --log-file`
+in `RestTaskHarness.build_launch_command()`. LLM API Proxy logging via
+`TestOrchestrator.spawn_proxy_for_agent_with_options()` with `--request-log` parameter.
+
+### Failure Reporting
+
+When a test cell fails, `SandboxedMatrixResults.detailed_report()` includes the log path:
+
+```
+Matrix Results: 4 cells
+  [MockAgent × in_place × Disabled × RestApi]: FAIL: Assertion failed
+    --> Logs available at: /tmp/test-logs/MockAgent_in_place_Disabled_RestApi/
+  [MockAgent × git_worktree × Disabled × RestApi]: PASS
+  ...
+```
+
+This enables quick access to debug information without scrolling through console output.
 
 ## Agent Types and Capabilities
 
