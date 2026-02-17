@@ -106,6 +106,8 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: None,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }
@@ -1338,6 +1340,8 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: None,
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }))];
@@ -1495,6 +1499,8 @@ fn test_arena_gap_cleared_after_render() {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
         },

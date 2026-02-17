@@ -1171,6 +1171,26 @@ Legend:
   Test: `fuzz_build_dashboard_command_with_random_names` (`crates/ah-cli/src/tui.rs`)
   Focus: Corpus of names; command contains `tui dashboard` and `--name <name>`; `None` produces no `--name`.
 
+## AD) Dashboard QA Round 2 — Visual/UX Fixes
+
+- `DS-225` Battle-complete cards use success/error border colors based on outcome. `AUTO-PASS`
+  Test: `format_time_breakdown_no_idle_shows_total_only` and related tests (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: `battle_complete` cards with `Completed`/`Merged` state → green (`theme.success`) border; with `Failed` state → red (`theme.error`) border; `TaskState::Cancelled` → red border. Title prefix for failed battle shows "⚔ " with "Battle Failed" label; cancelled cards use "✗" icon with `theme.error` color (was `theme.warning`).
+  Focus: `render_task_card()` border_color, title_style, state_icon logic.
+- `DS-226` Arena side panes show "Waiting for response..." placeholder when output is empty. `LIVE-QA-PENDING`
+  Scenario: Arena pane for a Running side with no Log events yet → renders `"Waiting for response..."` in dim muted text. Queued side → renders `"Queued..."`. Once first output arrives → placeholder is replaced by actual output.
+  Focus: `render_arena_side()` output area, `side.recent_output.is_empty()` branch.
+- `DS-227` Arena side panes show state indicator icons and metrics separator. `LIVE-QA-PENDING`
+  Scenario: Running arena side → "● AgentName" in header (warning color). Completed side → "✓ AgentName" (success). Failed side → "✗ AgentName" (error). Arena panes with height ≥ 4 show a thin `─` separator between metrics row and output. Completed/failed sides use state-aware border colors (green/red) when no winner is picked yet.
+  Focus: `render_arena_side()` header row, border color logic, separator rendering.
+- `DS-228` Cards display running/idle time breakdown. `AUTO-PASS`
+  Test: `non_arena_card_tracks_running_time_single_segment`, `non_arena_card_tracks_running_time_with_pause`, `non_arena_card_running_duration_includes_in_progress`, `arena_side_tracks_running_time`, `arena_side_running_duration_helper` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Card that ran 2m34s with a 1m14s pause → shows `"⏱ 2m 34s (run 1m 20s idle 1m 14s) ↓5.2K"`. Card with no pause → shows just `"⏱ 2m 34s ↓5.2K"` (no breakdown). Arena sides use compact format `"2m 34s (1m 20s/1m 14s)"`. `format_time_breakdown()` clamps running to total to prevent negative idle.
+  Focus: `cumulative_running`/`last_running_start` tracking in `process_task_event`, `format_time_breakdown()`, view rendering.
+- `DS-229` Footer displays session-wide total output tokens. `LIVE-QA-PENDING`
+  Scenario: Multiple running/completed tasks accumulating output tokens → footer right side shows `"↓ 42.3K total out"` in muted style. With 0 tokens → no token display. `FooterViewModel.session_output_tokens` aggregated from all `task_cards` including arena sides.
+  Focus: `compute_session_output_tokens()`, `render_footer()` right-aligned token summary.
+
 ---
 
 Update protocol:
