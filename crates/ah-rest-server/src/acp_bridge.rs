@@ -591,6 +591,7 @@ impl AcpBridge {
             // Track the session/prompt request so we can recognize the response with stopReason.
             // When we receive the response, handle_agent_message will return Ok(false) to signal completion.
             pending_requests.insert(3, "session/prompt".to_string());
+            let mut session_completed_normally = false;
 
             // We don't wait for the prompt response immediately - the agent will
             // send notifications (session/update) as it processes the prompt,
@@ -626,6 +627,7 @@ impl AcpBridge {
                                     Ok(false) => {
                                         // Session completed (e.g., received stopReason)
                                         info!(session_id = %session_id, "Session completed normally");
+                                        session_completed_normally = true;
                                         break;
                                     }
                                     Err(e) => {
@@ -664,9 +666,16 @@ impl AcpBridge {
                             -1
                         }
                         Err(_) => {
-                            warn!(session_id = %session_id, "Timeout waiting for agent, killing");
+                            if session_completed_normally {
+                                info!(
+                                    session_id = %session_id,
+                                    "Agent still running after normal completion; killing"
+                                );
+                            } else {
+                                warn!(session_id = %session_id, "Timeout waiting for agent, killing");
+                            }
                             let _ = c.kill().await;
-                            -1
+                            if session_completed_normally { 0 } else { -1 }
                         }
                     }
                 } else {
@@ -678,7 +687,7 @@ impl AcpBridge {
             client.unregister_session(&session_id).await;
 
             // Emit completion event
-            let final_status = if exit_code == 0 {
+            let final_status = if session_completed_normally || exit_code == 0 {
                 SessionStatus::Completed
             } else {
                 SessionStatus::Failed

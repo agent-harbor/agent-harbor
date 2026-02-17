@@ -40,7 +40,7 @@ impl MockControlSessionStore {
     fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         // Use O(1) index lookup to find tenant, then push event
         if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
-            if let Some(tenant) = self.mock_state.get_tenant(&tenant_key) {
+            if let Some(mut tenant) = self.mock_state.get_tenant_mut(&tenant_key) {
                 tenant.push_event(session_id, event);
             }
         }
@@ -112,13 +112,14 @@ impl SessionStore for MockControlSessionStore {
                 // (e.g. ACP gateway connections) can receive live events.
                 let (tx, _) = broadcast::channel(128);
                 let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-                tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
+                let queued_event = SessionEvent::status(SessionStatus::Queued, now_ms);
 
                 // Add session and broadcaster to tenant state (single lock acquisition)
                 {
                     let mut tenant = self.mock_state.get_or_create_tenant(tenant_key.clone());
                     tenant.add_session(session);
                     tenant.add_broadcaster(session_id.clone(), tx);
+                    tenant.push_event(&session_id, queued_event);
                 }
 
                 // Register session in global index for O(1) lookups
@@ -230,8 +231,12 @@ impl SessionStore for MockControlSessionStore {
         Ok(Vec::new())
     }
 
-    async fn get_session_events(&self, _session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
-        // For mock tests, return empty events
+    async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
+        if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
+            if let Some(tenant) = self.mock_state.get_tenant(&tenant_key) {
+                return Ok(tenant.get_session_events(session_id));
+            }
+        }
         Ok(Vec::new())
     }
 

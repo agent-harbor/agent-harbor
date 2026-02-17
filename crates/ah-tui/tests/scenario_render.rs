@@ -68,31 +68,18 @@ async fn test_tui_initial_screen_golden() -> anyhow::Result<()> {
         .spawn()
         .await?;
 
-    // Wait a moment for the TUI to initialize and render
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Wait until we observe a non-empty frame. A single fixed sleep is flaky:
+    // on slower machines we can snapshot only the clear-screen escape sequence.
+    wait_for_dashboard_frame(&mut runner, std::time::Duration::from_secs(5)).await?;
 
-    // Try to read and parse the screen output
-    // If this fails, it likely means the process exited early due to initialization failure
-    match runner.read_and_parse().await {
-        Ok(_) => {
-            // Process is still running and rendered successfully
-            // Send Ctrl+C to exit the application
-            runner.send_control('c').await?;
-
-            // Wait for the application to exit
-            runner.wait().await?;
-        }
-        Err(e) => {
-            // Process likely exited early - this is a test failure
-            return Err(anyhow::anyhow!(
-                "Dashboard failed to initialize or exited early: {}",
-                e
-            ));
-        }
-    }
-
-    // Get the screen contents
+    // Capture the rendered frame before shutdown to avoid snapshotting teardown output.
     let screen_contents = runner.screen_contents();
+
+    // Send Ctrl+C to exit the application
+    runner.send_control('c').await?;
+
+    // Wait for the application to exit
+    runner.wait().await?;
 
     // Normalize non-deterministic content for consistent snapshots
     let normalized_screen = normalize_screen_content(&screen_contents);
@@ -133,15 +120,7 @@ async fn test_tui_interaction_scenario() -> anyhow::Result<()> {
         .spawn()
         .await?;
 
-    // Wait for initial render
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-    // Try to read and parse the screen output
-    // If this fails, it likely means the process exited early due to initialization failure
-    runner
-        .read_and_parse()
-        .await
-        .map_err(|e| anyhow::anyhow!("Dashboard failed to initialize or exited early: {}", e))?;
+    wait_for_dashboard_frame(&mut runner, std::time::Duration::from_secs(5)).await?;
 
     // Capture initial screen
     let initial_screen = normalize_screen_content(&runner.screen_contents());
@@ -191,6 +170,47 @@ async fn test_tui_interaction_scenario() -> anyhow::Result<()> {
     runner.wait().await?;
 
     Ok(())
+}
+
+async fn wait_for_dashboard_frame(
+    runner: &mut tui_testing::TuiTestRunner,
+    timeout: std::time::Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_err: Option<String> = None;
+
+    while tokio::time::Instant::now() < deadline {
+        match runner.read_and_parse().await {
+            Ok(_) => {
+                if has_visible_terminal_content(&runner.screen_contents()) {
+                    return Ok(());
+                }
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+            }
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    if let Some(err) = last_err {
+        Err(anyhow::anyhow!(
+            "Dashboard failed to initialize or exited early: {}",
+            err
+        ))
+    } else {
+        Err(anyhow::anyhow!(
+            "Dashboard did not render visible content within {:?}",
+            timeout
+        ))
+    }
+}
+
+fn has_visible_terminal_content(content: &str) -> bool {
+    // Strip ANSI control sequences before checking whether anything visible was rendered.
+    let visible = regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").unwrap().replace_all(content, "");
+    !visible.trim().is_empty()
 }
 
 /// Normalize screen content to remove non-deterministic elements

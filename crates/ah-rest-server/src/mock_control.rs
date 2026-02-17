@@ -164,6 +164,8 @@ impl TenantKey {
 pub struct TenantMockState {
     /// Sessions indexed by session ID for O(1) lookup.
     pub sessions: HashMap<String, Session>,
+    /// In-memory per-session event history used by SSE backlog delivery.
+    pub session_events: HashMap<String, Vec<SessionEvent>>,
     /// Per-session event broadcasters for live subscription.
     /// Co-located with sessions to enable single-lock event pushing.
     pub broadcasters: HashMap<String, broadcast::Sender<SessionEvent>>,
@@ -184,6 +186,7 @@ impl TenantMockState {
     pub fn add_session(&mut self, session: Session) -> String {
         let session_id = session.id.clone();
         self.sessions.insert(session_id.clone(), session);
+        self.session_events.entry(session_id.clone()).or_default();
         session_id
     }
 
@@ -210,6 +213,7 @@ impl TenantMockState {
     /// Remove a session and its broadcaster.
     pub fn remove_session(&mut self, session_id: &str) -> Option<Session> {
         self.broadcasters.remove(session_id);
+        self.session_events.remove(session_id);
         self.sessions.remove(session_id)
     }
 
@@ -245,7 +249,11 @@ impl TenantMockState {
 
     /// Push an event to a session's broadcast channel.
     /// Returns true if the event was sent (even if no receivers).
-    pub fn push_event(&self, session_id: &str, event: SessionEvent) -> bool {
+    pub fn push_event(&mut self, session_id: &str, event: SessionEvent) -> bool {
+        self.session_events
+            .entry(session_id.to_string())
+            .or_default()
+            .push(event.clone());
         if let Some(tx) = self.broadcasters.get(session_id) {
             // send() returns Err only if there are no receivers, which is fine
             let _ = tx.send(event);
@@ -253,6 +261,11 @@ impl TenantMockState {
         } else {
             false
         }
+    }
+
+    /// Get the recorded event history for a session.
+    pub fn get_session_events(&self, session_id: &str) -> Vec<SessionEvent> {
+        self.session_events.get(session_id).cloned().unwrap_or_default()
     }
 
     /// Subscribe to a session's event stream.
@@ -605,7 +618,7 @@ mod tests {
 
                 // Push an event
                 {
-                    if let Some(tenant) = state.get_tenant(&tenant_key) {
+                    if let Some(mut tenant) = state.get_tenant_mut(&tenant_key) {
                         tenant.push_event(
                             &session_id,
                             ah_rest_api_contract::SessionEvent::status(

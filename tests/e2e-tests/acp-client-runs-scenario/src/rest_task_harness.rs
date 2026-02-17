@@ -57,7 +57,8 @@ use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -172,6 +173,87 @@ impl SpawnMode {
             SpawnMode::RealAgent { timeout, .. } => *timeout,
         }
     }
+}
+
+fn is_git_repo(path: &Path) -> bool {
+    Command::new("git")
+        .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
+    if is_git_repo(path) {
+        return Ok(());
+    }
+
+    let init = Command::new("git")
+        .args(["init"])
+        .current_dir(path)
+        .output()
+        .context("Failed to run git init")?;
+    if !init.status.success() {
+        anyhow::bail!("git init failed: {}", String::from_utf8_lossy(&init.stderr));
+    }
+
+    Command::new("git")
+        .args(["config", "user.email", "test@test.local"])
+        .current_dir(path)
+        .output()
+        .context("Failed to set git user.email")?;
+    Command::new("git")
+        .args(["config", "user.name", "Test User"])
+        .current_dir(path)
+        .output()
+        .context("Failed to set git user.name")?;
+
+    Command::new("git")
+        .args(["config", "commit.gpgsign", "false"])
+        .current_dir(path)
+        .output()
+        .context("Failed to disable git commit signing")?;
+
+    std::fs::write(path.join("README.md"), "# Test Repository\n")
+        .context("Failed to write README.md")?;
+
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(path)
+        .output()
+        .context("Failed to stage initial files")?;
+
+    let commit = Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Initial commit",
+        ])
+        .current_dir(path)
+        .output()
+        .context("Failed to run git commit")?;
+    if !commit.status.success() {
+        anyhow::bail!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr)
+        );
+    }
+
+    let branch = Command::new("git")
+        .args(["branch", "-M", "main"])
+        .current_dir(path)
+        .output()
+        .context("Failed to rename branch to main")?;
+    if !branch.status.success() {
+        anyhow::bail!(
+            "git branch -M main failed: {}",
+            String::from_utf8_lossy(&branch.stderr)
+        );
+    }
+
+    Ok(())
 }
 
 /// RestTaskManager harness implementation.
@@ -423,6 +505,9 @@ impl RestTaskHarness {
             // Already launched
             return Ok(());
         }
+
+        ensure_minimal_git_repo(&self.working_dir)
+            .context("Failed to initialize test repository in RestTaskHarness working dir")?;
 
         // Ensure task manager is created
         self.ensure_task_manager_created().await?;

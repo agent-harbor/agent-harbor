@@ -765,19 +765,29 @@ fn render_compact_task_card(
     let is_battle_complete = card.battle_complete;
     let is_reprompt_state = state == TaskState::Paused;
     let is_completion_state = matches!(state, TaskState::Completed | TaskState::Merged);
-    let border_color = if is_selected {
-        theme.primary
+    let is_failure_state = matches!(state, TaskState::Failed | TaskState::Cancelled);
+    let base_border_color = if is_battle_complete {
+        // Distinct border for non-interactive arena battles that finished.
+        theme.success
+    } else if is_failure_state {
+        // Failed/cancelled tasks should stand out as problematic.
+        theme.error
     } else if is_reprompt_state {
         // Strong visual cue: idle == needs reprompt.
         theme.warning
-    } else if is_battle_complete {
-        // Distinct border for non-interactive arena battles that finished.
-        theme.primary
     } else if is_completion_state {
         // Strong visual cue: completed/merged cards should be immediately noticeable.
         theme.success
+    } else if is_selected {
+        theme.primary
     } else {
         theme.dim_border
+    };
+    let border_color = if is_selected {
+        // Selected state should be visually unambiguous regardless of task state.
+        theme.primary
+    } else {
+        base_border_color
     };
     let card_bg = if is_reprompt_state || is_completion_state || is_battle_complete {
         theme.surface
@@ -809,9 +819,15 @@ fn render_compact_task_card(
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
     };
 
+    let border_style = if is_selected {
+        Style::default().fg(border_color).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(border_color)
+    };
+
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color))
+        .border_style(border_style)
         .style(Style::default().bg(card_bg))
         .title(Span::styled(
             truncate_to_width(&title, area.width.saturating_sub(4) as usize),

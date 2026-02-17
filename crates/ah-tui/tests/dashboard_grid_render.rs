@@ -25,6 +25,32 @@ use serde_json::json;
 use support::buffer_invariants::check_arena_gap_cleanliness;
 use support::dashboard_render::{framed_ascii, render_dashboard_buffer};
 
+fn is_task_title_border_symbol(symbol: &str) -> bool {
+    matches!(symbol, "┌" | "╭" | "╔")
+}
+
+fn task_title_outline_style_for_icon(
+    buffer: &ratatui::buffer::Buffer,
+    icon: char,
+) -> Option<ratatui::style::Style> {
+    let area = buffer.area();
+    for y in 0..area.height {
+        for x in 1..area.width {
+            let cell = buffer.cell((x, y)).expect("cell");
+            if !cell.symbol().contains(icon) {
+                continue;
+            }
+
+            let left = buffer.cell((x - 1, y)).expect("cell");
+            if is_task_title_border_symbol(left.symbol()) {
+                return Some(left.style());
+            }
+        }
+    }
+
+    None
+}
+
 fn make_settings() -> insta::Settings {
     let mut settings = insta::Settings::clone_current();
     settings.set_snapshot_suffix("");
@@ -382,6 +408,97 @@ fn completed_task_uses_success_color() {
         style.fg,
         Some(theme.success),
         "expected completed task icon to use success color (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn failed_task_outline_uses_error_color() {
+    let (mut log, log_path) = common::create_test_log("dashboard_failed_outline_uses_error_color");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Failed)))];
+    // Keep the task unselected so this test checks semantic failure coloring.
+    vm.change_focus(DashboardFocusState::FilterBarLine);
+
+    let rendered = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "{}", rendered);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let outline_style = task_title_outline_style_for_icon(&buffer, '✗').unwrap_or_else(|| {
+        panic!(
+            "expected failed task title icon with outline border in rendered card (log: {})",
+            log_hint
+        )
+    });
+
+    assert_eq!(
+        outline_style.fg,
+        Some(theme.error),
+        "expected failed task outline to use error color (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn cancelled_task_outline_uses_error_color() {
+    let (mut log, log_path) =
+        common::create_test_log("dashboard_cancelled_outline_uses_error_color");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Cancelled)))];
+    // Keep the task unselected so this test checks semantic failure coloring.
+    vm.change_focus(DashboardFocusState::FilterBarLine);
+
+    let rendered = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "{}", rendered);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let outline_style = task_title_outline_style_for_icon(&buffer, '⏸').unwrap_or_else(|| {
+        panic!(
+            "expected cancelled task title icon with outline border in rendered card (log: {})",
+            log_hint
+        )
+    });
+
+    assert_eq!(
+        outline_style.fg,
+        Some(theme.error),
+        "expected cancelled task outline to use error color (log: {})",
+        log_hint
+    );
+}
+
+#[test]
+fn battle_complete_task_outline_uses_success_color() {
+    let (mut log, log_path) =
+        common::create_test_log("dashboard_battle_complete_outline_uses_success_color");
+    let theme = Theme::default();
+    let mut vm = common::build_view_model();
+
+    let task = Arc::new(Mutex::new(make_task_vm(0, TaskState::Failed)));
+    task.lock().expect("task lock").battle_complete = true;
+    vm.task_cards = vec![task];
+    // Keep the task unselected so this test checks semantic success coloring.
+    vm.change_focus(DashboardFocusState::FilterBarLine);
+
+    let rendered = render_dashboard(&mut vm, 80, 24, &theme);
+    let _ = writeln!(log, "{}", rendered);
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
+    let outline_style = task_title_outline_style_for_icon(&buffer, '⚔').unwrap_or_else(|| {
+        panic!(
+            "expected battle-complete title icon with outline border in rendered card (log: {})",
+            log_hint
+        )
+    });
+
+    assert_eq!(
+        outline_style.fg,
+        Some(theme.success),
+        "expected battle-complete task outline to use success color (log: {})",
         log_hint
     );
 }

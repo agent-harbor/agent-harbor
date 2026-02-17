@@ -102,6 +102,21 @@ fn pick_available_port() -> u16 {
         .expect("Failed to allocate an available TCP port")
 }
 
+/// Determine SSH readiness timeout for Ubuntu VM boot.
+///
+/// Default is 240 seconds to absorb occasional CI/host contention during cloud-init.
+/// Can be overridden for local debugging via `AH_VM_SSH_TIMEOUT_SECS`.
+#[cfg(target_os = "linux")]
+fn ubuntu_ssh_timeout() -> Duration {
+    const DEFAULT_TIMEOUT_SECS: u64 = 240;
+    std::env::var("AH_VM_SSH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+}
+
 /// Ensures the log file path is printed on test failure.
 ///
 /// This guard prints the log file path and size when the test panics, keeping
@@ -190,18 +205,19 @@ async fn test_ubuntu_exec() {
     info!("VM started successfully");
 
     // Step 3: Wait for SSH to become available.
-    // We use a 2-minute timeout which should be sufficient for cloud-init to complete.
+    // The timeout is configurable to keep the test robust under host contention.
+    let ssh_timeout = ubuntu_ssh_timeout();
     eprintln!(
-        "[test_ubuntu_exec] Waiting for SSH on port {} (timeout: 120s)",
-        ssh_port
+        "[test_ubuntu_exec] Waiting for SSH on port {} (timeout: {}s)",
+        ssh_port,
+        ssh_timeout.as_secs()
     );
     info!(
-        "Waiting for SSH on port {} (timeout: 120 seconds)",
-        ssh_port
+        "Waiting for SSH on port {} (timeout: {} seconds)",
+        ssh_port,
+        ssh_timeout.as_secs()
     );
-    vm.wait_for_ssh(Duration::from_secs(120))
-        .await
-        .expect("Failed to connect via SSH");
+    vm.wait_for_ssh(ssh_timeout).await.expect("Failed to connect via SSH");
     eprintln!("[test_ubuntu_exec] SSH connection established");
     info!("SSH connection established, VM is ready for command execution");
 

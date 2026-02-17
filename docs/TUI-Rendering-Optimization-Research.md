@@ -87,11 +87,11 @@ cycle.
 
 **References:**
 
-- https://newsletter.pragmaticengineer.com/p/how-claude-code-is-built
-- https://kotrotsos.medium.com/claude-code-internals-part-11-terminal-ui-542fe17db016
-- https://news.ycombinator.com/item?id=46699072
-- https://news.ycombinator.com/item?id=46850188
-- https://github.com/vadimdemedes/ink
+- <https://newsletter.pragmaticengineer.com/p/how-claude-code-is-built>
+- <https://kotrotsos.medium.com/claude-code-internals-part-11-terminal-ui-542fe17db016>
+- <https://news.ycombinator.com/item?id=46699072>
+- <https://news.ycombinator.com/item?id=46850188>
+- <https://github.com/vadimdemedes/ink>
 
 ---
 
@@ -141,10 +141,10 @@ truth.
 
 **References:**
 
-- https://github.com/openai/codex
-- https://github.com/openai/codex/discussions/1174
-- https://www.infoq.com/news/2025/06/codex-cli-rust-native-rewrite/
-- https://deepwiki.com/oaiagicorp/codex/3.2-tui-implementation
+- <https://github.com/openai/codex>
+- <https://github.com/openai/codex/discussions/1174>
+- <https://www.infoq.com/news/2025/06/codex-cli-rust-native-rewrite/>
+- <https://deepwiki.com/oaiagicorp/codex/3.2-tui-implementation>
 
 ---
 
@@ -190,9 +190,9 @@ priority-based routing: active dialogs consume events before pages receive them.
 
 **References:**
 
-- https://github.com/opencode-ai/opencode
-- https://deepwiki.com/opencode-ai/opencode/4-terminal-ui-system
-- https://github.com/charmbracelet/bubbletea
+- <https://github.com/opencode-ai/opencode>
+- <https://deepwiki.com/opencode-ai/opencode/4-terminal-ui-system>
+- <https://github.com/charmbracelet/bubbletea>
 
 ---
 
@@ -248,21 +248,21 @@ through an `update()` method, producing state changes that the View then renders
 
 ### Cross-Cutting Comparison Table
 
-| Dimension              | Claude Code              | Codex CLI              | OpenCode                | Agent Harbor             |
-|------------------------|--------------------------|------------------------|-------------------------|--------------------------|
-| Language               | TypeScript               | Rust                   | Go                      | Rust                     |
-| TUI Framework          | React + Ink + Yoga       | Ratatui + Crossterm    | Bubble Tea + Lip Gloss  | Ratatui + Crossterm      |
-| Rendering Paradigm     | Retained (virtual DOM)   | Immediate + double buf | Declarative MVU + line  | Immediate + double buf   |
-| Diff Granularity       | Cell-level (custom)      | Cell-level (Ratatui)   | Line-level (coarser)    | Cell-level (Ratatui)     |
-| Layout System          | Flexbox (Yoga)           | Manual constraints     | Manual string compose   | Manual constraints       |
-| GC                     | Yes (V8/Bun)             | No                     | Yes (Go, low-latency)   | No                       |
-| Frame Budget           | ~16ms (~30 FPS cap)      | Event-driven           | Framerate-based batched | Event-driven + 16ms tick |
-| Synchronized Output    | Yes (contributed patches) | Not documented         | Not documented          | Yes                      |
-| Distribution           | npm / curl install       | Single binary          | Single binary           | Single binary            |
-| Runtime Dependency     | Node.js/Bun              | None                   | None                    | None                     |
-| Headless Testing       | React testing tools      | Standard Rust tests    | Go test framework       | MVVM + simulated time    |
-| Iteration Speed        | Very fast (React+Claude) | Slower (Rust)          | Fast (Go)               | Slower (Rust)            |
-| Memory Overhead        | High (JS runtime + VDOM) | Low                    | Medium (Go runtime)     | Low                      |
+| Dimension           | Claude Code               | Codex CLI              | OpenCode                | Agent Harbor             |
+| ------------------- | ------------------------- | ---------------------- | ----------------------- | ------------------------ |
+| Language            | TypeScript                | Rust                   | Go                      | Rust                     |
+| TUI Framework       | React + Ink + Yoga        | Ratatui + Crossterm    | Bubble Tea + Lip Gloss  | Ratatui + Crossterm      |
+| Rendering Paradigm  | Retained (virtual DOM)    | Immediate + double buf | Declarative MVU + line  | Immediate + double buf   |
+| Diff Granularity    | Cell-level (custom)       | Cell-level (Ratatui)   | Line-level (coarser)    | Cell-level (Ratatui)     |
+| Layout System       | Flexbox (Yoga)            | Manual constraints     | Manual string compose   | Manual constraints       |
+| GC                  | Yes (V8/Bun)              | No                     | Yes (Go, low-latency)   | No                       |
+| Frame Budget        | ~16ms (~30 FPS cap)       | Event-driven           | Framerate-based batched | Event-driven + 16ms tick |
+| Synchronized Output | Yes (contributed patches) | Not documented         | Not documented          | Yes                      |
+| Distribution        | npm / curl install        | Single binary          | Single binary           | Single binary            |
+| Runtime Dependency  | Node.js/Bun               | None                   | None                    | None                     |
+| Headless Testing    | React testing tools       | Standard Rust tests    | Go test framework       | MVVM + simulated time    |
+| Iteration Speed     | Very fast (React+Claude)  | Slower (Rust)          | Fast (Go)               | Slower (Rust)            |
+| Memory Overhead     | High (JS runtime + VDOM)  | Low                    | Medium (Go runtime)     | Low                      |
 
 **Design philosophy summary:**
 
@@ -535,24 +535,24 @@ significant complexity.
 
 Detailed per-frame allocation counts in the rendering hot path:
 
-| Function | File | Allocations per call | Calls per frame | Notes |
-|----------|------|---------------------|-----------------|-------|
-| `truncate_to_width()` | `dashboard_view.rs:707` | 1 String | 3-6 per card | Always allocates, even when not truncating |
-| `render_compact_task_card()` | `dashboard_view.rs:749` | ~15 Strings | Per visible card (up to 8) | `format!`, `.to_string()`, `.clone()` |
-| `build_control_box()` | `draft_card.rs:99` | ~10 Strings | 2x per draft card | `"─".repeat()`, `format!` per segment |
-| `build_left_segments()` | `draft_card.rs:171` | ~8 Strings | 1x per draft card | `format!` for repo, branch, model labels |
-| `build_right_segments()` | `draft_card.rs:337` | ~3 Strings | 1x per draft card | `ControlSegment::new()` allocates |
-| `format_activity_row()` | `agent_session_view.rs:637` | ~20 Strings | Per visible activity row | Segments, content lines, format calls |
-| `Card::render()` | `agent_session_view.rs:342` | ~8 Strings | Per card rendered | `"─".repeat()` for borders |
-| `ContentArea::render()` | `agent_session_view.rs:229` | 1 String per line | Per content line | `.clone()` or `format!("{}...", ...)` |
-| `strip_problematic_sequences()` | `text_utils.rs:130` | 1 String | Per sanitized string | Always copies via `String::with_capacity` |
-| `sanitize_display_text()` | `text_utils.rs:45` | 1-2 Strings | Per sanitized string | Chains strip + truncate |
-| `strip_common_prefixes()` | `text_utils.rs:85` | 1 String | Per call | Always returns `.to_string()` |
-| `truncate_with_ellipsis()` | `text_utils.rs:228` | 1 String | Per call | `.to_string()` even when not truncating |
-| `render_filter_bar()` | `dashboard_view.rs:1387` | ~10 Strings | 1x per frame | Labels, `"─".repeat()`, format strings |
-| `render_footer()` | `dashboard_view.rs:1538` | ~8 Strings | 1x per frame | `.to_string()`, `.clone()` per shortcut |
-| `update_footer()` | `dashboard_model.rs:5678` | 1 Vec + N items | 1x per frame | Rebuilds from keymap every frame |
-| `ControlSegment::new()` | `agent_session_view.rs:100` | 1 String | Per segment constructed | `.into()` allocates |
+| Function                        | File                        | Allocations per call | Calls per frame            | Notes                                      |
+| ------------------------------- | --------------------------- | -------------------- | -------------------------- | ------------------------------------------ |
+| `truncate_to_width()`           | `dashboard_view.rs:707`     | 1 String             | 3-6 per card               | Always allocates, even when not truncating |
+| `render_compact_task_card()`    | `dashboard_view.rs:749`     | ~15 Strings          | Per visible card (up to 8) | `format!`, `.to_string()`, `.clone()`      |
+| `build_control_box()`           | `draft_card.rs:99`          | ~10 Strings          | 2x per draft card          | `"─".repeat()`, `format!` per segment      |
+| `build_left_segments()`         | `draft_card.rs:171`         | ~8 Strings           | 1x per draft card          | `format!` for repo, branch, model labels   |
+| `build_right_segments()`        | `draft_card.rs:337`         | ~3 Strings           | 1x per draft card          | `ControlSegment::new()` allocates          |
+| `format_activity_row()`         | `agent_session_view.rs:637` | ~20 Strings          | Per visible activity row   | Segments, content lines, format calls      |
+| `Card::render()`                | `agent_session_view.rs:342` | ~8 Strings           | Per card rendered          | `"─".repeat()` for borders                 |
+| `ContentArea::render()`         | `agent_session_view.rs:229` | 1 String per line    | Per content line           | `.clone()` or `format!("{}...", ...)`      |
+| `strip_problematic_sequences()` | `text_utils.rs:130`         | 1 String             | Per sanitized string       | Always copies via `String::with_capacity`  |
+| `sanitize_display_text()`       | `text_utils.rs:45`          | 1-2 Strings          | Per sanitized string       | Chains strip + truncate                    |
+| `strip_common_prefixes()`       | `text_utils.rs:85`          | 1 String             | Per call                   | Always returns `.to_string()`              |
+| `truncate_with_ellipsis()`      | `text_utils.rs:228`         | 1 String             | Per call                   | `.to_string()` even when not truncating    |
+| `render_filter_bar()`           | `dashboard_view.rs:1387`    | ~10 Strings          | 1x per frame               | Labels, `"─".repeat()`, format strings     |
+| `render_footer()`               | `dashboard_view.rs:1538`    | ~8 Strings           | 1x per frame               | `.to_string()`, `.clone()` per shortcut    |
+| `update_footer()`               | `dashboard_model.rs:5678`   | 1 Vec + N items      | 1x per frame               | Rebuilds from keymap every frame           |
+| `ControlSegment::new()`         | `agent_session_view.rs:100` | 1 String             | Per segment constructed    | `.into()` allocates                        |
 
 **Estimated total per frame:** 50-150 transient heap allocations depending on
 visible card count and activity rows.
@@ -561,18 +561,18 @@ visible card count and activity rows.
 
 ### Priority-Ordered Optimization Plan
 
-| Priority | Issue | Impact | Effort | Category |
-|----------|-------|--------|--------|----------|
-| 1 | Event batching (drain queue, render once) | Eliminates redundant renders under load | Low | Rendering |
-| 2 | Async autocomplete (fs I/O + fuzzy matching + shell) | Fixes 200ms+ input stalls | Medium | Responsiveness |
-| 3 | Single-pass `process_pending_task_events` | Halves mutex locks per frame | Low | Rendering |
-| 4 | `Cow<str>` for `truncate_to_width` + `strip_problematic_sequences` | Eliminates ~30-50% of per-frame String allocations | Low | Rendering |
-| 5 | Cache footer until focus/minor-mode changes | Eliminates keymap queries + Vec alloc per frame | Low | Rendering |
-| 6 | Format hero card once (not twice) | Eliminates ~20 String allocations per frame | Low | Rendering |
-| 7 | Pre-compute border strings in `ViewCache` | Eliminates `"─".repeat()` allocations | Low | Rendering |
-| 8 | Single geometry calculation pass | Eliminates redundant layout math | Low | Rendering |
-| 9 | Remove no-op `update_active_task_activities` mutex iteration | Eliminates dead-code mutex churn on every tick | Low | Rendering |
-| 10 | Move `check_background_loading` to tick-only | Reduces per-event overhead | Low | Responsiveness |
+| Priority | Issue                                                              | Impact                                             | Effort | Category       |
+| -------- | ------------------------------------------------------------------ | -------------------------------------------------- | ------ | -------------- |
+| 1        | Event batching (drain queue, render once)                          | Eliminates redundant renders under load            | Low    | Rendering      |
+| 2        | Async autocomplete (fs I/O + fuzzy matching + shell)               | Fixes 200ms+ input stalls                          | Medium | Responsiveness |
+| 3        | Single-pass `process_pending_task_events`                          | Halves mutex locks per frame                       | Low    | Rendering      |
+| 4        | `Cow<str>` for `truncate_to_width` + `strip_problematic_sequences` | Eliminates ~30-50% of per-frame String allocations | Low    | Rendering      |
+| 5        | Cache footer until focus/minor-mode changes                        | Eliminates keymap queries + Vec alloc per frame    | Low    | Rendering      |
+| 6        | Format hero card once (not twice)                                  | Eliminates ~20 String allocations per frame        | Low    | Rendering      |
+| 7        | Pre-compute border strings in `ViewCache`                          | Eliminates `"─".repeat()` allocations              | Low    | Rendering      |
+| 8        | Single geometry calculation pass                                   | Eliminates redundant layout math                   | Low    | Rendering      |
+| 9        | Remove no-op `update_active_task_activities` mutex iteration       | Eliminates dead-code mutex churn on every tick     | Low    | Rendering      |
+| 10       | Move `check_background_loading` to tick-only                       | Reduces per-event overhead                         | Low    | Responsiveness |
 
 Items 1-2 are the highest-leverage changes. Items 3-8 are low-effort cleanups
 that compound together to meaningfully reduce per-frame allocation pressure and

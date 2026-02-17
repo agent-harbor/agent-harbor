@@ -33,6 +33,9 @@ access-point-daemons = { max-threads = 1 }
 # and running 3 VMs in parallel would consume 6GB+ memory, potentially causing OOM
 # on CI runners or slower systems. VM tests also contend for KVM resources.
 vm-tests = { max-threads = 1 }
+# Serialize sandbox/cgroup enforcement tests. These tests intentionally stress
+# isolation primitives and can interfere with each other under parallel load.
+sandbox-acceptance = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # Match all tests that use AgentFS daemon infrastructure:
@@ -68,6 +71,7 @@ test-group = 'agentfs'
 #   - rest_workspace_modes binary (REST workspace mode tests - all tests in this binary)
 #   - e2e_session_file_*, e2e_mock_agent_session_* (session writer tests using LocalTaskHarness)
 #   - e2e_expected_events_*, e2e_proxy_chain_expected_events_* (expected events integration tests)
+#   - opencode_integration binary (OpenCode ACP tests share local OpenCode state)
 filter = '''
 test(access_point_merges_models_with_prefixes)
 | test(acp_daemon_auto_spawns_and_routes)
@@ -94,6 +98,7 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/e2e_expected_events_/)
 | package(acp-client-runs-scenario) & test(/e2e_proxy_chain_expected_events_/)
 | package(acp-client-runs-scenario) & binary(/native_tui/)
+| package(acp-client-runs-scenario) & binary(opencode_integration)
 '''
 test-group = 'access-point-daemons'
 
@@ -115,6 +120,19 @@ test-group = 'access-point-daemons'
 filter = 'package(ah-harness-vm)'
 test-group = 'vm-tests'
 # Increased timeout to 360s (6 periods) to accommodate enrollment VM with ah-followerd
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Match sandbox and enforcement tests that share kernel-level isolation resources.
+filter = '''
+test(sandbox)
+| package(sandbox-core)
+| package(sandbox-integration)
+| package(cgroup-enforcement-tests)
+| package(overlay-enforcement-tests)
+| package(debugging-enforcement)
+'''
+test-group = 'sandbox-acceptance'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [profile.single]
@@ -162,6 +180,7 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/e2e_expected_events_/)
 | package(acp-client-runs-scenario) & test(/e2e_proxy_chain_expected_events_/)
 | package(acp-client-runs-scenario) & binary(/native_tui/)
+| package(acp-client-runs-scenario) & binary(opencode_integration)
 '''
 test-group = 'access-point-daemons'
 
@@ -171,6 +190,18 @@ filter = 'package(ah-harness-vm)'
 test-group = 'vm-tests'
 # Increased timeout for VM tests in single profile (360s total)
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.single.overrides]]
+# Keep sandbox/enforcement tests serialized in single profile too.
+filter = '''
+test(sandbox)
+| package(sandbox-core)
+| package(sandbox-integration)
+| package(cgroup-enforcement-tests)
+| package(overlay-enforcement-tests)
+| package(debugging-enforcement)
+'''
+test-group = 'sandbox-acceptance'
 
 # Override for matrix and native TUI tests in default profile - these need longer timeouts.
 # Native TUI tests (matrix_native_tui, opencode_native_tui) spawn an LLM API Proxy and
