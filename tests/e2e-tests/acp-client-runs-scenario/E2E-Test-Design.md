@@ -705,12 +705,16 @@ The runner supports three execution modes that control how scenarios are execute
 
 **2. RestApi Mode**
 
+RestApi mode has two distinct sub-modes depending on the agent type:
+
+**2a. RestApi + MockAgent (ACP Protocol)**
+
 ```
 ┌──────────────┐   HTTP/SSE   ┌──────────────┐   ACP    ┌──────────────┐
-│ Test Runner  │◀────────────▶│ REST Server  │◀────────▶│ Agent        │
-│              │              │              │          │ (any type)   │
-│ RestTask     │              │ TaskExecutor │          │              │
-│ Harness      │              │ + ACP Client │          │              │
+│ Test Runner  │◀────────────▶│ REST Server  │◀────────▶│ mock-agent   │
+│              │              │              │          │              │
+│ RestTask     │              │ TaskExecutor │          │ Reads        │
+│ Harness      │              │ + ACP Client │          │ scenario.yaml│
 └──────────────┘              └──────────────┘          └──────────────┘
                                      │
                                      ▼
@@ -721,10 +725,49 @@ The runner supports three execution modes that control how scenarios are execute
                               └──────────────┘
 ```
 
+- mock-agent communicates via ACP protocol
+- REST Server's ACP Client executes file/terminal operations
+- No LLM API Proxy needed (mock-agent reads scenarios directly)
+
+**2b. RestApi + Real Agents (TTY Capture + Command Tracing)**
+
+```
+┌──────────────┐   HTTP/SSE   ┌──────────────┐   PTY    ┌──────────────┐
+│ Test Runner  │◀────────────▶│ REST Server  │◀────────▶│ Real Agent   │
+│              │              │              │          │ (native TUI) │
+│ RestTask     │              │ TaskExecutor │          │              │
+│ Harness      │              │ + TTY Capture│          └──────┬───────┘
+└──────────────┘              └──────┬───────┘                 │
+                                     │                         ▼
+                                     │                  ┌──────────────┐
+                                     │                  │ LLM API      │
+                                     │                  │ Proxy        │
+                                     │                  │ (mock LLM)   │
+                                     │                  └──────────────┘
+                                     │
+                     ┌───────────────┴───────────────┐
+                     ▼                               ▼
+              ┌──────────────┐                ┌──────────────┐
+              │ TTY Output   │                │ Command      │
+              │ Capture      │                │ Trace Shim   │
+              │ → SSE events │                │ → SSE events │
+              └──────────────┘                └──────────────┘
+```
+
+- REST Server spawns real agent in a PTY (native TUI mode)
+- Agent's TTY output is captured and translated to SSE events
+- Command executions are traced via `ah-command-trace-shim` (see Command-Execution-Tracing.md)
+- Shim intercepts `exec`/`posix_spawn` and reports process lifecycle + stdout/stderr
+- Both TTY output and command traces are delivered as SSE events
+- LLM API Proxy provides mock responses so agent behavior is deterministic
+- **This is the production code path for real agents**
+
+Key differences from NativeTui mode:
+
+- RestApi: REST Server manages agent lifecycle, captures via TTY + shim
+- NativeTui: Test manages agent lifecycle, captures via session file watching
+
 - Test creates task via REST API (POST /api/v1/tasks)
-- REST Server spawns agent via TaskExecutor
-- For MockAgent: reads scenario directly
-- For real agents: REST Server also spawns LLM API Proxy
 - Events delivered via SSE (Server-Sent Events)
 - Tests the full production code path including sandbox and working copy modes
 - **Supports all agent types**
@@ -784,14 +827,15 @@ different dimensions based on what they're testing:
 
 #### Current Test Scope Decisions
 
-| Test Category      | Agents Used | Execution Modes     | Reasoning                                                  |
-| ------------------ | ----------- | ------------------- | ---------------------------------------------------------- |
-| FS Isolation       | MockAgent   | RestApi             | FS isolation is agent-independent; RestApi tests full path |
-| Sandbox Properties | MockAgent   | RestApi             | Sandbox enforcement is agent-independent                   |
-| Working Copy Modes | MockAgent   | RestApi             | Mode provisioning is agent-independent                     |
-| Agent Behavior     | All agents  | RestApi + NativeTui | Agent-specific behavior requires real agents               |
+| Test Category       | Agents Used | Execution Modes     | Reasoning                                                       |
+| ------------------- | ----------- | ------------------- | --------------------------------------------------------------- |
+| FS Isolation        | MockAgent   | RestApi             | FS isolation is agent-independent; RestApi tests full path      |
+| Sandbox Properties  | MockAgent   | RestApi             | Sandbox enforcement is agent-independent                        |
+| Working Copy Modes  | MockAgent   | RestApi             | Mode provisioning is agent-independent                          |
+| TTY + Command Trace | Real agents | RestApi             | Tests production capture path (TTY output + command trace shim) |
+| Agent Behavior      | Real agents | RestApi + NativeTui | Agent-specific behavior requires real agents                    |
 
-**Why MockAgent is sufficient for infrastructure tests:**
+**Why MockAgent is sufficient for some infrastructure tests:**
 
 1. **Sandbox enforcement** happens at the process level (cgroups, namespaces).
    The bwrap wrapper doesn't know or care which agent binary is inside - it
@@ -804,16 +848,31 @@ different dimensions based on what they're testing:
 3. **Working copy provisioning** happens before the agent starts. The REST server
    creates the worktree/overlay/snapshot, then spawns the agent inside it.
 
-Testing these properties with all 5 agents × 4 modes × 2 profiles × 3 execution
-modes = 120 cells would take 30-60 minutes and provide no additional coverage
-for infrastructure properties.
+**Why Real Agents are needed for TTY + Command Trace tests:**
+
+The RestApi + Real Agents code path exercises critical production infrastructure:
+
+1. **TTY capture**: REST Server spawns agent in a PTY, captures raw terminal output,
+   and translates it to SSE events. This is different from MockAgent's ACP path.
+
+2. **Command trace shim**: The `ah-command-trace-shim` is injected via `LD_PRELOAD`
+   into the agent process. It intercepts `exec`/`posix_spawn` calls and streams
+   `CommandStart`/`CommandChunk` events back to the recorder. This only happens
+   with real agents that spawn subprocesses.
+
+3. **SSE event translation**: Both TTY output and command traces must be correctly
+   translated to the SSE event format and delivered to clients.
+
+MockAgent doesn't exercise this path because it uses ACP protocol directly.
 
 #### What IS Tested by Real Agents
 
 Real agent tests (in `matrix_native_tui.rs` and `live_*.rs`) verify:
 
+- TTY output capture and SSE event translation
+- Command execution tracing via `ah-command-trace-shim`
 - Agent-specific LLM API translation (OpenAI vs Anthropic styles)
-- Session file format and event capture
+- Session file format and event capture (NativeTui mode)
 - Native TUI interaction patterns
 - Agent-specific quirks and behaviors
 
@@ -824,6 +883,18 @@ Real agent tests (in `matrix_native_tui.rs` and `live_*.rs`) verify:
 | DirectAcp + Real Agents               | Would need proxy setup; RestApi provides equivalent coverage |
 | NativeTui + MockAgent                 | MockAgent has no native TUI; it's an ACP-only test agent     |
 | All agents × All modes × All profiles | Combinatorial explosion; infrastructure is agent-independent |
+
+#### Required Test Coverage
+
+The following combinations MUST be tested to ensure production code paths work:
+
+| Code Path                 | Test Configuration     | What It Verifies                       |
+| ------------------------- | ---------------------- | -------------------------------------- |
+| ACP Protocol (mock-agent) | RestApi + MockAgent    | ACP client, file ops, terminal ops     |
+| TTY Capture               | RestApi + Real Agent   | PTY spawn, output capture, SSE events  |
+| Command Trace Shim        | RestApi + Real Agent   | Shim injection, process tracing, SSE   |
+| Session File Capture      | NativeTui + Real Agent | Session watchers, file format parsing  |
+| Sandbox + FS Isolation    | RestApi + MockAgent    | bwrap, worktrees, overlays (any agent) |
 
 #### Future Expansion
 
