@@ -352,7 +352,7 @@ bridge mode (see `specs/Public/CLI.md`). In this configuration:
 **File**: `src/local_task_harness.rs`
 
 Events flow through the LocalTaskManager via Unix domain socket. Tests the
-recording and event forwarding infrastructure.
+task manager event forwarding infrastructure.
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -384,7 +384,7 @@ recording and event forwarding infrastructure.
 
 1. Test creates `LocalTaskManager` with mock multiplexer
 2. Launches task with `mock-agent` via `acp_stdio_launch_command`
-3. Agent events flow through recording socket to LocalTaskManager
+3. Agent events flow through task manager socket to LocalTaskManager
 4. Test subscribes via `task_events_receiver()`
 5. Converts `TaskEvent` to `TestEvent`
 
@@ -392,7 +392,7 @@ recording and event forwarding infrastructure.
 
 - `LocalTaskManager`: Generic task manager from `ah-core`
 - `MockMultiplexer`: Mock terminal multiplexer (no X11/tmux needed)
-- Recording socket for event forwarding
+- Task manager socket for event forwarding
 
 **Implementation Notes**:
 
