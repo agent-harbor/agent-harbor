@@ -79,30 +79,47 @@ that supports multiple delivery mechanisms and verification dimensions:
 
 ### Test Architecture Philosophy: Mock Only the LLM
 
-These integration tests mock **only the LLM Provider** - everything else executes for real:
+These integration tests mock **only the LLM Provider** - everything else executes for real.
+This applies to both ACP protocol tests and Native TUI tests:
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│                         TEST EXECUTION FLOW                                  │
+│                    TEST EXECUTION FLOW (Two Paths)                          │
 │                                                                             │
-│  ┌──────────────┐     ┌──────────────┐     ┌──────────────┐                │
-│  │ LLM API      │     │ Real Agent   │     │ TestAcpClient │               │
-│  │ Proxy        │     │ (OpenCode,   │     │ (implements   │               │
-│  │ (MOCKED)     │◀───▶│ Codex, etc.) │◀───▶│ ACP Client)   │               │
-│  │              │     │              │     │               │               │
-│  │ Returns      │     │ Processes    │     │ ACTUALLY      │               │
-│  │ scripted LLM │     │ prompts,     │     │ EXECUTES      │               │
-│  │ responses    │     │ invokes      │     │ tools on test │               │
-│  └──────────────┘     │ tools        │     │ filesystem    │               │
-│                       └──────────────┘     └───────┬───────┘               │
-│                                                    │                        │
-│                                                    ▼                        │
-│                                            ┌──────────────┐                │
-│                                            │ Test         │                │
-│                                            │ Filesystem   │                │
-│                                            │ (real files, │                │
-│                                            │ real effects)│                │
-│                                            └──────────────┘                │
+│                         ┌──────────────┐                                    │
+│                         │ LLM API      │                                    │
+│                         │ Proxy        │                                    │
+│                         │ (MOCKED)     │                                    │
+│                         │              │                                    │
+│                         │ Returns      │                                    │
+│                         │ scripted LLM │                                    │
+│                         │ responses    │                                    │
+│                         └──────┬───────┘                                    │
+│                                │                                            │
+│              ┌─────────────────┴─────────────────┐                          │
+│              ▼                                   ▼                          │
+│  ┌───────────────────────────┐     ┌───────────────────────────┐           │
+│  │ ACP PATH                  │     │ NATIVE TUI PATH           │           │
+│  │                           │     │                           │           │
+│  │ Agent ◀──ACP──▶ ACP Client│     │ Agent runs natively       │           │
+│  │                           │     │   ├─▶ Executes tools      │           │
+│  │ ACP Client EXECUTES       │     │   ├─▶ Writes session files│           │
+│  │ tools on behalf of agent  │     │   └─▶ Produces TTY output │           │
+│  │                           │     │                           │           │
+│  │ Events via ACP protocol   │     │ Events captured via:      │           │
+│  │                           │     │   • Session file watchers │           │
+│  │                           │     │   • Command trace shim    │           │
+│  │                           │     │   • TTY output parsing    │           │
+│  └─────────────┬─────────────┘     └─────────────┬─────────────┘           │
+│                │                                 │                          │
+│                └─────────────────┬───────────────┘                          │
+│                                  ▼                                          │
+│                          ┌──────────────┐                                   │
+│                          │ Test         │                                   │
+│                          │ Filesystem   │                                   │
+│                          │ (real files, │                                   │
+│                          │ real effects)│                                   │
+│                          └──────────────┘                                   │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -115,17 +132,19 @@ Converts scenario timeline events to OpenAI/Anthropic API responses via content-
 
 **What runs for real:**
 
-- Agent binary (OpenCode, Codex, Claude Code, Goose)
-- ACP protocol communication
+- Agent binary (OpenCode, Codex, Claude Code, Goose, mock-agent)
 - Tool execution (file reads, writes, terminal commands)
 - Filesystem side-effects
+- Protocol layer (ACP JSON-RPC for ACP path, native agent protocols for TUI path)
+- Event capture infrastructure (session watchers, command trace shim, TTY parsing)
 
 **Why this architecture:**
 
-- Tests the complete agent → ACP → tool execution → result pipeline
+- Tests complete pipelines: agent → tool execution → filesystem effects
 - Catches real integration issues between components
 - Only the non-deterministic part (LLM) is scripted
 - Assertions can verify actual filesystem state
+- Both ACP and native modes exercise real agent behavior
 
 ### Understanding ACP Protocol Roles
 
