@@ -411,74 +411,82 @@ task manager event forwarding infrastructure.
 
 Events flow through the REST server via Server-Sent Events (SSE). The harness uses
 `DefaultServerDependencies` which exercises the full production code path including
-real agent spawning and tool execution.
+real agent spawning, tool execution, sandbox enforcement, and working copy isolation.
+
+The REST API supports two agent driving modes:
+
+#### ACP Mode (via `acp_stdio_launch_command`)
+
+Agent communicates via ACP protocol. Agent Harbor's ACP client executes tool operations.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ RestTaskHarness Architecture (Real tool execution via ACP)                  │
+│ RestTaskHarness - ACP Mode                                                  │
 │                                                                             │
-│  Test Runner                                                                │
-│      │                                                                      │
-│      └─▶ RestTaskManager.launch_task(params)                                │
-│              │ POST /api/v1/tasks                                           │
-│              ▼                                                              │
+│  Test Runner ──▶ POST /api/v1/tasks                                        │
+│                        │                                                    │
+│                        ▼                                                    │
 │  ┌──────────────────────────────────────────────────────────────┐          │
-│  │ REST Server with DefaultServerDependencies                    │          │
-│  │   └─▶ TaskExecutor.spawn_agent()                             │          │
-│  │         └─▶ mock-agent --scenario scenario.yaml              │          │
-│  │               │                                               │          │
-│  │               │ ACP JSON-RPC (mock-agent as ACP SERVER)      │          │
-│  │               ▼                                               │          │
-│  │         REST Server's ACP Client (EXECUTES operations)       │          │
-│  │           ├─▶ terminal/create → Actually runs command        │          │
-│  │           ├─▶ writeTextFile → Actually writes file           │          │
-│  │           └─▶ readTextFile → Actually reads file             │          │
+│  │ REST Server (TaskExecutor)                                    │          │
+│  │   └─▶ spawn: mock-agent --scenario scenario.yaml             │          │
+│  │              │                                                │          │
+│  │              │ ACP JSON-RPC                                  │          │
+│  │              ▼                                                │          │
+│  │         ACP Client (EXECUTES operations)                     │          │
+│  │           ├─▶ terminal/create → runs command in sandbox      │          │
+│  │           ├─▶ writeTextFile → writes to working copy         │          │
+│  │           └─▶ readTextFile → reads from working copy         │          │
 │  │                       │                                       │          │
 │  │                       ▼                                       │          │
 │  │               SessionStore.broadcast(SessionEvent)           │          │
 │  └──────────────────────────┬───────────────────────────────────┘          │
-│                             │ SSE events (from real execution)              │
+│                             │ SSE events                                    │
 │                             ▼                                               │
-│  ┌──────────────────────────────────────────────────────────────┐          │
-│  │ RestTaskManager.task_events_receiver()                       │          │
-│  │   └─▶ SSE stream → TaskEvent → TestEvent                     │          │
-│  └──────────────────────────────────────────────────────────────┘          │
-│                                                                             │
-│  ┌──────────────────────────────────────────────────────────────┐          │
-│  │ Test Filesystem (REAL side-effects)                          │          │
-│  │   • Files are actually written                               │          │
-│  │   • Commands are actually executed                           │          │
-│  │   • Sandbox restrictions are actually enforced               │          │
-│  └──────────────────────────────────────────────────────────────┘          │
+│               RestTaskManager.task_events_receiver()                        │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
-**Key Architecture Point - Mock-Agent as ACP Server:**
+#### Native TUI Mode (via `native_launch_command`)
 
-The naming can be confusing. In ACP protocol terms:
+Agent runs in native terminal mode. Agent executes tools directly; events captured
+via session file watching and TTY output parsing.
 
-- **Mock-agent** operates as an **ACP server/agent** - it DECIDES what operations to perform
-- **REST server's ACP client** EXECUTES those operations on the real filesystem
-
-When mock-agent's scenario says "write file X", our production ACP client code actually
-creates that file. This makes these true E2E tests with real side-effects.
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ RestTaskHarness - Native TUI Mode                                           │
+│                                                                             │
+│  Test Runner ──▶ POST /api/v1/tasks                                        │
+│                        │                                                    │
+│                        ▼                                                    │
+│  ┌──────────────────────────────────────────────────────────────┐          │
+│  │ REST Server (TaskExecutor)                                    │          │
+│  │   └─▶ spawn: opencode --api-url $PROXY_URL                   │          │
+│  │              │                                                │          │
+│  │              │ Agent executes tools DIRECTLY                 │          │
+│  │              │ (file ops, shell commands)                    │          │
+│  │              │                                                │          │
+│  │              ├─▶ Session file watchers capture events        │          │
+│  │              ├─▶ Command trace shim captures tool calls      │          │
+│  │              └─▶ TTY output parsed for responses             │          │
+│  │                       │                                       │          │
+│  │                       ▼                                       │          │
+│  │               SessionStore.broadcast(SessionEvent)           │          │
+│  └──────────────────────────┬───────────────────────────────────┘          │
+│                             │ SSE events                                    │
+│                             ▼                                               │
+│               RestTaskManager.task_events_receiver()                        │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
 
 **What This Tests:**
 
 - Full REST API + SSE event pipeline
-- Production ACP client implementation (executes real operations)
-- Sandbox enforcement (commands run inside sandbox when configured)
+- TaskExecutor workspace provisioning (working copy creation)
+- Sandbox enforcement (both modes run inside sandbox when configured)
 - Working copy isolation (git_worktree, overlay, snapshot modes)
-- File system side-effects (verifiable after test completion)
-
-**Event Flow:**
-
-1. Test creates REST server with `DefaultServerDependencies`
-2. Creates task via POST /api/v1/tasks with `acp_stdio_launch_command`
-3. TaskExecutor spawns mock-agent with scenario file
-4. Mock-agent (ACP server) sends requests to REST server's ACP client
-5. REST server executes operations and broadcasts events via SSE
-6. Test collects events and verifies filesystem state
+- ACP mode: Production ACP client implementation
+- Native mode: Session watchers, command tracing, TTY parsing
+- Real filesystem side-effects (verifiable after test completion)
 
 **Implementation Notes:**
 
@@ -486,6 +494,7 @@ creates that file. This makes these true E2E tests with real side-effects.
 - Unique SQLite database per test cell prevents cross-test interference
 - Supports sandbox configuration via `CreateTaskRequest.sandbox`
 - Supports working copy modes via `CreateTaskRequest.working_copy_mode`
+- Agent type determines which driving mode is used (ACP vs Native TUI)
 
 ### 4. NativeTuiHarness (PTY + Session File Watching)
 
