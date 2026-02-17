@@ -937,6 +937,90 @@ impl TaskExecutionViewModel {
             self.apply_status_update(TaskState::Running);
         }
 
+        // Handle TurnComplete events to accumulate token usage
+        if let SessionEvent::TurnComplete {
+            input_tokens,
+            output_tokens,
+            ..
+        } = &event
+        {
+            debug!(
+                "Accumulating token usage for task {}: input={}, output={}",
+                self.id, input_tokens, output_tokens
+            );
+            self.token_usage.handle_turn_complete(*input_tokens, *output_tokens);
+            self.needs_redraw = true;
+        }
+
+        // Handle workspace preparation event to store working directory and repo metadata.
+        if let SessionEvent::WorkspacePrepared { working_dir, .. } = &event {
+            debug!(
+                "Updating working directory for task {}: {:?}",
+                self.id, working_dir
+            );
+            self.task.working_dir = Some(working_dir.clone());
+
+            // Keep metadata.repository in sync with the actual working directory.
+            let repo_label = repo_label_from_path(working_dir);
+            if self.metadata.repository != repo_label {
+                self.metadata.repository = repo_label;
+            }
+            self.needs_redraw = true;
+        }
+
+        // Detect branch switches from sandbox commands (the full shell command string
+        // submitted via the ACP terminal/create API).
+        if let SessionEvent::SandboxCommandStarted { command, cwd, .. } = &event {
+            if let Some(branch) = detect_branch_from_command(command) {
+                debug!("Branch switch detected for task {}: {}", self.id, branch);
+                self.metadata.branch = branch.clone();
+                self.info.source_branch = Some(branch);
+                self.needs_redraw = true;
+            }
+            // Update repository if cwd changed (agent may cd into a different repo).
+            if let Some(dir) = cwd {
+                let repo_label = repo_label_from_path(dir);
+                if self.metadata.repository != repo_label {
+                    debug!("Working dir changed for task {}: {}", self.id, repo_label);
+                    self.metadata.repository = repo_label;
+                    self.needs_redraw = true;
+                }
+            }
+        }
+
+        // Detect branch switches from fine-grained command-trace events (already
+        // tokenised into executable + args by the kernel shim).
+        if let SessionEvent::CommandStart {
+            executable,
+            args,
+            cwd,
+            ..
+        } = &event
+        {
+            if let Some(branch) = detect_branch_from_args(executable, args) {
+                debug!(
+                    "Branch switch detected (cmdtrace) for task {}: {}",
+                    self.id, branch
+                );
+                self.metadata.branch = branch.clone();
+                self.info.source_branch = Some(branch);
+                self.needs_redraw = true;
+            }
+            // Update repository if cwd changed.
+            if let Some(dir_str) = cwd {
+                let dir = std::path::PathBuf::from(dir_str);
+                let repo_label = repo_label_from_path(&dir);
+                if self.metadata.repository != repo_label {
+                    debug!(
+                        "Working dir changed (cmdtrace) for task {}: {}",
+                        self.id, repo_label
+                    );
+                    self.metadata.repository = repo_label;
+                    self.needs_redraw = true;
+                }
+            }
+        }
+
         // Track recent output for display on completed cards.
         // Strip ANSI escape sequences from log messages before storing: raw ANSI
         // codes rendered by Paragraph::new() appear as garbled visible text.
@@ -2100,6 +2184,122 @@ fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {
         SessionEvent::Status { .. } | SessionEvent::RawAcpMessage { .. } => None,
         _ => None,
     }
+}
+
+/// Extract a short repository label from a working directory path.
+///
+/// Uses the last path component (directory name) as a human-readable label,
+/// matching the convention used when cards are first created from
+/// `TaskExecution::repository`.
+fn repo_label_from_path(path: &std::path::Path) -> String {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("unknown").to_string()
+}
+
+/// Detect a branch name from a git checkout/switch command string.
+///
+/// Recognises:
+/// - `git checkout <branch>`
+/// - `git checkout -b <branch>`
+/// - `git switch <branch>`
+/// - `git switch -c/-C <branch>`
+///
+/// Returns `None` for non-branch-switching commands (e.g. `git checkout -- file`).
+pub(crate) fn detect_branch_from_command(command: &str) -> Option<String> {
+    // Split on whitespace; shell quoting is not expected for branch names.
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+
+    // Find the "git" token (may be preceded by env vars, sudo, etc.)
+    let git_pos = tokens.iter().position(|t| *t == "git" || t.ends_with("/git"))?;
+
+    // The sub-command must immediately follow "git".
+    let sub = tokens.get(git_pos + 1)?;
+
+    match *sub {
+        "checkout" => {
+            // Collect remaining tokens after "checkout".
+            let rest = &tokens[git_pos + 2..];
+            if rest.is_empty() {
+                return None;
+            }
+            // `git checkout -- <path>` — file checkout, not branch switch
+            if rest.contains(&"--") {
+                return None;
+            }
+            // Skip option flags (-b, -B, -f, --track, etc.) and their values.
+            let mut i = 0;
+            let mut saw_create_flag = false;
+            while i < rest.len() {
+                let tok = rest[i];
+                if tok == "-b" || tok == "-B" {
+                    saw_create_flag = true;
+                    i += 1; // next token is the branch name
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    // Skip flags like -f, --track, --no-track, etc.
+                    i += 1;
+                    continue;
+                }
+                // First non-flag token is the branch name.
+                let branch = tok.to_string();
+                if !branch.is_empty() {
+                    return Some(branch);
+                }
+                break;
+            }
+            let _ = saw_create_flag; // used implicitly: -b <branch> falls through correctly
+            None
+        }
+        "switch" => {
+            let rest = &tokens[git_pos + 2..];
+            if rest.is_empty() {
+                return None;
+            }
+            // `git switch --detach` — not a branch switch
+            if rest.contains(&"--detach") {
+                return None;
+            }
+            let mut i = 0;
+            while i < rest.len() {
+                let tok = rest[i];
+                if tok == "-c" || tok == "-C" || tok == "--create" || tok == "--force-create" {
+                    i += 1; // next token is the branch name
+                    continue;
+                }
+                if tok.starts_with('-') {
+                    i += 1;
+                    continue;
+                }
+                let branch = tok.to_string();
+                if !branch.is_empty() {
+                    return Some(branch);
+                }
+                break;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Detect a branch name from parsed command-trace arguments (executable + args).
+///
+/// Operates on the `CommandStart` event's `executable` and `args` fields, which
+/// have already been split by the kernel — no shell tokenisation needed.
+fn detect_branch_from_args(executable: &str, args: &[String]) -> Option<String> {
+    // Executable must be "git" or end with "/git".
+    let is_git = executable == "git" || executable.ends_with("/git");
+    if !is_git {
+        return None;
+    }
+
+    // Reconstruct a command string and delegate to the shared parser.
+    let mut cmd = String::from("git");
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(arg);
+    }
+    detect_branch_from_command(&cmd)
 }
 
 #[cfg(test)]
@@ -6467,5 +6667,149 @@ mod tests {
             card.battle_complete,
             "battle_complete should be true when both sides reach Failed"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Branch / repo detection helpers
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn detect_branch_git_checkout() {
+        assert_eq!(
+            detect_branch_from_command("git checkout feature/login"),
+            Some("feature/login".to_string()),
+        );
+    }
+
+    #[test]
+    fn detect_branch_git_checkout_create() {
+        assert_eq!(
+            detect_branch_from_command("git checkout -b new-branch"),
+            Some("new-branch".to_string()),
+        );
+    }
+
+    #[test]
+    fn detect_branch_git_switch() {
+        assert_eq!(
+            detect_branch_from_command("git switch develop"),
+            Some("develop".to_string()),
+        );
+    }
+
+    #[test]
+    fn detect_branch_git_switch_create() {
+        assert_eq!(
+            detect_branch_from_command("git switch -c fix/typo"),
+            Some("fix/typo".to_string()),
+        );
+    }
+
+    #[test]
+    fn detect_branch_ignores_file_checkout() {
+        // `git checkout -- file` is a file restore, not a branch switch.
+        assert_eq!(
+            detect_branch_from_command("git checkout -- src/main.rs"),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_branch_ignores_non_git() {
+        assert_eq!(detect_branch_from_command("cargo build"), None);
+    }
+
+    #[test]
+    fn detect_branch_ignores_detach() {
+        assert_eq!(
+            detect_branch_from_command("git switch --detach HEAD~3"),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_branch_from_args_basic() {
+        let args = vec!["checkout".to_string(), "main".to_string()];
+        assert_eq!(
+            detect_branch_from_args("git", &args),
+            Some("main".to_string()),
+        );
+    }
+
+    #[test]
+    fn detect_branch_from_args_full_path() {
+        let args = vec!["switch".to_string(), "-c".to_string(), "hotfix".to_string()];
+        assert_eq!(
+            detect_branch_from_args("/usr/bin/git", &args),
+            Some("hotfix".to_string()),
+        );
+    }
+
+    #[test]
+    fn detect_branch_from_args_non_git() {
+        let args = vec!["--version".to_string()];
+        assert_eq!(detect_branch_from_args("cargo", &args), None);
+    }
+
+    #[test]
+    fn repo_label_from_path_extracts_dir_name() {
+        let path = std::path::PathBuf::from("/home/user/repos/my-project");
+        assert_eq!(repo_label_from_path(&path), "my-project");
+    }
+
+    #[test]
+    fn repo_label_from_path_root() {
+        let path = std::path::PathBuf::from("/");
+        // Root has no file_name component.
+        assert_eq!(repo_label_from_path(&path), "unknown");
+    }
+
+    /// Integration test: SandboxCommandStarted with a branch-switch command
+    /// updates both `metadata.branch` and `info.source_branch`.
+    #[test]
+    fn process_event_updates_branch_on_sandbox_command() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        // Baseline: branch starts as "main".
+        assert_eq!(card.metadata.branch, "main");
+
+        let event = SessionEvent::SandboxCommandStarted {
+            execution_id: "exec-1".to_string(),
+            command: "git checkout feature/dashboard".to_string(),
+            cwd: None,
+            session_socket_path: None,
+            shell_pid: None,
+            ts: Utc::now(),
+        };
+        card.process_task_event(event, &settings);
+
+        assert_eq!(card.metadata.branch, "feature/dashboard");
+        assert_eq!(
+            card.info.source_branch.as_deref(),
+            Some("feature/dashboard"),
+        );
+    }
+
+    /// Integration test: SandboxCommandStarted with a cwd field updates
+    /// `metadata.repository`.
+    #[test]
+    fn process_event_updates_repo_on_sandbox_cwd() {
+        let mut card = make_test_arena_card();
+        let settings = non_interactive_settings();
+
+        assert_eq!(card.metadata.repository, "test-repo");
+
+        let event = SessionEvent::SandboxCommandStarted {
+            execution_id: "exec-2".to_string(),
+            command: "ls".to_string(),
+            cwd: Some(std::path::PathBuf::from("/home/user/other-project")),
+            session_socket_path: None,
+            shell_pid: None,
+            ts: Utc::now(),
+        };
+        card.process_task_event(event, &settings);
+
+        assert_eq!(card.metadata.repository, "other-project");
     }
 }

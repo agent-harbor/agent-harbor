@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard Test Scenarios Master List
 status: active
-last_updated: 2026-02-14
+last_updated: 2026-02-17
 ---
 
 # TUI Dashboard Test Scenarios Master List
@@ -94,6 +94,20 @@ Legend:
 - `DS-081` Title summary strips leading request phrases before scoring. `AUTO-PASS`
   Test: `test_summarize_description_strips_leading_request_phrase` (`crates/ah-tui/src/view_model/task_title.rs`)
   Live QA: Confirmed via DS-020 — "Please help me with the following task:" was treated as request phrase and skipped.
+- `DS-211` Card titles truncated to ~60 chars with word-boundary break. `AUTO-PASS`
+  Test: `test_trim_title_respects_max_60_chars`, `test_trim_title_breaks_at_word_boundary`, `test_trim_title_no_truncation_for_short_strings` (`crates/ah-tui/src/view_model/task_title.rs`)
+  Root cause: `MAX_TITLE_CHARS` was 96 — single-sentence prompts returned the full verbatim sentence,
+  producing overly long card titles that overflowed the card width.
+  Fix: Reduced `MAX_TITLE_CHARS` from 96 to 60 and improved `trim_title_length` to break at a word
+  boundary (last space within the trailing ~20% of the truncated string) instead of cutting mid-word.
+  Focus: task_title.rs, card rendering width budget.
+- `DS-212` Arena cards show summarized task description with ⚔ prefix instead of "Agent vs Agent". `AUTO-PASS`
+  Root cause: `dashboard_model.rs` only applied `summarize_description()` when `!card_arena_mode_enabled`,
+  so arena cards skipped the description and fell through to `format_title_from_execution()` which
+  generated "Arena: Agent1 vs Agent2" because `task.activity` is empty at launch time.
+  Fix: Removed the `!card_arena_mode_enabled` guard so all cards get a summarized title. Arena cards
+  are prefixed with `"⚔ "` to preserve visual distinction. Same fix applied in `agents_selector_model.rs`.
+  Focus: dashboard_model.rs:1381, agents_selector_model.rs:1966, arena title derivation.
 
 ## C) Defaults, Models, and Agent Loading
 
@@ -218,6 +232,27 @@ Legend:
 - `DS-048` Login prompt logs transition task to Completed/Clear for reprompt handling (Codex). `AUTO-PASS`
   Test: `codex_login_prompt_log_marks_task_completed_for_reprompt` (`crates/ah-tui/tests/event_processing_tests.rs`)
   Live QA: Automated test covers Codex-specific detection. Overall lifecycle verified live.
+- `DS-213` Branch switch detected from SandboxCommandStarted events and reflected on card. `AUTO-PASS`
+  Test: `process_event_updates_branch_on_sandbox_command`, `detect_branch_git_checkout`,
+  `detect_branch_git_checkout_create`, `detect_branch_git_switch`, `detect_branch_git_switch_create`,
+  `detect_branch_ignores_file_checkout`, `detect_branch_ignores_non_git`, `detect_branch_ignores_detach`,
+  `detect_branch_from_args_basic`, `detect_branch_from_args_full_path`, `detect_branch_from_args_non_git`
+  (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Root cause: `metadata.branch` was set once at card creation from `task.branch` and never updated.
+  No code in `process_task_event` inspected commands for branch-switching patterns.
+  Fix: Added `detect_branch_from_command()` parser that recognizes `git checkout`, `git checkout -b`,
+  `git switch`, and `git switch -c` patterns. Added `detect_branch_from_args()` for `CommandStart`
+  events (kernel-level command tracing). Both update `metadata.branch` and `info.source_branch`.
+  Focus: task_execution.rs, SandboxCommandStarted, CommandStart, metadata.branch.
+- `DS-214` Repo/working directory changes reflected on dashboard cards. `AUTO-PASS`
+  Test: `process_event_updates_repo_on_sandbox_cwd`, `repo_label_from_path_extracts_dir_name`,
+  `repo_label_from_path_root` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Root cause: `metadata.repository` was set once at card creation and never updated. The
+  `WorkspacePrepared` event already updated `task.working_dir` but didn't sync `metadata.repository`.
+  Fix: `WorkspacePrepared` handler now also updates `metadata.repository` via `repo_label_from_path()`.
+  `SandboxCommandStarted` and `CommandStart` handlers also update `metadata.repository` when `cwd`
+  differs from the current value.
+  Focus: task_execution.rs, WorkspacePrepared, metadata.repository, repo_label_from_path.
 
 ## F) Stop, Clear, Arena Keep Semantics
 
@@ -540,6 +575,17 @@ Legend:
   Test: `task_card_empty_space_has_explicit_background` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
   Live QA: Captured agent pane with escape sequences (`-e` flag). All rows use consistent RGB backgrounds: margin `48;2;30;30;45` and content `48;2;20;20;30`. Blank rows below agent output use identical colors as text rows — no stripe artifacts.
   Related: DS-083/DS-084 (tmux background consistency).
+- `DS-215` Terminal cleanup (LeaveAlternateScreen, DisableRawMode) runs before tmux session kill to prevent gibberish. `MANUAL-PENDING`
+  Root cause: In `dashboard_loop.rs`, `terminal::cleanup_terminal()` was called AFTER the tmux
+  `kill-session` block. When tmux kills the session it closes stdout/stderr, so cleanup escape
+  sequences couldn't reach the terminal — they got buffered and dumped as gibberish when the
+  parent shell regained control.
+  Fix: Moved `terminal::cleanup_terminal()` before the `kill-session` block. The cleanup order is
+  now: (1) kill AH tmux windows/sessions (agent panes), (2) cleanup terminal (escape sequences
+  flushed while stdout alive), (3) kill own tmux session (destroys stdout).
+  Focus: dashboard_loop.rs:410-438, terminal exit ordering, tmux session lifecycle.
+  Note: MANUAL-PENDING because the fix involves tmux session destruction timing which cannot be
+  exercised in unit tests without a real tmux server and terminal.
 - `DS-109` Agents and tmux windows/sessions are cleaned up when closing agent harbor (Ctrl+C or quit). No orphaned tmux processes remain. `AUTO-PASS`
   Test: `take_exit_request` path (`crates/ah-tui/src/view_model/dashboard_model.rs`), `best_effort_kill_all_ah_tmux_sessions` (`crates/ah-tui/src/view_model/agents_selector_model.rs`)
   Live QA: Dashboard running in `ah` session with 4 agent windows. Exited via double-ESC. `tmux list-sessions` confirmed `ah` session completely removed. Cleanup code (`dashboard_loop.rs:391-415`) kills agent windows, agent sessions, and own session.
@@ -970,6 +1016,16 @@ Legend:
   `resolve_exe_path_errors_on_nonexistent_without_deleted_suffix`,
   `resolve_exe_path_returns_canonical_for_valid_file` in `agent_executor.rs`.
   Focus: agent_executor.rs, /proc/self/exe, binary replacement, development workflow.
+
+- `DS-216` PostToolUse snapshot hook only fires for file-modifying tools (Bash, Write, Edit, NotebookEdit, MultiEdit). `AUTO-PASS`
+  Test: `hook_matcher_only_matches_file_modifying_tools` (`crates/ah-agents/src/claude.rs`)
+  Root cause: The snapshot hook in `claude.rs` registered `"matcher": ".*"` which matched ALL tools.
+  The snapshot command fired after Read, Grep, Glob, etc. — either failing or producing wasteful
+  snapshots. Claude Code reported these as "PostToolUse:Read hook error" in the agent output.
+  Fix: Changed matcher to `"^(Bash|Write|Edit|NotebookEdit|MultiEdit)$"` — only file-modifying
+  tools trigger snapshots. Additionally appended `|| true` to the snapshot command string so
+  non-zero exit codes don't get reported as hook errors even for matched tools.
+  Focus: claude.rs:618-624, PostToolUse hook configuration, snapshot command reliability.
 
 ## AA) Agent Crash Observability and Death Logging
 
