@@ -580,7 +580,11 @@ impl RestTaskHarness {
 
             if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
                 let provisioned_path = PathBuf::from(mount_path);
-                if provisioned_path.exists() {
+                // Only treat as provisioned workspace if the path is DIFFERENT from working_dir.
+                // For in_place mode, mount_path == working_dir, so we should NOT set worktree_path
+                // (otherwise cleanup would try to remove the original workspace as a worktree).
+                let is_provisioned = provisioned_path != self.working_dir;
+                if is_provisioned && provisioned_path.exists() {
                     info!(
                         "Server provisioned workspace at: {}",
                         provisioned_path.display()
@@ -588,6 +592,11 @@ impl RestTaskHarness {
                     self.worktree_path = Some(provisioned_path);
                     // Store the source path for cleanup - the original repo is at working_dir
                     self.source_path = Some(self.working_dir.clone());
+                } else if !is_provisioned {
+                    debug!(
+                        "in_place mode: mount_path == working_dir, no separate worktree: {}",
+                        provisioned_path.display()
+                    );
                 } else {
                     warn!(
                         "Workspace path {} does not exist, using working_dir",
