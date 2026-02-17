@@ -650,6 +650,44 @@ LLM server. This proves session loading works correctly regardless of protocol.
 - Output matchers in `crates/ah-agents/src/output_matchers/` provide backup
   event capture from terminal output when session files aren't available
 
+**Future Direction - Using `ah agent record`:**
+
+The current NativeTuiHarness spawns agents directly, bypassing Agent Harbor's recording
+infrastructure. A more comprehensive test would use `ah agent record` (see `specs/Public/CLI.md`)
+to wrap agent execution:
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ Future: NativeTuiHarness with ah agent record                               │
+│                                                                             │
+│  Test Runner                                                                │
+│      │                                                                      │
+│      └─▶ ah agent record -- opencode --api-url $PROXY_URL                  │
+│              │                                                              │
+│              │ PTY wrapper with session recording                          │
+│              ▼                                                              │
+│  ┌──────────────────────────────────────────────────────────────┐          │
+│  │ ah agent record                                               │          │
+│  │   • Captures PTY output with byte-perfect fidelity           │          │
+│  │   • Records timing and resize events                         │          │
+│  │   • Exposes session socket for followers                     │          │
+│  │   • Writes .ahr recording file                               │          │
+│  │         │                                                     │          │
+│  │         └─▶ Agent Binary (wrapped)                           │          │
+│  └──────────────────────────┬───────────────────────────────────┘          │
+│                             │                                               │
+│                             ▼                                               │
+│                   Session socket + .ahr file for verification              │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+This would test:
+
+- `ah agent record` session recording infrastructure
+- Session socket protocol for follower attachment (`ah show-sandbox-execution`)
+- Recording file format (.ahr) generation
+- PTY wrapper integration with real agents
+
 ## Matrix Testing Infrastructure
 
 ### Agent Matrix (`matrix_runner.rs`)
