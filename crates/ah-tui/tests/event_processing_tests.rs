@@ -999,6 +999,274 @@ mod event_processing_tests {
         );
     }
 
+    /// DS-043: Verifies the full Running → Paused (end_turn via bridge) → Completed
+    /// (process exit) lifecycle that occurs when an ACP agent finishes a turn and
+    /// subsequently exits.
+    #[test]
+    fn raw_acp_end_turn_marks_task_completed() {
+        let (mut log, log_path) = common::create_test_log("raw_acp_end_turn_marks_task_completed");
+        let mut vm = create_test_view_model_with_active_task();
+
+        // 1. Agent starts running
+        writeln!(log, "Sending Running status (agent processing prompt)").expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
+                ts: Utc::now(),
+            },
+        );
+
+        let card = vm.task_cards.first().expect("task card");
+        let guard = card.lock().expect("lock");
+        assert_eq!(
+            guard.metadata.state,
+            TaskState::Running,
+            "expected running state after start; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        drop(guard);
+
+        // 2. Bridge translates end_turn stop reason → Paused (idle-repromptable)
+        writeln!(log, "Sending Paused status (bridge translated end_turn)").expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Paused,
+                ts: Utc::now(),
+            },
+        );
+
+        let card = vm.task_cards.first().expect("task card");
+        let guard = card.lock().expect("lock");
+        assert_eq!(
+            guard.metadata.state,
+            TaskState::Paused,
+            "expected paused (idle) state after end_turn; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        drop(guard);
+
+        // 3. Agent process exits → Completed (sticky final)
+        writeln!(log, "Sending Completed status (process exit)").expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Completed,
+                ts: Utc::now(),
+            },
+        );
+
+        let card = vm.task_cards.first().expect("task card");
+        let guard = card.lock().expect("lock");
+        assert_eq!(
+            guard.metadata.state,
+            TaskState::Completed,
+            "expected completed state after process exit; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert!(
+            matches!(guard.card_type, TaskCardType::Completed { .. }),
+            "expected completed card type; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    /// DS-044: Non-terminal stop reasons (e.g. tool_use, max_tokens in progress)
+    /// keep the task card in Running state. The bridge does not emit Paused or
+    /// Completed for these — the task remains active.
+    #[test]
+    fn raw_acp_non_terminal_stop_reason_keeps_task_running() {
+        let (mut log, log_path) =
+            common::create_test_log("raw_acp_non_terminal_stop_reason_keeps_task_running");
+        let mut vm = create_test_view_model_with_active_task();
+
+        // 1. Agent starts running
+        writeln!(log, "Sending Running status (agent processing)").expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
+                ts: Utc::now(),
+            },
+        );
+
+        // 2. Non-terminal stop reason → bridge keeps status as Running
+        // (tool_use, max_tokens mid-stream, etc. do not transition the card)
+        writeln!(
+            log,
+            "Sending another Running status (non-terminal stop reason)"
+        )
+        .expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
+                ts: Utc::now(),
+            },
+        );
+
+        let card = vm.task_cards.first().expect("task card");
+        let guard = card.lock().expect("lock");
+        assert_eq!(
+            guard.metadata.state,
+            TaskState::Running,
+            "expected running state to persist after non-terminal stop reason; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert!(
+            matches!(guard.card_type, TaskCardType::Active { .. }),
+            "expected active card type (not completed); log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        // Confirm the task didn't sneak into Paused or Completed
+        assert_ne!(
+            guard.task.state,
+            TaskState::Paused,
+            "non-terminal stop reason must not set Paused; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert_ne!(
+            guard.task.state,
+            TaskState::Completed,
+            "non-terminal stop reason must not set Completed; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    /// DS-047: Claude auth/login prompt logs transition the task to Completed
+    /// (clearable) state. The PTY classifier detects the login prompt pattern
+    /// and emits a Completed status upstream; the TUI receives both the log
+    /// message and the Completed status, transitions the card, and preserves the
+    /// login prompt text in recent_output.
+    #[test]
+    fn login_prompt_log_marks_task_completed_for_reprompt() {
+        let (mut log, log_path) =
+            common::create_test_log("login_prompt_log_marks_task_completed_for_reprompt");
+        let mut vm = create_test_view_model_with_active_task();
+
+        // 1. Agent is running
+        writeln!(log, "Sending Running status").expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
+                ts: Utc::now(),
+            },
+        );
+
+        // 2. Log event with Claude OAuth/login prompt text
+        writeln!(log, "Sending Claude login prompt log").expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Warn,
+                message: "Authentication required: Please run `claude login` to authenticate."
+                    .to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        // 3. Upstream classifier detects login prompt → Completed status
+        writeln!(log, "Sending Completed status (login prompt detected)").expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Completed,
+                ts: Utc::now(),
+            },
+        );
+
+        let card = vm.task_cards.first().expect("task card");
+        let guard = card.lock().expect("lock");
+        assert!(
+            matches!(guard.card_type, TaskCardType::Completed { .. }),
+            "expected completed card type after Claude login prompt; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert_eq!(
+            guard.metadata.state,
+            TaskState::Completed,
+            "expected completed metadata state; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        // Login prompt text should be preserved in recent_output
+        assert!(
+            guard.recent_output.iter().any(|line| line.contains("Authentication required")),
+            "recent_output should contain login prompt text; got {:?}; log={}",
+            guard.recent_output,
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    /// DS-048: Codex auth/login prompt logs transition the task to Completed
+    /// (clearable) state, same mechanism as DS-047 but with Codex-specific
+    /// login prompt patterns.
+    #[test]
+    fn codex_login_prompt_log_marks_task_completed_for_reprompt() {
+        let (mut log, log_path) =
+            common::create_test_log("codex_login_prompt_log_marks_task_completed_for_reprompt");
+        let mut vm = create_test_view_model_with_active_task();
+
+        // 1. Agent is running
+        writeln!(log, "Sending Running status").expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Running,
+                ts: Utc::now(),
+            },
+        );
+
+        // 2. Log event with Codex login prompt text
+        writeln!(log, "Sending Codex login prompt log").expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Log {
+                level: LogLevel::Warn,
+                message: "Sign in with ChatGPT at https://auth.openai.com/authorize".to_string(),
+                tool_execution_id: None,
+                ts: Utc::now(),
+            },
+        );
+
+        // 3. Upstream classifier detects login prompt → Completed status
+        writeln!(
+            log,
+            "Sending Completed status (Codex login prompt detected)"
+        )
+        .expect("write log");
+        vm.process_task_event(
+            "test_task_1",
+            SessionEvent::Status {
+                status: TaskState::Completed,
+                ts: Utc::now(),
+            },
+        );
+
+        let card = vm.task_cards.first().expect("task card");
+        let guard = card.lock().expect("lock");
+        assert!(
+            matches!(guard.card_type, TaskCardType::Completed { .. }),
+            "expected completed card type after Codex login prompt; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        assert_eq!(
+            guard.metadata.state,
+            TaskState::Completed,
+            "expected completed metadata state; log={}",
+            common::format_log_hint(&log_path, &mut log)
+        );
+        // Login prompt text should be preserved in recent_output
+        assert!(
+            guard.recent_output.iter().any(|line| line.contains("Sign in with ChatGPT")),
+            "recent_output should contain Codex login prompt text; got {:?}; log={}",
+            guard.recent_output,
+            common::format_log_hint(&log_path, &mut log)
+        );
+    }
+
     // Raw ACP idle/active detection tests have been moved to the bridge layer:
     // crates/ah-acp-bridge/tests/status_classifier_tests.rs
     // The TUI no longer re-parses RawAcpMessage JSON; it reacts only to
