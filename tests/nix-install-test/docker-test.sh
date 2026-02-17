@@ -1598,19 +1598,14 @@ build_cache_only() {
     local cache_tag
     cache_tag=$(get_cached_base_image "$distro")
 
-    echo "DEBUG: get_cached_base_image returned: '$cache_tag'" >&2
-
     if [ -n "$cache_tag" ]; then
       # Retry inspect a few times in case of race condition
       local inspect_ok=false
       for _ in 1 2 3; do
-        echo "DEBUG: Checking docker image inspect '$cache_tag' (attempt $_)" >&2
         if docker image inspect "$cache_tag" >/dev/null 2>&1; then
-          echo "DEBUG: docker image inspect succeeded" >&2
           inspect_ok=true
           break
         fi
-        echo "DEBUG: docker image inspect failed, retrying..." >&2
         sleep 1
       done
       if [ "$inspect_ok" = "true" ]; then
@@ -1618,8 +1613,6 @@ build_cache_only() {
         ((built++)) || true
       else
         fail "Failed to verify cache for $distro (tag: $cache_tag)"
-        echo "DEBUG: All docker image inspect attempts failed" >&2
-        echo "DEBUG: Available images:" >&2
         docker images | grep ah-test-base >&2 || true
         ((failed++)) || true
       fi
