@@ -1081,9 +1081,9 @@ Legend:
 - `DS-213` Auto-detect: when default session is attached, second `ah tui` auto-generates instance "2" (or next available). `AUTO-PASS`
   Test: `find_next_available_instance_name_returns_valid_number` (`crates/ah-cli/src/tui.rs`)
   Focus: Auto-generated name is a numeric string >= 2 whose derived socket is available.
-- `DS-214` Auto-detect: when default session exists but is NOT attached (detached), reattach normally (no new instance). `AUTO-PASS`
-  Test: `auto_detect_skips_when_session_not_attached` (`crates/ah-cli/src/tui.rs`)
-  Focus: `is_session_attached` returns false for nonexistent/detached socket → no auto-generation triggered.
+- `DS-214` Auto-detect: when no default session exists, create on default socket (no auto-generation). `AUTO-PASS`
+  Test: `auto_detect_skips_when_no_session_exists` (`crates/ah-cli/src/tui.rs`)
+  Focus: `has_session_on_socket` returns false for nonexistent socket → no auto-generation triggered.
 - `DS-215` Auto-generated instance name is propagated to dashboard subprocess via `--name`. `AUTO-PASS`
   Test: `build_dashboard_command_propagates_auto_name` (`crates/ah-cli/src/tui.rs`)
   Focus: `build_dashboard_command_with_globals` with `effective_name=Some("3")` includes `--name 3`.
