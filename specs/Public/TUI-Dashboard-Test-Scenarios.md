@@ -1197,6 +1197,14 @@ Legend:
   Test: `broadcast_log_event_sets_needs_redraw` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Scenario: Async broadcast event loop (session events from running agents) processes a Log event → `card.needs_redraw` is set → `broadcast_events_dirty` `AtomicBool` is set → main loop's `process_pending_task_events()` picks up the flag on the next 16ms tick and triggers a UI redraw. Previously, only synchronous `task_events_dirty` was checked, causing arena output to appear delayed until the next user interaction.
   Focus: `broadcast_events_dirty: Arc<AtomicBool>` in both `dashboard_model.rs` and `agents_selector_model.rs`; `process_pending_task_events()` checks both flags.
+- `DS-231` Arena cards detect branch switches from agent commands. `AUTO-PASS`
+  Test: `arena_card_detects_branch_switch_from_sandbox_command`, `arena_card_detects_branch_switch_from_command_start` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Arena side agent runs `git checkout feature/arena-fix` → card metadata.branch updates to `"feature/arena-fix"`. Works for both `SandboxCommandStarted` (full shell command) and `CommandStart` (kernel trace shim). Previously only non-arena cards detected branch switches.
+  Focus: `process_task_event_arena()` branch detection via `detect_branch_from_command()` and `detect_branch_from_args()`.
+- `DS-232` Arena cards update repository from working directory changes. `AUTO-PASS`
+  Test: `arena_card_updates_repo_from_sandbox_cwd`, `arena_card_updates_repo_from_command_start_cwd`, `arena_card_updates_repo_from_workspace_prepared` (`crates/ah-tui/src/view_model/task_execution.rs`)
+  Scenario: Arena side agent changes working directory (e.g. `cd /home/user/other-project`) → card metadata.repository updates to `"other-project"`. Detects cwd from `SandboxCommandStarted`, `CommandStart`, and `WorkspacePrepared` events. Previously only non-arena cards tracked repo changes.
+  Focus: `process_task_event_arena()` repo detection via `repo_label_from_path()`.
 
 ---
 
