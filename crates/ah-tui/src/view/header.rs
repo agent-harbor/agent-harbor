@@ -126,7 +126,7 @@ pub fn render_header(
     area: Rect,
     _view_model: &mut crate::view_model::ViewModel,
     view_cache: &mut crate::view::ViewCache,
-    _theme: &crate::theme::Theme,
+    theme: &crate::theme::Theme,
 ) {
     // Create padded content area within the header
     let content_area = if area.width >= 6 && area.height >= 4 {
@@ -174,51 +174,32 @@ pub fn render_header(
     }
 
     // Fallback to ASCII logo
-    render_agent_harbor_ascii_logo(frame, content_area);
+    render_agent_harbor_ascii_logo(frame, content_area, theme);
 }
 
-/// Render the Agent Harbor ASCII logo as fallback
-pub(crate) fn render_agent_harbor_ascii_logo(frame: &mut Frame<'_>, area: Rect) {
+/// Render the Agent Harbor ASCII logo as fallback.
+///
+/// Colors are sourced from the theme's `logo_gradient` and `logo_text` fields,
+/// allowing full customization via TOML theme files.
+pub(crate) fn render_agent_harbor_ascii_logo(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    theme: &crate::theme::Theme,
+) {
     // Check if running in GNU Screen which may not support RGB colors
     let in_screen = std::env::var("TERM").is_ok_and(|term| term.contains("screen"));
     // Check if running in kitty which has different font rendering
     let in_kitty = std::env::var("TERM").is_ok_and(|term| term.contains("kitty"));
-    // Use basic cyan/blue colors for Screen, RGB gradient for others
-    let (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12) = if in_screen {
-        // Use 256-color palette indices that closely match the RGB gradient
-        let c1 = Color::Indexed(117); // Light sky blue
-        let c2 = Color::Indexed(123); // Light cyan
-        let c3 = Color::Indexed(117); // Light sky blue
-        let c4 = Color::Indexed(153); // Light steel blue
-        let c5 = Color::Indexed(111); // Sky blue
-        let c6 = Color::Indexed(117); // Light sky blue
-        let c7 = Color::Indexed(153); // Light steel blue
-        let c8 = Color::Indexed(189); // Pale blue
-        let c9 = Color::Indexed(117); // Light sky blue
-        let c10 = Color::Indexed(153); // Light steel blue
-        let c11 = Color::Indexed(189); // Pale blue
-        let c12 = Color::Indexed(189); // Pale blue
-        (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12)
+
+    // Resolve the 12 gradient colors — use 256-color approximation for GNU Screen,
+    // otherwise use the theme's RGB values directly.
+    let [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12] = if in_screen {
+        theme.logo_gradient.map(nearest_256_color)
     } else {
-        // Use RGB gradient for terminals that support it
-        let c1 = Color::Rgb(118, 198, 250);
-        let c2 = Color::Rgb(117, 251, 246);
-        let c3 = Color::Rgb(129, 201, 250);
-        let c4 = Color::Rgb(148, 204, 249);
-        let c5 = Color::Rgb(105, 194, 249);
-        let c6 = Color::Rgb(121, 199, 249);
-        let c7 = Color::Rgb(163, 207, 250);
-        let c8 = Color::Rgb(187, 211, 250);
-        let c9 = Color::Rgb(134, 202, 249);
-        let c10 = Color::Rgb(155, 205, 250);
-        let c11 = Color::Rgb(180, 210, 250);
-        let c12 = Color::Rgb(171, 209, 250);
-        (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12)
+        theme.logo_gradient
     };
 
-    // Create a colorful ASCII logo with circles and text
-    // Use smaller circles for kitty, larger circles for other terminals
-    let text_color = Color::Rgb(252, 255, 254);
+    let text_color = theme.logo_text;
     let logo_lines = if in_kitty {
         vec![
             Line::from(""),
@@ -305,4 +286,21 @@ pub(crate) fn render_agent_harbor_ascii_logo(frame: &mut Frame<'_>, area: Rect) 
 
     let header = Paragraph::new(logo_lines).style(Style::default()).alignment(Alignment::Left);
     frame.render_widget(header, area);
+}
+
+/// Convert an RGB color to the nearest 256-color palette index.
+///
+/// GNU Screen and some legacy terminals don't support 24-bit truecolor.
+/// This maps RGB values into the 6×6×6 color cube (indices 16–231).
+/// Non-RGB color variants are passed through unchanged.
+fn nearest_256_color(color: Color) -> Color {
+    match color {
+        Color::Rgb(r, g, b) => {
+            let ri = ((r as u16) * 5 / 255) as u8;
+            let gi = ((g as u16) * 5 / 255) as u8;
+            let bi = ((b as u16) * 5 / 255) as u8;
+            Color::Indexed(16 + 36 * ri + 6 * gi + bi)
+        }
+        other => other,
+    }
 }
