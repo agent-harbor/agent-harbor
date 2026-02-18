@@ -58,6 +58,7 @@
 use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::proxy_handle::ProxyHandle;
+use crate::recorder_handle::{RecorderHandle, RecorderOptions};
 
 /// Wrapper for std::process::Child that implements portable_pty::Child trait.
 ///
@@ -240,6 +241,35 @@ pub struct NativeTuiHarness {
     /// the boundary are pre-written to the agent's session file. This ID is then
     /// used with `--continue`/`--resume` flags to load the historical context.
     seeded_session_id: Option<String>,
+
+    /// Whether to use `ah agent record` wrapper for PTY management.
+    ///
+    /// When enabled, the agent is spawned under `ah agent record` which provides:
+    /// - Byte-perfect PTY capture with vt100 parsing
+    /// - IPC socket for snapshot notifications and input injection
+    /// - .ahr file output for replay/debugging
+    /// - Event streaming via task manager socket
+    use_recorder: bool,
+
+    /// Path to .ahr output file when using recorder.
+    ///
+    /// If set, recording is written to this file. If not set but recorder is enabled,
+    /// the recorder is used for its IPC and event streaming capabilities without
+    /// creating a recording file.
+    ahr_output_file: Option<PathBuf>,
+
+    /// Task manager socket path for event streaming when using recorder.
+    ///
+    /// When set, events are streamed to this socket in addition to being recorded
+    /// in the .ahr file. This enables real-time event processing during tests.
+    task_manager_socket: Option<PathBuf>,
+
+    /// Handle to the `ah agent record` process when using recorder mode.
+    ///
+    /// This is set when `use_recorder` is true and `spawn_agent_pty` is called.
+    /// The recorder manages the PTY and provides IPC for input injection and
+    /// snapshot requests.
+    recorder: Mutex<Option<RecorderHandle>>,
 }
 
 impl NativeTuiHarness {
@@ -255,6 +285,9 @@ impl NativeTuiHarness {
         proxy_port: u16,
         capture_terminal_output: bool,
         seeded_session_id: Option<String>,
+        use_recorder: bool,
+        ahr_output_file: Option<PathBuf>,
+        task_manager_socket: Option<PathBuf>,
     ) -> Self {
         // Get output matcher if capture is enabled
         let output_matcher = if capture_terminal_output {
@@ -287,6 +320,10 @@ impl NativeTuiHarness {
             agent_spawned_at: Mutex::new(None),
             opencode_config_path: Mutex::new(None),
             seeded_session_id,
+            use_recorder,
+            ahr_output_file,
+            task_manager_socket,
+            recorder: Mutex::new(None),
         }
     }
 
@@ -467,6 +504,15 @@ impl NativeTuiHarness {
     /// For most agents, this spawns the agent in a PTY for native TUI interaction.
     /// For OpenCode, we skip PTY spawning here and instead use `opencode run`
     /// in `send_pty_input()`, which is more reliable for automated testing.
+    ///
+    /// # Recorder Mode
+    ///
+    /// When `use_recorder` is enabled, the agent is spawned under `ah agent record`
+    /// wrapper instead of directly in a PTY. This provides:
+    /// - Byte-perfect PTY capture with vt100 parsing
+    /// - IPC socket for snapshot notifications and input injection
+    /// - .ahr file output for replay/debugging
+    /// - Event streaming via task manager socket
     async fn spawn_agent_pty(&self) -> Result<()> {
         info!("Spawning agent {:?} in native TUI mode", self.agent_type);
 
@@ -475,14 +521,19 @@ impl NativeTuiHarness {
 
         // For OpenCode, we use `opencode run` instead of PTY mode.
         // Just generate the config and return - actual spawning happens in send_opencode_run_command().
-        if matches!(self.agent_type, AgentType::OpenCode) {
+        if matches!(self.agent_type, AgentType::OpenCode) && !self.use_recorder {
             // build_agent_command() generates and stores the config path
             self.build_agent_command()?;
             info!("OpenCode: config generated, will spawn via 'opencode run' command");
             return Ok(());
         }
 
-        // Create PTY
+        // Check if we should use the recorder wrapper
+        if self.use_recorder {
+            return self.spawn_agent_with_recorder().await;
+        }
+
+        // Create PTY directly (legacy path)
         let pty_system = portable_pty::native_pty_system();
         let pty_size = PtySize {
             rows: DEFAULT_ROWS,
@@ -529,6 +580,68 @@ impl NativeTuiHarness {
         if self.capture_terminal_output {
             self.drain_pty_output();
         }
+
+        Ok(())
+    }
+
+    /// Spawn the agent using `ah agent record` wrapper.
+    ///
+    /// This method uses the RecorderHandle to spawn the agent under the
+    /// `ah agent record` wrapper, which provides enhanced PTY capture and
+    /// event streaming capabilities.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` if the agent was spawned successfully.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The agent command string cannot be built
+    /// - The recorder fails to spawn
+    /// - The IPC socket cannot be connected
+    async fn spawn_agent_with_recorder(&self) -> Result<()> {
+        info!(
+            "Spawning agent {:?} via ah agent record wrapper",
+            self.agent_type
+        );
+
+        // For OpenCode, we need to generate the config first
+        if matches!(self.agent_type, AgentType::OpenCode) {
+            self.build_agent_command()?;
+        }
+
+        // Build the shell command string for the agent
+        let agent_cmd = self.build_agent_command_string()?;
+
+        info!("Recorder agent command: {}", agent_cmd);
+
+        // Configure recorder options
+        let options = RecorderOptions {
+            out_file: self.ahr_output_file.clone(),
+            task_manager_socket: self.task_manager_socket.clone(),
+            headless: true, // Always headless for automated tests
+            cols: Some(DEFAULT_COLS),
+            rows: Some(DEFAULT_ROWS),
+            ..Default::default()
+        };
+
+        // Spawn the recorder
+        let recorder = RecorderHandle::spawn(&agent_cmd, &self.working_dir, options)
+            .await
+            .context("Failed to spawn ah agent record")?;
+
+        info!(
+            "Agent spawned via recorder (pid={:?}, ipc_socket={})",
+            recorder.pid(),
+            recorder.ipc_socket().display()
+        );
+
+        // Store the recorder handle
+        *self.recorder.lock().unwrap() = Some(recorder);
+
+        // Give the agent time to start up and render its UI
+        tokio::time::sleep(Duration::from_millis(2000)).await;
 
         Ok(())
     }
@@ -630,6 +743,102 @@ impl NativeTuiHarness {
         }
 
         Ok(cmd)
+    }
+
+    /// Build a shell command string for launching the agent in native TUI mode.
+    ///
+    /// This is used when spawning via `ah agent record`, which takes a shell command
+    /// string rather than a structured command. The command string includes all
+    /// necessary environment variables and arguments.
+    ///
+    /// # Returns
+    ///
+    /// A shell command string that can be passed to `sh -c` to launch the agent.
+    ///
+    /// # Agent-Specific Behavior
+    ///
+    /// - **OpenCode**: Uses `opencode-local` with config environment variable
+    /// - **ClaudeCode**: Uses `claude` with Anthropic API environment variables
+    /// - **Codex**: Uses `codex-acp` with OpenAI API environment variables
+    /// - **Goose**: Uses `goose-local` with OpenAI-style environment variables
+    /// - **MockAgent**: Returns an error (native TUI mode not supported)
+    fn build_agent_command_string(&self) -> Result<String> {
+        match self.agent_type {
+            AgentType::OpenCode => {
+                // OpenCode needs its config file, which was generated in build_agent_command
+                let config_path = self
+                    .opencode_config_path
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .context("OpenCode config path not set - call build_agent_command first")?;
+
+                // Build command with environment variable for config
+                Ok(format!(
+                    "OPENCODE_CONFIG={} {}",
+                    shell_escape::escape(config_path.to_string_lossy()),
+                    self.agent_type.binary_name()
+                ))
+            }
+            AgentType::ClaudeCode => {
+                // Claude Code needs Anthropic API environment
+                let base_url = format!("http://localhost:{}", self.proxy_port);
+                let mut cmd = format!(
+                    "ANTHROPIC_BASE_URL={} ANTHROPIC_API_KEY=test-session claude",
+                    shell_escape::escape(base_url.into())
+                );
+
+                // Add session continuation flag if we have a seeded session
+                if let Some(ref session_id) = self.seeded_session_id {
+                    cmd.push_str(&format!(
+                        " --continue {}",
+                        shell_escape::escape(session_id.into())
+                    ));
+                }
+
+                Ok(cmd)
+            }
+            AgentType::Codex => {
+                // Codex needs OpenAI API environment
+                let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                Ok(format!(
+                    "OPENAI_BASE_URL={} CODEX_API_KEY=test-session {}",
+                    shell_escape::escape(base_url.into()),
+                    self.agent_type.binary_name()
+                ))
+            }
+            AgentType::Goose => {
+                // Goose needs OpenAI-style environment
+                let host = format!("http://localhost:{}", self.proxy_port);
+                Ok(format!(
+                    "GOOSE_PROVIDER=openai GOOSE_MODEL=gpt-4o OPENAI_HOST={} OPENAI_API_KEY=test-session {}",
+                    shell_escape::escape(host.into()),
+                    self.agent_type.binary_name()
+                ))
+            }
+            AgentType::MockAgent => {
+                anyhow::bail!("MockAgent does not support native TUI mode")
+            }
+        }
+    }
+
+    /// Check if the harness is using recorder mode.
+    ///
+    /// # Returns
+    ///
+    /// `true` if `ah agent record` wrapper is being used for PTY management.
+    pub fn is_using_recorder(&self) -> bool {
+        self.use_recorder
+    }
+
+    /// Get the path to the .ahr output file (if recording).
+    ///
+    /// # Returns
+    ///
+    /// `Some(path)` if recording is enabled and a file path was specified,
+    /// `None` otherwise.
+    pub fn ahr_output_file(&self) -> Option<&Path> {
+        self.ahr_output_file.as_deref()
     }
 
     /// Start the session file watcher.
@@ -944,7 +1153,17 @@ impl NativeTuiHarness {
     ///
     /// For most agents, this sends text through the PTY. For OpenCode, we use
     /// the `opencode run` command which is more reliable than PTY input to the TUI.
+    ///
+    /// # Recorder Mode
+    ///
+    /// When using the recorder wrapper, input is injected via the IPC socket
+    /// instead of directly through the PTY.
     fn send_pty_input(&self, input: &str) -> Result<()> {
+        // If using recorder, inject input via IPC
+        if self.use_recorder {
+            return self.send_recorder_input(input);
+        }
+
         // OpenCode: Use `opencode run` command instead of PTY input
         // The TUI mode has complex input handling that's unreliable for automated testing
         if matches!(self.agent_type, AgentType::OpenCode) {
@@ -961,6 +1180,42 @@ impl NativeTuiHarness {
         } else {
             anyhow::bail!("PTY writer not available");
         }
+    }
+
+    /// Send input to the agent via the recorder's IPC socket.
+    ///
+    /// This injects input through the `ah agent record` IPC protocol, which
+    /// then forwards it to the agent's PTY. This method blocks while waiting
+    /// for the async IPC operation to complete.
+    fn send_recorder_input(&self, input: &str) -> Result<()> {
+        debug!("Sending input via recorder IPC: {}", input);
+
+        let mut recorder_guard = self.recorder.lock().unwrap();
+        let recorder = recorder_guard.as_mut().context("Recorder not available")?;
+
+        // Append newline to simulate Enter key press
+        let input_with_newline = format!("{}\n", input);
+
+        // Use tokio runtime to execute async inject_input
+        // This is necessary because send_pty_input is called from sync context
+        let rt = tokio::runtime::Handle::try_current();
+        match rt {
+            Ok(handle) => {
+                // We're already in an async context, use block_on
+                // Note: This works because we're in a multi-threaded runtime
+                std::thread::scope(|_| {
+                    handle.block_on(async { recorder.inject_input(&input_with_newline).await })
+                })
+                .context("Failed to inject input via recorder")?;
+            }
+            Err(_) => {
+                // No runtime available - this shouldn't happen in tests
+                anyhow::bail!("No tokio runtime available for recorder input injection");
+            }
+        }
+
+        debug!("Sent input via recorder: {}", input);
+        Ok(())
     }
 
     /// Send a prompt to OpenCode using the `run` command.
@@ -1160,7 +1415,15 @@ impl NativeTuiHarness {
     }
 
     /// Kill the agent process.
+    ///
+    /// If running in recorder mode, this kills the recorder (which also kills
+    /// the agent). Otherwise, it kills the PTY child directly.
     async fn kill_agent(&self) -> Result<()> {
+        // If using recorder, kill the recorder instead of the PTY child
+        if self.use_recorder {
+            return self.kill_recorder().await;
+        }
+
         let mut child_guard = self.pty_child.lock().unwrap();
         if let Some(ref mut child) = *child_guard {
             debug!("Killing agent process");
@@ -1170,6 +1433,20 @@ impl NativeTuiHarness {
         *self.pty_master.lock().unwrap() = None;
         *self.pty_writer.lock().unwrap() = None;
         *self.pty_reader.lock().unwrap() = None;
+        Ok(())
+    }
+
+    /// Kill the recorder process.
+    ///
+    /// This kills the `ah agent record` process, which also terminates the
+    /// wrapped agent. The recorder's IPC socket is cleaned up automatically.
+    async fn kill_recorder(&self) -> Result<()> {
+        // Take the recorder out of the mutex to avoid holding the lock across await
+        let recorder = self.recorder.lock().unwrap().take();
+        if let Some(mut recorder) = recorder {
+            debug!("Killing recorder process");
+            recorder.kill().await.ok();
+        }
         Ok(())
     }
 
@@ -1462,6 +1739,9 @@ impl NativeTuiHarnessBuilder {
             proxy_port,
             self.capture_terminal_output,
             seeded_session_id,
+            self.use_recorder,
+            self.ahr_output_file,
+            self.task_manager_socket,
         ))
     }
 }
@@ -1524,6 +1804,185 @@ mod tests {
         assert!(
             result.is_err(),
             "MockAgent should not support native TUI mode"
+        );
+
+        Ok(())
+    }
+
+    /// Tests NativeTuiHarnessBuilder correctly configures recorder mode.
+    #[tokio::test]
+    async fn test_native_tui_harness_builder_with_recorder() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+
+        // Skip if scenario doesn't exist
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let ahr_path = temp_dir.path().join("test.ahr");
+        let socket_path = temp_dir.path().join("events.sock");
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::ClaudeCode)
+            .working_dir(temp_dir.path().to_path_buf())
+            .use_recorder(true)
+            .ahr_output_file(&ahr_path)
+            .task_manager_socket(&socket_path)
+            .build()
+            .await?;
+
+        // Verify recorder configuration is set
+        assert!(harness.is_using_recorder());
+        assert_eq!(harness.ahr_output_file(), Some(ahr_path.as_path()));
+        assert_eq!(harness.task_manager_socket, Some(socket_path));
+
+        Ok(())
+    }
+
+    /// Tests that recorder mode is disabled by default.
+    #[tokio::test]
+    async fn test_native_tui_harness_recorder_disabled_by_default() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+
+        // Skip if scenario doesn't exist
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::ClaudeCode)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+
+        // Verify recorder is disabled by default
+        assert!(!harness.is_using_recorder());
+        assert!(harness.ahr_output_file().is_none());
+
+        Ok(())
+    }
+
+    /// Tests build_agent_command_string for ClaudeCode agent.
+    #[tokio::test]
+    async fn test_build_agent_command_string_claude_code() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+
+        // Skip if scenario doesn't exist
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::ClaudeCode)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12345)
+            .build()
+            .await?;
+
+        let cmd_string = harness.build_agent_command_string()?;
+
+        // Should contain Anthropic environment variables
+        assert!(cmd_string.contains("ANTHROPIC_BASE_URL="));
+        assert!(cmd_string.contains("ANTHROPIC_API_KEY=test-session"));
+        assert!(cmd_string.contains("claude"));
+        assert!(cmd_string.contains("12345"));
+
+        Ok(())
+    }
+
+    /// Tests build_agent_command_string for Codex agent.
+    #[tokio::test]
+    async fn test_build_agent_command_string_codex() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+
+        // Skip if scenario doesn't exist
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Codex)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12346)
+            .build()
+            .await?;
+
+        let cmd_string = harness.build_agent_command_string()?;
+
+        // Should contain OpenAI environment variables
+        assert!(cmd_string.contains("OPENAI_BASE_URL="));
+        assert!(cmd_string.contains("CODEX_API_KEY=test-session"));
+        assert!(cmd_string.contains("12346"));
+
+        Ok(())
+    }
+
+    /// Tests build_agent_command_string for Goose agent.
+    #[tokio::test]
+    async fn test_build_agent_command_string_goose() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+
+        // Skip if scenario doesn't exist
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Goose)
+            .working_dir(temp_dir.path().to_path_buf())
+            .proxy_port(12347)
+            .build()
+            .await?;
+
+        let cmd_string = harness.build_agent_command_string()?;
+
+        // Should contain Goose-specific environment variables
+        assert!(cmd_string.contains("GOOSE_PROVIDER=openai"));
+        assert!(cmd_string.contains("GOOSE_MODEL=gpt-4o"));
+        assert!(cmd_string.contains("OPENAI_HOST="));
+        assert!(cmd_string.contains("OPENAI_API_KEY=test-session"));
+        assert!(cmd_string.contains("12347"));
+
+        Ok(())
+    }
+
+    /// Tests build_agent_command_string fails for MockAgent.
+    #[tokio::test]
+    async fn test_build_agent_command_string_mock_agent_fails() -> Result<()> {
+        let temp_dir = TempDir::new()?;
+        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+
+        // Skip if scenario doesn't exist
+        if !scenario_path.exists() {
+            info!("SKIP: Scenario file not found");
+            return Ok(());
+        }
+
+        let harness = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::MockAgent)
+            .working_dir(temp_dir.path().to_path_buf())
+            .build()
+            .await?;
+
+        let result = harness.build_agent_command_string();
+
+        // MockAgent should fail because it doesn't support native TUI mode
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("MockAgent does not support native TUI mode")
         );
 
         Ok(())
