@@ -347,6 +347,25 @@ bridge mode (see `specs/Public/CLI.md`). In this configuration:
 - Agent Harbor handles tool execution, sandboxing, working copies, snapshots
 - This would test the full Agent Harbor ACP integration stack
 
+**Testing Policy - `--daemonize=never`:**
+
+When testing `ah acp` bridge mode, always use `--daemonize=never` to prevent background
+daemon spawning. This ensures:
+
+1. Tests have direct control over process lifecycle
+2. Clean teardown without orphaned daemon processes
+3. Deterministic test behavior (no shared daemon state)
+4. Fail-fast on errors (no daemon restart recovery)
+
+```rust
+// Correct: daemonize=never for testing
+AcpClientBuilder::new()
+    .acp_agent_cmd("mock-agent --scenario scenario.yaml")
+    .daemonize_never()  // Required for testing
+    .spawn()
+    .await?;
+```
+
 ### 2. LocalTaskHarness (Task Manager Socket)
 
 **File**: `src/local_task_harness.rs`

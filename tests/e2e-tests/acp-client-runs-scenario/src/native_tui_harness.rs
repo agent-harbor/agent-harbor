@@ -1267,6 +1267,26 @@ impl TestHarness for NativeTuiHarness {
 }
 
 /// Builder for NativeTuiHarness.
+///
+/// # Recorder Integration
+///
+/// The builder supports using `ah agent record` as a PTY wrapper for improved
+/// testing capabilities:
+///
+/// ```rust,ignore
+/// let harness = NativeTuiHarnessBuilder::new(scenario_path)
+///     .agent_type(AgentType::OpenCode)
+///     .use_recorder(true)
+///     .ahr_output_file("/tmp/test.ahr")
+///     .build()
+///     .await?;
+/// ```
+///
+/// When recorder is enabled:
+/// - Agent runs under `ah agent record` wrapper
+/// - PTY input/output is captured with byte-perfect accuracy
+/// - Snapshot boundaries can be recorded to .ahr file
+/// - Events can be streamed via task manager socket
 pub struct NativeTuiHarnessBuilder {
     scenario_path: PathBuf,
     agent_type: AgentType,
@@ -1275,6 +1295,24 @@ pub struct NativeTuiHarnessBuilder {
     idle_timeout: Duration,
     proxy_port: Option<u16>,
     capture_terminal_output: bool,
+
+    /// Enable `ah agent record` wrapper for PTY management.
+    ///
+    /// When enabled, the agent is spawned under `ah agent record` which provides:
+    /// - Byte-perfect PTY capture with vt100 parsing
+    /// - IPC socket for snapshot notifications and input injection
+    /// - .ahr file output for replay/debugging
+    /// - Event streaming via task manager socket
+    use_recorder: bool,
+
+    /// Path for .ahr output file when using recorder.
+    ///
+    /// If not set, recording is disabled but the recorder wrapper is still used
+    /// for its IPC and event streaming capabilities.
+    ahr_output_file: Option<PathBuf>,
+
+    /// Task manager socket path for event streaming when using recorder.
+    task_manager_socket: Option<PathBuf>,
 }
 
 impl NativeTuiHarnessBuilder {
@@ -1288,6 +1326,9 @@ impl NativeTuiHarnessBuilder {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             proxy_port: None,
             capture_terminal_output: false,
+            use_recorder: false,
+            ahr_output_file: None,
+            task_manager_socket: None,
         }
     }
 
@@ -1329,6 +1370,53 @@ impl NativeTuiHarnessBuilder {
     /// events.
     pub fn capture_terminal_output(mut self, capture: bool) -> Self {
         self.capture_terminal_output = capture;
+        self
+    }
+
+    /// Enable `ah agent record` wrapper for PTY management.
+    ///
+    /// When enabled, the agent is spawned under `ah agent record` which provides:
+    /// - Byte-perfect PTY capture with vt100 parsing
+    /// - IPC socket for snapshot notifications and input injection
+    /// - .ahr file output for replay/debugging
+    /// - Event streaming via task manager socket
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = NativeTuiHarnessBuilder::new(scenario_path)
+    ///     .use_recorder(true)
+    ///     .ahr_output_file("/tmp/test.ahr")
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn use_recorder(mut self, use_recorder: bool) -> Self {
+        self.use_recorder = use_recorder;
+        self
+    }
+
+    /// Set the path for .ahr output file when using recorder.
+    ///
+    /// This enables recording to the specified file. The .ahr file contains:
+    /// - PTY output stream (byte-perfect)
+    /// - Snapshot records with vt100 state
+    /// - Timing information
+    ///
+    /// Use this for:
+    /// - Debugging test failures with replay
+    /// - Snapshot boundary verification
+    /// - Cross-source event consistency testing
+    pub fn ahr_output_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ahr_output_file = Some(path.into());
+        self
+    }
+
+    /// Set the task manager socket path for event streaming when using recorder.
+    ///
+    /// Events will be streamed to this socket in addition to being recorded
+    /// in the .ahr file. This enables real-time event processing during tests.
+    pub fn task_manager_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.task_manager_socket = Some(path.into());
         self
     }
 
