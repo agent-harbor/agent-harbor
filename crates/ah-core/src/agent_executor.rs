@@ -359,11 +359,9 @@ impl AgentExecutor {
                 cmd_parts.push(recording_path.to_string_lossy().to_string());
             }
 
-            // Add config file to record command if specified (reuse cloned value)
-            if let Some(ref config_file) = config_file_clone {
-                cmd_parts.push("--config".to_string());
-                cmd_parts.push(config_file.clone());
-            }
+            // NOTE: --config is already included in agent_args (lines above) which
+            // go after the `--` separator. Do NOT add it to cmd_parts — the `record`
+            // subcommand does not accept a --config flag and clap will reject it.
 
             // Add the agent start command as the command to record
             cmd_parts.push("--".to_string());
@@ -822,6 +820,79 @@ mod tests {
         assert!(
             args.windows(2).any(|w| w == ["--model", "gpt-5.2-codex/xhigh"]),
             "expected --model gpt-5.2-codex/xhigh, got args={args:?}"
+        );
+    }
+
+    /// Regression test: when `config_file` is set and `with_recording` is true,
+    /// the `--config` flag must only appear in the inner `agent start` args (after
+    /// `--`), NOT in the outer `record` command. The `record` subcommand does not
+    /// accept `--config` and clap will reject it with "try '--help'".
+    #[cfg(unix)]
+    #[test]
+    fn config_flag_only_in_agent_start_not_record_command() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let ah_path = bin_dir.join("ah");
+        fs::write(&ah_path, "#!/bin/sh\nexit 0\n").expect("write fake ah");
+        let mut perms = fs::metadata(&ah_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ah_path, perms).expect("chmod");
+
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), old_path));
+        struct ResetPath(String);
+        impl Drop for ResetPath {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+        let _reset = ResetPath(old_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: Some("/tmp/my-config.json".to_string()),
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let args = executor
+            .get_agent_command(
+                "sess-123",
+                "acp",
+                "opus",
+                "do stuff",
+                WorkingCopyMode::InPlace,
+                Some(Path::new("/tmp/work")),
+                None,
+                true,  // with_recording
+                false, // persist_recording
+                None,
+                None,
+                false,
+            )
+            .expect("command args");
+
+        // Find the `--` separator that divides record args from agent start args.
+        let separator_pos = args.iter().position(|a| a == "--").expect("should have -- separator");
+
+        let record_args = &args[..separator_pos];
+        let start_args = &args[separator_pos + 1..];
+
+        // --config must NOT appear in record args
+        assert!(
+            !record_args.iter().any(|a| a == "--config"),
+            "record command must not contain --config, got: {record_args:?}"
+        );
+
+        // --config MUST appear in agent start args
+        assert!(
+            start_args
+                .windows(2)
+                .any(|w| w[0] == "--config" && w[1] == "/tmp/my-config.json"),
+            "agent start args should contain --config /tmp/my-config.json, got: {start_args:?}"
         );
     }
 
