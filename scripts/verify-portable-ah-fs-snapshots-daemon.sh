@@ -5,15 +5,17 @@
 # Verify that the portable ah-fs-snapshots-daemon binary works on a standard Linux system.
 #
 # This script runs verification tests in an Ubuntu 24.04 container (without Nix)
-# to ensure the portable binary with bundled libseccomp can run on any x86_64
-# Linux distribution.
+# to ensure the portable binary can run on any x86_64 Linux distribution.
+#
+# The binary is expected to be a fully static musl build with libseccomp
+# statically linked — no bundled shared libraries are required.
 #
 # Usage:
 #   ./scripts/verify-portable-ah-fs-snapshots-daemon.sh [path-to-package-or-directory]
 #
 # Arguments:
 #   path  - Path to the ah-fs-snapshots-daemon-portable package directory containing
-#           bin/ah-fs-snapshots-daemon and lib/.
+#           bin/ah-fs-snapshots-daemon.
 #           Defaults to 'result-ah-fs-snapshots-daemon-portable'.
 #
 # Prerequisites:
@@ -25,9 +27,9 @@
 #   1 - Test failure or setup error
 #
 # Verification tests covered:
-#   - verify_structure: Package has bin/ah-fs-snapshots-daemon and lib/libseccomp.so.2
-#   - verify_no_nix_deps: Binary has no Nix store dependencies (ldd check)
-#   - verify_bundled_lib: libseccomp.so.2 is found via bundled lib/
+#   - verify_structure: Package has bin/ah-fs-snapshots-daemon
+#   - verify_static: Binary is statically linked (no dynamic loader needed)
+#   - verify_no_nix_deps: Binary has no Nix store dependencies
 #   - verify_version: ah-fs-snapshots-daemon --version runs successfully
 #   - verify_help: ah-fs-snapshots-daemon --help runs successfully and shows expected content
 
@@ -71,11 +73,6 @@ if [[ ! -f "${PACKAGE_PATH}/bin/ah-fs-snapshots-daemon" ]]; then
   exit 1
 fi
 
-if [[ ! -f "${PACKAGE_PATH}/lib/libseccomp.so.2" ]]; then
-  error "Bundled library not found: ${PACKAGE_PATH}/lib/libseccomp.so.2"
-  exit 1
-fi
-
 # Get absolute paths
 PACKAGE_ABS="$(cd "${PACKAGE_PATH}" && pwd)"
 
@@ -88,7 +85,6 @@ fi
 info "Verifying portable ah-fs-snapshots-daemon binary"
 info "Package: ${PACKAGE_ABS}"
 info "Binary: ${PACKAGE_ABS}/bin/ah-fs-snapshots-daemon"
-info "Bundled lib: ${PACKAGE_ABS}/lib/libseccomp.so.2"
 echo ""
 
 # Run verification tests in an Ubuntu container
@@ -100,7 +96,6 @@ docker run --rm \
     set -euo pipefail
 
     BINARY="/test/ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
-    LIB_DIR="/test/ah-fs-snapshots-daemon-portable/lib"
 
     echo "[1/5] Verifying package structure..."
     if [[ ! -f "${BINARY}" ]]; then
@@ -111,44 +106,33 @@ docker run --rm \
       echo "ERROR: Binary is not executable" >&2
       exit 1
     fi
-    if [[ ! -f "${LIB_DIR}/libseccomp.so.2" ]]; then
-      echo "ERROR: Bundled libseccomp.so.2 not found" >&2
-      exit 1
-    fi
-    echo "      PASSED: Package structure is correct (bin/ah-fs-snapshots-daemon + lib/libseccomp.so.2)."
+    echo "      PASSED: Package structure is correct (bin/ah-fs-snapshots-daemon)."
     echo ""
 
-    echo "[2/5] Verifying no Nix store dependencies..."
-    # Check that ldd output does not contain /nix/store references
-    # The binary should only depend on system libraries + bundled lib
+    echo "[2/5] Verifying binary is statically linked..."
+    # A fully static musl binary shows "statically linked" or "not a dynamic executable"
+    # in ldd output. It should have no dynamic dependencies at all.
     LDD_OUTPUT=$(ldd "${BINARY}" 2>&1 || true)
 
+    if echo "${LDD_OUTPUT}" | grep -qi "statically linked\|not a dynamic executable"; then
+      echo "      PASSED: Binary is statically linked (no dynamic dependencies)."
+      IS_STATIC=true
+    else
+      echo "      WARNING: Binary appears to be dynamically linked."
+      echo "      Library dependencies:"
+      echo "${LDD_OUTPUT}" | sed "s/^/        /"
+      IS_STATIC=false
+    fi
+    echo ""
+
+    echo "[3/5] Verifying no Nix store dependencies..."
+    # Check that ldd output does not contain /nix/store references
     if echo "${LDD_OUTPUT}" | grep -q "/nix/store"; then
       echo "ERROR: Binary still has Nix store dependencies:" >&2
       echo "${LDD_OUTPUT}" | grep "/nix/store" >&2
       exit 1
     fi
     echo "      PASSED: No Nix store dependencies."
-    echo ""
-
-    echo "[3/5] Verifying bundled libseccomp is found..."
-    # Check that libseccomp.so.2 is resolved from our bundled lib directory
-    # The ldd output should show the relative path resolution
-    if echo "${LDD_OUTPUT}" | grep -q "libseccomp.*not found"; then
-      echo "ERROR: libseccomp.so.2 not found - rpath may be incorrect:" >&2
-      echo "${LDD_OUTPUT}" | grep "libseccomp" >&2
-      exit 1
-    fi
-
-    # Verify libseccomp is being loaded (should appear in ldd output)
-    if ! echo "${LDD_OUTPUT}" | grep -q "libseccomp"; then
-      echo "WARNING: libseccomp.so.2 not detected in ldd output" >&2
-      echo "         This may indicate the binary does not use libseccomp" >&2
-    fi
-
-    echo "      PASSED: Bundled libseccomp is accessible."
-    echo "      Library dependencies:"
-    echo "${LDD_OUTPUT}" | sed "s/^/        /"
     echo ""
 
     echo "[4/5] Testing ah-fs-snapshots-daemon --version..."
@@ -189,12 +173,8 @@ echo ""
 echo "The package is ready for distribution to non-Nix Linux systems."
 echo ""
 echo "Quick start:"
-echo "  # Copy the entire package to target system:"
-echo "  scp -r ${PACKAGE_ABS} user@target:/opt/agent-harbor"
-echo ""
-echo "  # Or copy and add to PATH:"
-echo "  export PATH=\"/opt/agent-harbor/bin:\$PATH\""
-echo "  export LD_LIBRARY_PATH=\"/opt/agent-harbor/lib:\$LD_LIBRARY_PATH\""
+echo "  # Copy the binary to target system:"
+echo "  scp ${PACKAGE_ABS}/bin/ah-fs-snapshots-daemon user@target:/usr/local/bin/ah-fs-snapshots-daemon"
 echo ""
 echo "  # Or run directly:"
 echo "  ${PACKAGE_ABS}/bin/ah-fs-snapshots-daemon --version"

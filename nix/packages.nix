@@ -858,7 +858,11 @@
         };
 
         config = {
-          Cmd = [ "/bin/ah" ];
+          # Use Entrypoint (not Cmd) so that `docker run <image> --version`
+          # appends --version as an argument to /bin/ah rather than replacing
+          # the entire command. With Cmd, Docker would try to execute
+          # "--version" as the command itself, producing "executable not found".
+          Entrypoint = [ "/bin/ah" ];
           ExposedPorts = {
             "3000/tcp" = { };
           };
