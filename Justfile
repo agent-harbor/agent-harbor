@@ -525,6 +525,16 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
     "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
     exit $status
 
+# Run TUI in-process harness tests (fast, parallelizable)
+# Exercises the render→hit-test→click cycle via DashboardTestHarness
+test-tui-harness *args: build-rust-test-binaries
+    cargo nextest run --test event_loop_harness_tests -p ah-tui {{args}}
+
+# Run TUI PTY-level integration tests (slow, spawns real processes)
+# Requires `just build-mock-tui-dashboard` to be run first.
+test-tui-integration *args: build-mock-tui-dashboard build-rust-test-binaries
+    cargo nextest run --test dashboard_integration_tests -p ah-tui -- --ignored {{args}}
+
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; \

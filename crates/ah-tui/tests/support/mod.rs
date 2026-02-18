@@ -3,6 +3,7 @@
 
 pub mod buffer_invariants;
 pub mod dashboard_render;
+pub mod event_loop_harness;
 pub mod proptest_strategies;
 
 use ah_tui::settings::Settings;
