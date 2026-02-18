@@ -2172,11 +2172,12 @@ impl ViewModel {
                                 // Update metadata to reflect failure
                                 task_card.metadata.state = TaskState::Failed;
                                 // Add failure message to recent output so it stays visible after completion
-                                task_card.recent_output.push(format!("Launch failed: {}", error));
+                                task_card
+                                    .recent_output
+                                    .push_back(format!("Launch failed: {}", error));
                                 let max_rows = settings_for_events.activity_rows();
-                                if task_card.recent_output.len() > max_rows {
-                                    let excess = task_card.recent_output.len() - max_rows;
-                                    task_card.recent_output.drain(0..excess);
+                                while task_card.recent_output.len() > max_rows {
+                                    task_card.recent_output.pop_front();
                                 }
                                 task_card.needs_redraw = true;
                             }
@@ -11061,7 +11062,7 @@ fn create_task_card_from_execution(
         .take(settings.activity_rows())
         .rev()
         .cloned()
-        .collect::<Vec<_>>();
+        .collect::<std::collections::VecDeque<_>>();
 
     let metadata = TaskMetadataViewModel {
         repository: task.repository.clone(),
@@ -12387,6 +12388,9 @@ impl ViewModel {
             info,
             height: 10,
             card_type,
+            recent_output: std::collections::VecDeque::new(),
+            arena: None,
+            launch_command: None,
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
             show_logs: false,

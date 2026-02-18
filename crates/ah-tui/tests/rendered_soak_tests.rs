@@ -1544,7 +1544,7 @@ proptest! {
                     activity_entries: vec![],
                     pause_delete_buttons: String::new(),
                 },
-                recent_output: vec![],
+                recent_output: std::collections::VecDeque::new(),
                 arena_originated: false,
                 battle_complete: false,
                 arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(

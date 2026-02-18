@@ -1457,15 +1457,11 @@ fn render_arena_side(
                     false,
                 )
             } else {
-                // State-aware borders: highlight completed/failed sides before
-                // a winner is picked so the user can see which side finished.
-                let state_border = match side.state {
-                    TaskState::Completed | TaskState::Merged => theme.success,
-                    TaskState::Failed | TaskState::Cancelled => theme.error,
-                    _ => theme.border,
-                };
+                // Use neutral borders for all running sides until a winner is
+                // picked.  Colored borders before the decision are distracting
+                // and visually suggest a verdict that hasn't happened yet.
                 (
-                    state_border,
+                    theme.border,
                     "Keep",
                     Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
                     true,
@@ -1640,24 +1636,21 @@ fn render_arena_side(
             // Window into the output buffer respecting scroll_offset.
             // scroll_offset=0 means auto-follow at the tail (most recent lines).
             // Positive scroll_offset means the user scrolled back.
-            let total = side.recent_output.len();
-            let end = total.saturating_sub(side.scroll_offset);
-            let start = end.saturating_sub(max_output_lines);
-            let output_lines: Vec<&str> =
-                side.recent_output[start..end].iter().map(|s| s.as_str()).collect();
-
-            // Show a scroll-back indicator when not viewing the tail.
             let is_scrolled = side.scroll_offset > 0;
+
+            // Reserve one line for the scroll indicator BEFORE calculating the
+            // data window. Without this, the visible content shifts by one line
+            // when the indicator appears/disappears, causing visual jitter.
             let indicator_line_count = if is_scrolled { 1_usize } else { 0 };
             let data_lines = max_output_lines.saturating_sub(indicator_line_count);
 
-            // Render visible data lines (from the end of the window).
-            let visible = if output_lines.len() > data_lines {
-                &output_lines[output_lines.len() - data_lines..]
-            } else {
-                &output_lines[..]
-            };
-            for (idx, line) in visible.iter().enumerate() {
+            let total = side.recent_output.len();
+            let end = total.saturating_sub(side.scroll_offset);
+            let start = end.saturating_sub(data_lines);
+
+            // Render visible data lines from the buffer window.
+            // VecDeque is not contiguous, so iterate via `.iter().skip().take()`.
+            for (idx, line) in side.recent_output.iter().skip(start).take(end - start).enumerate() {
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(line, inner.width as usize))
                         .style(Style::default().fg(theme.muted)),

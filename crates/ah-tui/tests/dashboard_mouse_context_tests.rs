@@ -56,7 +56,7 @@ fn make_running_task_vm(task_id: &str) -> TaskExecutionViewModel {
             activity_entries: Vec::new(),
             pause_delete_buttons: "Pause | Delete".to_string(),
         },
-        recent_output: Vec::new(),
+        recent_output: std::collections::VecDeque::new(),
         arena_originated: false,
         battle_complete: false,
         arena: None,
