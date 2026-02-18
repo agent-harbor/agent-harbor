@@ -1,0 +1,194 @@
+# Versioning Strategy
+
+This document defines the versioning strategy for Agent Harbor, including semantic
+versioning rules, version locations, tooling, and release workflow.
+
+## Overview
+
+Agent Harbor follows [Semantic Versioning 2.0.0](https://semver.org/) (SemVer) for all
+releases. Version numbers take the form `MAJOR.MINOR.PATCH` where:
+
+- **MAJOR**: Incompatible API changes, breaking changes to CLI, configuration, or behavior
+- **MINOR**: New features added in a backward-compatible manner
+- **PATCH**: Backward-compatible bug fixes, security patches, documentation updates
+
+Pre-release versions append a suffix: `1.0.0-alpha1`, `1.0.0-beta1`, `1.0.0-rc1`.
+
+## Version Locations
+
+The version is maintained in multiple locations that must be kept in sync:
+
+### Primary Source of Truth
+
+| File         | Field                 | Format  | Notes                  |
+| ------------ | --------------------- | ------- | ---------------------- |
+| `Cargo.toml` | `[workspace.package]` | `X.Y.Z` | Rust workspace version |
+
+### Synchronized Locations
+
+| File                                      | Field                        | Format    |
+| ----------------------------------------- | ---------------------------- | --------- |
+| `electron-app/package.json`               | `version`                    | `X.Y.Z`   |
+| `apps/agent-harbor.com/package.json`      | `version`                    | `X.Y.Z`   |
+| `apps/docs.agent-harbor.com/package.json` | `version`                    | `X.Y.Z`   |
+| `webui/app/package.json`                  | `version`                    | `X.Y.Z`   |
+| `webui/mock-server/package.json`          | `version`                    | `X.Y.Z`   |
+| `webui/shared/package.json`               | `version`                    | `X.Y.Z`   |
+| `webui/e2e-tests/package.json`            | `version`                    | `X.Y.Z`   |
+| `js-libs/sse-client/package.json`         | `version`                    | `X.Y.Z`   |
+| `js-libs/status-file/package.json`        | `version`                    | `X.Y.Z`   |
+| `js-libs/rest-client/package.json`        | `version`                    | `X.Y.Z`   |
+| `packages/loop-driver/package.json`       | `version`                    | `X.Y.Z`   |
+| `apps/macos/.../Info.plist`               | `CFBundleShortVersionString` | `X.Y`     |
+| `apps/macos/.../Info.plist`               | `CFBundleVersion`            | Build num |
+| `adapters/macos/.../Info.plist`           | `CFBundleShortVersionString` | `X.Y`     |
+| `adapters/macos/.../Info.plist`           | `CFBundleVersion`            | Build num |
+
+### Derived Versions
+
+These are computed at build time and don't need manual updates:
+
+- **Git tags**: `vX.Y.Z` format, created via `just create-version-tag`
+- **Package versions**: Derived from git tags via `git describe --tags`
+- **Docker image tags**: Same as git tag version
+
+## Version Bump Commands
+
+Use the following `just` commands to bump versions:
+
+```bash
+# Bump patch version (0.1.0 -> 0.1.1)
+# Use for: bug fixes, security patches, documentation
+just bump-patch
+
+# Bump minor version (0.1.0 -> 0.2.0)
+# Use for: new features, non-breaking enhancements
+just bump-minor
+
+# Bump major version (0.1.0 -> 1.0.0)
+# Use for: breaking changes, major redesigns
+just bump-major
+
+# Create and push a version tag to trigger release
+just create-version-tag
+```
+
+## Version Bump Workflow
+
+1. **Determine version type** based on changes since last release:
+   - Breaking changes → `bump-major`
+   - New features → `bump-minor`
+   - Bug fixes only → `bump-patch`
+
+2. **Run the appropriate bump command**:
+
+   ```bash
+   just bump-minor  # or bump-major, bump-patch
+   ```
+
+3. **Review the changes**:
+
+   ```bash
+   git diff
+   git status
+   ```
+
+4. **Commit the version bump**:
+
+   ```bash
+   git add -A
+   git commit -m "chore(release): Bump version to X.Y.Z"
+   ```
+
+5. **Create and push the tag** (triggers release workflow):
+   ```bash
+   just create-version-tag
+   ```
+
+## Release Notes Generation
+
+Release notes are generated automatically by inspecting the git commit history since
+the last release tag. The release workflow uses an AI agent to:
+
+1. Fetch commits since the previous version tag
+2. Categorize changes (features, fixes, breaking changes, etc.)
+3. Generate human-readable release notes
+4. Include contributor acknowledgments
+
+### Commit Message Guidelines
+
+To ensure accurate release notes, follow the [Conventional Commits](https://www.conventionalcommits.org/)
+specification:
+
+```
+<type>(<scope>): <description>
+
+[optional body]
+
+[optional footer(s)]
+```
+
+Types that appear in release notes:
+
+- `feat`: New features (appears under "Features")
+- `fix`: Bug fixes (appears under "Bug Fixes")
+- `perf`: Performance improvements (appears under "Performance")
+- `docs`: Documentation changes (appears under "Documentation")
+- `BREAKING CHANGE`: Breaking changes (appears prominently at top)
+
+### Breaking Changes
+
+Breaking changes MUST be documented in the commit message using one of:
+
+```bash
+# Footer notation
+git commit -m "feat(cli): Change config format
+
+BREAKING CHANGE: Configuration file format changed from YAML to TOML"
+
+# Or with exclamation mark
+git commit -m "feat(cli)!: Change config format"
+```
+
+## Pre-Release Versions
+
+For pre-release testing, use suffixed versions:
+
+| Suffix    | Purpose                        | Example        |
+| --------- | ------------------------------ | -------------- |
+| `-alpha1` | Early testing, unstable        | `1.0.0-alpha1` |
+| `-beta1`  | Feature complete, testing      | `1.0.0-beta1`  |
+| `-rc1`    | Release candidate, final tests | `1.0.0-rc1`    |
+
+Create pre-release tags manually:
+
+```bash
+git tag -a v1.0.0-rc1 -m "Release candidate 1 for v1.0.0"
+git push origin v1.0.0-rc1
+```
+
+Pre-release versions are marked as "Pre-release" in GitHub Releases and are not
+promoted to the stable package repositories.
+
+## macOS Version Numbering
+
+macOS apps require two version fields:
+
+- **CFBundleShortVersionString**: Marketing version shown to users (`X.Y`)
+- **CFBundleVersion**: Build number, must increase with each submission
+
+The build number is managed separately and increments with each release:
+
+| Release | ShortVersion | BuildVersion |
+| ------- | ------------ | ------------ |
+| v0.1.0  | 0.1          | 1            |
+| v0.1.1  | 0.1          | 2            |
+| v0.2.0  | 0.2          | 3            |
+| v1.0.0  | 1.0          | 4            |
+
+## References
+
+- [Semantic Versioning 2.0.0](https://semver.org/)
+- [Conventional Commits](https://www.conventionalcommits.org/)
+- [Apple Version Numbering](https://developer.apple.com/library/archive/technotes/tn2420/_index.html)
+- [Release Checklist](../../docs/Release-Checklist.md)

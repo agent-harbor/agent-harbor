@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Bump the Agent Harbor version across all version locations.
+#
+# This script updates:
+#   - Cargo.toml (workspace.package.version)
+#   - All project package.json files
+#   - macOS Info.plist files (CFBundleShortVersionString and CFBundleVersion)
+#
+# Usage:
+#   ./scripts/bump-version.sh <major|minor|patch>
+#   ./scripts/bump-version.sh --set X.Y.Z
+#
+# Examples:
+#   ./scripts/bump-version.sh patch    # 0.1.0 -> 0.1.1
+#   ./scripts/bump-version.sh minor    # 0.1.0 -> 0.2.0
+#   ./scripts/bump-version.sh major    # 0.1.0 -> 1.0.0
+#   ./scripts/bump-version.sh --set 2.0.0
+
+set -euo pipefail
+
+# Script directory for relative paths
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Color output helpers
+if [[ -t 1 ]] && [[ -z "${NO_COLOR:-}" ]]; then
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[0;33m'
+  BLUE='\033[0;34m'
+  NC='\033[0m'
+else
+  RED=''
+  GREEN=''
+  YELLOW=''
+  BLUE=''
+  NC=''
+fi
+
+info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+success() { echo -e "${GREEN}[OK]${NC} $*"; }
+warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+error() { echo -e "${RED}[ERROR]${NC} $*" >&2; }
+
+# Package.json files to update (relative to project root)
+# Excludes: vendor/, node_modules/, .yarn/sdks/
+PACKAGE_JSON_FILES=(
+  "electron-app/package.json"
+  "apps/agent-harbor.com/package.json"
+  "apps/docs.agent-harbor.com/package.json"
+  "webui/app/package.json"
+  "webui/mock-server/package.json"
+  "webui/shared/package.json"
+  "webui/e2e-tests/package.json"
+  "js-libs/sse-client/package.json"
+  "js-libs/status-file/package.json"
+  "js-libs/rest-client/package.json"
+  "packages/loop-driver/package.json"
+)
+
+# Info.plist files to update (relative to project root)
+INFO_PLIST_FILES=(
+  "apps/macos/AgentHarbor/AgentHarbor/Info.plist"
+  "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/Info.plist"
+)
+
+usage() {
+  cat <<EOF
+Usage: $0 <command>
+
+Commands:
+  major       Bump major version (X.0.0)
+  minor       Bump minor version (0.X.0)
+  patch       Bump patch version (0.0.X)
+  --set X.Y.Z Set version to specific value
+  --show      Show current version
+
+Examples:
+  $0 patch           # 0.1.0 -> 0.1.1
+  $0 minor           # 0.1.0 -> 0.2.0
+  $0 major           # 0.1.0 -> 1.0.0
+  $0 --set 2.0.0     # Set to 2.0.0
+  $0 --show          # Display current version
+EOF
+}
+
+# Get current version from Cargo.toml
+get_current_version() {
+  grep -A5 '^\[workspace\.package\]' "${PROJECT_ROOT}/Cargo.toml" |
+    grep '^version' |
+    head -1 |
+    sed 's/.*"\([^"]*\)".*/\1/'
+}
+
+# Parse version into components
+parse_version() {
+  local version="$1"
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    error "Invalid version format: $version (expected X.Y.Z)"
+    exit 1
+  fi
+  echo "$version"
+}
+
+# Bump version based on type
+bump_version() {
+  local current="$1"
+  local bump_type="$2"
+
+  local major minor patch
+  IFS='.' read -r major minor patch <<<"$current"
+
+  case "$bump_type" in
+  major)
+    major=$((major + 1))
+    minor=0
+    patch=0
+    ;;
+  minor)
+    minor=$((minor + 1))
+    patch=0
+    ;;
+  patch)
+    patch=$((patch + 1))
+    ;;
+  *)
+    error "Unknown bump type: $bump_type"
+    exit 1
+    ;;
+  esac
+
+  echo "${major}.${minor}.${patch}"
+}
+
+# Update Cargo.toml workspace version
+update_cargo_toml() {
+  local new_version="$1"
+  local cargo_file="${PROJECT_ROOT}/Cargo.toml"
+
+  info "Updating Cargo.toml..."
+
+  # Use sed to update the version in [workspace.package] section
+  # Match the version line that comes after [workspace.package]
+  if [[ "$(uname)" == "Darwin" ]]; then
+    # macOS sed requires different syntax
+    sed -i '' "/^\[workspace\.package\]/,/^\[/ s/^version = \"[^\"]*\"/version = \"${new_version}\"/" "$cargo_file"
+  else
+    sed -i "/^\[workspace\.package\]/,/^\[/ s/^version = \"[^\"]*\"/version = \"${new_version}\"/" "$cargo_file"
+  fi
+
+  success "  Updated Cargo.toml to ${new_version}"
+}
+
+# Update a package.json file
+update_package_json() {
+  local file="$1"
+  local new_version="$2"
+  local full_path="${PROJECT_ROOT}/${file}"
+
+  if [[ ! -f "$full_path" ]]; then
+    warn "  Skipping missing file: $file"
+    return
+  fi
+
+  # Use jq if available, otherwise use sed
+  if command -v jq >/dev/null 2>&1; then
+    local tmp_file
+    tmp_file=$(mktemp)
+    jq ".version = \"${new_version}\"" "$full_path" >"$tmp_file"
+    mv "$tmp_file" "$full_path"
+  else
+    if [[ "$(uname)" == "Darwin" ]]; then
+      sed -i '' "s/\"version\": \"[^\"]*\"/\"version\": \"${new_version}\"/" "$full_path"
+    else
+      sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"${new_version}\"/" "$full_path"
+    fi
+  fi
+
+  success "  Updated $file"
+}
+
+# Update Info.plist file
+update_info_plist() {
+  local file="$1"
+  local new_version="$2"
+  local full_path="${PROJECT_ROOT}/${file}"
+
+  if [[ ! -f "$full_path" ]]; then
+    warn "  Skipping missing file: $file"
+    return
+  fi
+
+  # Extract major.minor for CFBundleShortVersionString
+  local short_version
+  short_version=$(echo "$new_version" | cut -d. -f1,2)
+
+  # Get current build number and increment it
+  local current_build
+  current_build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$full_path" 2>/dev/null || echo "0")
+  local new_build=$((current_build + 1))
+
+  # Update using PlistBuddy (macOS) or sed (Linux)
+  if command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${short_version}" "$full_path"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${new_build}" "$full_path"
+  else
+    # Linux: use sed to update the plist
+    if [[ "$(uname)" == "Darwin" ]]; then
+      sed -i '' "/<key>CFBundleShortVersionString<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${short_version}<\/string>/; }" "$full_path"
+      sed -i '' "/<key>CFBundleVersion<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${new_build}<\/string>/; }" "$full_path"
+    else
+      sed -i "/<key>CFBundleShortVersionString<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${short_version}<\/string>/; }" "$full_path"
+      sed -i "/<key>CFBundleVersion<\/key>/{ n; s/<string>[^<]*<\/string>/<string>${new_build}<\/string>/; }" "$full_path"
+    fi
+  fi
+
+  success "  Updated $file (${short_version}, build ${new_build})"
+}
+
+# Main logic
+main() {
+  if [[ $# -lt 1 ]]; then
+    usage
+    exit 1
+  fi
+
+  cd "$PROJECT_ROOT"
+
+  local command="$1"
+  local new_version=""
+
+  case "$command" in
+  --show | -s)
+    get_current_version
+    exit 0
+    ;;
+  --set)
+    if [[ $# -lt 2 ]]; then
+      error "Missing version argument for --set"
+      usage
+      exit 1
+    fi
+    new_version=$(parse_version "$2")
+    ;;
+  major | minor | patch)
+    local current_version
+    current_version=$(get_current_version)
+    new_version=$(bump_version "$current_version" "$command")
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    error "Unknown command: $command"
+    usage
+    exit 1
+    ;;
+  esac
+
+  local current_version
+  current_version=$(get_current_version)
+
+  echo ""
+  info "Version bump: ${current_version} -> ${new_version}"
+  echo ""
+
+  # Update Cargo.toml
+  update_cargo_toml "$new_version"
+
+  # Update package.json files
+  info "Updating package.json files..."
+  for pkg_file in "${PACKAGE_JSON_FILES[@]}"; do
+    update_package_json "$pkg_file" "$new_version"
+  done
+
+  # Update Info.plist files
+  info "Updating Info.plist files..."
+  for plist_file in "${INFO_PLIST_FILES[@]}"; do
+    update_info_plist "$plist_file" "$new_version"
+  done
+
+  echo ""
+  success "Version bumped to ${new_version}"
+  echo ""
+  info "Next steps:"
+  echo "  1. Review changes: git diff"
+  echo "  2. Commit: git add -A && git commit -m \"chore(release): Bump version to ${new_version}\""
+  echo "  3. Create tag: just create-version-tag"
+}
+
+main "$@"

@@ -4118,3 +4118,65 @@ verify-electron-macos path="":
         echo "Looking for package in electron-app/release/..."; \
         find electron-app/release -name "*.dmg" -o -name "*.pkg" | head -1 | xargs -I{} ./scripts/verify-macos-signing.sh {}; \
     fi
+
+# =============================================================================
+# Version Management
+# =============================================================================
+#
+# Commands for managing the Agent Harbor version across all components.
+# See specs/Public/Versioning-Strategy.md for the full versioning strategy.
+#
+# Version is maintained in:
+#   - Cargo.toml (workspace.package.version) - primary source of truth
+#   - package.json files (electron-app, webui, js-libs, etc.)
+#   - Info.plist files (macOS app and extensions)
+#
+# Workflow:
+#   1. Bump version: just bump-patch  (or bump-minor, bump-major)
+#   2. Review:       git diff
+#   3. Commit:       git add -A && git commit -m "chore(release): Bump version to X.Y.Z"
+#   4. Tag:          just create-version-tag
+#   5. Push:         git push && git push --tags
+
+# Show current version
+show-version:
+    @./scripts/bump-version.sh --show
+
+# Bump patch version (0.1.0 -> 0.1.1)
+# Use for: bug fixes, security patches, documentation updates
+bump-patch:
+    ./scripts/bump-version.sh patch
+
+# Bump minor version (0.1.0 -> 0.2.0)
+# Use for: new features, backward-compatible enhancements
+bump-minor:
+    ./scripts/bump-version.sh minor
+
+# Bump major version (0.1.0 -> 1.0.0)
+# Use for: breaking changes, major API redesigns
+bump-major:
+    ./scripts/bump-version.sh major
+
+# Set version to a specific value
+# Usage: just set-version 2.0.0
+set-version version:
+    ./scripts/bump-version.sh --set "{{version}}"
+
+# Create a git tag for the current version and push it
+# This triggers the release workflow in CI
+create-version-tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version=$(./scripts/bump-version.sh --show)
+    tag="v${version}"
+    echo "Creating tag: ${tag}"
+    if git rev-parse "${tag}" >/dev/null 2>&1; then
+        echo "Error: Tag ${tag} already exists"
+        exit 1
+    fi
+    git tag -a "${tag}" -m "Release ${tag}"
+    echo ""
+    echo "Tag created: ${tag}"
+    echo ""
+    echo "To trigger release workflow, push the tag:"
+    echo "  git push origin ${tag}"
