@@ -4343,6 +4343,13 @@ pub struct ViewModel {
     pub selected_card: usize,
     pub last_textarea_area: Option<ratatui::layout::Rect>, // Last rendered textarea area for caret positioning
     pub last_rendered_task_card_areas: Vec<ratatui::layout::Rect>, // Last rendered task card bounds for pointer-aware routing/tests
+    /// Arena output pane areas from last render, for mouse scroll hit testing.
+    /// Each entry: (task_card_index, side, pane_rect).
+    pub last_arena_output_areas: Vec<(
+        usize,
+        crate::view_model::task_execution::ArenaSide,
+        ratatui::layout::Rect,
+    )>,
     dashboard_mouse_handoff_suspended: bool, // Temporary draft-action suspension after handing control to tmux task panes
 
     pub needs_redraw: bool,     // Flag to indicate when UI needs to be redrawn
@@ -4661,6 +4668,7 @@ impl ViewModel {
             selected_card: 0,
             last_textarea_area: None,
             last_rendered_task_card_areas: Vec::new(),
+            last_arena_output_areas: Vec::new(),
             dashboard_mouse_handoff_suspended: false,
             active_modal: active_modal.clone(),
             repository_selector: None,
@@ -8583,6 +8591,29 @@ impl ViewModel {
             }
             return false;
         }
+
+        // Route scroll events to arena output panes when the cursor is over one.
+        // This allows scrolling through dead agent output in non-interactive arena mode.
+        for &(task_idx, side, rect) in &self.last_arena_output_areas {
+            if column >= rect.x
+                && column < rect.x.saturating_add(rect.width)
+                && row >= rect.y
+                && row < rect.y.saturating_add(rect.height)
+            {
+                let lines: isize = match direction {
+                    NavigationDirection::Previous => 3, // scroll up = back in history
+                    NavigationDirection::Next => -3,    // scroll down = towards tail
+                };
+                if let Some(task_card) = self.task_cards.get(task_idx) {
+                    if let Ok(mut card) = task_card.lock() {
+                        card.scroll_arena_output(side, lines);
+                    }
+                }
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+
         if !self.task_cards.is_empty() {
             let before = self.scroll_offset;
             let max = self.task_list_max_row_offset;

@@ -45,7 +45,7 @@ use crate::view::header::render_agent_harbor_ascii_logo;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
 use crate::view_model::task_execution::{
-    ArenaOutcome, format_elapsed, format_time_breakdown, format_tokens,
+    ArenaOutcome, ArenaSide, format_elapsed, format_time_breakdown, format_tokens,
 };
 use crate::view_model::{DashboardFocusState, TaskCardType};
 use crate::view_model::{
@@ -153,6 +153,7 @@ pub fn render(
     // Clear derived per-frame layout state.
     view_model.last_textarea_area = None;
     view_model.last_rendered_task_card_areas.clear();
+    view_model.last_arena_output_areas.clear();
     cache.clear_focused_textarea_rect();
 
     // NOTE: sync_cursor_style is intentionally NOT called here. It writes
@@ -699,6 +700,15 @@ fn render_tasks_grid(
         if let Some(keep_right) = hit_zones.arena_keep_right {
             hit_registry.register(keep_right, MouseAction::ArenaKeepRight(task_idx));
         }
+
+        // Record arena output areas for mouse-scroll hit testing so the
+        // ViewModel can route scroll events to the correct arena pane.
+        if let Some(out_left) = hit_zones.arena_output_left {
+            view_model.last_arena_output_areas.push((task_idx, ArenaSide::Left, out_left));
+        }
+        if let Some(out_right) = hit_zones.arena_output_right {
+            view_model.last_arena_output_areas.push((task_idx, ArenaSide::Right, out_right));
+        }
     }
 }
 
@@ -750,6 +760,8 @@ struct TaskCardHitZones {
     stop_rect: Option<Rect>,
     arena_keep_left: Option<Rect>,
     arena_keep_right: Option<Rect>,
+    arena_output_left: Option<Rect>,
+    arena_output_right: Option<Rect>,
 }
 
 fn render_compact_task_card(
@@ -1218,10 +1230,11 @@ fn render_compact_task_card(
                 width: inner.width,
                 height: inner.height.saturating_sub(2),
             };
-            let (keep_left, keep_right) =
-                render_arena_task_contents(frame, arena_area, arena, theme, card_bg);
-            hit_zones.arena_keep_left = keep_left;
-            hit_zones.arena_keep_right = keep_right;
+            let arena_zones = render_arena_task_contents(frame, arena_area, arena, theme, card_bg);
+            hit_zones.arena_keep_left = arena_zones.keep_left;
+            hit_zones.arena_keep_right = arena_zones.keep_right;
+            hit_zones.arena_output_left = arena_zones.output_left;
+            hit_zones.arena_output_right = arena_zones.output_right;
         }
     } else if inner.height >= 3 {
         // Row 2+: default shows metrics summary; toggle to activity logs via show_logs.
@@ -1355,15 +1368,25 @@ fn render_compact_task_card(
     (hit_zones, state)
 }
 
+/// Hit zones returned by arena task rendering — keep buttons for winner
+/// selection and output areas for mouse-scroll routing.
+#[derive(Debug, Default, Clone, Copy)]
+struct ArenaContentHitZones {
+    keep_left: Option<Rect>,
+    keep_right: Option<Rect>,
+    output_left: Option<Rect>,
+    output_right: Option<Rect>,
+}
+
 fn render_arena_task_contents(
     frame: &mut Frame<'_>,
     area: Rect,
     arena: &crate::view_model::task_execution::ArenaTaskViewModel,
     theme: &Theme,
     background: Color,
-) -> (Option<Rect>, Option<Rect>) {
+) -> ArenaContentHitZones {
     if area.width == 0 || area.height == 0 {
-        return (None, None);
+        return ArenaContentHitZones::default();
     }
 
     // Split into two side-by-side panes with a 1-column gap when possible.
@@ -1400,12 +1423,20 @@ fn render_arena_task_contents(
         frame.render_widget(gap_bg, chunks[1]);
     }
 
-    let keep_left = render_arena_side(frame, left_area, &arena.left, arena, theme, background);
-    let keep_right = render_arena_side(frame, right_area, &arena.right, arena, theme, background);
+    let (keep_left, output_left) =
+        render_arena_side(frame, left_area, &arena.left, arena, theme, background);
+    let (keep_right, output_right) =
+        render_arena_side(frame, right_area, &arena.right, arena, theme, background);
 
-    (keep_left, keep_right)
+    ArenaContentHitZones {
+        keep_left,
+        keep_right,
+        output_left,
+        output_right,
+    }
 }
 
+/// Render one side of an arena card. Returns (keep_button_rect, output_area_rect).
 fn render_arena_side(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -1413,9 +1444,9 @@ fn render_arena_side(
     arena: &crate::view_model::task_execution::ArenaTaskViewModel,
     theme: &Theme,
     background: Color,
-) -> Option<Rect> {
+) -> (Option<Rect>, Option<Rect>) {
     if area.width == 0 || area.height == 0 {
-        return None;
+        return (None, None);
     }
 
     let (border_color, label, label_style, is_keep_action) = match side.outcome {
@@ -1464,7 +1495,7 @@ fn render_arena_side(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
-        return None;
+        return (None, None);
     }
 
     // Header row: agent name (left) + Keep/Winner/Loser label (right).
@@ -1585,10 +1616,20 @@ fn render_arena_side(
     // Render recent output lines below the metrics/separator row so the user
     // can see agent responses in the arena panes (especially non-interactive mode).
     let output_rows_needed = if has_separator { 4 } else { 3 };
+    let mut output_area_rect = None;
     if inner.height >= output_rows_needed {
         let output_start_y = inner.y.saturating_add(if has_separator { 3 } else { 2 });
         let max_output_lines =
             (inner.height.saturating_sub(if has_separator { 3 } else { 2 })) as usize;
+
+        // Record the output area rectangle for mouse-scroll hit testing.
+        let out_rect = Rect {
+            x: inner.x,
+            y: output_start_y,
+            width: inner.width,
+            height: max_output_lines as u16,
+        };
+        output_area_rect = Some(out_rect);
 
         if side.recent_output.is_empty() {
             // Show a placeholder when no output has arrived yet.
@@ -1610,18 +1651,27 @@ fn render_arena_side(
                 );
             }
         } else {
-            // Take the most recent lines, preserving chronological order.
-            let output_lines: Vec<&str> = side
-                .recent_output
-                .iter()
-                .rev()
-                .take(max_output_lines)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|s| s.as_str())
-                .collect();
-            for (idx, line) in output_lines.into_iter().enumerate() {
+            // Window into the output buffer respecting scroll_offset.
+            // scroll_offset=0 means auto-follow at the tail (most recent lines).
+            // Positive scroll_offset means the user scrolled back.
+            let total = side.recent_output.len();
+            let end = total.saturating_sub(side.scroll_offset);
+            let start = end.saturating_sub(max_output_lines);
+            let output_lines: Vec<&str> =
+                side.recent_output[start..end].iter().map(|s| s.as_str()).collect();
+
+            // Show a scroll-back indicator when not viewing the tail.
+            let is_scrolled = side.scroll_offset > 0;
+            let indicator_line_count = if is_scrolled { 1_usize } else { 0 };
+            let data_lines = max_output_lines.saturating_sub(indicator_line_count);
+
+            // Render visible data lines (from the end of the window).
+            let visible = if output_lines.len() > data_lines {
+                &output_lines[output_lines.len() - data_lines..]
+            } else {
+                &output_lines[..]
+            };
+            for (idx, line) in visible.iter().enumerate() {
                 frame.render_widget(
                     Paragraph::new(truncate_to_width(line, inner.width as usize))
                         .style(Style::default().fg(theme.muted)),
@@ -1633,10 +1683,26 @@ fn render_arena_side(
                     },
                 );
             }
+
+            // Render scroll-back indicator on the last line when scrolled.
+            if is_scrolled && max_output_lines > 0 {
+                let indicator = format!("↑ {} lines above ↑", side.scroll_offset);
+                let indicator_y = output_start_y + (max_output_lines as u16).saturating_sub(1);
+                frame.render_widget(
+                    Paragraph::new(truncate_to_width(&indicator, inner.width as usize))
+                        .style(Style::default().fg(theme.muted).add_modifier(Modifier::DIM)),
+                    Rect {
+                        x: inner.x,
+                        y: indicator_y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
+            }
         }
     }
 
-    keep_rect
+    (keep_rect, output_area_rect)
 }
 
 // Helper function to find the textarea area for a given card (needed for cursor positioning).
