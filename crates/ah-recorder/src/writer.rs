@@ -90,6 +90,20 @@ pub struct AhrWriter {
 impl AhrWriter {
     /// Create a new writer with the given file path and config
     pub fn create<P: AsRef<Path>>(path: P, config: WriterConfig) -> Result<Self> {
+        // Ensure parent directories exist — the recording path includes
+        // date-based subdirectories (e.g. recordings/2026/02/) that may
+        // not exist yet on first use.
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "Failed to create parent directory for .ahr file: {}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+
         let file = File::create(path.as_ref()).context("Failed to create .ahr file")?;
 
         debug!(
@@ -367,6 +381,44 @@ mod tests {
         writer.append_record(Record::Data(RecData::new(ts + 1000, 5, b" world".to_vec())))?;
         assert_eq!(writer.global_byte_off(), 11);
 
+        writer.finalize()?;
+
+        Ok(())
+    }
+
+    /// Regression test: AhrWriter::create must auto-create parent directories.
+    /// Without this, agents fail to start with:
+    ///   "Failed to create .ahr file: No such file or directory (os error 2)"
+    /// because the date-based recording path (e.g. recordings/2026/02/) does
+    /// not exist on first use.
+    #[test]
+    fn test_writer_creates_parent_directories() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        // Nested path that doesn't exist yet — mirrors the real
+        // recordings/YYYY/MM/{session_id}.ahr structure.
+        let nested_path = temp_dir
+            .path()
+            .join("recordings")
+            .join("2026")
+            .join("02")
+            .join("test-session.ahr");
+
+        assert!(
+            !nested_path.parent().unwrap().exists(),
+            "Parent dir should not exist before create()"
+        );
+
+        let config = WriterConfig::default();
+        let mut writer = AhrWriter::create(&nested_path, config)?;
+
+        assert!(
+            nested_path.exists(),
+            ".ahr file should exist after create()"
+        );
+
+        // Verify the writer is functional.
+        let ts = now_ns();
+        writer.append_record(Record::Data(RecData::new(ts, 0, b"hello".to_vec())))?;
         writer.finalize()?;
 
         Ok(())
