@@ -14,6 +14,51 @@ releases. Version numbers take the form `MAJOR.MINOR.PATCH` where:
 
 Pre-release versions append a suffix: `1.0.0-alpha1`, `1.0.0-beta1`, `1.0.0-rc1`.
 
+## Development vs Release Builds
+
+The CLI distinguishes between release builds and development builds at runtime. This
+enables identification of builds in logs, telemetry, and support requests.
+
+### Version String Formats
+
+| Build Type  | Format                                 | Example                                       |
+| ----------- | -------------------------------------- | --------------------------------------------- |
+| Release     | `X.Y.Z (profile, date)`                | `0.1.0 (release, 2026-02-18)`                 |
+| Development | `X.Y.Z-dev+SHA.branch (profile, date)` | `0.1.0-dev+a1b2c3d.main (debug, 2026-02-18)`  |
+| Dirty       | `X.Y.Z-dev+SHA.dirty (profile, date)`  | `0.1.0-dev+a1b2c3d.dirty (debug, 2026-02-18)` |
+
+### Build Identification
+
+A **release build** is identified when:
+
+- The git working tree is clean (no uncommitted changes)
+- `git describe --tags` returns exactly `vX.Y.Z` (no commits after tag)
+
+A **development build** is any build that doesn't meet release criteria:
+
+- Commits exist after the last version tag
+- Working tree has uncommitted changes ("dirty" build)
+- Built from a non-release branch
+
+### Build Metadata
+
+The following metadata is embedded at compile time via `build.rs`:
+
+| Variable          | Description                                  | Example             |
+| ----------------- | -------------------------------------------- | ------------------- |
+| `GIT_SHA`         | Short commit hash                            | `a1b2c3d`           |
+| `GIT_BRANCH`      | Current branch name                          | `main`              |
+| `GIT_DIRTY`       | Whether working tree has uncommitted changes | `true`/`false`      |
+| `GIT_DESCRIBE`    | Git describe output (includes tag info)      | `v0.1.0-5-ga1b2c3d` |
+| `BUILD_PROFILE`   | Cargo build profile                          | `debug`/`release`   |
+| `BUILD_TIMESTAMP` | Build date (YYYY-MM-DD)                      | `2026-02-18`        |
+
+### Reproducible Builds
+
+When `SOURCE_DATE_EPOCH` is set (e.g., by Nix), the build timestamp uses that value
+instead of the current time. This ensures reproducible builds while still embedding
+version metadata.
+
 ## Version Locations
 
 The version is maintained in multiple locations that must be kept in sync:
