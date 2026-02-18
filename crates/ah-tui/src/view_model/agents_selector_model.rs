@@ -4024,7 +4024,7 @@ impl Default for AdvancedLaunchOptions {
             // Default to auto-detect for Node.js interpreter
             nodejs_interpreter: ah_domain_types::NodejsInterpreter::Auto,
             record_output: DEFAULT_RECORD_OUTPUT,
-            arena_non_interactive: true,
+            arena_non_interactive: false,
             timeout: "".to_string(),
             llm_provider: "".to_string(),
             environment_variables: vec![],

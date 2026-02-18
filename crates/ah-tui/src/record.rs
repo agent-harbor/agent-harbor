@@ -574,36 +574,61 @@ async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     Ok(())
 }
 
-/// Mouse tracking mode numbers that should be stripped from headless stdout.
+/// DEC private mode numbers stripped from headless stdout by [`HeadlessPaneFilter`].
 ///
 /// When `ah record --headless` mirrors PTY output to stdout (the tmux pane),
-/// the agent's TUI enables mouse tracking via DEC private mode sequences.
-/// tmux detects these and forwards all mouse events to the application instead
-/// of processing its own key-table bindings. By stripping these sequences from
-/// the stdout mirror, tmux treats the pane as not having mouse tracking, so
-/// its bindings (MouseDrag1Pane → copy-mode, WheelUp → scrollback) work.
+/// the agent's TUI enables mouse tracking and alternate screen modes via DEC
+/// private mode sequences. Stripping these ensures:
+///
+/// 1. **Mouse tracking (9, 1000–1016):** tmux treats the pane as not having
+///    mouse tracking, so its key-table bindings (MouseDrag1Pane → copy-mode,
+///    WheelUp → scrollback) fire instead of being forwarded to the application.
+///
+/// 2. **Alternate screen (47, 1047, 1049):** the pane stays in primary screen
+///    so tmux preserves scrollback history and `#{alternate_on}` remains 0.
+///    This means WheelUpPane always enters copy-mode (critical for dead-pane
+///    scroll) and text selection in copy-mode has scrollback content to show.
 ///
 /// Ref: <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Mouse-Tracking>
-const MOUSE_MODES: &[&[u8]] = &[b"1000", b"1002", b"1003", b"1006", b"1015"];
+/// Ref: <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>
+const HEADLESS_STRIPPED_MODES: &[&[u8]] = &[
+    // Mouse tracking — prevents tmux from forwarding mouse events to the
+    // application (key-table bindings handle drag/scroll instead).
+    b"9",    // X10 compatibility mouse
+    b"1000", // X11 Normal Mouse Mode
+    b"1002", // Button Event Mouse Mode
+    b"1003", // Any Event Mouse Mode
+    b"1005", // UTF-8 Mouse Mode
+    b"1006", // SGR Extended Mouse Mode
+    b"1015", // URXVT Extended Mouse Mode
+    b"1016", // SGR Pixel Mouse Mode
+    // Alternate screen — keeps the pane in primary screen so tmux preserves
+    // scrollback and #{alternate_on} stays 0 (WheelUpPane enters copy-mode
+    // instead of sending C-Up to a dead pane).
+    b"47",   // Alternate screen (old)
+    b"1047", // Alternate screen (clear on switch)
+    b"1049", // Alternate screen + save/restore cursor
+];
 
-/// Strips mouse tracking escape sequences from a byte stream.
+/// Strips DEC private mode sequences listed in [`HEADLESS_STRIPPED_MODES`] from
+/// a byte stream.
 ///
 /// Sequences filtered:
 ///   `\x1b[?{mode}h`   — enable mode
 ///   `\x1b[?{mode}l`   — disable mode
-/// where `{mode}` is one of: 1000, 1002, 1003, 1006, 1015.
+/// where `{mode}` is any mode number in [`HEADLESS_STRIPPED_MODES`].
 ///
 /// Combined forms like `\x1b[?1000;1006h` are also handled: if every mode
-/// in the combined form is a mouse mode the whole sequence is discarded;
-/// if only some are mouse modes, the non-mouse modes are preserved.
+/// in the combined form is stripped the whole sequence is discarded;
+/// if only some are stripped, the remaining modes are preserved.
 ///
 /// The filter is stateful to handle sequences split across chunk boundaries.
-struct MouseTrackingFilter {
+struct HeadlessPaneFilter {
     /// Pending bytes from an incomplete escape sequence at a chunk boundary.
     pending: Vec<u8>,
 }
 
-impl MouseTrackingFilter {
+impl HeadlessPaneFilter {
     fn new() -> Self {
         Self {
             pending: Vec::new(),
@@ -612,9 +637,10 @@ impl MouseTrackingFilter {
 
     /// Process a chunk of data, appending filtered output to `out`.
     ///
-    /// Mouse tracking escape sequences are removed; all other bytes pass
-    /// through unchanged. Incomplete sequences at the end of a chunk are
-    /// buffered and resolved when the next chunk arrives.
+    /// DEC private mode sequences for modes in [`HEADLESS_STRIPPED_MODES`] are
+    /// removed; all other bytes pass through unchanged. Incomplete sequences
+    /// at the end of a chunk are buffered and resolved when the next chunk
+    /// arrives.
     fn filter_chunk(&mut self, data: &[u8], out: &mut Vec<u8>) {
         for &byte in data {
             if !self.pending.is_empty() {
@@ -623,16 +649,16 @@ impl MouseTrackingFilter {
                     PendingState::Incomplete => {
                         // Keep buffering — we haven't seen enough to decide.
                     }
-                    PendingState::MouseSequence => {
-                        // Entire sequence is mouse-only → discard.
+                    PendingState::StrippedSequence => {
+                        // Entire sequence consists of stripped modes → discard.
                         self.pending.clear();
                     }
                     PendingState::MixedSequence(reconstructed) => {
-                        // Some modes were mouse, some weren't. Keep non-mouse.
+                        // Some modes are stripped, some aren't. Keep the rest.
                         out.extend_from_slice(&reconstructed);
                         self.pending.clear();
                     }
-                    PendingState::NotMouseSequence => {
+                    PendingState::NotStrippedSequence => {
                         // Not a DEC private mode we care about → flush as-is.
                         out.extend_from_slice(&self.pending);
                         self.pending.clear();
@@ -668,14 +694,14 @@ impl MouseTrackingFilter {
         }
         if p[1] != b'[' {
             // Not a CSI sequence — flush immediately.
-            return PendingState::NotMouseSequence;
+            return PendingState::NotStrippedSequence;
         }
         if p.len() < 3 {
             return PendingState::Incomplete;
         }
         if p[2] != b'?' {
             // CSI but not DEC private mode — flush.
-            return PendingState::NotMouseSequence;
+            return PendingState::NotStrippedSequence;
         }
         // Now we have `\x1b[?` — read digits and semicolons until we see
         // a terminator or an unexpected character.
@@ -696,7 +722,7 @@ impl MouseTrackingFilter {
                 }
                 _ => {
                     // Unexpected character — not a sequence we handle.
-                    return PendingState::NotMouseSequence;
+                    return PendingState::NotStrippedSequence;
                 }
             }
         }
@@ -705,41 +731,41 @@ impl MouseTrackingFilter {
         // have at most a handful of mode numbers (rarely >20 bytes of
         // parameters). If we've buffered significantly more, assume garbage.
         if body.len() > 64 {
-            return PendingState::NotMouseSequence;
+            return PendingState::NotStrippedSequence;
         }
         PendingState::Incomplete
     }
 
     /// Given the parameter bytes and terminator of a `\x1b[?...h/l` sequence,
-    /// determine whether all modes are mouse-tracking modes.
+    /// determine whether all modes are in [`HEADLESS_STRIPPED_MODES`].
     fn classify_modes(params: &[u8], terminator: u8) -> PendingState {
         if params.is_empty() {
             // `\x1b[?h` or `\x1b[?l` with no mode number — weird, pass through.
-            return PendingState::NotMouseSequence;
+            return PendingState::NotStrippedSequence;
         }
-        let mut all_mouse = true;
-        let mut any_mouse = false;
-        let mut non_mouse_modes: Vec<&[u8]> = Vec::new();
+        let mut all_stripped = true;
+        let mut any_stripped = false;
+        let mut kept_modes: Vec<&[u8]> = Vec::new();
 
         for mode in params.split(|&b| b == b';') {
             if mode.is_empty() {
                 continue;
             }
-            if MOUSE_MODES.contains(&mode) {
-                any_mouse = true;
+            if HEADLESS_STRIPPED_MODES.contains(&mode) {
+                any_stripped = true;
             } else {
-                all_mouse = false;
-                non_mouse_modes.push(mode);
+                all_stripped = false;
+                kept_modes.push(mode);
             }
         }
 
-        if all_mouse && any_mouse {
-            PendingState::MouseSequence
-        } else if any_mouse {
-            // Mixed: reconstruct `\x1b[?<non-mouse-modes>h/l`.
-            let mut reconstructed = Vec::with_capacity(4 + non_mouse_modes.len() * 5);
+        if all_stripped && any_stripped {
+            PendingState::StrippedSequence
+        } else if any_stripped {
+            // Mixed: reconstruct `\x1b[?<kept-modes>h/l`.
+            let mut reconstructed = Vec::with_capacity(4 + kept_modes.len() * 5);
             reconstructed.extend_from_slice(b"\x1b[?");
-            for (i, mode) in non_mouse_modes.iter().enumerate() {
+            for (i, mode) in kept_modes.iter().enumerate() {
                 if i > 0 {
                     reconstructed.push(b';');
                 }
@@ -748,23 +774,23 @@ impl MouseTrackingFilter {
             reconstructed.push(terminator);
             PendingState::MixedSequence(reconstructed)
         } else {
-            // No mouse modes at all — not our concern.
-            PendingState::NotMouseSequence
+            // No stripped modes at all — not our concern.
+            PendingState::NotStrippedSequence
         }
     }
 }
 
-/// Result of classifying bytes buffered in [`MouseTrackingFilter::pending`].
+/// Result of classifying bytes buffered in [`HeadlessPaneFilter::pending`].
 enum PendingState {
     /// Not enough bytes yet to determine the sequence type.
     Incomplete,
-    /// The complete sequence is a mouse tracking sequence — discard it.
-    MouseSequence,
-    /// The sequence contained a mix of mouse and non-mouse modes.
-    /// The `Vec<u8>` is the reconstructed sequence with only non-mouse modes.
+    /// The complete sequence consists entirely of stripped modes — discard it.
+    StrippedSequence,
+    /// The sequence contained a mix of stripped and non-stripped modes.
+    /// The `Vec<u8>` is the reconstructed sequence with only non-stripped modes.
     MixedSequence(Vec<u8>),
-    /// The buffered bytes are not a mouse tracking sequence — flush them.
-    NotMouseSequence,
+    /// The buffered bytes contain no stripped modes — flush them.
+    NotStrippedSequence,
 }
 
 /// Execute the record command
@@ -1281,10 +1307,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut esc_exit_requested = false;
     let mut last_pty_output_at: Option<std::time::Instant> = None;
 
-    // In headless mode, strip mouse tracking escape sequences from the stdout
-    // mirror so tmux handles mouse events via its own bindings (drag-to-select,
-    // wheel scroll) instead of forwarding them to the application.
-    let mut mouse_filter = MouseTrackingFilter::new();
+    // In headless mode, strip mouse tracking and alternate screen escape
+    // sequences from the stdout mirror so tmux handles mouse events via its
+    // own bindings (drag-to-select, wheel scroll) and keeps the pane in
+    // primary screen (preserving scrollback for dead-pane scroll).
+    let mut headless_filter = HeadlessPaneFilter::new();
     let mut filtered_buf = Vec::with_capacity(4096);
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
@@ -1744,13 +1771,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                         // Mirror PTY output to stdout in headless mode so the agent's
                         // native TUI renders directly in the tmux pane. Mouse tracking
-                        // escape sequences are stripped so tmux's key-table bindings
-                        // (drag-to-select, wheel scroll) work instead of being forwarded
-                        // to the application.
+                        // and alternate screen sequences are stripped so tmux's key-table
+                        // bindings (drag-to-select, wheel scroll) work and the pane stays
+                        // in primary screen (preserving scrollback for dead-pane scroll).
                         if args.headless {
                             if let PtyEvent::Data(data) = &pty_event {
                                 filtered_buf.clear();
-                                mouse_filter.filter_chunk(data, &mut filtered_buf);
+                                headless_filter.filter_chunk(data, &mut filtered_buf);
                                 if !filtered_buf.is_empty() {
                                     let _ = std::io::stdout().write_all(&filtered_buf);
                                     let _ = std::io::stdout().flush();
@@ -2891,8 +2918,8 @@ mod paste_payload_tests {
 }
 
 #[cfg(test)]
-mod mouse_tracking_filter_tests {
-    use super::MouseTrackingFilter;
+mod headless_pane_filter_tests {
+    use super::HeadlessPaneFilter;
     use std::io::Write;
     use std::time::SystemTime;
 
@@ -2938,7 +2965,7 @@ mod mouse_tracking_filter_tests {
 
     /// Helper: filter a single chunk and return the output bytes.
     fn filter_one(data: &[u8]) -> Vec<u8> {
-        let mut f = MouseTrackingFilter::new();
+        let mut f = HeadlessPaneFilter::new();
         let mut out = Vec::new();
         f.filter_chunk(data, &mut out);
         f.flush_pending(&mut out);
@@ -2947,7 +2974,7 @@ mod mouse_tracking_filter_tests {
 
     /// Helper: filter across two chunks and return the combined output.
     fn filter_two(chunk1: &[u8], chunk2: &[u8]) -> Vec<u8> {
-        let mut f = MouseTrackingFilter::new();
+        let mut f = HeadlessPaneFilter::new();
         let mut out = Vec::new();
         f.filter_chunk(chunk1, &mut out);
         f.filter_chunk(chunk2, &mut out);
@@ -2956,36 +2983,42 @@ mod mouse_tracking_filter_tests {
     }
 
     #[test]
-    fn mouse_tracking_filter_single_enable() {
-        let mut log = TestLog::new("mouse_tracking_filter_single_enable");
+    fn headless_filter_single_enable() {
+        let mut log = TestLog::new("headless_filter_single_enable");
         let result = filter_one(b"\x1b[?1000h");
         let _ = writeln!(log.file, "input=ESC[?1000h, output={:?}", result);
         assert!(result.is_empty(), "X11 mouse enable should be stripped");
     }
 
     #[test]
-    fn mouse_tracking_filter_single_disable() {
-        let mut log = TestLog::new("mouse_tracking_filter_single_disable");
+    fn headless_filter_single_disable() {
+        let mut log = TestLog::new("headless_filter_single_disable");
         let result = filter_one(b"\x1b[?1000l");
         let _ = writeln!(log.file, "input=ESC[?1000l, output={:?}", result);
         assert!(result.is_empty(), "X11 mouse disable should be stripped");
     }
 
     #[test]
-    fn mouse_tracking_filter_all_modes() {
-        let mut log = TestLog::new("mouse_tracking_filter_all_modes");
+    fn headless_filter_all_mouse_modes() {
+        let mut log = TestLog::new("headless_filter_all_mouse_modes");
         // Test each individual mouse mode (enable and disable).
         let modes = [
-            (b"\x1b[?1000h" as &[u8], "X11 Normal enable"),
+            (b"\x1b[?9h" as &[u8], "X10 compat enable"),
+            (b"\x1b[?9l", "X10 compat disable"),
+            (b"\x1b[?1000h", "X11 Normal enable"),
             (b"\x1b[?1000l", "X11 Normal disable"),
             (b"\x1b[?1002h", "Button Event enable"),
             (b"\x1b[?1002l", "Button Event disable"),
             (b"\x1b[?1003h", "Any Event enable"),
             (b"\x1b[?1003l", "Any Event disable"),
+            (b"\x1b[?1005h", "UTF-8 Mouse enable"),
+            (b"\x1b[?1005l", "UTF-8 Mouse disable"),
             (b"\x1b[?1006h", "SGR Extended enable"),
             (b"\x1b[?1006l", "SGR Extended disable"),
             (b"\x1b[?1015h", "URXVT Extended enable"),
             (b"\x1b[?1015l", "URXVT Extended disable"),
+            (b"\x1b[?1016h", "SGR Pixel enable"),
+            (b"\x1b[?1016l", "SGR Pixel disable"),
         ];
         for (seq, label) in modes {
             let result = filter_one(seq);
@@ -2998,9 +3031,31 @@ mod mouse_tracking_filter_tests {
     }
 
     #[test]
-    fn mouse_tracking_filter_multiple_in_one_chunk() {
-        let mut log = TestLog::new("mouse_tracking_filter_multiple_in_one_chunk");
-        // Multiple mouse sequences concatenated in a single chunk.
+    fn headless_filter_all_alt_screen_modes() {
+        let mut log = TestLog::new("headless_filter_all_alt_screen_modes");
+        // All alternate screen mode variants should be stripped.
+        let modes = [
+            (b"\x1b[?47h" as &[u8], "alt screen old enable"),
+            (b"\x1b[?47l", "alt screen old disable"),
+            (b"\x1b[?1047h", "alt screen clear enable"),
+            (b"\x1b[?1047l", "alt screen clear disable"),
+            (b"\x1b[?1049h", "alt screen+cursor enable"),
+            (b"\x1b[?1049l", "alt screen+cursor disable"),
+        ];
+        for (seq, label) in modes {
+            let result = filter_one(seq);
+            let _ = writeln!(log.file, "{label}: output={:?}", result);
+            assert!(
+                result.is_empty(),
+                "{label} should be stripped, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_filter_multiple_in_one_chunk() {
+        let mut log = TestLog::new("headless_filter_multiple_in_one_chunk");
+        // Multiple stripped sequences concatenated in a single chunk.
         let mut input = Vec::new();
         input.extend_from_slice(b"\x1b[?1000h");
         input.extend_from_slice(b"\x1b[?1006h");
@@ -3009,49 +3064,73 @@ mod mouse_tracking_filter_tests {
         let _ = writeln!(log.file, "output={:?}", result);
         assert!(
             result.is_empty(),
-            "multiple mouse sequences should all be stripped"
+            "multiple stripped sequences should all be removed"
         );
     }
 
     #[test]
-    fn mouse_tracking_filter_combined_form_all_mouse() {
-        let mut log = TestLog::new("mouse_tracking_filter_combined_form_all_mouse");
-        // Combined form: \x1b[?1000;1006h — both are mouse modes.
+    fn headless_filter_combined_form_all_stripped() {
+        let mut log = TestLog::new("headless_filter_combined_form_all_stripped");
+        // Combined form: \x1b[?1000;1006h — both are stripped modes.
         let result = filter_one(b"\x1b[?1000;1006h");
         let _ = writeln!(log.file, "input=ESC[?1000;1006h, output={:?}", result);
         assert!(
             result.is_empty(),
-            "combined all-mouse form should be stripped entirely"
+            "combined all-stripped form should be discarded entirely"
         );
     }
 
     #[test]
-    fn mouse_tracking_filter_combined_form_mixed() {
-        let mut log = TestLog::new("mouse_tracking_filter_combined_form_mixed");
-        // Combined form: \x1b[?1000;25h — 1000 is mouse, 25 is cursor show.
+    fn headless_filter_combined_form_mixed() {
+        let mut log = TestLog::new("headless_filter_combined_form_mixed");
+        // Combined form: \x1b[?1000;25h — 1000 is stripped, 25 is cursor show.
         let result = filter_one(b"\x1b[?1000;25h");
         let _ = writeln!(log.file, "input=ESC[?1000;25h, output={:?}", result);
         assert_eq!(
             result, b"\x1b[?25h",
-            "mixed form should keep non-mouse modes"
+            "mixed form should keep non-stripped modes"
         );
     }
 
     #[test]
-    fn mouse_tracking_filter_combined_form_mixed_multiple() {
-        let mut log = TestLog::new("mouse_tracking_filter_combined_form_mixed_multiple");
-        // \x1b[?25;1000;7;1006l — mouse modes 1000/1006 stripped, 25/7 kept.
+    fn headless_filter_combined_form_mixed_multiple() {
+        let mut log = TestLog::new("headless_filter_combined_form_mixed_multiple");
+        // \x1b[?25;1000;7;1006l — stripped modes 1000/1006 removed, 25/7 kept.
         let result = filter_one(b"\x1b[?25;1000;7;1006l");
         let _ = writeln!(log.file, "input=ESC[?25;1000;7;1006l, output={:?}", result);
         assert_eq!(
             result, b"\x1b[?25;7l",
-            "mixed form should keep all non-mouse modes in order"
+            "mixed form should keep all non-stripped modes in order"
         );
     }
 
     #[test]
-    fn mouse_tracking_filter_normal_escapes_pass_through() {
-        let mut log = TestLog::new("mouse_tracking_filter_normal_escapes_pass_through");
+    fn headless_filter_combined_alt_screen_and_mouse_stripped() {
+        let mut log = TestLog::new("headless_filter_combined_alt_screen_and_mouse_stripped");
+        // Combined form mixing alt screen (1049) and mouse (1000) — both stripped.
+        let result = filter_one(b"\x1b[?1049;1000h");
+        let _ = writeln!(log.file, "input=ESC[?1049;1000h, output={:?}", result);
+        assert!(
+            result.is_empty(),
+            "combined alt-screen + mouse should be stripped entirely"
+        );
+    }
+
+    #[test]
+    fn headless_filter_combined_alt_screen_mixed() {
+        let mut log = TestLog::new("headless_filter_combined_alt_screen_mixed");
+        // Combined form: \x1b[?1049;25h — 1049 is stripped, 25 is cursor show.
+        let result = filter_one(b"\x1b[?1049;25h");
+        let _ = writeln!(log.file, "input=ESC[?1049;25h, output={:?}", result);
+        assert_eq!(
+            result, b"\x1b[?25h",
+            "mixed alt-screen form should keep non-stripped modes"
+        );
+    }
+
+    #[test]
+    fn headless_filter_normal_escapes_pass_through() {
+        let mut log = TestLog::new("headless_filter_normal_escapes_pass_through");
         // CSI sequences that are NOT DEC private mode (no '?') should pass through.
         let input = b"\x1b[2J"; // Clear screen
         let result = filter_one(input);
@@ -3064,9 +3143,9 @@ mod mouse_tracking_filter_tests {
     }
 
     #[test]
-    fn mouse_tracking_filter_dec_private_non_mouse_passes_through() {
-        let mut log = TestLog::new("mouse_tracking_filter_dec_private_non_mouse_passes_through");
-        // DEC private modes that are NOT mouse modes should pass through.
+    fn headless_filter_dec_private_non_stripped_passes_through() {
+        let mut log = TestLog::new("headless_filter_dec_private_non_stripped_passes_through");
+        // DEC private modes that are NOT in HEADLESS_STRIPPED_MODES should pass through.
         let input = b"\x1b[?25h"; // Show cursor
         let result = filter_one(input);
         let _ = writeln!(log.file, "input=ESC[?25h, output={:?}", result);
@@ -3078,8 +3157,8 @@ mod mouse_tracking_filter_tests {
     }
 
     #[test]
-    fn mouse_tracking_filter_non_escape_data_passes_through() {
-        let mut log = TestLog::new("mouse_tracking_filter_non_escape_data_passes_through");
+    fn headless_filter_non_escape_data_passes_through() {
+        let mut log = TestLog::new("headless_filter_non_escape_data_passes_through");
         let input = b"Hello, world!\n";
         let result = filter_one(input);
         let _ = writeln!(log.file, "output_len={}", result.len());
@@ -3091,9 +3170,9 @@ mod mouse_tracking_filter_tests {
     }
 
     #[test]
-    fn mouse_tracking_filter_interleaved_data() {
-        let mut log = TestLog::new("mouse_tracking_filter_interleaved_data");
-        // Normal text, then mouse sequence, then more text.
+    fn headless_filter_interleaved_data() {
+        let mut log = TestLog::new("headless_filter_interleaved_data");
+        // Normal text, then stripped sequence, then more text.
         let mut input = Vec::new();
         input.extend_from_slice(b"before");
         input.extend_from_slice(b"\x1b[?1003h");
@@ -3102,13 +3181,13 @@ mod mouse_tracking_filter_tests {
         let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&result));
         assert_eq!(
             result, b"beforeafter",
-            "only mouse sequence should be removed"
+            "only stripped sequence should be removed"
         );
     }
 
     #[test]
-    fn mouse_tracking_filter_split_across_chunks() {
-        let mut log = TestLog::new("mouse_tracking_filter_split_across_chunks");
+    fn headless_filter_split_across_chunks() {
+        let mut log = TestLog::new("headless_filter_split_across_chunks");
         // Split \x1b[?1000h at various boundary points.
         let full = b"\x1b[?1000h";
 
@@ -3128,20 +3207,20 @@ mod mouse_tracking_filter_tests {
     }
 
     #[test]
-    fn mouse_tracking_filter_split_with_surrounding_data() {
-        let mut log = TestLog::new("mouse_tracking_filter_split_with_surrounding_data");
+    fn headless_filter_split_with_surrounding_data() {
+        let mut log = TestLog::new("headless_filter_split_with_surrounding_data");
         // "hello\x1b[?10" in chunk 1, "03hworld" in chunk 2.
         let result = filter_two(b"hello\x1b[?10", b"03hworld");
         let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&result));
         assert_eq!(
             result, b"helloworld",
-            "mouse seq split across chunks with surrounding data"
+            "stripped seq split across chunks with surrounding data"
         );
     }
 
     #[test]
-    fn mouse_tracking_filter_non_csi_escape_passes_through() {
-        let mut log = TestLog::new("mouse_tracking_filter_non_csi_escape_passes_through");
+    fn headless_filter_non_csi_escape_passes_through() {
+        let mut log = TestLog::new("headless_filter_non_csi_escape_passes_through");
         // ESC followed by something other than '[' — e.g. ESC 'c' (RIS).
         let input = b"\x1bc";
         let result = filter_one(input);
@@ -3154,17 +3233,18 @@ mod mouse_tracking_filter_tests {
     }
 
     #[test]
-    fn mouse_tracking_filter_empty_input() {
-        let mut log = TestLog::new("mouse_tracking_filter_empty_input");
+    fn headless_filter_empty_input() {
+        let mut log = TestLog::new("headless_filter_empty_input");
         let result = filter_one(b"");
         let _ = writeln!(log.file, "output_len={}", result.len());
         assert!(result.is_empty(), "empty input should produce empty output");
     }
 
     #[test]
-    fn mouse_tracking_filter_alternate_screen_passes_through() {
-        let mut log = TestLog::new("mouse_tracking_filter_alternate_screen_passes_through");
-        // DEC alternate screen sequences should NOT be filtered.
+    fn headless_filter_alternate_screen_stripped() {
+        let mut log = TestLog::new("headless_filter_alternate_screen_stripped");
+        // DEC alternate screen sequences (1049) are now stripped to keep the pane
+        // in primary screen for dead-pane scroll and copy-mode scrollback.
         let enable = b"\x1b[?1049h";
         let disable = b"\x1b[?1049l";
         let result_enable = filter_one(enable);
@@ -3174,22 +3254,20 @@ mod mouse_tracking_filter_tests {
             "enable={:?}, disable={:?}",
             result_enable, result_disable
         );
-        assert_eq!(
-            result_enable,
-            enable.as_slice(),
-            "alt screen enable should pass through"
+        assert!(
+            result_enable.is_empty(),
+            "alt screen enable should be stripped"
         );
-        assert_eq!(
-            result_disable,
-            disable.as_slice(),
-            "alt screen disable should pass through"
+        assert!(
+            result_disable.is_empty(),
+            "alt screen disable should be stripped"
         );
     }
 
     #[test]
-    fn mouse_tracking_filter_bracketed_paste_passes_through() {
-        let mut log = TestLog::new("mouse_tracking_filter_bracketed_paste_passes_through");
-        // Bracketed paste mode (2004) is NOT a mouse mode.
+    fn headless_filter_bracketed_paste_passes_through() {
+        let mut log = TestLog::new("headless_filter_bracketed_paste_passes_through");
+        // Bracketed paste mode (2004) is NOT a stripped mode.
         let enable = b"\x1b[?2004h";
         let disable = b"\x1b[?2004l";
         let result_enable = filter_one(enable);
@@ -3212,32 +3290,31 @@ mod mouse_tracking_filter_tests {
     }
 
     #[test]
-    fn mouse_tracking_filter_realistic_agent_startup() {
-        let mut log = TestLog::new("mouse_tracking_filter_realistic_agent_startup");
+    fn headless_filter_realistic_agent_startup() {
+        let mut log = TestLog::new("headless_filter_realistic_agent_startup");
         // Simulate a realistic sequence: agent enters alt screen, enables mouse modes,
-        // shows cursor, then sends some output.
+        // shows cursor, then sends some output. Alt screen and mouse are stripped.
         let mut input = Vec::new();
-        input.extend_from_slice(b"\x1b[?1049h"); // Enter alt screen
-        input.extend_from_slice(b"\x1b[?25l"); // Hide cursor
-        input.extend_from_slice(b"\x1b[?1000h"); // X11 mouse
-        input.extend_from_slice(b"\x1b[?1002h"); // Button event mouse
-        input.extend_from_slice(b"\x1b[?1003h"); // Any event mouse
-        input.extend_from_slice(b"\x1b[?1006h"); // SGR extended mouse
+        input.extend_from_slice(b"\x1b[?1049h"); // Enter alt screen (stripped)
+        input.extend_from_slice(b"\x1b[?25l"); // Hide cursor (kept)
+        input.extend_from_slice(b"\x1b[?1000h"); // X11 mouse (stripped)
+        input.extend_from_slice(b"\x1b[?1002h"); // Button event mouse (stripped)
+        input.extend_from_slice(b"\x1b[?1003h"); // Any event mouse (stripped)
+        input.extend_from_slice(b"\x1b[?1006h"); // SGR extended mouse (stripped)
         input.extend_from_slice(b"Agent output here\r\n");
-        input.extend_from_slice(b"\x1b[?25h"); // Show cursor
+        input.extend_from_slice(b"\x1b[?25h"); // Show cursor (kept)
 
         let result = filter_one(&input);
         let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&result));
 
-        // Expected: alt screen, hide cursor, output, show cursor — no mouse seqs.
+        // Expected: hide cursor, output, show cursor — no alt screen or mouse seqs.
         let mut expected = Vec::new();
-        expected.extend_from_slice(b"\x1b[?1049h");
         expected.extend_from_slice(b"\x1b[?25l");
         expected.extend_from_slice(b"Agent output here\r\n");
         expected.extend_from_slice(b"\x1b[?25h");
         assert_eq!(
             result, expected,
-            "realistic startup should strip only mouse sequences"
+            "realistic startup should strip alt screen and mouse sequences"
         );
     }
 }
