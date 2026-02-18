@@ -4,6 +4,7 @@
 appId: com.agentharbor.gui
 productName: Agent Harbor
 copyright: Copyright © 2025 Schelling Point Labs Inc
+homepage: https://github.com/blocksense-network/agent-harbor
 directories:
   output: release/${version}
   buildResources: assets
