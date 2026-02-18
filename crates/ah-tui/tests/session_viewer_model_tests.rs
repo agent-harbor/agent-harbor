@@ -3294,3 +3294,396 @@ fn test_display_structure_minimal_terminal_3_rows() {
         "Total displayed ({total_displayed}) must not exceed viewport ({viewport})"
     );
 }
+
+// ────────────────────────────────────────────────────────────────────────────────
+// Adversarial: stale snapshot index after snapshot list changes
+// ────────────────────────────────────────────────────────────────────────────────
+
+/// Stale snapshot index: navigate_to_previous_snapshot with current_snapshot_index
+/// pointing beyond the actual snapshot list must not panic. This can happen if
+/// snapshots are recorded, user navigates to snapshot N, then a new recording
+/// session starts with fewer snapshots.
+#[test]
+fn test_navigate_previous_snapshot_with_stale_index_no_panic() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Feed content and record 5 snapshots.
+    for i in 0..5 {
+        feed_lines(&mut view_model, &[&format!("content-{i}")]);
+        record_snapshot(&mut view_model, &format!("snap-{i}"));
+    }
+
+    // Activate task entry and navigate to snapshot 4 (last one).
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+    assert!(
+        view_model.task_entry_visible,
+        "Task entry should be visible"
+    );
+    assert_eq!(view_model.current_snapshot_index, Some(4));
+
+    // Manually set a stale index beyond the list.
+    view_model.current_snapshot_index = Some(100);
+
+    // navigate_to_previous_snapshot must not panic.
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+
+    // Index should have been clamped to a valid range.
+    if let Some(idx) = view_model.current_snapshot_index {
+        let snapshot_count = view_model.recording_terminal_state.borrow().all_snapshots().len();
+        assert!(
+            idx < snapshot_count,
+            "Snapshot index {idx} should be < snapshot count {snapshot_count}"
+        );
+    }
+}
+
+/// Stale snapshot index: navigate_to_next_snapshot with a stale index must clamp
+/// properly instead of accessing out-of-bounds memory.
+#[test]
+fn test_navigate_next_snapshot_with_stale_index_no_panic() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    for i in 0..3 {
+        feed_lines(&mut view_model, &[&format!("line-{i}")]);
+        record_snapshot(&mut view_model, &format!("snap-{i}"));
+    }
+
+    // Activate task entry.
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+
+    // Set stale index.
+    view_model.current_snapshot_index = Some(50);
+
+    // navigate_to_next_snapshot must not panic.
+    let next = *NEXT_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(next));
+
+    if let Some(idx) = view_model.current_snapshot_index {
+        let snapshot_count = view_model.recording_terminal_state.borrow().all_snapshots().len();
+        assert!(
+            idx < snapshot_count,
+            "Snapshot index {idx} should be < snapshot count {snapshot_count}"
+        );
+    }
+}
+
+/// get_display_structure with stale current_snapshot_index must not panic when
+/// calling snapshot_line_index().
+#[test]
+fn test_display_structure_with_stale_snapshot_index_no_panic() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    feed_lines(&mut view_model, &["a", "b", "c"]);
+    record_snapshot(&mut view_model, "snap-0");
+
+    // Activate task entry.
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+    assert!(view_model.task_entry_visible);
+
+    // Set stale index.
+    view_model.current_snapshot_index = Some(999);
+
+    // get_display_structure must not panic.
+    let _structure = view_model.get_display_structure();
+}
+
+// ────────────────────────────────────────────────────────────────────────────────
+// Adversarial: extreme terminal resize scenarios
+// ────────────────────────────────────────────────────────────────────────────────
+
+/// Terminal resized to 1 row: display_rows()=0. All scroll and display operations
+/// must handle zero viewport height without panicking.
+#[test]
+fn test_extreme_resize_1_row_terminal() {
+    let mut view_model = create_test_view_model(80, 1, 1000);
+
+    feed_lines(&mut view_model, &["hello", "world"]);
+
+    // display_rows should be 0 (1 row - 1 status bar = 0).
+    assert_eq!(
+        view_model.display_rows(),
+        0,
+        "1-row terminal should have 0 display rows"
+    );
+
+    // get_display_structure must not panic with 0 viewport.
+    let structure = view_model.get_display_structure();
+    assert_eq!(
+        structure.terminal_output.len(),
+        0,
+        "Zero viewport should produce zero terminal output lines"
+    );
+
+    // Scroll operations must not panic.
+    let page_up = key_event(KeyCode::PageUp, KeyModifiers::NONE);
+    let _ = view_model.update(SessionViewerMsg::Key(page_up));
+    let page_down = key_event(KeyCode::PageDown, KeyModifiers::NONE);
+    let _ = view_model.update(SessionViewerMsg::Key(page_down));
+}
+
+/// Terminal resized to 1 column: display_cols()=0 after padding subtraction.
+/// Content rendering must not panic.
+#[test]
+fn test_extreme_resize_1_col_terminal() {
+    let mut view_model = create_test_view_model(1, 24, 1000);
+
+    feed_lines(
+        &mut view_model,
+        &["this is a long line that would normally wrap"],
+    );
+
+    // display_cols should be 0 (1 - 2 left padding - 2 right padding = saturates to 0).
+    assert_eq!(
+        view_model.display_cols(),
+        0,
+        "1-col terminal should have 0 display cols"
+    );
+
+    // get_display_structure must not panic.
+    let _structure = view_model.get_display_structure();
+}
+
+/// Terminal resized to 2x2: minimal usable size. Snapshot navigation and display
+/// structure must handle extreme constraints.
+#[test]
+fn test_extreme_resize_2x2_terminal() {
+    let mut view_model = create_test_view_model(2, 2, 1000);
+
+    feed_lines(&mut view_model, &["ab"]);
+    record_snapshot(&mut view_model, "tiny-snap");
+
+    // display_rows = 2 - 1 = 1, display_cols = 2 - 4 = 0 (saturated)
+    assert_eq!(view_model.display_rows(), 1);
+
+    // Activate task entry (task entry height 11 >> viewport 1).
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+
+    // Must not panic.
+    let structure = view_model.get_display_structure();
+    let viewport = view_model.display_rows() as usize;
+    let total = structure.before_task_entry.len()
+        + structure.task_entry_height
+        + structure.after_task_entry.len();
+    assert!(
+        total <= viewport,
+        "Total {total} must not exceed viewport {viewport}"
+    );
+}
+
+/// Terminal resize from large to tiny during active scroll must not panic.
+#[test]
+fn test_resize_large_to_tiny_during_scroll() {
+    let mut view_model = create_test_view_model(80, 40, 1000);
+
+    // Fill with lots of content.
+    let lines: Vec<String> = (0..100).map(|i| format!("line-{i:03}")).collect();
+    let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut view_model, &refs);
+
+    // Scroll to middle.
+    let page_up = key_event(KeyCode::PageUp, KeyModifiers::NONE);
+    let _ = view_model.update(SessionViewerMsg::Key(page_up));
+    assert!(!view_model.auto_follow);
+    let offset_before = view_model.scroll_offset.as_usize();
+    assert!(offset_before > 0, "Should have scrolled up from bottom");
+
+    // Simulate resize to 5 rows (simulating terminal shrink).
+    view_model.terminal_rows = 5;
+    view_model.recording_terminal_state.borrow_mut().resize(80, 5);
+
+    // get_display_structure must not panic — it should clamp the stale scroll_offset.
+    let structure = view_model.get_display_structure();
+    let viewport = view_model.display_rows() as usize;
+    assert!(
+        structure.terminal_output.len() <= viewport,
+        "Terminal output {} should fit in viewport {}",
+        structure.terminal_output.len(),
+        viewport
+    );
+}
+
+/// Terminal resize to 0 rows (edge case, should not happen but must not panic).
+#[test]
+fn test_extreme_resize_0_rows() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+    feed_lines(&mut view_model, &["content"]);
+
+    // Resize to 0 rows.
+    view_model.terminal_rows = 0;
+
+    // display_rows uses saturating_sub so returns 0.
+    assert_eq!(view_model.display_rows(), 0);
+
+    // Must not panic.
+    let _structure = view_model.get_display_structure();
+
+    // Scroll operations must not panic.
+    view_model.scroll_down(1, 0);
+    view_model.scroll_up(1);
+}
+
+// ────────────────────────────────────────────────────────────────────────────────
+// Adversarial: rapid state transitions
+// ────────────────────────────────────────────────────────────────────────────────
+
+/// Rapid alternation between activating and deactivating task entry must not
+/// corrupt internal state (snapshot index, scroll position, focus).
+#[test]
+fn test_rapid_task_entry_toggle() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    let lines: Vec<String> = (0..50).map(|i| format!("line-{i}")).collect();
+    let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut view_model, &refs);
+
+    for i in 0..5 {
+        record_snapshot(&mut view_model, &format!("snap-{i}"));
+        feed_lines(&mut view_model, &["inter-snapshot-content"]);
+    }
+
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let esc = key_event(KeyCode::Esc, KeyModifiers::NONE);
+
+    // Toggle 20 times rapidly.
+    for _ in 0..20 {
+        let _ = view_model.update(SessionViewerMsg::Key(prev));
+        let _ = view_model.get_display_structure(); // Force layout
+        let _ = view_model.update(SessionViewerMsg::Key(esc));
+        let _ = view_model.get_display_structure();
+    }
+
+    // Should end with task entry hidden (Esc dismisses it).
+    // The model should be in a consistent state.
+    let structure = view_model.get_display_structure();
+    assert_eq!(
+        structure.task_entry_height, 0,
+        "After Esc, task entry should not be visible"
+    );
+}
+
+/// Rapid snapshot navigation forward and backward across all snapshots must not
+/// panic or produce inconsistent display structures.
+#[test]
+fn test_rapid_snapshot_navigation_forward_backward() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Create 10 snapshots spread across content.
+    for i in 0..10 {
+        feed_lines(&mut view_model, &[&format!("before-snap-{i}")]);
+        record_snapshot(&mut view_model, &format!("snap-{i}"));
+    }
+
+    // Activate task entry.
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let next = *NEXT_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+    assert!(view_model.task_entry_visible);
+
+    // Navigate forward 15 times (should clamp at last snapshot).
+    for _ in 0..15 {
+        let _ = view_model.update(SessionViewerMsg::Key(next));
+        let structure = view_model.get_display_structure();
+        let viewport = view_model.display_rows() as usize;
+        let total = structure.before_task_entry.len()
+            + structure.task_entry_height
+            + structure.after_task_entry.len();
+        assert!(
+            total <= viewport,
+            "Display total {total} exceeds viewport {viewport}"
+        );
+    }
+
+    // Navigate backward 20 times (should clamp at first snapshot).
+    for _ in 0..20 {
+        let _ = view_model.update(SessionViewerMsg::Key(prev));
+        let structure = view_model.get_display_structure();
+        let viewport = view_model.display_rows() as usize;
+        let total = structure.before_task_entry.len()
+            + structure.task_entry_height
+            + structure.after_task_entry.len();
+        assert!(
+            total <= viewport,
+            "Display total {total} exceeds viewport {viewport}"
+        );
+    }
+}
+
+/// Content growing while user is scrolled up must not produce inconsistent
+/// display structures or phantom lines.
+#[test]
+fn test_content_growth_during_scroll_up() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Initial content.
+    let lines: Vec<String> = (0..30).map(|i| format!("initial-{i}")).collect();
+    let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut view_model, &refs);
+
+    // Scroll up to leave auto-follow.
+    let page_up = key_event(KeyCode::PageUp, KeyModifiers::NONE);
+    let _ = view_model.update(SessionViewerMsg::Key(page_up));
+    assert!(!view_model.auto_follow);
+
+    let offset_before_growth = view_model.scroll_offset.as_usize();
+
+    // Simulate content growth (agent producing more output).
+    for i in 0..50 {
+        {
+            let mut ts = view_model.recording_terminal_state.borrow_mut();
+            ts.process_data(format!("new-line-{i}\n").as_bytes());
+        }
+        // Tick to process, but NOT auto-follow since user scrolled up.
+        let _ = view_model.update(SessionViewerMsg::Tick);
+
+        // Display structure must always be consistent.
+        let structure = view_model.get_display_structure();
+        let viewport = view_model.display_rows() as usize;
+        assert_eq!(
+            structure.terminal_output.len(),
+            viewport,
+            "After growth step {i}, terminal output len must equal viewport"
+        );
+    }
+
+    // Scroll offset should not have changed (user is scrolled up, not auto-following).
+    assert_eq!(
+        view_model.scroll_offset.as_usize(),
+        offset_before_growth,
+        "Scroll position should be preserved during content growth when not auto-following"
+    );
+}
+
+/// Scroll operations at exact boundary: scroll_offset == max_scroll.
+/// Ensure scrolling down by 1 enables auto_follow, and scrolling up by 1 disables it.
+#[test]
+fn test_scroll_at_exact_max_boundary() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    let lines: Vec<String> = (0..50).map(|i| format!("line-{i}")).collect();
+    let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut view_model, &refs);
+
+    assert!(view_model.auto_follow, "Should start auto-following");
+
+    // Scroll up by 3 lines via Ctrl+Up (mouse wheel emulation).
+    // Bare Up is forwarded to agent PTY in LiveRecording mode, so we must use Ctrl+Up.
+    let up = key_event(KeyCode::Up, KeyModifiers::CONTROL);
+    let _ = view_model.update(SessionViewerMsg::Key(up));
+    assert!(
+        !view_model.auto_follow,
+        "Should leave auto-follow after scroll up"
+    );
+
+    // Scroll down by 3 lines via Ctrl+Down should restore auto-follow.
+    let down = key_event(KeyCode::Down, KeyModifiers::CONTROL);
+    let _ = view_model.update(SessionViewerMsg::Key(down));
+
+    assert!(
+        view_model.auto_follow,
+        "Should restore auto-follow after scrolling back to bottom"
+    );
+}

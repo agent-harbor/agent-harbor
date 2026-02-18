@@ -981,14 +981,23 @@ impl SessionViewerViewModel {
             return;
         }
 
-        // Initialize current_snapshot_index to the latest snapshot if not set
-        let current_index = self.current_snapshot_index.unwrap_or_else(|| {
-            let latest_index = all_snapshots.len().saturating_sub(1);
-            self.current_snapshot_index = Some(latest_index);
-            latest_index
-        });
+        // Initialize current_snapshot_index to the latest snapshot if not set,
+        // and clamp to valid range in case snapshots were removed since last navigation.
+        // Always persist the clamped value so stale indices don't survive across calls.
+        let max_valid_index = all_snapshots.len().saturating_sub(1);
+        let current_index = match self.current_snapshot_index {
+            Some(idx) => {
+                let clamped = idx.min(max_valid_index);
+                self.current_snapshot_index = Some(clamped);
+                clamped
+            }
+            None => {
+                self.current_snapshot_index = Some(max_valid_index);
+                max_valid_index
+            }
+        };
 
-        let next_index = (current_index + 1).min(all_snapshots.len().saturating_sub(1));
+        let next_index = (current_index + 1).min(max_valid_index);
 
         if next_index != current_index {
             self.current_snapshot_index = Some(next_index);
@@ -1014,12 +1023,21 @@ impl SessionViewerViewModel {
             return;
         }
 
-        // Initialize current_snapshot_index to the latest snapshot if not set
-        let current_index = self.current_snapshot_index.unwrap_or_else(|| {
-            let latest_index = all_snapshots.len().saturating_sub(1);
-            self.current_snapshot_index = Some(latest_index);
-            latest_index
-        });
+        // Initialize current_snapshot_index to the latest snapshot if not set,
+        // and clamp to valid range in case snapshots were removed since last navigation.
+        // Always persist the clamped value so stale indices don't survive across calls.
+        let max_valid_index = all_snapshots.len().saturating_sub(1);
+        let current_index = match self.current_snapshot_index {
+            Some(idx) => {
+                let clamped = idx.min(max_valid_index);
+                self.current_snapshot_index = Some(clamped);
+                clamped
+            }
+            None => {
+                self.current_snapshot_index = Some(max_valid_index);
+                max_valid_index
+            }
+        };
 
         let prev_index = current_index.saturating_sub(1);
 
@@ -1284,10 +1302,15 @@ impl SessionViewerViewModel {
             clamped
         };
 
-        // Get the task entry line position if we're in inline mode
-        let task_entry_line_position = if self.task_entry_visible {
-            self.current_snapshot_index
-                .map(|snapshot_idx| recording_state.snapshot_line_index(snapshot_idx).as_usize())
+        // Get the task entry line position if we're in inline mode.
+        // Clamp snapshot index to valid range — it can become stale if snapshots
+        // were removed or the recording was reset since the index was stored.
+        let snapshot_count = recording_state.all_snapshots().len();
+        let task_entry_line_position = if self.task_entry_visible && snapshot_count > 0 {
+            self.current_snapshot_index.map(|snapshot_idx| {
+                let clamped_idx = snapshot_idx.min(snapshot_count - 1);
+                recording_state.snapshot_line_index(clamped_idx).as_usize()
+            })
         } else {
             None
         };
