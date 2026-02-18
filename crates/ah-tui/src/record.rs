@@ -1268,9 +1268,83 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         None
     };
 
-    // Set up input event handling (skip when headless to avoid TTY-dependent reads)
+    // Set up input event handling (skip crossterm when headless to avoid TTY-dependent reads)
     let mut input_rx = if args.headless {
-        debug!("Headless mode: skipping input event handling");
+        debug!("Headless mode: skipping crossterm input event handling");
+
+        // Spawn a raw stdin→PTY forwarder so tmux scroll bindings work in headless
+        // panes. tmux's WheelUpPane/WheelDownPane bindings send Ctrl+Up (ESC[1;5A)
+        // and Ctrl+Down (ESC[1;5B) to alternate-screen panes. Without forwarding,
+        // these keystrokes arrive at stdin but never reach the agent's PTY, so
+        // scrolling is impossible in non-interactive arena panes.
+        //
+        // We forward only recognized navigation escape sequences to avoid sending
+        // arbitrary user input to the agent in a mode designed to be non-interactive.
+        let pty_writer_for_stdin = session.pty_writer.clone();
+        let running_for_stdin = running.clone();
+        thread::spawn(move || {
+            use std::io::Read;
+            let stdin = std::io::stdin();
+            let mut stdin = stdin.lock();
+            let mut buf = [0u8; 256];
+            // Recognized navigation sequences:
+            //   Ctrl+Up:   ESC[1;5A
+            //   Ctrl+Down: ESC[1;5B
+            //   PageUp:    ESC[5~
+            //   PageDown:  ESC[6~
+            const CTRL_UP: &[u8] = b"\x1b[1;5A";
+            const CTRL_DOWN: &[u8] = b"\x1b[1;5B";
+            const PAGE_UP: &[u8] = b"\x1b[5~";
+            const PAGE_DOWN: &[u8] = b"\x1b[6~";
+
+            // Accumulate bytes across reads to handle sequences split across reads.
+            let mut accum = Vec::with_capacity(256);
+            while running_for_stdin.load(Ordering::SeqCst) {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break, // stdin closed
+                    Ok(n) => {
+                        accum.extend_from_slice(&buf[..n]);
+                        // Scan for recognized sequences and forward them.
+                        let mut i = 0;
+                        while i < accum.len() {
+                            let remaining = &accum[i..];
+                            let matched = if remaining.starts_with(CTRL_UP) {
+                                Some(CTRL_UP)
+                            } else if remaining.starts_with(CTRL_DOWN) {
+                                Some(CTRL_DOWN)
+                            } else if remaining.starts_with(PAGE_UP) {
+                                Some(PAGE_UP)
+                            } else if remaining.starts_with(PAGE_DOWN) {
+                                Some(PAGE_DOWN)
+                            } else {
+                                None
+                            };
+
+                            if let Some(seq) = matched {
+                                if let Ok(mut writer_opt) = pty_writer_for_stdin.lock() {
+                                    if let Some(ref mut writer) = *writer_opt {
+                                        let _ = writer.write_all(seq);
+                                        let _ = writer.flush();
+                                    }
+                                }
+                                i += seq.len();
+                            } else if remaining[0] == 0x1b && remaining.len() < 6 {
+                                // Possible partial escape sequence — wait for more data.
+                                break;
+                            } else {
+                                // Not a recognized sequence; skip this byte.
+                                i += 1;
+                            }
+                        }
+                        // Keep unprocessed partial data for the next read.
+                        accum.drain(..i);
+                    }
+                    Err(_) => break,
+                }
+            }
+            debug!("Headless stdin→PTY forwarder thread exiting");
+        });
+
         None
     } else {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
@@ -1413,6 +1487,52 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 let mut forward_to_pty = true;
                                 let mut call_view_model_update = true;
 
+                                // Ctrl+Up/Down (from tmux WheelUpPane/WheelDownPane bindings)
+                                // need the same has_local_scrollback check as the Event::Mouse
+                                // scroll handler. When there IS frame scrollback (Codex/Claude
+                                // Code after frame boundaries), scroll through the session
+                                // viewer's captured frames. When there ISN'T, forward to the
+                                // agent PTY as PageUp/PageDown so the agent can scroll
+                                // internally.
+                                if key.modifiers == crossterm::event::KeyModifiers::CONTROL
+                                    && matches!(
+                                        key.code,
+                                        crossterm::event::KeyCode::Up
+                                            | crossterm::event::KeyCode::Down
+                                    )
+                                {
+                                    let has_local_scrollback = {
+                                        let ts = view_model
+                                            .recording_terminal_state
+                                            .borrow();
+                                        ts.total_output_lines_in_memory()
+                                            > view_model.terminal_rows as usize
+                                    };
+
+                                    if has_local_scrollback {
+                                        // Session viewer handles the scroll through captured frames
+                                        let _ = view_model
+                                            .update(SessionViewerMsg::Key(key));
+                                    } else {
+                                        // No local scrollback — forward as PageUp/PageDown to the
+                                        // agent PTY so TUI agents can scroll internally.
+                                        let key_seq: &[u8] =
+                                            if key.code == crossterm::event::KeyCode::Up {
+                                                b"\x1b[5~" // PageUp
+                                            } else {
+                                                b"\x1b[6~" // PageDown
+                                            };
+                                        debug!(
+                                            key_code = ?key.code,
+                                            "Forwarding Ctrl+Up/Down as PageUp/PageDown to PTY \
+                                             (no local scrollback)"
+                                        );
+                                        let _ = session.write_input(key_seq);
+                                    }
+                                    forward_to_pty = false;
+                                    call_view_model_update = false;
+                                }
+
                                 if key.code == crossterm::event::KeyCode::Esc {
                                     // ESC behaviour (mirrors native claude/codex):
                                     //   1. Dismiss overlay / exit search (if active)
@@ -1533,14 +1653,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                             Event::Mouse(mouse_event) => {
                                 match mouse_event.kind {
-                                    MouseEventKind::Down(MouseButton::Left) => {
-                                        handle_mouse_click_for_view(
-                                            view_model,
-                                            viewer_config,
-                                            mouse_event.column,
-                                            mouse_event.row,
-                                        );
-                                    }
                                     MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
                                     | MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
                                         // ScrollLeft/ScrollRight are included because some
@@ -1596,7 +1708,22 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             let _ = session.write_input(key_seq);
                                         }
                                     }
-                                    _ => {}
+                                    _ => {
+                                        // Non-scroll mouse events: clicks, drags, releases, moves.
+                                        //
+                                        // With mouse_capture=false, tmux handles text selection
+                                        // (MouseDrag1Pane → copy-mode) natively. The only mouse
+                                        // events we receive are those tmux forwards, which is
+                                        // typically just left-clicks for gutter interaction.
+                                        if matches!(mouse_event.kind, MouseEventKind::Down(MouseButton::Left)) {
+                                            handle_mouse_click_for_view(
+                                                view_model,
+                                                viewer_config,
+                                                mouse_event.column,
+                                                mouse_event.row,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             Event::Paste(text) => {
