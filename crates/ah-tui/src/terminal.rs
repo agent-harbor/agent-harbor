@@ -100,8 +100,116 @@ impl TerminalConfig {
     }
 }
 
+/// Fallback TERM value used when the environment has none or when the
+/// configured TERM lacks a terminfo entry on this host.
+const TERM_FALLBACK: &str = "xterm-256color";
+
+/// Ensure `TERM` is set to a value with a valid terminfo entry.
+///
+/// Handles two distinct failure modes:
+///
+/// 1. **TERM absent** — common on fresh SSH sessions or stripped-down
+///    containers. crossterm/ratatui need it for capability detection.
+/// 2. **TERM set but terminfo missing** — e.g. `xterm-ghostty` is set
+///    by Ghostty but the host may not have the corresponding terminfo
+///    entry installed, causing tmux and curses-based tools to reject it
+///    as "unsuitable or missing terminal".
+///
+/// In both cases we fall back to `xterm-256color` which is ubiquitous
+/// and supports the features we need (alternate screen, mouse, 256
+/// colors).
+pub fn ensure_term_is_set() {
+    match std::env::var("TERM") {
+        Err(_) => {
+            tracing::warn!("TERM not set — defaulting to {TERM_FALLBACK}");
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::env::set_var("TERM", TERM_FALLBACK);
+            }
+        }
+        Ok(term) if !term_has_terminfo(&term) => {
+            tracing::warn!(
+                "TERM={term} has no terminfo entry on this host — \
+                 falling back to {TERM_FALLBACK}"
+            );
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::env::set_var("TERM", TERM_FALLBACK);
+            }
+        }
+        Ok(_) => { /* TERM is set and has a valid terminfo entry */ }
+    }
+}
+
+/// Check whether a terminfo entry exists for the given terminal name.
+///
+/// Searches the standard terminfo directory hierarchy:
+/// - `$TERMINFO` (user override)
+/// - `$HOME/.terminfo` (user-local)
+/// - Each directory in `$TERMINFO_DIRS` (colon-separated)
+/// - `/usr/share/terminfo` (Debian/Ubuntu, NixOS)
+/// - `/usr/lib/terminfo` (Arch, older distros)
+/// - `/etc/terminfo` (fallback)
+/// - `/lib/terminfo` (some embedded/minimal distros)
+///
+/// Each directory is probed with both letter-prefix (`x/xterm-256color`)
+/// and hex-prefix (`78/xterm-256color`) layouts since both conventions
+/// are in use across platforms.
+///
+/// References:
+/// - terminfo(5): <https://man7.org/linux/man-pages/man5/terminfo.5.html>
+/// - ncurses source `lib_setup.c` for search order
+fn term_has_terminfo(term: &str) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+
+    let first_char = &term[..1];
+    // Some systems (notably macOS / ncurses compiled with --with-hashed-db)
+    // use a hex-encoded first character as the subdirectory name.
+    let hex_first = format!("{:02x}", term.as_bytes()[0]);
+
+    // Build search path in priority order (matches ncurses resolution).
+    let mut dirs: Vec<String> = Vec::new();
+
+    if let Ok(ti) = std::env::var("TERMINFO") {
+        dirs.push(ti);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(format!("{home}/.terminfo"));
+    }
+    if let Ok(ti_dirs) = std::env::var("TERMINFO_DIRS") {
+        for d in ti_dirs.split(':') {
+            if !d.is_empty() {
+                dirs.push(d.to_string());
+            }
+        }
+    }
+    dirs.extend([
+        "/usr/share/terminfo".to_string(),
+        "/usr/lib/terminfo".to_string(),
+        "/etc/terminfo".to_string(),
+        "/lib/terminfo".to_string(),
+    ]);
+
+    for dir in &dirs {
+        for prefix in [first_char, hex_first.as_str()] {
+            let path = format!("{dir}/{prefix}/{term}");
+            if std::path::Path::new(&path).exists() {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
 /// Setup terminal for TUI with the specified configuration
 pub fn setup_terminal(config: TerminalConfig) -> Result<(), Box<dyn std::error::Error>> {
+    // Ensure TERM is present before any crossterm/ratatui call that
+    // queries terminal capabilities (e.g. `Terminal::new()`).
+    ensure_term_is_set();
+
     let mut stdout = io::stdout();
 
     // Reset cleanup flag so cleanup can run for this new session.
@@ -685,6 +793,142 @@ mod tests {
             key_event_to_bytes_with_features(&end, false),
             Some(b"\x1b[F".to_vec()),
             "End must be ESC [ F"
+        );
+    }
+
+    /// Guard for tests that mutate environment variables.
+    /// `std::env::set_var` / `remove_var` are process-global, so we
+    /// serialize tests that touch TERM via this mutex.
+    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// When TERM is absent, `ensure_term_is_set` should set xterm-256color.
+    #[test]
+    fn ensure_term_is_set_provides_fallback_when_absent() {
+        let log = std::fs::File::create("/tmp/ah-test-ensure-term-fallback.log").unwrap();
+        let _guard = log;
+
+        let _lock = ENV_MUTEX.lock().unwrap();
+
+        // Save and clear TERM
+        let original = std::env::var("TERM").ok();
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::env::remove_var("TERM");
+        }
+
+        ensure_term_is_set();
+        assert_eq!(
+            std::env::var("TERM").unwrap(),
+            "xterm-256color",
+            "TERM should default to xterm-256color when absent"
+        );
+
+        // Restore original value
+        #[allow(clippy::disallowed_methods)]
+        match original {
+            Some(val) => std::env::set_var("TERM", val),
+            None => std::env::remove_var("TERM"),
+        }
+    }
+
+    /// When TERM is already set to a value with a valid terminfo entry,
+    /// `ensure_term_is_set` must not overwrite it.
+    #[test]
+    fn ensure_term_is_set_preserves_existing_valid_value() {
+        let log = std::fs::File::create("/tmp/ah-test-ensure-term-preserves.log").unwrap();
+        let _guard = log;
+
+        let _lock = ENV_MUTEX.lock().unwrap();
+
+        // Save original and set a known-good value.
+        // xterm-256color is guaranteed to exist (it's our own fallback).
+        let original = std::env::var("TERM").ok();
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::env::set_var("TERM", "xterm-256color");
+        }
+
+        ensure_term_is_set();
+        assert_eq!(
+            std::env::var("TERM").unwrap(),
+            "xterm-256color",
+            "TERM should not be overwritten when it has a valid terminfo entry"
+        );
+
+        // Restore original value
+        #[allow(clippy::disallowed_methods)]
+        match original {
+            Some(val) => std::env::set_var("TERM", val),
+            None => std::env::remove_var("TERM"),
+        }
+    }
+
+    /// When TERM is set to a value WITHOUT a terminfo entry (e.g.
+    /// xterm-ghostty on a host that lacks it), `ensure_term_is_set`
+    /// must fall back to xterm-256color.
+    #[test]
+    fn ensure_term_is_set_replaces_invalid_terminfo() {
+        let log = std::fs::File::create("/tmp/ah-test-ensure-term-invalid.log").unwrap();
+        let _guard = log;
+
+        let _lock = ENV_MUTEX.lock().unwrap();
+
+        let original = std::env::var("TERM").ok();
+        // Use a deliberately nonexistent terminal name.
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::env::set_var("TERM", "absolutely-nonexistent-terminal-42");
+        }
+
+        ensure_term_is_set();
+        assert_eq!(
+            std::env::var("TERM").unwrap(),
+            TERM_FALLBACK,
+            "TERM should fall back when terminfo entry is missing"
+        );
+
+        // Restore original value
+        #[allow(clippy::disallowed_methods)]
+        match original {
+            Some(val) => std::env::set_var("TERM", val),
+            None => std::env::remove_var("TERM"),
+        }
+    }
+
+    /// `term_has_terminfo` returns true for xterm-256color, which is
+    /// universally available.
+    #[test]
+    fn term_has_terminfo_finds_xterm_256color() {
+        let log = std::fs::File::create("/tmp/ah-test-terminfo-lookup.log").unwrap();
+        let _guard = log;
+
+        assert!(
+            term_has_terminfo("xterm-256color"),
+            "xterm-256color must have a terminfo entry"
+        );
+    }
+
+    /// `term_has_terminfo` returns false for a nonexistent terminal.
+    #[test]
+    fn term_has_terminfo_rejects_nonexistent() {
+        let log = std::fs::File::create("/tmp/ah-test-terminfo-nonexistent.log").unwrap();
+        let _guard = log;
+
+        assert!(
+            !term_has_terminfo("absolutely-nonexistent-terminal-42"),
+            "Nonexistent terminal must not have a terminfo entry"
+        );
+    }
+
+    /// `term_has_terminfo` returns false for empty strings.
+    #[test]
+    fn term_has_terminfo_rejects_empty() {
+        let log = std::fs::File::create("/tmp/ah-test-terminfo-empty.log").unwrap();
+        let _guard = log;
+
+        assert!(
+            !term_has_terminfo(""),
+            "Empty terminal name must not have a terminfo entry"
         );
     }
 }

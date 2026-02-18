@@ -49,6 +49,29 @@ pub fn resolve_tmux_socket() -> String {
     DEFAULT_TMUX_SOCKET.to_string()
 }
 
+/// Check whether the current tmux session belongs to Agent Harbor.
+///
+/// Parses `$TMUX` (format: `/path/<socket>,<pid>,<window>` — see `tmux(1)`)
+/// and compares the socket name against AH's resolved socket. Returns `false`
+/// when not inside any tmux at all.
+///
+/// This is used to distinguish "user launched `ah tui` from their own tmux"
+/// (where we need to create a dedicated AH session) from "the dashboard is
+/// already running inside AH's tmux" (where we run directly).
+pub fn is_in_ah_tmux() -> bool {
+    let tmux_var = match std::env::var("TMUX") {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    // $TMUX format: "/tmp/tmux-1000/<socket>,<pid>,<window>"
+    // Extract the socket path (everything before the first comma).
+    let socket_path = tmux_var.split(',').next().unwrap_or("");
+    let ah_socket = resolve_tmux_socket();
+    // Compare by trailing path component — the full path varies by platform
+    // (e.g. /tmp/tmux-1000/agent-harbor vs /run/tmux/agent-harbor).
+    socket_path.ends_with(&format!("/{ah_socket}"))
+}
+
 /// Create a `Command` for tmux that targets the correct Agent Harbor socket.
 ///
 /// All tmux invocations within Agent Harbor should use this helper (or the
@@ -149,6 +172,16 @@ fn redact_tmux_args(args: &[&str]) -> Vec<String> {
     redacted
 }
 
+/// Maximum combined byte length for `-e` arguments passed to `tmux new-session`.
+///
+/// tmux uses `imsg` for client→server communication; the buffer size varies by
+/// version (2048 in older releases, 16384 in 3.3+).  We use a conservative
+/// threshold: if the serialised env arguments exceed this, we fall back to a
+/// wrapper script that sets the environment before exec-ing the shell.
+///
+/// See: <https://github.com/tmux/tmux/blob/master/imsg.h> (`MAX_IMSGSIZE`)
+const TMUX_ENV_INLINE_LIMIT: usize = 1536;
+
 fn build_new_session_args(
     session_name: &str,
     cwd: Option<&std::path::Path>,
@@ -166,13 +199,106 @@ fn build_new_session_args(
     }
 
     if let Some(env_vars) = env {
-        for (key, value) in env_vars.iter() {
-            args.push("-e".to_string());
-            args.push(format!("{}={}", key, value));
+        // Check whether the env vars fit within the tmux command buffer.
+        // Each entry adds `-e KEY=VALUE` (4 bytes overhead + key=value).
+        let env_bytes: usize = env_vars
+            .iter()
+            .map(|(k, v)| 4 + k.len() + 1 + v.len()) // "-e " + key + "=" + value
+            .sum();
+
+        if env_bytes <= TMUX_ENV_INLINE_LIMIT {
+            // Small enough — pass inline.
+            for (key, value) in env_vars.iter() {
+                args.push("-e".to_string());
+                args.push(format!("{}={}", key, value));
+            }
+        } else {
+            // Too large for inline — write a launcher script that sets
+            // the environment and exec's $SHELL. The session will run
+            // this script as its initial command, and subsequent
+            // `send-keys` delivers the dashboard command into the resulting
+            // shell.
+            if let Some(script_path) = write_env_launcher_script(env_vars) {
+                // Tell new-session to run the launcher as a shell command.
+                // The script exec's $SHELL so the pane ends up in a normal
+                // shell with all env vars set.
+                args.push(format!("sh {}", script_path.display()));
+            } else {
+                // Fallback: skip env injection and log a warning.
+                // The dashboard will still start but may lack PATH, etc.
+                warn!(
+                    "Failed to write env launcher script; env vars ({} bytes) \
+                     exceed tmux inline limit and cannot be passed",
+                    env_bytes
+                );
+            }
         }
     }
 
     args
+}
+
+/// Write a temporary shell script that exports the given environment
+/// variables and then exec's the user's shell (or `/bin/sh`).
+///
+/// Returns the path to the script, or `None` on failure.
+///
+/// The script is placed in `$TMPDIR` (or `/tmp`) and is deleted by the
+/// shell after sourcing via a self-removing `trap`.
+fn write_env_launcher_script(env_vars: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = dir.join(format!("ah-env-{pid}-{ts}.sh"));
+
+    let mut file = std::fs::File::create(&path).ok()?;
+
+    writeln!(file, "#!/bin/sh").ok()?;
+    writeln!(file, "# Agent Harbor environment launcher (auto-generated)").ok()?;
+    // Self-delete on exit so we don't leave temp files around.
+    writeln!(file, "trap 'rm -f \"{}\"' EXIT", path.display()).ok()?;
+
+    for (key, value) in env_vars {
+        // Shell-escape the value with single quotes. Any embedded
+        // single quotes are handled by ending the quote, inserting an
+        // escaped single quote, and re-opening the quote.
+        let escaped = value.replace('\'', "'\\''");
+        writeln!(file, "export {key}='{escaped}'").ok()?;
+    }
+
+    // Determine the user's shell. Prefer $SHELL from the env vars we're
+    // setting (the caller already resolved it), then the process env,
+    // then fall back to /bin/sh.
+    let shell = env_vars
+        .iter()
+        .find(|(k, _)| *k == "SHELL")
+        .map(|(_, v)| v.to_string())
+        .or_else(|| std::env::var("SHELL").ok())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+
+    writeln!(file, "exec '{}'", shell.replace('\'', "'\\''")).ok()?;
+
+    drop(file);
+
+    // Make executable (owner rwx).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    }
+
+    debug!(
+        path = %path.display(),
+        env_count = env_vars.len(),
+        "Wrote env launcher script for tmux session"
+    );
+
+    Some(path)
 }
 
 /// tmux multiplexer implementation
@@ -1104,6 +1230,101 @@ mod tests {
                 .any(|window| window == ["-e".to_string(), "HOME=/tmp/home".to_string()]),
             "expected HOME env injection in args: {args:?}"
         );
+    }
+
+    /// When env vars exceed the inline limit, `build_new_session_args`
+    /// must NOT include `-e` flags and instead produce a launcher script
+    /// reference (last arg starts with `sh /tmp/ah-env-`).
+    #[test]
+    fn build_new_session_args_uses_launcher_script_for_large_env() {
+        let mut log = TestLog::new("build_new_session_args_uses_launcher_script_for_large_env");
+
+        // Create a PATH value that far exceeds the inline limit.
+        let long_path = (0..200)
+            .map(|i| format!("/nix/store/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-pkg-{i}/bin"))
+            .collect::<Vec<_>>()
+            .join(":");
+        let env_vars: Vec<(&str, &str)> = vec![("PATH", long_path.as_str()), ("HOME", "/tmp/home")];
+
+        let _ = writeln!(log.file, "PATH length: {}", long_path.len());
+
+        let args = build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars));
+        let _ = writeln!(log.file, "args: {args:?}");
+
+        // Must NOT contain any -e flags.
+        assert!(
+            !args.contains(&"-e".to_string()),
+            "Large env vars must not be passed inline via -e; got args: {args:?}"
+        );
+
+        // Must contain a reference to a launcher script.
+        let last_arg = args.last().expect("args must not be empty");
+        assert!(
+            last_arg.starts_with("sh /tmp/ah-env-"),
+            "Last arg must reference a launcher script; got: {last_arg}"
+        );
+
+        // Verify the launcher script was created and contains the env vars.
+        let script_path = last_arg.strip_prefix("sh ").unwrap();
+        let script_content =
+            std::fs::read_to_string(script_path).expect("launcher script must exist");
+        let _ = writeln!(log.file, "script:\n{script_content}");
+
+        assert!(
+            script_content.contains("export PATH="),
+            "Launcher script must set PATH"
+        );
+        assert!(
+            script_content.contains("export HOME="),
+            "Launcher script must set HOME"
+        );
+        assert!(
+            script_content.contains("exec "),
+            "Launcher script must exec a shell"
+        );
+
+        // Clean up the temp script.
+        let _ = std::fs::remove_file(script_path);
+    }
+
+    /// When env vars are small, `build_new_session_args` passes them inline.
+    #[test]
+    fn build_new_session_args_uses_inline_for_small_env() {
+        let mut log = TestLog::new("build_new_session_args_uses_inline_for_small_env");
+
+        let env_vars = [("PATH", "/usr/bin"), ("HOME", "/tmp")];
+        let args = build_new_session_args("ah-test", Some(Path::new("/tmp/work")), Some(&env_vars));
+        let _ = writeln!(log.file, "args: {args:?}");
+
+        assert!(
+            args.contains(&"-e".to_string()),
+            "Small env vars must be passed inline via -e; got args: {args:?}"
+        );
+        // Must NOT contain a launcher script reference.
+        let has_script = args.iter().any(|a| a.starts_with("sh /tmp/ah-env-"));
+        assert!(
+            !has_script,
+            "Small env vars must not use a launcher script; got args: {args:?}"
+        );
+    }
+
+    /// The launcher script properly escapes single quotes in values.
+    #[test]
+    fn env_launcher_script_escapes_single_quotes() {
+        let mut log = TestLog::new("env_launcher_script_escapes_single_quotes");
+
+        let env_vars: Vec<(&str, &str)> = vec![("MY_VAR", "it's a test")];
+        let path = write_env_launcher_script(&env_vars).expect("script creation must succeed");
+        let content = std::fs::read_to_string(&path).expect("script must be readable");
+        let _ = writeln!(log.file, "script:\n{content}");
+
+        // The value must be properly escaped for sh single-quoting.
+        assert!(
+            content.contains("export MY_VAR='it'\\''s a test'"),
+            "Single quotes in values must be escaped; got:\n{content}"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Verifies that version() returns a valid version string when tmux is available.
@@ -2371,6 +2592,126 @@ mod tests {
         let _ = Command::new("tmux")
             .args(["-L", &socket, "kill-session", "-t", session])
             .output();
+    }
+
+    /// Guard for tests that mutate environment variables.
+    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// `is_in_ah_tmux()` returns true when `$TMUX` points to the AH socket.
+    #[test]
+    fn is_in_ah_tmux_returns_true_for_ah_socket() {
+        let mut log = TestLog::new("is_in_ah_tmux_returns_true_for_ah_socket");
+        let _lock = ENV_MUTEX.lock().unwrap();
+
+        let original_tmux = std::env::var("TMUX").ok();
+
+        // Simulate being inside AH's tmux. The $TMUX format is:
+        //   /tmp/tmux-<uid>/<socket>,<pid>,<window>
+        let ah_socket = resolve_tmux_socket();
+        let fake_tmux = format!("/tmp/tmux-1000/{ah_socket},12345,0");
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::env::set_var("TMUX", &fake_tmux);
+        }
+
+        let _ = writeln!(log.file, "TMUX={fake_tmux}, ah_socket={ah_socket}");
+        assert!(
+            is_in_ah_tmux(),
+            "is_in_ah_tmux() should return true when TMUX points to AH socket"
+        );
+
+        // Restore
+        #[allow(clippy::disallowed_methods)]
+        match original_tmux {
+            Some(val) => std::env::set_var("TMUX", val),
+            None => std::env::remove_var("TMUX"),
+        }
+    }
+
+    /// `is_in_ah_tmux()` returns false when `$TMUX` points to the user's default socket.
+    #[test]
+    fn is_in_ah_tmux_returns_false_for_user_socket() {
+        let mut log = TestLog::new("is_in_ah_tmux_returns_false_for_user_socket");
+        let _lock = ENV_MUTEX.lock().unwrap();
+
+        let original_tmux = std::env::var("TMUX").ok();
+
+        // Simulate being inside the user's own tmux (default socket = "default").
+        let fake_tmux = "/tmp/tmux-1000/default,67890,0";
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::env::set_var("TMUX", fake_tmux);
+        }
+
+        let _ = writeln!(log.file, "TMUX={fake_tmux}");
+        assert!(
+            !is_in_ah_tmux(),
+            "is_in_ah_tmux() should return false when TMUX points to user's default socket"
+        );
+
+        // Restore
+        #[allow(clippy::disallowed_methods)]
+        match original_tmux {
+            Some(val) => std::env::set_var("TMUX", val),
+            None => std::env::remove_var("TMUX"),
+        }
+    }
+
+    /// `is_in_ah_tmux()` returns false when `$TMUX` is not set.
+    #[test]
+    fn is_in_ah_tmux_returns_false_when_tmux_unset() {
+        let mut log = TestLog::new("is_in_ah_tmux_returns_false_when_tmux_unset");
+        let _lock = ENV_MUTEX.lock().unwrap();
+
+        let original_tmux = std::env::var("TMUX").ok();
+
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::env::remove_var("TMUX");
+        }
+
+        let _ = writeln!(log.file, "TMUX unset");
+        assert!(
+            !is_in_ah_tmux(),
+            "is_in_ah_tmux() should return false when TMUX is not set"
+        );
+
+        // Restore
+        #[allow(clippy::disallowed_methods)]
+        match original_tmux {
+            Some(val) => std::env::set_var("TMUX", val),
+            None => std::env::remove_var("TMUX"),
+        }
+    }
+
+    /// `is_in_ah_tmux()` handles TMUX values without commas (edge case).
+    #[test]
+    fn is_in_ah_tmux_handles_no_comma_format() {
+        let mut log = TestLog::new("is_in_ah_tmux_handles_no_comma_format");
+        let _lock = ENV_MUTEX.lock().unwrap();
+
+        let original_tmux = std::env::var("TMUX").ok();
+
+        let ah_socket = resolve_tmux_socket();
+        // Some tmux versions or edge cases might not include commas
+        let fake_tmux = format!("/tmp/tmux-1000/{ah_socket}");
+        #[allow(clippy::disallowed_methods)]
+        {
+            std::env::set_var("TMUX", &fake_tmux);
+        }
+
+        let _ = writeln!(log.file, "TMUX={fake_tmux} (no commas)");
+        assert!(
+            is_in_ah_tmux(),
+            "is_in_ah_tmux() should handle TMUX values without commas"
+        );
+
+        // Restore
+        #[allow(clippy::disallowed_methods)]
+        match original_tmux {
+            Some(val) => std::env::set_var("TMUX", val),
+            None => std::env::remove_var("TMUX"),
+        }
     }
 }
 

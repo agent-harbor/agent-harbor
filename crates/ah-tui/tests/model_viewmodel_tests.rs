@@ -1351,4 +1351,138 @@ mod viewmodel_tests {
             "Modal should be RepositorySearch after Ctrl+R from draft card"
         );
     }
+
+    // ── Bug 3: Empty catalog guard ─────────────────────────────────────
+
+    /// Helper to create a minimal `AgentChoice` for testing.
+    fn test_agent_choice(name: &str) -> AgentChoice {
+        AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: name.to_string(),
+            count: 1,
+            settings: Default::default(),
+            display_name: Some(name.to_string()),
+            acp_stdio_launch_command: None,
+        }
+    }
+
+    /// When check_background_loading receives empty agents but models
+    /// already exist, the existing catalog must be preserved.
+    #[test]
+    fn check_background_loading_empty_result_preserves_existing_models() {
+        let (mut log, log_path) =
+            create_viewmodel_test_log("check_background_loading_empty_preserves");
+        writeln!(log, "Setting up VM with existing models").unwrap();
+
+        let mut vm = create_test_view_model();
+
+        // Pre-populate models to simulate a successful initial load.
+        let existing_models = vec![
+            test_agent_choice("claude-sonnet"),
+            test_agent_choice("claude-opus"),
+        ];
+        vm.available_models = existing_models.clone();
+
+        // Wire up a oneshot that sends an empty vec (simulating a failed refresh).
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(Vec::new()).unwrap();
+
+        // Process the empty result.
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "After check_background_loading: {} models",
+            vm.available_models.len()
+        )
+        .unwrap();
+
+        assert_eq!(
+            vm.available_models.len(),
+            2,
+            "Existing models must be preserved when refresh returns empty. Log: {}",
+            log_path.display()
+        );
+        assert_eq!(vm.available_models[0].model, "claude-sonnet");
+        assert_eq!(vm.available_models[1].model, "claude-opus");
+        assert!(!vm.loading_models, "Loading flag must be cleared");
+        assert!(vm.agents_receiver.is_none(), "Receiver must be consumed");
+    }
+
+    /// When check_background_loading receives empty agents and NO models
+    /// exist yet, the empty result is accepted (initial load scenario).
+    #[test]
+    fn check_background_loading_empty_result_accepted_on_initial_load() {
+        let (mut log, log_path) =
+            create_viewmodel_test_log("check_background_loading_empty_initial");
+        writeln!(log, "Setting up VM with no existing models").unwrap();
+
+        let mut vm = create_test_view_model();
+        vm.available_models = Vec::new(); // No existing models.
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(Vec::new()).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "After check_background_loading: {} models",
+            vm.available_models.len()
+        )
+        .unwrap();
+
+        assert!(
+            vm.available_models.is_empty(),
+            "Empty result should be accepted when no models exist. Log: {}",
+            log_path.display()
+        );
+        assert!(!vm.loading_models, "Loading flag must be cleared");
+    }
+
+    /// When check_background_loading receives non-empty agents, the
+    /// model catalog must be replaced normally.
+    #[test]
+    fn check_background_loading_replaces_models_with_nonempty_result() {
+        let (mut log, log_path) = create_viewmodel_test_log("check_background_loading_replace");
+        writeln!(log, "Setting up VM with old models").unwrap();
+
+        let mut vm = create_test_view_model();
+        vm.available_models = vec![test_agent_choice("old-model")];
+
+        let new_models = vec![
+            test_agent_choice("new-sonnet"),
+            test_agent_choice("new-opus"),
+            test_agent_choice("new-haiku"),
+        ];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(new_models).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "After check_background_loading: {} models",
+            vm.available_models.len()
+        )
+        .unwrap();
+
+        assert_eq!(
+            vm.available_models.len(),
+            3,
+            "Models must be replaced with non-empty result. Log: {}",
+            log_path.display()
+        );
+        assert_eq!(vm.available_models[0].model, "new-sonnet");
+        assert!(!vm.loading_models, "Loading flag must be cleared");
+    }
 }
