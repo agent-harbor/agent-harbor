@@ -1602,3 +1602,383 @@ async fn non_interactive_arena_launch_sets_non_interactive_output_config() {
         common::format_log_hint(&log_path, &mut log)
     );
 }
+
+/// Regression test for the `unwrap_or_else` fallback in `launch_task()`.
+///
+/// When `advanced_options` is `None` (the path used by the GoButton handler
+/// before the fix in b4983226), `launch_task()` must internally fall back to
+/// `AdvancedLaunchOptions::from_settings()`. This test verifies that the
+/// fallback produces the same `TaskLaunchParams` as explicitly passing
+/// `Some(from_settings)`.
+///
+/// This is the critical call-site contract: `None` must behave identically
+/// to `Some(defaults)`.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn launch_task_none_options_falls_back_to_settings_defaults() {
+    let (mut log, log_path) =
+        common::create_test_log("launch_task_none_options_falls_back_to_settings_defaults");
+
+    // --- Path A: launch_task with None (the unwrap_or_else path) ---
+    let (launch_tx_a, mut launch_rx_a) = mpsc::unbounded_channel::<TaskLaunchParams>();
+    let tm_a: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx_a));
+    let mut vm_a = build_view_model_with_task_manager(tm_a);
+
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    };
+
+    let card_a = vm_a.draft_cards.get_mut(0).expect("draft card exists");
+    card_a.repository = repo.clone();
+    card_a.branch = "main".to_string();
+    card_a.selected_agents = vec![agent.clone()];
+    card_a.description.insert_str("Contract test task");
+
+    let launched_a = vm_a.launch_task(
+        0,
+        ah_core::SplitMode::None,
+        false,
+        None,
+        None,
+        None, // <-- the critical path: None advanced_options
+    );
+    assert!(
+        launched_a,
+        "expected launch with None options to validate (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let captured_a = timeout(Duration::from_secs(2), launch_rx_a.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for TaskLaunchParams (path A) (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "TaskLaunchParams channel closed (path A) (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        });
+
+    // --- Path B: launch_task with Some(from_settings) (explicit path) ---
+    let (launch_tx_b, mut launch_rx_b) = mpsc::unbounded_channel::<TaskLaunchParams>();
+    let tm_b: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx_b));
+    let mut vm_b = build_view_model_with_task_manager(tm_b);
+
+    let card_b = vm_b.draft_cards.get_mut(0).expect("draft card exists");
+    card_b.repository = repo;
+    card_b.branch = "main".to_string();
+    card_b.selected_agents = vec![agent];
+    card_b.description.insert_str("Contract test task");
+
+    let defaults = ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
+        &vm_b.settings,
+    );
+
+    let launched_b = vm_b.launch_task(
+        0,
+        ah_core::SplitMode::None,
+        false,
+        None,
+        None,
+        Some(defaults), // <-- explicit path
+    );
+    assert!(
+        launched_b,
+        "expected launch with Some(defaults) to validate (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let captured_b = timeout(Duration::from_secs(2), launch_rx_b.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for TaskLaunchParams (path B) (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "TaskLaunchParams channel closed (path B) (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        });
+
+    // --- Compare the two paths ---
+    writeln!(
+        log,
+        "Path A (None): non_interactive={}, interactive_mode={:?}, agent_ui_style={:?}",
+        captured_a.output_config().non_interactive,
+        captured_a.interactive_mode(),
+        captured_a.output_config().agent_ui_style,
+    )
+    .expect("write log");
+    writeln!(
+        log,
+        "Path B (Some): non_interactive={}, interactive_mode={:?}, agent_ui_style={:?}",
+        captured_b.output_config().non_interactive,
+        captured_b.interactive_mode(),
+        captured_b.output_config().agent_ui_style,
+    )
+    .expect("write log");
+
+    assert_eq!(
+        captured_a.output_config().non_interactive,
+        captured_b.output_config().non_interactive,
+        "non_interactive mismatch between None and Some(defaults) paths (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        captured_a.interactive_mode(),
+        captured_b.interactive_mode(),
+        "interactive_mode mismatch between None and Some(defaults) paths (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        captured_a.output_config().agent_ui_style,
+        captured_b.output_config().agent_ui_style,
+        "agent_ui_style mismatch between None and Some(defaults) paths (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        captured_a.output_config().output_format,
+        captured_b.output_config().output_format,
+        "output_format mismatch between None and Some(defaults) paths (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+/// Regression test: arena mode with `None` advanced_options must still produce
+/// `non_interactive=true` in the output config (the `unwrap_or_else` fallback
+/// path must set `arena_non_interactive` from default settings).
+///
+/// This tests the combination of:
+/// 1. `arena_mode_enabled = true` on the draft card
+/// 2. `advanced_options = None` passed to `launch_task`
+/// 3. Default `Settings::arena_non_interactive()` returns `true`
+///
+/// Before the fix (b4983226), this combination produced `non_interactive=false`
+/// because `None` skipped the entire options block.
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn arena_launch_with_none_options_applies_non_interactive_default() {
+    let (mut log, log_path) =
+        common::create_test_log("arena_launch_with_none_options_applies_non_interactive_default");
+
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<TaskLaunchParams>();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx));
+    let mut vm = build_view_model_with_task_manager(task_manager);
+
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
+
+    let primary = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "opus".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("Claude Opus".to_string()),
+        acp_stdio_launch_command: None,
+    };
+    let opponent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("GPT-5".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card exists");
+    card.repository = repo;
+    card.branch = "main".to_string();
+    card.selected_agents = vec![primary, opponent];
+    card.description.insert_str("Arena None-options regression");
+    card.arena_mode_enabled = true;
+
+    // Verify default settings have arena_non_interactive = true.
+    assert!(
+        vm.settings.arena_non_interactive(),
+        "default Settings.arena_non_interactive() must be true (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let launched = vm.launch_task(
+        0,
+        ah_core::SplitMode::None,
+        false,
+        None,
+        None,
+        None, // <-- GoButton-style: no explicit options
+    );
+    assert!(
+        launched,
+        "expected arena launch with None options to validate (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let captured = timeout(Duration::from_secs(2), launch_rx.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for TaskLaunchParams (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "TaskLaunchParams channel closed (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        });
+
+    writeln!(
+        log,
+        "Captured: non_interactive={}, agent_ui_style={:?}",
+        captured.output_config().non_interactive,
+        captured.output_config().agent_ui_style,
+    )
+    .expect("write log");
+
+    assert!(
+        captured.output_config().non_interactive,
+        "arena launch with None advanced_options must produce non_interactive=true \
+         via unwrap_or_else fallback to from_settings() (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    // Non-interactive arena forces native UI style so agent panes produce visible output
+    assert_eq!(
+        captured.output_config().agent_ui_style,
+        ah_domain_types::AgentUiStyle::Native,
+        "non-interactive arena must force Native agent_ui_style (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}
+
+/// Config round-trip: Settings with custom values flow through
+/// `from_settings()` → `launch_task()` → `TaskLaunchParams` correctly.
+///
+/// This verifies the full override chain:
+/// 1. Settings values (simulating config.toml overrides)
+/// 2. `AdvancedLaunchOptions::from_settings()` picks them up
+/// 3. `launch_task()` with None falls back to from_settings
+/// 4. The resulting TaskLaunchParams reflect the settings
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn settings_override_chain_flows_to_launch_params() {
+    let (mut log, log_path) =
+        common::create_test_log("settings_override_chain_flows_to_launch_params");
+
+    let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<TaskLaunchParams>();
+    let task_manager: Arc<dyn TaskManager> = Arc::new(CapturingLaunchTaskManager::new(launch_tx));
+    let mut vm = build_view_model_with_task_manager(task_manager);
+
+    // Override settings to non-default values (simulating user config.toml)
+    vm.settings.allow_network = Some(true); // default is false
+    vm.settings.record_output = Some(true); // default is false
+    vm.settings.output_format = Some("json".to_string()); // default is "stream-json"
+
+    // Verify from_settings picks up the overrides
+    let options = ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions::from_settings(
+        &vm.settings,
+    );
+    writeln!(
+        log,
+        "from_settings: allow_egress={}, record_output={}, output_format={}",
+        options.allow_egress, options.record_output, options.output_format,
+    )
+    .expect("write log");
+    assert!(
+        options.allow_egress,
+        "from_settings must reflect allow_network=true"
+    );
+    assert!(
+        options.record_output,
+        "from_settings must reflect record_output=true"
+    );
+    assert_eq!(
+        options.output_format, "json",
+        "from_settings must reflect output_format"
+    );
+
+    // Now launch with None to exercise the unwrap_or_else path
+    let repo = std::env::current_dir().expect("current_dir").to_string_lossy().to_string();
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "sonnet".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    };
+
+    let card = vm.draft_cards.get_mut(0).expect("draft card exists");
+    card.repository = repo;
+    card.branch = "main".to_string();
+    card.selected_agents = vec![agent];
+    card.description.insert_str("Config round-trip test");
+
+    let launched = vm.launch_task(0, ah_core::SplitMode::None, false, None, None, None);
+    assert!(
+        launched,
+        "expected launch to validate (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+
+    let captured = timeout(Duration::from_secs(2), launch_rx.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timeout waiting for TaskLaunchParams (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "TaskLaunchParams channel closed (log: {})",
+                common::format_log_hint(&log_path, &mut log)
+            )
+        });
+
+    writeln!(
+        log,
+        "Captured: output_format={:?}, allow_egress={:?}",
+        captured.output_config().output_format,
+        captured.allow_egress(),
+    )
+    .expect("write log");
+
+    assert_eq!(
+        captured.output_config().output_format,
+        ah_domain_types::OutputFormat::Json,
+        "output_format override must flow through (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        captured.allow_egress(),
+        Some(true),
+        "allow_network override must flow through to allow_egress (log: {})",
+        common::format_log_hint(&log_path, &mut log)
+    );
+}

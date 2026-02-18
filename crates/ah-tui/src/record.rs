@@ -7,6 +7,7 @@
 // and provides a basic viewer for monitoring the session.
 
 use crate::agent_session_loop::run_session_viewer;
+use crate::event_routing::{self, ScrollRouting};
 use crate::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
 use crate::terminal::{self, TerminalConfig};
 use crate::theme::Theme;
@@ -1280,6 +1281,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         //
         // We forward only recognized navigation escape sequences to avoid sending
         // arbitrary user input to the agent in a mode designed to be non-interactive.
+        // See `event_routing::extract_navigation_sequences` for the parsing logic.
         let pty_writer_for_stdin = session.pty_writer.clone();
         let running_for_stdin = running.clone();
         thread::spawn(move || {
@@ -1287,15 +1289,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             let stdin = std::io::stdin();
             let mut stdin = stdin.lock();
             let mut buf = [0u8; 256];
-            // Recognized navigation sequences:
-            //   Ctrl+Up:   ESC[1;5A
-            //   Ctrl+Down: ESC[1;5B
-            //   PageUp:    ESC[5~
-            //   PageDown:  ESC[6~
-            const CTRL_UP: &[u8] = b"\x1b[1;5A";
-            const CTRL_DOWN: &[u8] = b"\x1b[1;5B";
-            const PAGE_UP: &[u8] = b"\x1b[5~";
-            const PAGE_DOWN: &[u8] = b"\x1b[6~";
 
             // Accumulate bytes across reads to handle sequences split across reads.
             let mut accum = Vec::with_capacity(256);
@@ -1304,40 +1297,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     Ok(0) => break, // stdin closed
                     Ok(n) => {
                         accum.extend_from_slice(&buf[..n]);
-                        // Scan for recognized sequences and forward them.
-                        let mut i = 0;
-                        while i < accum.len() {
-                            let remaining = &accum[i..];
-                            let matched = if remaining.starts_with(CTRL_UP) {
-                                Some(CTRL_UP)
-                            } else if remaining.starts_with(CTRL_DOWN) {
-                                Some(CTRL_DOWN)
-                            } else if remaining.starts_with(PAGE_UP) {
-                                Some(PAGE_UP)
-                            } else if remaining.starts_with(PAGE_DOWN) {
-                                Some(PAGE_DOWN)
-                            } else {
-                                None
-                            };
-
-                            if let Some(seq) = matched {
-                                if let Ok(mut writer_opt) = pty_writer_for_stdin.lock() {
-                                    if let Some(ref mut writer) = *writer_opt {
-                                        let _ = writer.write_all(seq);
-                                        let _ = writer.flush();
-                                    }
+                        let (sequences, consumed) =
+                            event_routing::extract_navigation_sequences(&accum);
+                        for seq in sequences {
+                            if let Ok(mut writer_opt) = pty_writer_for_stdin.lock() {
+                                if let Some(ref mut writer) = *writer_opt {
+                                    let _ = writer.write_all(seq);
+                                    let _ = writer.flush();
                                 }
-                                i += seq.len();
-                            } else if remaining[0] == 0x1b && remaining.len() < 6 {
-                                // Possible partial escape sequence — wait for more data.
-                                break;
-                            } else {
-                                // Not a recognized sequence; skip this byte.
-                                i += 1;
                             }
                         }
                         // Keep unprocessed partial data for the next read.
-                        accum.drain(..i);
+                        accum.drain(..consumed);
                     }
                     Err(_) => break,
                 }
@@ -1501,33 +1472,33 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             | crossterm::event::KeyCode::Down
                                     )
                                 {
-                                    let has_local_scrollback = {
+                                    let is_up = key.code == crossterm::event::KeyCode::Up;
+                                    let total_lines = {
                                         let ts = view_model
                                             .recording_terminal_state
                                             .borrow();
                                         ts.total_output_lines_in_memory()
-                                            > view_model.terminal_rows as usize
                                     };
-
-                                    if has_local_scrollback {
-                                        // Session viewer handles the scroll through captured frames
-                                        let _ = view_model
-                                            .update(SessionViewerMsg::Key(key));
-                                    } else {
-                                        // No local scrollback — forward as PageUp/PageDown to the
-                                        // agent PTY so TUI agents can scroll internally.
-                                        let key_seq: &[u8] =
-                                            if key.code == crossterm::event::KeyCode::Up {
-                                                b"\x1b[5~" // PageUp
-                                            } else {
-                                                b"\x1b[6~" // PageDown
-                                            };
-                                        debug!(
-                                            key_code = ?key.code,
-                                            "Forwarding Ctrl+Up/Down as PageUp/PageDown to PTY \
-                                             (no local scrollback)"
-                                        );
-                                        let _ = session.write_input(key_seq);
+                                    match event_routing::route_scroll(
+                                        total_lines,
+                                        view_model.terminal_rows,
+                                        is_up,
+                                    ) {
+                                        ScrollRouting::LocalViewer { .. } => {
+                                            // Session viewer handles scroll through captured frames
+                                            let _ = view_model
+                                                .update(SessionViewerMsg::Key(key));
+                                        }
+                                        ScrollRouting::ForwardToPty { is_up } => {
+                                            // No local scrollback — forward as PageUp/PageDown
+                                            let key_seq = event_routing::scroll_forward_sequence(is_up);
+                                            debug!(
+                                                key_code = ?key.code,
+                                                "Forwarding Ctrl+Up/Down as PageUp/PageDown to PTY \
+                                                 (no local scrollback)"
+                                            );
+                                            let _ = session.write_input(key_seq);
+                                        }
                                     }
                                     forward_to_pty = false;
                                     call_view_model_update = false;
@@ -1664,48 +1635,37 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
                                         );
 
-                                        // If the agent's terminal state has scrollback content
-                                        // beyond the visible screen, handle scrolling locally in the
-                                        // session viewer. Otherwise, forward the scroll event to the
-                                        // agent's PTY so TUI agents (Codex, Claude Code, etc.) that
-                                        // manage their own viewport can handle scrolling themselves.
-                                        let has_local_scrollback = {
+                                        // Route scroll based on whether the session viewer has
+                                        // captured frame scrollback beyond the visible viewport.
+                                        let total_lines = {
                                             let ts = view_model.recording_terminal_state.borrow();
                                             ts.total_output_lines_in_memory()
-                                                > view_model.terminal_rows as usize
                                         };
-
-                                        if has_local_scrollback {
-                                            let msg = if is_up {
-                                                SessionViewerMsg::MouseScrollUp
-                                            } else {
-                                                SessionViewerMsg::MouseScrollDown
-                                            };
-                                            let _ = view_model.update(msg);
-                                        } else {
-                                            // No local scrollback — the agent is a TUI app
-                                            // (Codex, Claude Code, etc.) that manages its own
-                                            // viewport via cursor positioning and never produces
-                                            // scrollback in the vt100 parser.
-                                            //
-                                            // Forward the scroll as keyboard Page Up / Page Down
-                                            // escape sequences directly to the agent's PTY,
-                                            // bypassing the session viewer's key handler. This
-                                            // works universally: the agent doesn't need to have
-                                            // enabled mouse tracking, and standard TUI frameworks
-                                            // respond to Page Up/Down for viewport scrolling.
-                                            //
-                                            // Page Up = ESC[5~, Page Down = ESC[6~
-                                            let key_seq: &[u8] = if is_up {
-                                                b"\x1b[5~"
-                                            } else {
-                                                b"\x1b[6~"
-                                            };
-                                            debug!(
-                                                is_up,
-                                                "Forwarding scroll as Page Up/Down to agent PTY (no local scrollback)"
-                                            );
-                                            let _ = session.write_input(key_seq);
+                                        match event_routing::route_scroll(
+                                            total_lines,
+                                            view_model.terminal_rows,
+                                            is_up,
+                                        ) {
+                                            ScrollRouting::LocalViewer { is_up } => {
+                                                let msg = if is_up {
+                                                    SessionViewerMsg::MouseScrollUp
+                                                } else {
+                                                    SessionViewerMsg::MouseScrollDown
+                                                };
+                                                let _ = view_model.update(msg);
+                                            }
+                                            ScrollRouting::ForwardToPty { is_up } => {
+                                                // No local scrollback — the agent is a TUI app
+                                                // (Codex, Claude Code, etc.) that manages its own
+                                                // viewport via cursor positioning. Forward as
+                                                // PageUp/PageDown to the agent's PTY.
+                                                let key_seq = event_routing::scroll_forward_sequence(is_up);
+                                                debug!(
+                                                    is_up,
+                                                    "Forwarding scroll as Page Up/Down to agent PTY (no local scrollback)"
+                                                );
+                                                let _ = session.write_input(key_seq);
+                                            }
                                         }
                                     }
                                     _ => {

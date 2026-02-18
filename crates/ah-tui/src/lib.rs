@@ -11,6 +11,7 @@ pub mod agent_session_loop;
 pub mod dashboard_loop;
 pub mod error;
 pub mod event;
+pub mod event_routing;
 pub mod golden;
 pub mod msg;
 pub mod record;
