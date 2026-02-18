@@ -40,9 +40,8 @@
         ../assets
         ../resources
         ../specs
-        # Required for [patch.crates-io] entries in root Cargo.toml —
-        # cargo validates all patch paths even when the patched crates
-        # are behind platform-specific (Windows-only) target conditionals.
+        # Windows-specific vendored dependencies (detours-rs, winfsp-sys)
+        # Required in Cargo workspace even for Linux builds
         ../third_party
       ];
       rustWorkspaceSource = fs.toSource {
