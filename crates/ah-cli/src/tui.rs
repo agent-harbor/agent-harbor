@@ -610,6 +610,13 @@ impl TuiArgs {
         repositories_config: Option<RepositoriesConfig>,
         tui_config: TuiConfig,
     ) -> Result<()> {
+        // Ensure TERM is set to a value with a valid terminfo entry BEFORE
+        // any tmux interaction.  tmux rejects sessions when TERM points to
+        // a missing terminfo entry (e.g. `xterm-ghostty` on hosts that lack
+        // Ghostty's terminfo).  Doing this early prevents the "missing or
+        // unsuitable terminal" error from tmux new-session/start-server.
+        ah_tui::terminal::ensure_term_is_set();
+
         // Validate and apply --name isolation before any multiplexer/env detection.
         // Setting AH_TMUX_SOCKET early ensures `resolve_tmux_socket()` picks up the
         // derived socket in all downstream paths. AH_INSTANCE_NAME is read by the
@@ -664,8 +671,39 @@ impl TuiArgs {
         // as auto-detection mode.
         let is_auto = self.multiplexer.as_ref().is_none_or(|m| m.is_auto());
 
-        match (is_auto, multiplexer_choice) {
-            // Auto mode: detect terminal environment and choose appropriate action
+        match (is_auto, &multiplexer_choice) {
+            // Auto mode: inside user's own tmux (not AH's) — create a
+            // dedicated AH session instead of running directly in the
+            // user's pane.  Without this, task management targets
+            // `tmux -L agent-harbor` (a different server) and
+            // Open/Interrupt/state-update all miss.
+            (true, MultiplexerChoice::InSupportedMultiplexer(ref mux_type))
+                if matches!(mux_type, ah_domain_types::MultiplexerType::Tmux)
+                    && !ah_mux::tmux::is_in_ah_tmux() =>
+            {
+                tracing::info!(
+                    "Inside user's tmux session (not agent-harbor) — \
+                     creating dedicated AH tmux session"
+                );
+                // Clear tmux env vars so the session-creation path does
+                // not short-circuit with "already inside tmux".
+                #[allow(clippy::disallowed_methods)]
+                {
+                    std::env::remove_var("TMUX");
+                    std::env::remove_var("TMUX_PANE");
+                }
+                let multiplexer = self.create_multiplexer(&tui_config)?;
+                self.create_and_enter_multiplexer_session(
+                    repo,
+                    &*multiplexer,
+                    fs_snapshots,
+                    tui_config.clone(),
+                    auto_name.as_deref(),
+                )
+                .await
+            }
+            // Auto mode: inside AH's own tmux (or another supported
+            // multiplexer) — run the dashboard directly.
             (true, MultiplexerChoice::InSupportedMultiplexer(multiplexer_type)) => {
                 tracing::info!(
                    multiplexer_type = ?multiplexer_type,
@@ -858,6 +896,10 @@ impl TuiArgs {
             "USER",
             "LOGNAME",
             "SHELL",
+            // TERM must reach the tmux session so crossterm/ratatui can
+            // detect color capabilities. Without it, fresh SSH sessions
+            // crash because TERM is unset.
+            "TERM",
             "XDG_CONFIG_HOME",
             "XDG_CACHE_HOME",
             "XDG_DATA_HOME",

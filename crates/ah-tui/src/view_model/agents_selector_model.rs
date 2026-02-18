@@ -8745,23 +8745,37 @@ impl ViewModel {
         // Check if agents have been loaded
         if let Some(receiver) = self.agents_receiver.as_mut() {
             if let Ok(agents) = receiver.try_recv() {
-                self.available_models = agents;
-                self.last_agents_refresh_at = Some(Instant::now());
-                tracing::info!(
-                    "Populated agent picker with {} models",
-                    self.available_models.len()
-                );
-                for card in &mut self.draft_cards {
-                    crate::view_model::arena::refresh_arena_state(card, &self.available_models);
-                }
+                // Don't let a failed refresh wipe an existing model catalog.
+                // An empty result means the enumerator couldn't reach any
+                // agent providers (auth failure, network, etc.).
+                if agents.is_empty() && !self.available_models.is_empty() {
+                    tracing::warn!(
+                        "Agent catalog refresh returned empty — keeping {} existing models",
+                        self.available_models.len()
+                    );
+                    self.loading_models = false;
+                    self.agents_receiver = None;
+                    // Still trigger redraw to clear the loading indicator.
+                    self.needs_redraw = true;
+                } else {
+                    self.available_models = agents;
+                    self.last_agents_refresh_at = Some(Instant::now());
+                    tracing::info!(
+                        "Populated agent picker with {} models",
+                        self.available_models.len()
+                    );
+                    for card in &mut self.draft_cards {
+                        crate::view_model::arena::refresh_arena_state(card, &self.available_models);
+                    }
 
-                // Refresh modal if we are currently selecting models, to show the newly discovered ones
-                if self.modal_state == ModalState::ModelSearch {
-                    self.open_modal(ModalState::ModelSearch);
+                    // Refresh modal if we are currently selecting models, to show the newly discovered ones
+                    if self.modal_state == ModalState::ModelSearch {
+                        self.open_modal(ModalState::ModelSearch);
+                    }
+                    self.loading_models = false;
+                    self.agents_receiver = None;
+                    self.needs_redraw = true; // Trigger redraw to update UI
                 }
-                self.loading_models = false;
-                self.agents_receiver = None;
-                self.needs_redraw = true; // Trigger redraw to update UI
             }
         }
     }
