@@ -319,6 +319,9 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
+      - name: Install dependencies
+        run: yarn install
+
       - name: Build Electron Linux x64 packages
         run: nix develop -c just build-electron-linux-x64
 
@@ -376,6 +379,9 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+
+      - name: Install dependencies
+        run: yarn install
 
       - name: Build Electron Linux arm64 packages
         run: nix develop -c just build-electron-linux-arm64
@@ -620,7 +626,10 @@ jobs:
       # Import the Developer ID Application certificate into a temporary
       # keychain that is destroyed in the cleanup step. The partition list
       # grants codesign access without an interactive prompt.
+      # Note: Uses /bin/bash explicitly to ensure access to macOS system tools
+      # like 'security' which aren't available inside the Nix shell.
       - name: Import Code Signing Certificate
+        shell: /bin/bash -e {0}
         env:
           CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
           CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
@@ -790,8 +799,10 @@ jobs:
       # Always destroy the ephemeral keychain and remove sensitive files,
       # even if earlier steps failed. This prevents credentials from
       # persisting on the self-hosted runner between jobs.
+      # Note: Uses /bin/bash explicitly to ensure access to macOS 'security' command.
       - name: Clean Up Keychain and Credentials
         if: always()
+        shell: /bin/bash -e {0}
         run: |
           security delete-keychain build.keychain || true
           rm -f ~/private_keys/AuthKey.p8 || true
