@@ -45,6 +45,9 @@ pub struct ArenaSideViewModel {
     pub cumulative_running: chrono::Duration,
     /// When the most recent Running period started (None when not running).
     pub last_running_start: Option<DateTime<Utc>>,
+    /// Lines scrolled back from the bottom (0 = auto-follow at tail).
+    /// Increased by mouse scroll up in the output pane.
+    pub scroll_offset: usize,
 }
 
 impl ArenaSideViewModel {
@@ -153,6 +156,7 @@ impl ArenaTaskViewModel {
                 estimated_output_tokens: 0,
                 cumulative_running: chrono::Duration::zero(),
                 last_running_start: None,
+                scroll_offset: 0,
             },
             right: ArenaSideViewModel {
                 agent: agents[1].clone(),
@@ -166,6 +170,7 @@ impl ArenaTaskViewModel {
                 estimated_output_tokens: 0,
                 cumulative_running: chrono::Duration::zero(),
                 last_running_start: None,
+                scroll_offset: 0,
             },
         })
     }
@@ -1457,7 +1462,11 @@ impl TaskExecutionViewModel {
         }
 
         if let Some(line) = summarize_event_for_dashboard(&event) {
-            let max_rows = settings.activity_rows();
+            // Arena panes use a larger buffer than the default activity_rows()
+            // so that completed/dead agents have scrollable output history.
+            // The dashboard render clips to the visible pane height; the extra
+            // lines exist solely for scroll-back.
+            const ARENA_OUTPUT_BUFFER: usize = 500;
             if let Some(arena) = self.arena.as_mut() {
                 let side = arena
                     .side_for_session_id(session_id)
@@ -1469,7 +1478,11 @@ impl TaskExecutionViewModel {
                     };
                     // Strip ANSI escape sequences before storing: raw codes
                     // appear as garbled text in ratatui Paragraph widgets.
-                    push_trimmed(target, sanitize_display_text(&line, None), max_rows);
+                    push_trimmed(
+                        target,
+                        sanitize_display_text(&line, None),
+                        ARENA_OUTPUT_BUFFER,
+                    );
                     self.needs_redraw = true;
                 }
             }
@@ -1761,6 +1774,31 @@ impl TaskExecutionViewModel {
     /// Clear the needs_redraw flag (call after redrawing)
     pub fn clear_needs_redraw(&mut self) {
         self.needs_redraw = false;
+    }
+
+    /// Scroll an arena side's output pane.
+    ///
+    /// `lines` > 0 scrolls up (back in history), `lines` < 0 scrolls down
+    /// (towards the tail). The offset is clamped to the available history.
+    pub fn scroll_arena_output(&mut self, side: ArenaSide, lines: isize) {
+        let arena = match self.arena.as_mut() {
+            Some(a) => a,
+            None => return,
+        };
+        let side_vm = match side {
+            ArenaSide::Left => &mut arena.left,
+            ArenaSide::Right => &mut arena.right,
+        };
+        let max_offset = side_vm.recent_output.len().saturating_sub(1);
+        let new_offset = if lines > 0 {
+            side_vm.scroll_offset.saturating_add(lines as usize).min(max_offset)
+        } else {
+            side_vm.scroll_offset.saturating_sub(lines.unsigned_abs())
+        };
+        if new_offset != side_vm.scroll_offset {
+            side_vm.scroll_offset = new_offset;
+            self.needs_redraw = true;
+        }
     }
 }
 
@@ -3045,6 +3083,7 @@ mod tests {
             estimated_output_tokens: 0,
             cumulative_running: chrono::Duration::zero(),
             last_running_start: None,
+            scroll_offset: 0,
         };
         assert!(side.elapsed(Utc::now()).is_none());
     }
@@ -3074,6 +3113,7 @@ mod tests {
             estimated_output_tokens: 0,
             cumulative_running: chrono::Duration::zero(),
             last_running_start: None,
+            scroll_offset: 0,
         };
         let elapsed = side.elapsed(Utc::now()).unwrap();
         // Should be approximately 10 seconds (±1s for test timing).
@@ -3106,6 +3146,7 @@ mod tests {
             estimated_output_tokens: 0,
             cumulative_running: chrono::Duration::zero(),
             last_running_start: None,
+            scroll_offset: 0,
         };
         let elapsed = side.elapsed(Utc::now()).unwrap();
         assert_eq!(elapsed.num_seconds(), 30);
@@ -7214,6 +7255,7 @@ mod tests {
             estimated_output_tokens: 0,
             cumulative_running: chrono::Duration::seconds(5),
             last_running_start: Some(start),
+            scroll_offset: 0,
         };
         // Should be cumulative(5) + in-progress(~10) = ~15s
         let dur = side.running_duration(Utc::now());

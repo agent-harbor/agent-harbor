@@ -579,6 +579,7 @@ fn create_test_arena_card(
             estimated_output_tokens: 3200,
             cumulative_running: chrono::Duration::zero(),
             last_running_start: None,
+            scroll_offset: 0,
         },
         right: ArenaSideViewModel {
             agent: right_agent.clone(),
@@ -596,6 +597,7 @@ fn create_test_arena_card(
             estimated_output_tokens: 4500,
             cumulative_running: chrono::Duration::zero(),
             last_running_start: None,
+            scroll_offset: 0,
         },
     };
 
