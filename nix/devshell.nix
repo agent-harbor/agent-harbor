@@ -151,6 +151,7 @@
           pkgs.pacman # Arch Linux repository management (repo-add command)
           pkgs.rclone # Cloud storage sync (for Cloudflare R2 uploads)
           pkgs.p7zip # 7zip for electron-builder (USE_SYSTEM_7ZA=true avoids dynamically linked 7zip-bin)
+          pkgs.fpm # Ruby-based packaging tool for electron-builder (USE_SYSTEM_FPM=true avoids dynamically linked fpm)
           # M17: nfpm for lightweight deb/rpm packaging from portable binaries
           pkgs.nfpm # Packaging tool for creating .deb/.rpm from config files
           # dpkg for post-processing bundled .deb packages (adding symlinks)
