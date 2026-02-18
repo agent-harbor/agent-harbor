@@ -328,7 +328,8 @@ jobs:
       - name: Collect x64 artifacts
         run: |
           mkdir -p dist
-          VERSION=$(node -p "require('./electron-app/package.json').version")
+          # Extract version from package.json without requiring node in PATH
+          VERSION=$(grep -o '"version": *"[^"]*"' electron-app/package.json | head -1 | grep -o '[0-9][0-9.]*')
           echo "Electron app version: ${VERSION}"
 
           # Find and copy all x64 packages
@@ -339,7 +340,6 @@ jobs:
             echo "Found release directory: $RELEASE_DIR"
             # Copy x64 packages (match x64, amd64, x86_64 naming)
             find "$RELEASE_DIR" -type f \( \
-              -name "*x64*.AppImage" -o \
               -name "*amd64*.deb" -o \
               -name "*x86_64*.rpm" \
             \) -exec cp {} dist/ \;
@@ -347,7 +347,6 @@ jobs:
             echo "Looking for packages in electron-app/release/"
             # Fallback: search in any subdirectory
             find electron-app/release -type f \( \
-              -name "*x64*.AppImage" -o \
               -name "*amd64*.deb" -o \
               -name "*x86_64*.rpm" \
             \) -exec cp {} dist/ \;
@@ -389,7 +388,8 @@ jobs:
       - name: Collect arm64 artifacts
         run: |
           mkdir -p dist
-          VERSION=$(node -p "require('./electron-app/package.json').version")
+          # Extract version from package.json without requiring node in PATH
+          VERSION=$(grep -o '"version": *"[^"]*"' electron-app/package.json | head -1 | grep -o '[0-9][0-9.]*')
           echo "Electron app version: ${VERSION}"
 
           # Find and copy all arm64 packages
@@ -399,14 +399,12 @@ jobs:
             echo "Found release directory: $RELEASE_DIR"
             # Copy arm64 packages
             find "$RELEASE_DIR" -type f \( \
-              -name "*arm64*.AppImage" -o \
               -name "*arm64*.deb" -o \
               -name "*aarch64*.rpm" \
             \) -exec cp {} dist/ \;
           else
             echo "Looking for packages in electron-app/release/"
             find electron-app/release -type f \( \
-              -name "*arm64*.AppImage" -o \
               -name "*arm64*.deb" -o \
               -name "*aarch64*.rpm" \
             \) -exec cp {} dist/ \;
