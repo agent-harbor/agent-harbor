@@ -320,7 +320,7 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
 
       - name: Install dependencies
-        run: yarn install
+        run: nix develop -c yarn install
 
       - name: Build Electron Linux x64 packages
         run: nix develop -c just build-electron-linux-x64
@@ -381,7 +381,7 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
 
       - name: Install dependencies
-        run: yarn install
+        run: nix develop -c yarn install
 
       - name: Build Electron Linux arm64 packages
         run: nix develop -c just build-electron-linux-arm64
@@ -637,18 +637,18 @@ jobs:
         run: |
           echo "$CERTIFICATE" | base64 --decode > certificate.p12
 
-          security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-          security default-keychain -s build.keychain
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          /usr/bin/security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          /usr/bin/security default-keychain -s build.keychain
+          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
 
-          security import certificate.p12 \
+          /usr/bin/security import certificate.p12 \
               -k build.keychain \
               -P "$CERTIFICATE_PWD" \
               -T /usr/bin/codesign
 
           # Allow codesign to access the keychain without an interactive prompt.
           # Reference: https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development
-          security set-key-partition-list \
+          /usr/bin/security set-key-partition-list \
               -S apple-tool:,apple:,codesign: \
               -s -k "$KEYCHAIN_PASSWORD" build.keychain
 
@@ -804,7 +804,7 @@ jobs:
         if: always()
         shell: /bin/bash -e {0}
         run: |
-          security delete-keychain build.keychain || true
+          /usr/bin/security delete-keychain build.keychain || true
           rm -f ~/private_keys/AuthKey.p8 || true
           # Remove provisioning profiles (may not exist if secrets weren't configured)
           rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
