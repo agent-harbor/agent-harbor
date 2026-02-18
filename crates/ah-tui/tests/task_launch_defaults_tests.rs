@@ -1982,3 +1982,154 @@ async fn settings_override_chain_flows_to_launch_params() {
         common::format_log_hint(&log_path, &mut log)
     );
 }
+
+// ────────────────────────────────────────────────────────────────────────────────
+// Bug 3 adversarial tests: from_settings() missing field propagation
+//
+// AdvancedLaunchOptions::from_settings() must propagate all agent_* fields from
+// Settings, preferring them over top-level equivalents.
+// ────────────────────────────────────────────────────────────────────────────────
+
+use ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions;
+
+/// Bug 3: `agent_sandbox_profile` must flow through to `sandbox_profile`.
+#[test]
+fn test_from_settings_propagates_sandbox_profile() {
+    let settings = Settings {
+        agent_sandbox_profile: Some("firejail".to_string()),
+        ..Settings::default()
+    };
+    let opts = AdvancedLaunchOptions::from_settings(&settings);
+    assert_eq!(
+        opts.sandbox_profile, "firejail",
+        "agent_sandbox_profile must propagate to sandbox_profile"
+    );
+}
+
+/// Bug 3: `agent_working_copy_mode` must flow through to `working_copy_mode`.
+#[test]
+fn test_from_settings_propagates_working_copy_mode() {
+    let settings = Settings {
+        agent_working_copy_mode: Some("worktree".to_string()),
+        ..Settings::default()
+    };
+    let opts = AdvancedLaunchOptions::from_settings(&settings);
+    assert_eq!(
+        opts.working_copy_mode, "worktree",
+        "agent_working_copy_mode must propagate to working_copy_mode"
+    );
+}
+
+/// Bug 3: `agent_fs_snapshots_provider` must flow through to `fs_snapshots`.
+#[test]
+fn test_from_settings_propagates_fs_snapshots() {
+    let settings = Settings {
+        agent_fs_snapshots_provider: Some("btrfs".to_string()),
+        ..Settings::default()
+    };
+    let opts = AdvancedLaunchOptions::from_settings(&settings);
+    assert_eq!(
+        opts.fs_snapshots, "btrfs",
+        "agent_fs_snapshots_provider must propagate to fs_snapshots"
+    );
+}
+
+/// Bug 3: `agent_output_format` must take priority over top-level `output_format`.
+#[test]
+fn test_from_settings_prefers_agent_output_format_over_top_level() {
+    let settings = Settings {
+        output_format: Some("text".to_string()),
+        agent_output_format: Some("stream-json".to_string()),
+        ..Settings::default()
+    };
+    let opts = AdvancedLaunchOptions::from_settings(&settings);
+    assert_eq!(
+        opts.output_format, "stream-json",
+        "agent_output_format should win over top-level output_format"
+    );
+}
+
+/// Bug 3: `agent_allow_network` must take priority over top-level `allow_network`.
+#[test]
+fn test_from_settings_prefers_agent_allow_network_over_top_level() {
+    let settings = Settings {
+        allow_network: Some(false),
+        agent_allow_network: Some(true),
+        ..Settings::default()
+    };
+    let opts = AdvancedLaunchOptions::from_settings(&settings);
+    assert!(
+        opts.allow_egress,
+        "agent_allow_network=true should win over top-level allow_network=false"
+    );
+}
+
+/// Bug 3: `agent_record_sessions` must take priority over top-level `record_output`.
+#[test]
+fn test_from_settings_prefers_agent_record_sessions_over_top_level() {
+    let settings = Settings {
+        record_output: Some(false),
+        agent_record_sessions: Some(true),
+        ..Settings::default()
+    };
+    let opts = AdvancedLaunchOptions::from_settings(&settings);
+    assert!(
+        opts.record_output,
+        "agent_record_sessions=true should win over top-level record_output=false"
+    );
+}
+
+/// Bug 3: When agent_* fields are None, top-level values must be used (backward compat).
+#[test]
+fn test_from_settings_falls_back_to_top_level_when_agent_none() {
+    let settings = Settings {
+        output_format: Some("json".to_string()),
+        allow_network: Some(true),
+        record_output: Some(true),
+        agent_output_format: None,
+        agent_allow_network: None,
+        agent_record_sessions: None,
+        ..Settings::default()
+    };
+    let opts = AdvancedLaunchOptions::from_settings(&settings);
+    assert_eq!(
+        opts.output_format, "json",
+        "Should fall back to top-level output_format when agent_output_format is None"
+    );
+    assert!(
+        opts.allow_egress,
+        "Should fall back to top-level allow_network when agent_allow_network is None"
+    );
+    assert!(
+        opts.record_output,
+        "Should fall back to top-level record_output when agent_record_sessions is None"
+    );
+}
+
+/// Bug 3: When both agent_* and top-level fields are None, defaults must apply.
+#[test]
+fn test_from_settings_defaults_when_both_none() {
+    let settings = Settings {
+        output_format: None,
+        allow_network: None,
+        record_output: None,
+        agent_output_format: None,
+        agent_allow_network: None,
+        agent_record_sessions: None,
+        agent_sandbox_profile: None,
+        agent_working_copy_mode: None,
+        agent_fs_snapshots_provider: None,
+        ..Settings::default()
+    };
+    let opts = AdvancedLaunchOptions::from_settings(&settings);
+    // These are the AdvancedLaunchOptions::default() values.
+    assert_eq!(opts.sandbox_profile, "disabled");
+    assert_eq!(opts.working_copy_mode, "in-place");
+    assert_eq!(opts.fs_snapshots, "disable");
+    assert_eq!(
+        opts.output_format,
+        ah_domain_types::DEFAULT_OUTPUT_FORMAT_STR
+    );
+    assert_eq!(opts.allow_egress, ah_domain_types::DEFAULT_ALLOW_NETWORK);
+    assert_eq!(opts.record_output, ah_domain_types::DEFAULT_RECORD_OUTPUT);
+}

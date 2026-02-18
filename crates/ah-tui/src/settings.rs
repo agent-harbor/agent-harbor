@@ -2148,6 +2148,61 @@ impl Settings {
     pub fn arena_non_interactive(&self) -> bool {
         self.agent_arena_non_interactive.unwrap_or(false)
     }
+
+    // ── Effective agent launch accessors ──────────────────────────────────
+    //
+    // These methods prefer the `[agent]` section values (`agent_*` fields)
+    // and fall back to the top-level settings when the agent-specific value
+    // is absent. Use them when building `AdvancedLaunchOptions`.
+
+    /// Effective output format for agent launches.
+    ///
+    /// Prefers `[agent] output-format` over top-level `output-format`.
+    pub fn effective_output_format(&self) -> String {
+        self.agent_output_format
+            .clone()
+            .or_else(|| self.output_format.clone())
+            .unwrap_or_else(|| DEFAULT_OUTPUT_FORMAT_STR.to_string())
+    }
+
+    /// Effective allow-network for agent launches.
+    ///
+    /// Prefers `[agent] allow-network` over top-level `sandbox.allow-network`.
+    pub fn effective_allow_network(&self) -> bool {
+        self.agent_allow_network.or(self.allow_network).unwrap_or(DEFAULT_ALLOW_NETWORK)
+    }
+
+    /// Effective record-output for agent launches.
+    ///
+    /// Prefers `[agent] record-sessions` over top-level `record-output`.
+    pub fn effective_record_output(&self) -> bool {
+        self.agent_record_sessions
+            .or(self.record_output)
+            .unwrap_or(DEFAULT_RECORD_OUTPUT)
+    }
+
+    /// Effective sandbox profile for agent launches.
+    ///
+    /// Loaded from `[agent] sandbox-profile`. Defaults to "disabled".
+    pub fn effective_sandbox_profile(&self) -> String {
+        self.agent_sandbox_profile.clone().unwrap_or_else(|| "disabled".to_string())
+    }
+
+    /// Effective working copy mode for agent launches.
+    ///
+    /// Loaded from `[agent] working-copy-mode`. Defaults to "in-place".
+    pub fn effective_working_copy_mode(&self) -> String {
+        self.agent_working_copy_mode.clone().unwrap_or_else(|| "in-place".to_string())
+    }
+
+    /// Effective filesystem snapshots provider for agent launches.
+    ///
+    /// Loaded from `[agent] fs-snapshots-provider`. Defaults to "disable".
+    pub fn effective_fs_snapshots(&self) -> String {
+        self.agent_fs_snapshots_provider
+            .clone()
+            .unwrap_or_else(|| "disable".to_string())
+    }
 }
 
 // Display implementations replacing inherent to_string methods
