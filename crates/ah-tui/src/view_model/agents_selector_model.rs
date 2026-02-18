@@ -10985,7 +10985,13 @@ impl ViewModel {
 
     // Domain business logic methods (moved from Model)
 
-    /// Delete a task by its index in the combined draft + task list
+    /// Delete a task by its index in the combined draft + task list.
+    ///
+    /// After removing the card, focus is repaired so it never points beyond
+    /// the collection bounds. If the focused card was the one deleted (or was
+    /// after it), focus moves to the last valid index; if the collection is
+    /// now empty, focus falls through to the other collection or to
+    /// `FilterBarSeparator`.
     pub fn delete_task_by_index(&mut self, combined_index: usize) {
         let total_drafts = self.draft_cards.len();
 
@@ -11002,6 +11008,37 @@ impl ViewModel {
                 self.needs_full_clear = true;
                 self.refresh_task_cards();
             }
+        }
+
+        // Repair focus if the deleted card left the focus pointing beyond
+        // the collection. Move to the last valid index, or fall back to
+        // FilterBarSeparator if the collection is now empty.
+        match self.focus_element {
+            DashboardFocusState::DraftTask(idx) if idx >= self.draft_cards.len() => {
+                if self.draft_cards.is_empty() {
+                    if !self.task_cards.is_empty() {
+                        self.focus_element = DashboardFocusState::ExistingTask(0);
+                    } else {
+                        self.focus_element = DashboardFocusState::FilterBarSeparator;
+                    }
+                } else {
+                    self.focus_element = DashboardFocusState::DraftTask(self.draft_cards.len() - 1);
+                }
+            }
+            DashboardFocusState::ExistingTask(idx) if idx >= self.task_cards.len() => {
+                if self.task_cards.is_empty() {
+                    if !self.draft_cards.is_empty() {
+                        self.focus_element =
+                            DashboardFocusState::DraftTask(self.draft_cards.len() - 1);
+                    } else {
+                        self.focus_element = DashboardFocusState::FilterBarSeparator;
+                    }
+                } else {
+                    self.focus_element =
+                        DashboardFocusState::ExistingTask(self.task_cards.len() - 1);
+                }
+            }
+            _ => {}
         }
     }
 

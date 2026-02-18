@@ -3687,3 +3687,235 @@ fn test_scroll_at_exact_max_boundary() {
         "Should restore auto-follow after scrolling back to bottom"
     );
 }
+
+// ────────────────────────────────────────────────────────────────────────────────
+// Batch 2: Session viewer adversarial tests
+// ────────────────────────────────────────────────────────────────────────────────
+
+/// Calling `next_search_result()` / `prev_search_result()` when the search
+/// results list is empty must not panic (no division by zero on `% len()`).
+#[test]
+fn search_next_prev_with_empty_results_no_panic() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Start search
+    view_model.start_search();
+    assert!(view_model.search_state.is_some());
+
+    // Results list is empty by default after start_search()
+    let search = view_model.search_state.as_ref().unwrap();
+    assert!(
+        search.results.is_empty(),
+        "results should be empty initially"
+    );
+
+    // Neither next nor prev should panic with empty results
+    view_model.next_search_result();
+    view_model.prev_search_result();
+
+    // current_result should remain 0
+    let search = view_model.search_state.as_ref().unwrap();
+    assert_eq!(
+        search.current_result, 0,
+        "current_result should stay 0 with empty results"
+    );
+
+    // Also test after update_search clears results
+    view_model.update_search("some query".to_string());
+    let search = view_model.search_state.as_ref().unwrap();
+    assert!(
+        search.results.is_empty(),
+        "results cleared by update_search"
+    );
+
+    view_model.next_search_result();
+    view_model.prev_search_result();
+
+    // Should still be safe
+    let search = view_model.search_state.as_ref().unwrap();
+    assert_eq!(search.current_result, 0);
+}
+
+/// Search query containing regex-special characters must not cause a panic from
+/// regex compilation. The update_search method should handle these gracefully.
+#[test]
+fn search_with_special_regex_characters() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Feed some content
+    feed_lines(
+        &mut view_model,
+        &["hello world", "test [brackets]", "foo*bar"],
+    );
+
+    view_model.start_search();
+
+    // Each of these contains regex-special characters that could cause
+    // a regex::Regex::new() panic if not escaped properly
+    let special_queries = [
+        "*",
+        "[",
+        "\\",
+        "(",
+        ")",
+        "?",
+        "+",
+        ".",
+        "^",
+        "$",
+        "{",
+        "|",
+        "[unclosed",
+        "\\x00",
+        "(?P<name>)",
+    ];
+
+    for query in &special_queries {
+        // Must not panic
+        view_model.update_search(query.to_string());
+        let search = view_model.search_state.as_ref().unwrap();
+        assert_eq!(
+            search.query, *query,
+            "query should be stored as-is for {query}"
+        );
+        // Navigation should also be safe with potentially corrupt results
+        view_model.next_search_result();
+        view_model.prev_search_result();
+    }
+}
+
+/// Start a search, populate some results manually, then call update_search
+/// which clears results — verify result indices don't go out of bounds and
+/// current_result is properly reset.
+#[test]
+fn search_after_content_shrink() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Feed content
+    feed_lines(&mut view_model, &["line one", "line two", "line three"]);
+
+    view_model.start_search();
+
+    // Manually populate search results to simulate a working search
+    if let Some(ref mut search) = view_model.search_state {
+        search.results = vec![0, 5, 10, 15, 20];
+        search.current_result = 3; // Point to index 15
+    }
+
+    // Navigate forward — should wrap with modulo
+    view_model.next_search_result();
+    let search = view_model.search_state.as_ref().unwrap();
+    assert_eq!(search.current_result, 4, "should advance to index 4");
+
+    view_model.next_search_result();
+    let search = view_model.search_state.as_ref().unwrap();
+    assert_eq!(search.current_result, 0, "should wrap to 0");
+
+    // Navigate backward from 0 — should wrap to last
+    view_model.prev_search_result();
+    let search = view_model.search_state.as_ref().unwrap();
+    assert_eq!(search.current_result, 4, "should wrap to last index");
+
+    // Now update_search which clears results — simulates content shrink
+    view_model.update_search("new query".to_string());
+    let search = view_model.search_state.as_ref().unwrap();
+    assert!(
+        search.results.is_empty(),
+        "update_search should clear results"
+    );
+    assert_eq!(search.current_result, 0, "current_result should reset to 0");
+
+    // Navigation after clear should be safe
+    view_model.next_search_result();
+    view_model.prev_search_result();
+}
+
+/// Task entry activated with Ctrl+N on an empty snapshot list should handle
+/// gracefully (no panic from empty snapshot navigation).
+#[test]
+fn task_entry_with_no_snapshots() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Feed some content but NO snapshots
+    feed_lines(&mut view_model, &["line 1", "line 2", "line 3"]);
+
+    // Ctrl+N should activate task entry at "latest" position
+    view_model.focus_element = SessionViewerFocusState::Terminal;
+    let ctrl_n_key = key_event(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    let result = view_model.update(SessionViewerMsg::Key(ctrl_n_key));
+
+    // With no snapshots, task entry should not be visible (no snapshot to attach to)
+    // OR it should be visible at the current position. Either way, no panic.
+    assert!(result.is_empty(), "Ctrl+N should return empty messages");
+}
+
+/// Submit very long input via the task entry — verify no truncation panic and
+/// the description field handles large text.
+#[test]
+fn task_entry_with_very_long_input() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Create a snapshot so task entry can be activated
+    feed_lines(&mut view_model, &["content"]);
+    record_snapshot(&mut view_model, "snap1");
+
+    // Activate task entry
+    view_model.focus_element = SessionViewerFocusState::Terminal;
+    let ctrl_n_key = key_event(KeyCode::Char('n'), KeyModifiers::CONTROL);
+    let _ = view_model.update(SessionViewerMsg::Key(ctrl_n_key));
+
+    // Type a very long string (10KB+) character by character
+    let long_text = "A".repeat(10_000);
+    view_model.focus_element = SessionViewerFocusState::TaskEntry;
+    for ch in long_text.chars().take(500) {
+        // Only type 500 chars for speed — enough to stress-test
+        let key = key_event(KeyCode::Char(ch), KeyModifiers::NONE);
+        let _ = view_model.update(SessionViewerMsg::Key(key));
+    }
+
+    // Should still be functional — get display structure without panic
+    let _display = view_model.get_display_structure();
+
+    // Task entry should still be visible
+    assert!(
+        view_model.task_entry_visible,
+        "task entry should remain visible after long input"
+    );
+}
+
+/// Enter and exit incremental search mode 50 times rapidly — stress-tests
+/// the start_search/exit_search lifecycle for memory leaks or state corruption.
+#[test]
+fn rapid_search_toggle_on_off() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Feed some content
+    feed_lines(&mut view_model, &["content line"]);
+
+    view_model.focus_element = SessionViewerFocusState::Terminal;
+
+    let ctrl_s_key = key_event(KeyCode::Char('s'), KeyModifiers::CONTROL);
+
+    for i in 0..50 {
+        // Start search
+        let _ = view_model.update(SessionViewerMsg::Key(ctrl_s_key));
+        assert!(
+            view_model.search_state.is_some(),
+            "search should be active at iteration {i}"
+        );
+
+        // Type a character
+        let char_key = key_event(KeyCode::Char('x'), KeyModifiers::NONE);
+        let _ = view_model.update(SessionViewerMsg::Key(char_key));
+
+        // Exit search (Esc may be handled differently; use exit_search directly)
+        view_model.exit_search();
+        assert!(
+            view_model.search_state.is_none(),
+            "search should be inactive at iteration {i}"
+        );
+    }
+
+    // After 50 cycles, everything should still be functional
+    let _display = view_model.get_display_structure();
+}

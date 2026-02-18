@@ -1054,4 +1054,634 @@ mod tests {
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Failed to canonicalize executable path"));
     }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Shared test harness: fake `ah` binary in temp PATH
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Set up a temporary `ah` binary on PATH so `ah_full_path()` resolves.
+    /// Returns a guard that restores the original PATH on drop and the temp dir.
+    #[cfg(unix)]
+    fn setup_fake_ah_on_path() -> (tempfile::TempDir, impl Drop) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+        let ah_path = bin_dir.join("ah");
+        fs::write(&ah_path, "#!/bin/sh\nexit 0\n").expect("write fake ah");
+        let mut perms = fs::metadata(&ah_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ah_path, perms).expect("chmod");
+
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), old_path));
+
+        struct ResetPath(String);
+        impl Drop for ResetPath {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+        let guard = ResetPath(old_path);
+        (tmp, guard)
+    }
+
+    /// Build a `TaskLaunchParams` from a `TaskLaunchParamsBuilder` with sensible defaults.
+    /// Callers customize via the returned builder before calling `.build()`.
+    #[cfg(unix)]
+    fn default_builder() -> crate::task_manager::TaskLaunchParamsBuilder {
+        use ah_domain_types::agent::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+
+        crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: "https://example.com/repo.git".to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("test task".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }])
+            .task_id("test-task".to_string())
+    }
+
+    /// Build an `AgentExecutor` with a default (no-op) configuration.
+    #[cfg(unix)]
+    fn default_executor() -> AgentExecutor {
+        AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        })
+    }
+
+    /// Build an `AgentCommandContext` with typical test values.
+    #[cfg(unix)]
+    fn default_context<'a>() -> AgentCommandContext<'a> {
+        AgentCommandContext {
+            session_id: "sess-test",
+            cwd: Some(Path::new("/tmp")),
+            snapshot_id: None,
+            task_manager_socket_path: None,
+            session_socket_path: None,
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Batch 1: sandbox_profile_variations
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Test all sandbox profile combinations: "disabled" (no flags), "local"
+    /// (`--sandbox` only), custom type (`--sandbox --sandbox-type custom`),
+    /// combined with permission flags.
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_profile_variations() {
+        let (_tmp, _guard) = setup_fake_ah_on_path();
+        let executor = default_executor();
+
+        // 1. sandbox_profile = "disabled" — NO sandbox flags at all
+        {
+            let params = default_builder()
+                .sandbox_profile("disabled".to_string())
+                .build()
+                .expect("build disabled");
+            let model = &params.models()[0];
+            let args = executor
+                .get_agent_command_with_options(&params, model, default_context())
+                .expect("disabled args");
+
+            assert!(
+                !args.iter().any(|a| a == "--sandbox"),
+                "disabled sandbox should produce no --sandbox flag, got: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "--sandbox-type"),
+                "disabled sandbox should produce no --sandbox-type flag, got: {args:?}"
+            );
+        }
+
+        // 2. sandbox_profile = "local" — only `--sandbox`
+        {
+            let params = default_builder()
+                .sandbox_profile("local".to_string())
+                .build()
+                .expect("build local");
+            let model = &params.models()[0];
+            let args = executor
+                .get_agent_command_with_options(&params, model, default_context())
+                .expect("local args");
+
+            assert!(
+                args.iter().any(|a| a == "--sandbox"),
+                "local sandbox should produce --sandbox, got: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "--sandbox-type"),
+                "local sandbox should NOT produce --sandbox-type, got: {args:?}"
+            );
+        }
+
+        // 3. sandbox_profile = "gvisor" (custom type) — `--sandbox --sandbox-type gvisor`
+        {
+            let params = default_builder()
+                .sandbox_profile("gvisor".to_string())
+                .build()
+                .expect("build gvisor");
+            let model = &params.models()[0];
+            let args = executor
+                .get_agent_command_with_options(&params, model, default_context())
+                .expect("gvisor args");
+
+            assert!(
+                args.iter().any(|a| a == "--sandbox"),
+                "custom sandbox should produce --sandbox, got: {args:?}"
+            );
+            assert!(
+                args.windows(2).any(|w| w == ["--sandbox-type", "gvisor"]),
+                "custom sandbox should produce --sandbox-type gvisor, got: {args:?}"
+            );
+        }
+
+        // 4. sandbox_profile = "local" + permission flags
+        {
+            let params = default_builder()
+                .sandbox_profile("local".to_string())
+                .allow_egress(true)
+                .allow_containers(true)
+                .allow_vms(true)
+                .build()
+                .expect("build local+perms");
+            let model = &params.models()[0];
+            let args = executor
+                .get_agent_command_with_options(&params, model, default_context())
+                .expect("local+perms args");
+
+            assert!(
+                args.iter().any(|a| a == "--sandbox"),
+                "local+perms should produce --sandbox, got: {args:?}"
+            );
+            for flag in ["--allow-network", "--allow-containers", "--allow-kvm"] {
+                let pos = args.iter().position(|a| a == flag);
+                assert!(pos.is_some(), "expected {flag} in args, got: {args:?}");
+                assert_eq!(
+                    args[pos.unwrap() + 1],
+                    "true",
+                    "{flag} must be followed by 'true', got: {args:?}"
+                );
+            }
+        }
+
+        // 5. Empty sandbox profile (same as "local")
+        {
+            let params =
+                default_builder().sandbox_profile(String::new()).build().expect("build empty");
+            let model = &params.models()[0];
+            let args = executor
+                .get_agent_command_with_options(&params, model, default_context())
+                .expect("empty args");
+
+            // Empty string matches the `else` branch: basic sandbox
+            assert!(
+                args.iter().any(|a| a == "--sandbox"),
+                "empty sandbox should produce --sandbox, got: {args:?}"
+            );
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Batch 1: output_format_and_interactive_mode_combinations
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Each OutputFormat variant with interactive_mode true/false/None, verifying
+    /// `--non-interactive` appears only when expected and `--output-format` flags
+    /// are correct for non-default formats.
+    #[cfg(unix)]
+    #[test]
+    fn output_format_and_interactive_mode_combinations() {
+        use ah_domain_types::task::{AgentOutputConfig, AgentUiStyle, OutputFormat};
+
+        let (_tmp, _guard) = setup_fake_ah_on_path();
+        let executor = default_executor();
+
+        let formats = [
+            (OutputFormat::Text, None), // default → no --output-format
+            (OutputFormat::BasicText, Some("basic-text")),
+            (OutputFormat::Json, Some("json")),
+            (OutputFormat::StreamJson, Some("stream-json")),
+        ];
+        let interactive_modes: [Option<bool>; 3] = [None, Some(true), Some(false)];
+
+        for (format, expected_format_arg) in &formats {
+            for interactive in &interactive_modes {
+                let mut builder = default_builder().output_config(AgentOutputConfig {
+                    output_format: *format,
+                    agent_ui_style: AgentUiStyle::Native,
+                    non_interactive: false,
+                });
+                if let Some(mode) = interactive {
+                    builder = builder.interactive_mode(*mode);
+                }
+                let params = builder.build().expect("build output combo");
+                let model = &params.models()[0];
+                let args = executor
+                    .get_agent_command_with_options(&params, model, default_context())
+                    .expect("output combo args");
+
+                // Check --output-format presence/value
+                if let Some(expected_val) = expected_format_arg {
+                    assert!(
+                        args.windows(2).any(|w| w[0] == "--output-format" && w[1] == *expected_val),
+                        "expected --output-format {expected_val} for {format:?}, got: {args:?}"
+                    );
+                } else {
+                    assert!(
+                        !args.iter().any(|a| a == "--output-format"),
+                        "Text format should not produce --output-format, got: {args:?}"
+                    );
+                }
+
+                // Check --non-interactive presence
+                let expect_non_interactive = *interactive == Some(false);
+                let has_non_interactive = args.iter().any(|a| a == "--non-interactive");
+                assert_eq!(
+                    has_non_interactive, expect_non_interactive,
+                    "interactive={interactive:?}, format={format:?}: \
+                     expected non_interactive={expect_non_interactive}, got {has_non_interactive}. \
+                     Args: {args:?}"
+                );
+            }
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Batch 1: environment_variables_with_special_characters
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Env vars containing spaces, equals signs, quotes, and empty values are
+    /// passed through as `--agent-flags KEY=VALUE` without mangling.
+    #[cfg(unix)]
+    #[test]
+    fn environment_variables_with_special_characters() {
+        let (_tmp, _guard) = setup_fake_ah_on_path();
+        let executor = default_executor();
+
+        let env_vars = vec![
+            ("SIMPLE".to_string(), "hello".to_string()),
+            ("WITH_SPACES".to_string(), "hello world".to_string()),
+            ("WITH_EQUALS".to_string(), "key=value".to_string()),
+            ("WITH_QUOTES".to_string(), r#"say "hi""#.to_string()),
+            ("EMPTY_VALUE".to_string(), String::new()),
+        ];
+
+        let params = default_builder()
+            .environment_variables(env_vars.clone())
+            .build()
+            .expect("build env vars");
+        let model = &params.models()[0];
+        let args = executor
+            .get_agent_command_with_options(&params, model, default_context())
+            .expect("env vars args");
+
+        // Each env var should produce `--agent-flags KEY=VALUE` pair
+        for (key, value) in &env_vars {
+            let expected = format!("{key}={value}");
+            assert!(
+                args.windows(2).any(|w| w[0] == "--agent-flags" && w[1] == expected),
+                "expected --agent-flags '{expected}' in args, got: {args:?}"
+            );
+        }
+
+        // Count occurrences of --agent-flags should match env var count
+        let flag_count = args.iter().filter(|a| *a == "--agent-flags").count();
+        assert_eq!(
+            flag_count,
+            env_vars.len(),
+            "expected {} --agent-flags, got {flag_count}. Args: {args:?}",
+            env_vars.len()
+        );
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Batch 1: recording_with_and_without_persistence
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Test recording flag combinations: `with_recording=true` + various
+    /// `persist_recording`, `headless`, and `passthrough` (session_socket_path)
+    /// settings.
+    #[cfg(unix)]
+    #[test]
+    fn recording_with_and_without_persistence() {
+        let (_tmp, _guard) = setup_fake_ah_on_path();
+        let executor = default_executor();
+
+        // 1. with_recording=true, persist=false, headless=false
+        {
+            let args = executor
+                .get_agent_command(
+                    "sess-rec1",
+                    "codex",
+                    "gpt-5",
+                    "prompt",
+                    WorkingCopyMode::InPlace,
+                    Some(Path::new("/tmp")),
+                    None,
+                    true,  // with_recording
+                    false, // persist_recording
+                    None,
+                    None,
+                    false, // headless
+                )
+                .expect("rec1 args");
+
+            // Should have `agent record` wrapper
+            assert!(
+                args.windows(2).any(|w| w == ["agent", "record"]),
+                "with_recording should wrap in 'agent record', got: {args:?}"
+            );
+            // Should NOT have --out-file when persist=false
+            assert!(
+                !args.iter().any(|a| a == "--out-file"),
+                "persist=false should not produce --out-file, got: {args:?}"
+            );
+            // Should NOT have --headless
+            assert!(
+                !args.iter().any(|a| a == "--headless"),
+                "headless=false should not produce --headless, got: {args:?}"
+            );
+        }
+
+        // 2. with_recording=true, persist=true
+        {
+            let args = executor
+                .get_agent_command(
+                    "sess-rec2",
+                    "codex",
+                    "gpt-5",
+                    "prompt",
+                    WorkingCopyMode::InPlace,
+                    None,
+                    None,
+                    true, // with_recording
+                    true, // persist_recording
+                    None,
+                    None,
+                    false,
+                )
+                .expect("rec2 args");
+
+            assert!(
+                args.iter().any(|a| a == "--out-file"),
+                "persist=true should produce --out-file, got: {args:?}"
+            );
+            // --out-file value should contain session ID
+            let out_pos = args.iter().position(|a| a == "--out-file").unwrap();
+            assert!(
+                args[out_pos + 1].contains("sess-rec2"),
+                "out-file path should contain session id, got: {}",
+                args[out_pos + 1]
+            );
+        }
+
+        // 3. with_recording=true, headless=true
+        {
+            let args = executor
+                .get_agent_command(
+                    "sess-rec3",
+                    "codex",
+                    "gpt-5",
+                    "prompt",
+                    WorkingCopyMode::InPlace,
+                    None,
+                    None,
+                    true,  // with_recording
+                    false, // persist
+                    None,
+                    None,
+                    true, // headless
+                )
+                .expect("rec3 args");
+
+            // --headless should appear in record args (before --)
+            let sep_pos = args.iter().position(|a| a == "--").expect("should have --");
+            let record_args = &args[..sep_pos];
+            assert!(
+                record_args.iter().any(|a| a == "--headless"),
+                "headless=true should produce --headless in record args, got: {args:?}"
+            );
+        }
+
+        // 4. with_recording=true + session_socket_path → --passthrough
+        {
+            let args = executor
+                .get_agent_command(
+                    "sess-rec4",
+                    "codex",
+                    "gpt-5",
+                    "prompt",
+                    WorkingCopyMode::InPlace,
+                    None,
+                    None,
+                    true,  // with_recording
+                    false, // persist
+                    None,
+                    Some(Path::new("/tmp/session.sock")), // session_socket_path
+                    false,
+                )
+                .expect("rec4 args");
+
+            let sep_pos = args.iter().position(|a| a == "--").expect("should have --");
+            let record_args = &args[..sep_pos];
+            assert!(
+                record_args.iter().any(|a| a == "--passthrough"),
+                "session_socket_path should produce --passthrough in record args, got: {args:?}"
+            );
+        }
+
+        // 5. with_recording=false — no wrapping at all
+        {
+            let args = executor
+                .get_agent_command(
+                    "sess-rec5",
+                    "codex",
+                    "gpt-5",
+                    "prompt",
+                    WorkingCopyMode::InPlace,
+                    None,
+                    None,
+                    false, // with_recording
+                    false,
+                    None,
+                    None,
+                    false,
+                )
+                .expect("rec5 args");
+
+            assert!(
+                !args.windows(2).any(|w| w == ["agent", "record"]),
+                "with_recording=false should NOT wrap in 'agent record', got: {args:?}"
+            );
+            // Should still have 'agent start'
+            assert!(
+                args.windows(2).any(|w| w == ["agent", "start"]),
+                "should still have 'agent start', got: {args:?}"
+            );
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Batch 1: acp_vs_native_agent_cli_arg_selection
+    // ────────────────────────────────────────────────────────────────────────
+
+    /// Verify that `acp_stdio_launch_command` with different `AgentUiStyle`
+    /// values selects the correct CLI arg ("acp" vs native agent type).
+    #[cfg(unix)]
+    #[test]
+    fn acp_vs_native_agent_cli_arg_selection() {
+        use ah_domain_types::agent::{
+            AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild,
+        };
+        use ah_domain_types::task::{AgentOutputConfig, AgentUiStyle, OutputFormat};
+
+        let (_tmp, _guard) = setup_fake_ah_on_path();
+        let executor = default_executor();
+
+        let acp_cmd =
+            AcpLaunchCommand::from_command_string("mock-agent --scenario foo").expect("parse");
+
+        // Case 1: ACP command + AgentUiStyle::Ah → should use "acp" as agent arg
+        {
+            let params = crate::task_manager::TaskLaunchParams::builder()
+                .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                    repository: "https://example.com/repo.git".to_string(),
+                    branch: "main".to_string(),
+                })
+                .working_copy_mode(WorkingCopyMode::InPlace)
+                .description("test acp".to_string())
+                .agents(vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Claude,
+                        version: "latest".to_string(),
+                    },
+                    model: "sonnet".to_string(),
+                    count: 1,
+                    settings: Default::default(),
+                    display_name: None,
+                    acp_stdio_launch_command: Some(acp_cmd.clone()),
+                }])
+                .task_id("test-acp-1".to_string())
+                .output_config(AgentOutputConfig {
+                    output_format: OutputFormat::Text,
+                    agent_ui_style: AgentUiStyle::Ah,
+                    non_interactive: false,
+                })
+                .build()
+                .expect("build acp+ah");
+
+            let model = &params.models()[0];
+            let args = executor
+                .get_agent_command_with_options(&params, model, default_context())
+                .expect("acp+ah args");
+
+            // Should use "acp" as --agent value
+            assert!(
+                args.windows(2).any(|w| w == ["--agent", "acp"]),
+                "AgentUiStyle::Ah + ACP command should use --agent acp, got: {args:?}"
+            );
+            // Should have --acp-agent-cmd
+            assert!(
+                args.iter().any(|a| a == "--acp-agent-cmd"),
+                "should have --acp-agent-cmd, got: {args:?}"
+            );
+            // Should have --agent-ui-style ah
+            assert!(
+                args.windows(2).any(|w| w == ["--agent-ui-style", "ah"]),
+                "should have --agent-ui-style ah, got: {args:?}"
+            );
+        }
+
+        // Case 2: ACP command + AgentUiStyle::Native → should use native agent ("claude")
+        {
+            let params = crate::task_manager::TaskLaunchParams::builder()
+                .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                    repository: "https://example.com/repo.git".to_string(),
+                    branch: "main".to_string(),
+                })
+                .working_copy_mode(WorkingCopyMode::InPlace)
+                .description("test native".to_string())
+                .agents(vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software: AgentSoftware::Claude,
+                        version: "latest".to_string(),
+                    },
+                    model: "sonnet".to_string(),
+                    count: 1,
+                    settings: Default::default(),
+                    display_name: None,
+                    acp_stdio_launch_command: Some(acp_cmd.clone()),
+                }])
+                .task_id("test-native-1".to_string())
+                .output_config(AgentOutputConfig {
+                    output_format: OutputFormat::Text,
+                    agent_ui_style: AgentUiStyle::Native,
+                    non_interactive: false,
+                })
+                .build()
+                .expect("build acp+native");
+
+            let model = &params.models()[0];
+            let args = executor
+                .get_agent_command_with_options(&params, model, default_context())
+                .expect("acp+native args");
+
+            // Should use "claude" as --agent value (native agent type)
+            assert!(
+                args.windows(2).any(|w| w == ["--agent", "claude"]),
+                "AgentUiStyle::Native should use --agent claude, got: {args:?}"
+            );
+            // Should NOT have --agent-ui-style (native is default)
+            assert!(
+                !args.iter().any(|a| a == "--agent-ui-style"),
+                "Native UI style should not produce --agent-ui-style, got: {args:?}"
+            );
+        }
+
+        // Case 3: No ACP command + AgentUiStyle::Ah → still uses native agent
+        {
+            let params = default_builder()
+                .output_config(AgentOutputConfig {
+                    output_format: OutputFormat::Text,
+                    agent_ui_style: AgentUiStyle::Ah,
+                    non_interactive: false,
+                })
+                .build()
+                .expect("build no-acp+ah");
+
+            let model = &params.models()[0];
+            let args = executor
+                .get_agent_command_with_options(&params, model, default_context())
+                .expect("no-acp+ah args");
+
+            // Without acp_stdio_launch_command, should use native agent type even with Ah style
+            assert!(
+                args.windows(2).any(|w| w == ["--agent", "codex"]),
+                "No ACP command should use native agent (codex), got: {args:?}"
+            );
+            assert!(
+                !args.iter().any(|a| a == "--acp-agent-cmd"),
+                "No ACP command should not produce --acp-agent-cmd, got: {args:?}"
+            );
+        }
+    }
 }

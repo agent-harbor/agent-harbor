@@ -1879,10 +1879,13 @@ fn render_filter_bar(
     // Working backwards from the right edge:
     //   "──" (2) + "├" (1) + creator_w + "│" (1) + status_w + "│" (1) + repo_w + "┤" (1)
     // So repo starts at: area.right() - 2 - 1 - creator_w - 1 - status_w - 1 - repo_w
+    //
+    // Use saturating_sub to avoid underflow when the terminal is narrower
+    // than the combined filter widths (the hit zones simply collapse).
     let right_edge = area.x + area.width;
-    let creator_x = right_edge - 2 - 1 - creator_w as u16;
-    let status_x = creator_x - 1 - status_w as u16;
-    let repo_x = status_x - 1 - repo_w as u16;
+    let creator_x = right_edge.saturating_sub(2 + 1 + creator_w as u16);
+    let status_x = creator_x.saturating_sub(1 + status_w as u16);
+    let repo_x = status_x.saturating_sub(1 + repo_w as u16);
 
     hit_registry.register(
         Rect::new(repo_x, filter_line_y, repo_w as u16, 1),
