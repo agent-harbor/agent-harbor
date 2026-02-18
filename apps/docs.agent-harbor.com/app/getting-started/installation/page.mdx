@@ -48,6 +48,56 @@ experimental-features = nix-command flakes
 nix profile install github:blocksense-network/agent-harbor
 ```
 
+## Linux Packages
+
+Native packages are available for Debian/Ubuntu (APT) and Fedora/RHEL (YUM).
+
+### Debian / Ubuntu (APT)
+
+```bash
+# Import the GPG signing key
+curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | sudo gpg --dearmor -o /etc/apt/keyrings/agent-harbor.gpg
+
+# Add the repository
+echo "deb [signed-by=/etc/apt/keyrings/agent-harbor.gpg] https://apt.agent-harbor.com stable main" | \
+  sudo tee /etc/apt/sources.list.d/agent-harbor.list
+
+# Install
+sudo apt update && sudo apt install agent-harbor
+```
+
+### Fedora / RHEL (YUM/DNF)
+
+```bash
+# Import the GPG signing key
+sudo rpm --import https://yum.agent-harbor.com/gpg-key.asc
+
+# Add the repository
+sudo curl -fsSL https://yum.agent-harbor.com/agent-harbor.repo -o /etc/yum.repos.d/agent-harbor.repo
+
+# Install
+sudo dnf install agent-harbor
+```
+
+### GPG Signing Key
+
+All Linux packages are signed with our GPG key. You can verify the key fingerprint:
+
+| Property    | Value                                               |
+| ----------- | --------------------------------------------------- |
+| Fingerprint | `49A0 5F0A 96A8 38FA 15CA 2783 1E12 51FF 0C8C D19D` |
+| Key ID      | `1E1251FF0C8CD19D`                                  |
+| Email       | `security@agent-harbor.com`                         |
+| Type        | RSA 4096-bit                                        |
+
+To verify the key after importing:
+
+```bash
+gpg --show-keys /etc/apt/keyrings/agent-harbor.gpg
+# Or for YUM:
+rpm -qa gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE}\t%{SUMMARY}\n' | grep -i harbor
+```
+
 ## Building from Source
 
 ### Prerequisites
