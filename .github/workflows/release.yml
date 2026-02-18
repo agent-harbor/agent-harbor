@@ -45,8 +45,8 @@
 #   GPG_KEY_ID                     - GPG key fingerprint (40 hex characters)
 #   GPG_PASSPHRASE                 - GPG key passphrase (optional, if key requires it)
 #   CLOUDFLARE_ACCOUNT_ID          - Cloudflare account ID for R2 access
-#   CLOUDFLARE_R2_ACCESS_KEY       - R2 API access key ID
-#   CLOUDFLARE_R2_SECRET_KEY       - R2 API secret access key
+#   R2_ACCESS_KEY_ID       - R2 API access key ID
+#   R2_SECRET_ACCESS_KEY       - R2 API secret access key
 #
 # See docs/contributors/how-to-set-up-production-code-signing.md for setup guide.
 
@@ -976,8 +976,8 @@ jobs:
       - name: Upload repositories to Cloudflare R2
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_R2_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY }}
-          CLOUDFLARE_R2_SECRET_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_KEY }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: nix develop -c just upload-repos
 
       - name: Clean up GPG keys
