@@ -895,6 +895,354 @@ pub fn make_task_cards_with_token_boundaries(
         .collect()
 }
 
+/// Create task cards in a specific [`TaskState`] with the matching [`TaskCardType`].
+///
+/// Uses the appropriate `card_type` variant for each terminal state:
+/// - `Completed`, `Stopped`, `Failed`, `Cancelled` → `TaskCardType::Completed`
+/// - `Merged` → `TaskCardType::Merged`
+/// - All others → `TaskCardType::Active`
+#[allow(dead_code)]
+pub fn make_task_cards_with_state(
+    count: usize,
+    state: TaskState,
+) -> Vec<Arc<Mutex<TaskExecutionViewModel>>> {
+    (0..count)
+        .map(|i| {
+            let agent_choice = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: Some("GPT-5".to_string()),
+                acp_stdio_launch_command: None,
+            };
+
+            let task = TaskExecution {
+                id: format!("state-{:?}-{:04}", state, i),
+                repository: "test-repo".to_string(),
+                branch: "main".to_string(),
+                agents: vec![agent_choice.clone()],
+                state,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                activity: vec![],
+                delivery_status: vec![],
+                working_dir: None,
+            };
+
+            let metadata = TaskMetadataViewModel {
+                repository: task.repository.clone(),
+                branch: task.branch.clone(),
+                models: vec![agent_choice],
+                state,
+                timestamp: "00:00".to_string(),
+                delivery_indicators: String::new(),
+            };
+
+            let card_type = match state {
+                TaskState::Completed
+                | TaskState::Stopped
+                | TaskState::Failed
+                | TaskState::Cancelled => TaskCardType::Completed {
+                    delivery_indicators: "Done".to_string(),
+                },
+                TaskState::Merged => TaskCardType::Merged {
+                    delivery_indicators: "Merged".to_string(),
+                },
+                _ => TaskCardType::Active {
+                    activity_entries: vec![],
+                    pause_delete_buttons: String::new(),
+                },
+            };
+
+            Arc::new(Mutex::new(TaskExecutionViewModel {
+                id: task.id.clone(),
+                task,
+                title: format!("{:?} Task {}", state, i),
+                metadata,
+                info: Default::default(),
+                height: 5,
+                card_type,
+                recent_output: vec![],
+                arena_originated: false,
+                battle_complete: false,
+                arena: None,
+                launch_command: None,
+                focus_element: TaskExecutionFocusState::None,
+                needs_redraw: false,
+                show_logs: false,
+                started_at: None,
+                stopped_at: None,
+                estimated_input_tokens: 0,
+                estimated_output_tokens: 0,
+                cumulative_running: chrono::Duration::zero(),
+                last_running_start: None,
+                collapsed_winner_session_id: None,
+                last_tool_use_event: None,
+                token_usage: Default::default(),
+            }))
+        })
+        .collect()
+}
+
+/// Create a single running task card with timing data for metrics rendering.
+///
+/// Sets `started_at` and `last_running_start` to the given `started_at` time,
+/// and uses a taller height (10) to ensure the metrics line renders.
+#[allow(dead_code)]
+pub fn make_task_card_running_with_time(
+    id: &str,
+    started_at: chrono::DateTime<chrono::Utc>,
+) -> Arc<Mutex<TaskExecutionViewModel>> {
+    let agent_choice = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: "opus".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("Claude Opus".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let task = TaskExecution {
+        id: id.to_string(),
+        repository: "test-repo".to_string(),
+        branch: "main".to_string(),
+        agents: vec![agent_choice.clone()],
+        state: TaskState::Running,
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
+        activity: vec![],
+        delivery_status: vec![],
+        working_dir: None,
+    };
+
+    let metadata = TaskMetadataViewModel {
+        repository: task.repository.clone(),
+        branch: task.branch.clone(),
+        models: vec![agent_choice],
+        state: TaskState::Running,
+        timestamp: "00:00".to_string(),
+        delivery_indicators: String::new(),
+    };
+
+    Arc::new(Mutex::new(TaskExecutionViewModel {
+        id: id.to_string(),
+        task,
+        title: format!("Timed Task {}", id),
+        metadata,
+        info: Default::default(),
+        height: 10,
+        card_type: TaskCardType::Active {
+            activity_entries: vec![],
+            pause_delete_buttons: String::new(),
+        },
+        recent_output: vec![],
+        arena_originated: false,
+        battle_complete: false,
+        arena: None,
+        launch_command: None,
+        focus_element: TaskExecutionFocusState::None,
+        needs_redraw: false,
+        show_logs: false,
+        started_at: Some(started_at),
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: Some(started_at),
+        collapsed_winner_session_id: None,
+        last_tool_use_event: None,
+        token_usage: Default::default(),
+    }))
+}
+
+/// Create a single task card with specific token counts for footer aggregation tests.
+#[allow(dead_code)]
+pub fn make_task_card_with_tokens(
+    id: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Arc<Mutex<TaskExecutionViewModel>> {
+    let agent_choice = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("GPT-5".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let task = TaskExecution {
+        id: id.to_string(),
+        repository: "test-repo".to_string(),
+        branch: "main".to_string(),
+        agents: vec![agent_choice.clone()],
+        state: TaskState::Running,
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
+        activity: vec![],
+        delivery_status: vec![],
+        working_dir: None,
+    };
+
+    let metadata = TaskMetadataViewModel {
+        repository: task.repository.clone(),
+        branch: task.branch.clone(),
+        models: vec![agent_choice],
+        state: TaskState::Running,
+        timestamp: "00:00".to_string(),
+        delivery_indicators: String::new(),
+    };
+
+    Arc::new(Mutex::new(TaskExecutionViewModel {
+        id: id.to_string(),
+        task,
+        title: format!("Token Task {}", id),
+        metadata,
+        info: Default::default(),
+        height: 6,
+        card_type: TaskCardType::Active {
+            activity_entries: vec![],
+            pause_delete_buttons: String::new(),
+        },
+        recent_output: vec![],
+        arena_originated: false,
+        battle_complete: false,
+        arena: None,
+        launch_command: None,
+        focus_element: TaskExecutionFocusState::None,
+        needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: input_tokens,
+        estimated_output_tokens: output_tokens,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: None,
+        collapsed_winner_session_id: None,
+        last_tool_use_event: None,
+        token_usage: Default::default(),
+    }))
+}
+
+/// Create a completed arena card with `battle_complete = true` and a winner set.
+///
+/// The `winner_side` determines which agent is marked as winner/loser via
+/// `arena.mark_winner()`. Both agents are set to `Completed` state.
+#[allow(dead_code)]
+pub fn make_arena_card_battle_complete(
+    id: &str,
+    left_software: AgentSoftware,
+    right_software: AgentSoftware,
+    winner_side: ah_tui::view_model::task_execution::ArenaSide,
+) -> Arc<Mutex<TaskExecutionViewModel>> {
+    let card = make_arena_task_card_with_agents(id, left_software, right_software);
+    {
+        let mut c = card.lock().unwrap();
+        c.battle_complete = true;
+        c.metadata.state = TaskState::Completed;
+        c.task.state = TaskState::Completed;
+        c.card_type = TaskCardType::Completed {
+            delivery_indicators: "Battle Complete".to_string(),
+        };
+        if let Some(arena) = c.arena.as_mut() {
+            arena.left.state = TaskState::Completed;
+            arena.right.state = TaskState::Completed;
+            arena.mark_winner(winner_side);
+        }
+    }
+    card
+}
+
+/// Create a task card with a custom title for title rendering/truncation tests.
+#[allow(dead_code)]
+pub fn make_task_card_with_title(
+    id: &str,
+    title: &str,
+    state: TaskState,
+) -> Arc<Mutex<TaskExecutionViewModel>> {
+    let agent_choice = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-5".to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: Some("GPT-5".to_string()),
+        acp_stdio_launch_command: None,
+    };
+
+    let task = TaskExecution {
+        id: id.to_string(),
+        repository: "test-repo".to_string(),
+        branch: "main".to_string(),
+        agents: vec![agent_choice.clone()],
+        state,
+        timestamp: "2026-01-01T00:00:00Z".to_string(),
+        activity: vec![],
+        delivery_status: vec![],
+        working_dir: None,
+    };
+
+    let metadata = TaskMetadataViewModel {
+        repository: task.repository.clone(),
+        branch: task.branch.clone(),
+        models: vec![agent_choice],
+        state,
+        timestamp: "00:00".to_string(),
+        delivery_indicators: String::new(),
+    };
+
+    let card_type = match state {
+        TaskState::Completed | TaskState::Stopped | TaskState::Failed | TaskState::Cancelled => {
+            TaskCardType::Completed {
+                delivery_indicators: "Done".to_string(),
+            }
+        }
+        TaskState::Merged => TaskCardType::Merged {
+            delivery_indicators: "Merged".to_string(),
+        },
+        _ => TaskCardType::Active {
+            activity_entries: vec![],
+            pause_delete_buttons: String::new(),
+        },
+    };
+
+    Arc::new(Mutex::new(TaskExecutionViewModel {
+        id: id.to_string(),
+        task,
+        title: title.to_string(),
+        metadata,
+        info: Default::default(),
+        height: 5,
+        card_type,
+        recent_output: vec![],
+        arena_originated: false,
+        battle_complete: false,
+        arena: None,
+        launch_command: None,
+        focus_element: TaskExecutionFocusState::None,
+        needs_redraw: false,
+        show_logs: false,
+        started_at: None,
+        stopped_at: None,
+        estimated_input_tokens: 0,
+        estimated_output_tokens: 0,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: None,
+        collapsed_winner_session_id: None,
+        last_tool_use_event: None,
+        token_usage: Default::default(),
+    }))
+}
+
 /// Create an arena task card with configurable left and right agent software.
 ///
 /// Unlike the `make_arena_task_card` in interleaved tests (which hardcodes

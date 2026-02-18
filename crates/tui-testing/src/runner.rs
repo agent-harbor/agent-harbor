@@ -2,6 +2,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! TUI Test Runner - manages child processes and handles screenshot requests
+//!
+//! Spawns a terminal program inside a PTY via `expectrl`, captures its output
+//! through a `vt100` parser, and provides helpers for sending keystrokes, mouse
+//! events (SGR encoding), and polling for expected screen content.
+//!
+//! ## Dynamic Port Allocation
+//!
+//! The IPC server binds to `tcp://127.0.0.1:0` and reads back the OS-assigned
+//! port. This allows parallel test execution without port conflicts (the
+//! previous hardcoded `:5555` made parallel tests impossible).
+//!
+//! ## PTY Size Synchronization
+//!
+//! After spawning the child process, `set_window_size()` is called on the PTY
+//! to match the builder's `width`/`height`. This ensures the child process
+//! receives a `SIGWINCH` with the correct dimensions and that `stty size`
+//! inside the PTY reports the same values used by the `vt100` parser.
 
 use crate::protocol::TestResponse;
 use anyhow::{Context, Result};
@@ -9,6 +26,7 @@ use futures_lite::AsyncReadExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tmq::{Context as TmqContext, reply};
 use tokio::sync::Mutex;
 use tracing::{error, info};
@@ -181,8 +199,17 @@ impl TuiTestRunner {
         // Initialize vt100 parser with the specified screen size
         let vt100_parser = vt100::Parser::new(builder.height, builder.width, 0);
 
-        // Always start IPC server for screenshot capture
-        let endpoint_str = "tcp://127.0.0.1:5555".to_string();
+        // Allocate a free TCP port for the IPC server.
+        // We bind a TcpListener to :0, read back the OS-assigned port, then
+        // drop the listener to free the port before the ZMQ socket binds to it.
+        // This eliminates the previous hardcoded :5555 which blocked parallel
+        // test execution.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .context("Failed to bind ephemeral port for IPC server")?;
+            listener.local_addr()?.port()
+        };
+        let endpoint_str = format!("tcp://127.0.0.1:{}", port);
 
         // Create exit signal channel
         let (exit_tx, exit_rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
@@ -244,7 +271,17 @@ impl TuiTestRunner {
 
         info!("Spawning command: {}", cmd);
         // Spawn the program with arguments
-        let session = expectrl::spawn(&cmd)?;
+        let mut session = expectrl::spawn(&cmd)?;
+
+        // Synchronize the PTY dimensions with the vt100 parser.
+        // `expectrl::spawn()` inherits the parent terminal's size, which is
+        // typically wrong for tests.  `set_window_size()` sends TIOCSWINSZ so
+        // the child receives SIGWINCH and `stty size` reports the correct
+        // values.  This must happen after spawn — the PtyProcess API requires
+        // an active PTY fd.
+        session
+            .set_window_size(builder.width, builder.height)
+            .context("Failed to set PTY window size")?;
 
         Ok(Self {
             endpoint: endpoint_str,
@@ -442,5 +479,105 @@ impl TuiTestRunner {
     /// Get captured screenshots
     pub async fn get_screenshots(&self) -> HashMap<String, String> {
         self.screenshots.lock().await.clone()
+    }
+
+    // ── Mouse event helpers ──────────────────────────────────────────
+    //
+    // These emit SGR (mode 1006) mouse escape sequences, which is what
+    // crossterm parses when mouse capture is enabled.  SGR uses **1-based**
+    // column/row coordinates.
+    //
+    // Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html
+    //   CSI < button ; column ; row M   (press)
+    //   CSI < button ; column ; row m   (release)
+    //   button 0 = left click
+    //   button 64 = scroll up, button 65 = scroll down
+
+    /// Send an SGR left-click press+release at the given **0-based** column and row.
+    ///
+    /// Internally converts to 1-based SGR coordinates.  The press (`M`) is
+    /// followed immediately by the release (`m`) so crossterm sees a full
+    /// `MouseButton::Left` Down+Up cycle.
+    pub async fn send_mouse_click(&mut self, col: u16, row: u16) -> Result<()> {
+        let c = col + 1; // SGR is 1-based
+        let r = row + 1;
+        // Button 0 = left mouse button
+        let press = format!("\x1b[<0;{};{}M", c, r);
+        let release = format!("\x1b[<0;{};{}m", c, r);
+        self.session.send(&press).await?;
+        self.session.send(&release).await?;
+        Ok(())
+    }
+
+    /// Send an SGR scroll-up event at the given **0-based** column and row.
+    ///
+    /// SGR button 64 = scroll up.  Only a press event is sent (scroll events
+    /// have no corresponding release in the SGR protocol).
+    pub async fn send_mouse_scroll_up(&mut self, col: u16, row: u16) -> Result<()> {
+        let c = col + 1;
+        let r = row + 1;
+        let seq = format!("\x1b[<64;{};{}M", c, r);
+        self.session.send(&seq).await?;
+        Ok(())
+    }
+
+    /// Send an SGR scroll-down event at the given **0-based** column and row.
+    ///
+    /// SGR button 65 = scroll down.
+    pub async fn send_mouse_scroll_down(&mut self, col: u16, row: u16) -> Result<()> {
+        let c = col + 1;
+        let r = row + 1;
+        let seq = format!("\x1b[<65;{};{}M", c, r);
+        self.session.send(&seq).await?;
+        Ok(())
+    }
+
+    // ── Screen content helpers ───────────────────────────────────────
+
+    /// Return the current screen as plain text (no ANSI escapes).
+    ///
+    /// Each row is separated by `\n`.  This complements [`screen_contents()`]
+    /// which returns the formatted (ANSI-escaped) representation.
+    pub fn screen_text(&self) -> String {
+        self.vt100_parser.screen().contents()
+    }
+
+    /// Poll the PTY output until `text` appears on screen or `timeout` expires.
+    ///
+    /// This is the primary synchronization primitive for PTY-level integration
+    /// tests.  The loop reads output in 50 ms intervals, feeds it to the vt100
+    /// parser, and checks `screen().contents()` for the expected substring.
+    ///
+    /// Returns `Ok(())` on match, or an error if the timeout elapses without
+    /// the text appearing.
+    pub async fn wait_for_text(&mut self, text: &str, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // Drain any pending PTY output into the vt100 parser.
+            // Use a short non-blocking read — if no data is available yet we
+            // rely on the sleep below to avoid busy-spinning.
+            match tokio::time::timeout(Duration::from_millis(50), self.read_and_parse()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => {} // read error (EOF etc.) — keep trying until timeout
+                Err(_) => {}     // timeout on read — expected when no output yet
+            }
+
+            if self.vt100_parser.screen().contents().contains(text) {
+                return Ok(());
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                let screen = self.vt100_parser.screen().contents();
+                anyhow::bail!(
+                    "Timed out after {:?} waiting for text {:?} on screen.\n\
+                     Current screen contents:\n{}",
+                    timeout,
+                    text,
+                    screen,
+                );
+            }
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
