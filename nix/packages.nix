@@ -40,6 +40,9 @@
         ../assets
         ../resources
         ../specs
+        # Windows-specific vendored dependencies (detours-rs, winfsp-sys)
+        # Required in Cargo workspace even for Linux builds
+        ../third_party
       ];
       rustWorkspaceSource = fs.toSource {
         root = ../.;
