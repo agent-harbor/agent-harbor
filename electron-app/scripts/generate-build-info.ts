@@ -11,7 +11,7 @@
  */
 
 import { execSync } from 'child_process';
-import { writeFileSync } from 'fs';
+import { readFileSync, writeFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -60,7 +60,8 @@ const buildTimestamp = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
 const isRelease = isReleaseBuild(gitDescribe, gitDirty);
 
 // Read package.json version
-const packageJson = require('../package.json');
+const packageJsonPath = join(__dirname, '../package.json');
+const packageJson = JSON.parse(readFileSync(packageJsonPath, 'utf-8'));
 const pkgVersion = packageJson.version;
 
 // Generate the TypeScript file content
