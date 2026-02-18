@@ -9,10 +9,11 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && npm run build:native-addon && electron-builder",
-    "build:dev": "vite build || true && npm run copy:native-addon",
+    "build": "npm run generate-build-info && tsc && npm run build:native-addon && electron-builder",
+    "build:dev": "npm run generate-build-info && vite build || true && npm run copy:native-addon",
     "build:native-addon": "cd ../crates/ah-gui-core && npm run build",
     "copy:native-addon": "bash scripts/copy-native-addon.sh",
+    "generate-build-info": "npx tsx scripts/generate-build-info.ts",
     "preview": "vite preview",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 10",
     "format": "prettier --write \"src/**/*.{ts,tsx,json}\"",
@@ -32,6 +33,7 @@
   "devDependencies": {
     "@playwright/test": "1.57.0",
     "@types/node": "^22.10.2",
+    "tsx": "^4.19.0",
     "@typescript-eslint/eslint-plugin": "^8.18.1",
     "@typescript-eslint/parser": "^8.18.1",
     "electron": "33.4.11",
