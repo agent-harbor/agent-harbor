@@ -10,6 +10,7 @@ use ah_core::SessionEvent;
 use ah_domain_types::task::ToolStatus;
 use ah_domain_types::{AgentChoice, TaskExecution, TaskState};
 use chrono::{DateTime, Utc};
+use std::collections::VecDeque;
 use tracing::{debug, trace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +33,12 @@ pub struct ArenaSideViewModel {
     pub state: TaskState,
     pub outcome: ArenaOutcome,
     /// Recent, per-agent output snippets shown in the dashboard arena card.
-    pub recent_output: Vec<String>,
+    ///
+    /// Uses `VecDeque` for O(1) `pop_front()` when trimming old lines.
+    /// A plain `Vec` with `drain(0..excess)` was O(n) per insertion once the
+    /// buffer reached its 10,000-line capacity — a measurable performance
+    /// regression on fast-outputting agents.
+    pub recent_output: VecDeque<String>,
     /// When this agent side first transitioned to Running.
     pub started_at: Option<DateTime<Utc>>,
     /// When this agent side reached a terminal state (cleared on reprompt).
@@ -149,7 +155,7 @@ impl ArenaTaskViewModel {
                 session_id: None,
                 state: initial_state,
                 outcome: ArenaOutcome::Running,
-                recent_output: Vec::new(),
+                recent_output: VecDeque::new(),
                 started_at: None,
                 stopped_at: None,
                 estimated_input_tokens: 0,
@@ -163,7 +169,7 @@ impl ArenaTaskViewModel {
                 session_id: None,
                 state: initial_state,
                 outcome: ArenaOutcome::Running,
-                recent_output: Vec::new(),
+                recent_output: VecDeque::new(),
                 started_at: None,
                 stopped_at: None,
                 estimated_input_tokens: 0,
@@ -688,8 +694,8 @@ pub struct TaskExecutionViewModel {
     /// Rich execution metadata used by the task info modal.
     pub info: TaskExecutionInfoViewModel,
     pub height: u16,
-    pub card_type: TaskCardType,    // Active, Completed, or Merged
-    pub recent_output: Vec<String>, // Last N output lines for completed cards
+    pub card_type: TaskCardType,         // Active, Completed, or Merged
+    pub recent_output: VecDeque<String>, // Last N output lines for completed cards
     pub arena: Option<ArenaTaskViewModel>,
     pub launch_command: Option<String>, // Debug launch command for this task
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
@@ -1127,13 +1133,11 @@ impl TaskExecutionViewModel {
         // Strip ANSI escape sequences from log messages before storing: raw ANSI
         // codes rendered by Paragraph::new() appear as garbled visible text.
         if let SessionEvent::Log { message, .. } = &event {
-            let sanitized = sanitize_display_text(message, None);
-            self.recent_output.push(sanitized);
-            let max_rows = settings.activity_rows();
-            if self.recent_output.len() > max_rows {
-                let excess = self.recent_output.len() - max_rows;
-                self.recent_output.drain(0..excess);
-            }
+            push_trimmed(
+                &mut self.recent_output,
+                sanitize_display_text(message, None),
+                settings.activity_rows(),
+            );
         }
 
         // Handle status changes that affect the entire task
@@ -1471,7 +1475,7 @@ impl TaskExecutionViewModel {
             // so that completed/dead agents have scrollable output history.
             // The dashboard render clips to the visible pane height; the extra
             // lines exist solely for scroll-back.
-            const ARENA_OUTPUT_BUFFER: usize = 500;
+            const ARENA_OUTPUT_BUFFER: usize = 10_000;
             if let Some(arena) = self.arena.as_mut() {
                 let side = arena
                     .side_for_session_id(session_id)
@@ -1571,7 +1575,7 @@ impl TaskExecutionViewModel {
                         && side_vm.recent_output.is_empty()
                     {
                         side_vm.state = TaskState::Failed;
-                        side_vm.recent_output.push(format!(
+                        side_vm.recent_output.push_back(format!(
                             "Agent {} never responded — check credentials or configuration",
                             side_vm.agent.display_name()
                         ));
@@ -2266,11 +2270,14 @@ pub fn process_activity_event(
     modified
 }
 
-fn push_trimmed(lines: &mut Vec<String>, line: String, max_rows: usize) {
-    lines.push(line);
-    if lines.len() > max_rows {
-        let excess = lines.len() - max_rows;
-        lines.drain(0..excess);
+/// Append a line and trim the buffer to at most `max_rows` entries.
+///
+/// Uses `VecDeque::pop_front()` for O(1) removal instead of `Vec::drain()`
+/// which is O(n) — critical when the buffer is 10,000+ lines.
+fn push_trimmed(lines: &mut VecDeque<String>, line: String, max_rows: usize) {
+    lines.push_back(line);
+    while lines.len() > max_rows {
+        lines.pop_front();
     }
 }
 
@@ -2639,7 +2646,7 @@ mod tests {
                 activity_entries: vec![],
                 pause_delete_buttons: "Pause | Delete".to_string(),
             },
-            recent_output: vec![],
+            recent_output: VecDeque::new(),
             arena_originated: true,
             battle_complete: false,
             arena: Some(arena),
@@ -3083,7 +3090,7 @@ mod tests {
             session_id: None,
             state: TaskState::Queued,
             outcome: ArenaOutcome::Running,
-            recent_output: vec![],
+            recent_output: VecDeque::new(),
             started_at: None,
             stopped_at: None,
             estimated_input_tokens: 0,
@@ -3113,7 +3120,7 @@ mod tests {
             session_id: None,
             state: TaskState::Running,
             outcome: ArenaOutcome::Running,
-            recent_output: vec![],
+            recent_output: VecDeque::new(),
             started_at: Some(start),
             stopped_at: None,
             estimated_input_tokens: 0,
@@ -3146,7 +3153,7 @@ mod tests {
             session_id: None,
             state: TaskState::Completed,
             outcome: ArenaOutcome::Running,
-            recent_output: vec![],
+            recent_output: VecDeque::new(),
             started_at: Some(start),
             stopped_at: Some(stop),
             estimated_input_tokens: 0,
@@ -3461,7 +3468,7 @@ mod tests {
                 activity_entries: vec![],
                 pause_delete_buttons: "Pause | Delete".to_string(),
             },
-            recent_output: vec![],
+            recent_output: VecDeque::new(),
             arena_originated: false,
             battle_complete: false,
             arena: None,
@@ -7257,7 +7264,7 @@ mod tests {
             session_id: None,
             state: TaskState::Running,
             outcome: ArenaOutcome::Running,
-            recent_output: vec![],
+            recent_output: VecDeque::new(),
             started_at: Some(start),
             stopped_at: None,
             estimated_input_tokens: 0,

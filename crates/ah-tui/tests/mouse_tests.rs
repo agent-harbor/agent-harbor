@@ -336,7 +336,7 @@ mod tests {
                 activity_entries: vec![],
                 pause_delete_buttons: String::new(),
             },
-            recent_output: vec![],
+            recent_output: std::collections::VecDeque::new(),
             arena_originated: false,
             battle_complete: false,
             arena: None,
