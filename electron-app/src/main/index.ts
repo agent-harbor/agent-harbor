@@ -39,6 +39,7 @@ import {
   showWebuiErrorNotification,
   setupNotificationIpcHandlers,
 } from './notifications';
+import { buildInfo, longVersionString } from './build-info';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -488,7 +489,11 @@ if (!isAutomationMode) {
 
 // IPC handlers for renderer process communication
 ipcMain.handle('get-app-version', () => {
-  return app.getVersion();
+  return longVersionString();
+});
+
+ipcMain.handle('get-build-info', () => {
+  return buildInfo;
 });
 
 ipcMain.handle('get-platform', () => {
