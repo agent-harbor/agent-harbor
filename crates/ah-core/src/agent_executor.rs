@@ -550,23 +550,27 @@ impl AgentExecutor {
             }
         }
 
-        // Container and KVM permissions (map to existing flags)
+        // Container and KVM permissions — these CLI flags use `value_parser = parse_bool`
+        // and require an explicit value (e.g. `--allow-containers true`).
         if let Some(allow_containers) = params.allow_containers() {
             if allow_containers {
                 agent_args.push("--allow-containers".to_string());
+                agent_args.push("true".to_string());
             }
         }
 
         if let Some(allow_vms) = params.allow_vms() {
             if allow_vms {
                 agent_args.push("--allow-kvm".to_string());
+                agent_args.push("true".to_string());
             }
         }
 
-        // Network access (maps to allow-network)
+        // Network access — also uses `value_parser = parse_bool`, requires explicit value.
         if let Some(allow_egress) = params.allow_egress() {
             if allow_egress {
                 agent_args.push("--allow-network".to_string());
+                agent_args.push("true".to_string());
             }
         }
 
@@ -894,6 +898,96 @@ mod tests {
                 .any(|w| w[0] == "--config" && w[1] == "/tmp/my-config.json"),
             "agent start args should contain --config /tmp/my-config.json, got: {start_args:?}"
         );
+    }
+
+    /// Regression test: `--allow-network`, `--allow-containers`, and `--allow-kvm`
+    /// use `value_parser = parse_bool` in the CLI, which requires an explicit value
+    /// (e.g. `--allow-network true`). A bare `--allow-network` flag without a value
+    /// causes clap to reject the command with "a value is required for
+    /// '--allow-network <ALLOW_NETWORK>'".
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_permission_flags_include_explicit_true_value() {
+        use ah_domain_types::WorkingCopyMode;
+        use ah_domain_types::agent::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        let ah_path = bin_dir.join("ah");
+        fs::write(&ah_path, "#!/bin/sh\nexit 0\n").expect("write fake ah");
+        let mut perms = fs::metadata(&ah_path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ah_path, perms).expect("chmod");
+
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), old_path));
+        struct ResetPath(String);
+        impl Drop for ResetPath {
+            fn drop(&mut self) {
+                std::env::set_var("PATH", &self.0);
+            }
+        }
+        let _reset = ResetPath(old_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        // Build TaskLaunchParams with all three permission flags enabled.
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: "https://example.com/repo.git".to_string(),
+                branch: "main".to_string(),
+            })
+            .working_copy_mode(WorkingCopyMode::InPlace)
+            .description("test sandbox flags".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.2-codex".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }])
+            .task_id("test-task-1".to_string())
+            .allow_egress(true)
+            .allow_containers(true)
+            .allow_vms(true)
+            .build()
+            .expect("build params");
+
+        let model = &params.models()[0];
+        let context = AgentCommandContext {
+            session_id: "sess-sandbox-test",
+            cwd: Some(Path::new("/tmp")),
+            snapshot_id: None,
+            task_manager_socket_path: None,
+            session_socket_path: None,
+        };
+
+        let args = executor
+            .get_agent_command_with_options(&params, model, context)
+            .expect("command args");
+
+        // Each flag must be followed by "true" as a separate argument.
+        for flag in ["--allow-network", "--allow-containers", "--allow-kvm"] {
+            let pos = args.iter().position(|a| a == flag);
+            assert!(pos.is_some(), "expected {flag} in args, got: {args:?}");
+            let next = &args[pos.unwrap() + 1];
+            assert_eq!(
+                next, "true",
+                "{flag} must be followed by explicit \"true\" value, \
+                 but got {next:?}. Args: {args:?}"
+            );
+        }
     }
 
     /// Test that `resolve_exe_path` returns the canonical path for a valid file.
