@@ -1199,24 +1199,29 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
         // Set up terminal for rendering.
         //
-        // Mouse capture is ON so crossterm receives all mouse events directly.
-        // This prevents tmux from intercepting scroll events and entering
-        // copy-mode (which would show the tmux scrollback buffer instead of
-        // the session viewer's virtual frame scrollback).
+        // Mouse capture is conditionally enabled:
         //
-        // The Event::Mouse handler below routes scroll events:
-        //   - has_local_scrollback = true → session viewer frame scrollback
-        //     (MouseScrollUp / MouseScrollDown messages)
-        //   - has_local_scrollback = false → forwards as PageUp/PageDown to
-        //     the agent PTY
+        // **Inside tmux** ($TMUX set): mouse capture is OFF. Enabling it
+        // sends \x1b[?1003h which makes tmux set mouse_any_flag=1 and
+        // forward ALL mouse events to the application. This completely
+        // breaks tmux copy-mode (drag-to-select, word/line selection).
         //
-        // Text selection: users can Shift+drag to bypass application mouse
-        // tracking, which is the standard behavior in Ghostty, Alacritty,
-        // iTerm2, and other modern terminal emulators.
+        // With mouse capture OFF, tmux handles mouse events via its own
+        // bindings. Scroll works because the WheelUpPane/WheelDownPane
+        // bindings detect alternate_on=1 (crossterm enters alternate screen)
+        // and send C-Up/C-Down, which the session viewer's key handler
+        // converts to 3-line scroll (see resolves_key / handle_key_event).
+        //
+        // **Outside tmux** (standalone `ah record`): mouse capture is ON
+        // so crossterm receives scroll events directly for the session
+        // viewer's virtual frame scrollback. Text selection uses Shift+drag
+        // to bypass application mouse tracking (standard in Ghostty,
+        // Alacritty, iTerm2, etc.).
+        let in_tmux = std::env::var_os("TMUX").is_some();
         let mut config = TerminalConfig::minimal();
-        debug!("Setting up terminal");
+        debug!(in_tmux, "Setting up terminal");
         config.install_signal_handlers = false; // We already set up signal handlers above
-        config.mouse_capture = true;
+        config.mouse_capture = !in_tmux;
         // Bracketed paste must remain enabled for the viewer terminal so that
         // crossterm continues to aggregate paste input into Event::Paste.
         // The initial setup_terminal above already sent EnableBracketedPaste
