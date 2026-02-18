@@ -993,7 +993,7 @@ Active arena cards render in an expanded format showing both agents side by side
 
 Arena mode supports two operational modes, controlled by the `agent.arena-non-interactive` configuration key:
 
-##### Non-Interactive Mode (Default: `true`)
+##### Non-Interactive Mode (`arena-non-interactive = true`)
 
 - Agents receive a single prompt and run to completion without reprompting.
 - When a side transitions from `Running` to `Paused` (turn complete), the state is remapped to `Completed` for that side.
@@ -1001,7 +1001,7 @@ Arena mode supports two operational modes, controlled by the `agent.arena-non-in
 - The user can review both agents' work and select a winner at leisure.
 - `battle_complete` is set when both sides reach a terminal state (Completed, Failed, or Cancelled).
 
-##### Interactive Mode (`arena-non-interactive = false`)
+##### Interactive Mode (Default: `arena-non-interactive = false`)
 
 - Agents can be reprompted multiple times.
 - `Paused` state remains `Paused` (not remapped) — agents show as idle/waiting for reprompt.
@@ -1031,10 +1031,12 @@ Arena cards route incoming `SessionEvent`s to the correct side using `side_for_s
 
 ```toml
 [agent]
-# Whether arena mode is non-interactive (default: true).
-# When true, arena agents run to completion on a single prompt.
-# Picking a winner does not kill the loser or collapse the arena.
-arena-non-interactive = true
+# Whether arena mode is non-interactive (default: false).
+# When false (the default), agents can be reprompted and picking a
+# winner kills the loser and collapses the arena to a single card.
+# When true, arena agents run to completion on a single prompt and
+# picking a winner does not kill the loser or collapse the arena.
+arena-non-interactive = false
 ```
 
 This setting is exposed in the TUI Settings dialog under the Agent tab and can be overridden per-task in the Advanced Launch Options modal via the `arena_non_interactive` field.

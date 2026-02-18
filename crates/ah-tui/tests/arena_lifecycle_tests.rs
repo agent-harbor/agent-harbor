@@ -1992,11 +1992,11 @@ fn non_interactive_arena_full_state_progression() {
 // Default settings are non-interactive
 // ---------------------------------------------------------------------------
 
-/// The default Settings must be non-interactive arena mode. This is a critical
-/// invariant — users expect agents to run one-shot unless explicitly configured.
+/// The default Settings must be interactive arena mode. Users can reprompt
+/// agents and picking a winner kills the loser and collapses the card.
 #[test]
-fn default_settings_are_non_interactive_arena() {
-    let (mut log, log_path) = common::create_test_log("default_settings_are_non_interactive_arena");
+fn default_settings_are_interactive_arena() {
+    let (mut log, log_path) = common::create_test_log("default_settings_are_interactive_arena");
 
     let settings = Settings::default();
     let _ = writeln!(
@@ -2007,8 +2007,8 @@ fn default_settings_are_non_interactive_arena() {
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
     assert!(
-        settings.arena_non_interactive(),
-        "default settings must be non-interactive arena; log={log_hint}"
+        !settings.arena_non_interactive(),
+        "default settings must be interactive arena; log={log_hint}"
     );
 }
 

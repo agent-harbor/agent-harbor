@@ -2049,32 +2049,33 @@ fn all_task_states_render() {
 
 // ── Arena UX regression tests ─────────────────────────────────────────
 
-/// All three sources of the `arena_non_interactive` default must be `true`
-/// so that new dashboards start in non-interactive arena mode.
+/// All three sources of the `arena_non_interactive` default must be `false`
+/// so that new dashboards start in interactive arena mode (agents can be
+/// reprompted, picking a winner kills the loser and collapses the card).
 #[test]
-fn arena_non_interactive_default_is_true() {
+fn arena_non_interactive_default_is_false() {
     use ah_tui::view_model::AgentSettingsTabState;
     use ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions;
 
     // AdvancedLaunchOptions default
     let opts = AdvancedLaunchOptions::default();
     assert!(
-        opts.arena_non_interactive,
-        "AdvancedLaunchOptions must default to non-interactive arena"
+        !opts.arena_non_interactive,
+        "AdvancedLaunchOptions must default to interactive arena"
     );
 
-    // Settings accessor default (uses unwrap_or(true))
+    // Settings accessor default (uses unwrap_or(false))
     let settings = ah_tui::Settings::default();
     assert!(
-        settings.arena_non_interactive(),
-        "Settings must default to non-interactive arena"
+        !settings.arena_non_interactive(),
+        "Settings must default to interactive arena"
     );
 
     // AgentSettingsTabState default (initial dialog state)
     let tab = AgentSettingsTabState::default();
     assert!(
-        tab.arena_non_interactive,
-        "AgentSettingsTabState must default to non-interactive arena"
+        !tab.arena_non_interactive,
+        "AgentSettingsTabState must default to interactive arena"
     );
 }
 

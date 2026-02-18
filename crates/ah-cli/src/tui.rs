@@ -1385,20 +1385,38 @@ impl TuiArgs {
     }
 
     fn install_tmux_mouse_pane_navigation_bindings(session_name: &str) -> Result<()> {
-        // We want tmux's mouse mode for pane navigation (click to focus / drag to copy), but we
-        // explicitly do NOT want mouse events to be forwarded to the programs running inside
-        // **agent** panes. Without this, clicks and scrolls meant for tmux navigation would also
-        // fire in-pane actions (e.g. spawning a new-task modal in Codex).
+        // Enable tmux mouse mode for pane navigation, copy-mode text selection, and
+        // scrollback browsing. The HeadlessPaneFilter (record.rs) strips mouse tracking
+        // and alternate screen DEC private modes from agent pane output, so tmux sees
+        // these panes as having NO application mouse tracking. This means:
         //
-        // The TUI dashboard toggles crossterm mouse capture OFF when an agent pane is focused
-        // (via `suspend_dashboard_mouse_input_for_tmux_focus`), so tmux receives mouse events
-        // directly. The simple bindings below handle pane selection, copy-mode scrolling, and
-        // click/double-click blocking for agent panes. When the dashboard is active, crossterm
-        // mouse capture is ON, so these tmux bindings never fire (crossterm intercepts first).
+        //   - Clicks are NOT forwarded to the agent program (no in-pane modal triggers).
+        //   - tmux's default mouse handlers fire instead: pane selection on click,
+        //     copy-mode entry on drag, word selection on double-click, line selection
+        //     on triple-click.
         //
-        // Note: key bindings are server-global in tmux (not scoped per-session). We still enable
-        // `mouse on` only for the agent-harbor session, but the bindings will affect all sessions
-        // on the same tmux server.
+        // IMPORTANT: We must NOT override MouseDown1Pane in the root key table. A
+        // custom MouseDown1Pane binding replaces tmux's internal handler which sets up
+        // drag-tracking state. Without that state, MouseDrag1Pane never fires and
+        // drag-to-select is broken. Since the HeadlessPaneFilter already prevents click
+        // forwarding, the default handler gives us both pane selection AND working
+        // drag-to-highlight. Similarly, DoubleClick1Pane and TripleClick1Pane are left
+        // at their defaults (word / line selection in copy-mode) because the filter
+        // prevents them from reaching the agent.
+        //
+        // Previous overrides for MouseDown1Pane, DoubleClick1Pane, TripleClick1Pane
+        // are explicitly unbound below to clean up stale bindings from earlier runs
+        // that persist in the tmux server.
+        //
+        // When the TUI dashboard is the active pane, crossterm mouse capture is ON,
+        // so tmux bindings never fire (crossterm intercepts first). When an agent pane
+        // is focused, the dashboard toggles crossterm capture OFF
+        // (via `suspend_dashboard_mouse_input_for_tmux_focus`), letting tmux handle
+        // mouse events directly.
+        //
+        // Note: key bindings are server-global in tmux (not scoped per-session). We
+        // enable `mouse on` only for the agent-harbor session, but bindings affect all
+        // sessions on the same tmux server.
         //
         // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
 
@@ -1410,71 +1428,22 @@ impl TuiArgs {
             anyhow::bail!("tmux set-option failed for mouse mode");
         }
 
-        // MouseDown1Pane: select pane only — no forwarding prevents in-pane click actions.
-        let status = ah_mux::tmux::tmux_command()
-            .args([
-                "bind-key",
-                "-T",
-                "root",
-                "MouseDown1Pane",
-                "select-pane",
-                "-t",
-                "=",
-            ])
-            .status()
-            .context("Failed to bind tmux MouseDown1Pane")?;
-        if !status.success() {
-            anyhow::bail!("tmux bind-key failed for MouseDown1Pane");
-        }
-
-        // MouseDrag1Pane: enter copy-mode with mouse tracking for text selection.
-        let status = ah_mux::tmux::tmux_command()
-            .args([
-                "bind-key",
-                "-T",
-                "root",
-                "MouseDrag1Pane",
-                "copy-mode",
-                "-M",
-            ])
-            .status()
-            .context("Failed to bind tmux MouseDrag1Pane")?;
-        if !status.success() {
-            anyhow::bail!("tmux bind-key failed for MouseDrag1Pane");
-        }
-
-        // DoubleClick1Pane: select pane only — prevents in-pane modal triggers (e.g. Codex).
-        let status = ah_mux::tmux::tmux_command()
-            .args([
-                "bind-key",
-                "-T",
-                "root",
-                "DoubleClick1Pane",
-                "select-pane",
-                "-t",
-                "=",
-            ])
-            .status()
-            .context("Failed to bind tmux DoubleClick1Pane")?;
-        if !status.success() {
-            anyhow::bail!("tmux bind-key failed for DoubleClick1Pane");
-        }
-
-        // TripleClick1Pane: select pane only.
-        let status = ah_mux::tmux::tmux_command()
-            .args([
-                "bind-key",
-                "-T",
-                "root",
-                "TripleClick1Pane",
-                "select-pane",
-                "-t",
-                "=",
-            ])
-            .status()
-            .context("Failed to bind tmux TripleClick1Pane")?;
-        if !status.success() {
-            anyhow::bail!("tmux bind-key failed for TripleClick1Pane");
+        // Remove stale overrides from previous runs that broke drag-to-select.
+        // After unbinding, tmux's default handlers provide:
+        //   MouseDown1Pane   → select pane + set up drag tracking
+        //   DoubleClick1Pane → enter copy-mode, select word
+        //   TripleClick1Pane → enter copy-mode, select line
+        //
+        // unbind-key returns success even if the key was never bound, so these are
+        // safe to call unconditionally.
+        for key in &["MouseDown1Pane", "DoubleClick1Pane", "TripleClick1Pane"] {
+            let status = ah_mux::tmux::tmux_command()
+                .args(["unbind-key", "-T", "root", key])
+                .status()
+                .with_context(|| format!("Failed to unbind tmux {key}"))?;
+            if !status.success() {
+                anyhow::bail!("tmux unbind-key failed for {key}");
+            }
         }
 
         // MouseDragEnd1Pane: copy selection and exit copy-mode immediately.
@@ -1516,18 +1485,21 @@ impl TuiArgs {
         // mouse tracking (mouse_any_flag=0). Panes with mouse tracking get scroll events
         // forwarded directly by tmux, bypassing these bindings entirely.
         //
-        // Alternate-screen panes (our session viewer TUI) have NO tmux scrollback
-        // buffer, so entering copy-mode is useless there. Instead we send Ctrl+Up/Down
-        // keystrokes that the session viewer interprets as 3-line scroll operations.
+        // The HeadlessPaneFilter strips alternate screen sequences so agent panes
+        // normally have alternate_on=0 (primary screen). The alternate_on check is
+        // kept as a safety net for non-headless panes or edge cases.
         //
-        // Normal panes (shell, etc.) use the traditional copy-mode approach.
+        // Dead panes (pane_dead=1) cannot process keystrokes, so sending C-Up/Down
+        // to them is useless. The condition guards against this: C-Up/Down is only
+        // sent when alternate_on=1 AND the pane is alive.
         //
         // Priority:
-        //   1. Alternate screen → send Ctrl+Up/Down to the application.
+        //   1. Alternate screen + alive pane → send Ctrl+Up/Down to the application.
         //   2. Already in copy-mode → replay scroll into copy-mode.
-        //   3. Normal pane → enter copy-mode and replay for tmux scrollback navigation.
+        //   3. Otherwise (dead pane, normal pane) → enter copy-mode and replay for
+        //      tmux scrollback navigation.
         //
-        // Ref: tmux(1) — #{alternate_on} format variable
+        // Ref: tmux(1) — #{alternate_on}, #{pane_dead} format variables
         let status = ah_mux::tmux::tmux_command()
             .args([
                 "bind-key",
@@ -1536,7 +1508,7 @@ impl TuiArgs {
                 "WheelUpPane",
                 "if-shell",
                 "-F",
-                "#{alternate_on}",
+                "#{&&:#{alternate_on},#{?#{pane_dead},0,1}}",
                 "send-keys C-Up",
                 "if-shell -F '#{pane_in_mode}' 'send-keys -M' 'select-pane -t =; copy-mode -e; send-keys -M'",
             ])
@@ -1554,7 +1526,7 @@ impl TuiArgs {
                 "WheelDownPane",
                 "if-shell",
                 "-F",
-                "#{alternate_on}",
+                "#{&&:#{alternate_on},#{?#{pane_dead},0,1}}",
                 "send-keys C-Down",
                 "if-shell -F '#{pane_in_mode}' 'send-keys -M' 'select-pane -t =; copy-mode -e; send-keys -M'",
             ])
@@ -2132,10 +2104,14 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
-    /// Verifies tmux mouse bindings block click/double-click forwarding to agent panes
-    /// while enabling scroll via copy-mode.
+    /// Verifies tmux mouse bindings enable drag-to-select, scroll, and copy-mode
+    /// while relying on HeadlessPaneFilter to prevent click forwarding to agents.
+    ///
+    /// Regression: DS-240 — custom MouseDown1Pane broke drag tracking because it
+    /// replaced tmux's internal handler that sets up drag state. The fix unbinds
+    /// MouseDown1Pane (and DoubleClick/TripleClick) so tmux's defaults fire.
     #[test]
-    fn install_tmux_mouse_bindings_prevent_click_forwarding() {
+    fn install_tmux_mouse_bindings_enable_drag_to_select() {
         let _env_guard = env_lock().lock().expect("env lock");
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
 
@@ -2151,53 +2127,57 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
             "expected mouse mode enabled for session (log: {log_hint})"
         );
 
-        // MouseDown1Pane: simple select-pane, no forwarding.
+        // MouseDown1Pane, DoubleClick1Pane, TripleClick1Pane must be UNBOUND so
+        // tmux's default handlers fire. The defaults provide:
+        //   - MouseDown1Pane:   select pane + set up drag tracking (critical!)
+        //   - DoubleClick1Pane: enter copy-mode, select word
+        //   - TripleClick1Pane: enter copy-mode, select line
+        // The HeadlessPaneFilter prevents these from being forwarded to agents.
         assert!(
-            tmux_log.contains("bind-key -T root MouseDown1Pane select-pane -t ="),
-            "expected MouseDown1Pane to select pane without forwarding (log: {log_hint})"
+            tmux_log.contains("unbind-key -T root MouseDown1Pane"),
+            "expected MouseDown1Pane unbound to restore drag tracking (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("unbind-key -T root DoubleClick1Pane"),
+            "expected DoubleClick1Pane unbound for word selection (log: {log_hint})"
+        );
+        assert!(
+            tmux_log.contains("unbind-key -T root TripleClick1Pane"),
+            "expected TripleClick1Pane unbound for line selection (log: {log_hint})"
         );
 
-        // MouseDrag1Pane: enters copy-mode for text selection.
+        // Verify NO bind-key for MouseDown1Pane exists (the old override).
+        // Match "bind-key -T root MouseDown1Pane " (trailing space) to avoid
+        // false-matching the "unbind-key -T root MouseDown1Pane" line.
         assert!(
-            tmux_log.contains("bind-key -T root MouseDrag1Pane copy-mode -M"),
-            "expected MouseDrag1Pane to enter copy-mode (log: {log_hint})"
+            !tmux_log.contains("bind-key -T root MouseDown1Pane "),
+            "MouseDown1Pane must NOT be bound — would break drag tracking (log: {log_hint})"
         );
 
-        // DoubleClick1Pane: select-pane only, no forwarding to prevent modal triggers.
+        // WheelUpPane: uses #{&&:#{alternate_on},#{?#{pane_dead},0,1}} to detect
+        // alternate-screen panes that are alive. Dead panes always fall through to
+        // copy-mode regardless of alternate_on.
         assert!(
-            tmux_log.contains("bind-key -T root DoubleClick1Pane select-pane -t ="),
-            "expected DoubleClick1Pane to select pane without forwarding (log: {log_hint})"
-        );
-
-        // TripleClick1Pane: select-pane only.
-        assert!(
-            tmux_log.contains("bind-key -T root TripleClick1Pane select-pane -t ="),
-            "expected TripleClick1Pane to select pane without forwarding (log: {log_hint})"
-        );
-
-        // WheelUpPane: uses #{alternate_on} to detect alternate-screen panes (our TUI).
-        // Alternate-screen → Ctrl+Up (3-line scroll). Normal pane → copy-mode scroll.
-        assert!(
-            tmux_log.contains("bind-key -T root WheelUpPane if-shell -F #{alternate_on}"),
-            "expected WheelUpPane to check alternate_on first (log: {log_hint})"
+            tmux_log.contains("bind-key -T root WheelUpPane if-shell -F #{&&:#{alternate_on},#{?#{pane_dead},0,1}}"),
+            "expected WheelUpPane to check alternate_on AND pane_dead (log: {log_hint})"
         );
         assert!(
             tmux_log.contains("send-keys C-Up"),
-            "expected WheelUpPane to send C-Up for alternate-screen panes (log: {log_hint})"
+            "expected WheelUpPane to send C-Up for alive alternate-screen panes (log: {log_hint})"
         );
         assert!(
             tmux_log.contains("copy-mode -e; send-keys -M"),
-            "expected WheelUpPane fallback to enter copy-mode for normal panes (log: {log_hint})"
+            "expected WheelUpPane fallback to enter copy-mode for normal/dead panes (log: {log_hint})"
         );
 
-        // WheelDownPane: same #{alternate_on} check as WheelUpPane.
+        // WheelDownPane: same #{&&:...} guard as WheelUpPane.
         assert!(
-            tmux_log.contains("bind-key -T root WheelDownPane if-shell -F #{alternate_on}"),
-            "expected WheelDownPane to check alternate_on first (log: {log_hint})"
+            tmux_log.contains("bind-key -T root WheelDownPane if-shell -F #{&&:#{alternate_on},#{?#{pane_dead},0,1}}"),
+            "expected WheelDownPane to check alternate_on AND pane_dead (log: {log_hint})"
         );
         assert!(
             tmux_log.contains("send-keys C-Down"),
-            "expected WheelDownPane to send C-Down for alternate-screen panes (log: {log_hint})"
+            "expected WheelDownPane to send C-Down for alive alternate-screen panes (log: {log_hint})"
         );
 
         // MouseDragEnd1Pane: copy selection and exit copy-mode (copy-selection-and-cancel).

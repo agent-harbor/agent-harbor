@@ -2679,9 +2679,8 @@ mod tests {
 
     /// Settings with `arena_non_interactive = false` (interactive arena mode).
     ///
-    /// The production default is non-interactive (`true`), but most existing
-    /// arena tests exercise the interactive code-path (reprompt, pause, etc.)
-    /// and need the explicit override.
+    /// This matches the production default, but is kept as an explicit helper
+    /// so tests clearly document which arena mode they exercise.
     fn interactive_arena_settings() -> Settings {
         Settings {
             agent_arena_non_interactive: Some(false),
@@ -6847,32 +6846,34 @@ mod tests {
     }
 
     /// A8 / DS-182: Default settings use non-interactive arena mode, and this
-    /// propagates into arena task processing — a Paused event on a fresh arena
-    /// card with default settings triggers the non-interactive Paused→Completed
-    /// remap (or silent-failure detection) instead of staying in Paused.
+    /// Default settings produce interactive arena mode — Paused stays Paused
+    /// (agents can be reprompted, picking a winner kills the loser).
     #[test]
-    fn settings_default_is_non_interactive_arena() {
+    fn settings_default_is_interactive_arena() {
         let settings = Settings::default();
         assert!(
-            settings.arena_non_interactive(),
-            "Settings::default() should return arena_non_interactive() == true"
+            !settings.arena_non_interactive(),
+            "Settings::default() should return arena_non_interactive() == false (interactive)"
         );
 
         // Verify propagation: process an arena card with default settings.
-        // In non-interactive mode, Paused on a never-started side should be
-        // remapped to Failed (silent failure detection).
+        // In interactive mode, Paused stays Paused (no remap).
         let mut card = make_test_arena_card();
+        card.process_task_event_for_session(
+            "session-left",
+            status_event(TaskState::Running),
+            &settings,
+        );
         card.process_task_event_for_session(
             "session-left",
             status_event(TaskState::Paused),
             &settings,
         );
         let arena = card.arena.as_ref().unwrap();
-        assert_ne!(
+        assert_eq!(
             arena.left.state,
             TaskState::Paused,
-            "Non-interactive default settings must remap Paused \
-             (to Completed or Failed) — Paused should not persist"
+            "Interactive default settings must keep Paused as Paused"
         );
     }
 
