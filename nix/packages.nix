@@ -218,6 +218,8 @@
         ]
         ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
+          "--package"
+          "agentfs-fuse"
           "--bin"
           "agentfs-fuse"
         ];

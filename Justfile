@@ -3840,12 +3840,16 @@ build-electron-linux-appimage: electron-build-webui build-cli-linux
 # Build Electron for Linux x64 only (all formats)
 build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     @echo "Building Electron app for Linux x64..."
+    @echo "Compiling Electron main process and preload scripts..."
+    cd electron-app && yarn generate-build-info && yarn vite build
     cd electron-app && yarn electron-builder --linux --x64
     @echo "Linux x64 packages built in electron-app/release/"
 
 # Build Electron for Linux arm64 only (all formats)
 build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     @echo "Building Electron app for Linux arm64..."
+    @echo "Compiling Electron main process and preload scripts..."
+    cd electron-app && yarn generate-build-info && yarn vite build
     cd electron-app && yarn electron-builder --linux --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
