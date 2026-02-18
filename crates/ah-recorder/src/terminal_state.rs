@@ -570,7 +570,17 @@ impl TerminalState {
         if idx < fs_len {
             return self.frame_scrollback_plain[idx].clone();
         }
-        self.parser.screen().row_by_global_index(idx - fs_len)
+        let vt100_idx = idx - fs_len;
+        let screen = self.parser.screen();
+        // Guard against out-of-bounds: the vt100 grid panics when
+        // vt100_idx >= used_scrollback_lines + screen_rows. This can happen
+        // when total_rows() pads to terminal_rows but actual content is fewer
+        // lines, or during rapid frame scrollback changes that shrink content.
+        let max_vt100_lines = screen.used_scrollback_lines() + screen.size().0 as usize;
+        if vt100_idx >= max_vt100_lines {
+            return String::new();
+        }
+        screen.row_by_global_index(vt100_idx)
     }
 
     /// Get the formatted content of a line currently in memory (visible area + scrollback)
@@ -585,7 +595,14 @@ impl TerminalState {
         if idx < fs_len {
             return self.frame_scrollback_formatted[idx].clone();
         }
-        self.parser.screen().row_by_global_index_formatted(idx - fs_len)
+        let vt100_idx = idx - fs_len;
+        let screen = self.parser.screen();
+        // Guard against out-of-bounds: same rationale as line_content() above.
+        let max_vt100_lines = screen.used_scrollback_lines() + screen.size().0 as usize;
+        if vt100_idx >= max_vt100_lines {
+            return Vec::new();
+        }
+        screen.row_by_global_index_formatted(vt100_idx)
     }
 
     /// Convert an absolute LineIndex to an InMemoryLineIndex if the line is still in memory

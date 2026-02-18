@@ -4099,14 +4099,22 @@ impl Default for AdvancedLaunchOptions {
 }
 
 impl AdvancedLaunchOptions {
-    /// Create new options initialized from Settings
+    /// Create new options initialized from Settings.
+    ///
+    /// Uses `effective_*` accessors which prefer the `[agent]` config section
+    /// over top-level settings, falling back to top-level when the agent-specific
+    /// value is absent. Also propagates `sandbox_profile`, `working_copy_mode`,
+    /// and `fs_snapshots` which were previously ignored.
     pub fn from_settings(settings: &crate::Settings) -> Self {
         Self {
-            output_format: settings.output_format(),
+            output_format: settings.effective_output_format(),
             agent_ui_style: settings.agent_ui_style(),
-            allow_egress: settings.allow_network(),
-            record_output: settings.record_output(),
+            allow_egress: settings.effective_allow_network(),
+            record_output: settings.effective_record_output(),
             arena_non_interactive: settings.arena_non_interactive(),
+            sandbox_profile: settings.effective_sandbox_profile(),
+            working_copy_mode: settings.effective_working_copy_mode(),
+            fs_snapshots: settings.effective_fs_snapshots(),
             ..Self::default()
         }
     }

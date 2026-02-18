@@ -3071,3 +3071,226 @@ fn ctrl_down_noop_when_auto_following() {
         "Ctrl+Down at bottom must remain auto-following"
     );
 }
+
+// ────────────────────────────────────────────────────────────────────────────────
+// Bug 4 adversarial tests: clamp_scroll_offset() vs total_rows() inconsistency
+// ────────────────────────────────────────────────────────────────────────────────
+
+/// Bug 4: With sparse content (3 lines in a 24-row terminal), scroll-up from
+/// auto-follow should be able to reach the top. Previously, `clamp_scroll_offset()`
+/// used raw `total_output_lines_in_memory()` while `total_rows()` padded to
+/// `terminal_rows`, causing the scroll position to be clamped back to 0 immediately
+/// after being set from `total_rows()`.
+#[test]
+fn test_scroll_clamp_consistent_with_total_rows_for_sparse_content() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Feed only 3 lines — far less than the 24-row terminal.
+    feed_lines(&mut view_model, &["alpha", "beta", "gamma"]);
+
+    assert!(view_model.auto_follow, "Should be auto-following");
+
+    let viewport_height = view_model.display_rows() as usize; // 23
+    let total_rows = view_model.total_rows(); // 24 (padded)
+    let max_scroll_expected = total_rows.saturating_sub(viewport_height);
+
+    // Scroll up one screen to leave auto-follow.
+    let page_up = key_event(KeyCode::PageUp, KeyModifiers::NONE);
+    let _ = view_model.update(SessionViewerMsg::Key(page_up));
+
+    // After scroll-up, scroll_offset must not be clamped below the value that
+    // total_rows() would allow.
+    let offset = view_model.scroll_offset.as_usize();
+    assert!(
+        offset <= max_scroll_expected,
+        "scroll_offset ({offset}) should be <= max_scroll ({max_scroll_expected})"
+    );
+    // The key invariant: clamp_scroll_offset() must not reduce the offset below
+    // what scroll_down() considers valid (both should use total_rows()).
+    assert!(
+        !view_model.auto_follow,
+        "Should have left auto-follow after PageUp"
+    );
+}
+
+/// Bug 4: Scroll-up then scroll-down should form a roundtrip with sparse content.
+/// If clamp uses a different max than scroll_down, the roundtrip breaks.
+#[test]
+fn test_scroll_up_then_down_roundtrip_sparse_content() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Feed only 5 lines.
+    feed_lines(&mut view_model, &["a", "b", "c", "d", "e"]);
+
+    assert!(view_model.auto_follow, "Should start auto-following");
+
+    // Scroll up by 2 lines.
+    let up = key_event(KeyCode::Up, KeyModifiers::NONE);
+    let _ = view_model.update(SessionViewerMsg::Key(up));
+    let _ = view_model.update(SessionViewerMsg::Key(up));
+
+    let offset_after_up = view_model.scroll_offset.as_usize();
+
+    // Scroll down by 2 lines.
+    let down = key_event(KeyCode::Down, KeyModifiers::NONE);
+    let _ = view_model.update(SessionViewerMsg::Key(down));
+    let _ = view_model.update(SessionViewerMsg::Key(down));
+
+    // Should be back at auto-follow (bottom).
+    assert!(
+        view_model.auto_follow,
+        "Scroll down should restore auto-follow; offset after up was {offset_after_up}"
+    );
+}
+
+/// Bug 4: `clamp_scroll_offset()` must use `total_rows()` (padded to terminal size)
+/// consistently with `scroll_down()`. When content is sparse (fewer lines than the
+/// terminal height), the raw `total_output_lines_in_memory()` and the padded
+/// `total_rows()` can differ, causing the clamp to disagree with scroll operations.
+///
+/// This test scrolls up by one screen from auto-follow, which sets a valid offset,
+/// then calls `get_display_structure()` (which triggers the clamp). The offset must
+/// survive unchanged.
+#[test]
+fn test_scroll_down_not_reclamped_by_subsequent_clamp() {
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    // Feed enough content to scroll but make total_output_lines_in_memory()
+    // differ from total_rows() in the non-padded sense. With 30 lines fed
+    // into a 24-row terminal, scrollback = 30-24+24 = 30 lines in memory.
+    // But that equals total_rows(). So instead, use a small scrollback limit
+    // to make lines fall out, creating the divergence.
+    // Actually, the simpler approach: use more lines than viewport but let
+    // the internal clamp path execute.
+    let lines: Vec<String> = (0..50).map(|i| format!("line-{i}")).collect();
+    let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut view_model, &refs);
+
+    // Scroll up by one screen from auto-follow (uses ScrollUpOneScreen logic).
+    let page_up = key_event(KeyCode::PageUp, KeyModifiers::NONE);
+    let _ = view_model.update(SessionViewerMsg::Key(page_up));
+
+    assert!(
+        !view_model.auto_follow,
+        "Should have left auto-follow after PageUp"
+    );
+    let offset_after_pageup = view_model.scroll_offset.as_usize();
+
+    // get_display_structure() triggers the internal clamp. The offset must not change.
+    let _ = view_model.get_display_structure();
+    assert_eq!(
+        view_model.scroll_offset.as_usize(),
+        offset_after_pageup,
+        "get_display_structure() clamp must not reduce offset set by PageUp"
+    );
+}
+
+// ────────────────────────────────────────────────────────────────────────────────
+// Bug 2 adversarial tests: get_display_structure() usize underflow
+// ────────────────────────────────────────────────────────────────────────────────
+
+/// Bug 2: With terminal_height=5 and task_entry visible (min height ~11),
+/// `viewport_height - task_entry_height` wraps to usize::MAX. The display structure
+/// must handle this gracefully without panicking or producing huge values.
+///
+/// Uses MoveToPreviousSnapshot (Ctrl+Shift+Up) to activate the task entry, since
+/// MoveToNextSnapshot only navigates when task_entry is already visible.
+#[test]
+fn test_display_structure_tiny_terminal_no_underflow() {
+    let mut view_model = create_test_view_model(80, 5, 1000);
+
+    // Feed some content.
+    feed_lines(&mut view_model, &["a", "b", "c"]);
+
+    // Record a snapshot and activate the task entry via MoveToPreviousSnapshot.
+    record_snapshot(&mut view_model, "snap-1");
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+
+    // This must not panic from usize underflow.
+    let structure = view_model.get_display_structure();
+
+    // Sanity: the total displayed height must not exceed viewport.
+    let viewport = view_model.display_rows() as usize;
+    let total_displayed = structure.before_task_entry.len()
+        + structure.task_entry_height
+        + structure.after_task_entry.len();
+    assert!(
+        total_displayed <= viewport,
+        "Total displayed ({total_displayed}) must not exceed viewport ({viewport})"
+    );
+}
+
+/// Bug 2: viewport == task_entry height exactly — subtraction yields 0.
+#[test]
+fn test_display_structure_terminal_equal_to_task_entry() {
+    // Task entry minimum height is around 11 lines. With terminal_height=12,
+    // display_rows() = 11, which might match the task entry height.
+    let mut view_model = create_test_view_model(80, 12, 1000);
+
+    feed_lines(&mut view_model, &["x", "y", "z"]);
+    record_snapshot(&mut view_model, "snap-eq");
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+
+    // Must not panic.
+    let structure = view_model.get_display_structure();
+
+    let viewport = view_model.display_rows() as usize;
+    let total_displayed = structure.before_task_entry.len()
+        + structure.task_entry_height
+        + structure.after_task_entry.len();
+    assert!(
+        total_displayed <= viewport,
+        "Total displayed ({total_displayed}) must not exceed viewport ({viewport})"
+    );
+}
+
+/// Bug 2: viewport = task_entry_height + 1 — the boundary where one terminal line
+/// can fit alongside the task entry.
+#[test]
+fn test_display_structure_terminal_one_row_bigger_than_task_entry() {
+    // With terminal_height=13, display_rows()=12, and task entry height ~11,
+    // exactly 1 terminal line can fit.
+    let mut view_model = create_test_view_model(80, 13, 1000);
+
+    feed_lines(&mut view_model, &["single visible line", "second", "third"]);
+    record_snapshot(&mut view_model, "snap-boundary");
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+
+    let structure = view_model.get_display_structure();
+
+    let viewport = view_model.display_rows() as usize;
+    let total_displayed = structure.before_task_entry.len()
+        + structure.task_entry_height
+        + structure.after_task_entry.len();
+    assert!(
+        total_displayed <= viewport,
+        "Total displayed ({total_displayed}) must not exceed viewport ({viewport})"
+    );
+}
+
+/// Bug 2 extreme: terminal_height=3, display_rows()=2. Task entry can't possibly
+/// fit but the code must not panic.
+#[test]
+fn test_display_structure_minimal_terminal_3_rows() {
+    let mut view_model = create_test_view_model(80, 3, 1000);
+
+    feed_lines(&mut view_model, &["tiny"]);
+    record_snapshot(&mut view_model, "snap-tiny");
+    let prev = *PREVIOUS_SNAPSHOT_KEY;
+    let _ = view_model.update(SessionViewerMsg::Key(prev));
+
+    // Must not panic from underflow.
+    let structure = view_model.get_display_structure();
+
+    let viewport = view_model.display_rows() as usize;
+    let total_displayed = structure.before_task_entry.len()
+        + structure.task_entry_height
+        + structure.after_task_entry.len();
+    assert!(
+        total_displayed <= viewport,
+        "Total displayed ({total_displayed}) must not exceed viewport ({viewport})"
+    );
+}

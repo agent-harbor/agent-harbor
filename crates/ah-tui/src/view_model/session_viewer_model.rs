@@ -1189,7 +1189,12 @@ impl SessionViewerViewModel {
     /// redraws that reduce frame scrollback).
     fn clamp_scroll_offset(&mut self) {
         let viewport = self.display_rows() as usize;
-        let content = self.recording_terminal_state.borrow().total_output_lines_in_memory();
+        // Use total_rows() (which pads to terminal_rows) for consistency with
+        // scroll_down() and get_display_structure(). Using raw
+        // total_output_lines_in_memory() here would create a tighter bound than
+        // scroll_down's max, causing scroll positions to be clamped back
+        // unexpectedly — especially when frame scrollback changes shrink content.
+        let content = self.total_rows();
         let max_scroll = content.saturating_sub(viewport);
         if self.scroll_offset.as_usize() > max_scroll {
             self.scroll_offset = LineIndex(max_scroll);
@@ -1265,7 +1270,9 @@ impl SessionViewerViewModel {
         // content shrinking (e.g. Codex full-screen redraws that reduce frame
         // scrollback). Without this, subsequent scroll operations would start
         // from the stale position and the viewport would appear frozen.
-        let max_scroll = total_lines_in_memory.saturating_sub(viewport_height);
+        // Use the padded total_lines (consistent with total_rows() and scroll_down())
+        // so the clamp here agrees with clamp_scroll_offset().
+        let max_scroll = total_lines.saturating_sub(viewport_height);
         let effective_scroll_offset = if self.auto_follow && !self.task_entry_visible {
             // Auto-follow: show the last viewport_height lines
             total_lines.saturating_sub(viewport_height)
@@ -1296,6 +1303,7 @@ impl SessionViewerViewModel {
         let (before_task_entry, after_task_entry, task_entry_height_for_structure, end_line) =
             if let Some(task_entry_pos) = task_entry_line_position {
                 if task_entry_pos >= start_line
+                    && task_entry_height <= viewport_height // guard: avoid usize underflow when task entry is taller than viewport (tiny terminal)
                     && task_entry_pos < start_line + (viewport_height - task_entry_height)
                     && task_entry_height > 0
                 {
