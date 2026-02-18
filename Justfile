@@ -3287,8 +3287,8 @@ verify-alpine path:
 #   GPG_KEY_ID                 - GPG key fingerprint for signing (APT, YUM, Arch)
 #   APK_RSA_KEY                - RSA private key path for Alpine signing
 #   CLOUDFLARE_ACCOUNT_ID      - Cloudflare account ID for R2
-#   CLOUDFLARE_R2_ACCESS_KEY   - R2 access key ID
-#   CLOUDFLARE_R2_SECRET_KEY   - R2 secret access key
+#   R2_ACCESS_KEY_ID   - R2 access key ID
+#   R2_SECRET_ACCESS_KEY   - R2 secret access key
 
 # Build APT repository from .deb packages (requires reprepro)
 # Usage: just build-apt-repo [input-dir] [output-dir]
@@ -3355,7 +3355,7 @@ verify-arch-repo repo="dist/arch-repo":
     ./scripts/verify-arch-repo.sh "{{repo}}"
 
 # Upload repositories to Cloudflare R2
-# Requires: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY, CLOUDFLARE_R2_SECRET_KEY
+# Requires: CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
 upload-repos *args="":
     ./scripts/upload-repo-cloudflare.sh {{args}}
 

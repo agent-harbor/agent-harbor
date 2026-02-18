@@ -90,11 +90,11 @@ Verify all required GitHub Secrets are configured (Settings > Secrets and variab
 
 **Cloudflare R2:**
 
-| Secret                     | Description           | Verification       |
-| -------------------------- | --------------------- | ------------------ |
-| `CLOUDFLARE_ACCOUNT_ID`    | Cloudflare account ID | 32 hex characters  |
-| `CLOUDFLARE_R2_ACCESS_KEY` | R2 API access key     | Check R2 dashboard |
-| `CLOUDFLARE_R2_SECRET_KEY` | R2 API secret key     | N/A                |
+| Secret                  | Description           | Verification       |
+| ----------------------- | --------------------- | ------------------ |
+| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID | 32 hex characters  |
+| `R2_ACCESS_KEY_ID`      | R2 API access key     | Check R2 dashboard |
+| `R2_SECRET_ACCESS_KEY`  | R2 API secret key     | N/A                |
 
 ### Infrastructure Verification
 

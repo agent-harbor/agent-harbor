@@ -168,18 +168,18 @@ Or find it in **R2** > **Overview** page.
 Add these secrets to your GitHub repository (Settings > Secrets and variables >
 Actions):
 
-| Secret                     | Value                    | How to Obtain                |
-| -------------------------- | ------------------------ | ---------------------------- |
-| `CLOUDFLARE_ACCOUNT_ID`    | 32-character account ID  | Dashboard URL or R2 Overview |
-| `CLOUDFLARE_R2_ACCESS_KEY` | R2 API Access Key ID     | From Step 4 token creation   |
-| `CLOUDFLARE_R2_SECRET_KEY` | R2 API Secret Access Key | From Step 4 token creation   |
+| Secret                  | Value                    | How to Obtain                |
+| ----------------------- | ------------------------ | ---------------------------- |
+| `CLOUDFLARE_ACCOUNT_ID` | 32-character account ID  | Dashboard URL or R2 Overview |
+| `R2_ACCESS_KEY_ID`      | R2 API Access Key ID     | From Step 4 token creation   |
+| `R2_SECRET_ACCESS_KEY`  | R2 API Secret Access Key | From Step 4 token creation   |
 
 ### Adding Secrets via GitHub CLI
 
 ```bash
 gh secret set CLOUDFLARE_ACCOUNT_ID --body "your-32-char-account-id"
-gh secret set CLOUDFLARE_R2_ACCESS_KEY --body "your-access-key-id"
-gh secret set CLOUDFLARE_R2_SECRET_KEY --body "your-secret-access-key"
+gh secret set R2_ACCESS_KEY_ID --body "your-access-key-id"
+gh secret set R2_SECRET_ACCESS_KEY --body "your-secret-access-key"
 ```
 
 ## Step 6 — Verify the Setup
@@ -271,8 +271,8 @@ The release workflow uploads repositories using rclone:
 - name: Upload repositories to Cloudflare R2
   env:
     CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-    CLOUDFLARE_R2_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY }}
-    CLOUDFLARE_R2_SECRET_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_KEY }}
+    R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+    R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
   run: |
     # Configure rclone
     mkdir -p ~/.config/rclone
@@ -280,8 +280,8 @@ The release workflow uploads repositories using rclone:
     [r2]
     type = s3
     provider = Cloudflare
-    access_key_id = ${CLOUDFLARE_R2_ACCESS_KEY}
-    secret_access_key = ${CLOUDFLARE_R2_SECRET_KEY}
+    access_key_id = ${R2_ACCESS_KEY_ID}
+    secret_access_key = ${R2_SECRET_ACCESS_KEY}
     endpoint = https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com
     EOF
 

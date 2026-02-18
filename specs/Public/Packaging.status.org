@@ -444,8 +444,8 @@
     | ~GPG_KEY_ID~               | GPG key fingerprint (40 hex characters)    |
     | ~GPG_PASSPHRASE~           | GPG passphrase (optional)                  |
     | ~CLOUDFLARE_ACCOUNT_ID~    | Cloudflare account ID                      |
-    | ~CLOUDFLARE_R2_ACCESS_KEY~ | R2 API access key                          |
-    | ~CLOUDFLARE_R2_SECRET_KEY~ | R2 API secret key                          |
+    | ~R2_ACCESS_KEY_ID~ | R2 API access key                          |
+    | ~R2_SECRET_ACCESS_KEY~ | R2 API secret key                          |
 
 *** Key Source Files
     - scripts/build-apt-repo.sh - APT repository builder using reprepro (354 lines)
