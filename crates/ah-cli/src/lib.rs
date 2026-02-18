@@ -6,6 +6,9 @@ use ah_logging::CliLoggingArgs;
 use clap::Subcommand;
 use serde_json::{Map, Value};
 
+mod version;
+pub use version::{BuildInfo, build_info, version_string};
+
 pub mod acp;
 pub mod agent;
 pub mod branch;
@@ -39,7 +42,8 @@ pub trait ToJsonOverrides {
 #[command(
     name = "ah",
     about = "Agent Harbor CLI",
-    version,
+    version = version::long_version_static(),
+    long_version = version::long_version_static(),
     propagate_version = true
 )]
 pub struct Cli {
