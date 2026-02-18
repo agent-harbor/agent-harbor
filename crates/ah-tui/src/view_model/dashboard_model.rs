@@ -1169,13 +1169,23 @@ impl ViewModel {
                         return true;
                     }
                     CardFocusElement::GoButton => {
+                        // Use advanced options from draft card, or defaults if not configured.
+                        // launch_task() also applies from_settings() fallback internally, but
+                        // passing it here keeps the call site consistent with all others.
+                        let advanced_options = card.advanced_options.clone().or_else(|| {
+                            Some(
+                                super::agents_selector_model::AdvancedLaunchOptions::from_settings(
+                                    &self.settings,
+                                ),
+                            )
+                        });
                         return self.launch_task(
                             idx,
                             ah_core::SplitMode::None,
                             false,
                             None,
                             None,
-                            None,
+                            advanced_options,
                         );
                     }
                     CardFocusElement::AdvancedOptionsButton => {
@@ -1300,8 +1310,14 @@ impl ViewModel {
                 .focus(focus)
                 .record(true); // Enable recording by default
 
-            // Add advanced launch options if provided
-            if let Some(options) = &advanced_options {
+            // Always apply advanced launch options. Fall back to settings-derived
+            // defaults when the caller passes None (e.g. the GoButton mouse-click path).
+            // This ensures non-interactive arena config (Native UI, headless, non-interactive
+            // flag) is applied even without explicit user configuration.
+            let options = advanced_options.unwrap_or_else(|| {
+                super::agents_selector_model::AdvancedLaunchOptions::from_settings(&self.settings)
+            });
+            {
                 // Convert string options to AgentOutputConfig
                 let is_non_interactive_arena =
                     card_arena_mode_enabled && options.arena_non_interactive;

@@ -2935,3 +2935,139 @@ fn codex_synchronized_output_detected_as_frame_boundary() {
         common::format_log_hint(&log_path, &mut log)
     );
 }
+
+// ── Ctrl+Up/Down scroll regression tests ─────────────────────────────────
+//
+// tmux WheelUpPane/WheelDownPane bindings send Ctrl+Up (ESC[1;5A) and
+// Ctrl+Down (ESC[1;5B) to alternate-screen panes. The session viewer must
+// claim these keys via resolves_key() and scroll by 3 lines per event.
+
+/// Ctrl+Up must be claimed by resolves_key() so record.rs doesn't forward it to PTY.
+#[test]
+fn ctrl_up_resolves_key() {
+    let _log = std::fs::File::create("/tmp/ah-test-ctrl-up-resolves-key.log").unwrap();
+    let view_model = create_test_view_model(80, 24, 1000);
+    let ctrl_up = key_event(KeyCode::Up, KeyModifiers::CONTROL);
+    assert!(
+        view_model.resolves_key(&ctrl_up),
+        "Ctrl+Up must be claimed by resolves_key()"
+    );
+}
+
+/// Ctrl+Down must be claimed by resolves_key() so record.rs doesn't forward it to PTY.
+#[test]
+fn ctrl_down_resolves_key() {
+    let _log = std::fs::File::create("/tmp/ah-test-ctrl-down-resolves-key.log").unwrap();
+    let view_model = create_test_view_model(80, 24, 1000);
+    let ctrl_down = key_event(KeyCode::Down, KeyModifiers::CONTROL);
+    assert!(
+        view_model.resolves_key(&ctrl_down),
+        "Ctrl+Down must be claimed by resolves_key()"
+    );
+}
+
+/// Ctrl+Up scrolls up by 3 lines from auto-follow position.
+///
+/// Regression: previously, handle_mouse_scroll_up() used scroll_offset (0 when
+/// auto-following) as the starting point. Now it correctly computes current_scroll
+/// as total_rows - viewport_height when auto_follow is true.
+#[test]
+fn ctrl_up_scrolls_up_3_lines_from_auto_follow() {
+    let _log = std::fs::File::create("/tmp/ah-test-ctrl-up-scroll.log").unwrap();
+    let mut view_model = create_test_view_model(80, 24, 1000);
+    let viewport_height = view_model.display_rows() as usize;
+
+    // Feed enough lines to have scrollback beyond the viewport
+    let lines: Vec<String> = (0..100).map(|i| format!("line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut view_model, &line_refs);
+
+    assert!(
+        view_model.auto_follow,
+        "Should be auto-following after feed"
+    );
+    let total_before = view_model.total_rows();
+    assert!(
+        total_before > viewport_height,
+        "Should have more content than viewport"
+    );
+
+    // Send Ctrl+Up key event
+    let ctrl_up = key_event(KeyCode::Up, KeyModifiers::CONTROL);
+    let _ = view_model.update(SessionViewerMsg::Key(ctrl_up));
+
+    // Should have detached from auto-follow
+    assert!(!view_model.auto_follow, "Ctrl+Up must disable auto-follow");
+
+    // Should be scrolled up by 3 lines from the bottom
+    let expected_scroll = total_before.saturating_sub(viewport_height).saturating_sub(3);
+    assert_eq!(
+        view_model.scroll_offset.as_usize(),
+        expected_scroll,
+        "Ctrl+Up should scroll up 3 lines from bottom (total={}, viewport={}, expected offset={})",
+        total_before,
+        viewport_height,
+        expected_scroll
+    );
+}
+
+/// Ctrl+Down scrolls down by 3 lines when not auto-following.
+#[test]
+fn ctrl_down_scrolls_down_3_lines() {
+    let _log = std::fs::File::create("/tmp/ah-test-ctrl-down-scroll.log").unwrap();
+    let mut view_model = create_test_view_model(80, 24, 1000);
+    let viewport_height = view_model.display_rows() as usize;
+
+    // Feed enough lines
+    let lines: Vec<String> = (0..100).map(|i| format!("line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut view_model, &line_refs);
+
+    // First scroll up to detach from auto-follow
+    let ctrl_up = key_event(KeyCode::Up, KeyModifiers::CONTROL);
+    let _ = view_model.update(SessionViewerMsg::Key(ctrl_up));
+    let _ = view_model.update(SessionViewerMsg::Key(ctrl_up));
+    let _ = view_model.update(SessionViewerMsg::Key(ctrl_up));
+    let after_scroll_up = view_model.scroll_offset.as_usize();
+
+    // Now scroll down
+    let ctrl_down = key_event(KeyCode::Down, KeyModifiers::CONTROL);
+    let _ = view_model.update(SessionViewerMsg::Key(ctrl_down));
+
+    assert_eq!(
+        view_model.scroll_offset.as_usize(),
+        after_scroll_up + 3,
+        "Ctrl+Down should scroll down 3 lines"
+    );
+
+    // Should still NOT be auto-following (not at bottom yet)
+    let total = view_model.total_rows();
+    let max_scroll = total.saturating_sub(viewport_height);
+    if view_model.scroll_offset.as_usize() < max_scroll {
+        assert!(
+            !view_model.auto_follow,
+            "Should not re-engage auto-follow when not at bottom"
+        );
+    }
+}
+
+/// Ctrl+Down at auto-follow position is a no-op (already at bottom).
+#[test]
+fn ctrl_down_noop_when_auto_following() {
+    let _log = std::fs::File::create("/tmp/ah-test-ctrl-down-noop.log").unwrap();
+    let mut view_model = create_test_view_model(80, 24, 1000);
+
+    let lines: Vec<String> = (0..100).map(|i| format!("line {}", i)).collect();
+    let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+    feed_lines(&mut view_model, &line_refs);
+
+    assert!(view_model.auto_follow, "Should be auto-following");
+
+    let ctrl_down = key_event(KeyCode::Down, KeyModifiers::CONTROL);
+    let _ = view_model.update(SessionViewerMsg::Key(ctrl_down));
+
+    assert!(
+        view_model.auto_follow,
+        "Ctrl+Down at bottom must remain auto-following"
+    );
+}

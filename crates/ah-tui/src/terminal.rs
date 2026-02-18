@@ -687,4 +687,82 @@ mod tests {
             "End must be ESC [ F"
         );
     }
+
+    // ── TerminalConfig assertion tests ────────────────────────────────────
+
+    /// `TerminalConfig::default()` must enable mouse capture for the dashboard TUI.
+    #[test]
+    fn terminal_config_default_has_mouse_capture() {
+        let _log = std::fs::File::create("/tmp/ah-test-config-default-mouse.log").unwrap();
+
+        let config = TerminalConfig::default();
+        assert!(
+            config.mouse_capture,
+            "default config must have mouse_capture=true"
+        );
+        assert!(
+            config.bracketed_paste,
+            "default config must have bracketed_paste=true"
+        );
+        assert!(config.raw_mode, "default config must have raw_mode=true");
+        assert!(
+            config.alternate_screen,
+            "default config must have alternate_screen=true"
+        );
+    }
+
+    /// `TerminalConfig::minimal()` must disable mouse capture (callers opt in explicitly).
+    #[test]
+    fn terminal_config_minimal_disables_mouse_capture() {
+        let _log = std::fs::File::create("/tmp/ah-test-config-minimal-mouse.log").unwrap();
+
+        let config = TerminalConfig::minimal();
+        assert!(
+            !config.mouse_capture,
+            "minimal config must have mouse_capture=false"
+        );
+        assert!(
+            !config.bracketed_paste,
+            "minimal config must have bracketed_paste=false"
+        );
+        assert!(
+            !config.keyboard_enhancement,
+            "minimal config must have keyboard_enhancement=false"
+        );
+        assert!(config.raw_mode, "minimal config must have raw_mode=true");
+        assert!(
+            config.alternate_screen,
+            "minimal config must have alternate_screen=true"
+        );
+    }
+
+    /// The record.rs viewer path starts from `TerminalConfig::minimal()` and explicitly
+    /// enables `bracketed_paste` while keeping `mouse_capture` OFF. Mouse events are
+    /// handled by tmux (WheelUpPane → Ctrl+Up/Down, MouseDrag1Pane → copy-mode).
+    #[test]
+    fn terminal_config_record_viewer_overrides() {
+        let _log = std::fs::File::create("/tmp/ah-test-config-record-viewer.log").unwrap();
+
+        // Replicate the record.rs viewer setup
+        let mut config = TerminalConfig::minimal();
+        config.install_signal_handlers = false;
+        config.bracketed_paste = true;
+
+        assert!(
+            !config.mouse_capture,
+            "viewer config must NOT enable mouse_capture — tmux handles mouse"
+        );
+        assert!(
+            config.bracketed_paste,
+            "viewer config must enable bracketed_paste"
+        );
+        assert!(
+            !config.keyboard_enhancement,
+            "viewer config must not enable keyboard_enhancement"
+        );
+        assert!(
+            !config.install_signal_handlers,
+            "viewer config must not install signal handlers"
+        );
+    }
 }
