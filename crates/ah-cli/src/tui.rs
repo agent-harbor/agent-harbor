@@ -1780,14 +1780,16 @@ controlling TTY is available for tmux.",
         // (via `suspend_dashboard_mouse_input_for_tmux_focus`), letting tmux handle
         // mouse events directly.
         //
-        // Note: key bindings are server-global in tmux (not scoped per-session). We
-        // enable `mouse on` only for the agent-harbor session, but bindings affect all
-        // sessions on the same tmux server.
+        // Note: key bindings and mouse mode are set server-globally (`-g`) because
+        // agent-harbor uses multiple tmux sessions on the same server: the dashboard
+        // session (`agent-harbor-<name>`) and the agent window session (`ah`).
+        // Per-session `-t <session>` would only cover the dashboard session, leaving
+        // mouse off for the agent windows where the user is actually attached.
         //
         // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
 
         let status = ah_mux::tmux::tmux_command()
-            .args(["set-option", "-t", session_name, "mouse", "on"])
+            .args(["set-option", "-g", "mouse", "on"])
             .status()
             .context("Failed to enable tmux mouse mode")?;
         if !status.success() {
@@ -2488,9 +2490,11 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
         let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
 
+        // Mouse mode must be set globally (`-g`), not per-session, because the
+        // dashboard and agent windows live in separate tmux sessions on the same server.
         assert!(
-            tmux_log.contains("set-option -t sess mouse on"),
-            "expected mouse mode enabled for session (log: {log_hint})"
+            tmux_log.contains("set-option -g mouse on"),
+            "expected mouse mode enabled globally (log: {log_hint})"
         );
 
         // MouseDown1Pane, DoubleClick1Pane, TripleClick1Pane must be UNBOUND so
