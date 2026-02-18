@@ -172,6 +172,8 @@
         ]
         ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
+          "--package"
+          "ah-fs-snapshots-daemon"
           "--bin"
           "ah-fs-snapshots-daemon"
         ];
