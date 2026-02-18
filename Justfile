@@ -3676,21 +3676,17 @@ verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
 # ============================================================================
 # Portable ah CLI Binary
 # ============================================================================
-# Build a standalone ah CLI binary with bundled libseccomp that works on any
-# x86_64 Linux system without requiring the Nix store.
+# Build a standalone ah CLI binary that works on any x86_64 Linux system
+# without requiring the Nix store.
+#
+# The binary is a fully static musl build with libseccomp and OpenSSL
+# statically linked — no bundled shared libraries are needed.
 #
 # The package structure:
 #   ah-portable/
-#     bin/ah              - The CLI binary
-#     lib/libseccomp.so.2 - Bundled library for sandbox functionality
+#     bin/ah - The fully static CLI binary
 #
-# The binary is patched to:
-#   - Use the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
-#   - Find bundled libseccomp via $ORIGIN/../lib rpath
-#
-# Runtime dependencies (provided by target system):
-#   - libc.so.6, libm.so.6 (glibc)
-#   - libgcc_s.so.1 (GCC runtime)
+# No runtime dependencies required (everything is statically linked).
 #
 # Usage:
 #   just build-portable-ah
@@ -3700,11 +3696,10 @@ verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
 #   just verify-portable-ah
 #   # Tests the binary in an Ubuntu container without Nix
 
-# Build portable ah CLI binary with bundled libseccomp via Nix (Linux only)
+# Build portable ah CLI binary via musl static linking in Nix (Linux only)
 build-portable-ah:
     nix build .#ah-portable -o result-ah-portable
     @echo "Portable ah binary built: result-ah-portable/bin/ah"
-    @echo "Bundled library: result-ah-portable/lib/libseccomp.so.2"
     @echo "Test with: ./result-ah-portable/bin/ah --version"
 
 # Verify portable ah binary works on Ubuntu (without Nix)
@@ -3715,21 +3710,17 @@ verify-portable-ah binary_path="result-ah-portable":
 # ============================================================================
 # Portable ah-fs-snapshots-daemon Binary
 # ============================================================================
-# Build a standalone ah-fs-snapshots-daemon binary with bundled libseccomp that
-# works on any x86_64 Linux system without requiring the Nix store.
+# Build a standalone ah-fs-snapshots-daemon binary that works on any x86_64
+# Linux system without requiring the Nix store.
+#
+# The binary is a fully static musl build with libseccomp and OpenSSL
+# statically linked — no bundled shared libraries are needed.
 #
 # The package structure:
 #   ah-fs-snapshots-daemon-portable/
-#     bin/ah-fs-snapshots-daemon - The daemon binary
-#     lib/libseccomp.so.2        - Bundled library for sandbox functionality
+#     bin/ah-fs-snapshots-daemon - The fully static daemon binary
 #
-# The binary is patched to:
-#   - Use the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
-#   - Find bundled libraries via $ORIGIN/../lib rpath
-#
-# System dependencies (present on all standard Linux distributions):
-#   - libc.so.6, libm.so.6 (glibc)
-#   - libgcc_s.so.1 (GCC runtime)
+# No runtime dependencies required (everything is statically linked).
 #
 # Usage:
 #   just build-portable-ah-fs-snapshots-daemon
@@ -3739,11 +3730,10 @@ verify-portable-ah binary_path="result-ah-portable":
 #   just verify-portable-ah-fs-snapshots-daemon
 #   # Tests the binary in an Ubuntu container without Nix
 
-# Build portable ah-fs-snapshots-daemon binary with bundled libseccomp via Nix (Linux only)
+# Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only)
 build-portable-ah-fs-snapshots-daemon:
     nix build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
     @echo "Portable ah-fs-snapshots-daemon binary built: result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
-    @echo "Bundled library: result-ah-fs-snapshots-daemon-portable/lib/libseccomp.so.2"
     @echo "Test with: ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version"
 
 # Verify portable ah-fs-snapshots-daemon binary works on Ubuntu (without Nix)
