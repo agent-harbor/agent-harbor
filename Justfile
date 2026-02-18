@@ -3814,34 +3814,34 @@ compare-portable-sizes:
 # Build Electron app for all Linux targets (AppImage, .deb, .rpm)
 # Includes building CLI binaries for both architectures
 # Output: electron-app/release/<version>/
-# USE_SYSTEM_7ZA=true tells electron-builder to use system p7zip instead of 7zip-bin
-# (7zip-bin contains dynamically linked binaries that don't work on NixOS)
+# USE_SYSTEM_7ZA=true and USE_SYSTEM_FPM=true tell electron-builder to use system
+# p7zip and fpm instead of bundled dynamically linked binaries that don't work on NixOS.
 build-electron-linux: electron-build-webui build-cli-linux
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && USE_SYSTEM_7ZA=true yarn electron-builder --linux
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --linux
     @echo "Linux packages built in electron-app/release/"
 
 # Build Electron .deb package only (includes CLI binary build)
 build-electron-linux-deb: electron-build-webui build-cli-linux
     @echo "Building Electron .deb package..."
-    cd electron-app && USE_SYSTEM_7ZA=true yarn electron-builder --linux deb
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --linux deb
     @echo ".deb package built in electron-app/release/"
 
 # Build Electron .rpm package only (includes CLI binary build)
 build-electron-linux-rpm: electron-build-webui build-cli-linux
     @echo "Building Electron .rpm package..."
-    cd electron-app && USE_SYSTEM_7ZA=true yarn electron-builder --linux rpm
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --linux rpm
     @echo ".rpm package built in electron-app/release/"
 
 # Build Electron AppImage only (includes CLI binary build)
 build-electron-linux-appimage: electron-build-webui build-cli-linux
     @echo "Building Electron AppImage..."
-    cd electron-app && USE_SYSTEM_7ZA=true yarn electron-builder --linux AppImage
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --linux AppImage
     @echo "AppImage built in electron-app/release/"
 
 # Build Electron for Linux x64 only (.deb and .rpm formats)
-# USE_SYSTEM_7ZA=true tells electron-builder to use system p7zip instead of 7zip-bin
-# (7zip-bin contains dynamically linked binaries that don't work on NixOS)
+# USE_SYSTEM_7ZA=true and USE_SYSTEM_FPM=true tell electron-builder to use system
+# p7zip and fpm instead of bundled dynamically linked binaries that don't work on NixOS.
 # Note: AppImage building is disabled because electron-builder's bundled mksquashfs
 # is also dynamically linked and won't run on NixOS. Use build-electron-linux-appimage
 # on non-NixOS systems.
@@ -3849,12 +3849,12 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     @echo "Building Electron app for Linux x64 (deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
     cd electron-app && yarn generate-build-info && yarn vite build
-    cd electron-app && USE_SYSTEM_7ZA=true yarn electron-builder --linux deb rpm --x64
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --linux deb rpm --x64
     @echo "Linux x64 packages built in electron-app/release/"
 
 # Build Electron for Linux arm64 only (.deb and .rpm formats)
-# USE_SYSTEM_7ZA=true tells electron-builder to use system p7zip instead of 7zip-bin
-# (7zip-bin contains dynamically linked binaries that don't work on NixOS)
+# USE_SYSTEM_7ZA=true and USE_SYSTEM_FPM=true tell electron-builder to use system
+# p7zip and fpm instead of bundled dynamically linked binaries that don't work on NixOS.
 # Note: AppImage building is disabled because electron-builder's bundled mksquashfs
 # is also dynamically linked and won't run on NixOS. Use build-electron-linux-appimage
 # on non-NixOS systems.
@@ -3862,7 +3862,7 @@ build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     @echo "Building Electron app for Linux arm64 (deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
     cd electron-app && yarn generate-build-info && yarn vite build
-    cd electron-app && USE_SYSTEM_7ZA=true yarn electron-builder --linux deb rpm --arm64
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --linux deb rpm --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
 # Build Electron for Linux without building CLI binaries
@@ -3872,7 +3872,7 @@ build-electron-linux-skip-cli: electron-build-webui
     @test -f target/x86_64-unknown-linux-gnu/release/ah || (echo "Missing: target/x86_64-unknown-linux-gnu/release/ah" && exit 1)
     @test -f target/aarch64-unknown-linux-gnu/release/ah || (echo "Missing: target/aarch64-unknown-linux-gnu/release/ah" && exit 1)
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && USE_SYSTEM_7ZA=true yarn electron-builder --linux
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --linux
     @echo "Linux packages built in electron-app/release/"
 
 # Verify Electron Linux packages install and run correctly
