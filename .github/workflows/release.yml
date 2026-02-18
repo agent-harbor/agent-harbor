@@ -224,9 +224,6 @@ jobs:
           echo ""
           echo "Contents:"
           tar -tvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
-          echo ""
-          echo "Binary info:"
-          file "${TARBALL_DIR}/bin/ah"
 
       - name: Collect artifacts
         run: |
