@@ -69,7 +69,7 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
             activity_entries: Vec::new(),
             pause_delete_buttons: String::new(),
         },
-        recent_output: Vec::new(),
+        recent_output: std::collections::VecDeque::new(),
         arena_originated: false,
         battle_complete: false,
         arena: None,

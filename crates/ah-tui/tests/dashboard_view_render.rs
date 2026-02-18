@@ -184,7 +184,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
             activity_entries: activity,
             pause_delete_buttons: "".to_string(),
         },
-        recent_output: vec![],
+        recent_output: std::collections::VecDeque::new(),
         arena_originated: false,
         battle_complete: false,
         arena: None,
@@ -240,7 +240,10 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         card_type: TaskCardType::Completed {
             delivery_indicators: "⎇ feature/payments".to_string(),
         },
-        recent_output: vec!["edit1".to_string(), "edit2".to_string()],
+        recent_output: std::collections::VecDeque::from(vec![
+            "edit1".to_string(),
+            "edit2".to_string(),
+        ]),
         arena_originated: false,
         battle_complete: false,
         arena: None,
@@ -551,10 +554,10 @@ fn create_test_arena_card(
             session_id: Some("session-left-001".to_string()),
             state: left_state,
             outcome: left_outcome,
-            recent_output: vec![
+            recent_output: std::collections::VecDeque::from(vec![
                 "Analyzing codebase structure...".to_string(),
                 "Found 12 relevant files".to_string(),
-            ],
+            ]),
             started_at: None,
             stopped_at: None,
             estimated_input_tokens: 1500,
@@ -565,11 +568,11 @@ fn create_test_arena_card(
             session_id: Some("session-right-001".to_string()),
             state: right_state,
             outcome: right_outcome,
-            recent_output: vec![
+            recent_output: std::collections::VecDeque::from(vec![
                 "Reading project structure...".to_string(),
                 "Identified 8 modules to modify".to_string(),
                 "Starting implementation...".to_string(),
-            ],
+            ]),
             started_at: None,
             stopped_at: None,
             estimated_input_tokens: 2100,
@@ -616,7 +619,7 @@ fn create_test_arena_card(
             activity_entries: vec![],
             pause_delete_buttons: String::new(),
         },
-        recent_output: vec![],
+        recent_output: std::collections::VecDeque::new(),
         arena_originated: true,
         battle_complete,
         arena: Some(arena),

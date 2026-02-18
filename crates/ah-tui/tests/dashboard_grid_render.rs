@@ -94,7 +94,7 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
             activity_entries: activity,
             pause_delete_buttons: String::new(),
         },
-        recent_output: vec![],
+        recent_output: std::collections::VecDeque::new(),
         arena_originated: false,
         battle_complete: false,
         arena: None,
@@ -1325,7 +1325,7 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
             activity_entries: vec![],
             pause_delete_buttons: String::new(),
         },
-        recent_output: vec![],
+        recent_output: std::collections::VecDeque::new(),
         arena_originated: false,
         battle_complete: false,
         arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
@@ -1484,7 +1484,7 @@ fn test_arena_gap_cleared_after_render() {
                 activity_entries: vec![],
                 pause_delete_buttons: String::new(),
             },
-            recent_output: vec![],
+            recent_output: std::collections::VecDeque::new(),
             arena_originated: false,
             battle_complete: false,
             arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(

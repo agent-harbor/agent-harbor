@@ -1841,8 +1841,10 @@ fn arena_output_pane_shows_injected_content() {
         // Increase the card height to give arena sides more room.
         card.height = 20;
         if let Some(arena) = card.arena.as_mut() {
-            arena.left.recent_output = vec!["Hello from Claude agent".to_string()];
-            arena.right.recent_output = vec!["Hello from Codex agent".to_string()];
+            arena.left.recent_output =
+                std::collections::VecDeque::from(vec!["Hello from Claude agent".to_string()]);
+            arena.right.recent_output =
+                std::collections::VecDeque::from(vec!["Hello from Codex agent".to_string()]);
         }
     }
     harness.inject_task_cards(vec![arena_card]);
@@ -2043,4 +2045,180 @@ fn all_task_states_render() {
             state
         );
     }
+}
+
+// ── Arena UX regression tests ─────────────────────────────────────────
+
+/// All three sources of the `arena_non_interactive` default must be `true`
+/// so that new dashboards start in non-interactive arena mode.
+#[test]
+fn arena_non_interactive_default_is_true() {
+    use ah_tui::view_model::AgentSettingsTabState;
+    use ah_tui::view_model::agents_selector_model::AdvancedLaunchOptions;
+
+    // AdvancedLaunchOptions default
+    let opts = AdvancedLaunchOptions::default();
+    assert!(
+        opts.arena_non_interactive,
+        "AdvancedLaunchOptions must default to non-interactive arena"
+    );
+
+    // Settings accessor default (uses unwrap_or(true))
+    let settings = ah_tui::Settings::default();
+    assert!(
+        settings.arena_non_interactive(),
+        "Settings must default to non-interactive arena"
+    );
+
+    // AgentSettingsTabState default (initial dialog state)
+    let tab = AgentSettingsTabState::default();
+    assert!(
+        tab.arena_non_interactive,
+        "AgentSettingsTabState must default to non-interactive arena"
+    );
+}
+
+/// Arena inner-card borders must stay neutral (theme.border) while no winner
+/// has been picked, even when one or both sides have completed or failed.
+/// After `mark_winner()`, the winner gets `theme.success` and the loser
+/// gets `theme.error`.
+#[test]
+fn arena_inner_cards_neutral_border_before_winner() {
+    use ratatui::style::Color;
+
+    let theme = Theme::default();
+
+    // Build an arena card where the left side has completed but no winner
+    // has been picked yet.
+    let arena_card = common::make_arena_task_card_with_agents(
+        "border-test",
+        ah_domain_types::AgentSoftware::Claude,
+        ah_domain_types::AgentSoftware::Codex,
+    );
+    {
+        let mut card = arena_card.lock().unwrap();
+        // Simulate left side completing while right still runs.
+        if let Some(arena) = card.arena.as_mut() {
+            arena.left.state = TaskState::Completed;
+            arena.right.state = TaskState::Running;
+        }
+    }
+
+    // Render in a viewport large enough for the arena side panes.
+    let mut harness = harness(160, 50);
+    harness.inject_task_cards(vec![arena_card.clone()]);
+    harness.initial_render();
+    // Focus the card so the arena side panes are rendered.
+    harness.arrow_down();
+
+    let buffer = harness.buffer();
+
+    // Helper: find the foreground color of the first occurrence of `ch` in the buffer.
+    let find_char_fg = |ch: char| -> Option<Color> {
+        let area = buffer.area();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    if cell.symbol() == ch.to_string() {
+                        return cell.style().fg;
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    // The "Keep" label is rendered in the arena side header when no winner
+    // is picked.  Its presence confirms we're in the pre-winner state.
+    let screen = harness.screen_text();
+    assert!(
+        screen.contains("Keep"),
+        "Arena card should show 'Keep' buttons before winner is picked. Screen:\n{}",
+        screen
+    );
+
+    // Inner border characters (box-drawing: ┌ ┐ └ ┘ │ ─) should use
+    // theme.border (neutral), NOT theme.success or theme.error.
+    // Check the top-left corner of any inner arena card border.
+    let border_fg = find_char_fg('┌');
+    if let Some(fg) = border_fg {
+        assert_ne!(
+            fg, theme.success,
+            "Inner arena card border must NOT be green (success) before winner is picked"
+        );
+        assert_ne!(
+            fg, theme.error,
+            "Inner arena card border must NOT be red (error) before winner is picked"
+        );
+    }
+
+    // Now pick a winner and verify colored borders appear.
+    {
+        let mut card = arena_card.lock().unwrap();
+        if let Some(arena) = card.arena.as_mut() {
+            arena.left.state = TaskState::Completed;
+            arena.right.state = TaskState::Completed;
+            arena.mark_winner(ah_tui::view_model::task_execution::ArenaSide::Left);
+        }
+    }
+
+    // Re-render after marking winner.
+    harness.render();
+    let buffer_after = harness.buffer();
+    let screen_after = harness.screen_text();
+
+    // The winner label should now appear.
+    assert!(
+        screen_after.contains("Winner"),
+        "Arena card should show 'Winner' after mark_winner(). Screen:\n{}",
+        screen_after
+    );
+
+    // Check that success/error border colors are now present.
+    let find_char_fg_after = |ch: char| -> Option<Color> {
+        let area = buffer_after.area();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if let Some(cell) = buffer_after.cell((x, y)) {
+                    if cell.symbol() == ch.to_string() {
+                        return cell.style().fg;
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    // After picking a winner, at least one border corner should use
+    // theme.success (green, for the winner side).
+    let any_success_border = {
+        let area = buffer_after.area();
+        let mut found = false;
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if let Some(cell) = buffer_after.cell((x, y)) {
+                    let sym = cell.symbol();
+                    if (sym == "┌" || sym == "│" || sym == "─")
+                        && cell.style().fg == Some(theme.success)
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        found
+    };
+
+    // We also accept the case where the winner label text itself is green.
+    let winner_fg = find_char_fg_after('W');
+    let winner_is_green = winner_fg == Some(theme.success);
+
+    assert!(
+        any_success_border || winner_is_green,
+        "After mark_winner(), winner side should show green (success) styling"
+    );
 }

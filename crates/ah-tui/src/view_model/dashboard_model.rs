@@ -1341,6 +1341,10 @@ impl ViewModel {
                     .notifications(options.notifications)
                     .labels(options.labels.clone())
                     .fleet(options.fleet.clone());
+
+                if is_non_interactive_arena {
+                    builder = builder.headless(true);
+                }
             }
 
             builder = builder.task_id(card.id.clone()); // Use the draft card's stable ID
@@ -1669,11 +1673,10 @@ impl ViewModel {
                                     // Add failure message to recent output so it stays visible after completion
                                     task_card
                                         .recent_output
-                                        .push(format!("Launch failed: {}", error));
+                                        .push_back(format!("Launch failed: {}", error));
                                     let max_rows = settings_clone.activity_rows();
-                                    if task_card.recent_output.len() > max_rows {
-                                        let excess = task_card.recent_output.len() - max_rows;
-                                        task_card.recent_output.drain(0..excess);
+                                    while task_card.recent_output.len() > max_rows {
+                                        task_card.recent_output.pop_front();
                                     }
                                 }
                             }
@@ -6833,7 +6836,7 @@ fn create_task_card_from_execution(
         .take(settings.activity_rows())
         .rev()
         .cloned()
-        .collect::<Vec<_>>();
+        .collect::<std::collections::VecDeque<_>>();
 
     let metadata = TaskMetadataViewModel {
         repository: task.repository.clone(),
@@ -7133,7 +7136,7 @@ fn create_task_card_view_models(
                         .take(settings.activity_rows())
                         .rev()
                         .cloned()
-                        .collect::<Vec<_>>();
+                        .collect::<std::collections::VecDeque<_>>();
 
                     let arena =
                         crate::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
