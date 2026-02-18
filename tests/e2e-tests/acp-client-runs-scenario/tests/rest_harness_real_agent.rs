@@ -178,7 +178,6 @@ async fn test_with_spawn_mode_builder() -> Result<()> {
 /// It's ignored by default because it requires mock-agent to be available
 /// and takes longer than unit tests.
 #[tokio::test]
-#[ignore = "Requires mock-agent binary and longer timeout - run with --ignored"]
 async fn test_mock_agent_real_mode_execution() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {
@@ -219,7 +218,6 @@ async fn test_mock_agent_real_mode_execution() -> Result<()> {
 /// This test verifies that real agents can read and write files
 /// through the ACP bridge infrastructure.
 #[tokio::test]
-#[ignore = "Requires mock-agent binary and longer timeout - run with --ignored"]
 async fn test_real_agent_file_operations() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {
@@ -261,7 +259,6 @@ async fn test_real_agent_file_operations() -> Result<()> {
 /// This test verifies that the harness properly handles timeouts
 /// when real agents take too long.
 #[tokio::test]
-#[ignore = "Requires mock-agent binary - run with --ignored"]
 async fn test_real_agent_timeout_handling() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {
@@ -304,7 +301,6 @@ async fn test_real_agent_timeout_handling() -> Result<()> {
 /// - Valid API key configuration
 /// - Network access to LLM provider
 #[tokio::test]
-#[ignore = "Requires opencode-local acp and LLM access - run with --ignored"]
 async fn test_opencode_real_agent() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {
@@ -354,7 +350,6 @@ async fn test_opencode_real_agent() -> Result<()> {
 /// This test verifies that the harness can handle multiple
 /// prompts/tasks in sequence with a real agent.
 #[tokio::test]
-#[ignore = "Requires mock-agent binary and longer timeout - run with --ignored"]
 async fn test_real_agent_multi_turn() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {

@@ -27,14 +27,15 @@ pub struct AgentHandle {
 
     /// Path to the configuration file used
     config_path: PathBuf,
+
+    /// Process ID (stored separately for sync access without requiring block_in_place).
+    /// This is safe because PID is immutable after spawn.
+    pid: u32,
 }
 
 struct AgentHandleInner {
     /// The child process
     child: Option<Child>,
-
-    /// Process ID (cached for logging)
-    pid: Option<u32>,
 
     /// Whether stdin has been taken
     stdin_taken: bool,
@@ -63,26 +64,28 @@ impl AgentHandle {
         // Spawn the process
         let child = command.spawn().context("Failed to spawn agent process")?;
 
-        let pid = child.id();
-        debug!("Agent process spawned with PID: {:?}", pid);
+        let pid = child.id().unwrap_or(0);
+        debug!("Agent process spawned with PID: {}", pid);
 
         let inner = Arc::new(Mutex::new(AgentHandleInner {
             child: Some(child),
-            pid,
             stdin_taken: false,
             stdout_taken: false,
         }));
 
-        Ok(Self { inner, config_path })
+        Ok(Self {
+            inner,
+            config_path,
+            pid,
+        })
     }
 
-    /// Get the process ID of the agent
+    /// Get the process ID of the agent.
+    ///
+    /// This is a sync method that doesn't require async context or block_in_place,
+    /// making it safe to call from any context including LocalSet.
     pub fn pid(&self) -> u32 {
-        // This is safe because we cache the PID at spawn time
-        tokio::task::block_in_place(|| {
-            let rt = tokio::runtime::Handle::current();
-            rt.block_on(async { self.inner.lock().await.pid.unwrap_or(0) })
-        })
+        self.pid
     }
 
     /// Get the path to the configuration file
@@ -319,18 +322,19 @@ mod tests {
         let _path_ref: &PathBuf = &config_path;
     }
 
-    /// Tests AgentHandleInner fields for pid and stdin/stdout tracking.
+    /// Tests AgentHandleInner fields for stdin/stdout tracking.
+    ///
+    /// Note: PID is now stored directly on AgentHandle (outside mutex) for
+    /// sync access, so this test only validates stdin/stdout state tracking.
     #[tokio::test]
     async fn test_agent_handle_inner_state() {
         // Test the inner state structure
         let inner = AgentHandleInner {
             child: None,
-            pid: Some(12345),
             stdin_taken: false,
             stdout_taken: false,
         };
 
-        assert_eq!(inner.pid, Some(12345));
         assert!(!inner.stdin_taken);
         assert!(!inner.stdout_taken);
     }

@@ -509,23 +509,29 @@ async fn run_scenario_with_harness(
             info!("Created temp directory: {}", temp_dir.path().display());
 
             // AcpClientHarness requires LocalSet due to !Send futures in ACP protocol
-            // We must run the harness inside a LocalSet context
-            let local = tokio::task::LocalSet::new();
+            // Use the two-phase pattern:
+            // 1. prepare() OUTSIDE LocalSet (spawns processes, gets stdin/stdout)
+            // 2. connect() INSIDE LocalSet (establishes ACP communication)
+            use crate::acp_harness::AcpHarnessBuilder;
 
+            // Phase 1: Prepare outside LocalSet (this uses block_in_place internally)
+            let prepared = AcpHarnessBuilder::new()
+                .agent_type(agent_type)
+                .scenario_path(scenario_path.to_path_buf())
+                .working_dir(temp_dir.path().to_path_buf())
+                .timeout(Duration::from_secs(30))
+                .prepare()
+                .await?;
+
+            info!("AcpHarness prepared successfully");
+
+            // Phase 2: Connect inside LocalSet (ACP protocol uses !Send futures)
+            let local = tokio::task::LocalSet::new();
             let events = local
                 .run_until(async {
-                    // Build the AcpClientHarness
-                    use crate::acp_harness::AcpHarnessBuilder;
+                    let mut harness = prepared.connect().await?;
 
-                    let mut harness = AcpHarnessBuilder::new()
-                        .agent_type(agent_type)
-                        .scenario_path(scenario_path.to_path_buf())
-                        .working_dir(temp_dir.path().to_path_buf())
-                        .timeout(Duration::from_secs(30))
-                        .build()
-                        .await?;
-
-                    info!("AcpClientHarness created successfully");
+                    info!("AcpClientHarness connected successfully");
 
                     // Send the prompt and collect events
                     let events = harness.send_prompt(&first_prompt).await?;
