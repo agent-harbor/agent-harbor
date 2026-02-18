@@ -12985,6 +12985,39 @@ mod tests {
         std::env::set_var("NEXTEST", "1");
     }
 
+    /// Regression: AdvancedLaunchOptions::from_settings() must produce
+    /// arena_non_interactive=true from default Settings. Previously, the
+    /// GoButton click handler in dashboard_model.rs passed None for
+    /// advanced_options, bypassing the from_settings() call entirely and
+    /// launching arena mode as interactive.
+    #[test]
+    fn advanced_launch_options_from_default_settings_has_arena_non_interactive() {
+        let _log = std::fs::File::create("/tmp/ah-test-advanced-options-arena-non-interactive.log")
+            .unwrap();
+
+        let settings = crate::Settings::default();
+        let options = AdvancedLaunchOptions::from_settings(&settings);
+
+        assert!(
+            options.arena_non_interactive,
+            "from_settings(default) must set arena_non_interactive=true"
+        );
+    }
+
+    /// AdvancedLaunchOptions::default() must also set arena_non_interactive=true.
+    #[test]
+    fn advanced_launch_options_default_has_arena_non_interactive() {
+        let _log =
+            std::fs::File::create("/tmp/ah-test-advanced-options-default-arena.log").unwrap();
+
+        let options = AdvancedLaunchOptions::default();
+
+        assert!(
+            options.arena_non_interactive,
+            "Default AdvancedLaunchOptions must have arena_non_interactive=true"
+        );
+    }
+
     /// DS-111: The mouse handoff suspension API clears correctly.
     ///
     /// When the dashboard hands off mouse focus to a tmux task pane, the
