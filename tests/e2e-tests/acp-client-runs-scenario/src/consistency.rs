@@ -63,6 +63,7 @@
 //! ```
 
 use crate::test_harness::TestEvent;
+use ah_recorder::{AhrEvent, AhrReader, AhrSnapshot, TerminalState};
 use chrono::{DateTime, Utc};
 use std::path::Path;
 use tracing::{debug, info, warn};
@@ -664,7 +665,8 @@ fn verify_snapshot_positions(snapshots: &[SnapshotRecord]) -> SnapshotAlignment 
 /// Verify snapshot positions in an AHR file match expected positions.
 ///
 /// This function parses an AHR file and verifies that snapshot records
-/// appear at the expected terminal line positions.
+/// appear at the expected terminal line positions. Line positions are
+/// computed by replaying the PTY output through vt100 terminal emulation.
 ///
 /// # Arguments
 ///
@@ -673,36 +675,239 @@ fn verify_snapshot_positions(snapshots: &[SnapshotRecord]) -> SnapshotAlignment 
 ///
 /// # Returns
 ///
-/// * `Ok(SnapshotAlignment)` with alignment details
+/// * `Ok(SnapshotAlignment)` with alignment details including any misalignments
 /// * `Err` if the file cannot be read or parsed
+///
+/// # Algorithm
+///
+/// 1. Parse the .ahr file using `AhrReader`
+/// 2. Replay all events through `TerminalState` to compute line positions
+/// 3. For each snapshot, extract the line number from the terminal state
+/// 4. Compare actual line positions with expected positions
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let result = verify_snapshot_alignment(
+///     Path::new("/tmp/recording.ahr"),
+///     &[(10, "after_tool_call"), (25, "after_response")],
+/// )?;
+/// assert!(result.aligned, "Snapshots should be at expected positions");
+/// ```
 pub fn verify_snapshot_alignment(
     ahr_path: &Path,
     expected_positions: &[(u32, &str)],
 ) -> anyhow::Result<SnapshotAlignment> {
-    // This is a placeholder implementation
-    // A full implementation would:
-    // 1. Parse the .ahr file format
-    // 2. Extract REC_SNAPSHOT records
-    // 3. Compare byte offsets to expected line positions
-
     if !ahr_path.exists() {
         anyhow::bail!("AHR file not found: {}", ahr_path.display());
     }
 
-    warn!(
-        "verify_snapshot_alignment: placeholder implementation for {}",
-        ahr_path.display()
+    info!(
+        "Verifying snapshot alignment for {} ({} expected positions)",
+        ahr_path.display(),
+        expected_positions.len()
     );
 
-    let snapshot_lines: Vec<(u32, String)> = expected_positions
+    // Read all events from the AHR file
+    let mut reader = AhrReader::new(ahr_path)
+        .map_err(|e| anyhow::anyhow!("Failed to open AHR file {}: {}", ahr_path.display(), e))?;
+
+    let events = reader.read_all_events().map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to read AHR events from {}: {}",
+            ahr_path.display(),
+            e
+        )
+    })?;
+
+    debug!("Read {} events from AHR file", events.len());
+
+    // Determine terminal size from resize events, defaulting to 80x24
+    let (cols, rows) = events
         .iter()
-        .map(|(line, label)| (*line, label.to_string()))
+        .find_map(|e| match e {
+            AhrEvent::Resize { cols, rows, .. } => Some((*cols, *rows)),
+            _ => None,
+        })
+        .unwrap_or((80, 24));
+
+    debug!("Terminal size: {}x{}", cols, rows);
+
+    // Create terminal state and replay events
+    let mut terminal_state = TerminalState::new(rows, cols);
+
+    for event in &events {
+        match event {
+            AhrEvent::Data { data, .. } => {
+                terminal_state.process_data(data);
+            }
+            AhrEvent::Snapshot(snapshot) => {
+                terminal_state.record_snapshot(snapshot.clone());
+            }
+            AhrEvent::Resize { cols, rows, .. } => {
+                terminal_state.resize(*cols, *rows);
+            }
+        }
+    }
+
+    // Extract actual snapshot positions from terminal state
+    let actual_snapshots = terminal_state.all_snapshots();
+    debug!(
+        "Found {} snapshots in terminal state",
+        actual_snapshots.len()
+    );
+
+    // Build the snapshot_lines list from actual positions
+    let snapshot_lines: Vec<(u32, String)> = actual_snapshots
+        .iter()
+        .map(|s| {
+            let line = s.line.0 as u32;
+            let label = s.label.clone().unwrap_or_default();
+            (line, label)
+        })
         .collect();
+
+    // Compare actual positions with expected positions
+    let mut misalignments = Vec::new();
+    let mut aligned = true;
+
+    for (expected_line, expected_label) in expected_positions {
+        // Find matching snapshot by label
+        let matching_snapshot =
+            actual_snapshots.iter().find(|s| s.label.as_deref() == Some(*expected_label));
+
+        match matching_snapshot {
+            Some(snapshot) => {
+                let actual_line = snapshot.line.0 as u32;
+                if actual_line != *expected_line {
+                    aligned = false;
+                    misalignments.push(SnapshotMisalignment {
+                        label: expected_label.to_string(),
+                        expected_line: *expected_line,
+                        actual_line,
+                    });
+                    debug!(
+                        "Snapshot '{}' misaligned: expected line {}, actual line {}",
+                        expected_label, expected_line, actual_line
+                    );
+                } else {
+                    debug!(
+                        "Snapshot '{}' aligned at line {}",
+                        expected_label, actual_line
+                    );
+                }
+            }
+            None => {
+                // Snapshot with this label not found
+                aligned = false;
+                misalignments.push(SnapshotMisalignment {
+                    label: expected_label.to_string(),
+                    expected_line: *expected_line,
+                    actual_line: 0, // 0 indicates not found
+                });
+                warn!(
+                    "Expected snapshot '{}' not found in AHR file",
+                    expected_label
+                );
+            }
+        }
+    }
+
+    info!(
+        "Snapshot alignment verification complete: aligned={}, misalignments={}",
+        aligned,
+        misalignments.len()
+    );
 
     Ok(SnapshotAlignment {
         snapshot_lines,
-        aligned: true, // Placeholder - assume aligned
-        misalignments: Vec::new(),
+        aligned,
+        misalignments,
+    })
+}
+
+/// Parse an AHR file and extract events for consistency verification.
+///
+/// This function reads an AHR file and converts the recorded events to
+/// `TestEvent` format for use with `EventSource::AhrRecording`.
+///
+/// # Arguments
+///
+/// * `ahr_path` - Path to the .ahr file
+///
+/// # Returns
+///
+/// * `Ok((events, snapshots))` - Parsed events and snapshot records
+/// * `Err` if the file cannot be read or parsed
+pub fn parse_ahr_file(ahr_path: &Path) -> anyhow::Result<(Vec<TestEvent>, Vec<SnapshotRecord>)> {
+    if !ahr_path.exists() {
+        anyhow::bail!("AHR file not found: {}", ahr_path.display());
+    }
+
+    // Read all events from the AHR file
+    let mut reader = AhrReader::new(ahr_path)
+        .map_err(|e| anyhow::anyhow!("Failed to open AHR file {}: {}", ahr_path.display(), e))?;
+
+    let ahr_events = reader.read_all_events().map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to read AHR events from {}: {}",
+            ahr_path.display(),
+            e
+        )
+    })?;
+
+    // Convert AHR events to TestEvents and SnapshotRecords
+    let test_events = Vec::new();
+    let mut snapshots = Vec::new();
+
+    for event in ahr_events {
+        match event {
+            AhrEvent::Snapshot(snapshot) => {
+                snapshots.push(ahr_snapshot_to_record(&snapshot));
+            }
+            AhrEvent::Data { .. } | AhrEvent::Resize { .. } => {
+                // Data and resize events don't map directly to TestEvents
+                // They're used for terminal state reconstruction
+            }
+        }
+    }
+
+    debug!(
+        "Parsed {} snapshots from AHR file {}",
+        snapshots.len(),
+        ahr_path.display()
+    );
+
+    Ok((test_events, snapshots))
+}
+
+/// Convert an AhrSnapshot to a SnapshotRecord.
+fn ahr_snapshot_to_record(snapshot: &AhrSnapshot) -> SnapshotRecord {
+    SnapshotRecord {
+        byte_offset: snapshot.pty_byte_offset.unwrap_or(0),
+        label: snapshot.label.clone().unwrap_or_default(),
+        timestamp: DateTime::from_timestamp_nanos(snapshot.ts_ns as i64),
+        line_number: None, // Line number computed during replay, not stored in AHR
+    }
+}
+
+/// Create an EventSource::AhrRecording from a file path.
+///
+/// This is a convenience function that parses an AHR file and creates
+/// an EventSource variant for use with `verify_consistency()`.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let ahr_source = ahr_recording_source(Path::new("/tmp/recording.ahr"))?;
+/// let report = verify_consistency(&[scenario_source, ahr_source]);
+/// ```
+pub fn ahr_recording_source(ahr_path: &Path) -> anyhow::Result<EventSource> {
+    let (events, snapshots) = parse_ahr_file(ahr_path)?;
+    Ok(EventSource::AhrRecording {
+        path: ahr_path.to_path_buf(),
+        events,
+        snapshots,
     })
 }
 

@@ -460,6 +460,9 @@ mod unit_tests {
 mod bridge_mode_tests {
     use acp_client_runs_scenario::acp_harness::AcpHarnessBuilder;
     use acp_client_runs_scenario::agent_types::AgentType;
+    use acp_client_runs_scenario::prerequisites::{
+        verify_ah_acp_available, verify_test_prerequisites,
+    };
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -577,29 +580,24 @@ mod bridge_mode_tests {
     ///
     /// Note: This is a prerequisite check test, not a full E2E test. The actual
     /// ACP protocol communication is tested in other integration tests.
+    ///
+    /// Prerequisites:
+    /// - `ah` binary must be in PATH (built via `just build-rust`)
+    /// - `mock-agent` binary must be in PATH
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "requires 'ah' binary - run with --ignored to test bridge mode"]
-    async fn test_bridge_mode_spawn_with_mock_agent() {
+    async fn test_bridge_mode_spawn_with_mock_agent() -> anyhow::Result<()> {
         init_logging();
 
-        // Check prerequisites
-        if which::which("ah").is_err() {
-            tracing::warn!("Skipping test: 'ah' binary not available");
-            return;
-        }
-        if which::which("mock-agent").is_err() {
-            tracing::warn!("Skipping test: 'mock-agent' binary not available");
-            return;
-        }
+        // Fail-fast if prerequisites not met
+        verify_ah_acp_available()?;
+        verify_test_prerequisites(&[AgentType::MockAgent])?;
 
         let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
-        if !scenario_path.exists() {
-            tracing::warn!(
-                "Skipping test: scenario file not found: {}",
-                scenario_path.display()
-            );
-            return;
-        }
+        anyhow::ensure!(
+            scenario_path.exists(),
+            "Scenario file not found: {}",
+            scenario_path.display()
+        );
 
         tracing::info!("Testing bridge mode spawn with MockAgent");
 
@@ -619,19 +617,11 @@ mod bridge_mode_tests {
                 // and full ACP protocol interaction. This test just verifies spawning.
             }
             Err(e) => {
-                // If prepare failed, check if it's a known issue
-                let err_str = e.to_string();
-                if err_str.contains("agent binary not available")
-                    || err_str.contains("Failed to spawn")
-                {
-                    tracing::warn!(
-                        "Bridge mode spawn failed (expected in some environments): {}",
-                        e
-                    );
-                } else {
-                    panic!("Unexpected error in bridge mode prepare: {}", e);
-                }
+                // Fail the test on any error - no graceful degradation
+                panic!("Bridge mode prepare failed: {}", e);
             }
         }
+
+        Ok(())
     }
 }

@@ -316,6 +316,9 @@ uuid = { version = "1.0", features = ["v4"] }
 # Binary detection
 which = "7.0"
 
+# AHR file parsing (for consistency verification)
+ah-recorder = { workspace = true }
+
 # Test filesystem harness for ZFS/Btrfs detection
 fs-snapshots-test-harness = { path = "../../fs-snapshots-test-harness", features = [
   "zfs",
