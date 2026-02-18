@@ -1285,3 +1285,272 @@ proptest! {
         assert_draft_focus_valid(&vm);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Batch 4: Focus invalidation after card deletion via delete_task_by_index
+// ---------------------------------------------------------------------------
+
+/// Targeted (non-proptest) test for `delete_task_by_index` focus repair.
+///
+/// This tests the specific scenario where cards are deleted programmatically
+/// and verifies the focus element is repaired to point at a valid index.
+/// Using a deterministic test avoids proptest regression seed pollution from
+/// pre-existing unrelated failures in this file.
+#[test]
+fn focus_invalidation_after_card_deletion() {
+    let theme = Theme::default();
+    let settings = Settings::default();
+    let mut vm = common::build_view_model();
+
+    // Clear default draft cards — our test focuses on task card deletion
+    vm.draft_cards.clear();
+
+    // Start with 5 active task cards
+    vm.task_cards = make_active_task_cards(5);
+    vm.change_focus(DashboardFocusState::ExistingTask(4)); // Focus on last card
+
+    // Delete the focused card (index 4) — focus should move to new last (3)
+    vm.delete_task_by_index(4);
+    assert_eq!(vm.task_cards.len(), 4);
+    if let DashboardFocusState::ExistingTask(idx) = vm.focus_element {
+        assert!(
+            idx < vm.task_cards.len(),
+            "after deleting focused card, focus should be valid: idx={idx}, len={}",
+            vm.task_cards.len()
+        );
+    }
+    // else: focus moved to filter bar or other element — also valid
+
+    // Delete card before the focused one (index 1) — focus should stay valid
+    vm.delete_task_by_index(1);
+    assert_eq!(vm.task_cards.len(), 3);
+    if let DashboardFocusState::ExistingTask(idx) = vm.focus_element {
+        assert!(
+            idx < vm.task_cards.len(),
+            "after deleting card before focus, focus should be valid: idx={idx}, len={}",
+            vm.task_cards.len()
+        );
+    }
+
+    // Delete all remaining cards one by one
+    while !vm.task_cards.is_empty() {
+        vm.delete_task_by_index(vm.draft_cards.len()); // First task card
+        match vm.focus_element {
+            DashboardFocusState::ExistingTask(idx) => {
+                assert!(
+                    idx < vm.task_cards.len(),
+                    "focus should be valid after delete: idx={idx}, len={}",
+                    vm.task_cards.len()
+                );
+            }
+            DashboardFocusState::DraftTask(idx) => {
+                assert!(
+                    idx < vm.draft_cards.len(),
+                    "draft focus should be valid: idx={idx}, len={}",
+                    vm.draft_cards.len()
+                );
+            }
+            _ => {} // FilterBar etc is always valid
+        }
+    }
+
+    // Render after deleting all cards — should not panic
+    let buffer = render_dashboard_buffer(&mut vm, 120, 32, &theme);
+    assert_buffer_invariants(&buffer, "focus_deletion all cards removed");
+
+    // Add cards back — process events and keys to verify state is functional
+    vm.task_cards = make_active_task_cards(3);
+    vm.change_focus(DashboardFocusState::ExistingTask(0));
+    if let Some(card_arc) = vm.task_cards.first() {
+        let mut card = card_arc.lock().unwrap();
+        card.process_task_event(
+            SessionEvent::Status {
+                status: TaskState::Running,
+                ts: chrono::Utc::now(),
+            },
+            &settings,
+        );
+    }
+    let buffer = render_dashboard_buffer(&mut vm, 120, 32, &theme);
+    assert_buffer_invariants(&buffer, "focus_deletion after re-add");
+}
+
+// ---------------------------------------------------------------------------
+// Batch 4: Activity index overflow under event pruning
+// ---------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64),
+        max_shrink_iters: 2048,
+        .. ProptestConfig::default()
+    })]
+
+    /// Generate many activity entries via session events, then verify that
+    /// scroll indices and card heights stay valid as activity rows are pruned
+    /// to the configured limit.
+    #[test]
+    fn fuzz_activity_index_overflow_under_pruning(
+        events in proptest::collection::vec(arb_session_event(), 50..200),
+        keys in proptest::collection::vec(arb_key_event(), 10..40),
+    ) {
+        let theme = Theme::default();
+        let settings = Settings::default();
+        let mut vm = common::build_view_model();
+
+        // Single card to receive all events — maximizes activity growth
+        vm.task_cards = make_active_task_cards(1);
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        // Phase 1: Pump many events into the card to grow activity
+        for event in &events {
+            if let Some(card_arc) = vm.task_cards.first() {
+                let mut card = card_arc.lock().unwrap();
+                card.process_task_event(event.clone(), &settings);
+            }
+        }
+
+        // Verify card is still consistent after bulk events
+        assert_focus_valid(&vm);
+
+        // Phase 2: Render — this exercises height calculation and layout
+        let buffer = render_dashboard_buffer(&mut vm, 120, 32, &theme);
+        assert_buffer_invariants(&buffer, "activity_overflow after events");
+
+        // Phase 3: Interleave key events with more session events
+        for (i, key) in keys.iter().enumerate() {
+            let _ = vm.handle_key_event(*key);
+            assert_focus_valid(&vm);
+
+            // Add another event every 3 keys
+            if i % 3 == 0 {
+                if let Some(event) = events.get(i % events.len()) {
+                    if let Some(card_arc) = vm.task_cards.first() {
+                        let mut card = card_arc.lock().unwrap();
+                        card.process_task_event(event.clone(), &settings);
+                    }
+                }
+            }
+        }
+
+        // Final render
+        let buffer = render_dashboard_buffer(&mut vm, 120, 32, &theme);
+        assert_buffer_invariants(&buffer, "activity_overflow final");
+        assert_draft_focus_valid(&vm);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batch 4: Resize during arena events
+// ---------------------------------------------------------------------------
+
+/// An operation for resize-interleaving tests.
+#[derive(Debug, Clone)]
+enum ResizeArenaOp {
+    KeyEvent(KeyEvent),
+    ArenaEvent {
+        side: u8,
+        event: SessionEvent,
+    },
+    /// Render at a different terminal size.
+    RenderAtSize {
+        width: u16,
+        height: u16,
+    },
+    Tick,
+}
+
+fn arb_resize_arena_op() -> impl Strategy<Value = ResizeArenaOp> {
+    prop_oneof![
+        4 => arb_key_event().prop_map(ResizeArenaOp::KeyEvent),
+        4 => (0u8..2, arb_session_event()).prop_map(|(side, event)| {
+            ResizeArenaOp::ArenaEvent { side, event }
+        }),
+        // Random sizes from small to large. Minimum height 24 ensures the
+        // dashboard can render at least the status bar, footer, and one card
+        // row — smaller heights produce a blank screen which trips the
+        // `non_blank_screen` buffer invariant.
+        1 => (40u16..200, 24u16..60).prop_map(|(width, height)| {
+            ResizeArenaOp::RenderAtSize { width, height }
+        }),
+        1 => Just(ResizeArenaOp::Tick),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128),
+        max_shrink_iters: 2048,
+        .. ProptestConfig::default()
+    })]
+
+    /// Interleave resize events with arena session events and key navigation.
+    /// Changing terminal dimensions mid-render can cause layout calculations to
+    /// use stale cached heights or widths, potentially panicking on underflow
+    /// in the arena split layout.
+    #[test]
+    fn fuzz_resize_during_arena_events(
+        ops in proptest::collection::vec(arb_resize_arena_op(), 20..80)
+    ) {
+        let theme = Theme::default();
+        let settings = Settings::default();
+        let mut vm = common::build_view_model();
+
+        // Arena card + regular card — tests both layout paths
+        let arena_card = make_arena_task_card("arena-resize-001");
+        let regular_cards = make_active_task_cards(1);
+        vm.task_cards = regular_cards;
+        vm.task_cards.push(arena_card);
+        vm.change_focus(DashboardFocusState::ExistingTask(0));
+
+        let session_ids = ["session-left-001", "session-right-001"];
+        let mut render_count = 0u32;
+
+        for (step, op) in ops.iter().enumerate() {
+            match op {
+                ResizeArenaOp::KeyEvent(key) => {
+                    let _ = vm.handle_key_event(*key);
+                }
+                ResizeArenaOp::ArenaEvent { side, event } => {
+                    // Route to the arena card (index 1)
+                    if vm.task_cards.len() > 1 {
+                        let session_id = session_ids[(*side as usize) % 2];
+                        let mut card = vm.task_cards[1].lock().unwrap();
+                        card.process_task_event_for_session(
+                            session_id,
+                            event.clone(),
+                            &settings,
+                        );
+                    }
+                }
+                ResizeArenaOp::RenderAtSize { width, height } => {
+                    let buffer = render_dashboard_buffer(&mut vm, *width, *height, &theme);
+                    assert_buffer_invariants(
+                        &buffer,
+                        &format!(
+                            "resize_arena render #{} at step {} ({}x{})",
+                            render_count, step, width, height
+                        ),
+                    );
+                    render_count += 1;
+                }
+                ResizeArenaOp::Tick => {
+                    let _ = vm.handle_tick();
+                }
+            }
+
+            assert_focus_valid(&vm);
+            assert_draft_focus_valid(&vm);
+        }
+
+        // Final render at standard size
+        let buffer = render_dashboard_buffer(&mut vm, 120, 32, &theme);
+        assert_buffer_invariants(&buffer, "resize_arena final");
+    }
+}

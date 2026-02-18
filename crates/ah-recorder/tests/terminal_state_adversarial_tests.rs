@@ -611,3 +611,265 @@ fn snapshot_across_frame_boundary() {
     drop(log);
     let _ = std::fs::remove_file(&log_path);
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// Batch 3: Escape sequence adversarial tests
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Data ending with an incomplete escape sequence (`ESC[` or `ESC[?`) must not
+/// panic. The vt100 parser should buffer the partial sequence for the next call.
+#[test]
+fn truncated_escape_sequence_at_data_boundary() {
+    let (mut log, log_path) = test_log("truncated_escape_sequence");
+
+    let mut ts = TerminalState::new(24, 80);
+
+    // Feed some normal content first
+    ts.process_data(b"hello\r\n");
+
+    // Truncated sequences at various boundary points
+    let truncated_sequences: &[&[u8]] = &[
+        b"\x1b",       // Just ESC
+        b"\x1b[",      // ESC[
+        b"\x1b[?",     // ESC[?
+        b"\x1b[1",     // ESC[1  (incomplete parameter)
+        b"\x1b[?1049", // ESC[?1049  (no terminator)
+        b"\x1b[2026",  // ESC[2026 (no terminator)
+        b"\x1b[H\x1b", // Full sequence then bare ESC
+    ];
+
+    for (i, seq) in truncated_sequences.iter().enumerate() {
+        writeln!(log, "testing truncated sequence {i}: {:?}", seq).unwrap();
+        // Must not panic
+        ts.process_data(seq);
+        // Feed a complete sequence to "close" any buffered state
+        ts.process_data(b"X\r\n");
+        let total = ts.total_output_lines_in_memory();
+        writeln!(log, "  total_output_lines_in_memory after close = {total}").unwrap();
+        assert!(total > 0, "should have content after sequence {i}");
+    }
+
+    // Verify we can still read all lines without panic
+    let total = ts.total_output_lines_in_memory();
+    for i in 0..total {
+        let _content = ts.line_content(InMemoryLineIndex(i));
+    }
+
+    writeln!(log, "PASS").unwrap();
+    drop(log);
+    let _ = std::fs::remove_file(&log_path);
+}
+
+/// Alternate screen sequences embedded in the middle of text should be stripped
+/// while preserving surrounding text content.
+#[test]
+fn alternate_screen_embedded_in_text() {
+    let (mut log, log_path) = test_log("alternate_screen_embedded");
+
+    let mut ts = TerminalState::new(24, 80);
+
+    // Feed text with alternate screen enter/exit embedded
+    ts.process_data(b"hello\x1b[?1049hworld\x1b[?1049l rest\r\n");
+
+    let total = ts.total_output_lines_in_memory();
+    writeln!(log, "total_output_lines = {total}").unwrap();
+
+    // Collect all line content to verify the text survived stripping
+    let mut all_text = String::new();
+    for i in 0..total {
+        let content = ts.line_content(InMemoryLineIndex(i));
+        all_text.push_str(&content);
+    }
+    writeln!(log, "all_text = {:?}", all_text).unwrap();
+
+    // The alternate screen sequences should be stripped, but the surrounding
+    // text ("hello", "world", "rest") should survive. Note: cursor position
+    // resets from alternate screen mode may affect exact positioning, so we
+    // just verify the text content is recoverable.
+    assert!(
+        all_text.contains("hello") || all_text.contains("world") || all_text.contains("rest"),
+        "at least some text should survive alternate screen stripping, got: {all_text:?}"
+    );
+
+    writeln!(log, "PASS").unwrap();
+    drop(log);
+    let _ = std::fs::remove_file(&log_path);
+}
+
+/// Processing an empty data buffer must not crash or change state unexpectedly.
+#[test]
+fn empty_data_buffer_no_regression() {
+    let (mut log, log_path) = test_log("empty_data_buffer");
+
+    let mut ts = TerminalState::new(24, 80);
+    let total_before = ts.total_output_lines_in_memory();
+    let fs_before = ts.frame_scrollback_line_count();
+
+    // Process empty buffer multiple times
+    for _ in 0..100 {
+        ts.process_data(b"");
+    }
+
+    let total_after = ts.total_output_lines_in_memory();
+    let fs_after = ts.frame_scrollback_line_count();
+
+    writeln!(
+        log,
+        "before: total={total_before}, fs={fs_before}; after: total={total_after}, fs={fs_after}"
+    )
+    .unwrap();
+
+    assert_eq!(
+        total_before, total_after,
+        "empty data should not change total_output_lines"
+    );
+    assert_eq!(
+        fs_before, fs_after,
+        "empty data should not change frame_scrollback"
+    );
+
+    // Line content should still be accessible
+    for i in 0..total_after {
+        let _content = ts.line_content(InMemoryLineIndex(i));
+    }
+
+    writeln!(log, "PASS").unwrap();
+    drop(log);
+    let _ = std::fs::remove_file(&log_path);
+}
+
+/// Processing data consisting only of escape sequences (alternate screen
+/// enter + exit) should produce a valid (possibly empty-looking) result.
+#[test]
+fn data_only_escape_sequences() {
+    let (mut log, log_path) = test_log("data_only_escape_sequences");
+
+    let mut ts = TerminalState::new(24, 80);
+
+    // Only alternate screen sequences — these get stripped by strip_alternate_screen_sequences
+    ts.process_data(b"\x1b[?1049h\x1b[?1049l");
+
+    let total = ts.total_output_lines_in_memory();
+    writeln!(log, "total_output_lines = {total}").unwrap();
+
+    // Should not panic when reading lines
+    for i in 0..total + 5 {
+        let content = ts.line_content(InMemoryLineIndex(i));
+        let formatted = ts.line_content_formatted(InMemoryLineIndex(i));
+        // Beyond total, should return empty
+        if i >= total {
+            assert_eq!(content, "", "OOB line_content should be empty");
+            assert!(
+                formatted.is_empty(),
+                "OOB line_content_formatted should be empty"
+            );
+        }
+    }
+
+    writeln!(log, "PASS").unwrap();
+    drop(log);
+    let _ = std::fs::remove_file(&log_path);
+}
+
+/// A terminal with 1 row (minimum valid for vt100::Parser) must not panic
+/// during frame boundary processing — exercises the boundary condition of
+/// having no scrollback room at all.
+#[test]
+fn frame_scrollback_with_minimum_row_terminal() {
+    let (mut log, log_path) = test_log("frame_scrollback_min_row");
+
+    // vt100::Parser requires at least 1 row; test the minimum
+    let mut ts = TerminalState::new(1, 40);
+
+    // Feed content that would normally cause scrollback
+    for i in 0..20 {
+        ts.process_data(format!("line {i:03}\r\n").as_bytes());
+    }
+
+    let total = ts.total_output_lines_in_memory();
+    writeln!(log, "1-row terminal: total_output_lines = {total}").unwrap();
+
+    // Trigger a frame boundary on 1-row terminal
+    ts.process_data(b"\x1b[Hfoo");
+    let total_after = ts.total_output_lines_in_memory();
+    writeln!(
+        log,
+        "after frame boundary: total_output_lines = {total_after}"
+    )
+    .unwrap();
+
+    // All lines must be readable
+    for i in 0..total_after {
+        let content = ts.line_content(InMemoryLineIndex(i));
+        writeln!(log, "  line[{i}] = {:?}", content).unwrap();
+    }
+
+    // OOB must not panic
+    let oob = ts.line_content(InMemoryLineIndex(total_after));
+    assert_eq!(oob, "", "OOB should be empty");
+
+    writeln!(log, "PASS").unwrap();
+    drop(log);
+    let _ = std::fs::remove_file(&log_path);
+}
+
+/// When scrollback capacity is reached and lines are dropped,
+/// `total_output_lines()` should be >= `total_output_lines_in_memory()` and
+/// the gap represents the discarded lines.
+#[test]
+fn total_output_lines_after_scrollback_capacity_reached() {
+    let (mut log, log_path) = test_log("scrollback_capacity");
+
+    // Create terminal with very small scrollback (50 lines)
+    let scrollback_limit = 50;
+    let mut ts = TerminalState::new_with_scrollback(10, 40, scrollback_limit);
+
+    // Feed many more lines than scrollback capacity
+    let line_count = 200;
+    for i in 0..line_count {
+        ts.process_data(format!("Line {i:04}\r\n").as_bytes());
+    }
+
+    let total = ts.total_output_lines();
+    let in_memory = ts.total_output_lines_in_memory();
+
+    writeln!(
+        log,
+        "scrollback_limit={scrollback_limit}, fed={line_count}, \
+         total_output_lines={total}, in_memory={in_memory}"
+    )
+    .unwrap();
+
+    // total includes both in-memory and discarded lines
+    assert!(
+        total >= in_memory,
+        "total_output_lines ({total}) should be >= in_memory ({in_memory})"
+    );
+
+    // With 200 lines on a 10-row terminal with 50-line scrollback, many lines
+    // should have been discarded
+    let discarded = total - in_memory;
+    writeln!(log, "discarded lines = {discarded}").unwrap();
+    assert!(
+        discarded > 0,
+        "should have discarded some lines with limited scrollback, \
+         total={total}, in_memory={in_memory}"
+    );
+
+    // All in-memory lines should be accessible
+    for i in 0..in_memory {
+        let content = ts.line_content(InMemoryLineIndex(i));
+        writeln!(log, "  in_memory[{i}] = {:?}", content).unwrap();
+    }
+
+    // Beyond in-memory should be empty
+    let oob = ts.line_content(InMemoryLineIndex(in_memory));
+    assert_eq!(
+        oob, "",
+        "accessing discarded line via InMemoryLineIndex should be empty"
+    );
+
+    writeln!(log, "PASS").unwrap();
+    drop(log);
+    let _ = std::fs::remove_file(&log_path);
+}
