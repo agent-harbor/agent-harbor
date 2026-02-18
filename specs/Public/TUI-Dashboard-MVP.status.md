@@ -77,41 +77,41 @@ notes and live QA sessions. Cross-references test scenarios in
 
 ## Bugs — Fixed
 
-| #   | Bug                                                         | Fix                                                  | Commit             |
-| --- | ----------------------------------------------------------- | ---------------------------------------------------- | ------------------ |
-| 1   | Codex over-scrolling                                        | Scroll clamping in AgentSessionViewModel             | f37c6020           |
-| 2   | Double-click spawns task modal in agent pane                | Gutter-only click check                              | e80e1d46           |
-| 3   | Visual artifacts in dashboard (stale text, settings dialog) | `needs_full_clear` flag                              | multiple           |
-| 4   | Cursor invisible in Codex windows                           | Frame scrollback index calculation                   | db9c904a           |
-| 5   | F1 targeting stale tmux session                             | Global option query first                            | f8df6887           |
-| 6   | Arena panes disappear after completion                      | Preserve dead pane content                           | dd488f34, ef210fd4 |
-| 7   | AH\_\* env vars leaking to grandchild processes             | `remove_var()` in start.rs                           | —                  |
-| 8   | ESC killing agents instead of interrupting                  | Multi-stage ESC: interrupt → kill → dashboard        | 50d979e9           |
-| 9   | Paste not working in agent panes                            | Enable bracketed paste on record.rs path             | 96248c87           |
-| 10  | Settings dialog rendering artifacts                         | Full clear after close                               | —                  |
-| 11  | Arrow key CSI short form (Up sent `ESC[1A` not `ESC[A`)     | Omit parameter for unmodified keys                   | —                  |
-| 12  | DECCKM state tracking dead code                             | Read `application_cursor()` from parser screen       | —                  |
-| 13  | Repeat-partial oscillation in narrow panes                  | Return None from fast path                           | 0e076a9d           |
-| 14  | Session viewer auto-follow dead code                        | Always call `scroll_to_bottom()` when auto-following | —                  |
-| 15  | Split screen with Codex as right arena winner               | Winner collapse handles both left/right sides        | —                  |
-| 16  | Arena cards show logs instead of tokens when small          | Card size threshold corrected for token display      | —                  |
-| 17  | Info/Interrupt/Open buttons not clickable                   | Hit zone / mouse handoff fix                         | —                  |
-| 18  | Agent window unresponsive after idle period                 | Buffer/event backlog addressed                       | —                  |
-| 19  | New agents insta-fail after ~1hr session                    | Resource exhaustion / tmux session limits fixed      | —                  |
-| 20  | Modified tilde-family and F-key encoding drops semicolon    | `mod_suffix()[1..]` stripped `;` separator           | —                  |
+| #   | Bug                                                         | Fix                                                       | Commit             |
+| --- | ----------------------------------------------------------- | --------------------------------------------------------- | ------------------ |
+| 1   | Codex over-scrolling                                        | Scroll clamping in AgentSessionViewModel                  | f37c6020           |
+| 2   | Double-click spawns task modal in agent pane                | Gutter-only click check                                   | e80e1d46           |
+| 3   | Visual artifacts in dashboard (stale text, settings dialog) | `needs_full_clear` flag                                   | multiple           |
+| 4   | Cursor invisible in Codex windows                           | Frame scrollback index calculation                        | db9c904a           |
+| 5   | F1 targeting stale tmux session                             | Global option query first                                 | f8df6887           |
+| 6   | Arena panes disappear after completion                      | Preserve dead pane content                                | dd488f34, ef210fd4 |
+| 7   | AH\_\* env vars leaking to grandchild processes             | `remove_var()` in start.rs                                | —                  |
+| 8   | ESC killing agents instead of interrupting                  | Multi-stage ESC: interrupt → kill → dashboard             | 50d979e9           |
+| 9   | Paste not working in agent panes                            | Enable bracketed paste on record.rs path                  | 96248c87           |
+| 10  | Settings dialog rendering artifacts                         | Full clear after close                                    | —                  |
+| 11  | Arrow key CSI short form (Up sent `ESC[1A` not `ESC[A`)     | Omit parameter for unmodified keys                        | —                  |
+| 12  | DECCKM state tracking dead code                             | Read `application_cursor()` from parser screen            | —                  |
+| 13  | Repeat-partial oscillation in narrow panes                  | Return None from fast path                                | 0e076a9d           |
+| 14  | Session viewer auto-follow dead code                        | Always call `scroll_to_bottom()` when auto-following      | —                  |
+| 15  | Split screen with Codex as right arena winner               | Winner collapse handles both left/right sides             | —                  |
+| 16  | Arena cards show logs instead of tokens when small          | Card size threshold corrected for token display           | —                  |
+| 17  | Info/Interrupt/Open buttons not clickable                   | Hit zone / mouse handoff fix                              | —                  |
+| 18  | Agent window unresponsive after idle period                 | Buffer/event backlog addressed                            | —                  |
+| 19  | New agents insta-fail after ~1hr session                    | Resource exhaustion / tmux session limits fixed           | —                  |
+| 20  | Modified tilde-family and F-key encoding drops semicolon    | `mod_suffix()[1..]` stripped `;` separator                | —                  |
+| 21  | Drag-to-select (highlight) broken in agent panes            | Unbind MouseDown1Pane so tmux default drag-tracking fires | —                  |
 
 ## Bugs — Still Open
 
 | #   | Bug                                                     | Severity | Notes                                                                                          |
 | --- | ------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------- |
-| 21  | Status transitions still flaky for non-ACP agents       | HIGH     | PTY heuristic classification has edge cases. Need fully deterministic ACP path for all agents. |
-| 22  | Agents randomly fail / killed during long sessions      | MEDIUM   | Orphaned processes, watchdog timeouts. Root cause unclear for some deaths.                     |
-| 23  | Claude OAuth revocation between sessions                | MEDIUM   | External auth issue — Claude re-requires login. No mitigation in AH.                           |
-| 24  | Something interrupts Claude randomly in tmux            | MEDIUM   | Undiagnosed random interruption during long sessions.                                          |
-| 25  | Over-scrolling in Codex may still occur                 | LOW      | Reported after fix. May be frame scrollback edge case or different trigger.                    |
-| 26  | Cards rendered larger at bottom than top when scrolling | LOW      | Inconsistent card sizing in overflow scroll.                                                   |
-| 27  | File selector requires full path typed out              | LOW      | Autocomplete suggestions exist but selection from dropdown doesn't auto-fill.                  |
-| 28  | Copy-mode does not exit automatically after highlight   | LOW      | tmux copy-mode behavior — requires Enter to exit.                                              |
+| 22  | Status transitions still flaky for non-ACP agents       | HIGH     | PTY heuristic classification has edge cases. Need fully deterministic ACP path for all agents. |
+| 23  | Agents randomly fail / killed during long sessions      | MEDIUM   | Orphaned processes, watchdog timeouts. Root cause unclear for some deaths.                     |
+| 24  | Claude OAuth revocation between sessions                | MEDIUM   | External auth issue — Claude re-requires login. No mitigation in AH.                           |
+| 25  | Something interrupts Claude randomly in tmux            | MEDIUM   | Undiagnosed random interruption during long sessions.                                          |
+| 26  | Over-scrolling in Codex may still occur                 | LOW      | Reported after fix. May be frame scrollback edge case or different trigger.                    |
+| 27  | Cards rendered larger at bottom than top when scrolling | LOW      | Inconsistent card sizing in overflow scroll.                                                   |
+| 28  | File selector requires full path typed out              | LOW      | Autocomplete suggestions exist but selection from dropdown doesn't auto-fill.                  |
 
 ---
 
