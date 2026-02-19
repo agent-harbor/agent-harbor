@@ -937,9 +937,11 @@ jobs:
           gpgconf --kill gpg-agent
           gpg-connect-agent /bye  # restart agent with new config
 
-          # Preset passphrase for all keygrips (primary + subkeys)
+          # Preset passphrase for all keygrips (primary + subkeys).
+          # Note: awk is not available on NixOS runners outside nix develop,
+          # so we use grep + sed to extract keygrips instead.
           PRESET_CMD=$(gpgconf --list-dirs libexecdir)/gpg-preset-passphrase
-          for KEYGRIP in $(gpg --with-keygrip --list-secret-keys "${GPG_KEY_ID}" | grep "Keygrip" | awk '{print $3}'); do
+          for KEYGRIP in $(gpg --with-keygrip --list-secret-keys "${GPG_KEY_ID}" | grep "Keygrip" | sed 's/.*Keygrip = //'); do
             echo "Presetting passphrase for keygrip: ${KEYGRIP}"
             echo "${GPG_PASSPHRASE}" | "${PRESET_CMD}" --preset "${KEYGRIP}"
           done
