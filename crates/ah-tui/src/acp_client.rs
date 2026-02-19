@@ -1562,9 +1562,20 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                         }
                     }
 
-                    // Track tool completion for non-interactive mode
-                    if matches!(event, CoreSessionEvent::ToolResult { .. }) {
-                        tool_completed = true;
+                    // Track tool completion for non-interactive mode.
+                    // Check both ToolResult events and ToolUse events with Completed status,
+                    // since some agents (like mock-agent) emit ToolUse with status=Completed
+                    // rather than separate ToolResult events.
+                    match &event {
+                        CoreSessionEvent::ToolResult { .. } => {
+                            tool_completed = true;
+                        }
+                        CoreSessionEvent::ToolUse { status, .. } => {
+                            if *status == ToolStatus::Completed {
+                                tool_completed = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
 
