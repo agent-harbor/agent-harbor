@@ -922,17 +922,33 @@ jobs:
           # Verify the key was imported
           gpg --list-secret-keys --keyid-format long
 
+      - name: Configure GPG for non-interactive signing
+        env:
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          # Configure gpg-agent to allow passphrase presetting.
+          # reprepro uses gpgme which talks to gpg-agent; loopback pinentry
+          # doesn't work with gpgme, so we preset the passphrase in the
+          # agent's cache instead.
+          mkdir -p ~/.gnupg
+          chmod 700 ~/.gnupg
+          echo "allow-preset-passphrase" >> ~/.gnupg/gpg-agent.conf
+          gpgconf --kill gpg-agent
+          gpg-connect-agent /bye  # restart agent with new config
+
+          # Preset passphrase for all keygrips (primary + subkeys)
+          PRESET_CMD=$(gpgconf --list-dirs libexecdir)/gpg-preset-passphrase
+          for KEYGRIP in $(gpg --with-keygrip --list-secret-keys "${GPG_KEY_ID}" | grep "Keygrip" | awk '{print $3}'); do
+            echo "Presetting passphrase for keygrip: ${KEYGRIP}"
+            echo "${GPG_PASSPHRASE}" | "${PRESET_CMD}" --preset "${KEYGRIP}"
+          done
+
       - name: Build APT repository
         env:
           GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          # Configure gpg-agent for non-interactive signing
-          mkdir -p ~/.gnupg
-          echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
-          echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
-          gpgconf --kill gpg-agent
-
           # Build the APT repository
           nix develop -c just build-apt-repo dist/packages dist/apt-repo
 
