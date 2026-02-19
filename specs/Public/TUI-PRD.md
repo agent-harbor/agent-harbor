@@ -967,9 +967,9 @@ Arena Mode enables side-by-side comparison of two AI agents working on the same 
 When arena mode is enabled, the system automatically selects an opponent agent from a different provider:
 
 - **Primary is Codex**: Opponent preference order — Claude (Opus), Copilot, Gemini, Cursor CLI, Opencode, Goose, Qwen, generic ACP.
-- **Primary is Claude**: Opponent preference order — Codex (GPT-5.3), Copilot, Gemini, Cursor CLI, Opencode, Goose, Qwen, generic ACP.
+- **Primary is Claude**: Opponent preference order — Codex (GPT-5.2), Copilot, Gemini, Cursor CLI, Opencode, Goose, Qwen, generic ACP.
 - **Other primary**: Opponent preference order — Codex, Claude, Copilot, Gemini, and remaining providers.
-- **Model preference**: For each provider, the system selects the most capable model (e.g., `opus`/`default` for Claude, `gpt-5.3-codex` for Codex). Falls back to any available model from the provider.
+- **Model preference**: For each provider, the system selects the most capable model (e.g., `opus`/`default` for Claude, `gpt-5.2-codex` for Codex). Falls back to any available model from the provider.
 - **Same-provider rejection**: Arena mode enforces that the primary and opponent must be from different `AgentSoftware` families. Same-provider pairings are rejected with an error.
 
 #### Opponent Model Selector
@@ -1066,7 +1066,7 @@ The TUI provides native terminal text selection with auto-scroll support when ru
   - When the mouse reaches the top or bottom edge of the viewport, the terminal auto-scrolls naturally
   - Release to complete selection; paste works via OSC 52 clipboard
 - **Implementation**: tmux mouse mode is disabled globally (`mouse off`) so the native terminal emulator handles selection. Mouse tracking and alternate screen escape sequences are filtered from the PTY output to prevent interference.
-- **Status bar feedback**: When F2 toggles mouse capture, a transient status message ("Mouse capture re-enabled" / "Mouse capture suspended") appears in the status bar.
+- **Status bar feedback**: When F2 toggles mouse capture, a transient status message appears in the status bar (for example: "Mouse capture re-enabled", "Mouse capture enabled", or "Mouse capture disabled (tmux scroll/select enabled)").
 
 ### Multi-Dashboard Isolation
 
@@ -1082,12 +1082,13 @@ Multiple dashboard instances can run side by side without interference:
 
 ### Token Usage Display
 
-**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — `token_usage.rs` view model with color-coded thresholds.
+**Implementation Status**: **PARTIAL** (February 2026) — `token_usage.rs` accumulation is implemented, dashboard footer output totals are implemented, and context-percent wiring remains incomplete.
 
-The TUI tracks and displays context window usage for active agent sessions:
+The TUI tracks token usage for active agent sessions:
 
 - **Data Source**: Token counts are accumulated from `TurnComplete` events, which report per-turn input and output token usage.
-- **Display Format**: Context window percentage shown in the session footer (e.g., `Context: 45%`).
+- **Display Format (dashboard footer)**: Session-wide output token summary shown as `↓ <count> total out`.
+- **Context percentage**: `TokenUsageVM` computes percentage values and threshold colors. The Agent Activity view currently renders a placeholder context percentage and is not yet fully wired to live per-session token updates end-to-end.
 - **Color-Coded Thresholds**:
   - **Normal** (<80%): Default text color — context window has ample room.
   - **Warning** (80–94%): Warning color (yellow) — context window nearing capacity.
@@ -1111,18 +1112,18 @@ An interactive dialog for creating new branches directly from the branch selecto
   - `Empty` — branch name must not be blank.
   - `InvalidCharacters` — only git-safe characters allowed, with specific feedback on offending characters.
   - `AlreadyExists` — prevents creating a duplicate branch name.
-  - `ProtectedPattern` — blocks names matching protected patterns (e.g., `main`, `master`).
+  - `ProtectedPattern` — warns on names matching protected patterns (e.g., `main`, `master`) but does not block creation.
 - **Visual Design**: Modal with rounded borders and shadow effect, minimum 70×22 dimensions. Title displayed in the floating box style (`┤ Create Branch ├`).
 
 ### Repository Selector
 
-**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — `repository_selector_model.rs` with `RepositorySelectorViewModel`.
+**Implementation Status**: ✅ **IMPLEMENTED (core)** (February 2026) — `repository_selector_model.rs` with `RepositorySelectorViewModel` (pin metadata wiring is partial in current dashboard integration path).
 
 The repository selector provides a comprehensive interface for choosing repositories:
 
 - **Fuzzy Search**: Real-time filtering across repository name, filesystem path, and remote URL. Uses a scoring system with exact substring match (highest priority, score 100) and character-by-character fuzzy matching with consecutive-character bonuses.
 - **State Indicators**: Repositories display loading status, error messages, and current selection state.
-- **Pinning**: Repositories can be marked as pinned via metadata (`repo.get_metadata("pinned")`). Pinned repositories always sort first regardless of the active sort order.
+- **Pinning**: Repositories can be marked as pinned via metadata (`repo.get_metadata("pinned")`). Pin-first sorting is active in metadata-backed selector paths; the current dashboard integration path uses simple repository entries without pin metadata.
 - **Sort Orders**: RecentFirst (default), Alphabetical, ByPath, ByRelevance (when search is active).
 - **Virtual Scrolling**: Efficient rendering for large repository lists with `scroll_offset` and `visible_count` tracking.
 - **Current Repository Highlight**: The currently active repository is visually distinguished in the list.
