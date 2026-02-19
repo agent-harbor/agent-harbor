@@ -176,9 +176,32 @@ impl PtyRecorder {
             // Catch panics to prevent silent thread exits
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 debug!("PTY recorder thread entering catch_unwind closure");
-                // Initialize PTY reader
+                // Initialize PTY reader and set non-blocking mode
                 let mut reader = {
                     let master = self.master.lock().expect("master poisoned");
+
+                    // Set master fd to non-blocking mode so reads don't block forever.
+                    // This is critical for detecting child exit when the PTY doesn't deliver EOF.
+                    // The cloned reader shares the same file description, so it inherits this flag.
+                    #[cfg(unix)]
+                    if let Some(raw_fd) = master.as_raw_fd() {
+                        // SAFETY: We're setting valid flags on an fd we own through the master
+                        unsafe {
+                            let flags = libc::fcntl(raw_fd, libc::F_GETFL);
+                            if flags != -1 {
+                                let result =
+                                    libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                                if result == 0 {
+                                    debug!("Set PTY master to non-blocking mode on fd {}", raw_fd);
+                                } else {
+                                    debug!("Failed to set non-blocking mode on PTY master");
+                                }
+                            } else {
+                                debug!("Failed to get PTY master flags for non-blocking setup");
+                            }
+                        }
+                    }
+
                     match master.try_clone_reader() {
                         Ok(r) => r,
                         Err(e) => {
@@ -240,9 +263,30 @@ impl PtyRecorder {
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            // No data available, sleep briefly
-                            thread::sleep(Duration::from_millis(10));
-                            continue;
+                            // No data available - check if child has exited
+                            // PTY on some systems may not return EOF when the slave side closes,
+                            // so we need to explicitly check if the child process has terminated.
+                            match self.child.try_wait() {
+                                Ok(Some(status)) => {
+                                    debug!(
+                                        exit_code = ?status.exit_code(),
+                                        "Child exited while waiting for data (WouldBlock path)"
+                                    );
+                                    // Child has exited, break to collect exit status
+                                    break;
+                                }
+                                Ok(None) => {
+                                    // Child still running, sleep briefly and continue
+                                    thread::sleep(Duration::from_millis(10));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    debug!("Failed to check child status: {}", e);
+                                    // On error, sleep and continue
+                                    thread::sleep(Duration::from_millis(10));
+                                    continue;
+                                }
+                            }
                         }
                         Err(e) => {
                             error!(error = %e, "PTY read error");
@@ -338,9 +382,32 @@ impl PtyRecorder {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 debug!("PTY recorder thread starting execution");
                 debug!("PTY recorder thread spawned, starting catch_unwind");
-                // Initialize PTY reader and writer
+                // Initialize PTY reader and set non-blocking mode
                 let mut reader = {
                     let master = self.master.lock().expect("master poisoned");
+
+                    // Set master fd to non-blocking mode so reads don't block forever.
+                    // This is critical for detecting child exit when the PTY doesn't deliver EOF.
+                    // The cloned reader shares the same file description, so it inherits this flag.
+                    #[cfg(unix)]
+                    if let Some(raw_fd) = master.as_raw_fd() {
+                        // SAFETY: We're setting valid flags on an fd we own through the master
+                        unsafe {
+                            let flags = libc::fcntl(raw_fd, libc::F_GETFL);
+                            if flags != -1 {
+                                let result =
+                                    libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                                if result == 0 {
+                                    debug!("Set PTY master to non-blocking mode on fd {}", raw_fd);
+                                } else {
+                                    debug!("Failed to set non-blocking mode on PTY master");
+                                }
+                            } else {
+                                debug!("Failed to get PTY master flags for non-blocking setup");
+                            }
+                        }
+                    }
+
                     match master.try_clone_reader() {
                         Ok(r) => r,
                         Err(e) => {
@@ -402,9 +469,30 @@ impl PtyRecorder {
                             }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            // No data available, sleep briefly
-                            thread::sleep(Duration::from_millis(10));
-                            continue;
+                            // No data available - check if child has exited
+                            // PTY on some systems may not return EOF when the slave side closes,
+                            // so we need to explicitly check if the child process has terminated.
+                            match self.child.try_wait() {
+                                Ok(Some(status)) => {
+                                    debug!(
+                                        exit_code = ?status.exit_code(),
+                                        "Child exited while waiting for data (WouldBlock path)"
+                                    );
+                                    // Child has exited, break to collect exit status
+                                    break;
+                                }
+                                Ok(None) => {
+                                    // Child still running, sleep briefly and continue
+                                    thread::sleep(Duration::from_millis(10));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    debug!("Failed to check child status: {}", e);
+                                    // On error, sleep and continue
+                                    thread::sleep(Duration::from_millis(10));
+                                    continue;
+                                }
+                            }
                         }
                         Err(e) => {
                             error!(error = %e, "PTY read error");
