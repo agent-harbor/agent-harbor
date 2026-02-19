@@ -1256,6 +1256,28 @@ the best available agent, and showing appropriate placeholder labels.
   Scenario: User selects Claude x1 + Codex x1 in the agent selector, then navigates to Codex row and decrements to x0. Pressing Enter previously quick-picked the highlighted row (Codex x1 only), wiping the user's Claude selection. After the fix (commit bbac7fd24), Enter now checks total selection count first: if > 0, it confirms all non-zero count models as-is. Quick-pick (selecting only the highlighted model with count 1) only fires when total selection is zero.
   Focus: `ActivateCurrentItem` handler in `agents_selector_model.rs`, `total_selection_count()` guard.
 
+## AG) Branch Creation Dialog — Unicode Cursor Safety
+
+- `DS-243` Unicode / multi-byte cursor navigation does not panic. `AUTO-PASS`
+  Test: `test_unicode_insert_multi_byte_no_panic`, `test_unicode_cursor_forward_backward`,
+  `test_unicode_delete_backward_multi_byte`, `test_unicode_delete_forward_multi_byte`,
+  `test_unicode_word_movement`, `test_unicode_delete_word_backward`,
+  `test_unicode_insert_at_middle_of_multi_byte_string`, `test_unicode_emoji_4byte_chars`,
+  `test_unicode_mixed_width_stress` (`crates/ah-tui/src/view_model/branch_creation_model.rs`)
+  E2E: `e2e_ds234_branch_name_unicode_cursor` (`crates/ah-tui/tests/e2e_human_behavior_tests.rs`)
+  Fuzz: `fuzz_scenario_variants`, `fuzz_random_human_actions_no_crash` (existing fuzz caught this bug)
+  Scenario: Branch creation dialog `BranchCreationViewModel` cursor methods (`insert_char`,
+  `move_cursor_forward/backward`, `delete_char_backward/forward`, `move_cursor_forward/backward_word`,
+  `delete_word_backward`) used `cursor_position += 1` / `-= 1` for navigation, treating the byte
+  offset as a char index. Multi-byte UTF-8 characters (e.g. Greek "ῖ" = 3 bytes, emoji "🎉" = 4 bytes)
+  caused `cursor_position` to land in the middle of a character's byte sequence. Subsequent
+  `String::insert(cursor_position, ch)` panicked with "byte index N is not a char boundary".
+  Fix: All cursor methods now use `char_indices()` to find previous/next char boundaries, and
+  `insert_char` advances by `ch.len_utf8()` instead of 1. Added `is_char_boundary()` guard on
+  `insert_char` and `delete_char_forward`.
+  Root cause: byte offset vs char boundary confusion in 8 methods.
+  Focus: branch_creation_model.rs, UTF-8 safety, String::insert char boundary invariant.
+
 ---
 
 Update protocol:

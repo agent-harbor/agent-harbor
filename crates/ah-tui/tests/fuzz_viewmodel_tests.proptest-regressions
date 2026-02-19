@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 598c158d1cbc068fa1d26464ab8b7e0cb5c2ce7230e415a42e92c89d256e8440 # shrinks to actions = [5, 6, 0, 9, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+cc 178273fa1a5d2dc0f14c488e4497bf4b10d3e086ff8316a0d523dda42b0949ea # shrinks to actions = [SettingsSave, SettingsSelectTab(2), ActivateRepositoryModal, SelectFilterBarLine, ActivateModelModal, ToggleAgentGroup(1), CreateNewBranch, SelectCard(3), SettingsCancel, ActivateModelModal, LaunchTask, ModalSelectOption(2), DeleteTask(0), SettingsSelectTab(2), StopTask(0), OpenTaskWindow(2), ModelIncrementCount(2), OpenTaskInfo(0), ArenaKeepLeft(0), StopTask(1), SettingsSelectField(4), ToggleAgentGroup(0)]

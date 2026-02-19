@@ -3740,6 +3740,97 @@ fn e2e_branch_modal_from_draft() {
     });
 }
 
+/// DS-234: Unicode / multi-byte cursor navigation in branch creation dialog.
+///
+/// Regression test for a panic in `BranchCreationViewModel::insert_char()` when
+/// `cursor_position` landed in the middle of a multi-byte UTF-8 character.
+/// The fuzz found this bug: after typing multi-byte chars, cursor_position was
+/// advanced by 1 byte instead of by `char.len_utf8()`, so subsequent `String::insert()`
+/// panicked at a non-char-boundary offset.
+#[test]
+fn e2e_ds234_branch_name_unicode_cursor() {
+    let vm = common::build_view_model_with_repos();
+    let mut harness = DashboardTestHarness::from_vm(vm, 120, 32);
+    harness.initial_render();
+
+    // Step 1: Open branch selector modal.
+    execute_action(&mut harness, &HumanAction::OpenBranchSelector);
+    assert_eq!(
+        harness.vm.modal_state,
+        ModalState::BranchSearch,
+        "branch selector should be open"
+    );
+
+    // Step 2: Open branch creation modal via Ctrl+N.
+    harness.send_ctrl_key('n');
+    assert_eq!(
+        harness.vm.modal_state,
+        ModalState::BranchCreation,
+        "branch creation dialog should be open"
+    );
+
+    // Step 3: Type multi-byte Unicode chars — this was the panic trigger.
+    // Greek iota with perispomeni: ῖ = U+1FD6 = 3 bytes in UTF-8.
+    // Note: these are invalid branch name chars, but the cursor and insert
+    // operations must not panic regardless of char validity.
+    harness.type_text("ab");
+    harness.tick();
+
+    // Verify the branch creation model has the text.
+    {
+        let bc = harness.vm.branch_creation.as_ref().expect("branch_creation should exist");
+        assert_eq!(bc.branch_name, "ab");
+        assert_eq!(bc.cursor_position, 2);
+    }
+
+    // Step 4: Type a multi-byte char — must not panic.
+    harness.send_key(DashboardTestHarness::key(KeyCode::Char('ῖ')));
+    harness.tick();
+
+    {
+        let bc = harness.vm.branch_creation.as_ref().expect("branch_creation should exist");
+        // "ab" + "ῖ" (3 bytes) = "abῖ"
+        assert_eq!(bc.branch_name, "abῖ");
+        assert_eq!(bc.cursor_position, 5); // 2 + 3
+    }
+
+    // Step 5: Move cursor backward (must skip over 3-byte char, not 1 byte).
+    harness.send_key(DashboardTestHarness::key(KeyCode::Left));
+    {
+        let bc = harness.vm.branch_creation.as_ref().expect("branch_creation should exist");
+        assert_eq!(bc.cursor_position, 2); // Before 'ῖ', not byte 4 (mid-char)
+    }
+
+    // Step 6: Move cursor forward again — must land back after 'ῖ'.
+    harness.send_key(DashboardTestHarness::key(KeyCode::Right));
+    {
+        let bc = harness.vm.branch_creation.as_ref().expect("branch_creation should exist");
+        assert_eq!(bc.cursor_position, 5);
+    }
+
+    // Step 7: Insert another char at end after cursor round-trip.
+    harness.send_key(DashboardTestHarness::key(KeyCode::Char('z')));
+    {
+        let bc = harness.vm.branch_creation.as_ref().expect("branch_creation should exist");
+        assert_eq!(bc.branch_name, "abῖz");
+        assert_eq!(bc.cursor_position, 6);
+    }
+
+    // Step 8: Backspace over the multi-byte char.
+    harness.send_key(DashboardTestHarness::key(KeyCode::Left)); // before 'z'
+    harness.send_key(DashboardTestHarness::key(KeyCode::Backspace)); // delete 'ῖ'
+    {
+        let bc = harness.vm.branch_creation.as_ref().expect("branch_creation should exist");
+        assert_eq!(bc.branch_name, "abz");
+        assert_eq!(bc.cursor_position, 2);
+    }
+
+    // Step 9: Final render — buffer invariants must hold.
+    harness.tick();
+    assert_multiframe_buffer_invariants(&harness.buffer(), "ds234_unicode_cursor");
+    assert_focus_valid(&harness.vm);
+}
+
 /// Navigate with ClickCard out of bounds — verify the action doesn't crash the
 /// ViewModel. Note: SelectCard with an out-of-bounds index currently sets
 /// focus to an invalid ExistingTask index (the ViewModel doesn't validate it).
