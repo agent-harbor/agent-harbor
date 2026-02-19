@@ -145,8 +145,29 @@ async fn main() -> anyhow::Result<()> {
             );
             let agent_conn = Arc::new(agent_conn);
             agent.attach_client_connection(agent_conn.clone()).await;
-            agent_io.await?;
-            Ok::<(), anyhow::Error>(())
+
+            // Run the agent IO loop. The result doesn't affect the grace period.
+            let io_result = agent_io.await;
+            if let Err(e) = &io_result {
+                tracing::warn!(?e, "Agent IO returned with error");
+            }
+
+            // Give spawned terminal streaming tasks a chance to complete.
+            // Without this delay, tasks spawned via spawn_local may be cancelled
+            // when the LocalSet exits immediately after agent_io completes.
+            // This grace period allows terminal output to be captured and sent.
+            tracing::info!("Agent IO completed, giving spawned tasks time to complete...");
+            for i in 0..100 {
+                // Yield to allow spawned tasks to run
+                tokio::task::yield_now().await;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if i % 10 == 0 {
+                    tracing::debug!("Grace period: {} seconds elapsed", i / 10);
+                }
+            }
+            tracing::info!("Grace period complete (10 seconds), exiting");
+
+            io_result
         })
         .await?;
 

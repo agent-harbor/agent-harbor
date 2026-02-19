@@ -299,6 +299,90 @@ mod tests {
         assert!(!transcript.cancel_requested);
     }
 
+    /// Verifies that agentToolUse with inline result field generates ToolCallUpdate with raw_output.
+    /// This test validates the fix for ToolResult events not flowing through to test harness.
+    #[test]
+    fn acp_transcript_tool_use_with_result_generates_tool_call_update() {
+        use agent_client_protocol_schema::SessionUpdate;
+        use ah_scenario_format::{SessionStartData, ToolUseData};
+
+        let scenario = Arc::new(Scenario {
+            name: "tool_result_inline".into(),
+            tags: vec![],
+            terminal_ref: None,
+            initial_prompt: None,
+            repo: None,
+            ah: None,
+            server: None,
+            acp: None,
+            rules: None,
+            timeline: vec![
+                TimelineEvent::SessionStart {
+                    meta: None,
+                    session_start: SessionStartData {
+                        session_id: Some("s".into()),
+                        expected_prompt_response: None,
+                    },
+                },
+                TimelineEvent::AgentToolUse {
+                    meta: None,
+                    agent_tool_use: ToolUseData {
+                        tool_name: "runCmd".into(),
+                        args: [("cmd".into(), serde_yaml::Value::from("echo hi"))].into(),
+                        tool_call_id: None,
+                        progress: None,
+                        // This is the key: inline result field on agentToolUse
+                        result: Some(serde_yaml::Value::from("Network check completed")),
+                        status: Some("ok".into()),
+                        tool_execution: None,
+                        meta: None,
+                    },
+                },
+            ],
+            expect: None,
+        });
+
+        let executor = ScenarioExecutor::new(scenario);
+        let transcript = executor.to_acp_transcript(None, None, None, None);
+
+        // Should have: ToolCall, initial ToolCallUpdate, final ToolCallUpdate with result
+        assert_eq!(
+            transcript.live.len(),
+            3,
+            "Expected 3 notifications: ToolCall, initial ToolCallUpdate, ToolCallUpdate with result"
+        );
+
+        // Verify the last notification is a ToolCallUpdate with raw_output
+        let last_notification = &transcript.live[2];
+        if let SessionUpdate::ToolCallUpdate(update) = &last_notification.update {
+            // Verify raw_output is present
+            assert!(
+                update.fields.raw_output.is_some(),
+                "ToolCallUpdate should have raw_output for result"
+            );
+
+            // Verify the value is correct
+            let raw_output = update.fields.raw_output.as_ref().unwrap();
+            assert_eq!(
+                raw_output.as_str(),
+                Some("Network check completed"),
+                "raw_output should contain the result string"
+            );
+
+            // Verify status is Completed
+            assert_eq!(
+                update.fields.status,
+                Some(agent_client_protocol_schema::ToolCallStatus::Completed),
+                "Status should be Completed for result"
+            );
+        } else {
+            panic!(
+                "Expected ToolCallUpdate, got {:?}",
+                std::mem::discriminant(&last_notification.update)
+            );
+        }
+    }
+
     /// Verifies ACP transcript records permissions and file read requests.
     #[test]
     fn acp_transcript_records_permissions_and_file_reads() {

@@ -997,9 +997,37 @@ impl AcpAgentSession {
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
     ) {
+        // Parse method for logging and later processing
+        let method = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(String::from));
+        tracing::trace!(
+            session_id = %session_id,
+            method = ?method,
+            line_len = line.len(),
+            "process_agent_line_static: received ACP message"
+        );
+
         // Use the unified helper to add message to backlog and translate to SessionEvents
         // This replaces the inline backlog + translation code that was here
         let translated_events = entry.add_message_with_translation(line).await;
+
+        // Log and emit translated events
+        if !translated_events.is_empty() {
+            tracing::debug!(
+                session_id = %session_id,
+                event_count = translated_events.len(),
+                event_types = ?translated_events.iter().map(std::mem::discriminant).collect::<Vec<_>>(),
+                "process_agent_line_static: translated to SessionEvents"
+            );
+
+            // Emit each translated event to sinks (ToolUse, ToolResult, Thought, etc.)
+            // This is CRITICAL: without this, events like ToolResult would be translated
+            // but never delivered to subscribers (test harness, task manager socket, etc.)
+            for event in translated_events {
+                Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id).await;
+            }
+        }
 
         // Broadcast raw JSON to subscribers (when broadcast enabled)
         entry.broadcast(line);
@@ -1224,6 +1252,12 @@ impl AcpAgentSession {
 
         // Check for state changes and handle requests that need responses
         if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
+            tracing::trace!(
+                session_id = %session_id,
+                method = %method,
+                "Processing ACP method request"
+            );
+
             // Handle fs/write_text_file requests - auto-respond to unblock agent
             if method == "fs/write_text_file" {
                 if let Some(request_id) = &original_request_id {
@@ -1361,6 +1395,133 @@ impl AcpAgentSession {
                     drop(process_guard);
                 }
             }
+
+            // Handle terminal/output requests - return terminal output and completion status.
+            // The output is captured by TerminalCommandExecutor via an output buffer
+            // that is populated in real-time as the command runs.
+            if method == "terminal/output" {
+                debug!(
+                    session_id = %session_id,
+                    "Handling terminal/output request"
+                );
+                if let Some(request_id) = &original_request_id {
+                    let terminal_id = val
+                        .get("params")
+                        .and_then(|p| p.get("terminalId"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("");
+
+                    let executor = terminal_executor.lock().await;
+                    let is_running = executor.is_running(terminal_id).await;
+                    let exit_status = executor.get_exit_status(terminal_id).await;
+                    let output = executor.get_output(terminal_id).await;
+                    drop(executor);
+
+                    // Build exit_status for the response if terminal has exited
+                    let exit_status_json = if !is_running {
+                        if let Some(status) = exit_status {
+                            Some(serde_json::json!({
+                                "exitCode": status.code
+                            }))
+                        } else {
+                            // Terminal finished but no exit status available
+                            Some(serde_json::json!({
+                                "exitCode": null
+                            }))
+                        }
+                    } else {
+                        None
+                    };
+
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "output": output,
+                            "truncated": false,
+                            "isComplete": !is_running,
+                            "exitStatus": exit_status_json
+                        }
+                    });
+
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        let _ = process.stdin_writer.send(response.to_string()).await;
+                        debug!(
+                            session_id = %session_id,
+                            terminal_id = %terminal_id,
+                            output_len = output.len(),
+                            is_complete = !is_running,
+                            "Sent terminal/output response"
+                        );
+                    }
+                    drop(process_guard);
+                }
+            }
+
+            // Handle terminal/waitForExit requests - wait for terminal to complete and return status.
+            if method == "terminal/waitForExit" {
+                debug!(
+                    session_id = %session_id,
+                    "Handling terminal/waitForExit request"
+                );
+                if let Some(request_id) = &original_request_id {
+                    let terminal_id = val
+                        .get("params")
+                        .and_then(|p| p.get("terminalId"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    let request_id_clone = request_id.clone();
+                    let terminal_executor_clone = terminal_executor.clone();
+                    let agent_process_clone = agent_process.clone();
+                    let session_id_clone = session_id.to_string();
+
+                    // Spawn a task to wait for the terminal to exit
+                    tokio::spawn(async move {
+                        // Poll until terminal is not running
+                        loop {
+                            let executor = terminal_executor_clone.lock().await;
+                            if !executor.is_running(&terminal_id).await {
+                                break;
+                            }
+                            drop(executor);
+                            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                        }
+
+                        // Get exit status
+                        let executor = terminal_executor_clone.lock().await;
+                        let exit_status = executor.get_exit_status(&terminal_id).await;
+                        drop(executor);
+
+                        let exit_code = exit_status.as_ref().and_then(|s| s.code);
+
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id_clone,
+                            "result": {
+                                "exitStatus": {
+                                    "exitCode": exit_code
+                                }
+                            }
+                        });
+
+                        use futures::SinkExt;
+                        let mut process_guard = agent_process_clone.lock().await;
+                        if let Some(process) = process_guard.as_mut() {
+                            let _ = process.stdin_writer.send(response.to_string()).await;
+                            debug!(
+                                session_id = %session_id_clone,
+                                terminal_id = %terminal_id,
+                                exit_code = ?exit_code,
+                                "Sent terminal/waitForExit response"
+                            );
+                        }
+                    });
+                }
+            }
         }
 
         // Emit RawAcpMessage event for passthrough (always preserved for consumers)
@@ -1377,11 +1538,9 @@ impl AcpAgentSession {
 
         Self::emit_event_static(raw_event, event_buffer, sinks, event_notify, session_id).await;
 
-        // Emit translated events that were extracted by the helper method
-        // The helper already handled parsing, translation, and cache storage
-        for event in translated_events {
-            Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id).await;
-        }
+        // Note: Translated events (ToolUse, ToolResult, Thought, etc.) are now emitted
+        // early in the function (after add_message_with_translation) to ensure they're
+        // delivered even when early returns occur (e.g., terminal/create interception).
     }
 
     /// Emit an event (either buffer or push to sinks).

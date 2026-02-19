@@ -1210,9 +1210,12 @@ impl AgentStartArgs {
         let (event_tx, mut event_rx) =
             tokio::sync::mpsc::unbounded_channel::<(String, SessionEvent)>();
 
-        // Spawn background task to write to socket
+        // Spawn background task to write to socket. We store the handle so we can
+        // await it after the session ends to ensure all events are flushed.
         let mut writer = writer;
-        tokio::spawn(async move {
+        let socket_writer_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
             while let Some((sid, event)) = event_rx.recv().await {
                 if let Some(session_event) = task_event_to_session_event(&sid, &event) {
                     let msg = TaskManagerMessage::SessionEvent(session_event);
@@ -1221,6 +1224,12 @@ impl AgentStartArgs {
                         break;
                     }
                 }
+            }
+
+            // Explicitly flush the socket to ensure all events are sent before we exit.
+            // Without this, buffered writes might be discarded when the writer is dropped.
+            if let Err(e) = writer.flush().await {
+                tracing::warn!("Failed to flush task manager socket: {}", e);
             }
         });
 
@@ -1252,7 +1261,21 @@ impl AgentStartArgs {
         session.run_until_ended().await.context("ACP session failed")?;
         info!("ACP session completed");
 
-        info!(session_id = %session_id, "ACP session completed");
+        // Explicitly detach sinks to close the channel sender.
+        // The sinks field is Arc<Mutex<Vec<...>>> so dropping the session alone
+        // won't close the channel because spawned tasks hold references to the Arc.
+        // By calling detach_sinks(), we clear the sinks vector which drops our
+        // ChannelSink, closing the channel and allowing the socket writer task to exit.
+        session.detach_sinks();
+        drop(session);
+
+        // Wait for the socket writer task to finish flushing all events.
+        // This ensures all events are written to the socket before we return.
+        if let Err(e) = socket_writer_task.await {
+            tracing::warn!("Socket writer task panicked: {:?}", e);
+        }
+
+        info!(session_id = %session_id, "ACP session completed, all events flushed");
 
         Ok(())
     }

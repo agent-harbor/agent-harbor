@@ -7,6 +7,7 @@ use agent_client_protocol::{ContentBlock, SessionUpdate, ToolCallStatus};
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::task::{LogLevel, TaskState, ToolStatus};
 use chrono::Utc;
+use tracing;
 
 use crate::parsing::AcpMessage;
 
@@ -154,15 +155,59 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<SessionEvent> {
             ts: Utc::now(),
         }],
         SessionUpdate::ToolCallUpdate(update) => {
-            let tool_name = update.fields.title.clone().unwrap_or_default();
+            let tool_name = update.fields.title.clone().unwrap_or_else(|| "unknown".to_string());
             let status = update
                 .fields
                 .status
                 .as_ref()
                 .map(map_tool_status)
                 .unwrap_or(ToolStatus::Started);
-            let tool_output =
-                update.fields.raw_output.as_ref().map(|v| v.to_string()).unwrap_or_default();
+
+            // Extract output from raw_output first, falling back to content.
+            // Different agents/tools may provide output via either field:
+            // - raw_output: structured output (commonly used for file operations)
+            // - content: text output (commonly used for terminal command results)
+            let tool_output = if let Some(raw) = &update.fields.raw_output {
+                tracing::debug!(
+                    tool_id = %update.id.0,
+                    raw_output_len = raw.to_string().len(),
+                    "ToolCallUpdate: using raw_output"
+                );
+                raw.to_string()
+            } else if let Some(content_vec) = &update.fields.content {
+                // Extract text from content blocks (skip non-text content like images)
+                let output = content_vec
+                    .iter()
+                    .filter_map(|c| match c {
+                        agent_client_protocol::ToolCallContent::Content {
+                            content: ContentBlock::Text(text),
+                        } => Some(text.text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                tracing::debug!(
+                    tool_id = %update.id.0,
+                    content_len = output.len(),
+                    "ToolCallUpdate: using content"
+                );
+                output
+            } else {
+                tracing::debug!(
+                    tool_id = %update.id.0,
+                    has_status = update.fields.status.is_some(),
+                    "ToolCallUpdate: no output (raw_output and content are both None)"
+                );
+                String::new()
+            };
+
+            tracing::info!(
+                tool_id = %update.id.0,
+                tool_name = %tool_name,
+                output_len = tool_output.len(),
+                status = ?status,
+                "Translated ToolCallUpdate to ToolResult"
+            );
 
             vec![SessionEvent::ToolResult {
                 tool_name,

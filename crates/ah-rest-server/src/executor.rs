@@ -1985,6 +1985,85 @@ fn convert_core_event_to_api_event(
                 ts.timestamp_millis() as u64,
             ))
         }
+        // Convert ToolUse events from AcpAgentSession to REST API format.
+        // These events indicate tool invocations by the agent.
+        CoreEvent::ToolUse {
+            tool_name,
+            tool_args,
+            tool_execution_id,
+            status,
+            ts,
+        } => {
+            use ah_rest_api_contract::SessionToolStatus;
+            let api_status = match status {
+                ah_core::ToolStatus::Started => SessionToolStatus::Started,
+                ah_core::ToolStatus::Completed => SessionToolStatus::Completed,
+                ah_core::ToolStatus::Failed => SessionToolStatus::Failed,
+            };
+            Some(SessionEvent::tool_use(
+                tool_name.clone(),
+                tool_args.to_string(),
+                tool_execution_id.clone(),
+                api_status,
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        // Convert ToolResult events from AcpAgentSession to REST API format.
+        // These events contain the output/result of tool executions.
+        CoreEvent::ToolResult {
+            tool_name,
+            tool_output,
+            tool_execution_id,
+            status,
+            ts,
+        } => {
+            use ah_rest_api_contract::SessionToolStatus;
+            let api_status = match status {
+                ah_core::ToolStatus::Started => SessionToolStatus::Started,
+                ah_core::ToolStatus::Completed => SessionToolStatus::Completed,
+                ah_core::ToolStatus::Failed => SessionToolStatus::Failed,
+            };
+            Some(SessionEvent::tool_result(
+                tool_name.clone(),
+                tool_output.clone(),
+                tool_execution_id.clone(),
+                api_status,
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        // Convert Thought events from AcpAgentSession to REST API format.
+        // These events contain the agent's internal reasoning.
+        CoreEvent::Thought {
+            thought,
+            reasoning,
+            ts,
+        } => Some(SessionEvent::thought(
+            thought.clone(),
+            reasoning.clone(),
+            ts.timestamp_millis() as u64,
+        )),
+        // Convert Log events from AcpAgentSession to REST API format.
+        CoreEvent::Log {
+            level,
+            message,
+            tool_execution_id,
+            ts,
+        } => {
+            let log_level = match level {
+                ah_core::LogLevel::Trace | ah_core::LogLevel::Debug => {
+                    ah_rest_api_contract::SessionLogLevel::Debug
+                }
+                ah_core::LogLevel::Info => ah_rest_api_contract::SessionLogLevel::Info,
+                ah_core::LogLevel::Warn => ah_rest_api_contract::SessionLogLevel::Warn,
+                ah_core::LogLevel::Error => ah_rest_api_contract::SessionLogLevel::Error,
+            };
+            Some(SessionEvent::log(
+                log_level,
+                message.clone(),
+                tool_execution_id.clone(),
+                ts.timestamp_millis() as u64,
+            ))
+        }
         // Other core events are not relevant for command tracing or don't have
         // a direct REST API counterpart (e.g., SandboxCommandStarted/Completed
         // are handled through ToolUse/ToolResult events).

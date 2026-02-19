@@ -882,26 +882,30 @@ impl SessionStore for DatabaseSessionStore {
             let _ = sender.send(event.clone());
         }
 
+        // Spawn auto_snapshot in the background so it doesn't block the socket handler
+        // from reading more events. This is critical because snapshot creation can be slow
+        // and would otherwise cause events to be dropped when the task completes before
+        // all events are processed.
+        //
+        // Note: We currently don't propagate the diff_event from background snapshots since
+        // that would require cloning RwLock fields which isn't possible. The snapshot is
+        // still created for recovery purposes, but diff events won't be broadcasted in real-time.
+        // TODO: Refactor to use Arc<RwLock<...>> for fields to enable broadcasting diff events.
         if auto_snapshot::should_snapshot(&event) {
-            if let Some(session) = self.get_session(session_id).await? {
-                match auto_snapshot::create_snapshot(&session.session, &event).await {
-                    Ok(Some(diff_event)) => {
-                        {
-                            let mut events = self.events.write().await;
-                            events
-                                .entry(session_id.to_string())
-                                .or_default()
-                                .push(diff_event.clone());
+            let session_id = session_id.to_string();
+            let event_clone = event.clone();
+            if let Some(session) = self.get_session(&session_id).await? {
+                tokio::spawn(async move {
+                    match auto_snapshot::create_snapshot(&session.session, &event_clone).await {
+                        Ok(_diff_event) => {
+                            // Snapshot created successfully. diff_event is not broadcasted
+                            // because we can't access the session store from the background task.
                         }
-                        if let Some(sender) = self.broadcasters.read().await.get(session_id) {
-                            let _ = sender.send(diff_event);
+                        Err(err) => {
+                            warn!(error = %err, "auto snapshot creation failed");
                         }
                     }
-                    Ok(None) => {}
-                    Err(err) => {
-                        warn!(error = %err, "auto snapshot creation failed");
-                    }
-                }
+                });
             }
         }
 

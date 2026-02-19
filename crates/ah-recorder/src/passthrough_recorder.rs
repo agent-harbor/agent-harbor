@@ -128,6 +128,11 @@ pub struct PassthroughRecorderConfig {
     /// Grace period to keep session socket open after command exits (milliseconds)
     /// This allows late-joining followers to retrieve backlog even after completion
     pub session_socket_grace_period_ms: u64,
+
+    /// Optional buffer to capture output content (for programmatic retrieval).
+    /// If provided, all PTY output will be appended to this buffer.
+    /// This is separate from the session socket backlog and persists after completion.
+    pub output_buffer: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl Default for PassthroughRecorderConfig {
@@ -145,6 +150,7 @@ impl Default for PassthroughRecorderConfig {
             session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
             follower_send_timeout_ms: 500,
             session_socket_grace_period_ms: 5000, // 5 seconds
+            output_buffer: None,
         }
     }
 }
@@ -754,9 +760,15 @@ impl PassthroughRecorder {
                             error!(error = %err, "PTY error");
                         }
                         Some(pty_event) => {
-                            // Track output stats for Data events
+                            // Track output stats for Data events and capture to buffer
                             if let PtyEvent::Data(ref data) = pty_event {
                                 stats.process_data(data);
+                                // Append to output buffer if provided
+                                if let Some(ref buf) = self.config.output_buffer {
+                                    if let Ok(mut buf_guard) = buf.lock() {
+                                        buf_guard.extend_from_slice(data);
+                                    }
+                                }
                             }
 
                             // Process PTY event through the recording pipeline
@@ -861,8 +873,13 @@ impl PassthroughRecorder {
                             let data = read_buf[..n].to_vec();
                             trace!(bytes = n, "Read from external PTY");
 
-                            // Track output stats
+                            // Track output stats and capture to buffer
                             stats.process_data(&data);
+                            if let Some(ref buf) = self.config.output_buffer {
+                                if let Ok(mut buf_guard) = buf.lock() {
+                                    buf_guard.extend_from_slice(&data);
+                                }
+                            }
 
                             // Broadcast to session socket followers
                             if let Some(sock) = self.session_socket.as_ref() {
