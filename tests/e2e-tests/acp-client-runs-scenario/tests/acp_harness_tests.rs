@@ -94,7 +94,6 @@ async fn test_acp_harness_simple_text() -> Result<()> {
 
     use acp_client_runs_scenario::{
         TestConfig, TestContext, client::TestAcpClient, orchestrator::TestOrchestrator,
-        port_allocator::allocate_port,
     };
     use ah_scenario_format::Scenario;
     use std::sync::Arc;
@@ -116,16 +115,13 @@ async fn test_acp_harness_simple_text() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
-    // Spawn proxy
+    // Spawn proxy with dynamic port allocation (eliminates port race condition)
     info!("Spawning LLM API Proxy...");
-    let _proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+    let proxy = orchestrator
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
+    let port = proxy.port();
     info!("Proxy spawned on port {}", port);
 
     // Spawn agent
@@ -264,7 +260,6 @@ async fn test_acp_harness_tool_call() -> Result<()> {
 
     use acp_client_runs_scenario::{
         TestConfig, TestContext, client::TestAcpClient, orchestrator::TestOrchestrator,
-        port_allocator::allocate_port,
     };
     use ah_scenario_format::Scenario;
     use std::sync::Arc;
@@ -286,16 +281,13 @@ async fn test_acp_harness_tool_call() -> Result<()> {
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
-    // Allocate port dynamically
-    let port = allocate_port().await.context("Failed to allocate port")?;
-    info!("Allocated port: {}", port);
-
-    // Spawn proxy
+    // Spawn proxy with dynamic port allocation (eliminates port race condition)
     info!("Spawning LLM API Proxy...");
-    let _proxy = orchestrator
-        .spawn_proxy(&scenario_file, port)
+    let proxy = orchestrator
+        .spawn_proxy_dynamic(&scenario_file)
         .await
         .context("Failed to spawn proxy")?;
+    let port = proxy.port();
     info!("Proxy spawned on port {}", port);
 
     // Spawn agent
