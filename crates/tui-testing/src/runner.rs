@@ -459,6 +459,79 @@ impl TuiTestRunner {
         Ok(n)
     }
 
+    /// Drain all currently-buffered PTY output into the vt100 parser.
+    ///
+    /// A single [`read_and_parse`] call reads at most one kernel buffer chunk
+    /// (≤ 8192 B), which is frequently smaller than a full truecolor TUI
+    /// first-frame (typically 10–20 KB for an 80 × 24 terminal with themed
+    /// backgrounds and borders).  Stopping after one read leaves the parser
+    /// with an incomplete frame and `screen_contents()` returns a blank screen.
+    ///
+    /// This method reads in a tight loop, stopping only when no data arrives
+    /// within `idle_ms` milliseconds, so the parser has seen the complete
+    /// current frame before the caller captures [`screen_contents`].
+    ///
+    /// Returns the total number of bytes processed.
+    pub async fn drain_output(&mut self, idle_ms: u64) -> Result<usize> {
+        let mut total = 0;
+        loop {
+            let mut buf = [0u8; 8192];
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(idle_ms),
+                self.session.read(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    self.vt100_parser.process(&buf[..n]);
+                    total += n;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Wait for the TUI to render visible content, polling up to `max_wait_ms`.
+    ///
+    /// The TUI startup pipeline (database init, task manager creation, repository
+    /// scanning) can take longer than a fixed sleep.  This method reads PTY output
+    /// in a loop and returns as soon as the vt100 parser screen contains non-blank
+    /// visible text, so callers don't need to guess how long initialisation takes.
+    ///
+    /// After visible content is found, a final `drain_output(idle_ms)` pass
+    /// consumes any remaining bytes belonging to the same frame before returning.
+    ///
+    /// Returns an error if no visible content appears within `max_wait_ms`.
+    pub async fn wait_for_render(&mut self, max_wait_ms: u64, idle_ms: u64) -> Result<usize> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+        let mut total = 0;
+
+        loop {
+            // Drain whatever is currently buffered.
+            total += self.drain_output(idle_ms).await?;
+
+            // Check whether any visible text is present on screen.
+            // `contents()` returns plain text; `trim()` is empty on a blank screen
+            // (all spaces / newlines) and non-empty once the TUI has drawn anything.
+            if !self.vt100_parser.screen().contents().trim().is_empty() {
+                return Ok(total);
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Err(anyhow::anyhow!(
+                    "TUI did not render visible content within {}ms (received {} bytes total)",
+                    max_wait_ms,
+                    total
+                ));
+            }
+
+            // Brief yield so the spawned process can make progress before we
+            // try to read again.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     /// Get the current screen contents as formatted text
     pub fn screen_contents(&self) -> String {
         String::from_utf8_lossy(&self.vt100_parser.screen().contents_formatted()).to_string()
