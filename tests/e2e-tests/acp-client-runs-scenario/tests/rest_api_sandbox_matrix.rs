@@ -1763,33 +1763,31 @@ async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
 ///
 /// Mock-agent doesn't need environment variables for LLM proxy configuration,
 /// so it works correctly through the REST API's `acp_stdio_launch_command`.
+///
+/// # Requirements
+/// - mock-agent binary (built with `just build-rust`)
+/// - Scenario file at scenarios/fs_verification/write_marker.yaml
 #[tokio::test]
-#[ignore = "Requires mock-agent binary - run with AH_TEST_REAL_AGENTS=1"]
 async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
     use acp_client_runs_scenario::agent_types::AgentType;
 
     init_tracing();
 
-    // Check environment variable to enable tests
-    if std::env::var("AH_TEST_REAL_AGENTS").is_err() {
-        info!("SKIP: Set AH_TEST_REAL_AGENTS=1 to enable these tests");
-        return Ok(());
-    }
-
-    // Verify mock-agent is available
+    // Verify mock-agent is available - fail fast if not
     let caps = TestFilesystemCapabilities::detect();
     if !caps.is_agent_available(AgentType::MockAgent) {
-        info!("SKIP: mock-agent binary not available");
-        return Ok(());
+        panic!("mock-agent binary not available. Run 'just build-rust' to build it.");
     }
 
     caps.log_capabilities();
 
-    // Get scenario file
+    // Get scenario file - fail fast if not found
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
     if !scenario_path.exists() {
-        warn!("SKIP: Scenario file not found: {}", scenario_path.display());
-        return Ok(());
+        panic!(
+            "Scenario file not found: {}. Ensure scenario files are created.",
+            scenario_path.display()
+        );
     }
 
     // Build working copy modes to test

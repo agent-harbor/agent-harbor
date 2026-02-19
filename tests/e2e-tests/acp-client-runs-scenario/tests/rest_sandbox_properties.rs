@@ -61,7 +61,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
-use tracing::{info, warn};
+use tracing::info;
 
 // =============================================================================
 // Environment Detection Helpers
@@ -443,14 +443,16 @@ async fn test_read_through_visibility() -> Result<()> {
 ///
 /// # Requirements
 ///
-/// Requires OverlayFS support (fuse-overlayfs or root with kernel overlayfs).
+/// Requires fuse-overlayfs installed.
 #[tokio::test]
-#[ignore = "Requires OverlayFS support - run with --ignored"]
 async fn test_overlay_mode_cow() -> Result<()> {
     init_tracing();
 
+    // Fail fast if fuse-overlayfs is not available
     if !is_overlayfs_available() {
-        skip!("OverlayFS not available on this system");
+        panic!(
+            "OverlayFS not available. Install fuse-overlayfs or run as root with kernel overlayfs support."
+        );
     }
 
     let temp_dir = TempDir::new()?;
@@ -529,15 +531,13 @@ async fn test_overlay_mode_cow() -> Result<()> {
             info!("OverlayFS COW test passed");
         }
         Ok(output) => {
-            warn!(
-                "fuse-overlayfs failed: {}",
+            panic!(
+                "fuse-overlayfs mount failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            skip!("Could not mount OverlayFS");
         }
         Err(e) => {
-            warn!("fuse-overlayfs not available: {}", e);
-            skip!("fuse-overlayfs not installed");
+            panic!("fuse-overlayfs execution failed: {}", e);
         }
     }
 
@@ -555,9 +555,8 @@ async fn test_overlay_mode_cow() -> Result<()> {
 ///
 /// # Requirements
 ///
-/// Requires git to be installed.
+/// Requires git to be installed (always true in our environment).
 #[tokio::test]
-#[ignore = "Requires git worktree support - run with --ignored"]
 async fn test_git_worktree_isolation() -> Result<()> {
     init_tracing();
 
@@ -724,94 +723,19 @@ async fn test_cleanup_after_error() -> Result<()> {
 }
 
 // =============================================================================
-// Properties NOT Available via REST API
+// Sandbox Property Tests (delegated to sandboxed_matrix_sandbox_properties.rs)
 // =============================================================================
-
-/// Test network isolation (sandbox prevents network access).
-///
-/// # NOT TESTABLE VIA REST API
-///
-/// Network isolation requires sandbox command-line flags (`--network=none`)
-/// that are not exposed through the REST API. This test documents the
-/// property and provides guidance for manual testing.
-///
-/// # Manual Test Procedure
-///
-/// ```sh
-/// # Start sandbox with network isolation
-/// ah agent sandbox --network=none -- curl https://example.com
-/// # Should fail with network unreachable error
-/// ```
-#[tokio::test]
-#[ignore = "Network isolation requires sandbox CLI flags not available via REST API"]
-async fn test_network_isolation() -> Result<()> {
-    init_tracing();
-
-    info!("Network isolation is a sandbox property that requires --network=none flag");
-    info!("This cannot be tested via REST API - requires direct sandbox CLI usage");
-    info!("");
-    info!("Manual test: ah agent sandbox --network=none -- curl https://example.com");
-    info!("Expected: Network request should fail with 'Network is unreachable' or similar");
-
-    skip!("Network isolation requires sandbox CLI flags not available via REST API");
-}
-
-/// Test process isolation (sandbox uses PID namespace).
-///
-/// # NOT TESTABLE VIA REST API
-///
-/// Process isolation using PID namespaces is a Linux-specific sandbox feature
-/// that requires privileges and is not configurable via REST API.
-///
-/// # Manual Test Procedure
-///
-/// ```sh
-/// # Inside sandbox, PID 1 should be the sandbox init
-/// ah agent sandbox -- ps aux
-/// # Should show isolated process tree, not host processes
-/// ```
-#[tokio::test]
-#[ignore = "Process isolation requires PID namespace not configurable via REST API"]
-async fn test_process_isolation() -> Result<()> {
-    init_tracing();
-
-    info!("Process isolation uses Linux PID namespaces");
-    info!("This is not configurable via REST API");
-    info!("");
-    info!("Manual test: ah agent sandbox -- ps aux");
-    info!("Expected: Process list should show isolated tree, not host processes");
-
-    skip!("Process isolation requires PID namespace not configurable via REST API");
-}
-
-/// Test secrets protection (sensitive paths mounted as tmpfs).
-///
-/// # NOT TESTABLE VIA REST API
-///
-/// Secrets protection involves mounting sensitive paths (like ~/.aws, ~/.ssh)
-/// as empty tmpfs mounts to prevent the agent from accessing credentials.
-/// This is a sandbox configuration not exposed via REST API.
-///
-/// # Manual Test Procedure
-///
-/// ```sh
-/// # Secrets should not be accessible inside sandbox
-/// ah agent sandbox -- cat ~/.aws/credentials
-/// # Should fail or show empty/non-existent file
-/// ```
-#[tokio::test]
-#[ignore = "Secrets protection requires tmpfs mounts not configurable via REST API"]
-async fn test_secrets_protection() -> Result<()> {
-    init_tracing();
-
-    info!("Secrets protection mounts sensitive paths as empty tmpfs");
-    info!("This is not configurable via REST API");
-    info!("");
-    info!("Manual test: ah agent sandbox -- cat ~/.aws/credentials");
-    info!("Expected: File should not exist or be empty inside sandbox");
-
-    skip!("Secrets protection requires tmpfs mounts not configurable via REST API");
-}
+//
+// Network isolation, process isolation, and secrets protection are tested
+// in `sandboxed_matrix_sandbox_properties.rs` using scenario-driven verification.
+//
+// The SandboxConfig in REST API DOES support these features:
+// - `allow_network: bool` - controls network access (default: false = isolated)
+// - `blacklist_paths: Vec<String>` - controls hidden paths (secrets)
+// - Process isolation via PID namespaces is always enabled when sandbox is active
+//
+// See: sandboxed_matrix_sandbox_properties.rs for comprehensive tests
+// See: crates/ah-config-types/src/sandbox.rs for SandboxConfig options
 
 // =============================================================================
 // Mode Detection Test
@@ -910,16 +834,17 @@ async fn test_detect_available_sandbox_modes() {
 ///
 /// # Requirements
 ///
-/// - ZFS pool configured and accessible
-/// - ZFS commands available
-/// - Set AH_TEST_ZFS_POOL environment variable
+/// - ZFS pool configured via `just create-test-filesystems`
+/// - ah-fs-snapshots-daemon running via `just start-ah-fs-snapshots-daemon`
 #[tokio::test]
-#[ignore = "Requires ZFS - run with --ignored"]
 async fn test_zfs_snapshot_isolation() -> Result<()> {
     init_tracing();
 
     if !is_zfs_available() {
-        skip!("ZFS not available on this system");
+        panic!(
+            "FAIL: ZFS not available. Run `just create-test-filesystems` and \
+             `just start-ah-fs-snapshots-daemon` to set up the test environment."
+        );
     }
 
     let pool = zfs_test_pool();
@@ -929,7 +854,10 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
     let pool_check = Command::new("zfs").args(["list", "-H", &pool]).output()?;
 
     if !pool_check.status.success() {
-        skip!(&format!("ZFS test pool '{}' not found", pool));
+        panic!(
+            "FAIL: ZFS test pool '{}' not found. Run `just create-test-filesystems`.",
+            pool
+        );
     }
 
     // Create test dataset
@@ -1027,11 +955,9 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
 ///
 /// # Requirements
 ///
-/// - Btrfs filesystem available
-/// - btrfs command available
-/// - Set AH_TEST_BTRFS_PATH environment variable to a path on Btrfs
+/// - Btrfs filesystem configured via `just create-test-filesystems`
+/// - ah-fs-snapshots-daemon running via `just start-ah-fs-snapshots-daemon`
 #[tokio::test]
-#[ignore = "Requires Btrfs - run with --ignored"]
 async fn test_btrfs_snapshot_isolation() -> Result<()> {
     init_tracing();
 
@@ -1042,24 +968,38 @@ async fn test_btrfs_snapshot_isolation() -> Result<()> {
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
-        skip!("btrfs command not available");
+        panic!("FAIL: btrfs command not available. Ensure btrfs-progs is installed.");
     }
 
-    // Check if there's a Btrfs path available for testing
-    let test_path = std::env::var("AH_TEST_BTRFS_PATH").ok();
+    // Use the standard Btrfs test path from create-test-filesystems
+    // Default: ~/.cache/agent-harbor/btrfs_mount/test_subvol
+    let test_path = std::env::var("AH_TEST_BTRFS_PATH").ok().or_else(|| {
+        let home = std::env::var("HOME").ok()?;
+        Some(format!(
+            "{}/.cache/agent-harbor/btrfs_mount/test_subvol",
+            home
+        ))
+    });
 
     let btrfs_base = match test_path {
         Some(path) => PathBuf::from(path),
         None => {
-            skip!("No Btrfs test path configured (set AH_TEST_BTRFS_PATH)");
+            panic!("FAIL: No Btrfs test path available. Run `just create-test-filesystems`.");
         }
     };
 
+    if !btrfs_base.exists() {
+        panic!(
+            "FAIL: Btrfs test path {:?} does not exist. Run `just create-test-filesystems`.",
+            btrfs_base
+        );
+    }
+
     if !is_btrfs_path(&btrfs_base) {
-        skip!(&format!(
-            "{} is not on a Btrfs filesystem",
+        panic!(
+            "FAIL: {} is not on a Btrfs filesystem. Run `just create-test-filesystems`.",
             btrfs_base.display()
-        ));
+        );
     }
 
     info!("Using Btrfs path: {:?}", btrfs_base);

@@ -5,9 +5,8 @@
 //!
 //! This module tests all workspace isolation modes via REST API:
 //! - Git worktree mode
-//! - OverlayFS mode (where available)
-//! - ZFS/Btrfs snapshot modes (where available)
-//! - Sandbox modes (firejail, bubblewrap)
+//! - OverlayFS mode (via AgentFS daemon)
+//! - ZFS/Btrfs snapshot modes
 //! - Devcontainer mode
 //!
 //! # Test Philosophy
@@ -25,16 +24,14 @@
 //!
 //! # Test Matrix
 //!
-//! | Mode          | Requirements                    | Skip Reason                        |
+//! | Mode          | Requirements                    | Setup Command                       |
 //! |---------------|--------------------------------|-------------------------------------|
 //! | InPlace       | None                            | -                                   |
-//! | GitWorktree   | Git repository                  | "Not a git repo"                    |
-//! | OverlayFS     | Linux, root/fuse-overlayfs     | "OverlayFS not available"           |
-//! | ZFS           | ZFS pool mounted                | "ZFS not available"                 |
-//! | Btrfs         | Btrfs filesystem                | "Btrfs not available"               |
-//! | Firejail      | firejail binary in PATH         | "firejail not installed"            |
-//! | Bubblewrap    | bwrap binary in PATH            | "bubblewrap not installed"          |
-//! | Devcontainer  | Docker/Podman available         | "Container runtime not available"   |
+//! | GitWorktree   | Git repository                  | git init                            |
+//! | OverlayFS     | AgentFS daemon                  | just start-ah-fs-snapshots-daemon   |
+//! | ZFS           | ZFS test pool                   | just create-test-filesystems        |
+//! | Btrfs         | Btrfs test filesystem           | just create-test-filesystems        |
+//! | Devcontainer  | Docker/Podman available         | Install container runtime           |
 //!
 //! # Running These Tests
 //!
@@ -48,9 +45,12 @@
 //!
 //! # Environment Variables
 //!
-//! - `AH_TEST_WORKSPACE_MODES`: Set to "1" to enable all workspace mode tests
 //! - `AH_TEST_ZFS_POOL`: ZFS pool name to use for testing (default: "AH_test_zfs")
-//! - `AH_TEST_BTRFS_PATH`: Path to Btrfs filesystem for testing
+//! - `AH_TEST_FILESYSTEM_ROOT`: Override default test filesystem root
+//!
+//! # Setup
+//!
+//! Run `just create-test-filesystems` to create ZFS and Btrfs test filesystems.
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use anyhow::{Context, Result};
@@ -185,34 +185,6 @@ fn zfs_test_pool() -> String {
     std::env::var("AH_TEST_ZFS_POOL").unwrap_or_else(|_| "AH_test_zfs".to_string())
 }
 
-/// Check if Btrfs is available for the given path.
-fn is_btrfs_path(path: &Path) -> bool {
-    // Use btrfs filesystem show to check if path is on Btrfs
-    Command::new("btrfs")
-        .args(["filesystem", "show", &path.to_string_lossy()])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Check if firejail is available.
-fn is_firejail_available() -> bool {
-    Command::new("which")
-        .arg("firejail")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-/// Check if bubblewrap (bwrap) is available.
-fn is_bubblewrap_available() -> bool {
-    Command::new("which")
-        .arg("bwrap")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
 /// Check if a container runtime (Docker or Podman) is available.
 fn is_container_runtime_available() -> bool {
     // Check for Docker
@@ -327,8 +299,8 @@ async fn test_workspace_in_place() -> Result<()> {
 ///
 /// # Requirements
 /// - Working directory must be a git repository
+/// - git command must be available (always true in our environment)
 #[tokio::test]
-#[ignore = "Requires git worktree support - run with --ignored"]
 async fn test_workspace_git_worktree() -> Result<()> {
     init_tracing();
 
@@ -375,7 +347,6 @@ async fn test_workspace_git_worktree() -> Result<()> {
 
 /// Test git worktree isolation - changes in worktree don't affect source.
 #[tokio::test]
-#[ignore = "Requires git worktree support - run with --ignored"]
 async fn test_workspace_git_worktree_isolation() -> Result<()> {
     init_tracing();
 
@@ -465,15 +436,20 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 /// This mode uses OverlayFS to provide copy-on-write isolation. All writes
 /// go to an upper directory while reads fall through to the lower (source).
 ///
+/// Note: Agent Harbor uses AgentFS for overlay functionality. This test
+/// validates fuse-overlayfs directly as a low-level verification.
+///
 /// # Requirements
-/// - Linux with overlayfs module or fuse-overlayfs
+/// - Linux with fuse-overlayfs installed
 #[tokio::test]
-#[ignore = "Requires OverlayFS support - run with --ignored"]
 async fn test_workspace_overlay() -> Result<()> {
     init_tracing();
 
+    // Fail fast if fuse-overlayfs is not available
     if !is_overlayfs_available() {
-        skip!("OverlayFS not available on this system");
+        panic!(
+            "OverlayFS not available. Install fuse-overlayfs or run as root with kernel overlayfs support."
+        );
     }
 
     let temp_dir = TempDir::new()?;
@@ -539,15 +515,13 @@ async fn test_workspace_overlay() -> Result<()> {
             info!("OverlayFS workspace test passed");
         }
         Ok(output) => {
-            warn!(
-                "fuse-overlayfs failed: {}",
+            panic!(
+                "fuse-overlayfs mount failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            info!("SKIP: Could not mount OverlayFS");
         }
         Err(e) => {
-            warn!("fuse-overlayfs not available: {}", e);
-            info!("SKIP: fuse-overlayfs not installed");
+            panic!("fuse-overlayfs execution failed: {}", e);
         }
     }
 
@@ -564,25 +538,27 @@ async fn test_workspace_overlay() -> Result<()> {
 /// ZFS provides true copy-on-write with excellent performance.
 ///
 /// # Requirements
-/// - ZFS pool configured and accessible
+/// - ZFS pool configured via `just create-test-filesystems`
 /// - ZFS commands available
 #[tokio::test]
-#[ignore = "Requires ZFS - run with --ignored"]
 async fn test_workspace_zfs_snapshot() -> Result<()> {
     init_tracing();
 
-    if !is_zfs_available() {
-        skip!("ZFS not available on this system");
-    }
+    // Use shared test filesystem infrastructure - fail fast if not available
+    let zfs_mount = ah_cli::test_config::get_zfs_test_mount_point()
+        .expect("ZFS test filesystem not available. Run 'just create-test-filesystems' to set up test infrastructure");
 
     let pool = zfs_test_pool();
-    info!("Using ZFS pool: {}", pool);
+    info!("Using ZFS pool: {} (mount: {:?})", pool, zfs_mount);
 
-    // Check if test pool exists
+    // Verify test pool exists (fail-fast, not skip)
     let pool_check = Command::new("zfs").args(["list", "-H", &pool]).output()?;
 
     if !pool_check.status.success() {
-        skip!(&format!("ZFS test pool '{}' not found", pool));
+        panic!(
+            "ZFS test pool '{}' not found. Run 'just create-test-filesystems' to create it",
+            pool
+        );
     }
 
     // Create test dataset
@@ -596,10 +572,10 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     let create_result = Command::new("zfs").args(["create", &dataset]).output()?;
 
     if !create_result.status.success() {
-        skip!(&format!(
+        panic!(
             "Could not create test dataset: {}",
             String::from_utf8_lossy(&create_result.stderr)
-        ));
+        );
     }
 
     // Get mount point
@@ -671,40 +647,15 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
 /// This mode uses Btrfs subvolumes and snapshots for workspace isolation.
 ///
 /// # Requirements
-/// - Btrfs filesystem
+/// - Btrfs filesystem configured via `just create-test-filesystems`
 /// - btrfs command available
 #[tokio::test]
-#[ignore = "Requires Btrfs - run with --ignored"]
 async fn test_workspace_btrfs_snapshot() -> Result<()> {
     init_tracing();
 
-    // Check for btrfs command
-    if !Command::new("which")
-        .arg("btrfs")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        skip!("btrfs command not available");
-    }
-
-    // Check if there's a Btrfs path available for testing
-    let test_path = std::env::var("AH_TEST_BTRFS_PATH").ok();
-
-    let btrfs_base = match test_path {
-        Some(path) => PathBuf::from(path),
-        None => {
-            // Try to find a Btrfs mount
-            skip!("No Btrfs test path configured (set AH_TEST_BTRFS_PATH)");
-        }
-    };
-
-    if !is_btrfs_path(&btrfs_base) {
-        skip!(&format!(
-            "{} is not on a Btrfs filesystem",
-            btrfs_base.display()
-        ));
-    }
+    // Use shared test filesystem infrastructure - fail fast if not available
+    let btrfs_base = ah_cli::test_config::get_btrfs_test_mount_point()
+        .expect("Btrfs test filesystem not available. Run 'just create-test-filesystems' to set up test infrastructure");
 
     info!("Using Btrfs path: {:?}", btrfs_base);
 
@@ -723,10 +674,10 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
         .output()?;
 
     if !create_result.status.success() {
-        skip!(&format!(
+        panic!(
             "Could not create Btrfs subvolume: {}",
             String::from_utf8_lossy(&create_result.stderr)
-        ));
+        );
     }
 
     // Create content in subvolume
@@ -773,156 +724,6 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
         .output();
 
     info!("Btrfs workspace test passed");
-    Ok(())
-}
-
-// =============================================================================
-// Sandbox Mode Tests (Firejail, Bubblewrap)
-// =============================================================================
-
-/// Test firejail sandbox mode.
-///
-/// This mode runs the agent inside a firejail sandbox for filesystem isolation.
-///
-/// # Requirements
-/// - firejail binary in PATH
-#[tokio::test]
-#[ignore = "Requires firejail - run with --ignored"]
-async fn test_workspace_sandbox_firejail() -> Result<()> {
-    init_tracing();
-
-    if !is_firejail_available() {
-        skip!("firejail not installed");
-    }
-
-    let temp_dir = TempDir::new()?;
-    info!("Test workspace: {:?}", temp_dir.path());
-
-    // Create source files
-    let source_file = temp_dir.path().join("source.txt");
-    std::fs::write(&source_file, "Source content")?;
-
-    // Create a simple test script
-    let test_script = temp_dir.path().join("test.sh");
-    std::fs::write(
-        &test_script,
-        r#"#!/bin/bash
-echo "Inside firejail sandbox"
-cat source.txt
-echo "Modified" > modified.txt
-"#,
-    )?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&test_script, std::fs::Permissions::from_mode(0o755))?;
-    }
-
-    // Run script inside firejail with filesystem isolation
-    let result = Command::new("firejail")
-        .args([
-            "--noprofile",
-            "--private", // Private home directory
-            &format!("--whitelist={}", temp_dir.path().display()), // Allow test dir
-            "--",
-            "/bin/bash",
-            &test_script.to_string_lossy(),
-        ])
-        .current_dir(temp_dir.path())
-        .output();
-
-    match result {
-        Ok(output) => {
-            info!(
-                "Firejail output: {}",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            if !output.status.success() {
-                warn!(
-                    "Firejail stderr: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-
-            // Note: Full isolation verification would require running an actual
-            // agent inside the sandbox and checking file access patterns
-        }
-        Err(e) => {
-            warn!("Firejail execution failed: {}", e);
-        }
-    }
-
-    info!("Firejail sandbox test completed");
-    Ok(())
-}
-
-/// Test bubblewrap sandbox mode.
-///
-/// This mode runs the agent inside a bubblewrap sandbox for filesystem isolation.
-///
-/// # Requirements
-/// - bwrap binary in PATH
-#[tokio::test]
-#[ignore = "Requires bubblewrap - run with --ignored"]
-async fn test_workspace_sandbox_bubblewrap() -> Result<()> {
-    init_tracing();
-
-    if !is_bubblewrap_available() {
-        skip!("bubblewrap (bwrap) not installed");
-    }
-
-    let temp_dir = TempDir::new()?;
-    info!("Test workspace: {:?}", temp_dir.path());
-
-    // Create source files
-    let source_file = temp_dir.path().join("source.txt");
-    std::fs::write(&source_file, "Source content")?;
-
-    // Run a simple command inside bubblewrap
-    let result = Command::new("bwrap")
-        .args([
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind",
-            "/lib",
-            "/lib",
-            "--ro-bind",
-            "/lib64",
-            "/lib64",
-            "--bind",
-            &temp_dir.path().to_string_lossy(),
-            "/workspace",
-            "--chdir",
-            "/workspace",
-            "--unshare-all",
-            "--die-with-parent",
-            "/bin/cat",
-            "source.txt",
-        ])
-        .output();
-
-    match result {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            info!("Bubblewrap output: {}", stdout);
-
-            if output.status.success() {
-                assert!(stdout.contains("Source content"), "Should read source file");
-            } else {
-                warn!(
-                    "Bubblewrap stderr: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-        }
-        Err(e) => {
-            warn!("Bubblewrap execution failed: {}", e);
-        }
-    }
-
-    info!("Bubblewrap sandbox test completed");
     Ok(())
 }
 
@@ -1095,19 +896,8 @@ async fn test_detect_available_modes() {
         info!("[UNAVAILABLE] Btrfs mode - btrfs command not found");
     }
 
-    // Firejail
-    if is_firejail_available() {
-        info!("[AVAILABLE] Firejail sandbox mode");
-    } else {
-        info!("[UNAVAILABLE] Firejail sandbox mode - firejail not installed");
-    }
-
-    // Bubblewrap
-    if is_bubblewrap_available() {
-        info!("[AVAILABLE] Bubblewrap sandbox mode");
-    } else {
-        info!("[UNAVAILABLE] Bubblewrap sandbox mode - bwrap not installed");
-    }
+    // Note: Firejail and Bubblewrap sandbox modes are not used.
+    // Agent Harbor uses its own custom sandbox (sandbox-core) based on Linux namespaces.
 
     // Container runtime
     if is_container_runtime_available() {
