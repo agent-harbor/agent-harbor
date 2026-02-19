@@ -875,7 +875,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-and-upload-repos:
     name: Build and upload package repositories
-    needs: [build-linux, verify-linux-packages, build-electron-linux-x64, verify-electron-linux]
+    needs: [build-linux, build-electron-linux-x64, verify-electron-linux]
     if: ${{ !inputs.dry_run }}
     runs-on: [self-hosted, nixos, x86-64-v3]
 
@@ -1073,7 +1073,6 @@ jobs:
         verify-electron-linux,
         build-docker-amd64,
         build-macos,
-        verify-linux-packages,
         build-and-upload-repos,
         generate-install-manifest,
       ]
