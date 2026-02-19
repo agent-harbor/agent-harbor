@@ -118,7 +118,7 @@ Active when the cursor is inside the text description area.
     - `@` — fuzzy search of workspace files (repository file index with trigram scoring and basename bonus)
     - `/` or `~` — filesystem path completion (directory-level suggestions for the current path level)
     - `` ` `` — shell command completion
-    - Regular typing (2+ characters) — workspace terms from `WorkspaceTermsEnumerator` (repository token index, can be disabled via `workspace_terms_menu = false`)
+    - Regular typing (1+ characters) — workspace terms from `WorkspaceTermsEnumerator` (repository token index, can be disabled via `workspace_terms_menu = false`)
   - Visuals: Ghost text for inline suggestions, popup menu for multiple choices.
   - Actions: `keys:indent-or-complete` accepts suggestion.
 

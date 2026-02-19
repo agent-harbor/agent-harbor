@@ -128,7 +128,7 @@ notes and live QA sessions. Cross-references test scenarios in
 
 | Suite                                                  | Status                                 | Notes                                                   |
 | ------------------------------------------------------ | -------------------------------------- | ------------------------------------------------------- |
-| Master scenario list (TUI-Dashboard-Test-Scenarios.md) | 149+ scenarios (DS-001 through DS-242) | See Phase 6 update, section AF added 2026-02-19         |
+| Master scenario list (TUI-Dashboard-Test-Scenarios.md) | 149+ scenarios (DS-001 through DS-248) | See Phase 6 update, section AF added 2026-02-19         |
 | Proptest ViewModel fuzzing                             | EXISTS                                 | `fuzz_viewmodel_tests.rs`                               |
 | Rendered soak tests                                    | EXISTS                                 | `rendered_soak_tests.rs`                                |
 | Hit-zone tests                                         | EXISTS                                 | `dashboard_hit_zones_tests.rs`                          |
