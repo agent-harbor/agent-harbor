@@ -1238,6 +1238,9 @@ jobs:
 
       - name: Store package size benchmark
         uses: benchmark-action/github-action-benchmark@v1
+        env:
+          # Allow committing to gh-pages branch which doesn't have pre-commit config
+          PREK_ALLOW_NO_CONFIG: '1'
         with:
           name: 'Package Sizes'
           tool: customSmallerIsBetter
