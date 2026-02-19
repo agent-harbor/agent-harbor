@@ -1089,7 +1089,8 @@ fn ds212_arena_card_sword_prefix() {
 // C) Defaults, Models — additional tests
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// DS-023: Default draft has a valid model display name.
+/// DS-023: Fresh user draft starts with no pre-selected agent.
+/// The user must open the agent picker to choose a model before launching.
 #[test]
 fn ds023_default_draft_has_valid_model() {
     let mut harness = harness(120, 32);
@@ -1098,13 +1099,8 @@ fn ds023_default_draft_has_valid_model() {
     assert!(!harness.vm.draft_cards.is_empty(), "No draft cards");
     let draft = &harness.vm.draft_cards[0];
     assert!(
-        !draft.selected_agents.is_empty(),
-        "Draft should have at least one selected agent"
-    );
-    let agent = &draft.selected_agents[0];
-    assert!(
-        agent.display_name.as_ref().is_some_and(|n| !n.is_empty()),
-        "Draft agent should have a non-empty display name"
+        draft.selected_agents.is_empty(),
+        "Fresh-user draft should start with no pre-selected agent"
     );
 }
 

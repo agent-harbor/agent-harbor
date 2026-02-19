@@ -10,6 +10,9 @@ use std::io::Write;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_tui::settings::Settings;
 
+/// When `settings.default_agents` is `None` (fresh user, no config file), the
+/// draft card must start with an empty agent selection so the user is forced to
+/// pick a model explicitly via the agent picker.
 #[test]
 fn test_dashboard_default_draft_is_single_codex() {
     let (mut log, log_path) = common::create_test_log("dashboard_default_draft_single_codex");
@@ -32,30 +35,9 @@ fn test_dashboard_default_draft_is_single_codex() {
         "expected arena mode disabled by default (log: {})",
         log_hint
     );
-    assert_eq!(
-        draft.selected_agents.len(),
-        1,
-        "expected one agent selected by default (log: {})",
-        log_hint
-    );
-
-    let primary = &draft.selected_agents[0];
-
-    assert_eq!(
-        primary.agent.software,
-        AgentSoftware::Codex,
-        "expected Codex as primary (log: {})",
-        log_hint
-    );
-    assert_eq!(
-        primary.model, "gpt-5.2-codex",
-        "expected GPT-5.2 Codex model id (log: {})",
-        log_hint
-    );
-
     assert!(
-        !primary.model.contains('/'),
-        "expected Codex default model id to avoid effort suffixes (log: {})",
+        draft.selected_agents.is_empty(),
+        "expected no pre-selected agent for a fresh user (log: {})",
         log_hint
     );
 }

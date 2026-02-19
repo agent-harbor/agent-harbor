@@ -1743,8 +1743,10 @@ impl ViewModel {
                 return false; // Validation failed
             }
             if card.selected_agents.is_empty() {
-                self.status_bar.error_message =
-                    Some("At least one AI model must be selected".to_string());
+                self.status_bar.error_message = Some(
+                    "No agent selected \u{2014} click \u{1F916} AGENTS to choose a model"
+                        .to_string(),
+                );
                 return false; // Validation failed
             }
 
@@ -4506,21 +4508,11 @@ impl ViewModel {
         let initial_global_focus = DashboardFocusState::DraftTask(0); // Focus on the single draft task
         let initial_card_focus = CardFocusElement::TaskDescription; // Initially focus the text area within the card
 
-        // Create initial draft card
+        // Create initial draft card.
+        // When no default agents are configured (fresh user), start with an empty
+        // selection so the user must explicitly pick a model before launching.
         let default_agents = Self::sanitize_default_agents_for_draft(
-            settings.default_agents.clone().unwrap_or_else(|| {
-                vec![AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.2-codex".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: Some("GPT-5.2 Codex".to_string()),
-                    acp_stdio_launch_command: None,
-                }]
-            }),
+            settings.default_agents.clone().unwrap_or_default(),
         );
         let draft_cards = vec![Self::create_draft_task_internal(
             Arc::clone(&workspace_files),
@@ -8766,6 +8758,14 @@ impl ViewModel {
                     );
                     for card in &mut self.draft_cards {
                         crate::view_model::arena::refresh_arena_state(card, &self.available_models);
+                    }
+
+                    // Notify the user when no agents were discovered at all.
+                    if self.available_models.is_empty() {
+                        self.status_bar.error_message = Some(
+                            "No agents found \u{2014} install Claude, Codex, or another supported agent"
+                                .to_string(),
+                        );
                     }
 
                     // Refresh modal if we are currently selecting models, to show the newly discovered ones
