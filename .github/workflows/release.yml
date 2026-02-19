@@ -978,6 +978,14 @@ jobs:
           # Build the YUM repository
           nix develop -c just build-yum-repo dist/packages dist/yum-repo
 
+      # Alpine and Arch repos are built without signing for now (GPG signing
+      # for these formats uses different mechanisms than APT/YUM).
+      - name: Build Alpine APK repository
+        run: nix develop -c just build-alpine-repo-unsigned dist/packages dist/apk-repo
+
+      - name: Build Arch Linux repository
+        run: nix develop -c just build-arch-repo-unsigned dist/packages dist/arch-repo
+
       - name: Verify APT repository installation
         run: ./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo
 
@@ -1003,6 +1011,17 @@ jobs:
           test -f dist/yum-repo/repodata/repomd.xml
           test -f dist/yum-repo/gpg-key.asc
           echo "YUM repository structure verified"
+
+      # Generate index.html landing pages for each repository domain.
+      # These provide setup instructions when users visit the repo URL in a browser.
+      - name: Generate repository index pages
+        run: |
+          ./scripts/generate-repo-index.sh \
+            --apt-repo dist/apt-repo \
+            --yum-repo dist/yum-repo \
+            --apk-repo dist/apk-repo \
+            --arch-repo dist/arch-repo \
+            --version "${GITHUB_REF_NAME#v}"
 
       - name: Upload repositories to Cloudflare R2
         env:
