@@ -1896,13 +1896,16 @@ mod fuse {
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
     // IOCTL command for AgentFS control operations.
-    // On glibc, ioctl request is c_ulong (u64 on x86_64).
-    // On musl, ioctl request is c_int (i32).
-    // We use libc::Ioctl to ensure cross-libc compatibility.
+    // On Linux glibc, ioctl request is c_ulong (u64 on x86_64).
+    // On Linux musl, ioctl request is c_int (i32).
+    // We use libc::Ioctl on Linux to ensure cross-libc compatibility.
     // The double cast (u32 -> i32 -> Ioctl) handles the value being > i32::MAX
     // by reinterpreting the bit pattern, which is correct for ioctl commands.
-    #[cfg(unix)]
+    // On macOS, libc::ioctl takes c_ulong directly (no Ioctl type alias).
+    #[cfg(target_os = "linux")]
     const AGENTFS_IOCTL_CMD: libc::Ioctl = 0xD000_4146u32 as i32 as libc::Ioctl;
+    #[cfg(target_os = "macos")]
+    const AGENTFS_IOCTL_CMD: libc::c_ulong = 0xD000_4146 as libc::c_ulong;
     #[cfg(target_os = "windows")]
     // WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
     // Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
