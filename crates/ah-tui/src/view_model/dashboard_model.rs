@@ -2355,6 +2355,33 @@ impl ViewModel {
         agents
     }
 
+    /// Select the best available agent from the catalog based on priority:
+    /// Claude > Codex > OpenCode > anything else.
+    ///
+    /// Returns the first (latest/highest-priority) model entry for the
+    /// highest-priority agent software that is present in the catalog.
+    /// Returns `None` when `available_models` is empty.
+    #[allow(dead_code)] // Mirrors agents_selector_model; tested there.
+    fn select_best_available_agent(available_models: &[AgentChoice]) -> Option<AgentChoice> {
+        use ah_domain_types::agent::AgentSoftware;
+
+        // Priority order for auto-selection when no default agents are configured.
+        const PRIORITY: &[AgentSoftware] = &[
+            AgentSoftware::Claude,
+            AgentSoftware::Codex,
+            AgentSoftware::Opencode,
+        ];
+
+        for &software in PRIORITY {
+            if let Some(agent) = available_models.iter().find(|a| a.agent.software == software) {
+                return Some(agent.clone());
+            }
+        }
+
+        // Fall back to the first available agent regardless of type.
+        available_models.first().cloned()
+    }
+
     /// Create a new ViewModel with service dependencies and start background loading
     /// Create a new ViewModel without background loading (for tests)
     #[allow(clippy::too_many_arguments)]
@@ -2586,8 +2613,12 @@ impl ViewModel {
             Arc::clone(&workspace_workflows),
             Arc::clone(&workspace_terms),
             String::new(), // empty description
-            current_repository.unwrap_or_else(|| "blocksense/agent-harbor".to_string()),
-            "main".to_string(),
+            current_repository.clone().unwrap_or_default(),
+            if current_repository.is_some() {
+                "main".to_string()
+            } else {
+                String::new() // No repo → no branch; show "BRANCHES" placeholder
+            },
             default_agents,
             initial_card_focus,
             Some(Arc::clone(&repositories_enumerator)),
@@ -5274,6 +5305,25 @@ impl ViewModel {
                 );
                 for card in &mut self.draft_cards {
                     crate::view_model::arena::refresh_arena_state(card, &self.available_models);
+                }
+
+                // Auto-select the best available agent for draft cards that have no
+                // agent selected yet, but only when the user has not configured
+                // explicit default agents (otherwise the user's empty choice is
+                // intentional or will be populated by settings).
+                if self.settings.default_agents.is_none() {
+                    if let Some(best) = Self::select_best_available_agent(&self.available_models) {
+                        for card in &mut self.draft_cards {
+                            if card.selected_agents.is_empty() {
+                                tracing::info!(
+                                    "Auto-selecting agent {:?} ({}) for draft card",
+                                    best.agent.software,
+                                    best.display_name.as_deref().unwrap_or(&best.model),
+                                );
+                                card.selected_agents = vec![best.clone()];
+                            }
+                        }
+                    }
                 }
 
                 // Refresh modal if we are currently selecting models, to show the newly discovered ones

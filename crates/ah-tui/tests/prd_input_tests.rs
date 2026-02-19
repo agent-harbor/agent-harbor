@@ -1661,6 +1661,7 @@ mod mouse {
         let mut vm = new_view_model();
         if let Some(card) = vm.draft_cards.first_mut() {
             card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+            card.branch = "main".to_string();
             card.description.insert_str("Launchable");
             // Fresh-user drafts start with no agent; select one so launch can proceed.
             card.selected_agents = vec![AgentChoice {
@@ -1714,6 +1715,7 @@ mod mouse {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
         if let Some(card) = vm.draft_cards.first_mut() {
             card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+            card.branch = "main".to_string();
             card.description.insert_str("Test task");
         }
 
@@ -1738,6 +1740,7 @@ mod mouse {
 
         if let Some(card) = vm.draft_cards.first_mut() {
             card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+            card.branch = "main".to_string();
             card.description.insert_str("Test task");
         }
 
@@ -1799,6 +1802,7 @@ mod mouse {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
         if let Some(card) = vm.draft_cards.first_mut() {
             card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+            card.branch = "main".to_string();
             card.description.insert_str("Background task");
             // Ensure the card has selected agents
             if card.selected_agents.is_empty() {
@@ -1858,6 +1862,7 @@ mod mouse {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
         if let Some(card) = vm.draft_cards.first_mut() {
             card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+            card.branch = "main".to_string();
             card.description.insert_str("Split view task");
             // Ensure the card has selected agents
             if card.selected_agents.is_empty() {
@@ -1914,6 +1919,7 @@ mod mouse {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
         if let Some(card) = vm.draft_cards.first_mut() {
             card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+            card.branch = "main".to_string();
             card.description.insert_str("Horizontal split focus task");
             // Ensure the card has selected agents
             if card.selected_agents.is_empty() {
@@ -1970,6 +1976,7 @@ mod mouse {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
         if let Some(card) = vm.draft_cards.first_mut() {
             card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+            card.branch = "main".to_string();
             card.description.insert_str("Vertical split task");
             // Ensure the card has selected agents
             if card.selected_agents.is_empty() {
@@ -2031,6 +2038,7 @@ mod mouse {
         let (mut vm, _mock_client) = new_view_model_with_mock_client();
         if let Some(card) = vm.draft_cards.first_mut() {
             card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
+            card.branch = "main".to_string();
             card.description.insert_str("Test task");
         }
 
