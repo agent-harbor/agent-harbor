@@ -698,12 +698,17 @@ jobs:
           # on self-hosted runners where ~/Library/Keychains may not be writable.
           KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
 
+          # Ensure the runner user's Library directories exist.
+          # On nix-darwin self-hosted runners the daemon user (e.g. UID 442) may
+          # not have ~/Library/Preferences or ~/Library/Keychains, causing
+          # security commands like default-keychain and list-keychains to fail.
+          mkdir -p ~/Library/Preferences ~/Library/Keychains
+
           # Remove any stale keychain from a previous run that may not have
           # cleaned up properly (e.g. if the runner was interrupted).
           /usr/bin/security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
 
           /usr/bin/security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          /usr/bin/security default-keychain -s "$KEYCHAIN_PATH"
           /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
           # Prevent the keychain from auto-locking during long builds
@@ -720,8 +725,10 @@ jobs:
               -S apple-tool:,apple:,codesign: \
               -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-          # Also add it to the search list so codesign can find the certificate
-          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" $(/usr/bin/security list-keychains -d user | tr -d '"')
+          # Add the keychain to the search list so codesign can find the
+          # certificate. Preserve existing keychains in the search list.
+          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" \
+              $(/usr/bin/security list-keychains -d user | tr -d '"')
 
           rm certificate.p12
 
