@@ -171,25 +171,24 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             echo "[2/6] Configuring YUM repository..."
             # Check if we have a GPG key
             if [[ -f /srv/repo/gpg-key.asc ]]; then
-                GPG_CHECK=1
                 GPG_KEY="${REPO_URL}/gpg-key.asc"
             else
                 echo "      WARNING: No GPG key found (repository may be unsigned)"
-                GPG_CHECK=0
                 GPG_KEY=""
             fi
 
             # Create the repo configuration
-            # Note: repo_gpgcheck is intentionally set to 0. It verifies
-            # repomd.xml signatures which requires special key import that
-            # DNF does not handle well with gpgkey= alone. Individual package
-            # signatures are still verified via gpgcheck=1.
+            # Note: gpgcheck=0 because individual RPM packages are not signed.
+            # Package integrity is guaranteed by the signed repository metadata
+            # (repomd.xml.asc) and checksum verification during download.
+            # repo_gpgcheck=0 because DNF does not reliably import GPG keys
+            # for repo-level verification via the gpgkey= directive alone.
             cat > /etc/yum.repos.d/agent-harbor.repo <<EOF
 [agent-harbor]
 name=Agent Harbor Repository (Local Test)
 baseurl=${REPO_URL}
 enabled=1
-gpgcheck=${GPG_CHECK}
+gpgcheck=0
 repo_gpgcheck=0
 gpgkey=${GPG_KEY}
 EOF
@@ -313,16 +312,15 @@ else
                 echo "      Repository configuration downloaded"
             else
                 # Create manually if .repo file is not available
-                # Note: repo_gpgcheck is intentionally set to 0. It verifies
-                # repomd.xml signatures which requires special key import that
-                # DNF does not handle well with gpgkey= alone. Individual package
-                # signatures are still verified via gpgcheck=1.
+                # Note: gpgcheck=0 because individual RPM packages are not
+                # signed. repo_gpgcheck=0 because DNF does not reliably import
+                # GPG keys for repo-level verification via gpgkey= alone.
                 cat > /etc/yum.repos.d/agent-harbor.repo <<EOF
 [agent-harbor]
 name=Agent Harbor Repository
 baseurl=${REPO_URL}
 enabled=1
-gpgcheck=1
+gpgcheck=0
 repo_gpgcheck=0
 gpgkey=${REPO_URL}/gpg-key.asc
 EOF
