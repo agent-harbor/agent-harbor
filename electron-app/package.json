@@ -4,7 +4,7 @@
   "description": "Agent Harbor GUI - Cross-platform desktop application for agent workflow management",
   "main": "dist-electron/index.js",
   "author": "Agent Harbor Team",
-  "homepage": "https://github.com/blocksense-network/agent-harbor",
+  "homepage": "https://agent-harbor.com",
   "license": "MIT",
   "private": true,
   "type": "module",
