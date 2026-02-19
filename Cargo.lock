@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "agent-activity-integration"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-agents",
  "ah-command-trace-e2e-tests",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "agent-browser-profiles"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "regex",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-client",
  "agentfs-concurrency-stress-tests",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-backstore-macos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "criterion",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-daemon",
  "agentfs-proto",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-concurrency-stress-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs",
  "agentfs-client",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-control-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-proto",
  "anyhow",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-proto",
  "anyhow",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-backstore-macos",
  "agentfs-client",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-daemon-backstore-integration"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "agentfs-daemon",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-e2e-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs",
  "agentfs-core",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "agentfs-proto",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-fskit-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "agentfs-ffi",
@@ -360,7 +360,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-fskit-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "agentfs-ffi",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-fskit-sys"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "libc",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-fskit-unified"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-ffi",
  "agentfs-fskit-bridge",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-fuse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "agentfs-fuse-host",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-fuse-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "agentfs-proto",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-fuse-stress"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-interpose-shim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-client",
  "agentfs-core",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-test-helper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "agentfs-winfsp-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "agentfs-proto",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "ah-access-pointd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "ah-acp-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "ah-core",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "ah-admin-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-domain-types",
  "ah-local-db",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "ah-agents"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "ah-acp-bridge",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "ah-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-browser-profiles",
  "agent-client-protocol",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "ah-client-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-rest-api-contract",
  "async-trait",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-command-trace-proto",
  "ah-ipc",
@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-e2e-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-agents",
  "ah-command-trace-proto",
@@ -769,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-command-trace-proto",
  "ah-ipc",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "ah-command-trace-shim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-command-trace-client",
  "ah-command-trace-proto",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "ah-config-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-domain-types",
  "ah-mux-core",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "ah-connectivity"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-domain-types",
  "ah-logging",
@@ -862,7 +862,7 @@ dependencies = [
 
 [[package]]
 name = "ah-container-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "ah-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-command-trace-proto",
  "ah-domain-types",
@@ -920,7 +920,7 @@ dependencies = [
 
 [[package]]
 name = "ah-credentials"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "ah-config-types",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "ah-credentials-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-credentials",
  "chrono",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "ah-domain-types"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "ah-fleetctl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-access-pointd",
  "ah-config-types",
@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "ah-followerd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-config-types",
  "ah-domain-types",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "ah-fs-snapshots"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs",
  "agentfs-client",
@@ -1063,14 +1063,14 @@ dependencies = [
 
 [[package]]
 name = "ah-fs-snapshots-btrfs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-fs-snapshots",
 ]
 
 [[package]]
 name = "ah-fs-snapshots-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "ah-core",
@@ -1101,14 +1101,14 @@ dependencies = [
 
 [[package]]
 name = "ah-fs-snapshots-git"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-fs-snapshots",
 ]
 
 [[package]]
 name = "ah-fs-snapshots-traits"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-domain-types",
  "anyhow",
@@ -1122,14 +1122,14 @@ dependencies = [
 
 [[package]]
 name = "ah-fs-snapshots-zfs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-fs-snapshots",
 ]
 
 [[package]]
 name = "ah-harness-containers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-access-pointd",
  "ah-container-runtime",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "ah-harness-local"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-access-pointd",
  "ah-domain-types",
@@ -1187,14 +1187,14 @@ dependencies = [
 
 [[package]]
 name = "ah-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "ah-local-db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-domain-types",
  "anyhow",
@@ -1210,7 +1210,7 @@ dependencies = [
 
 [[package]]
 name = "ah-logging"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "ah-macos-launcher"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-logging",
  "ah-sandbox-macos",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-mux-core",
  "anyhow",
@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mux-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "schemars 0.8.22",
  "serde",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "ah-recorder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-core",
  "ah-domain-types",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "ah-repo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-api-contract"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-domain-types",
  "chrono",
@@ -1363,7 +1363,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-client-api",
  "ah-domain-types",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-client-mock"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-client-api",
  "ah-rest-api-contract",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-mock-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-core",
  "ah-domain-types",
@@ -1418,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "ah-rest-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "ah-access-pointd",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sandbox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-core",
  "anyhow",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sandbox-linux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-sandbox",
  "anyhow",
@@ -1512,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "ah-sandbox-macos"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "nix 0.30.1",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "ah-scenario-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "pretty_assertions",
  "serde",
@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "ah-snapshot-service"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-fs-snapshots",
  "ah-recorder",
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "ah-ssh-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-domain-types",
  "anyhow",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "ah-test-scenarios"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-rest-api-contract",
  "anyhow",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "ah-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "ah-tui-multiplexer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-mux",
  "ah-mux-core",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "ah-workflows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-repo",
  "async-trait",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-test-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -3127,7 +3127,7 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
 name = "cgroup-enforcement-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "ci-skip-tracker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "once_cell",
  "tracing",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-automation-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-browser-profiles",
  "chrono",
@@ -3300,7 +3300,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-providers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "cloud-automation-core",
@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "config-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-config-types",
  "anyhow",
@@ -3540,7 +3540,7 @@ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "container-enforcement"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -3961,7 +3961,7 @@ checksum = "d7a1e2f27636f116493b8b860f5546edb47c8d8f8ea73e1d2a20be88e28d1fea"
 
 [[package]]
 name = "debugging-enforcement"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4263,7 +4263,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e-auto-propagation-shim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctor",
  "libc",
@@ -4272,7 +4272,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-call-real-shim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctor",
  "libc",
@@ -4281,7 +4281,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-shim-a"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctor",
  "libc",
@@ -4290,7 +4290,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-shim-b"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctor",
  "libc",
@@ -4299,7 +4299,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-stackable-hooks"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctor",
  "libc",
@@ -4310,7 +4310,7 @@ dependencies = [
 
 [[package]]
 name = "e2e-stackable-hooks-b"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctor",
  "libc",
@@ -4990,7 +4990,7 @@ checksum = "28dd6caf6059519a65843af8fe2a3ae298b14b80179855aeb4adc2c1934ee619"
 
 [[package]]
 name = "fs-snapshots-test-harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agentfs",
  "agentfs-daemon",
@@ -6341,7 +6341,7 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "libah-expected-events-notifier"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
@@ -6457,7 +6457,7 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llm-api-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-core",
  "ah-domain-types",
@@ -6509,7 +6509,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "loop-driver-poc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-agents",
  "ah-config-types",
@@ -6688,7 +6688,7 @@ dependencies = [
 
 [[package]]
 name = "mock-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
@@ -6718,7 +6718,7 @@ dependencies = [
 
 [[package]]
 name = "mock-tui-dashboard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-core",
  "ah-domain-types",
@@ -6858,7 +6858,7 @@ dependencies = [
 
 [[package]]
 name = "native-tui-mode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-agents",
  "ah-command-trace-e2e-tests",
@@ -6878,7 +6878,7 @@ dependencies = [
 
 [[package]]
 name = "network-enforcement-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -7418,7 +7418,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "overlay-enforcement-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -9070,7 +9070,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-cgroups"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -9082,7 +9082,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ci-skip-tracker",
@@ -9104,7 +9104,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-devices"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nix 0.27.1",
  "serde",
@@ -9116,7 +9116,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-fs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "nix 0.27.1",
@@ -9130,7 +9130,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-integration"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-sandbox-macos",
  "anyhow",
@@ -9145,7 +9145,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "nix 0.30.1",
@@ -9159,7 +9159,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs 5.0.1",
  "serde",
@@ -9172,7 +9172,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox-seccomp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9190,7 +9190,7 @@ dependencies = [
 
 [[package]]
 name = "sbx-helper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-logging",
  "anyhow",
@@ -10089,7 +10089,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stackable-hooks"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ctor",
  "detours-rs",
@@ -10907,7 +10907,7 @@ dependencies = [
 
 [[package]]
 name = "tui-testing"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -11371,7 +11371,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vm-enforcement"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
