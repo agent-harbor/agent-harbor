@@ -30,6 +30,104 @@ pub fn credential_paths() -> Vec<PathBuf> {
     ]
 }
 
+/// Returns true when the payload matches Claude OAuth credentials shape.
+///
+/// Checks that the JSON contains a `claudeAiOauth.accessToken` string field with
+/// a non-empty value — the minimum signature for a valid OAuth credential file.
+fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json_str)
+        .ok()
+        .and_then(|value| value.get("claudeAiOauth").cloned())
+        .and_then(|oauth| {
+            oauth.get("accessToken").and_then(|token| token.as_str()).map(str::to_string)
+        })
+        .map(|token| !token.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Promote valid credential files from session HOME to real HOME when real HOME has none.
+///
+/// This enables "login once from Agent Harbor" — credentials written during an interactive
+/// Claude login in the session HOME are persisted to the real HOME, so subsequent
+/// non-interactive agents and dashboard restarts don't require re-authentication.
+///
+/// Promotion is skipped when:
+///  - real HOME already has the credential file (never overwrite existing creds)
+///  - session HOME file doesn't exist
+///  - session HOME file is a symlink (already linked to real HOME — nothing new to promote)
+///  - file content is not a valid Claude OAuth JSON payload
+#[cfg(not(target_os = "macos"))]
+async fn promote_session_credentials_to_real_home(session_home: &Path, real_home: &Path) {
+    for rel_path in credential_paths() {
+        let session_path = session_home.join(&rel_path);
+        let real_path = real_home.join(&rel_path);
+
+        // Never overwrite credentials already in real HOME.
+        if real_path.exists() {
+            continue;
+        }
+
+        // Nothing to promote.
+        if !session_path.exists() {
+            continue;
+        }
+
+        // Skip if it's already a symlink (pointing to real HOME); no new data to promote.
+        if std::fs::symlink_metadata(&session_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+
+        // Read and validate credential content.
+        let content = match tokio::fs::read_to_string(&session_path).await {
+            Ok(c) => c,
+            Err(e) => {
+                debug!(
+                    "Could not read session credential {:?}: {}",
+                    session_path, e
+                );
+                continue;
+            }
+        };
+
+        if !is_valid_oauth_credentials_json(&content) {
+            debug!(
+                "Session credential {:?} is not valid OAuth JSON, skipping promotion",
+                session_path
+            );
+            continue;
+        }
+
+        // Ensure parent directory exists in real HOME.
+        if let Some(parent) = real_path.parent() {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                warn!(
+                    "Failed to create credential dir {:?} in real HOME: {}",
+                    parent, e
+                );
+                continue;
+            }
+        }
+
+        match tokio::fs::write(&real_path, &content).await {
+            Ok(()) => {
+                info!(
+                    "Promoted Claude credentials from session HOME to real HOME ({:?})",
+                    real_path
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to promote Claude credentials to real HOME {:?}: {}",
+                    real_path, e
+                );
+            }
+        }
+    }
+}
+
 /// Prepare the session's Claude home directory.
 ///
 /// This function:
@@ -99,6 +197,12 @@ pub async fn prepare_session_claude_home(
             // subsequent agent tasks start a new session.
             if let Some(system_home) = ah_core::resolve_real_user_home() {
                 if system_home != session_home {
+                    // Promote session credentials to real HOME before symlinking.
+                    // This enables one-time login from within an AH interactive session
+                    // to persist for future non-interactive agents and dashboard restarts.
+                    // See: credential persistence design in plan docs.
+                    promote_session_credentials_to_real_home(session_home, &system_home).await;
+
                     let paths = credential_paths();
                     if let Err(e) =
                         crate::credentials::symlink_files(&paths, &system_home, session_home).await
@@ -176,18 +280,6 @@ impl ClaudeAgent {
         }
     }
 
-    /// Returns true when the payload matches Claude OAuth credentials shape.
-    fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
-        serde_json::from_str::<serde_json::Value>(json_str)
-            .ok()
-            .and_then(|value| value.get("claudeAiOauth").cloned())
-            .and_then(|oauth| {
-                oauth.get("accessToken").and_then(|token| token.as_str()).map(str::to_string)
-            })
-            .map(|token| !token.trim().is_empty())
-            .unwrap_or(false)
-    }
-
     /// Retrieve Claude Code credentials from platform-specific sources
     ///
     /// On macOS: executes `security find-generic-password -s "Claude Code-credentials" -w`
@@ -249,7 +341,7 @@ impl ClaudeAgent {
             for credentials_path in possible_paths {
                 match tokio::fs::read_to_string(&credentials_path).await {
                     Ok(json_str) => {
-                        if Self::is_valid_oauth_credentials_json(&json_str) {
+                        if is_valid_oauth_credentials_json(&json_str) {
                             debug!("Retrieved credentials from file: {:?}", credentials_path);
                             return Ok(Some(json_str));
                         }
@@ -703,11 +795,11 @@ impl AgentExecutor for ClaudeAgent {
                 return Err(AgentError::CredentialCopyFailed(format!(
                     "No Claude authentication found for non-interactive run (HOME={:?}).\n\
                     \n\
-                    Authenticate Claude Code (interactive) or provide credentials explicitly:\n\
-                    - Run `claude` once interactively (OAuth)\n\
-                    - Or run `claude setup-token` (long-lived token)\n\
-                    - Or set `ANTHROPIC_API_KEY` (API key)\n\
-                    - Or set `CLAUDE_CODE_OAUTH_TOKEN` (setup-token output)",
+                    To authenticate:\n\
+                    - Launch an interactive Claude session from Agent Harbor (once) to complete OAuth login\n\
+                    - Or run `claude` interactively in a terminal\n\
+                    - Or provide an API key: ANTHROPIC_API_KEY, ANTHROPIC_API_KEY_FILE\n\
+                    - Or use a setup token: `claude setup-token` / CLAUDE_CODE_OAUTH_TOKEN",
                     config.home_dir
                 )));
             }
@@ -2295,5 +2387,215 @@ mod tests {
                 tool,
             );
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Credential promotion tests (Linux-only — relies on symlink filesystem ops)
+    // -------------------------------------------------------------------------
+
+    /// Valid OAuth credentials JSON used across promotion tests.
+    #[cfg(target_os = "linux")]
+    const VALID_CREDS: &str = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"sk-ant-ort01-test","expiresAt":9999999999999,"scopes":["user:inference"],"subscriptionType":null}}"#;
+
+    /// Session HOME has valid credentials; real HOME has none → credentials
+    /// are promoted to real HOME and a symlink is created in session HOME.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_promote_session_credentials_to_real_home_when_real_missing() {
+        use tempfile::TempDir;
+
+        let session_tmp = TempDir::new().unwrap();
+        let real_tmp = TempDir::new().unwrap();
+        let session_home = session_tmp.path();
+        let real_home = real_tmp.path();
+
+        // Write valid credentials to session HOME only.
+        let session_claude_dir = session_home.join(".claude");
+        tokio::fs::create_dir_all(&session_claude_dir).await.unwrap();
+        let session_creds_path = session_claude_dir.join(".credentials.json");
+        tokio::fs::write(&session_creds_path, VALID_CREDS).await.unwrap();
+
+        // Run prepare_session_claude_home with copy_credentials=true.
+        // It should promote the session file to real HOME, then create a symlink.
+        // We cannot call ah_core::resolve_real_user_home() inside the test, so
+        // we call promote_session_credentials_to_real_home directly.
+        promote_session_credentials_to_real_home(session_home, real_home).await;
+
+        // Real HOME must now contain the credentials file.
+        let real_creds_path = real_home.join(".claude").join(".credentials.json");
+        assert!(
+            real_creds_path.exists(),
+            "credentials should have been promoted to real HOME"
+        );
+
+        let real_content = tokio::fs::read_to_string(&real_creds_path).await.unwrap();
+        assert_eq!(
+            real_content, VALID_CREDS,
+            "promoted content must match original"
+        );
+    }
+
+    /// Session HOME and real HOME both have credentials → real HOME is NOT
+    /// overwritten (promotion is skipped when real HOME already has the file).
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_promote_does_not_overwrite_real_home_credentials() {
+        use tempfile::TempDir;
+
+        let session_tmp = TempDir::new().unwrap();
+        let real_tmp = TempDir::new().unwrap();
+        let session_home = session_tmp.path();
+        let real_home = real_tmp.path();
+
+        // Write different credentials to each HOME.
+        let session_creds = r#"{"claudeAiOauth":{"accessToken":"session-token","refreshToken":"session-refresh","expiresAt":9999999999999,"scopes":["user:inference"],"subscriptionType":null}}"#;
+        let real_creds = r#"{"claudeAiOauth":{"accessToken":"real-token","refreshToken":"real-refresh","expiresAt":9999999999999,"scopes":["user:inference"],"subscriptionType":null}}"#;
+
+        let session_claude_dir = session_home.join(".claude");
+        tokio::fs::create_dir_all(&session_claude_dir).await.unwrap();
+        tokio::fs::write(session_claude_dir.join(".credentials.json"), session_creds)
+            .await
+            .unwrap();
+
+        let real_claude_dir = real_home.join(".claude");
+        tokio::fs::create_dir_all(&real_claude_dir).await.unwrap();
+        tokio::fs::write(real_claude_dir.join(".credentials.json"), real_creds)
+            .await
+            .unwrap();
+
+        promote_session_credentials_to_real_home(session_home, real_home).await;
+
+        // Real HOME credentials must remain unchanged.
+        let real_content = tokio::fs::read_to_string(real_claude_dir.join(".credentials.json"))
+            .await
+            .unwrap();
+        assert_eq!(
+            real_content, real_creds,
+            "real HOME credentials must not be overwritten"
+        );
+    }
+
+    /// Session HOME has a symlink where the credential file would be → promotion
+    /// is skipped (the symlink already points to real HOME, there is nothing new
+    /// to promote).
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_promote_skips_symlinks() {
+        use tempfile::TempDir;
+
+        let session_tmp = TempDir::new().unwrap();
+        let real_tmp = TempDir::new().unwrap();
+        let session_home = session_tmp.path();
+        let real_home = real_tmp.path();
+
+        // Create a dangling symlink in session HOME (no file in real HOME).
+        let session_claude_dir = session_home.join(".claude");
+        tokio::fs::create_dir_all(&session_claude_dir).await.unwrap();
+        let session_creds_path = session_claude_dir.join(".credentials.json");
+        let real_creds_path = real_home.join(".claude").join(".credentials.json");
+
+        // Symlink session → real (dangling because real HOME file doesn't exist).
+        tokio::fs::symlink(&real_creds_path, &session_creds_path).await.unwrap();
+
+        promote_session_credentials_to_real_home(session_home, real_home).await;
+
+        // Real HOME must stay empty — the symlink provides no new data.
+        assert!(
+            !real_creds_path.exists(),
+            "real HOME must remain empty when session file is already a symlink"
+        );
+    }
+
+    /// Session HOME has a file with invalid JSON → promotion is skipped and real
+    /// HOME stays empty.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_promote_skips_invalid_json() {
+        use tempfile::TempDir;
+
+        let session_tmp = TempDir::new().unwrap();
+        let real_tmp = TempDir::new().unwrap();
+        let session_home = session_tmp.path();
+        let real_home = real_tmp.path();
+
+        // Write an invalid JSON file (not valid OAuth credentials).
+        let session_claude_dir = session_home.join(".claude");
+        tokio::fs::create_dir_all(&session_claude_dir).await.unwrap();
+        tokio::fs::write(
+            session_claude_dir.join(".credentials.json"),
+            "not-valid-json",
+        )
+        .await
+        .unwrap();
+
+        promote_session_credentials_to_real_home(session_home, real_home).await;
+
+        let real_creds_path = real_home.join(".claude").join(".credentials.json");
+        assert!(
+            !real_creds_path.exists(),
+            "invalid JSON must not be promoted to real HOME"
+        );
+    }
+
+    /// End-to-end simulation: user logs in interactively from within AH (credentials
+    /// written to session HOME), then `prepare_session_claude_home` is called twice
+    /// (simulating a dashboard restart).
+    ///
+    /// After the first call the credentials are in real HOME.
+    /// After the second call the session HOME has a symlink back to real HOME.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn test_end_to_end_login_from_session_persists_across_restarts() {
+        use tempfile::TempDir;
+
+        let session_tmp = TempDir::new().unwrap();
+        let real_tmp = TempDir::new().unwrap();
+        let session_home = session_tmp.path();
+        let real_home = real_tmp.path();
+
+        // --- Simulate interactive login: Claude writes credentials to session HOME ---
+        let session_claude_dir = session_home.join(".claude");
+        tokio::fs::create_dir_all(&session_claude_dir).await.unwrap();
+        tokio::fs::write(session_claude_dir.join(".credentials.json"), VALID_CREDS)
+            .await
+            .unwrap();
+
+        // --- First call to promote (simulates next agent launch / dashboard restart) ---
+        promote_session_credentials_to_real_home(session_home, real_home).await;
+
+        let real_creds_path = real_home.join(".claude").join(".credentials.json");
+        assert!(
+            real_creds_path.exists(),
+            "credentials must reach real HOME after first promotion"
+        );
+        let real_content = tokio::fs::read_to_string(&real_creds_path).await.unwrap();
+        assert_eq!(
+            real_content, VALID_CREDS,
+            "promoted content must match login credentials"
+        );
+
+        // --- Simulate symlink_files run (what prepare_session_claude_home does next) ---
+        let paths = credential_paths();
+        crate::credentials::symlink_files(&paths, real_home, session_home)
+            .await
+            .unwrap();
+
+        // Session HOME credential must now be a symlink pointing at real HOME.
+        let session_creds_path = session_claude_dir.join(".credentials.json");
+        let meta = tokio::fs::symlink_metadata(&session_creds_path).await.unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "session HOME credential must be a symlink after symlink_files"
+        );
+
+        // --- Second promotion call (simulate another restart): symlink is present →
+        //     promotion must be skipped → real HOME credentials unchanged ---
+        promote_session_credentials_to_real_home(session_home, real_home).await;
+
+        let real_content_after = tokio::fs::read_to_string(&real_creds_path).await.unwrap();
+        assert_eq!(
+            real_content_after, VALID_CREDS,
+            "real HOME credentials must remain unchanged after second promotion call"
+        );
     }
 }
