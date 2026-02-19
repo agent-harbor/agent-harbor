@@ -1,8 +1,9 @@
 # How to Set Up Cloudflare R2 Repositories
 
-This guide explains how to configure Cloudflare R2 buckets for hosting APT and
-YUM package repositories. Once configured, users can install Agent Harbor using
-their distribution's package manager with automatic updates.
+This guide explains how to configure Cloudflare R2 buckets for hosting Linux
+package repositories (APT, YUM, Alpine APK, and Arch Linux). Once configured,
+users can install Agent Harbor using their distribution's package manager with
+automatic updates.
 
 **Audience:** Team admins and release engineers setting up the CI/CD pipeline.
 For general release workflow information, see the
@@ -20,34 +21,35 @@ package repositories. R2 provides:
 
 ```
  Repository Infrastructure
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                                                                             │
-│   GitHub Actions                                                            │
-│   ┌─────────────────────────────────────────────────────────────────────┐   │
-│   │ build-linux → build-apt-repo → build-yum-repo → upload-to-r2       │   │
-│   │   (Nix)        (reprepro)       (createrepo_c)     (rclone)        │   │
-│   └─────────────────────────────────────────────────────────────────────┘   │
-│                                         │                                   │
-│                                         ▼                                   │
-│                     ┌───────────────────────────────────────┐               │
-│                     │          Cloudflare R2                │               │
-│                     │  ┌─────────────┐  ┌─────────────┐     │               │
-│                     │  │ apt-agent-  │  │ yum-agent-  │     │               │
-│                     │  │   harbor    │  │   harbor    │     │               │
-│                     │  └──────┬──────┘  └──────┬──────┘     │               │
-│                     └─────────┼────────────────┼────────────┘               │
-│                               │                │                            │
-└───────────────────────────────┼────────────────┼────────────────────────────┘
-                                │                │
-                                ▼                ▼
-                    apt.agent-harbor.com    yum.agent-harbor.com
-                              │                │
-                              ▼                ▼
-                         ┌────────────────────────────┐
-                         │     End Users              │
-                         │  apt install agent-harbor  │
-                         │  dnf install agent-harbor  │
-                         └────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                  │
+│   GitHub Actions                                                                 │
+│   ┌──────────────────────────────────────────────────────────────────────────┐   │
+│   │ build-linux → build-apt-repo → build-yum-repo → build-alpine-repo       │   │
+│   │   (Nix)        (reprepro)       (createrepo_c)    (apk-tools)           │   │
+│   │             → build-arch-repo → generate-index → upload-to-r2           │   │
+│   │               (repo-add)        (HTML pages)      (rclone)              │   │
+│   └──────────────────────────────────────────────────────────────────────────┘   │
+│                                         │                                        │
+│                                         ▼                                        │
+│            ┌────────────────────────────────────────────────────────┐            │
+│            │                   Cloudflare R2                        │            │
+│            │  ┌────────────┐ ┌────────────┐ ┌────────────┐ ┌─────────────┐     │
+│            │  │apt-agent-  │ │yum-agent-  │ │apk-agent-  │ │arch-agent-  │     │
+│            │  │  harbor    │ │  harbor    │ │  harbor    │ │  harbor     │     │
+│            │  └─────┬──────┘ └─────┬──────┘ └─────┬──────┘ └──────┬──────┘     │
+│            └────────┼──────────────┼──────────────┼───────────────┼──────┘      │
+│                     │              │              │               │              │
+└─────────────────────┼──────────────┼──────────────┼───────────────┼──────────────┘
+                      ▼              ▼              ▼               ▼
+          apt.agent-harbor.com  yum.agent-harbor.com  apk.agent-harbor.com  arch.agent-harbor.com
+                      │              │              │               │
+                      ▼              ▼              ▼               ▼
+                ┌──────────────────────────────────────────────────────┐
+                │                    End Users                         │
+                │  apt install agent-harbor    apk add agent-harbor   │
+                │  dnf install agent-harbor    pacman -S agent-harbor  │
+                └──────────────────────────────────────────────────────┘
 ```
 
 ## Prerequisites
@@ -80,6 +82,18 @@ Repeat the above steps with:
 
 - **Bucket name:** `yum-agent-harbor`
 
+### Create the Alpine APK Repository Bucket
+
+Repeat with:
+
+- **Bucket name:** `apk-agent-harbor`
+
+### Create the Arch Linux Repository Bucket
+
+Repeat with:
+
+- **Bucket name:** `arch-agent-harbor`
+
 ## Step 2 — Enable Public Access
 
 For each bucket, enable public access so users can download packages without
@@ -95,6 +109,10 @@ authentication.
 ### Configure yum-agent-harbor Bucket
 
 Repeat for the `yum-agent-harbor` bucket.
+
+### Configure apk-agent-harbor and arch-agent-harbor Buckets
+
+Repeat for the `apk-agent-harbor` and `arch-agent-harbor` buckets.
 
 > **Note:** Public access means anyone can read files, but only authenticated
 > API calls can write. This is the correct configuration for package repositories.
@@ -121,13 +139,23 @@ Custom domains provide user-friendly URLs and automatic TLS certificates.
 
 Repeat for `yum.agent-harbor.com` on the `yum-agent-harbor` bucket.
 
+### Add Domain to Alpine APK Bucket
+
+Repeat for `apk.agent-harbor.com` on the `apk-agent-harbor` bucket.
+
+### Add Domain to Arch Linux Bucket
+
+Repeat for `arch.agent-harbor.com` on the `arch-agent-harbor` bucket.
+
 ### Manual DNS Configuration
 
 If not using Cloudflare DNS, add these CNAME records:
 
 ```
-apt.agent-harbor.com  CNAME  pub-<account-id>.r2.dev
-yum.agent-harbor.com  CNAME  pub-<account-id>.r2.dev
+apt.agent-harbor.com   CNAME  pub-<account-id>.r2.dev
+yum.agent-harbor.com   CNAME  pub-<account-id>.r2.dev
+apk.agent-harbor.com   CNAME  pub-<account-id>.r2.dev
+arch.agent-harbor.com  CNAME  pub-<account-id>.r2.dev
 ```
 
 The exact R2 public hostname is shown in the bucket settings under **Public URL**.
@@ -144,7 +172,7 @@ The CI/CD pipeline needs API credentials to upload files to R2.
 4. Configure the token:
    - **Token name:** `agent-harbor-release-pipeline`
    - **Permissions:** Object Read & Write
-   - **Specify bucket(s):** Select both `apt-agent-harbor` and `yum-agent-harbor`
+   - **Specify bucket(s):** Select all four: `apt-agent-harbor`, `yum-agent-harbor`, `apk-agent-harbor`, and `arch-agent-harbor`
    - **TTL:** No expiration (or set a reminder to rotate)
 5. Click **Create API Token**
 6. **Copy both credentials immediately** (shown only once):
@@ -196,6 +224,14 @@ curl -I https://apt.agent-harbor.com/gpg-key.asc
 # Test YUM repository
 curl -I https://yum.agent-harbor.com/repodata/repomd.xml
 # Should return: HTTP/2 200
+
+# Test Alpine APK repository
+curl -I https://apk.agent-harbor.com/keys/agent-harbor.rsa.pub
+# Should return: HTTP/2 200
+
+# Test Arch Linux repository
+curl -I https://arch.agent-harbor.com/gpg-key.asc
+# Should return: HTTP/2 200
 ```
 
 ### Test DNS Resolution
@@ -204,8 +240,10 @@ curl -I https://yum.agent-harbor.com/repodata/repomd.xml
 # Verify DNS records
 dig apt.agent-harbor.com
 dig yum.agent-harbor.com
+dig apk.agent-harbor.com
+dig arch.agent-harbor.com
 
-# Both should resolve to Cloudflare IPs
+# All should resolve to Cloudflare IPs
 ```
 
 ### Test TLS Certificates
@@ -264,7 +302,8 @@ aws s3 ls s3://apt-agent-harbor/
 
 ## How the CI Pipeline Uses R2
 
-The release workflow uploads repositories using rclone:
+The release workflow uploads repositories using the `scripts/upload-repo-cloudflare.sh`
+script, which supports all four repository types:
 
 ```yaml
 # Excerpt from .github/workflows/release.yml
@@ -274,25 +313,17 @@ The release workflow uploads repositories using rclone:
     R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
     R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
   run: |
-    # Configure rclone
-    mkdir -p ~/.config/rclone
-    cat > ~/.config/rclone/rclone.conf << EOF
-    [r2]
-    type = s3
-    provider = Cloudflare
-    access_key_id = ${R2_ACCESS_KEY_ID}
-    secret_access_key = ${R2_SECRET_ACCESS_KEY}
-    endpoint = https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com
-    EOF
-
-    # Sync APT repository
-    rclone sync dist/apt-repo/ r2:apt-agent-harbor/ \
-      --exclude "db/**" \
-      --exclude "conf/**"
-
-    # Sync YUM repository
-    rclone sync dist/yum-repo/ r2:yum-agent-harbor/
+    ./scripts/upload-repo-cloudflare.sh \
+      --apt-repo dist/apt-repo \
+      --yum-repo dist/yum-repo \
+      --apk-repo dist/apk-repo \
+      --arch-repo dist/arch-repo
 ```
+
+The upload script configures rclone and syncs each repository to its corresponding
+R2 bucket (`apt-agent-harbor`, `yum-agent-harbor`, `apk-agent-harbor`,
+`arch-agent-harbor`). Each repository domain also serves an auto-generated
+`index.html` landing page with setup instructions for end users.
 
 ## Cost Considerations
 
@@ -350,8 +381,11 @@ medium projects.
 
 **Solution:** Verify bucket names match exactly (case-sensitive):
 
-- Bucket name: `apt-agent-harbor` (not `apt.agent-harbor`)
-- R2 path: `r2:apt-agent-harbor/` (note the colon, not slash)
+- `apt-agent-harbor` — APT/Debian packages
+- `yum-agent-harbor` — YUM/RPM packages
+- `apk-agent-harbor` — Alpine APK packages
+- `arch-agent-harbor` — Arch Linux packages
+- R2 path format: `r2:apt-agent-harbor/` (note the colon, not slash)
 
 ### Cache Issues
 
