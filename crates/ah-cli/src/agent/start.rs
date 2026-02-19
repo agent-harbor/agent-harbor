@@ -18,6 +18,7 @@ use reqwest::Client;
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
 use ah_agents::{AgentExecutor, AgentLaunchConfig, mcp_config::load_mcp_config_file};
+use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
 use ah_domain_types::AcpLaunchCommand;
 use ah_domain_types::{
@@ -1183,12 +1184,28 @@ impl AgentStartArgs {
             .acp_stdio_command
             .ok_or_else(|| anyhow::anyhow!("No ACP agent command configured"))?;
 
+        // Build sandbox configuration from CLI arguments if sandbox mode is enabled.
+        // This configuration is passed to the TerminalCommandExecutor which wraps
+        // terminal commands (like `terminal/executeCommand` requests from the ACP agent)
+        // with `ah agent sandbox` to enforce isolation.
+        let sandbox_config = if self.sandbox {
+            Some(SandboxConfig {
+                allow_network: self.allow_network,
+                containers: self.allow_containers,
+                allow_kvm: self.allow_kvm,
+                rw_paths: self.mount_rw.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                ..SandboxConfig::default()
+            })
+        } else {
+            None
+        };
+
         // Create ACP session configuration
         let session_config = AcpSessionConfig {
             agent_command: acp_command,
             workspace_dir: Some(config.working_dir.clone()),
             session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
-            sandbox_config: None,
+            sandbox_config,
             initial_prompt: config.prompt.clone(),
             protocol_version: 1,
             pty_cols: 120,
