@@ -1211,6 +1211,44 @@ Legend:
   Scenario: Secondary `--name` dashboard creates a detached tmux session (`new-session -d`). The launcher now sets `terminal-features` for all common truecolor terminal types **before** the client attaches via `attach-session`. Previously, the inner dashboard's `install_tmux_truecolor_support()` raced with `attach-session`: if the client attached first, tmux evaluated capabilities without RGB and colors appeared washed-out. The pre-attach approach (`install_tmux_truecolor_pre_attach()`) starts the tmux server and sets the option before any client connects, eliminating the race.
   Focus: `install_tmux_truecolor_pre_attach()` in `create_and_enter_multiplexer_session()` (launcher path), `install_tmux_truecolor_support()` (inner dashboard path, kept as defense-in-depth).
 
+## AE) Fresh-User Experience and Non-Repository Launch
+
+Covers first-launch scenarios: launching outside a git repository, auto-selecting
+the best available agent, and showing appropriate placeholder labels.
+
+- `DS-234` Dashboard launches without panic when outside a git repository. `AUTO-PASS`
+  Test: `empty_workspace_files_enumerator_returns_empty_stream` (`crates/ah-core/src/workspace_files_enumerator.rs`)
+  Scenario: User runs `ah tui dashboard` from `/tmp` or another non-repo directory. Previously crashed with `Result::unwrap() on Err(RepositoryNotFound)`. Three crash points in `crates/ah-cli/src/tui.rs` — `get_tui_dependencies()`, local-mode workspace_files, and `get_headless_record_dependencies()` — now gracefully fall back to `EmptyWorkspaceFilesEnumerator` and set `current_repository = None`.
+  Focus: `EmptyWorkspaceFilesEnumerator`, `VcsRepo::new().ok()` pattern in `crates/ah-cli/src/tui.rs`.
+- `DS-235` Draft card shows "REPOS" placeholder when no repository is selected. `AUTO-PASS`
+  Test: Insta snapshot tests `dashboard_grid_render__*`, `dashboard_view_render__*` across 80x24, 100x28, 120x32 resolutions and default/high_contrast themes.
+  Scenario: Fresh user or non-repo launch → draft card repo button displays `"📁 REPOS"` instead of a hardcoded repository name. Clicking opens the repository selector modal.
+  Focus: `build_left_segments()` in `crates/ah-tui/src/view/draft_card.rs`, empty-string fallback in `agents_selector_model.rs` and `dashboard_model.rs`.
+- `DS-236` Draft card shows "BRANCHES" placeholder when no branch is selected. `AUTO-PASS`
+  Test: Insta snapshot tests (same set as DS-235).
+  Scenario: No repository selected or launched outside repo → branch button displays `"* BRANCHES"` instead of a placeholder dash. When a repo is selected and branches load, the placeholder updates to the actual branch name.
+  Focus: `build_branch_label()` in `crates/ah-tui/src/view/draft_card.rs`, conditional branch initialization in `agents_selector_model.rs`.
+- `DS-237` Auto-select best available agent on catalog load (priority: Claude > Codex > OpenCode > other). `AUTO-PASS`
+  Test: `catalog_load_auto_selects_claude_when_available`, `catalog_load_auto_selects_codex_when_claude_unavailable` (`crates/ah-tui/tests/model_viewmodel_tests.rs`)
+  Scenario: Fresh user (no `default_agents` in settings). Agent catalog loads asynchronously and discovers installed agents. Draft card auto-selects the highest-priority agent: Claude first, then Codex, then OpenCode, then anything else. User sees the agent name instead of "AGENTS" placeholder once the catalog loads.
+  Focus: `select_best_available_agent()` in `agents_selector_model.rs` and `dashboard_model.rs`, called from `check_background_loading()` after `available_models` is populated.
+- `DS-238` No auto-selection when user has explicit `default_agents` in settings. `AUTO-PASS`
+  Test: `catalog_load_does_not_auto_select_when_default_agents_configured` (`crates/ah-tui/tests/model_viewmodel_tests.rs`)
+  Scenario: User has configured `default_agents` in their settings file (even if empty). The auto-selection logic respects this explicit choice and does not override it. Only when `settings.default_agents` is `None` (fresh user, no config) does auto-selection activate.
+  Focus: `if self.settings.default_agents.is_none()` guard in `check_background_loading()`.
+- `DS-239` Empty agent catalog preserves "AGENTS" placeholder and shows status bar warning. `AUTO-PASS`
+  Test: `catalog_load_empty_does_not_auto_select`, `empty_catalog_sets_status_bar_warning` (`crates/ah-tui/tests/model_viewmodel_tests.rs`)
+  Scenario: No agents installed or authenticated. Catalog loads empty. Draft card keeps `"🤖 AGENTS"` placeholder. Status bar shows warning: "No agents found — install Claude, Codex, or another supported agent".
+  Focus: `select_best_available_agent()` returns `None` for empty catalog; status bar warning in `check_background_loading()`.
+- `DS-240` Launch blocked with actionable hint when no agent is selected. `AUTO-PASS`
+  Test: `launch_blocked_without_agent_shows_hint` (`crates/ah-tui/tests/model_viewmodel_tests.rs`)
+  Scenario: User presses Go with no agent selected. Launch fails gracefully and status bar shows hint mentioning the AGENTS button to guide the user.
+  Focus: `launch_task()` validation in `agents_selector_model.rs`.
+- `DS-241` Settings dialog Enter-to-save uses isolated temp directory in tests. `AUTO-PASS`
+  Test: `test_keyboard_tab_and_enter_save_in_settings_modal` (`crates/ah-tui/tests/settings_dialog_integration_tests.rs`)
+  Scenario: Test previously had intermittent failures because Enter handler persists settings to disk via `save_to_scope()`, and I/O errors on the real `$HOME/.config/agent-harbor/config.toml` path would prevent modal closure. Fixed by routing the settings dialog to a temporary Project scope via `tempfile::tempdir()`.
+  Focus: `save_to_scope()` in `settings_dialog.rs`, `ConfigurationScope::Project` with temp `project_root`.
+
 ---
 
 Update protocol:
