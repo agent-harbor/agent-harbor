@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard QA Execution Status
 started: 2026-02-08
-last_updated: 2026-02-09
+last_updated: 2026-02-19
 ---
 
 # QA Execution Status
@@ -111,3 +111,19 @@ After basic pass, mutate: rapid reprompt, concurrent interrupt+reprompt, resize 
 - **Root cause**: DECCKM (mode 1) is handled natively by the vendored vt100 parser — it never calls `unhandled_csi` for mode 1. The callback-based `app_cursor_1` tracking was dead code.
 - **Fix**: Read `application_cursor()` from `self.parser.screen()` in `term_features()` method
 - **Test**: `term_features_reads_decckm_from_parser`
+
+---
+
+## Recent Updates (2026-02-19)
+
+### New Automated Tests
+
+- **Agent selector multi-selection regression test**: Verifies that Enter in the agent selector preserves multi-selection when total count > 0, and only quick-picks when total selection is zero (commit bbac7fd24).
+- **Golden test polling**: Golden tests now poll for visible content instead of using fixed sleeps, eliminating flaky test failures from timing issues (commit 1b2416cef).
+- **Claude credential persistence**: 5 regression tests covering `promote_session_credentials_to_real_home()` — validates OAuth JSON, prevents overwrites, skips symlinks (commit e066634c5).
+- **Repository catalog**: Empty catalog from local discovery now correctly replaces initial hardcoded list (commit 565ac4cf8).
+
+### Test Infrastructure Improvements
+
+- **Golden test reliability**: Switched from `thread::sleep` to polling for specific visible content, making golden tests deterministic regardless of system load.
+- **Scenario count**: Master scenario list updated — see [TUI-Dashboard-Test-Scenarios.md](TUI-Dashboard-Test-Scenarios.md) for current count.

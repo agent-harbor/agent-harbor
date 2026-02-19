@@ -13,6 +13,17 @@ The TUI leverages the same **Ratatui** ecosystem as the main dashboard:
 
 See [`TUI-PRD.md`](TUI-PRD.md) for the main dashboard design, [`ah-agent-record.md`](ah-agent-record.md) for the SessionViewer UI, and [`TUI-Color-Theme.md`](TUI-Color-Theme.md) for the shared color theme and semantic definitions. The choice of UI (SessionViewer vs Agent Activity TUI vs json-normalized) does **not** change how recording works: `ah agent record` always captures stdout/stderr plus shim streams; UIs simply notify the recorder about snapshots and forward shim data.
 
+## Implementation Notes
+
+The Agent Activity TUI has two runtime implementations:
+
+- **PTY Passthrough** (`session_viewer_model.rs`): Used for live agent sessions. The agent's terminal output is mirrored directly via PTY passthrough, providing a live terminal experience. This is the primary path for all interactive agent monitoring in the dashboard.
+- **Structured Activity Cards** (`agent_session_model.rs`): Used for recorded/mock sessions and the normalized output mode. Displays the structured timeline view described below with thought cards, tool call cards, file edit cards, etc.
+
+The PTY passthrough mode is simpler but provides the native terminal experience users expect when interacting with live agents. The structured activity card view is used for post-facto review and when ACP protocol events provide structured data.
+
+**Fork support**: The `agent_session_model.rs` includes fork point tracking and instructions card positioning infrastructure, but full fork-and-replay functionality (creating a new session branch from a historical point) is not yet connected to the backend. The UI elements (fork tooltips, instructions card positioning) are implemented.
+
 ## Timeline Activity Layout
 
 The Agent Activity interface moves beyond a simple log stream to a structured **Timeline View**. This design uses a vertical line metaphor to connect related events, providing a clear visual narrative of the agent's execution path.

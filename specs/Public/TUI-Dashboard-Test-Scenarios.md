@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard Test Scenarios Master List
 status: active
-last_updated: 2026-02-17
+last_updated: 2026-02-19
 ---
 
 # TUI Dashboard Test Scenarios Master List
@@ -1248,6 +1248,13 @@ the best available agent, and showing appropriate placeholder labels.
   Test: `test_keyboard_tab_and_enter_save_in_settings_modal` (`crates/ah-tui/tests/settings_dialog_integration_tests.rs`)
   Scenario: Test previously had intermittent failures because Enter handler persists settings to disk via `save_to_scope()`, and I/O errors on the real `$HOME/.config/agent-harbor/config.toml` path would prevent modal closure. Fixed by routing the settings dialog to a temporary Project scope via `tempfile::tempdir()`.
   Focus: `save_to_scope()` in `settings_dialog.rs`, `ConfigurationScope::Project` with temp `project_root`.
+
+## AF) Agent Selector Multi-Selection Regression
+
+- `DS-242` Agent selector Enter preserves multi-selection when total count > 0. `AUTO-PASS`
+  Test: `deselect_agent_enter_preserves_remaining_selection` (`crates/ah-tui/tests/prd_input_tests.rs`)
+  Scenario: User selects Claude x1 + Codex x1 in the agent selector, then navigates to Codex row and decrements to x0. Pressing Enter previously quick-picked the highlighted row (Codex x1 only), wiping the user's Claude selection. After the fix (commit bbac7fd24), Enter now checks total selection count first: if > 0, it confirms all non-zero count models as-is. Quick-pick (selecting only the highlighted model with count 1) only fires when total selection is zero.
+  Focus: `ActivateCurrentItem` handler in `agents_selector_model.rs`, `total_selection_count()` guard.
 
 ---
 
