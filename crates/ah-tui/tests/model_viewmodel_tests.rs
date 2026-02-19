@@ -1489,6 +1489,131 @@ mod viewmodel_tests {
         assert!(!vm.loading_models, "Loading flag must be cleared");
     }
 
+    /// Regression test: saved default agents (e.g. Claude from a previous nix-devshell
+    /// session) must be evicted from draft card `selected_agents` when the refreshed
+    /// catalog is empty (outside the devshell, binary not in PATH).
+    ///
+    /// Without the eviction step, the draft card retains Claude in `selected_agents`,
+    /// `launch_task` passes the `!selected_agents.is_empty()` guard, and the spawn
+    /// fails with "No such file or directory" because `binary_resolver` falls back to
+    /// the bare binary name when it is not on PATH.
+    #[test]
+    fn check_background_loading_evicts_unavailable_saved_agents() {
+        let (mut log, log_path) =
+            create_viewmodel_test_log("check_background_loading_evicts_unavailable_saved");
+        writeln!(
+            log,
+            "Simulating settings-restored Claude outside nix devshell"
+        )
+        .unwrap();
+
+        let mut vm = create_test_view_model();
+        // Simulate settings.default_agents = Some([Claude opus]) — user saved this in a
+        // previous session inside the nix devshell.
+        let saved_claude = test_agent_choice("opus");
+        vm.settings.default_agents = Some(vec![saved_claude.clone()]);
+
+        // Draft card already has Claude selected (set during ViewModel construction from settings).
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.selected_agents = vec![saved_claude.clone()];
+        }
+
+        // Catalog refresh returns empty — binary not in PATH outside nix devshell.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(Vec::new()).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "After check_background_loading: draft card agents: {:?}",
+            vm.draft_cards.first().map(|c| &c.selected_agents),
+        )
+        .unwrap();
+
+        // Claude must be evicted so launch_task cannot fire with an unavailable binary.
+        if let Some(card) = vm.draft_cards.first() {
+            assert!(
+                card.selected_agents.is_empty(),
+                "Saved Claude selection must be evicted when catalog is empty. \
+                 Without this, launch_task passes validation and spawn fails \
+                 with binary-not-found. Log: {}",
+                log_path.display()
+            );
+        } else {
+            panic!("Expected a draft card");
+        }
+        assert!(
+            vm.available_models.is_empty(),
+            "available_models must be empty after empty catalog"
+        );
+        assert!(!vm.loading_models, "Loading flag must be cleared");
+    }
+
+    /// When `available_models` has Codex but NOT Claude, and the draft card has
+    /// Claude saved in `selected_agents`, the Claude entry must be evicted while
+    /// other agents remain unaffected.
+    #[test]
+    fn check_background_loading_evicts_only_unavailable_software() {
+        let (mut log, log_path) =
+            create_viewmodel_test_log("check_background_loading_evicts_only_unavailable");
+        writeln!(log, "Catalog has Codex only; draft card has Claude").unwrap();
+
+        let mut vm = create_test_view_model();
+        let saved_claude = test_agent_choice("opus");
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.selected_agents = vec![saved_claude.clone()];
+        }
+
+        let codex_choice = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5-3".to_string(),
+            count: 1,
+            settings: Default::default(),
+            display_name: Some("GPT-5.3 Codex".to_string()),
+            acp_stdio_launch_command: None,
+        };
+
+        // Catalog returns only Codex.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(vec![codex_choice.clone()]).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "After check_background_loading: draft card agents: {:?}, available_models: {}",
+            vm.draft_cards.first().map(|c| &c.selected_agents),
+            vm.available_models.len(),
+        )
+        .unwrap();
+
+        if let Some(card) = vm.draft_cards.first() {
+            assert!(
+                !card.selected_agents.iter().any(|a| a.agent.software == AgentSoftware::Claude),
+                "Claude must be evicted when only Codex is in the catalog. \
+                 selected_agents: {:?}. Log: {}",
+                card.selected_agents,
+                log_path.display()
+            );
+        } else {
+            panic!("Expected a draft card");
+        }
+        assert_eq!(
+            vm.available_models.len(),
+            1,
+            "Codex must remain in available_models"
+        );
+        assert!(!vm.loading_models, "Loading flag must be cleared");
+    }
+
     /// When check_background_loading receives empty agents and NO models
     /// exist yet (Ok path), the empty result is accepted (consistent with new behavior).
     #[test]
