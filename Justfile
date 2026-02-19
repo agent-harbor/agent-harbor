@@ -3860,11 +3860,14 @@ compare-portable-sizes:
 # Build Electron app for all Linux targets (AppImage, .deb, .rpm)
 # Includes building CLI binaries for both architectures
 # Output: electron-app/release/<version>/
-# USE_SYSTEM_7ZA=true and USE_SYSTEM_FPM=true tell electron-builder to use system
-# p7zip and fpm instead of bundled dynamically linked binaries that don't work on NixOS.
+# Environment variables tell electron-builder to use system-provided tools
+# instead of bundled dynamically linked binaries that don't work on NixOS:
+#   USE_SYSTEM_7ZA=true        - system p7zip (pkgs.p7zip)
+#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
+#   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
 build-electron-linux: electron-build-webui build-cli-linux
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux
     @echo "Linux packages built in electron-app/release/"
 
 # Build Electron .deb package only (includes CLI binary build)
@@ -3882,33 +3885,33 @@ build-electron-linux-rpm: electron-build-webui build-cli-linux
 # Build Electron AppImage only (includes CLI binary build)
 build-electron-linux-appimage: electron-build-webui build-cli-linux
     @echo "Building Electron AppImage..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux AppImage
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage
     @echo "AppImage built in electron-app/release/"
 
-# Build Electron for Linux x64 only (.deb and .rpm formats)
-# USE_SYSTEM_7ZA=true and USE_SYSTEM_FPM=true tell electron-builder to use system
-# p7zip and fpm instead of bundled dynamically linked binaries that don't work on NixOS.
-# Note: AppImage building is disabled because electron-builder's bundled mksquashfs
-# is also dynamically linked and won't run on NixOS. Use build-electron-linux-appimage
-# on non-NixOS systems.
+# Build Electron for Linux x64 (AppImage, .deb, .rpm)
+# Environment variables tell electron-builder to use system-provided tools
+# instead of bundled dynamically linked binaries that don't work on NixOS:
+#   USE_SYSTEM_7ZA=true        - system p7zip (pkgs.p7zip)
+#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
+#   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
 build-electron-linux-x64: electron-build-webui build-cli-linux-x64
-    @echo "Building Electron app for Linux x64 (deb, rpm)..."
+    @echo "Building Electron app for Linux x64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
     cd electron-app && yarn generate-build-info && yarn vite build
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux deb rpm --x64
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --x64
     @echo "Linux x64 packages built in electron-app/release/"
 
-# Build Electron for Linux arm64 only (.deb and .rpm formats)
-# USE_SYSTEM_7ZA=true and USE_SYSTEM_FPM=true tell electron-builder to use system
-# p7zip and fpm instead of bundled dynamically linked binaries that don't work on NixOS.
-# Note: AppImage building is disabled because electron-builder's bundled mksquashfs
-# is also dynamically linked and won't run on NixOS. Use build-electron-linux-appimage
-# on non-NixOS systems.
+# Build Electron for Linux arm64 (AppImage, .deb, .rpm)
+# Environment variables tell electron-builder to use system-provided tools
+# instead of bundled dynamically linked binaries that don't work on NixOS:
+#   USE_SYSTEM_7ZA=true        - system p7zip (pkgs.p7zip)
+#   USE_SYSTEM_FPM=true        - system fpm (pkgs.fpm)
+#   USE_SYSTEM_MKSQUASHFS=true - system mksquashfs for AppImage (pkgs.squashfsTools)
 build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
-    @echo "Building Electron app for Linux arm64 (deb, rpm)..."
+    @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
     cd electron-app && yarn generate-build-info && yarn vite build
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux deb rpm --arm64
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
 # Build Electron for Linux without building CLI binaries
@@ -3918,7 +3921,7 @@ build-electron-linux-skip-cli: electron-build-webui
     @test -f target/x86_64-unknown-linux-gnu/release/ah || (echo "Missing: target/x86_64-unknown-linux-gnu/release/ah" && exit 1)
     @test -f target/aarch64-unknown-linux-gnu/release/ah || (echo "Missing: target/aarch64-unknown-linux-gnu/release/ah" && exit 1)
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux
     @echo "Linux packages built in electron-app/release/"
 
 # Verify Electron Linux packages install and run correctly
