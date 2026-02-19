@@ -49,6 +49,19 @@ impl WorkspaceFilesEnumerator for VcsRepo {
     }
 }
 
+/// No-op implementation for directories that are not inside a repository.
+///
+/// Returns an empty file stream, allowing the TUI to launch gracefully
+/// when the current working directory is not tracked by any VCS.
+pub struct EmptyWorkspaceFilesEnumerator;
+
+#[async_trait]
+impl WorkspaceFilesEnumerator for EmptyWorkspaceFilesEnumerator {
+    async fn stream_repository_files(&self) -> Result<FileStream, RepositoryError> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+}
+
 /// Mock implementation for testing
 #[cfg(test)]
 pub struct MockWorkspaceFilesEnumerator {
@@ -140,6 +153,19 @@ mod tests {
         // Verify that time advanced by at least the expected amount (2 files × 100ms delay each)
         let elapsed = start_time.elapsed();
         assert!(elapsed >= Duration::from_millis(200));
+    }
+
+    /// Verifies that EmptyWorkspaceFilesEnumerator returns an empty stream.
+    #[tokio::test]
+    async fn empty_workspace_files_enumerator_returns_empty_stream() {
+        let enumerator = EmptyWorkspaceFilesEnumerator;
+        let mut stream = enumerator.stream_repository_files().await.unwrap();
+
+        // The stream must terminate immediately with no items.
+        assert!(
+            stream.next().await.is_none(),
+            "EmptyWorkspaceFilesEnumerator should yield zero items"
+        );
     }
 
     /// Verifies mock file enumerator streams files without delay.
