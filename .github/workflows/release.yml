@@ -1146,7 +1146,7 @@ jobs:
 
       # Track package sizes over time using github-action-benchmark
       - name: Collect package size metrics
-        run: ./scripts/collect-size-metrics.sh --packages > package-sizes.json
+        run: nix develop -c ./scripts/collect-size-metrics.sh --packages > package-sizes.json
 
       - name: Store package size benchmark
         uses: benchmark-action/github-action-benchmark@v1
