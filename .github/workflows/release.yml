@@ -1152,6 +1152,7 @@ jobs:
           nix develop -c bash -c './scripts/collect-size-metrics.sh --packages > package-sizes.json'
 
       - name: Store package size benchmark
+        continue-on-error: true
         uses: benchmark-action/github-action-benchmark@v1
         with:
           name: 'Package Sizes'
