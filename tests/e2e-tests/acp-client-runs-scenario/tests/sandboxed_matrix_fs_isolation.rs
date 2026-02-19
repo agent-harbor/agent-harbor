@@ -1267,8 +1267,9 @@ async fn test_zfs_btrfs_cow_overlay_isolation_via_rest_api() {
 
     let config = SandboxedMatrixConfig {
         agents: vec![AgentType::MockAgent],
-        // Use cow_overlay mode which is the correct mode for ZFS/Btrfs isolation
-        working_copy_modes: vec!["cow_overlay".to_string()],
+        // Use cow-overlay mode which is the correct mode for ZFS/Btrfs isolation
+        // Note: CLI uses kebab-case (cow-overlay) not snake_case (cow_overlay)
+        working_copy_modes: vec!["cow-overlay".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
         // Use RestApi mode for FS isolation tests (full server integration)

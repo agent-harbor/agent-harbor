@@ -13,6 +13,7 @@ dependencies = [
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-fs-snapshots-daemon",
  "ah-ipc",
  "ah-mux-core",
  "ah-recorder",

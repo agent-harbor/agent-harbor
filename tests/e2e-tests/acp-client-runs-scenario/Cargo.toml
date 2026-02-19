@@ -328,6 +328,9 @@ fs-snapshots-test-harness = { path = "../../fs-snapshots-test-harness", features
 # CLI test config for filesystem paths
 ah-cli = { workspace = true }
 
+# Filesystem snapshots daemon client for privileged ZFS/Btrfs operations
+ah-fs-snapshots-daemon = { workspace = true }
+
 [dev-dependencies]
 mock-agent = { workspace = true }
 # Additional test dependencies if needed

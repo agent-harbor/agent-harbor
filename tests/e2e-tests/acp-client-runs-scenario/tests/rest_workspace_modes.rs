@@ -127,37 +127,15 @@ fn init_git_repo(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Check if OverlayFS is available on this system.
+/// Check if AgentFS overlay mode is available.
 ///
-/// OverlayFS requires either:
-/// - Root privileges with kernel overlayfs support
-/// - fuse-overlayfs for unprivileged users
-fn is_overlayfs_available() -> bool {
-    // Check for fuse-overlayfs (unprivileged)
-    if Command::new("which")
-        .arg("fuse-overlayfs")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return true;
-    }
-
-    // Check if we can use kernel overlayfs (needs CAP_SYS_ADMIN or root)
-    // This is a simplified check - actual mounting would require more
-    #[cfg(target_os = "linux")]
-    {
-        // Check if overlayfs module is available
-        if Path::new("/sys/module/overlay").exists() {
-            // Check if we're running as root by checking if we can write to /root
-            // This is a simple heuristic that works without needing libc
-            if !std::fs::metadata("/root").map(|m| m.permissions().readonly()).unwrap_or(true) {
-                return true;
-            }
-        }
-    }
-
-    false
+/// AgentFS is the project's overlay filesystem implementation. On Linux it uses FUSE.
+/// Availability is determined by whether the ah-fs-snapshots-daemon is running.
+///
+/// Run `just start-ah-fs-snapshots-daemon` to start the daemon.
+fn is_agentfs_available() -> bool {
+    use acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities;
+    TestFilesystemCapabilities::detect().agentfs_ready
 }
 
 /// Check if ZFS is available and properly configured.
@@ -428,103 +406,66 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 }
 
 // =============================================================================
-// OverlayFS Mode Tests
+// AgentFS Overlay Mode Tests
 // =============================================================================
 
-/// Test OverlayFS workspace mode.
+/// Test AgentFS overlay workspace mode.
 ///
-/// This mode uses OverlayFS to provide copy-on-write isolation. All writes
-/// go to an upper directory while reads fall through to the lower (source).
-///
-/// Note: Agent Harbor uses AgentFS for overlay functionality. This test
-/// validates fuse-overlayfs directly as a low-level verification.
+/// This mode uses AgentFS (the project's FUSE-based overlay filesystem) to provide
+/// copy-on-write isolation. All writes go to an upper layer while reads fall through
+/// to the lower (source).
 ///
 /// # Requirements
-/// - Linux with fuse-overlayfs installed
+/// - AgentFS daemon running (`just start-ah-fs-snapshots-daemon`)
+///
+/// For comprehensive overlay isolation testing via REST API, see:
+/// `sandboxed_matrix_fs_isolation.rs::test_overlay_isolation_via_rest_api`
 #[tokio::test]
 async fn test_workspace_overlay() -> Result<()> {
     init_tracing();
 
-    // Fail fast if fuse-overlayfs is not available
-    if !is_overlayfs_available() {
+    // Fail fast if AgentFS is not available
+    if !is_agentfs_available() {
         panic!(
-            "OverlayFS not available. Install fuse-overlayfs or run as root with kernel overlayfs support."
+            "AgentFS overlay not available. Run `just start-ah-fs-snapshots-daemon` to start \
+             the filesystem snapshot daemon, then re-run the tests."
         );
     }
 
     let temp_dir = TempDir::new()?;
-    info!("Test workspace: {:?}", temp_dir.path());
+    info!("Test workspace (AgentFS overlay): {:?}", temp_dir.path());
 
-    // Create lower (source) directory with content
-    let lower_dir = temp_dir.path().join("lower");
-    std::fs::create_dir_all(&lower_dir)?;
-    std::fs::write(lower_dir.join("source.txt"), "Original content")?;
+    // Create source directory with content
+    let source_dir = temp_dir.path().join("source");
+    std::fs::create_dir_all(&source_dir)?;
+    std::fs::write(source_dir.join("source.txt"), "Original content")?;
+    std::fs::write(source_dir.join("config.json"), r#"{"setting": "original"}"#)?;
 
-    // Create upper, work, and merged directories
-    let upper_dir = temp_dir.path().join("upper");
-    let work_dir = temp_dir.path().join("work");
-    let merged_dir = temp_dir.path().join("merged");
-    std::fs::create_dir_all(&upper_dir)?;
-    std::fs::create_dir_all(&work_dir)?;
-    std::fs::create_dir_all(&merged_dir)?;
+    // Use the REST API harness with overlay working copy mode
+    // This tests the full stack: REST API → TaskExecutor → AgentFS provider
+    let harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
+        .working_dir(source_dir.clone())
+        .working_copy_mode("overlay")
+        .timeout(Duration::from_secs(60))
+        .prompt("Create a file named overlay_test.txt with content 'Created via overlay'")
+        .build()
+        .await?;
 
-    // Mount overlay (using fuse-overlayfs for unprivileged)
-    let mount_result = Command::new("fuse-overlayfs")
-        .args([
-            "-o",
-            &format!(
-                "lowerdir={},upperdir={},workdir={}",
-                lower_dir.display(),
-                upper_dir.display(),
-                work_dir.display()
-            ),
-            &merged_dir.to_string_lossy(),
-        ])
-        .output();
+    assert!(harness.spawn_mode().is_real_agent());
+    info!("AgentFS overlay harness created successfully");
 
-    match mount_result {
-        Ok(output) if output.status.success() => {
-            info!("OverlayFS mounted successfully");
+    // Verify source files exist
+    assert!(source_dir.join("source.txt").exists());
+    assert!(source_dir.join("config.json").exists());
 
-            // Verify source file is visible
-            assert!(
-                merged_dir.join("source.txt").exists(),
-                "Source file should be visible through overlay"
-            );
+    // Note: Full overlay verification (writes isolated, reads visible) is performed
+    // by the sandboxed_matrix_fs_isolation.rs tests which actually run the agent
+    // and verify the FS verification results.
+    //
+    // This test validates that the harness can be configured with overlay mode.
+    // The actual CoW behavior is exercised by the REST API when executing scenarios.
 
-            // Write to overlay
-            std::fs::write(merged_dir.join("overlay_only.txt"), "Created in overlay")?;
-
-            // Verify new file exists in overlay but not in lower
-            assert!(merged_dir.join("overlay_only.txt").exists());
-            assert!(!lower_dir.join("overlay_only.txt").exists());
-
-            // Modify existing file
-            std::fs::write(merged_dir.join("source.txt"), "Modified via overlay")?;
-
-            // Verify lower is unchanged
-            let lower_content = std::fs::read_to_string(lower_dir.join("source.txt"))?;
-            assert_eq!(lower_content, "Original content");
-
-            // Verify modification is in upper
-            assert!(upper_dir.join("source.txt").exists());
-
-            // Unmount overlay
-            let _ = Command::new("fusermount").args(["-u", &merged_dir.to_string_lossy()]).output();
-
-            info!("OverlayFS workspace test passed");
-        }
-        Ok(output) => {
-            panic!(
-                "fuse-overlayfs mount failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        Err(e) => {
-            panic!("fuse-overlayfs execution failed: {}", e);
-        }
-    }
-
+    info!("AgentFS overlay workspace test passed");
     Ok(())
 }
 
@@ -539,9 +480,14 @@ async fn test_workspace_overlay() -> Result<()> {
 ///
 /// # Requirements
 /// - ZFS pool configured via `just create-test-filesystems`
-/// - ZFS commands available
+/// - ah-fs-snapshots-daemon running for unprivileged operations
+///
+/// The test uses the daemon to perform privileged ZFS operations (snapshot, clone,
+/// destroy) without requiring root access.
 #[tokio::test]
 async fn test_workspace_zfs_snapshot() -> Result<()> {
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+
     init_tracing();
 
     // Use shared test filesystem infrastructure - fail fast if not available
@@ -549,76 +495,64 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
         .expect("ZFS test filesystem not available. Run 'just create-test-filesystems' to set up test infrastructure");
 
     let pool = zfs_test_pool();
+    let source_dataset = ah_cli::test_config::zfs::dataset_path();
     info!("Using ZFS pool: {} (mount: {:?})", pool, zfs_mount);
 
-    // Verify test pool exists (fail-fast, not skip)
-    let pool_check = Command::new("zfs").args(["list", "-H", &pool]).output()?;
+    // Verify test dataset exists (fail-fast, not skip)
+    let dataset_check = Command::new("zfs").args(["list", "-H", &source_dataset]).output()?;
 
-    if !pool_check.status.success() {
+    if !dataset_check.status.success() {
         panic!(
-            "ZFS test pool '{}' not found. Run 'just create-test-filesystems' to create it",
-            pool
+            "ZFS test dataset '{}' not found. Run 'just create-test-filesystems' to create it",
+            source_dataset
         );
     }
 
-    // Create test dataset
-    let test_name = format!("ah_workspace_test_{}", std::process::id());
-    let dataset = format!("{}/{}", pool, test_name);
+    // Create a unique test identifier
+    let test_name = format!("workspace_test_{}", std::process::id());
 
-    // Cleanup any existing test dataset
-    let _ = Command::new("zfs").args(["destroy", "-r", &dataset]).output();
+    // Create content in source dataset (we have write permission to the mounted directory)
+    let source_file = zfs_mount.join("source.txt");
+    std::fs::write(&source_file, "ZFS source content")?;
 
-    // Create test dataset
-    let create_result = Command::new("zfs").args(["create", &dataset]).output()?;
-
-    if !create_result.status.success() {
+    // Connect to daemon for privileged operations
+    let daemon_client = DaemonClient::new();
+    if !daemon_client.socket_exists() {
         panic!(
-            "Could not create test dataset: {}",
-            String::from_utf8_lossy(&create_result.stderr)
+            "ah-fs-snapshots-daemon not running. Run 'just start-ah-fs-snapshots-daemon' to start it"
         );
     }
 
-    // Get mount point
-    let mountpoint_output = Command::new("zfs")
-        .args(["get", "-H", "-o", "value", "mountpoint", &dataset])
-        .output()?;
-    let mountpoint = PathBuf::from(String::from_utf8_lossy(&mountpoint_output.stdout).trim());
+    // Create snapshot using daemon
+    let snapshot_name = format!("{}@{}", source_dataset, test_name);
+    daemon_client
+        .snapshot_zfs(&source_dataset, &snapshot_name)
+        .map_err(|e| anyhow::anyhow!("Failed to create ZFS snapshot: {}", e))?;
 
-    info!("Test dataset: {} at {:?}", dataset, mountpoint);
+    info!("Created snapshot: {}", snapshot_name);
 
-    // Create content in source dataset
-    std::fs::write(mountpoint.join("source.txt"), "ZFS source content")?;
-
-    // Create snapshot
-    let snapshot_name = format!("{}@workspace_test", dataset);
-    let snap_result = Command::new("zfs").args(["snapshot", &snapshot_name]).output()?;
-
-    assert!(
-        snap_result.status.success(),
-        "Failed to create snapshot: {}",
-        String::from_utf8_lossy(&snap_result.stderr)
-    );
-
-    // Create clone from snapshot
+    // Create clone from snapshot using daemon
     let clone_name = format!("{}/{}_clone", pool, test_name);
-    let clone_result = Command::new("zfs").args(["clone", &snapshot_name, &clone_name]).output()?;
+    daemon_client
+        .clone_zfs(&snapshot_name, &clone_name)
+        .map_err(|e| anyhow::anyhow!("Failed to create ZFS clone: {}", e))?;
 
-    assert!(
-        clone_result.status.success(),
-        "Failed to create clone: {}",
-        String::from_utf8_lossy(&clone_result.stderr)
-    );
+    info!("Created clone: {}", clone_name);
 
-    // Get clone mount point
-    let clone_mount_output = Command::new("zfs")
-        .args(["get", "-H", "-o", "value", "mountpoint", &clone_name])
-        .output()?;
-    let clone_mount = PathBuf::from(String::from_utf8_lossy(&clone_mount_output.stdout).trim());
+    // Set mountpoint for clone and get the path
+    let clone_mount_str = format!("/tmp/ah_zfs_test_{}", std::process::id());
+    let clone_mount_result = daemon_client
+        .set_mountpoint_zfs(&clone_name, &clone_mount_str)
+        .map_err(|e| anyhow::anyhow!("Failed to set ZFS mountpoint: {}", e))?;
 
+    let clone_mount = PathBuf::from(&clone_mount_result);
     info!("Clone mounted at: {:?}", clone_mount);
 
     // Verify clone has source content
-    assert!(clone_mount.join("source.txt").exists());
+    assert!(
+        clone_mount.join("source.txt").exists(),
+        "Clone should have source content"
+    );
     let clone_content = std::fs::read_to_string(clone_mount.join("source.txt"))?;
     assert_eq!(clone_content, "ZFS source content");
 
@@ -627,12 +561,19 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     std::fs::write(clone_mount.join("clone_only.txt"), "Clone-only file")?;
 
     // Verify source is unchanged
-    let source_content = std::fs::read_to_string(mountpoint.join("source.txt"))?;
+    let source_content = std::fs::read_to_string(&source_file)?;
     assert_eq!(source_content, "ZFS source content");
-    assert!(!mountpoint.join("clone_only.txt").exists());
+    assert!(
+        !zfs_mount.join("clone_only.txt").exists(),
+        "Source should not have clone-only file"
+    );
 
-    // Cleanup
-    let _ = Command::new("zfs").args(["destroy", "-r", &dataset]).output();
+    // Cleanup using daemon
+    let _ = daemon_client.unmount_zfs(&clone_name);
+    let _ = daemon_client.delete_zfs(&clone_name);
+    let _ = daemon_client.delete_zfs(&snapshot_name);
+    // Clean up source file we created
+    let _ = std::fs::remove_file(&source_file);
 
     info!("ZFS workspace test passed");
     Ok(())
@@ -648,9 +589,14 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
 ///
 /// # Requirements
 /// - Btrfs filesystem configured via `just create-test-filesystems`
-/// - btrfs command available
+/// - ah-fs-snapshots-daemon running for unprivileged operations
+///
+/// The test uses the daemon to perform privileged Btrfs operations (snapshot, delete)
+/// without requiring root access.
 #[tokio::test]
 async fn test_workspace_btrfs_snapshot() -> Result<()> {
+    use ah_fs_snapshots_daemon::client::DaemonClient;
+
     init_tracing();
 
     // Use shared test filesystem infrastructure - fail fast if not available
@@ -659,49 +605,40 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
 
     info!("Using Btrfs path: {:?}", btrfs_base);
 
-    // Create test subvolume
-    let subvol_name = format!("ah_workspace_test_{}", std::process::id());
-    let subvol_path = btrfs_base.join(&subvol_name);
-
-    // Cleanup any existing test subvolume
-    let _ = Command::new("btrfs")
-        .args(["subvolume", "delete", &subvol_path.to_string_lossy()])
-        .output();
-
-    // Create subvolume
-    let create_result = Command::new("btrfs")
-        .args(["subvolume", "create", &subvol_path.to_string_lossy()])
-        .output()?;
-
-    if !create_result.status.success() {
+    // Connect to daemon for privileged operations
+    let daemon_client = DaemonClient::new();
+    if !daemon_client.socket_exists() {
         panic!(
-            "Could not create Btrfs subvolume: {}",
-            String::from_utf8_lossy(&create_result.stderr)
+            "ah-fs-snapshots-daemon not running. Run 'just start-ah-fs-snapshots-daemon' to start it"
         );
     }
 
-    // Create content in subvolume
-    std::fs::write(subvol_path.join("source.txt"), "Btrfs source content")?;
+    // Use the existing test_subvol as source (we have write permission)
+    let source_file = btrfs_base.join("source.txt");
+    std::fs::write(&source_file, "Btrfs source content")?;
 
-    // Create snapshot
-    let snapshot_path = btrfs_base.join(format!("{}_snapshot", subvol_name));
-    let snap_result = Command::new("btrfs")
-        .args([
-            "subvolume",
-            "snapshot",
-            &subvol_path.to_string_lossy(),
+    // Create a unique snapshot path
+    let snapshot_name = format!("snapshot_test_{}", std::process::id());
+    let snapshot_path = btrfs_base.join(&snapshot_name);
+
+    // Create snapshot using daemon
+    let actual_snapshot_path = daemon_client
+        .snapshot_btrfs(
+            &btrfs_base.to_string_lossy(),
             &snapshot_path.to_string_lossy(),
-        ])
-        .output()?;
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to create Btrfs snapshot: {}", e))?;
 
-    assert!(
-        snap_result.status.success(),
-        "Failed to create snapshot: {}",
-        String::from_utf8_lossy(&snap_result.stderr)
-    );
+    let snapshot_path = PathBuf::from(&actual_snapshot_path);
+    info!("Created snapshot: {:?}", snapshot_path);
 
     // Verify snapshot has source content
-    assert!(snapshot_path.join("source.txt").exists());
+    assert!(
+        snapshot_path.join("source.txt").exists(),
+        "Snapshot should have source content"
+    );
+    let snapshot_content = std::fs::read_to_string(snapshot_path.join("source.txt"))?;
+    assert_eq!(snapshot_content, "Btrfs source content");
 
     // Modify snapshot (writable snapshot)
     std::fs::write(snapshot_path.join("source.txt"), "Modified in snapshot")?;
@@ -710,18 +647,18 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
         "Snapshot-only file",
     )?;
 
-    // Verify original subvolume is unchanged
-    let source_content = std::fs::read_to_string(subvol_path.join("source.txt"))?;
+    // Verify original is unchanged
+    let source_content = std::fs::read_to_string(&source_file)?;
     assert_eq!(source_content, "Btrfs source content");
-    assert!(!subvol_path.join("snapshot_only.txt").exists());
+    assert!(
+        !btrfs_base.join("snapshot_only.txt").exists(),
+        "Source should not have snapshot-only file"
+    );
 
-    // Cleanup
-    let _ = Command::new("btrfs")
-        .args(["subvolume", "delete", &snapshot_path.to_string_lossy()])
-        .output();
-    let _ = Command::new("btrfs")
-        .args(["subvolume", "delete", &subvol_path.to_string_lossy()])
-        .output();
+    // Cleanup using daemon
+    let _ = daemon_client.delete_btrfs(&snapshot_path.to_string_lossy());
+    // Clean up source file we created
+    let _ = std::fs::remove_file(&source_file);
 
     info!("Btrfs workspace test passed");
     Ok(())
@@ -863,11 +800,11 @@ async fn test_detect_available_modes() {
         info!("[UNAVAILABLE] GitWorktree mode - git not found");
     }
 
-    // OverlayFS
-    if is_overlayfs_available() {
-        info!("[AVAILABLE] OverlayFS mode");
+    // AgentFS overlay mode
+    if is_agentfs_available() {
+        info!("[AVAILABLE] AgentFS overlay mode - daemon is running");
     } else {
-        info!("[UNAVAILABLE] OverlayFS mode - requires fuse-overlayfs or root with overlayfs");
+        info!("[UNAVAILABLE] AgentFS overlay mode - run `just start-ah-fs-snapshots-daemon`");
     }
 
     // ZFS

@@ -261,7 +261,33 @@ impl TestFilesystemCapabilities {
 
     /// Check if the AgentFS daemon socket exists and is connectable.
     fn check_agentfs_socket() -> bool {
-        // AgentFS daemon socket locations to check
+        // First, try using the daemonctl to get the worktree-specific socket path.
+        // This is the most reliable way to find the correct socket since the daemon
+        // uses worktree-isolated paths to avoid conflicts between multiple worktrees.
+        if let Ok(output) =
+            Command::new("ah-fs-snapshots-daemonctl").arg("print-socket-path").output()
+        {
+            if output.status.success() {
+                let socket_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !socket_path.is_empty() && std::path::Path::new(&socket_path).exists() {
+                    debug!("Found AgentFS socket via daemonctl: {}", socket_path);
+                    return true;
+                }
+            }
+        }
+
+        // Also check environment variable for custom socket path
+        if let Ok(socket_path) = std::env::var("AGENTFS_SOCKET") {
+            if std::path::Path::new(&socket_path).exists() {
+                debug!(
+                    "Found AgentFS socket via AGENTFS_SOCKET env: {}",
+                    socket_path
+                );
+                return true;
+            }
+        }
+
+        // Fall back to checking standard socket locations
         let mut socket_paths = vec![
             // Standard locations for AgentFS socket
             "/run/agentfs/daemon.sock".to_string(),
@@ -271,7 +297,7 @@ impl TestFilesystemCapabilities {
         // User-specific location: /run/user/{uid}/agentfsd/ah-fs-snapshots-daemon
         if let Ok(uid) = std::env::var("UID").or_else(|_| {
             // Try to get UID from id command
-            std::process::Command::new("id")
+            Command::new("id")
                 .arg("-u")
                 .output()
                 .ok()
@@ -290,13 +316,6 @@ impl TestFilesystemCapabilities {
         for path in &socket_paths {
             if std::path::Path::new(path).exists() {
                 debug!("Found AgentFS socket at: {}", path);
-                return true;
-            }
-        }
-
-        // Also check environment variable for custom socket path
-        if let Ok(socket_path) = std::env::var("AGENTFS_SOCKET") {
-            if std::path::Path::new(&socket_path).exists() {
                 return true;
             }
         }
@@ -403,15 +422,17 @@ impl TestFilesystemCapabilities {
     /// Check if a specific working copy mode is available.
     ///
     /// Working copy modes (--working-copy flag):
-    /// - `in_place`: No isolation, direct repository access
-    /// - `worktree`: Git worktree-based isolation
-    /// - `cow_overlay`: Copy-on-write overlay (ZFS/Btrfs/AgentFS)
+    /// - `in_place` / `in-place`: No isolation, direct repository access
+    /// - `worktree` / `git_worktree`: Git worktree-based isolation
+    /// - `cow_overlay` / `cow-overlay` / `overlay`: Copy-on-write overlay (ZFS/Btrfs/AgentFS)
     /// - `auto`: Auto-select based on available providers
+    ///
+    /// Note: Accepts both snake_case (internal) and kebab-case (CLI) formats.
     pub fn is_mode_available(&self, mode: &str) -> bool {
         match mode {
-            "in_place" => true,
+            "in_place" | "in-place" => true,
             "worktree" | "git_worktree" => self.git_ready,
-            "cow_overlay" | "overlay" => {
+            "cow_overlay" | "cow-overlay" | "overlay" => {
                 // COW overlay is available if any COW-capable provider is ready
                 self.agentfs_ready || self.zfs_ready || self.btrfs_ready
             }

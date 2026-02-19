@@ -293,14 +293,17 @@ impl DaemonClient {
     }
 
     /// Create a Btrfs snapshot.
-    pub fn snapshot_btrfs(&self, source: &str, destination: &str) -> Result<(), DaemonError> {
+    ///
+    /// Returns the path of the created snapshot on success.
+    pub fn snapshot_btrfs(&self, source: &str, destination: &str) -> Result<String, DaemonError> {
         let response = self.send_request(Request::snapshot_btrfs(
             source.to_string(),
             destination.to_string(),
         ))?;
 
         match response {
-            Response::Success(_) => Ok(()),
+            Response::Success(_) => Ok(destination.to_string()),
+            Response::SuccessWithPath(path) => Ok(String::from_utf8_lossy(&path).to_string()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),
