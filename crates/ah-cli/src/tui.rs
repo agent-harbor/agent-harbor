@@ -2557,13 +2557,24 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
 
     // -- auto-generated instance name tests ------------------------------------
 
-    /// Verifies that `find_next_available_instance_name` returns a valid
-    /// numeric string starting at 2 (or higher if earlier slots are occupied).
+    /// Verifies that `find_next_available_instance_name` returns either a valid
+    /// numeric string starting at 2 (or higher if earlier slots are occupied),
+    /// or the `pid-<PID>` fallback when all 98 numeric slots are occupied
+    /// (e.g. from stale tmux sockets left by previous test runs).
     #[test]
     fn find_next_available_instance_name_returns_valid_number() {
         let name = find_next_available_instance_name();
-        let n: u32 = name.parse().unwrap_or_else(|_| panic!("expected numeric name, got: {name}"));
-        assert!(n >= 2, "auto-generated name must be >= 2, got: {n}");
+        if let Some(pid_str) = name.strip_prefix("pid-") {
+            // Fallback path: all numeric slots 2–99 are occupied.
+            let _pid: u32 = pid_str
+                .parse()
+                .unwrap_or_else(|_| panic!("pid fallback must be 'pid-<number>', got: {name}"));
+        } else {
+            let n: u32 = name
+                .parse()
+                .unwrap_or_else(|_| panic!("expected numeric name or pid-<N>, got: {name}"));
+            assert!(n >= 2, "auto-generated name must be >= 2, got: {n}");
+        }
         // The returned socket must NOT already have a tmux server.
         let socket = derive_instance_socket(Some(&name));
         assert!(
