@@ -154,10 +154,29 @@ fn acp_round_trip_json_normalized() {
 }
 
 /// Tests ACP round-trip recording captures terminal output and events.
+///
+/// # Known Issue
+///
+/// This test is currently failing because the mock-agent's llmResponse events
+/// (containing "round trip start" and "round trip done") are not being captured
+/// in the recording. The scenario timeline appears to terminate after the
+/// agentPermissionRequest without sending the subsequent llmResponse events.
+///
+/// Possible causes being investigated:
+/// 1. Scenario missing `- complete: true` at the end, causing early termination
+/// 2. Session/connection closing after permission grant before llmResponse is sent
+/// 3. Timing issue with how mock-agent processes the end of the timeline
+///
+/// The test assertion is correct - it expects llmResponse content to appear in
+/// the terminal output. The AHR recording captures the PTY output of the
+/// acp-client, which should include rendered messages from AgentMessageChunk events.
 #[test]
 fn acp_round_trip_recording() {
-    //TODO:(zah): Fix this test
-    skip_in_ci!("test needs to be fixed for CI environment");
+    // TODO: Fix mock-agent to ensure llmResponse events are sent before session ends.
+    // The scenario's llmResponse section should generate AgentMessageChunk events
+    // with content "round trip start" and "round trip done", but these are not
+    // appearing in the captured output.
+    skip_in_ci!("mock-agent llmResponse events not reaching client - needs investigation");
 
     if cfg!(windows) {
         return;
