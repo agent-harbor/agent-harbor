@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 89727ea778f22568d07509444e3c663d37caced5dfa302cf88e146d45b844146 # shrinks to arena_actions = [StopTask(0), ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode], side_events = [Status { status: Running, ts: 2026-02-19T12:11:00.266043602Z }, Status { status: Running, ts: 2026-02-19T12:11:00.266045983Z }, Status { status: Running, ts: 2026-02-19T12:11:00.266046567Z }, Status { status: Running, ts: 2026-02-19T12:11:00.266047089Z }, Status { status: Running, ts: 2026-02-19T12:11:00.266047337Z }]
+cc 9d1e1db5d0de8700b885231949d825d5e37c336ce8f8b1ff0d4e8edf0df296f1 # shrinks to arena_actions = [ToggleArenaMode, ActivateGoButton, StopTask(0), ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode, ToggleArenaMode], side_events = [Status { status: Running, ts: 2026-02-19T12:35:47.290971502Z }, Status { status: Running, ts: 2026-02-19T12:35:47.290973435Z }, Status { status: Running, ts: 2026-02-19T12:35:47.290974058Z }, Status { status: Running, ts: 2026-02-19T12:35:47.290974463Z }, Status { status: Running, ts: 2026-02-19T12:35:47.290974668Z }]
+cc e2516d3c9a7855e63981edea2c854295c7b082f2a405cb21dd261aa6f065c65d # shrinks to extra_actions = [PressTab, PressTab, PressTab, PressKey(KeyEvent { code: Right, modifiers: KeyModifiers(0x0), kind: Press, state: KeyEventState(0x0) }), PressEnter, DraftNewTask, TypeText("ῖ"), TypeText("a")], viewport = (80, 24)
+cc f3714bf840b00e8f37eb8f9eaf94ef04beef569349561675fa4ca40c5f68e3f9 # shrinks to actions = [PressTab, PressTab, PressTab, PressEnter, DraftNewTask, TypeText("\u{9d7}𪜀"), TypeText(""), TypeText(""), TypeText(""), TypeText("")]

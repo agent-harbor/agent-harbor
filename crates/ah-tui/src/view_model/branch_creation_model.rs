@@ -222,27 +222,42 @@ impl BranchCreationViewModel {
         self.validate_branch_name();
     }
 
-    /// Insert a character at the cursor position
+    /// Insert a character at the cursor position.
+    ///
+    /// `cursor_position` is always a byte offset aligned to a char boundary.
+    /// After insertion, cursor advances by the byte length of the inserted char.
     pub fn insert_char(&mut self, ch: char) {
-        if self.cursor_position <= self.branch_name.len() {
+        if self.cursor_position <= self.branch_name.len()
+            && self.branch_name.is_char_boundary(self.cursor_position)
+        {
             self.branch_name.insert(self.cursor_position, ch);
-            self.cursor_position += 1;
+            self.cursor_position += ch.len_utf8();
             self.validate_branch_name();
         }
     }
 
-    /// Delete the character before the cursor (backspace)
+    /// Delete the character before the cursor (backspace).
+    ///
+    /// Finds the previous char boundary and removes the character there.
     pub fn delete_char_backward(&mut self) {
         if self.cursor_position > 0 {
-            self.branch_name.remove(self.cursor_position - 1);
-            self.cursor_position -= 1;
+            // Find the byte offset of the previous character.
+            let prev = self.branch_name[..self.cursor_position]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.branch_name.remove(prev);
+            self.cursor_position = prev;
             self.validate_branch_name();
         }
     }
 
-    /// Delete the character at the cursor position (delete)
+    /// Delete the character at the cursor position (delete).
     pub fn delete_char_forward(&mut self) {
-        if self.cursor_position < self.branch_name.len() {
+        if self.cursor_position < self.branch_name.len()
+            && self.branch_name.is_char_boundary(self.cursor_position)
+        {
             self.branch_name.remove(self.cursor_position);
             self.validate_branch_name();
         }
@@ -258,84 +273,125 @@ impl BranchCreationViewModel {
         self.cursor_position = self.branch_name.len();
     }
 
-    /// Move cursor one character forward
+    /// Move cursor one character forward (to the next char boundary).
     pub fn move_cursor_forward(&mut self) {
         if self.cursor_position < self.branch_name.len() {
-            self.cursor_position += 1;
+            // Find the next char boundary after the current position.
+            let next = self.branch_name[self.cursor_position..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| self.cursor_position + i)
+                .unwrap_or(self.branch_name.len());
+            self.cursor_position = next;
         }
     }
 
-    /// Move cursor one character backward
+    /// Move cursor one character backward (to the previous char boundary).
     pub fn move_cursor_backward(&mut self) {
         if self.cursor_position > 0 {
-            self.cursor_position -= 1;
+            let prev = self.branch_name[..self.cursor_position]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.cursor_position = prev;
         }
     }
 
-    /// Move cursor forward one word
+    /// Move cursor forward one word.
+    ///
+    /// Uses char_indices to navigate by character while tracking byte offsets.
     pub fn move_cursor_forward_word(&mut self) {
-        let chars: Vec<char> = self.branch_name.chars().collect();
-        let mut pos = self.cursor_position;
+        let remaining = &self.branch_name[self.cursor_position..];
 
-        // Skip current word characters
-        while pos < chars.len() && Self::is_word_char(chars[pos]) {
-            pos += 1;
-        }
-        // Skip whitespace/separators
-        while pos < chars.len() && !Self::is_word_char(chars[pos]) {
-            pos += 1;
+        // Skip current word characters.
+        let mut chars = remaining.char_indices();
+        let mut byte_offset = 0;
+        for (i, ch) in chars.by_ref() {
+            if !Self::is_word_char(ch) {
+                byte_offset = i;
+                break;
+            }
+            byte_offset = i + ch.len_utf8();
         }
 
-        self.cursor_position = pos;
+        // Skip whitespace/separators.
+        let rest = &remaining[byte_offset..];
+        for (i, ch) in rest.char_indices() {
+            if Self::is_word_char(ch) {
+                byte_offset += i;
+                self.cursor_position += byte_offset;
+                return;
+            }
+        }
+
+        // Reached end of string.
+        self.cursor_position = self.branch_name.len();
     }
 
-    /// Move cursor backward one word
+    /// Move cursor backward one word.
+    ///
+    /// Uses char_indices to navigate by character while tracking byte offsets.
     pub fn move_cursor_backward_word(&mut self) {
-        let chars: Vec<char> = self.branch_name.chars().collect();
-        let mut pos = self.cursor_position;
-
-        pos = pos.saturating_sub(1);
-
-        // Skip whitespace/separators
-        while pos > 0 && !Self::is_word_char(chars[pos]) {
-            pos -= 1;
-        }
-        // Skip word characters
-        while pos > 0 && Self::is_word_char(chars[pos - 1]) {
-            pos -= 1;
+        if self.cursor_position == 0 {
+            return;
         }
 
-        self.cursor_position = pos;
+        let before = &self.branch_name[..self.cursor_position];
+        let chars: Vec<(usize, char)> = before.char_indices().collect();
+
+        if chars.is_empty() {
+            return;
+        }
+
+        let mut idx = chars.len() - 1;
+
+        // Skip whitespace/separators backwards.
+        while idx > 0 && !Self::is_word_char(chars[idx].1) {
+            idx -= 1;
+        }
+        // Skip word characters backwards.
+        while idx > 0 && Self::is_word_char(chars[idx - 1].1) {
+            idx -= 1;
+        }
+
+        self.cursor_position = chars[idx].0;
     }
 
-    /// Delete the word before the cursor (Ctrl+W)
+    /// Delete the word before the cursor (Ctrl+W).
+    ///
+    /// Uses byte offsets consistently for both cursor tracking and string slicing.
     pub fn delete_word_backward(&mut self) {
         if self.cursor_position == 0 {
             return;
         }
 
-        let chars: Vec<char> = self.branch_name.chars().collect();
-        let original_pos = self.cursor_position;
-        let mut new_pos = original_pos;
+        let before = &self.branch_name[..self.cursor_position];
+        let chars: Vec<(usize, char)> = before.char_indices().collect();
 
-        // Move backwards to find word start
-        new_pos = new_pos.saturating_sub(1);
-
-        // Skip whitespace/separators
-        while new_pos > 0 && !Self::is_word_char(chars[new_pos]) {
-            new_pos -= 1;
-        }
-        // Skip word characters
-        while new_pos > 0 && Self::is_word_char(chars[new_pos - 1]) {
-            new_pos -= 1;
+        if chars.is_empty() {
+            return;
         }
 
-        // Remove characters from new_pos to original_pos
-        if new_pos < original_pos {
-            let before: String = chars[..new_pos].iter().collect();
-            let after: String = chars[original_pos..].iter().collect();
-            self.branch_name = format!("{}{}", before, after);
-            self.cursor_position = new_pos;
+        let mut idx = chars.len() - 1;
+
+        // Skip whitespace/separators backwards.
+        while idx > 0 && !Self::is_word_char(chars[idx].1) {
+            idx -= 1;
+        }
+        // Skip word characters backwards.
+        while idx > 0 && Self::is_word_char(chars[idx - 1].1) {
+            idx -= 1;
+        }
+
+        let new_byte_pos = chars[idx].0;
+
+        // Remove characters from new_byte_pos to cursor_position.
+        if new_byte_pos < self.cursor_position {
+            let before_str = &self.branch_name[..new_byte_pos];
+            let after_str = &self.branch_name[self.cursor_position..];
+            self.branch_name = format!("{}{}", before_str, after_str);
+            self.cursor_position = new_byte_pos;
             self.validate_branch_name();
         }
     }
@@ -771,6 +827,179 @@ mod tests {
         // After error - can create again
         vm.set_error("Some error".to_string());
         assert!(vm.can_create());
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Regression: Unicode / multi-byte cursor navigation (DS-234)
+    //
+    // Before the fix, cursor_position was incremented/decremented by 1
+    // byte, which can land in the middle of a multi-byte UTF-8 char.
+    // String::insert() then panics at a non-char-boundary offset.
+    // ═══════════════════════════════════════════════════════════════════
+
+    #[test]
+    fn test_unicode_insert_multi_byte_no_panic() {
+        let mut vm = BranchCreationViewModel::default();
+        // Greek iota with perispomeni: ῖ = U+1FD6 = 3 bytes in UTF-8 (0xE1 0xBF 0x96)
+        vm.insert_char('a');
+        vm.insert_char('ῖ'); // 3-byte char
+        vm.insert_char('b');
+        assert_eq!(vm.branch_name, "aῖb");
+        assert_eq!(vm.cursor_position, 1 + 3 + 1); // 'a'(1) + 'ῖ'(3) + 'b'(1) = 5
+    }
+
+    #[test]
+    fn test_unicode_cursor_forward_backward() {
+        let mut vm = BranchCreationViewModel::default();
+        vm.set_branch_name("aῖb"); // byte offsets: a=0, ῖ=1..3, b=4
+
+        // Cursor is at end (5).
+        assert_eq!(vm.cursor_position, 5);
+
+        vm.move_cursor_backward(); // → before 'b' = byte 4
+        assert_eq!(vm.cursor_position, 4);
+
+        vm.move_cursor_backward(); // → before 'ῖ' = byte 1
+        assert_eq!(vm.cursor_position, 1);
+
+        vm.move_cursor_backward(); // → before 'a' = byte 0
+        assert_eq!(vm.cursor_position, 0);
+
+        vm.move_cursor_forward(); // → after 'a' = byte 1
+        assert_eq!(vm.cursor_position, 1);
+
+        vm.move_cursor_forward(); // → after 'ῖ' = byte 4
+        assert_eq!(vm.cursor_position, 4);
+    }
+
+    #[test]
+    fn test_unicode_delete_backward_multi_byte() {
+        let mut vm = BranchCreationViewModel::default();
+        vm.set_branch_name("aῖb");
+        // cursor at end (5)
+
+        vm.delete_char_backward(); // removes 'b' → "aῖ"
+        assert_eq!(vm.branch_name, "aῖ");
+        assert_eq!(vm.cursor_position, 4);
+
+        vm.delete_char_backward(); // removes 'ῖ' (3-byte) → "a"
+        assert_eq!(vm.branch_name, "a");
+        assert_eq!(vm.cursor_position, 1);
+    }
+
+    #[test]
+    fn test_unicode_delete_forward_multi_byte() {
+        let mut vm = BranchCreationViewModel::default();
+        vm.set_branch_name("aῖb");
+        vm.move_cursor_to_start();
+
+        vm.delete_char_forward(); // removes 'a' → "ῖb"
+        assert_eq!(vm.branch_name, "ῖb");
+        assert_eq!(vm.cursor_position, 0);
+
+        vm.delete_char_forward(); // removes 'ῖ' (3-byte) → "b"
+        assert_eq!(vm.branch_name, "b");
+        assert_eq!(vm.cursor_position, 0);
+    }
+
+    #[test]
+    fn test_unicode_word_movement() {
+        let mut vm = BranchCreationViewModel::default();
+        // "aaῖ-bbb" — word boundary at '-'. Byte offsets: a=0, a=1, ῖ=2..4, -=5, b=6, b=7, b=8
+        vm.set_branch_name("aaῖ/bbb"); // use '/' (valid branch char, non-word)
+
+        vm.move_cursor_to_start();
+        vm.move_cursor_forward_word(); // should skip "aaῖ" then "/" → land at 'b' = byte 6
+        assert_eq!(vm.cursor_position, 6);
+
+        vm.move_cursor_backward_word(); // should go back to start of "aaῖ" = byte 0
+        assert_eq!(vm.cursor_position, 0);
+    }
+
+    #[test]
+    fn test_unicode_delete_word_backward() {
+        let mut vm = BranchCreationViewModel::default();
+        vm.set_branch_name("aaῖ/bbb");
+        // cursor at end = byte 9
+
+        vm.delete_word_backward(); // delete "bbb" → "aaῖ/"
+        assert_eq!(vm.branch_name, "aaῖ/");
+        assert_eq!(vm.cursor_position, 6);
+
+        vm.delete_word_backward(); // delete "/" then "aaῖ" → depends on behavior
+        // Actually: skip non-word '/' then skip word "aaῖ" → delete "aaῖ/"
+        // But we're at pos 6, before is "aaῖ/", chars are [(0,'a'),(1,'a'),(2,'ῖ'),(5,'/')]
+        // idx=3 ('/'), not word → skip to idx=2 ('ῖ'), word → skip back while word → stop at idx=0
+        // So chars[0].0 = 0, delete from byte 0 to byte 6 → ""
+        assert_eq!(vm.branch_name, "");
+        assert_eq!(vm.cursor_position, 0);
+    }
+
+    #[test]
+    fn test_unicode_insert_at_middle_of_multi_byte_string() {
+        let mut vm = BranchCreationViewModel::default();
+        vm.set_branch_name("ῖῖ"); // Two 3-byte chars: bytes 0..2, 3..5
+        // cursor at end = byte 6
+
+        vm.move_cursor_backward(); // → byte 3 (before second ῖ)
+        assert_eq!(vm.cursor_position, 3);
+
+        vm.insert_char('x'); // Insert 'x' between the two ῖ chars
+        assert_eq!(vm.branch_name, "ῖxῖ");
+        assert_eq!(vm.cursor_position, 4); // 3 + 1 ('x')
+    }
+
+    #[test]
+    fn test_unicode_emoji_4byte_chars() {
+        let mut vm = BranchCreationViewModel::default();
+        // Note: emoji are invalid branch name chars, but cursor ops should still not panic
+        // even on invalid content. We test cursor ops only, not validation.
+        vm.branch_name = "a🎉b".to_string(); // 🎉 = 4 bytes
+        vm.cursor_position = vm.branch_name.len(); // 1 + 4 + 1 = 6
+
+        vm.move_cursor_backward(); // → byte 5
+        assert_eq!(vm.cursor_position, 5);
+
+        vm.move_cursor_backward(); // → byte 1 (before 🎉)
+        assert_eq!(vm.cursor_position, 1);
+
+        vm.move_cursor_forward(); // → byte 5 (after 🎉)
+        assert_eq!(vm.cursor_position, 5);
+
+        // Delete the emoji backward
+        vm.delete_char_backward(); // removes 🎉 → "ab"
+        assert_eq!(vm.branch_name, "ab");
+        assert_eq!(vm.cursor_position, 1);
+    }
+
+    #[test]
+    fn test_unicode_mixed_width_stress() {
+        let mut vm = BranchCreationViewModel::default();
+        // Mix of 1-byte, 2-byte, and 3-byte chars
+        // é = U+00E9 = 2 bytes, ñ = U+00F1 = 2 bytes, ü = U+00FC = 2 bytes
+        vm.branch_name = "aéñü".to_string();
+        vm.cursor_position = vm.branch_name.len(); // 1 + 2 + 2 + 2 = 7
+
+        // Navigate backward through each char
+        vm.move_cursor_backward(); // before ü → byte 5
+        assert_eq!(vm.cursor_position, 5);
+        vm.move_cursor_backward(); // before ñ → byte 3
+        assert_eq!(vm.cursor_position, 3);
+        vm.move_cursor_backward(); // before é → byte 1
+        assert_eq!(vm.cursor_position, 1);
+        vm.move_cursor_backward(); // before a → byte 0
+        assert_eq!(vm.cursor_position, 0);
+
+        // Forward to the end
+        vm.move_cursor_forward(); // after a → byte 1
+        vm.move_cursor_forward(); // after é → byte 3
+        vm.move_cursor_forward(); // after ñ → byte 5
+        vm.move_cursor_forward(); // after ü → byte 7
+        assert_eq!(vm.cursor_position, 7);
+
+        // One more forward should be no-op
+        vm.move_cursor_forward();
+        assert_eq!(vm.cursor_position, 7);
     }
 
     #[test]
