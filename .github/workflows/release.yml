@@ -125,6 +125,24 @@ jobs:
       - name: Build lightweight agent-harbor .rpm package
         run: nix develop -c just bundle-rpm
 
+      - name: Build lightweight agent-harbor-fs .apk package
+        run: nix develop -c just bundle-apk-fs
+
+      - name: Build lightweight agent-harbor-cli .apk package
+        run: nix develop -c just bundle-apk-cli
+
+      - name: Build lightweight agent-harbor .apk package
+        run: nix develop -c just bundle-apk
+
+      - name: Build lightweight agent-harbor-fs Arch package
+        run: nix develop -c just bundle-archlinux-fs
+
+      - name: Build lightweight agent-harbor-cli Arch package
+        run: nix develop -c just bundle-archlinux-cli
+
+      - name: Build lightweight agent-harbor Arch package
+        run: nix develop -c just bundle-archlinux
+
       # =======================================================================
       # Nix bundler packages (M18) - Fully self-contained (~77MB)
       # These bundle the entire Nix store closure for offline/air-gapped use.
@@ -262,6 +280,12 @@ jobs:
           echo ""
           echo "Lightweight packages (recommended for standard use):"
           ls dist/*.deb dist/*.rpm 2>/dev/null | grep -v '\-nix' || echo "  (none)"
+          echo ""
+          echo "Alpine APK packages:"
+          ls dist/*.apk 2>/dev/null || echo "  (none)"
+          echo ""
+          echo "Arch Linux packages:"
+          ls dist/*.pkg.tar.zst 2>/dev/null || echo "  (none)"
           echo ""
           echo "Nix bundler packages (for offline/air-gapped environments):"
           ls dist/*-nix*.deb dist/*-nix*.rpm 2>/dev/null || echo "  (none)"
