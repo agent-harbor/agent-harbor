@@ -60,16 +60,19 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 - Title summarization SHOULD prefer actionable task statements over meta/status chatter.
 - Arena and multi-agent tasks MAY add a lightweight prefix to the title to aid scanning.
 
-### R4: Default model selection (non-arena by default)
+### R4: Default draft agent behavior (non-arena by default)
 
 - The new draft card defaults to arena mode disabled.
-- Default model (Codex):
-  - model id: `gpt-5.3-codex`
-  - display name: "GPT-5.3 Codex"
-  - Fallback models: `gpt-5.2-codex`, `gpt-5.2-codex/high`, `gpt-5.2-codex/medium`, `gpt-5.2-codex/low`, `gpt-5.1-codex`, `gpt-5.1-codex-mini`, `gpt-5.1`
+- Fresh users (no `default_agents` configured) start with no pre-selected model (`AGENTS` placeholder).
+- After the agent catalog loads, drafts that are still empty auto-select the best available agent
+  (priority: Claude > Codex > OpenCode > first available).
+- If `default_agents` is configured, the draft keeps the primary provider only (no implicit arena)
+  and normalizes model IDs by stripping effort suffixes for launch compatibility.
 - When arena mode is enabled, the UI SHOULD pick a default opponent model (Claude):
   - model id: `opus`
   - display name: "Claude Opus 4.6"
+- For Claude-primary arena drafts, Codex opponent preference currently targets `gpt-5.2-codex`
+  first and falls back to other available Codex variants.
 - If the exact default models are unavailable in the local catalog, the UI SHOULD fall back
   to the best available model within the same provider family.
 - Agent/model catalogs SHOULD auto-refresh while the dashboard is open so new provider models
@@ -107,12 +110,14 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 
 ### R8: Repository path selector clarity
 
-✅ **Implemented** — `RepositorySelectorViewModel` with full fuzzy search, pinning, sort orders, and virtual scrolling.
+✅ **Implemented (core)** — `RepositorySelectorViewModel` with fuzzy search, sort orders, and virtual scrolling.
 
 - Repository selection MUST accept manually typed directory paths.
 - While typing a filesystem path, the modal SHOULD show available child directories for the current path level.
 - Temporary/stale path noise (for example under `/tmp`) SHOULD be filtered from default enumerated repository lists.
-- ✅ **Implemented**: Fuzzy search across repository name, path, and remote URL with exact-substring and character-by-character matching. Pinned repositories always sort first. Sort orders: RecentFirst (default), Alphabetical, ByPath, ByRelevance.
+- ✅ **Implemented**: Fuzzy search across repository name, path, and remote URL with exact-substring and character-by-character matching. Sort orders: RecentFirst (default), Alphabetical, ByPath, ByRelevance.
+- Pin-first sorting is implemented in metadata-backed selector paths; current dashboard integration
+  uses the simple repository enumerator path where pin metadata is not yet surfaced.
 
 ### R9: Draft input + modal interaction hardening
 
@@ -124,7 +129,8 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 - Tasks MUST transition from `Running` to terminal card type (`Completed`/`Failed`/etc.) when terminal status events arrive.
 - Tasks that emit login/reprompt-wait logs (or raw ACP `end_turn`) MUST transition to `Completed`
   so cards switch from `Stop` to `Clear` without requiring an error path.
-- If event streams close unexpectedly without terminal status, tasks MUST move to a terminal failure state instead of appearing indefinitely running.
+- If event streams close unexpectedly without terminal status, tasks MUST move to a terminal state
+  (current defensive fallback: `Completed` + `Clear`) instead of appearing indefinitely running.
 - Stop action MUST send an interrupt (Ctrl+C) only; it must not hard-terminate sessions.
 - Clear action MUST force-terminate task sessions/windows and remove the card.
 - Clearing tasks and exiting the dashboard MUST best-effort clean up AH tmux windows and AH task sessions to prevent orphan buildup.

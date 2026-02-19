@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Dashboard MVP scope is fully covered by automated regressions. Keep running targeted regressions for any new bugfix and update the scenario artifact/status file with each new issue.
-  :last_updated: 2026-02-06
+  :last_updated: 2026-02-19
   :current_milestone: M4
   :END:
 
@@ -117,12 +117,13 @@
 
 *** Deliverables
     - [x] New draft defaults to non-arena mode.
-    - [x] Default model uses ChatGPT-compatible Codex ID (no effort suffixes).
+    - [x] Fresh-user draft starts with no pre-selected model and auto-selects best available agent after catalog load.
+    - [x] Configured default agents are sanitized to primary-provider-only, launch-compatible model IDs (no effort suffixes).
     - [x] Arena opponent selection enforces different-provider pairing.
 
 *** Verification
     - test_name: test_dashboard_default_draft_is_single_codex
-      description: Verifies default non-arena draft + Codex default model.
+      description: Verifies fresh-user default non-arena draft starts with no pre-selected agent/model.
       file: crates/ah-tui/tests/dashboard_defaults_tests.rs
       status: passing
 
@@ -181,7 +182,7 @@
     - [x] Repository selector accepts manually typed directory paths.
     - [x] Repository selector shows directory-level suggestions while typing path prefixes/levels.
     - [x] Task cards transition to Completed/Clear on terminal completion status events.
-    - [x] Closed task event streams fallback to Failed terminal state instead of lingering Running.
+    - [x] Closed task event streams fallback to Completed terminal state (Clear path) instead of lingering Running.
     - [x] Stop action sends interrupt-only signal (Ctrl+C) and does not escalate to hard kill.
     - [x] Clear action force-terminates mapped task sessions before removing cards/windows.
     - [x] Clearing tasks and exiting dashboard cleans AH task windows/sessions (including pane metadata fallback when windows are renamed).
@@ -231,7 +232,7 @@
       status: passing
 
     - test_name: task_marks_failed_when_event_stream_closes_without_terminal_status
-      description: Closed event stream fallback marks task Failed.
+      description: Closed event stream fallback marks task Completed (test name retained for history).
       file: crates/ah-tui/tests/task_launch_defaults_tests.rs
       status: passing
 

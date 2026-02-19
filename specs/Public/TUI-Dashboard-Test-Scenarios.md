@@ -94,14 +94,14 @@ Legend:
 - `DS-081` Title summary strips leading request phrases before scoring. `AUTO-PASS`
   Test: `test_summarize_description_strips_leading_request_phrase` (`crates/ah-tui/src/view_model/task_title.rs`)
   Live QA: Confirmed via DS-020 — "Please help me with the following task:" was treated as request phrase and skipped.
-- `DS-211` Card titles truncated to ~60 chars with word-boundary break. `AUTO-PASS`
+- `DS-243` Card titles truncated to ~60 chars with word-boundary break. `AUTO-PASS`
   Test: `test_trim_title_respects_max_60_chars`, `test_trim_title_breaks_at_word_boundary`, `test_trim_title_no_truncation_for_short_strings` (`crates/ah-tui/src/view_model/task_title.rs`)
   Root cause: `MAX_TITLE_CHARS` was 96 — single-sentence prompts returned the full verbatim sentence,
   producing overly long card titles that overflowed the card width.
   Fix: Reduced `MAX_TITLE_CHARS` from 96 to 60 and improved `trim_title_length` to break at a word
   boundary (last space within the trailing ~20% of the truncated string) instead of cutting mid-word.
   Focus: task_title.rs, card rendering width budget.
-- `DS-212` Arena cards show summarized task description with ⚔ prefix instead of "Agent vs Agent". `AUTO-PASS`
+- `DS-244` Arena cards show summarized task description with ⚔ prefix instead of "Agent vs Agent". `AUTO-PASS`
   Root cause: `dashboard_model.rs` only applied `summarize_description()` when `!card_arena_mode_enabled`,
   so arena cards skipped the description and fell through to `format_title_from_execution()` which
   generated "Arena: Agent1 vs Agent2" because `task.activity` is empty at launch time.
@@ -111,9 +111,9 @@ Legend:
 
 ## C) Defaults, Models, and Agent Loading
 
-- `DS-022` New draft defaults to non-arena single Codex. `AUTO-PASS`
+- `DS-022` New draft defaults to non-arena with no pre-selected agent/model for fresh users. `AUTO-PASS`
   Test: `test_dashboard_default_draft_is_single_codex` (`crates/ah-tui/tests/dashboard_defaults_tests.rs`)
-  Live QA: Draft card footer shows "🤖 GPT-5.2 Codex" as default model selection.
+  Live QA: Fresh launch shows `AGENTS` placeholder (no pre-selected model). Auto-select on catalog load is covered by DS-237.
 - `DS-023` Default draft sanitizes cross-provider defaults and effort suffixes. `AUTO-PASS`
   Test: `test_dashboard_default_draft_sanitizes_cross_provider_defaults_and_effort_suffixes` (`crates/ah-tui/tests/dashboard_defaults_tests.rs`)
   Live QA: Agent Selection modal shows clean model names without effort suffixes or cross-provider artifacts.
@@ -232,7 +232,7 @@ Legend:
 - `DS-048` Login prompt logs transition task to Completed/Clear for reprompt handling (Codex). `AUTO-PASS`
   Test: `codex_login_prompt_log_marks_task_completed_for_reprompt` (`crates/ah-tui/tests/event_processing_tests.rs`)
   Live QA: Automated test covers Codex-specific detection. Overall lifecycle verified live.
-- `DS-213` Branch switch detected from SandboxCommandStarted events and reflected on card. `AUTO-PASS`
+- `DS-245` Branch switch detected from SandboxCommandStarted events and reflected on card. `AUTO-PASS`
   Test: `process_event_updates_branch_on_sandbox_command`, `detect_branch_git_checkout`,
   `detect_branch_git_checkout_create`, `detect_branch_git_switch`, `detect_branch_git_switch_create`,
   `detect_branch_ignores_file_checkout`, `detect_branch_ignores_non_git`, `detect_branch_ignores_detach`,
@@ -244,7 +244,7 @@ Legend:
   `git switch`, and `git switch -c` patterns. Added `detect_branch_from_args()` for `CommandStart`
   events (kernel-level command tracing). Both update `metadata.branch` and `info.source_branch`.
   Focus: task_execution.rs, SandboxCommandStarted, CommandStart, metadata.branch.
-- `DS-214` Repo/working directory changes reflected on dashboard cards. `AUTO-PASS`
+- `DS-246` Repo/working directory changes reflected on dashboard cards. `AUTO-PASS`
   Test: `process_event_updates_repo_on_sandbox_cwd`, `repo_label_from_path_extracts_dir_name`,
   `repo_label_from_path_root` (`crates/ah-tui/src/view_model/task_execution.rs`)
   Root cause: `metadata.repository` was set once at card creation and never updated. The
@@ -575,7 +575,7 @@ Legend:
   Test: `task_card_empty_space_has_explicit_background` (`crates/ah-tui/tests/dashboard_grid_render.rs`)
   Live QA: Captured agent pane with escape sequences (`-e` flag). All rows use consistent RGB backgrounds: margin `48;2;30;30;45` and content `48;2;20;20;30`. Blank rows below agent output use identical colors as text rows — no stripe artifacts.
   Related: DS-083/DS-084 (tmux background consistency).
-- `DS-215` Terminal cleanup (LeaveAlternateScreen, DisableRawMode) runs before tmux session kill to prevent gibberish. `MANUAL-PENDING`
+- `DS-247` Terminal cleanup (LeaveAlternateScreen, DisableRawMode) runs before tmux session kill to prevent gibberish. `MANUAL-PENDING`
   Root cause: In `dashboard_loop.rs`, `terminal::cleanup_terminal()` was called AFTER the tmux
   `kill-session` block. When tmux kills the session it closes stdout/stderr, so cleanup escape
   sequences couldn't reach the terminal — they got buffered and dumped as gibberish when the
@@ -1017,7 +1017,7 @@ Legend:
   `resolve_exe_path_returns_canonical_for_valid_file` in `agent_executor.rs`.
   Focus: agent_executor.rs, /proc/self/exe, binary replacement, development workflow.
 
-- `DS-216` PostToolUse snapshot hook only fires for file-modifying tools (Bash, Write, Edit, NotebookEdit, MultiEdit). `AUTO-PASS`
+- `DS-248` PostToolUse snapshot hook only fires for file-modifying tools (Bash, Write, Edit, NotebookEdit, MultiEdit). `AUTO-PASS`
   Test: `hook_matcher_only_matches_file_modifying_tools` (`crates/ah-agents/src/claude.rs`)
   Root cause: The snapshot hook in `claude.rs` registered `"matcher": ".*"` which matched ALL tools.
   The snapshot command fired after Read, Grep, Glob, etc. — either failing or producing wasteful
