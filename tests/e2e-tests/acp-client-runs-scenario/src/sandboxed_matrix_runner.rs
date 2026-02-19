@@ -77,7 +77,6 @@ use crate::config_gen;
 use crate::fs_verification::{CleanupVerifier, FsVerificationResult, FsVerifier};
 use crate::native_tui_harness::NativeTuiHarnessBuilder;
 use crate::orchestrator::TestOrchestrator;
-use crate::port_allocator::allocate_port;
 use crate::rest_task_harness::RestTaskHarnessBuilder;
 use crate::sandbox_verification::{ProfileBasedVerifier, SandboxVerificationResult};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
@@ -1680,17 +1679,14 @@ async fn run_scenario_via_rest_api(
 
     // For real agents, we need to spawn the LLM API Proxy first
     let (mut harness, _proxy_handle) = if agent.requires_proxy() {
-        // Allocate a port for the proxy
-        let proxy_port =
-            allocate_port().await.context("Failed to allocate port for LLM API Proxy")?;
-
         info!(
-            "Spawning LLM API Proxy on port {} for {} agent",
-            proxy_port,
+            "Spawning LLM API Proxy with dynamic port for {} agent",
             agent.binary_name()
         );
 
-        // Create orchestrator and spawn proxy
+        // Create orchestrator and spawn proxy with dynamic port allocation (port=0).
+        // This avoids race conditions when tests run in parallel - the OS assigns
+        // an available port, and we discover it from the proxy's stdout.
         let mut orchestrator = TestOrchestrator::new()
             .with_working_dir(source_path)
             .with_spawn_timeout(Duration::from_secs(30))
@@ -1702,7 +1698,7 @@ async fn run_scenario_via_rest_api(
         let proxy = orchestrator
             .spawn_proxy_for_agent_with_options(
                 scenario_path,
-                proxy_port,
+                0, // Dynamic port allocation - OS assigns available port
                 agent,
                 None,
                 request_log_path.as_deref(),
@@ -1710,9 +1706,10 @@ async fn run_scenario_via_rest_api(
             .await
             .context("Failed to spawn LLM API Proxy")?;
 
+        let proxy_port = proxy.port();
         info!(
             "LLM API Proxy started on port {} (PID: {})",
-            proxy.port(),
+            proxy_port,
             proxy.pid()
         );
 
