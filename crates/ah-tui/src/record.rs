@@ -807,6 +807,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         info!("Session ID: {}", session_id);
     }
 
+    // Detect tmux environment early for terminal configuration decisions
+    let in_tmux = std::env::var_os("TMUX").is_some();
+    debug!(in_tmux, "Environment detection");
+
     if args.passthrough && args.session_socket.is_none() {
         anyhow::bail!("--passthrough requires --session-socket");
     }
@@ -847,6 +851,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // handler and arrives character-by-character, breaking bulk paste
         // forwarding to the agent PTY.
         config.bracketed_paste = true;
+        // Disable alternate screen in tmux to preserve scrollback for auto-scroll
+        if in_tmux {
+            config.alternate_screen = false;
+        }
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
     }
@@ -1176,8 +1184,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         )
     };
 
-    // Set up viewer if not in headless mode
-    let mut viewer_setup = if !args.headless {
+    // Set up viewer if not in headless mode AND not in tmux.
+    // In tmux panes, skip the viewer (ratatui) entirely and mirror raw PTY output
+    // instead. This creates natural scrollback for terminal-level auto-scroll during
+    // drag-selection, while ratatui's frame-based rendering prevents scrollback.
+    let mut viewer_setup = if !args.headless && !in_tmux {
         info!("Setting up live viewer");
 
         // Create viewer configuration (viewer gets full terminal size)
@@ -1217,7 +1228,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // viewer's virtual frame scrollback. Text selection uses Shift+drag
         // to bypass application mouse tracking (standard in Ghostty,
         // Alacritty, iTerm2, etc.).
-        let in_tmux = std::env::var_os("TMUX").is_some();
         let mut config = TerminalConfig::minimal();
         debug!(in_tmux, "Setting up terminal");
         config.install_signal_handlers = false; // We already set up signal handlers above
@@ -1242,7 +1252,19 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
         Some((view_model, viewer_config, terminal))
     } else {
-        // Drop the receiver since we won't use it in headless mode
+        // In tmux mode (not headless), set up terminal without viewer.
+        // This enables input handling while keeping PTY mirroring for scrollback.
+        if in_tmux && !args.headless {
+            info!("Setting up terminal for tmux mode (no viewer)");
+            let mut config = TerminalConfig::minimal();
+            config.install_signal_handlers = false; // Already set up above
+            config.mouse_capture = false; // Let tmux handle mouse events
+            config.bracketed_paste = true; // Enable paste aggregation
+            config.alternate_screen = false; // Stay in primary screen for scrollback
+            terminal::setup_terminal(config)
+                .map_err(|e| anyhow::anyhow!("Failed to setup terminal for tmux mode: {}", e))?;
+        }
+        // Drop the receiver since we won't use it in headless/tmux mode
         None
     };
 
@@ -1628,6 +1650,39 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                             _ => {}
                         }
+                    } else if in_tmux {
+                        // Tmux mode (no viewer): forward all input directly to PTY
+                        match event {
+                            Event::Key(key) => {
+                                debug!(
+                                    key_code = ?key.code,
+                                    modifiers = ?key.modifiers,
+                                    "Tmux mode: forwarding key to PTY"
+                                );
+
+                                // Convert key event to bytes and forward to PTY
+                                let app_cursor_mode = session.term_features().app_cursor_1;
+                                if let Some(key_bytes) = terminal::key_event_to_bytes_with_features(
+                                    &key,
+                                    app_cursor_mode,
+                                ) {
+                                    let _ = session.write_input(&key_bytes);
+                                }
+                            }
+                            Event::Paste(text) => {
+                                debug!(len = text.len(), "Tmux mode: forwarding paste to PTY");
+                                let feats = session.term_features();
+                                let payload = build_paste_payload(&text, feats.bracketed_paste_2004);
+                                let _ = session.write_input(&payload);
+                            }
+                            Event::Resize(width, height) => {
+                                debug!(width, height, "Tmux mode: handling resize");
+                                if let Err(e) = pty_control.resize(width, height) {
+                                    warn!(error = %e, width, height, "Failed to resize PTY in tmux mode");
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 } else {
                     debug!("Input event channel closed; disabling input handling");
@@ -1774,12 +1829,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
-                        // Mirror PTY output to stdout in headless mode so the agent's
-                        // native TUI renders directly in the tmux pane. Mouse tracking
-                        // and alternate screen sequences are stripped so tmux's key-table
-                        // bindings (drag-to-select, wheel scroll) work and the pane stays
-                        // in primary screen (preserving scrollback for dead-pane scroll).
-                        if args.headless {
+                        // Mirror PTY output to stdout in headless mode OR tmux mode so the
+                        // agent's output renders directly in the pane. Mouse tracking and
+                        // alternate screen sequences are stripped so tmux's key-table bindings
+                        // (drag-to-select, wheel scroll) work and the pane stays in primary
+                        // screen (preserving scrollback for dead-pane scroll and auto-scroll).
+                        if args.headless || in_tmux {
                             if let PtyEvent::Data(data) = &pty_event {
                                 filtered_buf.clear();
                                 headless_filter.filter_chunk(data, &mut filtered_buf);
