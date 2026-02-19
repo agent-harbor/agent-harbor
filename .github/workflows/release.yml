@@ -899,10 +899,13 @@ jobs:
       - name: Find package files
         id: find-packages
         run: |
-          # Find the .deb, .rpm, and AppImage files
-          DEB_FILE=$(find dist/ -name '*.deb' -type f | head -1)
-          RPM_FILE=$(find dist/ -name '*.rpm' -type f | head -1)
-          APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | head -1)
+          # Find the .deb, .rpm, and AppImage files.
+          # Use agent-harbor-fs-* for .deb/.rpm: it is self-contained (no
+          # inter-package dependencies) so it can be installed standalone.
+          # The -cli package depends on -fs and would fail without it.
+          DEB_FILE=$(find dist/ -name 'agent-harbor-fs-*.deb' -type f | sort | head -1)
+          RPM_FILE=$(find dist/ -name 'agent-harbor-fs-*.rpm' -type f | sort | head -1)
+          APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
           echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
