@@ -2505,6 +2505,17 @@ impl ViewModel {
                     software: AgentSoftware::Codex,
                     version: "latest".to_string(),
                 },
+                model: "gpt-5.3-codex".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: Some("GPT-5.3 Codex".to_string()),
+                acp_stdio_launch_command: None,
+            },
+            AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
                 model: "gpt-5.2-codex".to_string(),
                 count: 1,
                 settings: std::collections::HashMap::new(),
