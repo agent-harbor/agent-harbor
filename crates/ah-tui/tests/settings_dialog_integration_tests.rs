@@ -145,6 +145,12 @@ fn test_settings_dialog_keyboard_field_navigation() {
 }
 
 /// Verifies that Tab/BackTab navigate tabs and Enter saves changes and closes the settings modal.
+///
+/// The Enter handler in the dashboard persists settings to disk via `save_to_scope()` before
+/// closing the modal. If that I/O fails the modal stays open — which caused intermittent
+/// failures when the default User scope pointed at a path with transient write issues.
+/// We fix this by routing the settings dialog to a temporary Project scope so writes are
+/// isolated and deterministic.
 #[test]
 fn test_keyboard_tab_and_enter_save_in_settings_modal() {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -173,6 +179,14 @@ fn test_keyboard_tab_and_enter_save_in_settings_modal() {
         ),
         "Should start on General tab (log: {log_hint})"
     );
+
+    // Route save_to_scope() to a temporary directory so the test never touches the
+    // real user config and cannot fail due to concurrent writes or filesystem issues.
+    let tmp_project = tempfile::tempdir().expect("create temp dir for settings save");
+    if let Some(state) = vm.settings_dialog.as_mut() {
+        state.project_root = Some(tmp_project.path().to_path_buf());
+        state.config_scope = ah_tui::view_model::settings_dialog::ConfigurationScope::Project;
+    }
 
     // Press plain Tab to move to next tab
     vm.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::empty()));

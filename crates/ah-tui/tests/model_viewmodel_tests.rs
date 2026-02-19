@@ -1294,9 +1294,9 @@ mod viewmodel_tests {
                     // Should have all available agents from the catalog.
                     // Each model variant is a separate entry:
                     // Claude (Opus, Sonnet 4.5, Haiku 4.5, Sonnet 3.5, Haiku 3.5) +
-                    // Codex (5.2, 5.2/high, 5.2/medium, 5.2/low, 5.1, 5.1 Mini, 5.1) +
-                    // Copilot + Gemini + OpenCode + Cursor CLI + Goose = 17 agents
-                    assert_eq!(options.len(), 17);
+                    // Codex (5.3, 5.2, 5.2/high, 5.2/medium, 5.2/low, 5.1, 5.1 Mini, 5.1) +
+                    // Copilot + Gemini + OpenCode + Cursor CLI + Goose = 18 agents
+                    assert_eq!(options.len(), 18);
                     // Find the "Claude Opus 4.6" that was selected
                     let test_model =
                         options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
