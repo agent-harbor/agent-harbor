@@ -1465,10 +1465,25 @@ impl TuiArgs {
         //
         // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
 
+        // Disable tmux mouse mode to allow terminal-level text selection with auto-scroll.
+        //
+        // With mouse mode OFF:
+        //   - Ghostty (or other terminal emulators) handles text selection natively
+        //   - Auto-scroll during drag works (terminal feature)
+        //   - No tmux copy-mode position indicator
+        //   - Pane selection requires keyboard (Ctrl+b arrow keys, F1/F2)
+        //
+        // With mouse mode ON:
+        //   - tmux intercepts mouse events
+        //   - tmux copy-mode handles selection (no auto-scroll)
+        //   - Can click to select panes
+        //
+        // Trade-off: We prioritize auto-scroll selection over click-to-select-pane.
+        // Users can navigate with F1 (dashboard), F2 (agent), Ctrl+b arrow keys.
         let status = ah_mux::tmux::tmux_command()
-            .args(["set-option", "-g", "mouse", "on"])
+            .args(["set-option", "-g", "mouse", "off"])
             .status()
-            .context("Failed to enable tmux mouse mode")?;
+            .context("Failed to disable tmux mouse mode")?;
         if !status.success() {
             anyhow::bail!("tmux set-option failed for mouse mode");
         }
@@ -2181,11 +2196,12 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
         let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
 
-        // Mouse mode must be set globally (`-g`), not per-session, because the
-        // dashboard and agent windows live in separate tmux sessions on the same server.
+        // Mouse mode must be disabled globally to allow terminal-level selection with auto-scroll.
+        // With mouse off, Ghostty (or other terminal emulators) handle text selection natively,
+        // providing auto-scroll during drag. Users navigate panes with F1/F2 and Ctrl+b keys.
         assert!(
-            tmux_log.contains("set-option -g mouse on"),
-            "expected mouse mode enabled globally (log: {log_hint})"
+            tmux_log.contains("set-option -g mouse off"),
+            "expected mouse mode disabled globally for terminal auto-scroll (log: {log_hint})"
         );
 
         // MouseDown1Pane, DoubleClick1Pane, TripleClick1Pane must be UNBOUND so
