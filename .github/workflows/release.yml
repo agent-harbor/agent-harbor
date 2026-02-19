@@ -694,12 +694,23 @@ jobs:
         run: |
           echo "$CERTIFICATE" | base64 --decode > certificate.p12
 
-          /usr/bin/security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-          /usr/bin/security default-keychain -s build.keychain
-          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          # Use an absolute path for the keychain to avoid permission issues
+          # on self-hosted runners where ~/Library/Keychains may not be writable.
+          KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
+
+          # Remove any stale keychain from a previous run that may not have
+          # cleaned up properly (e.g. if the runner was interrupted).
+          /usr/bin/security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
+
+          /usr/bin/security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          /usr/bin/security default-keychain -s "$KEYCHAIN_PATH"
+          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # Prevent the keychain from auto-locking during long builds
+          /usr/bin/security set-keychain-settings -t 3600 -u "$KEYCHAIN_PATH"
 
           /usr/bin/security import certificate.p12 \
-              -k build.keychain \
+              -k "$KEYCHAIN_PATH" \
               -P "$CERTIFICATE_PWD" \
               -T /usr/bin/codesign
 
@@ -707,7 +718,10 @@ jobs:
           # Reference: https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development
           /usr/bin/security set-key-partition-list \
               -S apple-tool:,apple:,codesign: \
-              -s -k "$KEYCHAIN_PASSWORD" build.keychain
+              -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          # Also add it to the search list so codesign can find the certificate
+          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" $(/usr/bin/security list-keychains -d user | tr -d '"')
 
           rm certificate.p12
 
@@ -861,7 +875,8 @@ jobs:
         if: always()
         shell: /bin/bash -e {0}
         run: |
-          /usr/bin/security delete-keychain build.keychain || true
+          KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
+          /usr/bin/security delete-keychain "$KEYCHAIN_PATH" || true
           rm -f ~/private_keys/AuthKey.p8 || true
           # Remove provisioning profiles (may not exist if secrets weren't configured)
           rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
