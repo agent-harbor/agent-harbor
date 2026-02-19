@@ -83,14 +83,28 @@ Shell completions are provided via the `ah shell-completion` command group. They
 
 ### 1) TUI
 
-- `ah` or `ah tui [--multiplexer <tmux|zellij|screen|auto>] [--attach] [--new] [--remote-server <NAME|URL>]` — Auto-attaches to or launches the configured multiplexer session, then starts the TUI dashboard within it. See [TUI-PRD](TUI-PRD.md) for full UI details and flows.
+- `ah` or `ah tui [--multiplexer <tmux|zellij|screen|auto>] [--name <NAME>] [--remote-server <NAME|URL>]` — Auto-attaches to or launches the configured multiplexer session, then starts the TUI dashboard within it. See [TUI-PRD](TUI-PRD.md) for full UI details and flows.
 - `ah tui dashboard [--multiplexer <tmux|zellij|screen>] [--remote-server <NAME|URL>]` — Launches the TUI dashboard directly (for use within multiplexer windows).
 - The main `ah tui` command handles multiplexer session management; the `dashboard` subcommand provides the actual task management interface.
 - With `--remote-server` (or configured `remote-server`), the same dashboard is presented, but task windows may attach to remote sessions over SSH. See [Multi‑OS Testing](Multi-OS-Testing.md) for details on QUIC control plane, SSH via HTTP CONNECT, and client‑side relay in hybrid fleets.
 
-The default value of the `tui.multiplexer` configuration value is `auto` which attempts to detect whether the `ah tui` command was launched in an already supporter terminal or a multiplexer. If a supported terminal is detected, the `ah tui` invocation is replaced with an `ah tui dashboard` process (i.e. using exec).
+The default value of the `tui.multiplexer` configuration value is `auto` which attempts to detect whether the `ah tui` command was launched in an already supported terminal or a multiplexer. If a supported terminal is detected, the `ah tui` invocation is replaced with an `ah tui dashboard` process (i.e. using exec).
 
-When multiplexer is set to a specific value, `ah tui` attaches to an existing AH session of the specified multiplexer or launches a new one. Specifying the `--new` flag forces the creation of a new session. Specifying `--attach` results in an error when an existing session is not present.
+When multiplexer is set to a specific value, `ah tui` attaches to an existing AH session of the specified multiplexer or launches a new one. When the default session already exists and no `--name` is given, a new isolated instance is auto-generated (named "2", "3", etc.) so multiple dashboards can run side-by-side.
+
+#### `--name <NAME>` (Multi-Dashboard Isolation)
+
+The `--name` flag creates a fully isolated dashboard instance. Each named instance derives:
+
+- A **separate tmux socket** (`agent-harbor-<NAME>`) so session state is independent.
+- A **separate session name** and **log file** to avoid collisions between concurrent dashboards.
+- The instance name is exported as `AH_INSTANCE_NAME` for subsystems that need it.
+
+For example, `ah tui --name dev` starts a "dev" dashboard that runs alongside the default one without interference.
+
+**Validation**: names must be ASCII alphanumeric, hyphens, or underscores, and at most 32 characters.
+
+**Auto-naming**: when no `--name` is given and a default dashboard session already exists, the next available numeric name ("2", "3", ..., "99") is chosen automatically, falling back to `pid-<PID>` if all slots are occupied.
 
 #### Arena Mode (TUI Feature)
 
