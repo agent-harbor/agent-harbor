@@ -1379,12 +1379,17 @@ mod viewmodel_tests {
         }
     }
 
-    /// When check_background_loading receives empty agents but models
-    /// already exist, the existing catalog must be preserved.
+    /// When the sender is dropped without sending (real catalog error: network, auth, etc.),
+    /// the existing model list must be preserved so users don't lose a valid catalog on a
+    /// transient failure.
+    ///
+    /// Regression guard for the pre-fix behavior: previously the Err path sent Vec::new()
+    /// which could wipe out the catalog. Now the sender is dropped on error, signalling
+    /// TryRecvError::Closed.
     #[test]
-    fn check_background_loading_empty_result_preserves_existing_models() {
+    fn check_background_loading_closed_sender_preserves_existing_models() {
         let (mut log, log_path) =
-            create_viewmodel_test_log("check_background_loading_empty_preserves");
+            create_viewmodel_test_log("check_background_loading_closed_preserves");
         writeln!(log, "Setting up VM with existing models").unwrap();
 
         let mut vm = create_test_view_model();
@@ -1396,13 +1401,14 @@ mod viewmodel_tests {
         ];
         vm.available_models = existing_models.clone();
 
-        // Wire up a oneshot that sends an empty vec (simulating a failed refresh).
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Wire up a oneshot where the sender is dropped without sending,
+        // simulating a catalog refresh error (network, auth, etc.).
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<ah_domain_types::AgentChoice>>();
         vm.agents_receiver = Some(rx);
         vm.loading_models = true;
-        tx.send(Vec::new()).unwrap();
+        drop(tx); // Simulate refresh error: drop sender without sending.
 
-        // Process the empty result.
+        // Process the closed channel.
         vm.check_background_loading();
 
         writeln!(
@@ -1415,7 +1421,7 @@ mod viewmodel_tests {
         assert_eq!(
             vm.available_models.len(),
             2,
-            "Existing models must be preserved when refresh returns empty. Log: {}",
+            "Existing models must be preserved when the sender drops on error. Log: {}",
             log_path.display()
         );
         assert_eq!(vm.available_models[0].model, "claude-sonnet");
@@ -1424,8 +1430,67 @@ mod viewmodel_tests {
         assert!(vm.agents_receiver.is_none(), "Receiver must be consumed");
     }
 
+    /// When check_background_loading receives an empty vec (Ok path: local discovery
+    /// found no installed agents), the existing catalog MUST be replaced with empty.
+    ///
+    /// This is the core regression test for DS-bug: previously an empty Ok result was
+    /// treated the same as an error and preserved the hardcoded initial list. Outside
+    /// the nix devshell the discovery correctly returns empty (no agents in PATH), but
+    /// the old guard kept Claude Opus 4.6 selected from the initial list → insta fail
+    /// when the user tried to launch it.
+    #[test]
+    fn check_background_loading_empty_ok_result_replaces_existing_models() {
+        let (mut log, log_path) =
+            create_viewmodel_test_log("check_background_loading_empty_ok_replaces");
+        writeln!(log, "Setting up VM with hardcoded initial models").unwrap();
+
+        let mut vm = create_test_view_model();
+        vm.settings.default_agents = None; // Fresh user: no configured defaults.
+
+        // Simulate the hardcoded initial list that is set before the first real catalog refresh.
+        vm.available_models = vec![
+            test_agent_choice("opus"),   // Claude Opus 4.6 (hardcoded placeholder)
+            test_agent_choice("sonnet"), // Claude Sonnet 4.5
+        ];
+        // Draft card starts empty (no default_agents configured).
+        if let Some(card) = vm.draft_cards.first_mut() {
+            card.selected_agents.clear();
+        }
+
+        // Wire up a oneshot that sends an empty vec (Ok path: no agents found in PATH).
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(Vec::new()).unwrap(); // Legitimate empty discovery result.
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "After check_background_loading: {} models, draft card agents: {:?}",
+            vm.available_models.len(),
+            vm.draft_cards.first().map(|c| &c.selected_agents),
+        )
+        .unwrap();
+
+        assert!(
+            vm.available_models.is_empty(),
+            "Empty Ok result must replace the hardcoded initial list so UI shows no agents available. Log: {}",
+            log_path.display()
+        );
+        // No auto-selection should happen when catalog is empty.
+        if let Some(card) = vm.draft_cards.first() {
+            assert!(
+                card.selected_agents.is_empty(),
+                "No agent must be auto-selected when catalog is empty. Log: {}",
+                log_path.display()
+            );
+        }
+        assert!(!vm.loading_models, "Loading flag must be cleared");
+    }
+
     /// When check_background_loading receives empty agents and NO models
-    /// exist yet, the empty result is accepted (initial load scenario).
+    /// exist yet (Ok path), the empty result is accepted (consistent with new behavior).
     #[test]
     fn check_background_loading_empty_result_accepted_on_initial_load() {
         let (mut log, log_path) =
