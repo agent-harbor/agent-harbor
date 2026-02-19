@@ -6137,4 +6137,128 @@ fi
             }
         }
     }
+
+    /// Regression test: deselecting one agent while another remains selected should
+    /// preserve the remaining agent on Enter. Previously, pressing Enter while the
+    /// cursor sat on a zero-count row would re-select *only* that row (quick-pick
+    /// behaviour), wiping the user's multi-selection.
+    ///
+    /// Scenario:
+    /// 1. Start with Claude Opus 4.6 selected (count=1)
+    /// 2. Increment Claude Sonnet 4.5 (count=1) — two agents selected
+    /// 3. Decrement Claude Opus 4.6 (count=0) — only Sonnet remains
+    /// 4. Cursor still on Opus row (count=0). Press Enter.
+    /// 5. Expected: Sonnet kept (count=1), Opus stays deselected (count=0).
+    #[test]
+    fn deselect_agent_enter_preserves_remaining_selection() {
+        let mut vm = new_view_model();
+        vm.check_background_loading();
+
+        assert!(
+            !vm.draft_cards.is_empty(),
+            "Should have at least one draft card"
+        );
+
+        // The test harness starts with no default_agents configured, so the
+        // draft card begins empty. Pre-select Opus to match the real-world
+        // scenario where the user has Opus as their default.
+        let opus = vm
+            .available_models
+            .iter()
+            .find(|m| m.display_name() == "Claude Opus 4.6")
+            .expect("Opus should be in catalog")
+            .clone();
+        vm.draft_cards[0].selected_agents = vec![opus];
+
+        // Open the agent selection modal
+        vm.open_modal(ModalState::ModelSearch);
+        assert!(vm.active_modal.is_some(), "Modal should be open");
+
+        // Find the filtered indices for Opus and Sonnet
+        let (opus_filtered_idx, sonnet_filtered_idx) = {
+            let modal = vm.active_modal.as_ref().unwrap();
+            let mut opus_idx = None;
+            let mut sonnet_idx = None;
+            for (i, opt) in modal.filtered_options.iter().enumerate() {
+                if let FilteredOption::Option {
+                    original_index: Some(orig),
+                    ..
+                } = opt
+                {
+                    if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
+                        if let Some(o) = options.get(*orig) {
+                            if o.name == "Claude Opus 4.6" {
+                                opus_idx = Some(i);
+                            } else if o.name == "Claude Sonnet 4.5" {
+                                sonnet_idx = Some(i);
+                            }
+                        }
+                    }
+                }
+            }
+            (
+                opus_idx.expect("Opus should be in modal"),
+                sonnet_idx.expect("Sonnet should be in modal"),
+            )
+        };
+
+        // Verify Opus starts at count=1 (selected by default)
+        {
+            let modal = vm.active_modal.as_ref().unwrap();
+            if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
+                let opus = options.iter().find(|o| o.name == "Claude Opus 4.6").unwrap();
+                assert_eq!(opus.count, 1, "Opus should start at count=1");
+            }
+        }
+
+        // Step 2: Increment Sonnet to count=1
+        vm.perform_mouse_action(MouseAction::ModelIncrementCount(sonnet_filtered_idx));
+        {
+            let modal = vm.active_modal.as_ref().unwrap();
+            if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
+                let sonnet = options.iter().find(|o| o.name == "Claude Sonnet 4.5").unwrap();
+                assert_eq!(sonnet.count, 1, "Sonnet should now be at count=1");
+                let opus = options.iter().find(|o| o.name == "Claude Opus 4.6").unwrap();
+                assert_eq!(opus.count, 1, "Opus should still be at count=1");
+            }
+        }
+
+        // Step 3: Decrement Opus to count=0
+        vm.perform_mouse_action(MouseAction::ModelDecrementCount(opus_filtered_idx));
+        {
+            let modal = vm.active_modal.as_ref().unwrap();
+            if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
+                let opus = options.iter().find(|o| o.name == "Claude Opus 4.6").unwrap();
+                assert_eq!(opus.count, 0, "Opus should now be at count=0");
+                let sonnet = options.iter().find(|o| o.name == "Claude Sonnet 4.5").unwrap();
+                assert_eq!(sonnet.count, 1, "Sonnet should still be at count=1");
+            }
+        }
+
+        // Step 4: Move cursor to the Opus row (count=0), then press Enter
+        if let Some(modal) = vm.active_modal.as_mut() {
+            modal.selected_index = opus_filtered_idx;
+        }
+        send_key(&mut vm, KeyCode::Enter, KeyModifiers::empty());
+
+        // Step 5: Modal should be closed and only Sonnet should remain selected
+        assert!(
+            vm.active_modal.is_none(),
+            "Modal should be closed after Enter"
+        );
+        assert_eq!(vm.modal_state, ModalState::None);
+
+        let agents = &vm.draft_cards[0].selected_agents;
+        assert_eq!(
+            agents.len(),
+            1,
+            "Only one agent should remain selected, got: {:?}",
+            agents.iter().map(|a| a.display_name()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            agents[0].display_name(),
+            "Claude Sonnet 4.5",
+            "The remaining agent should be Sonnet, not Opus"
+        );
+    }
 }
