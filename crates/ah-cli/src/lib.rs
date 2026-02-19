@@ -6,6 +6,9 @@ use ah_logging::CliLoggingArgs;
 use clap::Subcommand;
 use serde_json::{Map, Value};
 
+mod version;
+pub use version::{BuildInfo, build_info, version_string};
+
 pub mod acp;
 pub mod agent;
 pub mod branch;
@@ -15,6 +18,7 @@ pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod health;
+pub mod onboard;
 pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
@@ -38,7 +42,8 @@ pub trait ToJsonOverrides {
 #[command(
     name = "ah",
     about = "Agent Harbor CLI",
-    version,
+    version = version::long_version_static(),
+    long_version = version::long_version_static(),
     propagate_version = true
 )]
 pub struct Cli {
@@ -88,6 +93,8 @@ pub enum Commands {
         subcommand: config_commands::ConfigCommands,
     },
     Health(health::HealthArgs),
+    /// Launch the interactive onboarding wizard
+    Onboard(onboard::OnboardArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
     /// Start the Agent Harbor WebUI server
@@ -190,6 +197,7 @@ impl Cli {
             Commands::Agent { .. } => {}
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
+            Commands::Onboard(_) => {}
             Commands::Credentials(_) => {}
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}

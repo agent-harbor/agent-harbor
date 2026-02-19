@@ -2,7 +2,7 @@
 
 This repo tracks a Pixi environment in `pixi.toml` with a pinned lockfile in
 `pixi.lock`.
-Shared versions are tracked in `scripts/toolchain-versions.env` and mirrored here where possible.
+Shared versions are tracked in `scripts/windows-devenv/toolchain-versions.env` and mirrored here where possible.
 
 ## Why Pixi here?
 

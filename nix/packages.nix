@@ -40,9 +40,8 @@
         ../assets
         ../resources
         ../specs
-        # Required for [patch.crates-io] entries in root Cargo.toml —
-        # cargo validates all patch paths even when the patched crates
-        # are behind platform-specific (Windows-only) target conditionals.
+        # Windows-specific vendored dependencies (detours-rs, winfsp-sys)
+        # Required in Cargo workspace even for Linux builds
         ../third_party
       ];
       rustWorkspaceSource = fs.toSource {
@@ -173,6 +172,8 @@
         ]
         ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
+          "--package"
+          "ah-fs-snapshots-daemon"
           "--bin"
           "ah-fs-snapshots-daemon"
         ];
@@ -217,6 +218,8 @@
         ]
         ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
         cargoBuildFlags = [
+          "--package"
+          "agentfs-fuse"
           "--bin"
           "agentfs-fuse"
         ];
@@ -857,7 +860,11 @@
         };
 
         config = {
-          Cmd = [ "/bin/ah" ];
+          # Use Entrypoint (not Cmd) so that `docker run <image> --version`
+          # appends --version as an argument to /bin/ah rather than replacing
+          # the entire command. With Cmd, Docker would try to execute
+          # "--version" as the command itself, producing "executable not found".
+          Entrypoint = [ "/bin/ah" ];
           ExposedPorts = {
             "3000/tcp" = { };
           };

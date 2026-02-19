@@ -27,8 +27,8 @@
 #
 # Environment Variables (required for actual upload):
 #   CLOUDFLARE_ACCOUNT_ID     Cloudflare account ID
-#   CLOUDFLARE_R2_ACCESS_KEY  R2 access key ID
-#   CLOUDFLARE_R2_SECRET_KEY  R2 secret access key
+#   R2_ACCESS_KEY_ID  R2 access key ID
+#   R2_SECRET_ACCESS_KEY  R2 secret access key
 #
 # R2 Bucket Configuration:
 #   APT repository:     apt-agent-harbor  (maps to apt.agent-harbor.com)
@@ -128,8 +128,8 @@ Options:
 
 Environment Variables:
   CLOUDFLARE_ACCOUNT_ID     Cloudflare account ID
-  CLOUDFLARE_R2_ACCESS_KEY  R2 access key ID
-  CLOUDFLARE_R2_SECRET_KEY  R2 secret access key
+  R2_ACCESS_KEY_ID  R2 access key ID
+  R2_SECRET_ACCESS_KEY  R2 secret access key
 
 Example:
   $0 --dry-run
@@ -211,8 +211,8 @@ fi
 if [[ "${DRY_RUN}" == "false" ]]; then
   MISSING_VARS=""
   [[ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]] && MISSING_VARS="${MISSING_VARS} CLOUDFLARE_ACCOUNT_ID"
-  [[ -z "${CLOUDFLARE_R2_ACCESS_KEY:-}" ]] && MISSING_VARS="${MISSING_VARS} CLOUDFLARE_R2_ACCESS_KEY"
-  [[ -z "${CLOUDFLARE_R2_SECRET_KEY:-}" ]] && MISSING_VARS="${MISSING_VARS} CLOUDFLARE_R2_SECRET_KEY"
+  [[ -z "${R2_ACCESS_KEY_ID:-}" ]] && MISSING_VARS="${MISSING_VARS} R2_ACCESS_KEY_ID"
+  [[ -z "${R2_SECRET_ACCESS_KEY:-}" ]] && MISSING_VARS="${MISSING_VARS} R2_SECRET_ACCESS_KEY"
 
   if [[ -n "${MISSING_VARS}" ]]; then
     log_error "Missing required environment variables:${MISSING_VARS}"
@@ -222,8 +222,8 @@ if [[ "${DRY_RUN}" == "false" ]]; then
     echo "  2. Create a token with read/write access to your buckets"
     echo "  3. Export the credentials:"
     echo "     export CLOUDFLARE_ACCOUNT_ID=<your-account-id>"
-    echo "     export CLOUDFLARE_R2_ACCESS_KEY=<access-key-id>"
-    echo "     export CLOUDFLARE_R2_SECRET_KEY=<secret-access-key>"
+    echo "     export R2_ACCESS_KEY_ID=<access-key-id>"
+    echo "     export R2_SECRET_ACCESS_KEY=<secret-access-key>"
     exit 1
   fi
 fi
@@ -238,8 +238,8 @@ create_rclone_config() {
 [r2]
 type = s3
 provider = Cloudflare
-access_key_id = ${CLOUDFLARE_R2_ACCESS_KEY:-dummy}
-secret_access_key = ${CLOUDFLARE_R2_SECRET_KEY:-dummy}
+access_key_id = ${R2_ACCESS_KEY_ID:-dummy}
+secret_access_key = ${R2_SECRET_ACCESS_KEY:-dummy}
 endpoint = https://${CLOUDFLARE_ACCOUNT_ID:-dummy}.r2.cloudflarestorage.com
 acl = public-read
 EOF

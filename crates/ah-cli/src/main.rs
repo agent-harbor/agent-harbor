@@ -33,6 +33,7 @@ async fn main() -> Result<()> {
     let should_log_to_file = match &cli.command {
         Commands::Tui(_) => true,
         Commands::Health(_) => true,
+        Commands::Onboard(_) => true,
         Commands::Agent { subcommand } => matches!(
             subcommand.as_ref(),
             AgentCommands::Record(_)
@@ -174,6 +175,7 @@ async fn main() -> Result<()> {
             .await
         }
         Commands::Health(args) => args.run(cli.fs_snapshots).await,
+        Commands::Onboard(args) => args.run().await,
         Commands::Credentials(args) => args.run(&config_result).await,
         Commands::Webui(args) => args.run().await,
         // Handled via early return above; this arm is unreachable but required

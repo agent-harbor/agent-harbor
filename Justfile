@@ -3294,8 +3294,8 @@ verify-alpine path:
 #   GPG_KEY_ID                 - GPG key fingerprint for signing (APT, YUM, Arch)
 #   APK_RSA_KEY                - RSA private key path for Alpine signing
 #   CLOUDFLARE_ACCOUNT_ID      - Cloudflare account ID for R2
-#   CLOUDFLARE_R2_ACCESS_KEY   - R2 access key ID
-#   CLOUDFLARE_R2_SECRET_KEY   - R2 secret access key
+#   R2_ACCESS_KEY_ID   - R2 access key ID
+#   R2_SECRET_ACCESS_KEY   - R2 secret access key
 
 # Build APT repository from .deb packages (requires reprepro)
 # Usage: just build-apt-repo [input-dir] [output-dir]
@@ -3362,7 +3362,7 @@ verify-arch-repo repo="dist/arch-repo":
     ./scripts/verify-arch-repo.sh "{{repo}}"
 
 # Upload repositories to Cloudflare R2
-# Requires: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_R2_ACCESS_KEY, CLOUDFLARE_R2_SECRET_KEY
+# Requires: CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
 upload-repos *args="":
     ./scripts/upload-repo-cloudflare.sh {{args}}
 
@@ -3627,21 +3627,17 @@ verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
 # ============================================================================
 # Portable ah CLI Binary
 # ============================================================================
-# Build a standalone ah CLI binary with bundled libseccomp that works on any
-# x86_64 Linux system without requiring the Nix store.
+# Build a standalone ah CLI binary that works on any x86_64 Linux system
+# without requiring the Nix store.
+#
+# The binary is a fully static musl build with libseccomp and OpenSSL
+# statically linked — no bundled shared libraries are needed.
 #
 # The package structure:
 #   ah-portable/
-#     bin/ah              - The CLI binary
-#     lib/libseccomp.so.2 - Bundled library for sandbox functionality
+#     bin/ah - The fully static CLI binary
 #
-# The binary is patched to:
-#   - Use the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
-#   - Find bundled libseccomp via $ORIGIN/../lib rpath
-#
-# Runtime dependencies (provided by target system):
-#   - libc.so.6, libm.so.6 (glibc)
-#   - libgcc_s.so.1 (GCC runtime)
+# No runtime dependencies required (everything is statically linked).
 #
 # Usage:
 #   just build-portable-ah
@@ -3651,11 +3647,10 @@ verify-portable-agentfs-fuse binary_path="result-agentfs-fuse-portable":
 #   just verify-portable-ah
 #   # Tests the binary in an Ubuntu container without Nix
 
-# Build portable ah CLI binary with bundled libseccomp via Nix (Linux only)
+# Build portable ah CLI binary via musl static linking in Nix (Linux only)
 build-portable-ah:
     nix build .#ah-portable -o result-ah-portable
     @echo "Portable ah binary built: result-ah-portable/bin/ah"
-    @echo "Bundled library: result-ah-portable/lib/libseccomp.so.2"
     @echo "Test with: ./result-ah-portable/bin/ah --version"
 
 # Verify portable ah binary works on Ubuntu (without Nix)
@@ -3666,21 +3661,17 @@ verify-portable-ah binary_path="result-ah-portable":
 # ============================================================================
 # Portable ah-fs-snapshots-daemon Binary
 # ============================================================================
-# Build a standalone ah-fs-snapshots-daemon binary with bundled libseccomp that
-# works on any x86_64 Linux system without requiring the Nix store.
+# Build a standalone ah-fs-snapshots-daemon binary that works on any x86_64
+# Linux system without requiring the Nix store.
+#
+# The binary is a fully static musl build with libseccomp and OpenSSL
+# statically linked — no bundled shared libraries are needed.
 #
 # The package structure:
 #   ah-fs-snapshots-daemon-portable/
-#     bin/ah-fs-snapshots-daemon - The daemon binary
-#     lib/libseccomp.so.2        - Bundled library for sandbox functionality
+#     bin/ah-fs-snapshots-daemon - The fully static daemon binary
 #
-# The binary is patched to:
-#   - Use the system dynamic linker (/lib64/ld-linux-x86-64.so.2)
-#   - Find bundled libraries via $ORIGIN/../lib rpath
-#
-# System dependencies (present on all standard Linux distributions):
-#   - libc.so.6, libm.so.6 (glibc)
-#   - libgcc_s.so.1 (GCC runtime)
+# No runtime dependencies required (everything is statically linked).
 #
 # Usage:
 #   just build-portable-ah-fs-snapshots-daemon
@@ -3690,11 +3681,10 @@ verify-portable-ah binary_path="result-ah-portable":
 #   just verify-portable-ah-fs-snapshots-daemon
 #   # Tests the binary in an Ubuntu container without Nix
 
-# Build portable ah-fs-snapshots-daemon binary with bundled libseccomp via Nix (Linux only)
+# Build portable ah-fs-snapshots-daemon binary via musl static linking in Nix (Linux only)
 build-portable-ah-fs-snapshots-daemon:
     nix build .#ah-fs-snapshots-daemon-portable -o result-ah-fs-snapshots-daemon-portable
     @echo "Portable ah-fs-snapshots-daemon binary built: result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon"
-    @echo "Bundled library: result-ah-fs-snapshots-daemon-portable/lib/libseccomp.so.2"
     @echo "Test with: ./result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon --version"
 
 # Verify portable ah-fs-snapshots-daemon binary works on Ubuntu (without Nix)
@@ -3821,39 +3811,55 @@ compare-portable-sizes:
 # Build Electron app for all Linux targets (AppImage, .deb, .rpm)
 # Includes building CLI binaries for both architectures
 # Output: electron-app/release/<version>/
+# USE_SYSTEM_7ZA=true and USE_SYSTEM_FPM=true tell electron-builder to use system
+# p7zip and fpm instead of bundled dynamically linked binaries that don't work on NixOS.
 build-electron-linux: electron-build-webui build-cli-linux
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && yarn electron-builder --linux
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux
     @echo "Linux packages built in electron-app/release/"
 
 # Build Electron .deb package only (includes CLI binary build)
 build-electron-linux-deb: electron-build-webui build-cli-linux
     @echo "Building Electron .deb package..."
-    cd electron-app && yarn electron-builder --linux deb
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux deb
     @echo ".deb package built in electron-app/release/"
 
 # Build Electron .rpm package only (includes CLI binary build)
 build-electron-linux-rpm: electron-build-webui build-cli-linux
     @echo "Building Electron .rpm package..."
-    cd electron-app && yarn electron-builder --linux rpm
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux rpm
     @echo ".rpm package built in electron-app/release/"
 
 # Build Electron AppImage only (includes CLI binary build)
 build-electron-linux-appimage: electron-build-webui build-cli-linux
     @echo "Building Electron AppImage..."
-    cd electron-app && yarn electron-builder --linux AppImage
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux AppImage
     @echo "AppImage built in electron-app/release/"
 
-# Build Electron for Linux x64 only (all formats)
+# Build Electron for Linux x64 only (.deb and .rpm formats)
+# USE_SYSTEM_7ZA=true and USE_SYSTEM_FPM=true tell electron-builder to use system
+# p7zip and fpm instead of bundled dynamically linked binaries that don't work on NixOS.
+# Note: AppImage building is disabled because electron-builder's bundled mksquashfs
+# is also dynamically linked and won't run on NixOS. Use build-electron-linux-appimage
+# on non-NixOS systems.
 build-electron-linux-x64: electron-build-webui build-cli-linux-x64
-    @echo "Building Electron app for Linux x64..."
-    cd electron-app && yarn electron-builder --linux --x64
+    @echo "Building Electron app for Linux x64 (deb, rpm)..."
+    @echo "Compiling Electron main process and preload scripts..."
+    cd electron-app && yarn generate-build-info && yarn vite build
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux deb rpm --x64
     @echo "Linux x64 packages built in electron-app/release/"
 
-# Build Electron for Linux arm64 only (all formats)
+# Build Electron for Linux arm64 only (.deb and .rpm formats)
+# USE_SYSTEM_7ZA=true and USE_SYSTEM_FPM=true tell electron-builder to use system
+# p7zip and fpm instead of bundled dynamically linked binaries that don't work on NixOS.
+# Note: AppImage building is disabled because electron-builder's bundled mksquashfs
+# is also dynamically linked and won't run on NixOS. Use build-electron-linux-appimage
+# on non-NixOS systems.
 build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
-    @echo "Building Electron app for Linux arm64..."
-    cd electron-app && yarn electron-builder --linux --arm64
+    @echo "Building Electron app for Linux arm64 (deb, rpm)..."
+    @echo "Compiling Electron main process and preload scripts..."
+    cd electron-app && yarn generate-build-info && yarn vite build
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux deb rpm --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
 # Build Electron for Linux without building CLI binaries
@@ -3863,7 +3869,7 @@ build-electron-linux-skip-cli: electron-build-webui
     @test -f target/x86_64-unknown-linux-gnu/release/ah || (echo "Missing: target/x86_64-unknown-linux-gnu/release/ah" && exit 1)
     @test -f target/aarch64-unknown-linux-gnu/release/ah || (echo "Missing: target/aarch64-unknown-linux-gnu/release/ah" && exit 1)
     @echo "Building Electron app for Linux (all targets)..."
-    cd electron-app && yarn electron-builder --linux
+    cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true yarn electron-builder --publish never --linux
     @echo "Linux packages built in electron-app/release/"
 
 # Verify Electron Linux packages install and run correctly
@@ -4069,3 +4075,65 @@ verify-electron-macos path="":
         echo "Looking for package in electron-app/release/..."; \
         find electron-app/release -name "*.dmg" -o -name "*.pkg" | head -1 | xargs -I{} ./scripts/verify-macos-signing.sh {}; \
     fi
+
+# =============================================================================
+# Version Management
+# =============================================================================
+#
+# Commands for managing the Agent Harbor version across all components.
+# See specs/Public/Versioning-Strategy.md for the full versioning strategy.
+#
+# Version is maintained in:
+#   - Cargo.toml (workspace.package.version) - primary source of truth
+#   - package.json files (electron-app, webui, js-libs, etc.)
+#   - Info.plist files (macOS app and extensions)
+#
+# Workflow:
+#   1. Bump version: just bump-patch  (or bump-minor, bump-major)
+#   2. Review:       git diff
+#   3. Commit:       git add -A && git commit -m "chore(release): Bump version to X.Y.Z"
+#   4. Tag:          just create-version-tag
+#   5. Push:         git push && git push --tags
+
+# Show current version
+show-version:
+    @./scripts/bump-version.sh --show
+
+# Bump patch version (0.1.0 -> 0.1.1)
+# Use for: bug fixes, security patches, documentation updates
+bump-patch:
+    ./scripts/bump-version.sh patch
+
+# Bump minor version (0.1.0 -> 0.2.0)
+# Use for: new features, backward-compatible enhancements
+bump-minor:
+    ./scripts/bump-version.sh minor
+
+# Bump major version (0.1.0 -> 1.0.0)
+# Use for: breaking changes, major API redesigns
+bump-major:
+    ./scripts/bump-version.sh major
+
+# Set version to a specific value
+# Usage: just set-version 2.0.0
+set-version version:
+    ./scripts/bump-version.sh --set "{{version}}"
+
+# Create a git tag for the current version and push it
+# This triggers the release workflow in CI
+create-version-tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    version=$(./scripts/bump-version.sh --show)
+    tag="v${version}"
+    echo "Creating tag: ${tag}"
+    if git rev-parse "${tag}" >/dev/null 2>&1; then
+        echo "Error: Tag ${tag} already exists"
+        exit 1
+    fi
+    git tag -a "${tag}" -m "Release ${tag}"
+    echo ""
+    echo "Tag created: ${tag}"
+    echo ""
+    echo "To trigger release workflow, push the tag:"
+    echo "  git push origin ${tag}"

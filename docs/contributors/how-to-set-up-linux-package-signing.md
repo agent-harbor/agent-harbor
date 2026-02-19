@@ -169,7 +169,21 @@ repositories at:
 ### Document the Fingerprint
 
 Add the key fingerprint to your documentation so users can verify they have
-the correct key:
+the correct key.
+
+To obtain the fingerprint from your GPG key:
+
+```bash
+# Display the key with its fingerprint
+gpg --list-keys --keyid-format long "Agent Harbor Signing Key"
+
+# Or get just the fingerprint in a compact format
+gpg --fingerprint --with-colons "Agent Harbor Signing Key" | grep fpr | cut -d: -f10
+```
+
+The fingerprint is the 40-character hex string shown in the output (e.g.,
+`ABCD1234EFGH5678IJKL9012MNOP3456QRST7890`). Format it with spaces every 4
+characters for readability in documentation:
 
 ```markdown
 ## GPG Key Fingerprint

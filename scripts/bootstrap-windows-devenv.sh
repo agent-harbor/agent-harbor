@@ -319,7 +319,7 @@ _ah_autoenv_find_root() {
     [[ -n "$root" ]] || continue
     case "$cwd/" in
       "$root/"* )
-        if [[ -f "$root/scripts/env.sh" ]]; then
+        if [[ -f "$root/scripts/windows-devenv/env.sh" ]]; then
           if [[ ${#root} -gt ${#best} ]]; then
             best="$root"
           fi
@@ -340,7 +340,7 @@ _ah_autoenv_hook() {
     if [[ "${__AH_AUTOENV_ACTIVE_ROOT:-}" != "$root" ]]; then
       __AH_AUTOENV_ACTIVE_ROOT="$root"
       # shellcheck disable=SC1090
-      . "$root/scripts/env.sh"
+      . "$root/scripts/windows-devenv/env.sh"
     fi
   else
     __AH_AUTOENV_ACTIVE_ROOT=""

@@ -1,8 +1,26 @@
 param(
-  [string]$InstallRoot = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..")).Path ".tools\windows-diy")
+  [string]$InstallRoot
 )
 
 $ErrorActionPreference = "Stop"
+
+function Get-DefaultInstallRoot {
+  $envInstallRoot = [Environment]::GetEnvironmentVariable("WINDOWS_DIY_INSTALL_ROOT")
+  if (-not [string]::IsNullOrWhiteSpace($envInstallRoot)) {
+    return $envInstallRoot.Trim()
+  }
+
+  $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+  if ([string]::IsNullOrWhiteSpace($localAppData)) {
+    throw "Could not resolve LocalApplicationData for default WINDOWS_DIY_INSTALL_ROOT."
+  }
+
+  return (Join-Path (Join-Path $localAppData "agent-harbor") "windows-diy")
+}
+
+if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
+  $InstallRoot = Get-DefaultInstallRoot
+}
 
 function Get-Versions {
   param([string]$Path)

@@ -3,8 +3,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "$script_dir/.." && pwd)"
-install_root="$repo_root/.tools/windows-diy"
 sync=0
 gc=0
 
@@ -27,6 +25,21 @@ done
 # shellcheck disable=SC1091
 source "$script_dir/toolchain-versions.env"
 
+if [[ -z "${WINDOWS_DIY_INSTALL_ROOT:-}" ]]; then
+  if [[ -n "${LOCALAPPDATA:-}" ]]; then
+    if command -v cygpath >/dev/null 2>&1; then
+      windows_diy_local_app_data="$(cygpath -u "$LOCALAPPDATA")"
+    else
+      windows_diy_local_app_data="$LOCALAPPDATA"
+    fi
+  else
+    windows_diy_local_app_data="$HOME/AppData/Local"
+  fi
+  WINDOWS_DIY_INSTALL_ROOT="$windows_diy_local_app_data/agent-harbor/windows-diy"
+fi
+install_root="$WINDOWS_DIY_INSTALL_ROOT"
+export WINDOWS_DIY_INSTALL_ROOT
+
 to_windows_path() {
   if command -v cygpath >/dev/null 2>&1; then
     cygpath -w "$1"
@@ -44,6 +57,17 @@ ensure_synced() {
   local python_glob="$install_root/python/**/python.exe"
   local llvm_glob="$install_root/llvm/$DIY_LLVM_VERSION/clang+llvm-$DIY_LLVM_VERSION-*/bin/clang.exe"
   local jq_exe="$install_root/jq/$DIY_JQ_VERSION/jq.exe"
+  local node_tools_dir="$install_root/node-tools"
+  local custom_tools_dir="$install_root/bin"
+  local cspell_cmd="$node_tools_dir/cspell.cmd"
+  local markdownlint_cmd="$node_tools_dir/markdownlint-cli2.cmd"
+  local prettier_cmd="$node_tools_dir/prettier.cmd"
+  local cargo_sort_exe="$install_root/cargo/bin/cargo-sort.exe"
+  local taplo_exe="$install_root/cargo/bin/taplo.exe"
+  local nixfmt_exe="$install_root/cargo/bin/nixpkgs-fmt-rnix.exe"
+  local ah_status_lint_exe="$install_root/cargo/bin/ah-status-lint.exe"
+  local shfmt_exe="$custom_tools_dir/shfmt.exe"
+  local addlicense_exe="$custom_tools_dir/addlicense.exe"
   local neovim_glob="$install_root/neovim/$DIY_NEOVIM_VERSION/**/nvim.exe"
   local wt_glob="$install_root/windows-terminal/$DIY_WINDOWS_TERMINAL_VERSION/**/wt.exe"
   if [[ "$sync" -eq 1 || ! -f "$rustc" ]]; then
@@ -59,7 +83,7 @@ ensure_synced() {
   local neovim_matches=($neovim_glob)
   local wt_matches=($wt_glob)
   shopt -u globstar nullglob
-  if [[ ${#node_matches[@]} -eq 0 || ${#yarn_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
+  if [[ ${#node_matches[@]} -eq 0 || ${#yarn_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
@@ -120,6 +144,20 @@ activate_env() {
     echo "jq $DIY_JQ_VERSION not found under $jq_dir" >&2
     return 1
   fi
+  local node_tools_dir="$install_root/node-tools"
+  if [[ ! -f "$node_tools_dir/cspell.cmd" || ! -f "$node_tools_dir/markdownlint-cli2.cmd" || ! -f "$node_tools_dir/prettier.cmd" ]]; then
+    echo "Node hook tools not found under $node_tools_dir" >&2
+    return 1
+  fi
+  local custom_tools_dir="$install_root/bin"
+  if [[ ! -f "$custom_tools_dir/shfmt.exe" || ! -f "$custom_tools_dir/addlicense.exe" ]]; then
+    echo "Custom hook tools not found under $custom_tools_dir" >&2
+    return 1
+  fi
+  if [[ ! -f "$CARGO_HOME/bin/cargo-sort.exe" || ! -f "$CARGO_HOME/bin/taplo.exe" || ! -f "$CARGO_HOME/bin/nixpkgs-fmt-rnix.exe" || ! -f "$CARGO_HOME/bin/ah-status-lint.exe" ]]; then
+    echo "Cargo hook tools not found under $CARGO_HOME/bin" >&2
+    return 1
+  fi
   local uv_dir="$install_root/uv/$UV_VERSION"
   local prek_dir="$install_root/prek/$PREK_VERSION"
   shopt -s nullglob globstar
@@ -143,7 +181,7 @@ activate_env() {
   local wt_bin
   wt_bin="$(dirname "${wt_matches[0]}")"
 
-  export PATH="$CARGO_HOME/bin:$node_dir:$python_bin:$uv_dir:$clang_bin:$jq_dir:$prek_dir:$neovim_bin:$wt_bin:$PATH"
+  export PATH="$custom_tools_dir:$node_tools_dir:$CARGO_HOME/bin:$node_dir:$python_bin:$uv_dir:$clang_bin:$jq_dir:$prek_dir:$neovim_bin:$wt_bin:$PATH"
   export CC="${CC:-clang-cl}"
   export CXX="${CXX:-clang-cl}"
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null

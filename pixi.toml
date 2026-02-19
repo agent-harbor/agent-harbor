@@ -5,7 +5,7 @@
 name = "agent-harbor"
 channels = ["conda-forge"]
 platforms = ["win-arm64", "win-64"]
-# Keep version pins aligned with scripts/toolchain-versions.env.
+# Keep version pins aligned with scripts/windows-devenv/toolchain-versions.env.
 
 [dependencies]
 rust = "1.92.0.*"

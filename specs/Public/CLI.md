@@ -1310,6 +1310,124 @@ NOTES
 - Storage precedence: `credentials.storage-path` > `AH_HOME/credentials` > platform config dir; owner-only permissions enforced where supported.
 - Temp acquisition directories are cleaned automatically; stale temp dirs older than 24h are pruned opportunistically.
 
+```text
+`ah onboard`
+
+## DESCRIPTION
+  Launches an interactive onboarding wizard that configures `ah` for first-time use (or reconfiguration). It auto-detects supported tools on the system, walks through mandatory and optional steps, and persists the selected setup to the `ah` config file.
+
+## OPTIONS
+  No options.
+
+## ARGUMENTS
+  No arguments.
+```
+
+Behaviour:
+
+## Output header (shown at start of ah onboard)
+
+```text
+ <LOGO>
+ <VERSION>
+ <COMMIT>
+```
+
+- On launch, print a header before Step 1. Header must include:
+  - Tool name - `agent harbor`
+  - <LOGO> is the Agent Harbor branding
+    - Displays image logo when terminal supports modern image protocols (e.g., Kitty, iTerm2)
+    - Falls back to ASCII art logo for terminals without image support
+  - <VERSION> is the CLI version (e.g. from ah --version / build metadata).
+  - <COMMIT> is the git SHA (short) if embedded at build time; if unavailable, omit the parentheses.
+- Header must print even in re-run mode.
+- Header must not trigger any network access.
+
+## Wizard flow
+
+- Wizard implementation must be using `ratatui` rust crate
+- Visual Design:
+  - Bordered modal with rounded corners (charm-style)
+  - Labels in default text color
+  - Values in muted color with 3-space indentation
+  - Icon + label format for each field
+  - Proper spacing between field groups (blank lines)
+
+### Detection rules
+
+- Tools are detected locally by reusing the same detection routines that power `ah health` (multiplexer availability checks and agent health checks). The wizard must **not** print any diagnostic logs (DEBUG/INFO/WARN tracing output) to the terminal; all diagnostic output must be routed to the log file so it does not pollute the interactive wizard UI.
+- Only detected/installed tools are shown as selectable.
+- The `ah` process itself must not require network access (offline-friendly). Selected agent tools may perform their own login flows (which may require network access).
+
+### Mandatory steps (cannot be skipped)
+
+1. **Choose a terminal multiplexer**
+   - Read `ah health` output and detect installed multiplexers
+   - Supported: `tmux`, `zellij`, `screen`
+   - If none are installed: fail with actionable guidance (install at least one and re-run).
+   - save the selected agent as `multiplexer` field under the `[general]` TOML section in the config toml file
+
+2. **Set up at least one agent**
+   - Read `ah health` output and detect configured agents
+   - Below configured agents is a list of available agents
+   - Supported (initial): `claude-code`, `codex`, `copilot`, `gemini`, `opencode` _(expandable)_
+   - The agent step must be presented as a **multiselect**. Currently selected agents must be rendered in a distinct color (green + bold) to provide clear visual feedback of the selection state.
+   - User must select **at least one** installed agent if there are not configured any agents.
+   - For each selected agent, `ah` triggers that agent’s login/onboarding step (implementation-defined).
+   - If none are installed: fail with actionable guidance (install at least one and re-run).
+   - save the selected agents as `agents` field under the `[general]` TOML section in the config toml file
+
+### Optional steps (skippable)
+
+- The wizard may include additional optional steps.
+- Optional steps must be clearly labeled and never block completion.
+
+## Persisted config
+
+- The wizard writes selections to the `ah` config file
+- Recommended fields:
+  - `multiplexer`: `tmux|zellij|screen`
+  - `agents`: list (e.g., `["codex", "copilot"]`)
+
+## Re-running behavior
+
+- Running `ah onboard` after initial setup re-runs the wizard:
+  - Uses existing config as defaults (preselected),
+  - Allows changing selections,
+  - Updates the config on completion.
+
+## Output
+
+- Numbered steps (e.g., “Step 1/…”, “Step 2/…”) along whether they are mandatory or optional.
+- Each wizard step must be visually separated from the next by at least one blank line so the flow is easy to scan.
+- Completion message:
+  - `You are all set! ✅`
+  - `Next steps: Run \`ah tui``
+
+## Errors (minimum)
+
+- No supported multiplexer installed → fail with clear message + install guidance.
+- No supported agent tools installed → fail with clear message + install guidance.
+- User selects zero agents in the agent step → re-prompt (mandatory).
+- Config write failure (permissions/IO) → fail with actionable error.
+
+## Examples
+
+```sh
+# First-time setup (interactive wizard)
+ah onboard
+
+# Re-run onboarding to change multiplexer/agents (uses current config as defaults)
+ah onboard
+
+# After successful onboarding
+ah tui
+```
+
+```
+
+```
+
 ### 6) Runtimes, Agents, Hosts (capabilities)
 
 ```

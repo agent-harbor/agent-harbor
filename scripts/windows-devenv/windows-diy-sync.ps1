@@ -1,9 +1,27 @@
 param(
-  [string]$InstallRoot = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..")).Path ".tools\windows-diy"),
+  [string]$InstallRoot,
   [switch]$Force
 )
 
 $ErrorActionPreference = "Stop"
+
+function Get-DefaultInstallRoot {
+  $envInstallRoot = [Environment]::GetEnvironmentVariable("WINDOWS_DIY_INSTALL_ROOT")
+  if (-not [string]::IsNullOrWhiteSpace($envInstallRoot)) {
+    return $envInstallRoot.Trim()
+  }
+
+  $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+  if ([string]::IsNullOrWhiteSpace($localAppData)) {
+    throw "Could not resolve LocalApplicationData for default WINDOWS_DIY_INSTALL_ROOT."
+  }
+
+  return (Join-Path (Join-Path $localAppData "agent-harbor") "windows-diy")
+}
+
+if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
+  $InstallRoot = Get-DefaultInstallRoot
+}
 
 function Get-Versions {
   param([string]$Path)
@@ -54,6 +72,14 @@ $jqVersion = $versions["DIY_JQ_VERSION"]
 $prekVersion = $versions["PREK_VERSION"]
 $neovimVersion = $versions["DIY_NEOVIM_VERSION"]
 $windowsTerminalVersion = $versions["DIY_WINDOWS_TERMINAL_VERSION"]
+$cargoSortVersion = $versions["DIY_CARGO_SORT_VERSION"]
+$taploCliVersion = $versions["DIY_TAPLO_CLI_VERSION"]
+$nixpkgsFmtRnixVersion = $versions["DIY_NIXPKGS_FMT_RNIX_VERSION"]
+$shfmtVersion = $versions["DIY_SHFMT_VERSION"]
+$addlicenseVersion = $versions["DIY_ADDLICENSE_VERSION"]
+$cspellVersion = $versions["DIY_CSPELL_VERSION"]
+$markdownlintCli2Version = $versions["DIY_MARKDOWNLINT_CLI2_VERSION"]
+$prettierVersion = $versions["DIY_PRETTIER_VERSION"]
 
 $targets = Get-HostArchTarget
 $nodeDir = Join-Path $InstallRoot "node\$nodeVersion"
@@ -67,6 +93,8 @@ $prekDir = Join-Path $InstallRoot "prek\$prekVersion"
 $neovimDir = Join-Path $InstallRoot "neovim\$neovimVersion"
 $windowsTerminalDir = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
 $corepackHome = Join-Path $InstallRoot "corepack"
+$nodeToolsDir = Join-Path $InstallRoot "node-tools"
+$customToolsBinDir = Join-Path $InstallRoot "bin"
 $tempDir = Join-Path $InstallRoot "tmp"
 
 Ensure-Dir $nodeDir
@@ -80,6 +108,8 @@ Ensure-Dir $prekDir
 Ensure-Dir $neovimDir
 Ensure-Dir $windowsTerminalDir
 Ensure-Dir $corepackHome
+Ensure-Dir $nodeToolsDir
+Ensure-Dir $customToolsBinDir
 Ensure-Dir $tempDir
 
 $nodeFile = "node-v$nodeVersion-$($targets.Node).zip"
@@ -108,8 +138,29 @@ if ($Force -or -not (Test-Path $yarnCmd)) {
     throw "corepack prepare yarn@$yarnVersion failed with exit code $LASTEXITCODE"
   }
 }
+
+# Some Windows/Corepack combinations do not materialize yarn.cmd even after prepare+activate.
+# Provide a local shim that routes through Corepack so downstream scripts can rely on yarn.cmd.
+if (-not (Test-Path $yarnCmd)) {
+  $yarnShim = "@echo off`r`n`"%~dp0corepack.cmd`" yarn %*`r`n"
+  [System.IO.File]::WriteAllText($yarnCmd, $yarnShim, [System.Text.Encoding]::ASCII)
+}
+
 if (-not (Test-Path $yarnCmd)) {
   throw "yarn.cmd not found at $yarnCmd after Corepack sync."
+}
+$npmCmd = Join-Path $nodeInstallDir "npm.cmd"
+if (-not (Test-Path $npmCmd)) {
+  throw "npm.cmd not found at $npmCmd after Node sync."
+}
+$cspellCmd = Join-Path $nodeToolsDir "cspell.cmd"
+$markdownlintCmd = Join-Path $nodeToolsDir "markdownlint-cli2.cmd"
+$prettierCmd = Join-Path $nodeToolsDir "prettier.cmd"
+if ($Force -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd)) {
+  & $npmCmd install --global --prefix $nodeToolsDir "cspell@$cspellVersion" "markdownlint-cli2@$markdownlintCli2Version" "prettier@$prettierVersion"
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install Node hook tools into $nodeToolsDir"
+  }
 }
 
 $rustcExe = Join-Path $cargoHome "bin\rustc.exe"
@@ -189,6 +240,43 @@ if ($Force -or -not (Test-Path $llvmExe)) {
 if (-not (Test-Path $llvmExe)) {
   throw "clang.exe not found at $llvmExe after LLVM sync."
 }
+$llvmBinDir = Split-Path -Parent $llvmExe
+$env:PATH = "$llvmBinDir;$env:PATH"
+
+$cargoExe = Join-Path $cargoHome "bin\cargo.exe"
+if (-not (Test-Path $cargoExe)) {
+  throw "cargo.exe not found at $cargoExe after Rust sync."
+}
+$cargoSortExe = Join-Path $cargoHome "bin\cargo-sort.exe"
+if ($Force -or -not (Test-Path $cargoSortExe)) {
+  & $cargoExe install --locked cargo-sort --version $cargoSortVersion
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install cargo-sort $cargoSortVersion"
+  }
+}
+$taploExe = Join-Path $cargoHome "bin\taplo.exe"
+if ($Force -or -not (Test-Path $taploExe)) {
+  & $cargoExe install --locked taplo-cli --version $taploCliVersion
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install taplo-cli $taploCliVersion"
+  }
+}
+$nixpkgsFmtRnixExe = Join-Path $cargoHome "bin\nixpkgs-fmt-rnix.exe"
+if ($Force -or -not (Test-Path $nixpkgsFmtRnixExe)) {
+  & $cargoExe install --locked nixpkgs-fmt-rnix --version $nixpkgsFmtRnixVersion
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install nixpkgs-fmt-rnix $nixpkgsFmtRnixVersion"
+  }
+}
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$ahStatusLintDir = Join-Path $repoRoot "crates\ah-status-lint"
+$ahStatusLintExe = Join-Path $cargoHome "bin\ah-status-lint.exe"
+if ($Force -or -not (Test-Path $ahStatusLintExe)) {
+  & $cargoExe install --locked --path $ahStatusLintDir --bin ah-status-lint
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install ah-status-lint from $ahStatusLintDir"
+  }
+}
 
 $jqExe = Join-Path $jqDir "jq.exe"
 if ($Force -or -not (Test-Path $jqExe)) {
@@ -201,6 +289,46 @@ if ($Force -or -not (Test-Path $jqExe)) {
 }
 if (-not (Test-Path $jqExe)) {
   throw "jq.exe not found at $jqExe after jq sync."
+}
+
+$shfmtExe = Join-Path $customToolsBinDir "shfmt.exe"
+if ($Force -or -not (Test-Path $shfmtExe)) {
+  $shfmtTag = if ($shfmtVersion.StartsWith("v")) { $shfmtVersion } else { "v$shfmtVersion" }
+  $shfmtVersionClean = $shfmtTag.TrimStart("v")
+  $shfmtAsset = "shfmt_v$shfmtVersionClean" + "_windows_amd64.exe"
+  $shfmtUrl = "https://github.com/mvdan/sh/releases/download/$shfmtTag/$shfmtAsset"
+  $shfmtDownload = Join-Path $tempDir ("shfmt-" + [Guid]::NewGuid().ToString("N") + ".exe")
+  Download-File -Url $shfmtUrl -OutFile $shfmtDownload
+  Copy-Item $shfmtDownload $shfmtExe -Force
+}
+if (-not (Test-Path $shfmtExe)) {
+  throw "shfmt.exe not found at $shfmtExe after shfmt sync."
+}
+
+$addlicenseExe = Join-Path $customToolsBinDir "addlicense.exe"
+if ($Force -or -not (Test-Path $addlicenseExe)) {
+  $addlicenseTag = if ($addlicenseVersion.StartsWith("v")) { $addlicenseVersion } else { "v$addlicenseVersion" }
+  $addlicenseVersionClean = $addlicenseTag.TrimStart("v")
+  $addlicenseAsset =
+    if ($targets.Rust -eq "aarch64-pc-windows-msvc") {
+      "addlicense_v$addlicenseVersionClean" + "_Windows_arm64.zip"
+    } else {
+      "addlicense_v$addlicenseVersionClean" + "_Windows_x86_64.zip"
+    }
+  $addlicenseUrl = "https://github.com/google/addlicense/releases/download/$addlicenseTag/$addlicenseAsset"
+  $addlicenseZip = Join-Path $tempDir ("addlicense-" + [Guid]::NewGuid().ToString("N") + ".zip")
+  Download-File -Url $addlicenseUrl -OutFile $addlicenseZip
+  $extractDir = Join-Path $tempDir ("addlicense-extract-" + [Guid]::NewGuid().ToString("N"))
+  Ensure-Dir $extractDir
+  Expand-Archive -Path $addlicenseZip -DestinationPath $extractDir -Force
+  $nestedAddlicenseExe = Get-ChildItem -Path $extractDir -Filter "addlicense.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $nestedAddlicenseExe) {
+    throw "addlicense.exe was not found in archive $addlicenseAsset"
+  }
+  Copy-Item $nestedAddlicenseExe.FullName $addlicenseExe -Force
+}
+if (-not (Test-Path $addlicenseExe)) {
+  throw "addlicense.exe not found at $addlicenseExe after addlicense sync."
 }
 
 $prekExe = Join-Path $prekDir "prek.exe"
@@ -249,6 +377,27 @@ if ($Force -or -not $wtExe) {
 if (-not $wtExe) {
   throw "wt.exe not found under $windowsTerminalDir after Windows Terminal sync."
 }
+if (-not (Test-Path $cspellCmd)) {
+  throw "cspell.cmd not found at $cspellCmd after Node tool sync."
+}
+if (-not (Test-Path $markdownlintCmd)) {
+  throw "markdownlint-cli2.cmd not found at $markdownlintCmd after Node tool sync."
+}
+if (-not (Test-Path $prettierCmd)) {
+  throw "prettier.cmd not found at $prettierCmd after Node tool sync."
+}
+if (-not (Test-Path $cargoSortExe)) {
+  throw "cargo-sort.exe not found at $cargoSortExe after cargo-sort sync."
+}
+if (-not (Test-Path $taploExe)) {
+  throw "taplo.exe not found at $taploExe after taplo sync."
+}
+if (-not (Test-Path $nixpkgsFmtRnixExe)) {
+  throw "nixpkgs-fmt-rnix.exe not found at $nixpkgsFmtRnixExe after nixfmt sync."
+}
+if (-not (Test-Path $ahStatusLintExe)) {
+  throw "ah-status-lint.exe not found at $ahStatusLintExe after ah-status-lint sync."
+}
 
 Write-Host "DIY toolchain synced under: $InstallRoot"
 Write-Host "Rust: $rustVersion"
@@ -260,3 +409,6 @@ Write-Host "jq: $jqVersion"
 Write-Host "Prek: $prekVersion"
 Write-Host "Neovim: $neovimVersion"
 Write-Host "Windows Terminal: $windowsTerminalVersion"
+Write-Host "Node hooks: cspell=$cspellVersion markdownlint-cli2=$markdownlintCli2Version prettier=$prettierVersion"
+Write-Host "Rust hooks: cargo-sort=$cargoSortVersion taplo-cli=$taploCliVersion nixpkgs-fmt-rnix=$nixpkgsFmtRnixVersion"
+Write-Host "Standalone hooks: shfmt=$shfmtVersion addlicense=$addlicenseVersion"

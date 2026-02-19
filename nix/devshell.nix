@@ -153,6 +153,9 @@
           pkgs.apk-tools # Alpine APK repository management (apk index command)
           pkgs.pacman # Arch Linux repository management (repo-add command)
           pkgs.rclone # Cloud storage sync (for Cloudflare R2 uploads)
+          pkgs.p7zip # 7zip for electron-builder (USE_SYSTEM_7ZA=true avoids dynamically linked 7zip-bin)
+          pkgs.fpm # Ruby-based packaging tool for electron-builder (USE_SYSTEM_FPM=true avoids dynamically linked fpm)
+          pkgs.rpm # rpmbuild for creating .rpm packages (required by fpm when building RPMs)
           # M17: nfpm for lightweight deb/rpm packaging from portable binaries
           pkgs.nfpm # Packaging tool for creating .deb/.rpm from config files
           # dpkg for post-processing bundled .deb packages (adding symlinks)
@@ -199,14 +202,16 @@
           videoTools;
 
       # All packages combined
+      # Note: prek is included in commonPackages for pre-commit hook execution
+      # Note: ah-status-lint is needed for the status-lint pre-commit hook
       allPackages =
         commonPackages
         ++ linuxPackages
         ++ darwinPackages
-        ++ [ config.pre-commit.settings.package ]
         ++ terminalTestTools
         ++ videoToolsOverride
-        ++ guiTestTools;
+        ++ guiTestTools
+        ++ [ self'.packages.ah-status-lint ];
 
       # Dynamically detect Chromium revision from playwright-driver.browsers
       # This prevents hardcoded revision numbers from going stale when nixpkgs is updated.
@@ -223,13 +228,13 @@
         export PLAYWRIGHT_CHROMIUM_REVISION="$CHROMIUM_REV"
       '';
 
-      # Minimal shell for hook config generation/installation only.
+      # Minimal shell for hook installation only.
       # This intentionally avoids heavy platform-specific runtime deps from the default shell.
+      # Uses prek (Rust-based pre-commit alternative) for fast hook execution.
       hooksPackages = [
         pkgs.git
-        pkgs.pre-commit
-      ]
-      ++ config.pre-commit.settings.enabledPackages;
+        pkgs.prek
+      ];
 
       # Platform-specific shell hook additions
       exportLinuxEnvVars =
@@ -308,8 +313,11 @@
           # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
           # to be available in standard FHS paths, but NixOS doesn't use FHS.
           export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
-          # Install git pre-commit hook invoking our Nix-defined hooks
-          ${config.pre-commit.settings.installationScript}
+
+          # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
+          # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
+          # This uses `language: system` hooks that rely on tools being in PATH.
+          prek install --install-hooks 2>/dev/null || true
 
           # Set default license for addlicense tool
           export ADDLICENSE_LICENSE="AGPL-3.0-only"
@@ -419,8 +427,8 @@
         buildInputs = hooksPackages;
 
         shellHook = ''
-          # Install git pre-commit hook invoking our Nix-defined hooks.
-          ${config.pre-commit.settings.installationScript}
+          # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
+          prek install --install-hooks 2>/dev/null || true
           echo "Agent harbor hooks shell loaded."
         '';
       };

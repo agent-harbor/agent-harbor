@@ -246,8 +246,8 @@ the install script there instead of Pages.
 ```bash
 # Configure rclone (if not already done)
 export CLOUDFLARE_ACCOUNT_ID="your-account-id"
-export CLOUDFLARE_R2_ACCESS_KEY="your-access-key"
-export CLOUDFLARE_R2_SECRET_KEY="your-secret-key"
+export R2_ACCESS_KEY_ID="your-access-key"
+export R2_SECRET_ACCESS_KEY="your-secret-key"
 
 # Upload with correct content-type
 rclone copyto scripts/install.sh r2:install-agent-harbor-com/index.html \

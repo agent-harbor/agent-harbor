@@ -36,9 +36,9 @@ Key principles:
 project/
 ├── flake.nix                 # Entry point - minimal, imports modules
 ├── flake.lock
+├── .pre-commit-config.yaml   # Pre-commit hooks (cross-platform, uses prek)
 └── nix/
     ├── default.nix           # Optional: module aggregator for nix/
-    ├── pre-commit.nix        # Git hooks configuration
     ├── devshell.nix          # Development shell definition
     ├── packages.nix          # Package definitions
     ├── package-sets/         # Reusable package groupings
@@ -57,7 +57,7 @@ project/
 
 | File Type          | Naming Pattern           | Example                           |
 | ------------------ | ------------------------ | --------------------------------- |
-| Feature modules    | `feature-name.nix`       | `pre-commit.nix`, `devshell.nix`  |
+| Feature modules    | `feature-name.nix`       | `devshell.nix`, `packages.nix`    |
 | Package sets       | Descriptive noun         | `rust-toolchain.nix`, `tools.nix` |
 | Module aggregators | `default.nix`            | `package-sets/default.nix`        |
 | Helpers/libraries  | `lib.nix` or descriptive | `lib/iso-fetchers.nix`            |
@@ -200,16 +200,16 @@ nix/
 Each module should implement one coherent feature:
 
 ```nix
-# nix/pre-commit.nix - Only pre-commit configuration
-{ inputs, ... }:
+# nix/packages.nix - Only package definitions
+{ ... }:
 {
-  imports = [ inputs.git-hooks.flakeModule ];
-
-  perSystem = { pkgs, ... }:
+  perSystem = { pkgs, self', ... }:
   {
-    pre-commit.settings.hooks = {
-      nixfmt.enable = true;
-      rustfmt.enable = true;
+    packages.my-tool = pkgs.rustPlatform.buildRustPackage {
+      pname = "my-tool";
+      version = "0.1.0";
+      src = ../.;
+      cargoLock.lockFile = ../Cargo.lock;
     };
   };
 }
