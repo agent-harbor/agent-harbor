@@ -244,6 +244,14 @@ impl AgentExecutor {
                 cmd_parts.push(session_sock.to_string_lossy().to_string());
             }
 
+            // Pass task manager socket to the record command so it can forward status events.
+            // This is critical for REST API integration where the recorder needs to signal
+            // task completion back to the REST server via the task manager socket.
+            if let Some(socket_path) = task_manager_socket_path {
+                cmd_parts.push("--task-manager-socket".to_string());
+                cmd_parts.push(socket_path.to_string());
+            }
+
             // Add headless flag for test environments without TTY
             if headless {
                 cmd_parts.push("--headless".to_string());

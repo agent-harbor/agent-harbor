@@ -497,10 +497,13 @@ async fn setup_session_socket(
 /// configuration and runs the recorder. This demonstrates the intended use pattern
 /// where the CLI is minimal and most logic lives in the reusable API.
 async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
-    info!("Using PassthroughRecorder API for headless passthrough recording");
+    info!(
+        "Using PassthroughRecorder API for headless passthrough recording, task_manager_socket={:?}, session_id={:?}",
+        args.task_manager_socket, args.session_id
+    );
 
     // Parse environment variables
-    let env_vars = args
+    let mut env_vars: Vec<(String, String)> = args
         .env_vars
         .iter()
         .map(|env_var| {
@@ -514,6 +517,74 @@ async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             Ok((parts[0].to_string(), parts[1].to_string()))
         })
         .collect::<Result<Vec<(String, String)>>>()?;
+
+    // Add task manager socket env vars so child processes can stream events.
+    // This is critical for the REST API integration where the task manager socket
+    // is the channel for communicating session status back to the REST server.
+    if let Some(ref task_manager_socket) = args.task_manager_socket {
+        env_vars.push((
+            "AH_TASK_MANAGER_SOCKET".to_string(),
+            task_manager_socket.clone(),
+        ));
+        if let Some(ref session_id) = args.session_id {
+            env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
+        }
+    }
+
+    // Connect to task manager socket to send status events.
+    // Without this, the REST server won't know when the task completes.
+    let mut events_sender: Option<OwnedWriteHalf> =
+        if let Some(ref task_manager_socket) = args.task_manager_socket {
+            debug!(
+                "Passthrough: connecting to task manager socket: {}",
+                task_manager_socket
+            );
+            match ipc_connect(std::path::Path::new(task_manager_socket)).await {
+                Ok(stream) => {
+                    let session_id = args.session_id.as_deref().unwrap_or("unknown");
+                    let session_id_bytes = session_id.as_bytes();
+                    let session_id_len = session_id_bytes.len() as u32;
+                    let len_bytes = session_id_len.to_le_bytes();
+
+                    let (_reader, mut writer) = tokio::io::split(stream);
+
+                    if let Err(e) = writer.write_all(&len_bytes).await {
+                        warn!("Failed to send session ID length: {}", e);
+                        None
+                    } else if let Err(e) = writer.write_all(session_id_bytes).await {
+                        warn!("Failed to send session ID: {}", e);
+                        None
+                    } else {
+                        info!(
+                            "Passthrough: connected to task manager socket, session_id={}",
+                            session_id
+                        );
+                        Some(writer)
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to connect to task manager socket {}: {}",
+                        task_manager_socket, e
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+    // Send "running" status event
+    if let Some(ref mut sender) = events_sender {
+        let event = SessionEvent::status(
+            ah_rest_api_contract::types::SessionStatus::Running,
+            chrono::Utc::now().timestamp_millis() as u64,
+        );
+        let msg = TaskManagerMessage::SessionEvent(event);
+        if let Err(e) = msg.write_to(sender).await {
+            warn!("Failed to send running status event: {}", e);
+        }
+    }
 
     // Determine PTY size
     let (pty_cols, pty_rows) = if let (Some(c), Some(r)) = (args.cols, args.rows) {
@@ -545,6 +616,18 @@ async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
 
     // Run until completion
     let result = recorder.run().await?;
+
+    // Send "completed" status event
+    if let Some(ref mut sender) = events_sender {
+        let event = SessionEvent::status(
+            ah_rest_api_contract::types::SessionStatus::Completed,
+            chrono::Utc::now().timestamp_millis() as u64,
+        );
+        let msg = TaskManagerMessage::SessionEvent(event);
+        if let Err(e) = msg.write_to(sender).await {
+            warn!("Failed to send completed status event: {}", e);
+        }
+    }
 
     #[cfg(unix)]
     {
