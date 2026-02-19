@@ -1641,4 +1641,170 @@ mod viewmodel_tests {
             log_path.display()
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Auto-selection of best available agent
+    // -----------------------------------------------------------------------
+
+    /// When `default_agents` is `None` and agents load from the catalog,
+    /// the draft card must auto-select the best available agent.
+    /// Priority: Claude > Codex > OpenCode > anything else.
+    #[test]
+    fn catalog_load_auto_selects_claude_when_available() {
+        let (mut log, log_path) = create_viewmodel_test_log("auto_select_claude");
+        let settings = ah_tui::settings::Settings::default();
+        let (mut vm, _rx) = create_test_view_model_with_settings(settings);
+
+        // Draft card starts empty (no default_agents configured).
+        assert!(
+            vm.draft_cards[0].selected_agents.is_empty(),
+            "Pre-condition: draft card must have no agents before catalog loads. Log: {}",
+            log_path.display()
+        );
+
+        // Simulate async catalog delivery with Claude and Codex agents.
+        let catalog = ah_core::agent_catalog::RemoteAgentCatalog::default_catalog();
+        let agents: Vec<AgentChoice> =
+            catalog.agents.into_iter().map(|m| m.to_agent_choice()).collect();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(agents).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "selected_agents after catalog load: {:?}",
+            vm.draft_cards[0].selected_agents
+        )
+        .unwrap();
+
+        assert_eq!(
+            vm.draft_cards[0].selected_agents.len(),
+            1,
+            "Exactly one agent must be auto-selected. Log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            vm.draft_cards[0].selected_agents[0].agent.software,
+            AgentSoftware::Claude,
+            "Claude must be auto-selected as highest-priority agent. Log: {}",
+            log_path.display()
+        );
+    }
+
+    /// When `default_agents` is `None` and only Codex is available (no Claude),
+    /// the draft card must auto-select Codex.
+    #[test]
+    fn catalog_load_auto_selects_codex_when_claude_unavailable() {
+        let (mut log, log_path) = create_viewmodel_test_log("auto_select_codex");
+        let settings = ah_tui::settings::Settings::default();
+        let (mut vm, _rx) = create_test_view_model_with_settings(settings);
+
+        // Simulate catalog with only Codex agent.
+        let codex_agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5.2".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: Some("Codex GPT-5.2".to_string()),
+            acp_stdio_launch_command: None,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(vec![codex_agent.clone()]).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "selected_agents after catalog load: {:?}",
+            vm.draft_cards[0].selected_agents
+        )
+        .unwrap();
+
+        assert_eq!(
+            vm.draft_cards[0].selected_agents.len(),
+            1,
+            "Exactly one agent must be auto-selected. Log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            vm.draft_cards[0].selected_agents[0].agent.software,
+            AgentSoftware::Codex,
+            "Codex must be auto-selected when Claude is absent. Log: {}",
+            log_path.display()
+        );
+    }
+
+    /// When `default_agents` is explicitly configured (even if empty Vec),
+    /// auto-selection must NOT override the user's choice.
+    #[test]
+    fn catalog_load_does_not_auto_select_when_default_agents_configured() {
+        let (mut log, log_path) = create_viewmodel_test_log("no_auto_select_with_config");
+        // User explicitly configured default_agents to an empty list
+        // (intentional "no default" choice).
+        let settings = ah_tui::settings::Settings {
+            default_agents: Some(vec![]),
+            ..Default::default()
+        };
+        let (mut vm, _rx) = create_test_view_model_with_settings(settings);
+
+        // Simulate catalog delivery with agents available.
+        let catalog = ah_core::agent_catalog::RemoteAgentCatalog::default_catalog();
+        let agents: Vec<AgentChoice> =
+            catalog.agents.into_iter().map(|m| m.to_agent_choice()).collect();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(agents).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "selected_agents after catalog load with configured defaults: {:?}",
+            vm.draft_cards[0].selected_agents
+        )
+        .unwrap();
+
+        assert!(
+            vm.draft_cards[0].selected_agents.is_empty(),
+            "Must not auto-select when default_agents is explicitly configured. Log: {}",
+            log_path.display()
+        );
+    }
+
+    /// When the catalog loads empty, no agent should be auto-selected.
+    #[test]
+    fn catalog_load_empty_does_not_auto_select() {
+        let (mut log, log_path) = create_viewmodel_test_log("no_auto_select_empty_catalog");
+        let settings = ah_tui::settings::Settings::default();
+        let (mut vm, _rx) = create_test_view_model_with_settings(settings);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(vec![]).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "selected_agents after empty catalog load: {:?}",
+            vm.draft_cards[0].selected_agents
+        )
+        .unwrap();
+
+        assert!(
+            vm.draft_cards[0].selected_agents.is_empty(),
+            "Must not auto-select when catalog is empty. Log: {}",
+            log_path.display()
+        );
+    }
 }
