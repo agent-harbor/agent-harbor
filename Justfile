@@ -489,6 +489,12 @@ test-tui-harness *args: build-rust-test-binaries
 test-tui-integration *args: build-mock-tui-dashboard build-rust-test-binaries
     cargo nextest run --test dashboard_integration_tests -p ah-tui -- --ignored {{args}}
 
+# Run TUI live agent tests (requires tmux, uses mock-agent by default).
+# These tests interact with a real TUI dashboard process through tmux.
+# Set ANTHROPIC_API_KEY/OPENAI_API_KEY for real agent tests.
+test-tui-live-agents *args: build-mock-tui-dashboard build-rust-test-binaries
+    cargo nextest run -p tui-live-agents -- --ignored {{args}}
+
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; \

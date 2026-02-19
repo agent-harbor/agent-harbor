@@ -10910,6 +10910,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tui-live-agents"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ci-skip-tracker",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "tui-testing"
 version = "0.2.0"
 dependencies = [
