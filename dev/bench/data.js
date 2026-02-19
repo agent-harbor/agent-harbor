@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1771518987884,
+  "lastUpdate": 1771523939306,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -112,6 +112,120 @@ window.BENCHMARK_DATA = {
           {
             "name": "Portable Tarball (x86_64-linux)",
             "value": 19242275,
+            "unit": "bytes",
+            "extra": "18.4 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "9ff5ca433a2957ec5069ae49b4bf9031af8702cf",
+          "message": "fix(release): allow benchmark commit on gh-pages branch without pre-commit config\n\nThe benchmark action commits to the gh-pages branch which doesn't have\na .pre-commit-config.yaml file. The prek pre-commit hook was failing\nbecause it couldn't find the config file. Setting PREK_ALLOW_NO_CONFIG=1\nallows the benchmark commit to proceed without the pre-commit config.\n\nCo-Authored-By: Claude Opus 4.5 <noreply@anthropic.com>",
+          "timestamp": "2026-02-19T16:49:01+02:00",
+          "tree_id": "8281672985944069349954cac5759e27908965fa",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/9ff5ca433a2957ec5069ae49b4bf9031af8702cf"
+        },
+        "date": 1771523936993,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 58027620,
+            "unit": "bytes",
+            "extra": "55.3 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 182129712,
+            "unit": "bytes",
+            "extra": "173.7 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 56910784,
+            "unit": "bytes",
+            "extra": "54.3 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 181487100,
+            "unit": "bytes",
+            "extra": "173.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1131750,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 16125292,
+            "unit": "bytes",
+            "extra": "15.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 99403672,
+            "unit": "bytes",
+            "extra": "94.8 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 58838208,
+            "unit": "bytes",
+            "extra": "56.1 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 287063241,
+            "unit": "bytes",
+            "extra": "273.8 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 57720888,
+            "unit": "bytes",
+            "extra": "55.0 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 285881727,
+            "unit": "bytes",
+            "extra": "272.6 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1132828,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 16260634,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 86620933,
+            "unit": "bytes",
+            "extra": "82.6 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 19242230,
             "unit": "bytes",
             "extra": "18.4 MB"
           }
