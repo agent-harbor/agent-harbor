@@ -1750,6 +1750,30 @@ impl ViewModel {
                 return false; // Validation failed
             }
 
+            // Guard against launching a saved agent that is no longer available in the
+            // current environment (e.g. outside nix devshell).  The catalog eviction in
+            // `check_background_loading` handles this once the catalog arrives; this
+            // check covers the narrow window where the user launches before the catalog
+            // refresh completes, or a periodic re-check hasn't fired yet.
+            //
+            // We skip this guard while the catalog is still loading so we don't block
+            // users who have a valid env-override (`AH_CLAUDE_BINARY` etc.) or whose
+            // PATH lookup hasn't resolved yet.
+            if !self.loading_models && !self.available_models.is_empty() {
+                let available_software: std::collections::HashSet<ah_domain_types::AgentSoftware> =
+                    self.available_models.iter().map(|m| m.agent.software).collect();
+                let first = card.selected_agents.first().unwrap();
+                if !available_software.contains(&first.agent.software) {
+                    self.status_bar.error_message = Some(format!(
+                        "{:?} is not installed or not on PATH \u{2014} \
+                         install it or set AH_{}_BINARY",
+                        first.agent.software,
+                        format!("{:?}", first.agent.software).to_uppercase()
+                    ));
+                    return false;
+                }
+            }
+
             // Determine agent type and model name
             let selected_agent = card.selected_agents.first().unwrap(); // We validated it's not empty
             let agent_type = selected_agent.agent.software;
@@ -8777,6 +8801,37 @@ impl ViewModel {
                         "Populated agent picker with {} models",
                         self.available_models.len()
                     );
+
+                    // Evict stale saved selections that are no longer available in the
+                    // refreshed catalog. This handles the common case where
+                    // `settings.default_agents` restores Claude (or another agent) from a
+                    // previous session run inside the nix devshell, but the current
+                    // environment has no agents on PATH.  Without this, the draft card
+                    // would launch with a saved agent that `binary_resolver` can only fall
+                    // back to a bare name like "claude", causing an immediate spawn failure.
+                    //
+                    // We evict by software type: if Claude is absent from the new catalog
+                    // then ALL Claude entries in selected_agents are invalid, regardless of
+                    // which specific model was saved.
+                    {
+                        let available_software: std::collections::HashSet<
+                            ah_domain_types::AgentSoftware,
+                        > = self.available_models.iter().map(|m| m.agent.software).collect();
+                        for card in &mut self.draft_cards {
+                            let before = card.selected_agents.len();
+                            card.selected_agents
+                                .retain(|sel| available_software.contains(&sel.agent.software));
+                            let evicted = before - card.selected_agents.len();
+                            if evicted > 0 {
+                                tracing::info!(
+                                    "Evicted {} agent selection(s) from draft card \
+                                     that are no longer in the refreshed catalog",
+                                    evicted
+                                );
+                            }
+                        }
+                    }
+
                     for card in &mut self.draft_cards {
                         crate::view_model::arena::refresh_arena_state(card, &self.available_models);
                     }

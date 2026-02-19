@@ -42,13 +42,30 @@ impl AgentBinary {
         let path = resolve_agent_binary_path(binary_name, override_env_var)?;
 
         // Get version (agent-specific logic)
+        //
+        // For agents that are shell/Node.js scripts (e.g. `claude` is a Node.js CLI
+        // installed by npm), the file may be present and have the executable bit set but
+        // the script interpreter (e.g. `node`) may be absent from PATH when running
+        // outside the nix dev shell.  In that case the OS returns exit code 127
+        // ("Interpreter not found" / "No such file or directory for the shebang").
+        //
+        // We treat exit 127 or a spawn error as "binary not actually runnable" and
+        // return `None` so the agent does NOT appear in the catalog.  Any other
+        // non-zero exit (e.g. the binary ran but printed an error) is tolerated because
+        // the binary is at least executable.
         let version = match agent_type {
             AgentSoftware::Claude => {
-                std::process::Command::new(&path)
-                    .arg("--version")
-                    .output()
-                    .ok()
-                    .and_then(|output| {
+                match std::process::Command::new(&path).arg("--version").output() {
+                    Err(_) => {
+                        // Could not even spawn the process (missing executable, bad ELF, etc.)
+                        return None;
+                    }
+                    Ok(output) if output.status.code() == Some(127) => {
+                        // Exit 127 means the script interpreter (node, python, etc.) was not
+                        // found on PATH.  The file exists but cannot actually run here.
+                        return None;
+                    }
+                    Ok(output) => {
                         let stdout = String::from_utf8_lossy(&output.stdout);
                         let stderr = String::from_utf8_lossy(&output.stderr);
                         let version_output = if !stdout.trim().is_empty() {
@@ -62,8 +79,9 @@ impl AgentBinary {
                             .captures(&version_output)
                             .and_then(|caps| caps.get(1))
                             .map(|m| m.as_str().to_string())
-                    })
-                    .unwrap_or_else(|| "unknown".to_string())
+                            .unwrap_or_else(|| "unknown".to_string())
+                    }
+                }
             }
             _ => "unknown".to_string(), // Other agents don't have version detection yet
         };
