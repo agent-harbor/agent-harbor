@@ -1600,6 +1600,18 @@ mod mouse {
         if let Some(card) = vm.draft_cards.first_mut() {
             card.repository = std::env::current_dir().expect("cwd").to_string_lossy().into_owned();
             card.description.insert_str("Launchable");
+            // Fresh-user drafts start with no agent; select one so launch can proceed.
+            card.selected_agents = vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "opus".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: Some("Claude Opus 4.6".to_string()),
+                acp_stdio_launch_command: None,
+            }];
         }
 
         click(&mut vm, MouseAction::LaunchTask, sample_bounds(), 2, 1);

@@ -35,6 +35,16 @@ fn create_test_view_model() -> ViewModel {
 }
 
 fn create_test_view_model_with_channel() -> (ViewModel, crossbeam_channel::Receiver<Msg>) {
+    let settings = ah_tui::settings::Settings::from_config()
+        .unwrap_or_else(|_| ah_tui::settings::Settings::default());
+    create_test_view_model_with_settings(settings)
+}
+
+/// Create a ViewModel with the given settings. Use this when a test needs
+/// to control `default_agents` or other settings fields explicitly.
+fn create_test_view_model_with_settings(
+    settings: ah_tui::settings::Settings,
+) -> (ViewModel, crossbeam_channel::Receiver<Msg>) {
     let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
         Arc::new(VcsRepo::new(std::path::PathBuf::from(".")).unwrap());
     let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
@@ -54,8 +64,6 @@ fn create_test_view_model_with_channel() -> (ViewModel, crossbeam_channel::Recei
         Arc::new(ah_core::agent_catalog::MockAgentsEnumerator::new(
             ah_core::agent_catalog::RemoteAgentCatalog::default_catalog(),
         ));
-    let settings = ah_tui::settings::Settings::from_config()
-        .unwrap_or_else(|_| ah_tui::settings::Settings::default());
     let (ui_tx, ui_rx) = crossbeam_channel::unbounded();
 
     (
@@ -1484,5 +1492,153 @@ mod viewmodel_tests {
         );
         assert_eq!(vm.available_models[0].model, "new-sonnet");
         assert!(!vm.loading_models, "Loading flag must be cleared");
+    }
+
+    // -----------------------------------------------------------------------
+    // Fresh-user agent selection (no hardcoded default)
+    // -----------------------------------------------------------------------
+
+    /// When `settings.default_agents` is `None` (fresh user), the draft card
+    /// must start with an empty `selected_agents` list so the user is forced
+    /// to pick a model explicitly.
+    #[test]
+    fn draft_card_has_no_default_agent_when_settings_empty() {
+        let (mut log, log_path) = create_viewmodel_test_log("draft_card_no_default_agent");
+        // Settings::default() has default_agents = None, matching a fresh user.
+        let settings = ah_tui::settings::Settings::default();
+
+        let (vm, _rx) = create_test_view_model_with_settings(settings);
+
+        writeln!(
+            log,
+            "selected_agents count: {}",
+            vm.draft_cards[0].selected_agents.len()
+        )
+        .unwrap();
+
+        assert!(
+            vm.draft_cards[0].selected_agents.is_empty(),
+            "Draft card must have no pre-selected agents when settings.default_agents is None. Log: {}",
+            log_path.display()
+        );
+    }
+
+    /// When `settings.default_agents` contains explicit agent choices, those
+    /// choices must appear in the draft card's `selected_agents`.
+    #[test]
+    fn draft_card_uses_configured_default_agents() {
+        let (mut log, log_path) = create_viewmodel_test_log("draft_card_configured_default");
+        let configured_agent = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "opus-test".to_string(),
+            count: 1,
+            settings: Default::default(),
+            display_name: Some("Claude Opus Test".to_string()),
+            acp_stdio_launch_command: None,
+        };
+        let settings = ah_tui::settings::Settings {
+            default_agents: Some(vec![configured_agent.clone()]),
+            ..Default::default()
+        };
+
+        let (vm, _rx) = create_test_view_model_with_settings(settings);
+
+        writeln!(
+            log,
+            "selected_agents count: {}, first model: {:?}",
+            vm.draft_cards[0].selected_agents.len(),
+            vm.draft_cards[0].selected_agents.first().map(|a| &a.model)
+        )
+        .unwrap();
+
+        assert_eq!(
+            vm.draft_cards[0].selected_agents.len(),
+            1,
+            "Draft card must contain the configured default agent. Log: {}",
+            log_path.display()
+        );
+        assert_eq!(
+            vm.draft_cards[0].selected_agents[0].model,
+            "opus-test",
+            "Default agent model must match configuration. Log: {}",
+            log_path.display()
+        );
+    }
+
+    /// Attempting to launch a task with no agent selected must fail and set an
+    /// actionable hint in the status bar.
+    #[test]
+    fn launch_blocked_without_agent_shows_hint() {
+        let (mut log, log_path) = create_viewmodel_test_log("launch_blocked_no_agent");
+        // Settings::default() has default_agents = None, matching a fresh user.
+        let settings = ah_tui::settings::Settings::default();
+
+        let (mut vm, _rx) = create_test_view_model_with_settings(settings);
+        // The draft card starts with no agents (verified by the test above).
+        // Give it a description so the *only* validation failure is the missing agent.
+        vm.draft_cards[0].description = tui_textarea::TextArea::from(["test task"]);
+
+        let launched = vm.launch_task(0, ah_core::SplitMode::None, false, None, None, None);
+
+        writeln!(
+            log,
+            "launched: {}, status_bar error: {:?}",
+            launched, vm.status_bar.error_message
+        )
+        .unwrap();
+
+        assert!(
+            !launched,
+            "launch_task must return false when no agent is selected. Log: {}",
+            log_path.display()
+        );
+        let msg = vm.status_bar.error_message.as_deref().expect("status bar error must be set");
+        assert!(
+            msg.contains("AGENTS"),
+            "Hint must mention AGENTS button, got: {msg:?}. Log: {}",
+            log_path.display()
+        );
+    }
+
+    /// When the agent catalog loads but is empty, a status-bar warning must be
+    /// shown so the user knows why no models are available.
+    #[test]
+    fn empty_catalog_sets_status_bar_warning() {
+        let (mut log, log_path) = create_viewmodel_test_log("empty_catalog_status_bar");
+        let mut vm = create_test_view_model();
+        vm.available_models = Vec::new();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        vm.agents_receiver = Some(rx);
+        vm.loading_models = true;
+        tx.send(Vec::new()).unwrap();
+
+        vm.check_background_loading();
+
+        writeln!(
+            log,
+            "status_bar error after empty catalog: {:?}",
+            vm.status_bar.error_message
+        )
+        .unwrap();
+
+        assert!(
+            vm.available_models.is_empty(),
+            "Empty result should be accepted when no models exist. Log: {}",
+            log_path.display()
+        );
+        let msg = vm
+            .status_bar
+            .error_message
+            .as_deref()
+            .expect("status bar warning must be set when catalog is empty");
+        assert!(
+            msg.contains("No agents found"),
+            "Warning must mention 'No agents found', got: {msg:?}. Log: {}",
+            log_path.display()
+        );
     }
 }
