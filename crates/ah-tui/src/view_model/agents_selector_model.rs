@@ -5756,58 +5756,44 @@ impl ViewModel {
                                     original_index,
                                     ..
                                 }) => {
-                                    if let Some(idx) = original_index {
-                                        // Use original_index for reliable selection
-                                        let is_zero_count = options
-                                            .get(*idx)
-                                            .map(|o| o.count == 0)
-                                            .unwrap_or(false);
+                                    // Check if any model across the entire selection has a
+                                    // non-zero count. When at least one model is selected,
+                                    // Enter confirms and closes with the current multi-selection.
+                                    // Only use the "quick-pick single model" shortcut when the
+                                    // total selection is empty (all counts are zero).
+                                    let any_selected = options.iter().any(|o| o.count > 0);
 
-                                        if is_zero_count {
-                                            // If current row has 0 count: select only this model with count 1, remove all others
-                                            for (i, option) in options.iter_mut().enumerate() {
-                                                if i == *idx {
+                                    if any_selected {
+                                        // Confirm current multi-selection as-is
+                                        for option in options.iter_mut() {
+                                            option.is_selected = option.count > 0;
+                                        }
+                                    } else if let Some(idx) = original_index {
+                                        // Nothing selected at all — quick-pick the
+                                        // highlighted row so the user isn't left with an
+                                        // empty agent list.
+                                        for (i, option) in options.iter_mut().enumerate() {
+                                            if i == *idx {
+                                                option.count = 1;
+                                                option.is_selected = true;
+                                            } else {
+                                                option.count = 0;
+                                                option.is_selected = false;
+                                            }
+                                        }
+                                    } else {
+                                        // Fallback to name parsing if index is missing
+                                        // and nothing is selected — quick-pick by name.
+                                        if let Some(selected_model_name) =
+                                            text.split(" (x").next().map(|s| s.trim())
+                                        {
+                                            for option in options.iter_mut() {
+                                                if option.name == selected_model_name {
                                                     option.count = 1;
                                                     option.is_selected = true;
                                                 } else {
                                                     option.count = 0;
                                                     option.is_selected = false;
-                                                }
-                                            }
-                                        } else {
-                                            // If current row has non-zero count: keep all current non-zero count models
-                                            for option in options.iter_mut() {
-                                                option.is_selected = option.count > 0;
-                                            }
-                                        }
-                                    } else {
-                                        // Fallback to name parsing if index is missing
-                                        // Parse the model name from the text (format: "Model Name (xCOUNT)")
-                                        if let Some(selected_model_name) =
-                                            text.split(" (x").next().map(|s| s.trim())
-                                        {
-                                            // Parse the current count
-                                            let current_count = text
-                                                .split(" (x")
-                                                .nth(1)
-                                                .and_then(|s| {
-                                                    s.trim_end_matches(')').parse::<u32>().ok()
-                                                })
-                                                .unwrap_or(0);
-
-                                            if current_count == 0 {
-                                                for option in options.iter_mut() {
-                                                    if option.name == selected_model_name {
-                                                        option.count = 1;
-                                                        option.is_selected = true;
-                                                    } else {
-                                                        option.count = 0;
-                                                        option.is_selected = false;
-                                                    }
-                                                }
-                                            } else {
-                                                for option in options.iter_mut() {
-                                                    option.is_selected = option.count > 0;
                                                 }
                                             }
                                         }
