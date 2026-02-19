@@ -12,7 +12,9 @@ use ah_domain_types::{AgentSoftware, TaskState};
 use ah_tui::settings::{FontStyle, KeyboardOperation, SelectionDialogStyle, Settings};
 use ah_tui::tui_config::TuiConfig;
 use ah_tui::view_model::task_entry::CardFocusElement;
-use ah_tui::view_model::{DashboardFocusState, ModalState, MouseAction, ViewModel};
+use ah_tui::view_model::{
+    DashboardFocusState, FilterControl, FooterAction, ModalState, MouseAction, ViewModel,
+};
 use chrono::Utc;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 use proptest::prelude::*;
@@ -646,6 +648,137 @@ pub fn arb_keyboard_operation_extended() -> impl Strategy<Value = KeyboardOperat
         // === Global Navigation (2) ===
         Just(KeyboardOperation::OpenRepositorySwitcher),
         Just(KeyboardOperation::OpenBranchSwitcher),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive mouse action strategy (all 34 MouseAction variants)
+// ---------------------------------------------------------------------------
+
+/// Generate a random [`MouseAction`] from ALL variants, including index-dependent
+/// ones (task-specific actions, modal actions, settings actions).
+///
+/// This extends `arb_mouse_action()` (10 safe variants) to cover every variant
+/// defined in `agents_selector_model.rs`. Index parameters are bounded to small
+/// ranges (0..3 or 0..5) to produce valid inputs for pre-populated ViewModels
+/// with a few task cards, draft cards, modal options, and settings tabs.
+///
+/// Use this in fuzz tests that pre-populate the ViewModel with task cards and
+/// draft cards before dispatching random mouse actions.
+#[allow(dead_code)]
+pub fn arb_mouse_action_exhaustive() -> impl Strategy<Value = MouseAction> {
+    prop_oneof![
+        // === Card selection & task window ===
+        (0usize..3).prop_map(MouseAction::FocusDraftTextarea),
+        (0usize..5).prop_map(MouseAction::SelectCard),
+        (0usize..3).prop_map(MouseAction::OpenTaskWindow),
+        Just(MouseAction::SelectFilterBarLine),
+        Just(MouseAction::ActivateGoButton),
+        Just(MouseAction::ActivateAdvancedOptionsModal),
+        Just(MouseAction::ToggleArenaMode),
+        Just(MouseAction::ActivateRepositoryModal),
+        Just(MouseAction::ActivateBranchModal),
+        Just(MouseAction::ActivateModelModal),
+        Just(MouseAction::ActivateOpponentModelModal),
+        Just(MouseAction::LaunchTask),
+        // === Task-specific actions ===
+        (0usize..3).prop_map(MouseAction::StopTask),
+        (0usize..3).prop_map(MouseAction::OpenTaskInfo),
+        (0usize..3).prop_map(MouseAction::DeleteTask),
+        (0usize..3).prop_map(MouseAction::ToggleLogs),
+        // === Arena actions ===
+        (0usize..3).prop_map(MouseAction::ArenaKeepLeft),
+        (0usize..3).prop_map(MouseAction::ArenaKeepRight),
+        // === Settings ===
+        Just(MouseAction::OpenSettings),
+        // === Filter & footer ===
+        arb_filter_control().prop_map(MouseAction::EditFilter),
+        arb_footer_action().prop_map(MouseAction::Footer),
+        // === Autocomplete & model count ===
+        (0usize..5).prop_map(MouseAction::AutocompleteSelect),
+        (0usize..5).prop_map(MouseAction::ModelIncrementCount),
+        (0usize..5).prop_map(MouseAction::ModelDecrementCount),
+        // === Modal interactions ===
+        (0usize..5).prop_map(MouseAction::ModalSelectOption),
+        (0usize..5).prop_map(MouseAction::ToggleAgentGroup),
+        Just(MouseAction::ModalApplyChanges),
+        Just(MouseAction::ModalCancelChanges),
+        // === Launch options ===
+        (0usize..5).prop_map(MouseAction::LaunchOptionsSelectAction),
+        Just(MouseAction::CreateNewBranch),
+        // === Settings dialog ===
+        (0usize..4).prop_map(MouseAction::SettingsSelectTab),
+        (0usize..10).prop_map(MouseAction::SettingsSelectField),
+        Just(MouseAction::SettingsSave),
+        Just(MouseAction::SettingsCancel),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Footer action strategy (all 8 FooterAction variants)
+// ---------------------------------------------------------------------------
+
+/// Generate a random [`FooterAction`] from all 8 variants.
+///
+/// Covers: `LaunchDraft`, `InsertNewLine`, `FocusNextField`, `FocusPreviousField`,
+/// `OpenShortcutHelp`, `OpenSettings`, `StopTask(0..3)`, `Quit`.
+///
+/// These are dispatched through `MouseAction::Footer(action)` →
+/// `perform_mouse_action()` which delegates to the footer shortcut handler.
+#[allow(dead_code)]
+pub fn arb_footer_action() -> impl Strategy<Value = FooterAction> {
+    prop_oneof![
+        Just(FooterAction::LaunchDraft),
+        Just(FooterAction::InsertNewLine),
+        Just(FooterAction::FocusNextField),
+        Just(FooterAction::FocusPreviousField),
+        Just(FooterAction::OpenShortcutHelp),
+        Just(FooterAction::OpenSettings),
+        (0usize..3).prop_map(FooterAction::StopTask),
+        Just(FooterAction::Quit),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Filter control strategy (all 3 FilterControl variants)
+// ---------------------------------------------------------------------------
+
+/// Generate a random [`FilterControl`] variant.
+///
+/// Covers: `Repository`, `Status`, `Creator`. Used with `MouseAction::EditFilter`
+/// to exercise filter bar focus and selection in fuzz tests.
+#[allow(dead_code)]
+pub fn arb_filter_control() -> impl Strategy<Value = FilterControl> {
+    prop_oneof![
+        Just(FilterControl::Repository),
+        Just(FilterControl::Status),
+        Just(FilterControl::Creator),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Arena-specific human action strategy
+// ---------------------------------------------------------------------------
+
+/// Generate a random human action from the arena-relevant subset.
+///
+/// Produces actions that exercise the arena lifecycle: toggling arena mode,
+/// launching tasks, selecting cards, keeping winners, stopping tasks, and
+/// interleaving with text entry and navigation. Designed for fuzz tests that
+/// pre-populate a ViewModel with an arena task card.
+#[allow(dead_code)]
+pub fn arb_arena_human_action() -> impl Strategy<Value = MouseAction> {
+    prop_oneof![
+        Just(MouseAction::ToggleArenaMode),
+        Just(MouseAction::LaunchTask),
+        Just(MouseAction::SelectCard(0)),
+        Just(MouseAction::SelectCard(1)),
+        Just(MouseAction::ArenaKeepLeft(0)),
+        Just(MouseAction::ArenaKeepRight(0)),
+        (0usize..3).prop_map(MouseAction::StopTask),
+        (0usize..3).prop_map(MouseAction::DeleteTask),
+        Just(MouseAction::ActivateGoButton),
+        Just(MouseAction::SelectFilterBarLine),
     ]
 }
 

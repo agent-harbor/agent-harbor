@@ -1,0 +1,49 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "tui-live-agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Live TUI integration tests using tmux for scrolling, keyboard forwarding, paste, and arena mode"
+
+[lib]
+# Library for test harness and shared code
+
+[dependencies]
+# Error handling
+anyhow = { workspace = true }
+
+# Async runtime
+tokio = { version = "1", features = [
+  "macros",
+  "rt-multi-thread",
+  "sync",
+  "time",
+  "process",
+  "io-util",
+  "fs",
+] }
+
+# Utilities
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+# Logging
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Test utilities
+ci-skip-tracker = { workspace = true }
+
+[features]
+# Feature gate for live tests requiring tmux + mock-agent or real agent binaries.
+# These tests spawn real processes and interact via tmux — they are not suitable
+# for CI environments without a tmux server.
+live_tests = []
+
+[dev-dependencies]
+# Already included in dependencies for lib.rs utilities to be available to tests
