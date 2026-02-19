@@ -11,7 +11,7 @@ last_updated: 2026-02-19
 This document defines the minimum UX and default behaviors required for the
 `ah tui dashboard` screen to be productive:
 
-- A larger dashboard grid that supports up to 2 rows x 3 columns where terminal width allows
+- A larger dashboard grid that supports up to 4 rows x 2 columns where terminal height allows
 - A clear “needs follow-up prompt” completion cue for tasks that end waiting on reprompt/login
 - Human-meaningful task names on cards (no task-id in compact view)
 - A safe default Codex model selection that works with ChatGPT-account Codex sessions
@@ -24,7 +24,7 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 ## Goals
 
 - Make it obvious when a task needs the next prompt.
-- Make task cards readable and easy to click in typical 80x24 terminals while scaling to 3 columns on wider terminals.
+- Make task cards readable and easy to click in typical 80x24 terminals while scaling to 2 columns on wider terminals.
 - Ensure new tasks start with a sensible “best models” default combination.
 - Ensure model lists stay current during long-running dashboard sessions.
 - Keep task lifecycle signals accurate (`Running` -> `Completed`/`Failed` -> `Clear`) and avoid tmux orphan accumulation.
@@ -32,16 +32,16 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 ## Non-goals
 
 - “Merge” (third-agent) arena mode.
-- A fully user-configurable dashboard grid (beyond the fixed 2-row / up-to-3-column MVP).
+- A fully user-configurable dashboard grid (beyond the fixed up-to-4-row / 2-column MVP).
 - Solving every terminal/multiplexer mouse quirk in every emulator (a documented
   toggle/workaround is acceptable for MVP).
 
 ## Requirements
 
-### R1: 2-row grid with up-to-3 columns
+### R1: Up-to-4-row grid with 2 columns
 
-- Existing tasks render as a grid capped at 2 rows and up to 3 columns (max 6 visible cards).
-- On narrow terminals where 3 columns are not feasible, the layout falls back to 2 columns.
+- Existing tasks render as a grid capped at 4 rows and 2 columns (max 8 visible cards).
+- On narrow terminals a single-column layout is used; wider terminals use the full 2-column grid.
 - Card geometry MUST increase click targets and readability relative to the previous layout.
 - If more tasks exist than the current grid can show, scrolling MUST move by row and keep selection stable.
 
