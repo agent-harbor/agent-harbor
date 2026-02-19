@@ -504,25 +504,38 @@ impl AgentExecutor {
     /// Converts the REST API SandboxConfig into CLI arguments for `ah agent start`.
     /// This is used by the REST server executor to pass sandbox configuration
     /// to the agent spawning process.
+    ///
+    /// Per CLI.md, sandbox defaults to `local` mode. When a SandboxConfig is provided,
+    /// we always enable sandbox mode and be explicit about all settings.
     pub fn sandbox_config_to_cli_args(config: &ah_rest_api_contract::SandboxConfig) -> Vec<String> {
         let mut args = Vec::new();
 
-        // Network access
-        if let Some(true) = config.allow_network {
+        // Enable sandbox mode (defaults to "local" per CLI.md)
+        // The presence of a SandboxConfig means the caller wants sandboxing enabled.
+        args.push("--sandbox".to_string());
+
+        // Network access - be explicit about the setting
+        // Per CLI.md: --allow-network defaults to false in sandbox mode
+        if config.allow_network == Some(true) {
             args.push("--allow-network".to_string());
+            args.push("true".to_string());
         }
+        // Note: We don't need to pass --allow-network false since that's the default
 
         // Container support
         if let Some(true) = config.containers {
             args.push("--allow-containers".to_string());
+            args.push("true".to_string());
         }
 
         // VM support (implies --allow-kvm for hardware acceleration)
         if let Some(true) = config.vm {
             args.push("--allow-kvm".to_string());
+            args.push("true".to_string());
         } else if let Some(true) = config.allow_kvm {
             // If only allow_kvm is set without vm, still add it
             args.push("--allow-kvm".to_string());
+            args.push("true".to_string());
         }
 
         // Debug/ptrace support
@@ -530,7 +543,7 @@ impl AgentExecutor {
             args.push("--no-debug".to_string());
         }
 
-        // Sandbox mode
+        // Sandbox mode (dynamic vs static)
         if let Some(ref mode) = config.mode {
             match mode {
                 ah_rest_api_contract::SandboxMode::Static => {

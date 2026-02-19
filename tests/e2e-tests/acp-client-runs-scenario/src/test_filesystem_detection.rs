@@ -402,15 +402,41 @@ impl TestFilesystemCapabilities {
 
     /// Check if a specific working copy mode is available.
     ///
-    /// Note: "snapshot" mode always returns false because the ZFS worktree
-    /// provider is not yet implemented.
+    /// Working copy modes (--working-copy flag):
+    /// - `in_place`: No isolation, direct repository access
+    /// - `worktree`: Git worktree-based isolation
+    /// - `cow_overlay`: Copy-on-write overlay (ZFS/Btrfs/AgentFS)
+    /// - `auto`: Auto-select based on available providers
     pub fn is_mode_available(&self, mode: &str) -> bool {
         match mode {
             "in_place" => true,
-            "git_worktree" => self.git_ready,
-            "overlay" => self.agentfs_ready,
-            // "snapshot" mode is NOT available - ZFS worktree provider not implemented
-            "snapshot" => false,
+            "worktree" | "git_worktree" => self.git_ready,
+            "cow_overlay" | "overlay" => {
+                // COW overlay is available if any COW-capable provider is ready
+                self.agentfs_ready || self.zfs_ready || self.btrfs_ready
+            }
+            "auto" => true, // Auto mode always available
+            _ => false,
+        }
+    }
+
+    /// Check if a specific fs-snapshots provider is available.
+    ///
+    /// Provider types (--fs-snapshots flag):
+    /// - `zfs`: ZFS snapshots and clones
+    /// - `btrfs`: Btrfs subvolume snapshots
+    /// - `agentfs`: AgentFS user-space filesystem
+    /// - `git`: Git-based snapshots using worktrees
+    /// - `disable`: No snapshotting
+    /// - `auto`: Auto-detect best available provider
+    pub fn is_provider_available(&self, provider: &str) -> bool {
+        match provider {
+            "zfs" => self.zfs_ready,
+            "btrfs" => self.btrfs_ready,
+            "agentfs" => self.agentfs_ready,
+            "git" => self.git_ready,
+            "disable" => true,
+            "auto" => true,
             _ => false,
         }
     }

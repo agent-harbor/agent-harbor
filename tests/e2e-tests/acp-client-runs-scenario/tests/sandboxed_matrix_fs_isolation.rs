@@ -1218,46 +1218,50 @@ async fn test_overlay_isolation_via_rest_api() {
 ///
 /// # Note
 ///
-/// This test is currently **ignored** because the ZFS working copy provider
-/// (snapshot mode for working copies) is not yet implemented. The ZFS provider
-/// returns "ZFS worktree mode not implemented - use CowOverlay".
+/// Tests ZFS/Btrfs COW overlay isolation via REST API.
 ///
-/// When the ZFS/Btrfs working copy providers are implemented:
-/// 1. Remove the `#[ignore]` attribute
-/// 2. Update `TestFilesystemCapabilities::is_mode_available()` to return true for "snapshot"
-/// 3. Update `TestFilesystemCapabilities::available_working_copy_modes()` to include "snapshot"
+/// This test verifies that when using ZFS or Btrfs as the fs-snapshots provider
+/// with cow_overlay working copy mode, writes are properly isolated from the
+/// source repository.
+///
+/// Per CLI.md:
+/// - `--fs-snapshots zfs|btrfs`: Selects the snapshot provider
+/// - `--working-copy cow_overlay`: Uses copy-on-write overlay for isolation
+///
+/// The test requires the ah-fs-snapshots-daemon to be running for unprivileged
+/// ZFS/Btrfs operations. See `just start-ah-fs-snapshots-daemon`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "ZFS/Btrfs snapshot working copy mode not yet implemented"]
-async fn test_snapshot_isolation_via_rest_api() {
+async fn test_zfs_btrfs_cow_overlay_isolation_via_rest_api() {
     init_tracing();
 
     let caps = TestFilesystemCapabilities::detect();
-    if !caps.zfs_ready && !caps.btrfs_ready {
-        warn!("SKIP: Neither ZFS nor Btrfs snapshot capability available");
-        return;
-    }
+    caps.log_capabilities();
 
-    // Check if snapshot mode is available (currently always false)
-    if !caps.is_mode_available("snapshot") {
-        warn!("SKIP: Snapshot working copy mode not available (not yet implemented)");
-        return;
+    if !caps.zfs_ready && !caps.btrfs_ready {
+        panic!(
+            "FAIL: Neither ZFS nor Btrfs is ready. Run `just create-test-filesystems` and \
+             `just start-ah-fs-snapshots-daemon` to set up the test environment."
+        );
     }
 
     // Use write_marker_test.yaml which has agentEdits to create real files
     let scenario_path = scenarios_dir().join("fs_verification/write_marker_test.yaml");
     if !scenario_path.exists() {
-        warn!("SKIP: Scenario file not found");
-        return;
+        panic!(
+            "FAIL: Scenario file not found at {:?}. Ensure test scenarios are present.",
+            scenario_path
+        );
     }
 
     info!(
-        "Testing snapshot mode with: ZFS={}, Btrfs={}",
+        "Testing COW overlay mode with: ZFS={}, Btrfs={}",
         caps.zfs_ready, caps.btrfs_ready
     );
 
     let config = SandboxedMatrixConfig {
         agents: vec![AgentType::MockAgent],
-        working_copy_modes: vec!["snapshot".to_string()],
+        // Use cow_overlay mode which is the correct mode for ZFS/Btrfs isolation
+        working_copy_modes: vec!["cow_overlay".to_string()],
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(120),
         // Use RestApi mode for FS isolation tests (full server integration)
@@ -1268,13 +1272,13 @@ async fn test_snapshot_isolation_via_rest_api() {
 
     let results = run_sandboxed_matrix_test(&scenario_path, &config)
         .await
-        .expect("snapshot test should not fail");
+        .expect("COW overlay test should not fail");
 
     info!("{}", results.detailed_report());
 
     assert!(
         results.has_passes(),
-        "snapshot mode should pass via REST API"
+        "cow_overlay mode should pass via REST API"
     );
 
     // Verify isolation
@@ -1283,7 +1287,7 @@ async fn test_snapshot_isolation_via_rest_api() {
             if let Some(ref fs_result) = cell.fs_verification {
                 assert!(
                     fs_result.write_isolation_ok,
-                    "snapshot MUST isolate writes: {:?}",
+                    "COW overlay MUST isolate writes: {:?}",
                     fs_result.errors
                 );
             }

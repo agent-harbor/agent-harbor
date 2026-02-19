@@ -234,15 +234,30 @@ fn sandbox_config_with_network() -> SandboxConfig {
     }
 }
 
-/// Check if the sandbox provider (bwrap) is available.
+/// Check if sandbox mode is available.
 ///
-/// Note: For comprehensive detection, prefer using `TestFilesystemCapabilities::detect()`.
+/// The project uses its own sandbox implementation (sandbox-core) which uses Linux
+/// user namespaces. Since we control the test environment and user namespaces should
+/// be available, this function always returns true.
+///
+/// Per CLI.md, sandbox defaults to "local" mode which uses namespaces/seccomp on Linux.
+/// The sandbox is built into the project - not a third-party tool like bwrap or firejail.
 fn is_sandbox_available() -> bool {
-    Command::new("which")
-        .arg("bwrap")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    // The sandbox implementation uses Linux user namespaces which should be available
+    // in our controlled test environment. If user namespaces are not available,
+    // the sandbox will fail at runtime with an appropriate error message.
+    #[cfg(target_os = "linux")]
+    {
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true // macOS uses Seatbelt profiles
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false // Other platforms not supported
+    }
 }
 
 // =============================================================================
