@@ -8940,20 +8940,13 @@ impl ViewModel {
 
         // Check if agents have been loaded
         if let Some(receiver) = self.agents_receiver.as_mut() {
-            if let Ok(agents) = receiver.try_recv() {
-                // Don't let a failed refresh wipe an existing model catalog.
-                // An empty result means the enumerator couldn't reach any
-                // agent providers (auth failure, network, etc.).
-                if agents.is_empty() && !self.available_models.is_empty() {
-                    tracing::warn!(
-                        "Agent catalog refresh returned empty — keeping {} existing models",
-                        self.available_models.len()
-                    );
-                    self.loading_models = false;
-                    self.agents_receiver = None;
-                    // Still trigger redraw to clear the loading indicator.
-                    self.needs_redraw = true;
-                } else {
+            match receiver.try_recv() {
+                Ok(agents) => {
+                    // `trigger_agents_catalog_refresh` only sends on Ok(catalog).
+                    // An empty vec here means the local discovery found no installed agents,
+                    // which is the correct real-world state (e.g. outside a nix devshell).
+                    // We must update available_models so the UI shows no agents are available
+                    // rather than the stale hardcoded initial list.
                     self.available_models = agents;
                     self.last_agents_refresh_at = Some(Instant::now());
                     tracing::info!(
@@ -9001,6 +8994,21 @@ impl ViewModel {
                     self.agents_receiver = None;
                     self.needs_redraw = true; // Trigger redraw to update UI
                 }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    // The sender was dropped without sending — the catalog refresh
+                    // failed with an error (network, auth, etc.). Keep the existing
+                    // model list so the UI doesn't lose valid models on a transient failure.
+                    tracing::warn!(
+                        "Agent catalog refresh failed — keeping {} existing models",
+                        self.available_models.len()
+                    );
+                    self.loading_models = false;
+                    self.agents_receiver = None;
+                    self.needs_redraw = true;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    // Not ready yet; check again on the next tick.
+                }
             }
         }
     }
@@ -9030,6 +9038,9 @@ impl ViewModel {
             // background probe results.
             match agents_enumerator.refresh().await {
                 Ok(catalog) => {
+                    // Send the discovered agents. An empty vec is a legitimate result
+                    // meaning "no agents installed" — not an error — and must replace
+                    // the hardcoded initial list so the UI shows the real state.
                     let agents: Vec<AgentChoice> = catalog
                         .agents
                         .into_iter()
@@ -9037,8 +9048,12 @@ impl ViewModel {
                         .collect();
                     let _ = sender.send(agents);
                 }
-                Err(_) => {
-                    let _ = sender.send(Vec::new());
+                Err(e) => {
+                    // On a real error (network, auth, etc.), drop the sender WITHOUT
+                    // sending. `check_background_loading` treats a closed receiver as
+                    // an error and keeps the existing model list intact.
+                    tracing::warn!("Agent catalog refresh failed: {}", e);
+                    drop(sender);
                 }
             }
         });
