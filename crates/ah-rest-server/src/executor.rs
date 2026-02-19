@@ -308,6 +308,7 @@ impl TaskExecutor {
                 };
                 match accept_result {
                     Ok(stream) => {
+                        info!("Task manager socket: accepted new recorder connection");
                         let recorder_senders = Arc::clone(&recorder_senders);
                         let hub = Arc::clone(&hub_root);
                         let store = Arc::clone(&session_store);
@@ -1767,6 +1768,10 @@ async fn handle_recorder_connection(
         // Decode either the new envelope or legacy session event for logging
         match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&buf) {
             Ok(TaskManagerMessage::SessionEvent(event)) => {
+                info!(
+                    "Task manager socket: received SessionEvent for session {}: {:?}",
+                    session_id, event
+                );
                 let _ = session_store.add_session_event(&session_id, event).await;
             }
             Ok(TaskManagerMessage::InjectInput(_)) => {

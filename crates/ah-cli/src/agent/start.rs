@@ -606,6 +606,8 @@ impl AgentStartArgs {
 
         // Execute the agent (replace current process)
         if self.sandbox {
+            tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
+
             #[cfg(target_os = "macos")]
             {
                 use ah_macos_launcher::{MmapExecPolicy, launch_in_sandbox};
@@ -656,6 +658,8 @@ impl AgentStartArgs {
                 // Linux sandbox implementation for real agents
                 use sandbox_core::ProcessConfig;
 
+                tracing::debug!("Linux sandbox: starting sandbox setup");
+
                 // Validate sandbox type
                 if self.sandbox_type != "local" {
                     return Err(anyhow::anyhow!(
@@ -665,6 +669,8 @@ impl AgentStartArgs {
                 }
 
                 // Create sandbox configuration from CLI parameters
+                tracing::debug!("Linux sandbox: creating sandbox configuration");
+
                 #[allow(deprecated)]
                 let mut sandbox = crate::sandbox::create_sandbox_from_args(
                     self.allow_network.unwrap_or(false),
@@ -677,13 +683,21 @@ impl AgentStartArgs {
                     Some(&config.working_dir),
                 )?;
 
+                tracing::debug!("Linux sandbox: sandbox configuration created successfully");
+
                 // Prepare command
+                tracing::debug!("Linux sandbox: preparing agent launch command");
                 let cmd = agent.prepare_launch(config.clone()).await?;
                 let program = cmd.as_std().get_program().to_string_lossy().to_string();
                 let args: Vec<String> =
                     cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
-                let mut full_cmd = vec![program];
-                full_cmd.extend(args);
+                let mut full_cmd = vec![program.clone()];
+                full_cmd.extend(args.clone());
+                tracing::info!(
+                    "Linux sandbox: prepared command: {} {}",
+                    program,
+                    args.join(" ")
+                );
 
                 // Extract env vars
                 let mut env_vars = Vec::new();
@@ -710,7 +724,18 @@ impl AgentStartArgs {
 
                 sandbox = sandbox.with_process_config(process_config);
 
+                tracing::info!(
+                    "Linux sandbox: starting sandboxed process execution (network_isolated={}, working_dir={:?})",
+                    !allow_network,
+                    config.working_dir
+                );
+
                 let exec_result = sandbox.exec_process().await;
+
+                tracing::debug!(
+                    "Linux sandbox: exec_process completed with result: {:?}",
+                    exec_result.is_ok()
+                );
 
                 if let Err(err) = sandbox.stop() {
                     tracing::warn!(error = %err, "Sandbox stop cleanup encountered an error");
