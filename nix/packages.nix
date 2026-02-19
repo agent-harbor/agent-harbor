@@ -26,24 +26,42 @@
 
       # Rust workspace source files
       fs = pkgs.lib.fileset;
-      rustWorkspaceFiles = fs.unions [
-        ../Cargo.toml
-        ../Cargo.lock
-        # FIXME: uncomment when we bring it back
-        # ../rust-toolchain.toml
-        ../clippy.toml
-        ../rustfmt.toml
-        ../src
-        ../crates
-        ../bins
-        ../tests
-        ../assets
-        ../resources
-        ../specs
-        # Windows-specific vendored dependencies (detours-rs, winfsp-sys)
-        # Required in Cargo workspace even for Linux builds
-        ../third_party
-      ];
+
+      # When webui CSR assets have been pre-built (e.g. by CI before `nix build`),
+      # include them in the Rust source so rust-embed picks them up at compile time.
+      # The assets directory must be `git add`-ed for flakes to see it (flakes only
+      # see git-tracked files). When absent, `allow_missing = true` in the
+      # rust-embed derive macro makes the embed empty — the binary still compiles
+      # but serves a "not available" page at the webui endpoint.
+      # See: crates/ah-rest-server/src/webui_assets.rs
+      webuiCsrExists = builtins.pathExists ../webui/app/dist/client;
+
+      rustWorkspaceFiles = fs.unions (
+        [
+          ../Cargo.toml
+          ../Cargo.lock
+          # FIXME: uncomment when we bring it back
+          # ../rust-toolchain.toml
+          ../clippy.toml
+          ../rustfmt.toml
+          ../src
+          ../crates
+          ../bins
+          ../tests
+          ../assets
+          ../resources
+          ../specs
+          # Windows-specific vendored dependencies (detours-rs, winfsp-sys)
+          # Required in Cargo workspace even for Linux builds
+          ../third_party
+        ]
+        ++ lib.optionals webuiCsrExists [
+          # Pre-built webui CSR static assets for rust-embed embedding.
+          # Path must match the #[folder] attribute in webui_assets.rs:
+          #   #[folder = "../../webui/app/dist/client/"]
+          ../webui/app/dist/client
+        ]
+      );
       rustWorkspaceSource = fs.toSource {
         root = ../.;
         fileset = rustWorkspaceFiles;

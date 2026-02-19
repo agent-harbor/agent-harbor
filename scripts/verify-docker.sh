@@ -90,10 +90,10 @@ echo "      PASSED: ah --version works."
 echo ""
 
 # Test 2: Verify ah webui serves content
-# Note: The webui assets are embedded at compile time via rust-embed.
-# If the binary was built without webui assets (e.g. musl static builds),
-# the server will start but return HTTP 404 with a helpful message.
-# This is expected — the test is non-fatal to allow CLI-only Docker images.
+# The webui CSR assets are embedded at compile time via rust-embed.
+# The CI builds the CSR assets before the Nix build so the Docker image
+# always includes them. HTTP 200 is required — a 404 means the assets
+# were not embedded correctly (build pipeline issue).
 echo "[2/3] Testing ah webui smoke test..."
 
 # Generate a unique container name to avoid conflicts
@@ -126,12 +126,11 @@ docker stop "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
 if [[ "${HTTP_CODE}" == "200" ]]; then
   echo "      PASSED: ah webui serves content (HTTP 200)."
-elif [[ "${HTTP_CODE}" == "404" ]]; then
-  echo "      WARNING: ah webui returned HTTP 404 (assets not embedded in this build)."
-  echo "      The server starts correctly but webui assets are not included."
-  echo "      To serve webui, rebuild with embedded assets or set AH_WEBUI_DIR at runtime."
 else
-  echo "ERROR: ah webui returned HTTP ${HTTP_CODE} (expected 200 or 404)" >&2
+  echo "ERROR: ah webui returned HTTP ${HTTP_CODE} (expected 200)" >&2
+  echo "      The webui CSR assets were not embedded in the binary." >&2
+  echo "      Ensure the CI builds webui assets before the Nix build step." >&2
+  echo "      See: .github/workflows/release.yml 'Build WebUI CSR assets' step" >&2
   exit 1
 fi
 echo ""
