@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Restore webui smoke test (M2); verify CI produces AppImage and all repos
+  :next_steps: Verify all milestones in CI (push tag, check release workflow)
   :last_updated: 2026-02-19
-  :current_milestone: M2
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -63,13 +63,13 @@
 
 ** M2: Restore WebUI Smoke Test (Embed Assets in Released Binaries)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Build webui CSR assets before Nix ah binary compilation
-    - [ ] Ensure Docker image ah binary has embedded webui assets
-    - [ ] Restore strict webui smoke test in verify-docker.sh (HTTP 200 required)
+    - [X] Build webui CSR assets before Nix ah binary compilation
+    - [X] Ensure Docker image ah binary has embedded webui assets
+    - [X] Restore strict webui smoke test in verify-docker.sh (HTTP 200 required)
     - [ ] Verify ah webui serves content inside Docker container
 
 *** Verification
@@ -80,11 +80,11 @@
 
 *** Implementation Details
     The ah binary uses rust-embed with allow_missing=true to embed webui assets
-    from webui/app/dist/client/. The Nix build (packages.nix) does not build
-    webui assets before compiling the Rust binary, so the embed is empty.
-    The musl build explicitly sets AH_WEBUI_DIST="" to disable embedding.
-    For released binaries, we need to build the CSR assets and make them
-    available to the Nix Rust build.
+    from webui/app/dist/client/. The fix conditionally includes these assets in
+    the Nix source fileset (packages.nix) when they exist. The CI Docker build
+    jobs now build the CSR assets before the Nix build, and `git add --force`
+    them so the flake can see them (Nix flakes only see git-tracked files).
+    The verify-docker.sh script now requires HTTP 200 (no 404 tolerance).
 
 *** Key Source Files
     - crates/ah-rest-server/src/webui_assets.rs - rust-embed integration

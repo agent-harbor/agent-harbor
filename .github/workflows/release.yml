@@ -489,6 +489,20 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
+      # Build the webui CSR static assets so they get embedded in the ah binary
+      # via rust-embed. The Nix flake conditionally includes webui/app/dist/client/
+      # in the Rust source when it exists. Since flakes only see git-tracked files,
+      # we must `git add --force` the build output (it's in .gitignore).
+      - name: Build WebUI CSR assets for embedding
+        run: |
+          nix develop -c bash -c '
+            cd webui/app
+            yarn install
+            bash scripts/build-csr.sh
+          '
+          # Make the built assets visible to the Nix flake (flakes only see git-tracked files)
+          git add --force webui/app/dist/client/
+
       - name: Build Docker image
         run: nix build .#packages.x86_64-linux.docker-image -o result-docker
 
@@ -532,6 +546,17 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+
+      # Build the webui CSR static assets so they get embedded in the ah binary
+      # via rust-embed. See the x64 Docker job for detailed comments.
+      - name: Build WebUI CSR assets for embedding
+        run: |
+          nix develop -c bash -c '
+            cd webui/app
+            yarn install
+            bash scripts/build-csr.sh
+          '
+          git add --force webui/app/dist/client/
 
       - name: Build Docker image
         run: nix build .#packages.aarch64-linux.docker-image -o result-docker
