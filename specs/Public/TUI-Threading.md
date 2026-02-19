@@ -90,6 +90,20 @@ let ui_thread = thread::spawn(|| {
 - **Background Tasks**: Own channel senders, never hold references to UI state
 - **Message Direction**: Always background → UI thread, never bidirectional state sharing
 
+### Async-to-Main-Loop Dirty Flag Pattern
+
+For signaling from async tokio tasks to the synchronous main UI loop, the TUI uses an atomic dirty flag pattern:
+
+```rust
+broadcast_events_dirty: Arc<AtomicBool>
+```
+
+- **Set**: Async tasks (e.g., broadcast channel receivers processing `SessionEvent`s from `local_task_manager`) store `true` with `Ordering::Release` when new events arrive.
+- **Read**: The main loop reads the flag on every 16ms tick via `process_pending_task_events()` (called from `refresh_ui()`), using `swap(false, Ordering::Acquire)`.
+- **Optimization**: When neither `task_events_dirty` nor `broadcast_dirty` flags are set, the mutex scan of pending events is skipped entirely, avoiding unnecessary lock contention on idle ticks.
+
+This pattern bridges the gap between tokio's async broadcast channels and the synchronous crossterm event loop without requiring the main loop to block on async receivers.
+
 ## Event Handling
 
 ### User Input Thread

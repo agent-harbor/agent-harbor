@@ -114,7 +114,11 @@ Active when the cursor is inside the text description area.
   - `keys:open-new-line` (Shift+Enter): Inserts a new line.
   - `keys:show-launch-options`: Opens the Advanced Launch Options modal.
 - **Autocomplete**:
-  - Triggers: `@` (filenames), `/` (workflows), or typing workspace terms.
+  - Triggers:
+    - `@` — fuzzy search of workspace files (repository file index with trigram scoring and basename bonus)
+    - `/` or `~` — filesystem path completion (directory-level suggestions for the current path level)
+    - `` ` `` — shell command completion
+    - Regular typing (2+ characters) — workspace terms from `WorkspaceTermsEnumerator` (repository token index, can be disabled via `workspace_terms_menu = false`)
   - Visuals: Ghost text for inline suggestions, popup menu for multiple choices.
   - Actions: `keys:indent-or-complete` accepts suggestion.
 
@@ -266,8 +270,9 @@ The autocomplete system provides intelligent, context-aware suggestions as the u
 
 #### 6.1.1 Triggers and Sources
 
-- **Files (`@`)**: Typing `@` triggers a fuzzy search of files in the repository.
-- **Workflows (`/`)**: Typing `/` triggers a fuzzy search of available workflows (from `.agents/workflows/`).
+- **Files (`@`)**: Typing `@` triggers a fuzzy search of workspace files in the repository, using trigram indexing with basename bonus for ranking.
+- **Paths (`/`, `~`)**: Typing `/` or `~` triggers filesystem path completion, showing available child directories for the current path level.
+- **Shell Commands (`` ` ``)**: Typing a backtick triggers shell command completion.
 - **Workspace Terms (Typing)**: Typing any regular token (two or more characters) triggers a search against the `WorkspaceTermsEnumerator`, which indexes repository tokens.
   - **Preference**: Can be disabled via `workspace_terms_menu = false` in settings.
 
@@ -335,7 +340,18 @@ When buttons are activated (`keys:move-to-next-field`/`keys:activate-current-ite
 #### 6.3.3 Agent Multi-Selector
 
 - **Interface**: Multi-select interface with instance counts and +/- controls.
-- **Display**: Shows selected models as comma-separated list with instance counts (e.g., "🤖 model1, model2 x2").
+- **Instance Count Controls**:
+  - `keys:increment-value` or `keys:navigate-right` (Right arrow, `Shift+=`): Increment instance count for the highlighted model.
+  - `keys:decrement-value` or `keys:navigate-left` (Left arrow, `-`): Decrement instance count for the highlighted model.
+- **Enter Key Behavior**: Closes the dialog, confirming the current selection:
+  - If any model has a non-zero count (total selection > 0): confirms all non-zero count models with their counts as-is.
+  - If no model has a non-zero count: quick-picks the highlighted model with count 1.
+- **Display**: Shows selected models as agent chips in the draft card action bar:
+  - Single model: `[ 🤖 Claude Sonnet ]`
+  - Multiple models: `[ 🤖 Claude Sonnet, Codex GPT-5.3 ]`
+  - With counts: `[ 🤖 Claude Sonnet x2, Codex GPT-5.3 ]`
+  - No selection: `[ 🤖 AGENTS ]` (placeholder)
+- **Filter with Pinned Non-Zero Items**: When typing a search filter, models that don't match the filter but have non-zero counts are displayed below the matching models, ensuring selected agents remain visible.
 - **Persistence**: Selections are saved per-draft and restored.
 
 ---

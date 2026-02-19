@@ -1,7 +1,7 @@
 ---
 title: TUI Dashboard MVP
 status: draft
-last_updated: 2026-02-06
+last_updated: 2026-02-19
 ---
 
 # TUI Dashboard MVP
@@ -64,11 +64,12 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 
 - The new draft card defaults to arena mode disabled.
 - Default model (Codex):
-  - model id: `gpt-5.2-codex`
-  - display name: “GPT-5.2 Codex”
+  - model id: `gpt-5.3-codex`
+  - display name: "GPT-5.3 Codex"
+  - Fallback models: `gpt-5.2-codex`, `gpt-5.2-codex/high`, `gpt-5.2-codex/medium`, `gpt-5.2-codex/low`, `gpt-5.1-codex`, `gpt-5.1-codex-mini`, `gpt-5.1`
 - When arena mode is enabled, the UI SHOULD pick a default opponent model (Claude):
   - model id: `opus`
-  - display name: “Claude Opus 4.6”
+  - display name: "Claude Opus 4.6"
 - If the exact default models are unavailable in the local catalog, the UI SHOULD fall back
   to the best available model within the same provider family.
 - Agent/model catalogs SHOULD auto-refresh while the dashboard is open so new provider models
@@ -82,8 +83,12 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
   MUST provide at least one of:
   - a documented runtime toggle (config or keybinding) to temporarily disable mouse capture, or
   - a documented workflow for entering tmux copy-mode without losing the dashboard state.
-  - Proposed toggle (implemented): press `F2` to toggle dashboard mouse capture on/off
+  - ✅ **Implemented**: Press `F2` to toggle dashboard mouse capture on/off
     (off relinquishes mouse events back to tmux for scrollback + selection).
+- ✅ **Implemented** (commit 8e2ca1658): Agent task panes now operate with tmux mouse mode
+  disabled and without ratatui alternate screen. Raw PTY output is mirrored directly to stdout,
+  enabling native terminal auto-scroll during text selection at viewport edges. This eliminates
+  the need for tmux copy-mode for basic text selection workflows.
 - Opening a task window from the dashboard SHOULD automatically suspend dashboard mouse input so
   tmux receives wheel/click control in the focused task pane/window.
 - tmux task windows SHOULD enforce a consistent pane background style so blank rows do not render
@@ -102,9 +107,12 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.status.org`.
 
 ### R8: Repository path selector clarity
 
+✅ **Implemented** — `RepositorySelectorViewModel` with full fuzzy search, pinning, sort orders, and virtual scrolling.
+
 - Repository selection MUST accept manually typed directory paths.
 - While typing a filesystem path, the modal SHOULD show available child directories for the current path level.
 - Temporary/stale path noise (for example under `/tmp`) SHOULD be filtered from default enumerated repository lists.
+- ✅ **Implemented**: Fuzzy search across repository name, path, and remote URL with exact-substring and character-by-character matching. Pinned repositories always sort first. Sort orders: RecentFirst (default), Alphabetical, ByPath, ByRelevance.
 
 ### R9: Draft input + modal interaction hardening
 
