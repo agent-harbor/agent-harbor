@@ -671,10 +671,6 @@ async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
 /// - The sandbox wraps the entire agent process tree (including spawned commands)
 /// - curl fails because network is blocked → test verifies this via tool output
 ///
-/// IGNORED: The ACP event pipeline currently hangs when running terminal commands
-/// via mock-agent scenarios. This is an infrastructure issue, not an architecture
-/// limitation. The test should work once terminal/runCmd execution is fixed.
-#[ignore = "ACP event pipeline hangs on terminal commands - needs infrastructure fix"]
 #[tokio::test]
 async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     init_tracing();
@@ -713,7 +709,7 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     info!("Received {} events", events.len());
     assert!(!events.is_empty(), "Should receive at least some events");
 
-    // Log event types for debugging
+    // Log event types for debugging (with detailed Other classification)
     let event_types: Vec<String> = events
         .iter()
         .map(|e| match e {
@@ -727,7 +723,18 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
                 };
                 format!("ToolResult({}: {})", name, preview)
             }
-            _ => "Other".to_string(),
+            TestEvent::Text { content, .. } => {
+                let preview = if content.len() > 30 {
+                    format!("{}...", &content[..30])
+                } else {
+                    content.clone()
+                };
+                format!("Text({})", preview)
+            }
+            TestEvent::Thinking { .. } => "Thinking".to_string(),
+            TestEvent::FileEdit { path, .. } => format!("FileEdit({})", path),
+            TestEvent::FileRead { path, .. } => format!("FileRead({})", path),
+            TestEvent::Workspace { status, .. } => format!("Workspace({})", status),
         })
         .collect();
     info!("Event sequence: {:?}", event_types);
@@ -766,10 +773,6 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
 /// The mock-agent scenario instructs the ACP client to run curl, which our production
 /// code actually executes. Without sandbox restrictions, the network should be accessible.
 ///
-/// IGNORED: The ACP event pipeline currently hangs when running terminal commands
-/// via mock-agent scenarios. This is an infrastructure issue, not an architecture
-/// limitation. The test should work once terminal/runCmd execution is fixed.
-#[ignore = "ACP event pipeline hangs on terminal commands - needs infrastructure fix"]
 #[tokio::test]
 async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
     init_tracing();

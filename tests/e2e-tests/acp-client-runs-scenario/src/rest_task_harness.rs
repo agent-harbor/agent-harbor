@@ -377,9 +377,14 @@ impl RestTaskHarness {
     fn build_launch_command(&self) -> Result<AcpLaunchCommand> {
         match &self.spawn_mode {
             SpawnMode::Simulation { scenario_path } => {
-                // Simulation mode: use mock-agent with scenario file
-                let mut mock_agent_cmd =
-                    format!("mock-agent --scenario {}", scenario_path.display());
+                // Simulation mode: use mock-agent with scenario file.
+                // Use --disable-follower to send raw commands (e.g., sh -c "curl ...")
+                // instead of wrapping them with `ah show-sandbox-execution`, which is
+                // meant for clients (like TUI) to display output, not for server execution.
+                let mut mock_agent_cmd = format!(
+                    "mock-agent --disable-follower --scenario {}",
+                    scenario_path.display()
+                );
 
                 // Add logging parameters if log_dir is set
                 if let Some(ref log_dir) = self.log_dir {

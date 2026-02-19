@@ -375,10 +375,6 @@ async fn test_disabled_sandbox_allows_all() {
 /// verification works because our production ACP client code runs commands
 /// inside the sandboxed environment.
 ///
-/// IGNORED: The ACP event pipeline currently hangs when running terminal commands
-/// via mock-agent scenarios. This is an infrastructure issue, not an architecture
-/// limitation. The test should work once terminal/runCmd execution is fixed.
-#[ignore = "ACP event pipeline hangs on terminal commands - needs infrastructure fix"]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_combined_fs_and_sandbox_via_rest_api() {
     use acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode;
