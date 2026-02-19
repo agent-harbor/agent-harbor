@@ -6,8 +6,9 @@
 use crate::SubcommandOverrides;
 use crate::repo::resolve_repository_path;
 use ah_core::{
-    DefaultWorkspaceTermsEnumerator, MultiplexerChoice, RemoteWorkspaceFilesEnumerator,
-    WorkspaceFilesEnumerator, WorkspaceTermsEnumerator, determine_multiplexer_choice,
+    DefaultWorkspaceTermsEnumerator, EmptyWorkspaceFilesEnumerator, MultiplexerChoice,
+    RemoteWorkspaceFilesEnumerator, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
+    determine_multiplexer_choice,
 };
 use ah_domain_types::ExperimentalFeature;
 use ah_domain_types::task::{TaskExecution, TaskInfo};
@@ -715,24 +716,31 @@ impl TuiArgs {
                 })
             });
 
-        // Create VcsRepo instance for repository detection
-        let vcs_repo = VcsRepo::new(&workspace_dir).unwrap();
+        // Detect repository — gracefully handle non-repo directories so the
+        // dashboard can launch from any working directory.
+        let vcs_repo = VcsRepo::new(&workspace_dir).ok();
+        let current_repository = vcs_repo.as_ref().map(|r| r.root().to_string_lossy().to_string());
 
-        // Detect current repository - use full path for proper validation
-        let current_repository = Some(vcs_repo.root().to_string_lossy().to_string());
+        if vcs_repo.is_none() {
+            tracing::info!(
+                workspace = %workspace_dir.display(),
+                "No git repository detected — launching with empty workspace files"
+            );
+        }
 
         // Create database manager for enumerators
         let db_manager = ah_core::DatabaseManager::new()
             .await
             .expect("Failed to create database manager");
 
-        // Register the detected repository in the database
-        // Ignore errors - repository might already be registered
-        let _ = db_manager.get_or_create_repo(&vcs_repo).await;
-
-        // Ensure the repo is also in the repository_catalog table so the
-        // repository selector modal can find it.
-        let _ = db_manager.ensure_in_repository_catalog(&vcs_repo).await;
+        // Register the detected repository in the database (if present).
+        // Ignore errors — repository might already be registered.
+        if let Some(ref repo) = vcs_repo {
+            let _ = db_manager.get_or_create_repo(repo).await;
+            // Ensure the repo is also in the repository_catalog table so the
+            // repository selector modal can find it.
+            let _ = db_manager.ensure_in_repository_catalog(repo).await;
+        }
 
         // Create agent catalogs
         let remote_catalog = if let Some(server_url) = remote_server.clone() {
@@ -826,18 +834,13 @@ impl TuiArgs {
             let workspace_dir =
                 std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
-            // Detect current repository and ensure it's in the database
-            let detected_repo_result = VcsRepo::new(&workspace_dir);
-
+            // Detect current repository — use EmptyWorkspaceFilesEnumerator
+            // when outside a git repo so the dashboard still launches.
             let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
-                Arc::new(match detected_repo_result {
-                    Ok(vcs_repo) => vcs_repo,
-                    Err(_) => {
-                        // If not a git repository, we could return an error or use a mock
-                        // For now, let's just panic since the dashboard expects a valid repo
-                        panic!("Current directory is not a git repository");
-                    }
-                });
+                match VcsRepo::new(&workspace_dir) {
+                    Ok(vcs_repo) => Arc::new(vcs_repo),
+                    Err(_) => Arc::new(EmptyWorkspaceFilesEnumerator),
+                };
             let config = WorkflowConfig::default();
             let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> = Arc::new(
                 WorkflowProcessor::for_repo(config, &workspace_dir)
@@ -961,16 +964,25 @@ impl TuiArgs {
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
         };
 
-        // Create VcsRepo instance for repository detection
-        let vcs_repo = VcsRepo::new(&workspace_dir).unwrap();
-        let current_repository = Some(vcs_repo.root().to_string_lossy().to_string());
+        // Detect repository — gracefully handle non-repo directories.
+        let vcs_repo = VcsRepo::new(&workspace_dir).ok();
+        let current_repository = vcs_repo.as_ref().map(|r| r.root().to_string_lossy().to_string());
 
-        // Create database manager for enumerators and register repo
+        if vcs_repo.is_none() {
+            tracing::info!(
+                workspace = %workspace_dir.display(),
+                "No git repository detected — headless recording with empty workspace files"
+            );
+        }
+
+        // Create database manager for enumerators and register repo (if present)
         let db_manager = ah_core::DatabaseManager::new()
             .await
             .expect("Failed to create database manager");
-        let _ = db_manager.get_or_create_repo(&vcs_repo).await;
-        let _ = db_manager.ensure_in_repository_catalog(&vcs_repo).await;
+        if let Some(ref repo) = vcs_repo {
+            let _ = db_manager.get_or_create_repo(repo).await;
+            let _ = db_manager.ensure_in_repository_catalog(repo).await;
+        }
 
         // Local agent catalog (matches behaviour of normal local mode, but without mux)
         let local_config = ah_core::LocalAgentCatalogConfig {
@@ -983,7 +995,10 @@ impl TuiArgs {
         let local_catalog = Arc::new(ah_core::LocalAgentCatalog::new(local_config));
         let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> = local_catalog;
 
-        let workspace_files: Arc<dyn WorkspaceFilesEnumerator> = Arc::new(vcs_repo);
+        let workspace_files: Arc<dyn WorkspaceFilesEnumerator> = match vcs_repo {
+            Some(repo) => Arc::new(repo),
+            None => Arc::new(EmptyWorkspaceFilesEnumerator),
+        };
         let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> = Arc::new(
             WorkflowProcessor::for_repo(WorkflowConfig::default(), &workspace_dir)
                 .unwrap_or_else(|_| WorkflowProcessor::new(WorkflowConfig::default())),
