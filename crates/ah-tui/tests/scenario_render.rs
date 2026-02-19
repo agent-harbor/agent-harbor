@@ -68,34 +68,27 @@ async fn test_tui_initial_screen_golden() -> anyhow::Result<()> {
         .spawn()
         .await?;
 
-    // Wait a moment for the TUI to initialize and render
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // Wait for the TUI to render visible content. The dashboard startup pipeline
+    // (database init, task manager creation, repository scanning) can take
+    // longer than a fixed sleep, so we poll until actual text appears on screen
+    // rather than guessing a fixed delay. Allow up to 10 s before failing.
+    runner
+        .wait_for_render(10_000, 100)
+        .await
+        .map_err(|e| anyhow::anyhow!("Dashboard failed to render: {}", e))?;
 
-    // Try to read and parse the screen output
-    // If this fails, it likely means the process exited early due to initialization failure
-    match runner.read_and_parse().await {
-        Ok(_) => {
-            // Process is still running and rendered successfully
-            // Send Ctrl+C to exit the application
-            runner.send_control('c').await?;
-
-            // Wait for the application to exit
-            runner.wait().await?;
-        }
-        Err(e) => {
-            // Process likely exited early - this is a test failure
-            return Err(anyhow::anyhow!(
-                "Dashboard failed to initialize or exited early: {}",
-                e
-            ));
-        }
-    }
-
-    // Get the screen contents
+    // Capture the screen contents BEFORE sending Ctrl+C.
+    // After Ctrl+C, the TUI emits LeaveAlternateScreen during cleanup, which
+    // causes the vt100 parser to switch back to the blank primary screen.
+    // Capturing here gives us the live alt-screen state with rendered content.
     let screen_contents = runner.screen_contents();
 
     // Normalize non-deterministic content for consistent snapshots
     let normalized_screen = normalize_screen_content(&screen_contents);
+
+    // Send Ctrl+C to exit and wait for process to clean up.
+    runner.send_control('c').await?;
+    runner.wait().await?;
 
     // Use insta for golden file testing (platform-specific snapshots)
     insta::assert_snapshot!(
@@ -133,15 +126,12 @@ async fn test_tui_interaction_scenario() -> anyhow::Result<()> {
         .spawn()
         .await?;
 
-    // Wait for initial render
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-    // Try to read and parse the screen output
-    // If this fails, it likely means the process exited early due to initialization failure
+    // Wait for the TUI to render visible content (same rationale as the golden
+    // test above: startup time is non-deterministic, so poll instead of sleeping).
     runner
-        .read_and_parse()
+        .wait_for_render(10_000, 100)
         .await
-        .map_err(|e| anyhow::anyhow!("Dashboard failed to initialize or exited early: {}", e))?;
+        .map_err(|e| anyhow::anyhow!("Dashboard failed to render: {}", e))?;
 
     // Capture initial screen
     let initial_screen = normalize_screen_content(&runner.screen_contents());

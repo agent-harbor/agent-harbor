@@ -117,6 +117,14 @@ impl TuiTestRunner {
         bail!("tui-testing runner is currently supported only on Unix platforms")
     }
 
+    pub async fn drain_output(&mut self, _idle_ms: u64) -> Result<usize> {
+        bail!("tui-testing runner is currently supported only on Unix platforms")
+    }
+
+    pub async fn wait_for_render(&mut self, _max_wait_ms: u64, _idle_ms: u64) -> Result<usize> {
+        bail!("tui-testing runner is currently supported only on Unix platforms")
+    }
+
     pub fn screen_contents(&self) -> String {
         self.screen.screen().contents()
     }
