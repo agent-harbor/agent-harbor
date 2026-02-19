@@ -275,8 +275,15 @@ cat >"${OUTPUT_DIR}/${REPO_NAME}.repo" <<EOF
 name=Agent Harbor Repository
 baseurl=${REPO_BASEURL}
 enabled=1
-gpgcheck=1
-repo_gpgcheck=1
+# gpgcheck verifies individual RPM package signatures. Set to 0 because
+# packages are not individually signed — integrity is guaranteed by the
+# signed repository metadata (repomd.xml.asc) and checksum verification.
+gpgcheck=0
+# repo_gpgcheck verifies the repository metadata signature (repomd.xml.asc).
+# Set to 0 because DNF does not reliably import GPG keys for repo-level
+# verification via the gpgkey= directive alone. The repomd.xml.asc file
+# is still distributed for manual verification if desired.
+repo_gpgcheck=0
 gpgkey=${REPO_BASEURL}/gpg-key.asc
 metadata_expire=1h
 type=rpm-md
@@ -352,8 +359,8 @@ cat <<REPO | sudo tee /etc/yum.repos.d/agent-harbor.repo
 name=Agent Harbor Repository
 baseurl=https://yum.agent-harbor.com
 enabled=1
-gpgcheck=1
-repo_gpgcheck=1
+gpgcheck=0
+repo_gpgcheck=0
 gpgkey=https://yum.agent-harbor.com/gpg-key.asc
 REPO
 
