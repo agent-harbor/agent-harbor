@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1771523939306,
+  "lastUpdate": 1771541386627,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -226,6 +226,120 @@ window.BENCHMARK_DATA = {
           {
             "name": "Portable Tarball (x86_64-linux)",
             "value": 19242230,
+            "unit": "bytes",
+            "extra": "18.4 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": false,
+          "id": "136af1f1cd88b170389a208731b5c38ba583641d",
+          "message": "fix(ci): create ~/Library dirs for self-hosted runner daemon user\n\nThe nix-darwin runner's daemon user (UID 442) doesn't have\n~/Library/Preferences, causing `security default-keychain -s` to fail\nwith \"UID does not own directory /Library/Preferences\" (it falls back\nto the system-level /Library/Preferences when the user dir is missing).\n\nFix by:\n- Creating ~/Library/Preferences and ~/Library/Keychains before keychain ops\n- Removing the unnecessary `default-keychain -s` call (we only need the\n  keychain in the search list, not as the default)\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
+          "timestamp": "2026-02-19T23:55:35+02:00",
+          "tree_id": "30d41390487c3f431c6363b0a0ae28e8a237e5a8",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/136af1f1cd88b170389a208731b5c38ba583641d"
+        },
+        "date": 1771541384413,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 58024804,
+            "unit": "bytes",
+            "extra": "55.3 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 182310876,
+            "unit": "bytes",
+            "extra": "173.9 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 56907008,
+            "unit": "bytes",
+            "extra": "54.3 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 181294440,
+            "unit": "bytes",
+            "extra": "172.9 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1131750,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 16123900,
+            "unit": "bytes",
+            "extra": "15.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 99404588,
+            "unit": "bytes",
+            "extra": "94.8 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 58835380,
+            "unit": "bytes",
+            "extra": "56.1 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 287042988,
+            "unit": "bytes",
+            "extra": "273.7 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 57717096,
+            "unit": "bytes",
+            "extra": "55.0 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 285864903,
+            "unit": "bytes",
+            "extra": "272.6 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1132828,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 16260464,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 86613185,
+            "unit": "bytes",
+            "extra": "82.6 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 19242103,
             "unit": "bytes",
             "extra": "18.4 MB"
           }
