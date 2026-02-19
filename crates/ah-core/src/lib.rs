@@ -131,7 +131,8 @@ pub use repository::{
 
 /// Workspace files enumeration for repository file discovery.
 pub use workspace_files_enumerator::{
-    FileStream, RepositoryError, RepositoryFile, WorkspaceFilesEnumerator,
+    EmptyWorkspaceFilesEnumerator, FileStream, RepositoryError, RepositoryFile,
+    WorkspaceFilesEnumerator,
 };
 
 /// Workspace term enumeration for autocomplete support.
