@@ -153,9 +153,9 @@ The agent selection dialog provides advanced agent configuration:
   - `Mouse Wheel`: Scroll through model selection menu
   - `keys:increment-value` or `keys:navigate-right`: Increment instance count
   - `keys:decrement-value` or `keys:navigate-left`: Decrement instance count
-  - `keys:activate-current-item`: Close the dialog with the current model and count selections:
-    - If the currently selected model has count zero: select ONLY this model with count 1, remove all other model selections
-    - If the currently selected model has non-zero count: keep all current non-zero count models with their counts
+  - `keys:activate-current-item`: Close the dialog, confirming the current model and count selections:
+    - If **any** model in the list has a non-zero count (total selection > 0): confirm all current non-zero count models with their counts as-is, regardless of which row is highlighted
+    - If **no** model has a non-zero count (total selection is zero): quick-pick the currently highlighted model — select it with count 1 and remove all other selections
   - `keys:dismiss-overlay`: Close without applying the special logic for the Enter key. Any changes to counts made while the dialog was opened remain in place. Focus returns to the model picker button.
 
 #### Modal Focus Restoration
@@ -186,7 +186,7 @@ When a user selects multiple agents with instance counts in the draft task card,
 
 ### Settings Dialog
 
-**Implementation Status**: 🟡 **PARTIAL** (December 2025) - UI and navigation complete, persistence/editing tests needed. See [TUI.status.md](TUI.status.md) T2.6 for details.
+**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Settings dialog is fully implemented with 4 tabs (General, Keyboard Shortcuts, Agent, Active Agents), persistence to all configuration scopes, scope selection footer, keyboard shortcut editing (replace/add-additional), and save confirmation dialog. See [TUI-Dashboard-MVP.status.md](TUI-Dashboard-MVP.status.md) #45 for details.
 
 The settings dialog provides comprehensive configuration management through a tabbed interface, allowing users to modify all Agent Harbor preferences. Changes are written to the user-home configuration file and take effect immediately.
 
@@ -296,7 +296,7 @@ The settings dialog uses tabs to organize configuration options:
 
 - **Model Availability**: For each agent type, select available models
   - **Claude**: sonnet, haiku, opus (with version selection)
-  - **Codex**: gpt-5.1, gpt-5.1-codex, etc
+  - **Codex**: gpt-5.3-codex, gpt-5.2-codex, gpt-5.1-codex, gpt-5.1-codex-mini, gpt-5.1, etc
 
 #### Settings Dialog Footer - Configuration Scope Selection
 
@@ -959,9 +959,9 @@ Arena Mode enables side-by-side comparison of two AI agents working on the same 
 When arena mode is enabled, the system automatically selects an opponent agent from a different provider:
 
 - **Primary is Codex**: Opponent preference order — Claude (Opus), Copilot, Gemini, Cursor CLI, Opencode, Goose, Qwen, generic ACP.
-- **Primary is Claude**: Opponent preference order — Codex (GPT-5.2), Copilot, Gemini, Cursor CLI, Opencode, Goose, Qwen, generic ACP.
+- **Primary is Claude**: Opponent preference order — Codex (GPT-5.3), Copilot, Gemini, Cursor CLI, Opencode, Goose, Qwen, generic ACP.
 - **Other primary**: Opponent preference order — Codex, Claude, Copilot, Gemini, and remaining providers.
-- **Model preference**: For each provider, the system selects the most capable model (e.g., `opus`/`default` for Claude, `gpt-5.2-codex` for Codex). Falls back to any available model from the provider.
+- **Model preference**: For each provider, the system selects the most capable model (e.g., `opus`/`default` for Claude, `gpt-5.3-codex` for Codex). Falls back to any available model from the provider.
 - **Same-provider rejection**: Arena mode enforces that the primary and opponent must be from different `AgentSoftware` families. Same-provider pairings are rejected with an error.
 
 #### Opponent Model Selector
@@ -1045,6 +1045,79 @@ This setting is exposed in the TUI Settings dialog under the Agent tab and can b
 
 - **Current default**: Arena tasks launch with `WorkingCopyMode::InPlace` (same as normal tasks).
 - ⏳ **Planned**: Settings UI toggle for arena-specific workspace isolation mode (CoW overlay, git-worktree) so arena agents don't conflict by modifying the same files. The `working_copy_mode` metadata field exists in the task infrastructure but no settings UI exposes it for arena-specific defaults.
+
+### Tmux Text Selection & Auto-Scroll
+
+**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Commit 8e2ca1658.
+
+The TUI provides native terminal text selection with auto-scroll support when running inside tmux:
+
+- **F2 Mouse Capture Toggle**: Press `F2` to toggle dashboard mouse capture on/off. When off, the terminal emulator handles mouse events natively, enabling drag-to-select, native scroll, and clipboard operations.
+- **Native Auto-Scroll in Agent Panes**: When a task agent window is open in tmux, the terminal operates without ratatui alternate screen mode. Raw PTY output is mirrored directly to stdout, enabling native terminal scroll behavior:
+  - Click and drag to select text in agent panes
+  - When the mouse reaches the top or bottom edge of the viewport, the terminal auto-scrolls naturally
+  - Release to complete selection; paste works via OSC 52 clipboard
+- **Implementation**: tmux mouse mode is disabled globally (`mouse off`) so the native terminal emulator handles selection. Mouse tracking and alternate screen escape sequences are filtered from the PTY output to prevent interference.
+- **Status bar feedback**: When F2 toggles mouse capture, a transient status message ("Mouse capture re-enabled" / "Mouse capture suspended") appears in the status bar.
+
+### Multi-Dashboard Isolation
+
+**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — See DS-211, DS-212, DS-233 in [TUI-Dashboard-Test-Scenarios.md](TUI-Dashboard-Test-Scenarios.md).
+
+Multiple dashboard instances can run side by side without interference:
+
+- **`--name` Flag**: `ah tui --name dev` creates a fully isolated dashboard instance with a separate tmux socket (`agent-harbor-dev`), session name, and log file.
+- **Auto-Naming**: When `--name` is not specified but a default session already exists, the TUI auto-generates a unique instance name ("2", "3", ...) so each `ah tui` invocation gets a fresh isolated instance.
+- **Instance Validation**: Instance names must be non-empty, alphanumeric (plus hyphens and underscores), and at most 32 characters.
+- **Propagation**: The `--name` flag is propagated to the dashboard subprocess so it inherits the instance identity and correctly resolves its tmux socket and log paths.
+- **Truecolor Support**: Secondary dashboard instances set `terminal-features` before client attachment (via `install_tmux_truecolor_pre_attach()`) to ensure truecolor works correctly in detached-then-attached sessions.
+
+### Token Usage Display
+
+**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — `token_usage.rs` view model with color-coded thresholds.
+
+The TUI tracks and displays context window usage for active agent sessions:
+
+- **Data Source**: Token counts are accumulated from `TurnComplete` events, which report per-turn input and output token usage.
+- **Display Format**: Context window percentage shown in the session footer (e.g., `Context: 45%`).
+- **Color-Coded Thresholds**:
+  - **Normal** (<80%): Default text color — context window has ample room.
+  - **Warning** (80–94%): Warning color (yellow) — context window nearing capacity.
+  - **Critical** (≥95%): Error color (red) — context window nearly exhausted.
+- **Default Context Limit**: 200,000 tokens when the model's actual limit is unknown.
+- **Arena Support**: Each arena side tracks its own token usage independently, displayed as `↑in ↓out` with K/M suffixes.
+
+### Branch Creation Dialog
+
+**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — `branch_creation_model.rs` + `branch_creation.rs`.
+
+An interactive dialog for creating new branches directly from the branch selector:
+
+- **Activation**: Triggered from the branch selector modal when the user opts to create a new branch.
+- **Fields**:
+  - **Branch Name Input**: Text input with real-time validation feedback.
+  - **Base Branch Dropdown**: Select the branch to fork from.
+  - **Checkout Toggle**: Option to immediately check out the new branch.
+  - **Create / Cancel Buttons**: Confirm or dismiss the dialog.
+- **Validation** (`BranchNameValidation`):
+  - `Empty` — branch name must not be blank.
+  - `InvalidCharacters` — only git-safe characters allowed, with specific feedback on offending characters.
+  - `AlreadyExists` — prevents creating a duplicate branch name.
+  - `ProtectedPattern` — blocks names matching protected patterns (e.g., `main`, `master`).
+- **Visual Design**: Modal with rounded borders and shadow effect, minimum 70×22 dimensions. Title displayed in the floating box style (`┤ Create Branch ├`).
+
+### Repository Selector
+
+**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — `repository_selector_model.rs` with `RepositorySelectorViewModel`.
+
+The repository selector provides a comprehensive interface for choosing repositories:
+
+- **Fuzzy Search**: Real-time filtering across repository name, filesystem path, and remote URL. Uses a scoring system with exact substring match (highest priority, score 100) and character-by-character fuzzy matching with consecutive-character bonuses.
+- **State Indicators**: Repositories display loading status, error messages, and current selection state.
+- **Pinning**: Repositories can be marked as pinned via metadata (`repo.get_metadata("pinned")`). Pinned repositories always sort first regardless of the active sort order.
+- **Sort Orders**: RecentFirst (default), Alphabetical, ByPath, ByRelevance (when search is active).
+- **Virtual Scrolling**: Efficient rendering for large repository lists with `scroll_offset` and `visible_count` tracking.
+- **Current Repository Highlight**: The currently active repository is visually distinguished in the list.
 
 ### Accessibility
 
