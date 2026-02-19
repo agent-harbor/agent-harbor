@@ -295,12 +295,17 @@ mod tests {
 
         let executor = ScenarioExecutor::new(scenario);
         let transcript = executor.to_acp_transcript(None, None, None, None);
-        assert_eq!(transcript.live.len(), 4); // tool call, initial update, plan, tool result
+        // For runCmd tools, the initial ToolCallUpdate is skipped (real terminal execution).
+        // Expected: ToolCall, Plan, ToolResult (3 entries)
+        assert_eq!(transcript.live.len(), 3, "ToolCall + Plan + ToolResult");
         assert!(!transcript.cancel_requested);
     }
 
     /// Verifies that agentToolUse with inline result field generates ToolCallUpdate with raw_output.
     /// This test validates the fix for ToolResult events not flowing through to test harness.
+    ///
+    /// Note: Uses a non-runCmd tool because runCmd tools skip static result processing
+    /// (their results come from real terminal execution).
     #[test]
     fn acp_transcript_tool_use_with_result_generates_tool_call_update() {
         use agent_client_protocol_schema::SessionUpdate;
@@ -327,8 +332,10 @@ mod tests {
                 TimelineEvent::AgentToolUse {
                     meta: None,
                     agent_tool_use: ToolUseData {
-                        tool_name: "runCmd".into(),
-                        args: [("cmd".into(), serde_yaml::Value::from("echo hi"))].into(),
+                        // Use a non-runCmd tool to test result processing.
+                        // runCmd tools skip static results (real terminal execution).
+                        tool_name: "checkNetwork".into(),
+                        args: [("target".into(), serde_yaml::Value::from("localhost"))].into(),
                         tool_call_id: None,
                         progress: None,
                         // This is the key: inline result field on agentToolUse

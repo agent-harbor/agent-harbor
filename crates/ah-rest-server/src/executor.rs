@@ -724,9 +724,14 @@ impl TaskExecutor {
 
         // Build sandbox CLI arguments from session's sandbox config.
         // These will be appended to the agent command line.
+        // Per CLI.md, when sandbox config is provided, we enable sandbox mode (defaults to "local").
         let mut extra_cli_args = if let Some(ref sandbox_config) = internal_session.session.sandbox
         {
-            ah_core::AgentExecutor::sandbox_config_to_cli_args(sandbox_config)
+            let mut args = vec!["--sandbox".to_string()];
+            args.extend(ah_core::AgentExecutor::sandbox_config_to_cli_args(
+                sandbox_config,
+            ));
+            args
         } else {
             Vec::new()
         };
