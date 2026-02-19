@@ -180,8 +180,8 @@ fn build_models_label(card: &TaskEntryViewModel) -> String {
 /// - Dirty indicator (*) if working tree has uncommitted changes
 fn build_branch_label(card: &TaskEntryViewModel) -> String {
     if card.branch.is_empty() {
-        // No branch selected - show placeholder with default icon
-        "* Branch".to_string()
+        // No branch selected — show placeholder with default icon
+        "* BRANCHES".to_string()
     } else {
         let mut parts = Vec::new();
 
@@ -263,7 +263,7 @@ fn build_left_segments(
             ""
         };
         let repo_label = if card.repository.is_empty() {
-            format!("{}📁 Repository", warning_prefix)
+            format!("{}📁 REPOS", warning_prefix)
         } else {
             let repo_name = std::path::Path::new(&card.repository)
                 .file_name()
