@@ -5427,19 +5427,28 @@ mod tests {
     }
 
     /// Verifies that prefer_user_bin_dirs_in_path() promotes the user's
-    /// ~/.local/bin (from the real passwd home, not $HOME) to the front of PATH.
+    /// ~/.local/bin to the front of PATH.
+    ///
+    /// Uses `_AH_TEST_HOME` to redirect `resolve_real_user_home()` into a
+    /// writable temp directory. This avoids depending on the real passwd
+    /// home being writable — on NixOS CI runners, the passwd home may live
+    /// on a read-only filesystem (error code 30, EROFS).
     #[test]
     fn prefer_user_bin_dirs_in_path_promotes_local_bin() {
         let mut log = TestLog::new("prefer_user_bin_dirs_in_path_promotes_local_bin");
 
-        // resolve_real_user_home() now reads from passwd, not $HOME.
-        // Use the real home to find preferred bin dirs that actually exist.
-        let home = crate::user_home::resolve_real_user_home()
-            .expect("resolve_real_user_home should succeed");
+        // Use a temp dir as the test home so we control the filesystem
+        // layout regardless of the CI runner's passwd home permissions.
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let home = tmp.path().to_path_buf();
 
-        // Ensure ~/.local/bin exists for the test (create it if needed).
+        // Redirect resolve_real_user_home() to our writable temp dir.
+        let original_test_home = std::env::var("_AH_TEST_HOME").ok();
+        std::env::set_var("_AH_TEST_HOME", &home);
+
+        // Create ~/.local/bin inside the temp home.
         let local_bin = home.join(".local").join("bin");
-        std::fs::create_dir_all(&local_bin).expect("create ~/.local/bin");
+        std::fs::create_dir_all(&local_bin).expect("create ~/.local/bin in temp home");
 
         let original = format!(
             "/nix/store/some/bin:/usr/bin:{}",
@@ -5447,6 +5456,14 @@ mod tests {
         );
 
         let rewritten = super::prefer_user_bin_dirs_in_path(&original);
+
+        // Restore _AH_TEST_HOME before assertions (cleanup on panic is
+        // best-effort but the temp dir will be dropped regardless).
+        match original_test_home {
+            Some(val) => std::env::set_var("_AH_TEST_HOME", val),
+            None => std::env::remove_var("_AH_TEST_HOME"),
+        }
+
         let _ = writeln!(log.file, "original: {original}");
         let _ = writeln!(log.file, "rewritten: {rewritten}");
 

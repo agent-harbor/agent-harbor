@@ -166,6 +166,14 @@ pub struct LocalTaskHarness {
 
     /// Last stop reason observed
     last_stop_reason: Option<StopReason>,
+
+    /// Saved value of `_AH_TEST_HOME` before the harness overrode it.
+    /// Restored in [`cleanup()`] so parallel-safe `#[serial]` tests don't
+    /// leak env-var side effects.
+    original_test_home: Option<String>,
+
+    /// Saved value of `AH_HOME` before the harness overrode it.
+    original_ah_home: Option<String>,
 }
 
 impl LocalTaskHarness {
@@ -198,6 +206,8 @@ impl LocalTaskHarness {
             session_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
+            original_test_home: None,
+            original_ah_home: None,
         }
     }
 
@@ -211,6 +221,37 @@ impl LocalTaskHarness {
         // Track end-to-end launch timing so test logs show where stalls occur.
         let launch_start = Instant::now();
         info!("Creating LocalTaskManager with mock multiplexer");
+
+        // Redirect home-based lookups to a writable temp directory.
+        //
+        // On NixOS CI runners the passwd home (`getpwuid_r`) may reside on a
+        // read-only filesystem (EROFS). Two env vars must be overridden:
+        //
+        // * `_AH_TEST_HOME` — makes `resolve_real_user_home()` return a writable
+        //   path instead of the passwd home. `launch_task()` uses it to set HOME
+        //   in the spawned agent process.
+        //
+        // * `AH_HOME` — makes `Database::default_base_dir()` use a writable path
+        //   for the SQLite database and recordings directory. Without this the
+        //   `DatabaseManager::new()` call in the test process itself would fail.
+        //
+        // Both are restored in `cleanup()`.
+        let fake_home = self.working_dir.join(".test-home");
+        let ah_state = self.working_dir.join(".test-ah-state");
+        std::fs::create_dir_all(&fake_home).context("create writable fake home for test")?;
+        std::fs::create_dir_all(&ah_state).context("create writable AH_HOME for test")?;
+
+        self.original_test_home = std::env::var("_AH_TEST_HOME").ok();
+        self.original_ah_home = std::env::var("AH_HOME").ok();
+
+        std::env::set_var("_AH_TEST_HOME", &fake_home);
+        std::env::set_var("AH_HOME", &ah_state);
+
+        info!(
+            fake_home = %fake_home.display(),
+            ah_state = %ah_state.display(),
+            "Redirected _AH_TEST_HOME and AH_HOME to writable temp dirs"
+        );
 
         // Create mock multiplexer (doesn't require actual terminal)
         let multiplexer = MockMultiplexer::new();
@@ -613,6 +654,17 @@ impl TestHarness for LocalTaskHarness {
         // Drop the task manager to trigger cleanup
         self.task_manager = None;
         self.session_id = None;
+
+        // Restore env vars that were overridden in `ensure_task_launched()` so
+        // subsequent tests in the same process start from a clean state.
+        match self.original_test_home.take() {
+            Some(val) => std::env::set_var("_AH_TEST_HOME", val),
+            None => std::env::remove_var("_AH_TEST_HOME"),
+        }
+        match self.original_ah_home.take() {
+            Some(val) => std::env::set_var("AH_HOME", val),
+            None => std::env::remove_var("AH_HOME"),
+        }
 
         Ok(())
     }
