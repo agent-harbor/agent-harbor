@@ -34,7 +34,6 @@ pub fn credential_paths() -> Vec<PathBuf> {
 ///
 /// Checks that the JSON contains a `claudeAiOauth.accessToken` string field with
 /// a non-empty value — the minimum signature for a valid OAuth credential file.
-#[cfg(not(target_os = "macos"))]
 fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json_str)
         .ok()
@@ -57,7 +56,6 @@ fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
 ///  - session HOME file doesn't exist
 ///  - session HOME file is a symlink (already linked to real HOME — nothing new to promote)
 ///  - file content is not a valid Claude OAuth JSON payload
-#[cfg(not(target_os = "macos"))]
 async fn promote_session_credentials_to_real_home(session_home: &Path, real_home: &Path) {
     for rel_path in credential_paths() {
         let session_path = session_home.join(&rel_path);
@@ -194,88 +192,63 @@ pub async fn prepare_session_claude_home(
     // refreshed in the user's home). This is safe because we're copying FROM the user's
     // credentials TO the session directory, not the other way around.
     if copy_credentials {
-        #[cfg(target_os = "macos")]
-        {
-            let credentials_path = claude_dir.join(".credentials.json");
-            // On macOS, retrieve credentials from Keychain
-            if let Ok(output) = Command::new("security")
-                .args([
-                    "find-generic-password",
-                    "-s",
-                    "Claude Code-credentials",
-                    "-w",
-                ])
-                .output()
-                .await
-            {
-                if output.status.success() {
-                    let json_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if let Err(e) = fs::write(&credentials_path, &json_str).await {
-                        debug!("Failed to write Claude credentials from Keychain: {}", e);
-                    }
-                }
-            }
-        }
+        // Claude Code CLI stores credentials in files on both macOS and Linux.
+        // (The macOS Keychain is only used by the Electron desktop app, not the CLI.)
+        // Symlink credential files from the session HOME to the real HOME so that
+        // OAuth token refreshes performed by the agent write through to the real HOME.
+        // This prevents stale tokens when subsequent agent tasks start a new session.
+        if let Some(system_home) = ah_core::resolve_real_user_home() {
+            if system_home != session_home {
+                // Promote session credentials to real HOME before symlinking.
+                // This enables one-time login from within an AH interactive session
+                // to persist for future non-interactive agents and dashboard restarts.
+                // See: credential persistence design in plan docs.
+                promote_session_credentials_to_real_home(session_home, &system_home).await;
 
-        #[cfg(not(target_os = "macos"))]
-        {
-            // On Linux/other platforms, symlink credential files from the session
-            // HOME to the real HOME so that OAuth token refreshes performed by the
-            // agent write through to the real HOME. This prevents stale tokens when
-            // subsequent agent tasks start a new session.
-            if let Some(system_home) = ah_core::resolve_real_user_home() {
-                if system_home != session_home {
-                    // Promote session credentials to real HOME before symlinking.
-                    // This enables one-time login from within an AH interactive session
-                    // to persist for future non-interactive agents and dashboard restarts.
-                    // See: credential persistence design in plan docs.
-                    promote_session_credentials_to_real_home(session_home, &system_home).await;
-
-                    let paths = credential_paths();
+                let paths = credential_paths();
+                if let Err(e) =
+                    crate::credentials::symlink_files(&paths, &system_home, session_home).await
+                {
+                    // Symlink can fail on cross-filesystem mounts or permission issues.
+                    // Fall back to the original copy-based approach.
+                    warn!(
+                        "Failed to symlink Claude credentials, falling back to copy: {}",
+                        e
+                    );
                     if let Err(e) =
-                        crate::credentials::symlink_files(&paths, &system_home, session_home).await
+                        crate::credentials::copy_files(&paths, &system_home, session_home).await
                     {
-                        // Symlink can fail on cross-filesystem mounts or permission issues.
-                        // Fall back to the original copy-based approach.
-                        warn!(
-                            "Failed to symlink Claude credentials, falling back to copy: {}",
+                        debug!(
+                            "Failed to copy Claude credentials (may not exist in system home): {}",
                             e
                         );
-                        if let Err(e) =
-                            crate::credentials::copy_files(&paths, &system_home, session_home).await
-                        {
-                            debug!(
-                                "Failed to copy Claude credentials (may not exist in system home): {}",
-                                e
-                            );
-                        }
                     }
+                }
 
-                    // Attempt to refresh expired OAuth tokens.  This runs AFTER
-                    // symlinks/copies are established so the write goes through
-                    // to real HOME via the symlink.  Best-effort: failures are
-                    // logged but do not block launch — Claude Code may still
-                    // handle its own in-memory refresh for interactive sessions.
-                    for rel_path in credential_paths() {
-                        let cred_path = session_home.join(&rel_path);
-                        if cred_path.exists() {
-                            match refresh_oauth_token_if_expired(&cred_path).await {
-                                Ok(true) => {
-                                    info!("Pre-launch OAuth refresh succeeded for {:?}", cred_path);
-                                    // One credential file refreshed is enough.
-                                    break;
-                                }
-                                Ok(false) => {
-                                    debug!("OAuth token in {:?} is still valid", cred_path);
-                                    break;
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "Pre-launch OAuth refresh failed for {:?}: {}",
-                                        cred_path, e
-                                    );
-                                    // Try the next credential file location.
-                                }
+                // Attempt to refresh expired OAuth tokens.  This runs AFTER
+                // symlinks/copies are established so the write goes through
+                // to real HOME via the symlink.  Best-effort: failures are
+                // logged but do not block launch — Claude Code may still
+                // handle its own in-memory refresh for interactive sessions.
+                for rel_path in credential_paths() {
+                    let cred_path = session_home.join(&rel_path);
+                    if cred_path.exists() {
+                        match refresh_oauth_token_if_expired(&cred_path).await {
+                            Ok(true) => {
+                                info!("Pre-launch OAuth refresh succeeded for {:?}", cred_path);
+                                // One credential file refreshed is enough.
+                                break;
+                            }
+                            Ok(false) => {
+                                debug!("OAuth token in {:?} is still valid", cred_path);
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Pre-launch OAuth refresh failed for {:?}: {}",
+                                    cred_path, e
+                                );
+                                // Try the next credential file location.
                             }
                         }
                     }
@@ -507,56 +480,23 @@ impl ClaudeAgent {
 
     /// Retrieve Claude Code credentials from platform-specific sources
     ///
-    /// On macOS: executes `security find-generic-password -s "Claude Code-credentials" -w`
-    /// On Linux: reads from `~/.claude.json`, `~/.claude/.credentials.json`,
-    /// or `~/.config/claude/.credentials.json`
+    /// Both macOS and Linux: reads from `~/.claude.json`, `~/.claude/.credentials.json`,
+    /// or `~/.config/claude/.credentials.json` (Claude Code CLI stores credentials in files).
+    /// On macOS: falls back to Keychain for compatibility with the Electron desktop app.
     async fn retrieve_credentials(&self, home_dir: Option<&Path>) -> AgentResult<Option<String>> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            // On macOS, credentials are stored in Keychain (system-wide), not in HOME directory files
-            let _ = home_dir; // Silence unused parameter warning for macOS
-            debug!("Retrieving Claude credentials from macOS Keychain");
-            match Command::new("security")
-                .args([
-                    "find-generic-password",
-                    "-s",
-                    "Claude Code-credentials",
-                    "-w",
-                ])
-                .output()
-                .await
-            {
-                Ok(output) => {
-                    if output.status.success() {
-                        let json_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        debug!("Retrieved credentials from Keychain");
-                        Ok(Some(json_str))
-                    } else {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        warn!("Failed to retrieve credentials from Keychain: {}", stderr);
-                        Ok(None)
-                    }
-                }
-                Err(e) => {
-                    warn!("Failed to execute security command: {}", e);
-                    Ok(None)
-                }
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            debug!("Retrieving Claude credentials from Linux credentials file");
+            debug!("Retrieving Claude credentials from credentials file");
             let home = if let Some(h) = home_dir {
                 h.to_path_buf()
             } else if let Some(h) = ah_core::resolve_real_user_home() {
                 h
             } else {
-                warn!("Could not determine home directory for Linux credentials");
+                warn!("Could not determine home directory for credentials");
                 return Ok(None);
             };
 
-            // Try multiple possible credential locations
+            // Try multiple possible credential locations (same paths on both macOS and Linux)
             let possible_paths = vec![
                 home.join(".claude.json"),
                 home.join(".claude").join(".credentials.json"),
@@ -580,6 +520,37 @@ impl ClaudeAgent {
                             "Credentials file {:?} not found or not readable: {}",
                             credentials_path, e
                         );
+                    }
+                }
+            }
+
+            // On macOS, fall back to Keychain for compatibility with the Electron desktop app.
+            // The Claude Code CLI uses file-based storage, but the desktop app uses Keychain.
+            #[cfg(target_os = "macos")]
+            {
+                debug!("No file-based credentials found, trying macOS Keychain fallback");
+                match Command::new("security")
+                    .args([
+                        "find-generic-password",
+                        "-s",
+                        "Claude Code-credentials",
+                        "-w",
+                    ])
+                    .output()
+                    .await
+                {
+                    Ok(output) => {
+                        if output.status.success() {
+                            let json_str =
+                                String::from_utf8_lossy(&output.stdout).trim().to_string();
+                            if is_valid_oauth_credentials_json(&json_str) {
+                                debug!("Retrieved credentials from macOS Keychain");
+                                return Ok(Some(json_str));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        debug!("Keychain fallback failed: {}", e);
                     }
                 }
             }
@@ -820,17 +791,22 @@ impl ClaudeAgent {
             return format!("ANTHROPIC_API_KEY_FILE ({})", path);
         }
 
-        // Check for Claude Code OAuth credentials
+        // Check for Claude Code OAuth credentials (file-based on both macOS and Linux)
         if self.retrieve_credentials(None).await.unwrap_or(None).is_some() {
-            #[cfg(target_os = "macos")]
-            {
-                return "macOS Keychain (Claude Code-credentials)".to_string();
-            }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 if let Some(home_dir) = ah_core::resolve_real_user_home() {
-                    let credentials_path = home_dir.join(".claude").join(".credentials.json");
-                    return credentials_path.to_string_lossy().to_string();
+                    // Check which file actually exists
+                    let possible_paths = vec![
+                        home_dir.join(".claude.json"),
+                        home_dir.join(".claude").join(".credentials.json"),
+                        home_dir.join(".config").join("claude").join(".credentials.json"),
+                    ];
+                    for path in possible_paths {
+                        if path.exists() {
+                            return path.to_string_lossy().to_string();
+                        }
+                    }
                 }
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1336,10 +1312,10 @@ mod tests {
         );
     }
 
-    /// Verifies credentials retrieval from ~/.claude/.credentials.json on Linux.
+    /// Verifies credentials retrieval from ~/.claude/.credentials.json.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
-    async fn test_retrieve_credentials_linux_primary_location() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_retrieve_credentials_primary_location() {
         use tempfile::TempDir;
 
         let agent = ClaudeAgent::new();
@@ -1361,10 +1337,10 @@ mod tests {
         assert_eq!(creds.unwrap(), test_creds);
     }
 
-    /// Verifies credentials retrieval from ~/.claude.json on Linux.
+    /// Verifies credentials retrieval from ~/.claude.json.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
-    async fn test_retrieve_credentials_linux_claude_json_location() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_retrieve_credentials_claude_json_location() {
         use tempfile::TempDir;
 
         let agent = ClaudeAgent::new();
@@ -1382,10 +1358,10 @@ mod tests {
         assert_eq!(creds.unwrap(), test_creds);
     }
 
-    /// Verifies credentials retrieval from ~/.config/claude on Linux.
+    /// Verifies credentials retrieval from ~/.config/claude.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
-    async fn test_retrieve_credentials_linux_config_location() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_retrieve_credentials_config_location() {
         use tempfile::TempDir;
 
         let agent = ClaudeAgent::new();
@@ -1409,8 +1385,8 @@ mod tests {
 
     /// Verifies ~/.claude takes precedence over ~/.config/claude for credentials.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
-    async fn test_retrieve_credentials_linux_prefers_primary() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_retrieve_credentials_prefers_primary() {
         use tempfile::TempDir;
 
         let agent = ClaudeAgent::new();
@@ -1440,8 +1416,8 @@ mod tests {
 
     /// Verifies ~/.claude.json takes precedence over legacy credential file locations.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
-    async fn test_retrieve_credentials_linux_prefers_claude_json() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_retrieve_credentials_prefers_claude_json() {
         use tempfile::TempDir;
 
         let agent = ClaudeAgent::new();
@@ -1467,8 +1443,8 @@ mod tests {
 
     /// Verifies onboarding-style ~/.claude.json is ignored unless it contains OAuth credentials.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
-    async fn test_retrieve_credentials_linux_ignores_non_credential_claude_json() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_retrieve_credentials_ignores_non_credential_claude_json() {
         use tempfile::TempDir;
 
         let agent = ClaudeAgent::new();
@@ -1494,8 +1470,8 @@ mod tests {
 
     /// Verifies None returned when no credentials files exist.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
-    async fn test_retrieve_credentials_linux_missing() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn test_retrieve_credentials_missing() {
         use tempfile::TempDir;
 
         let agent = ClaudeAgent::new();
@@ -1522,7 +1498,7 @@ mod tests {
 
     /// Verifies prepare_launch fails with helpful error when no credentials exist.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_fails_without_credentials() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
@@ -1584,7 +1560,7 @@ mod tests {
 
     /// Verifies prepare_launch does not inject CLAUDE_CODE_OAUTH_TOKEN from OAuth credentials.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_does_not_inject_oauth_token_env() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
@@ -1855,28 +1831,10 @@ mod tests {
         );
     }
 
-    /// Verifies macOS Keychain detected as OAuth auth source.
+    /// Verifies credentials file path detected as OAuth auth source.
+    /// Both macOS and Linux use file-based credential storage for Claude Code CLI.
     #[tokio::test]
-    async fn test_detect_auth_source_claude_oauth_macos() {
-        // Mock agent that simulates macOS Keychain authentication source
-        struct TestClaudeAgent;
-
-        impl TestClaudeAgent {
-            async fn detect_auth_source(&self) -> String {
-                "macOS Keychain (Claude Code-credentials)".to_string()
-            }
-        }
-
-        let test_agent = TestClaudeAgent;
-        let auth_source = test_agent.detect_auth_source().await;
-
-        // Should return macOS Keychain source
-        assert_eq!(auth_source, "macOS Keychain (Claude Code-credentials)");
-    }
-
-    /// Verifies credentials file path detected as OAuth auth source on Linux.
-    #[tokio::test]
-    async fn test_detect_auth_source_claude_oauth_linux() {
+    async fn test_detect_auth_source_claude_oauth_file() {
         use std::fs;
         use tempfile::TempDir;
 
@@ -1893,16 +1851,24 @@ mod tests {
         fs::write(&credentials_path, credentials_content)
             .expect("Failed to write credentials file");
 
-        // Mock auth source detection with custom home directory (Linux-style)
+        // Mock auth source detection with custom home directory
+        // (works the same on both macOS and Linux)
         struct TestClaudeAgent {
             home_dir: PathBuf,
         }
 
         impl TestClaudeAgent {
             async fn detect_auth_source(&self) -> String {
-                let credentials_path = self.home_dir.join(".claude").join(".credentials.json");
-                if credentials_path.exists() {
-                    return credentials_path.to_string_lossy().to_string();
+                // Check credential file paths in order of priority
+                let possible_paths = vec![
+                    self.home_dir.join(".claude.json"),
+                    self.home_dir.join(".claude").join(".credentials.json"),
+                    self.home_dir.join(".config").join("claude").join(".credentials.json"),
+                ];
+                for path in possible_paths {
+                    if path.exists() {
+                        return path.to_string_lossy().to_string();
+                    }
                 }
                 "Unknown".to_string()
             }
@@ -2619,13 +2585,13 @@ mod tests {
     // -------------------------------------------------------------------------
 
     /// Valid OAuth credentials JSON used across promotion tests.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     const VALID_CREDS: &str = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"sk-ant-ort01-test","expiresAt":9999999999999,"scopes":["user:inference"],"subscriptionType":null}}"#;
 
     /// Session HOME has valid credentials; real HOME has none → credentials
     /// are promoted to real HOME and a symlink is created in session HOME.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_promote_session_credentials_to_real_home_when_real_missing() {
         use tempfile::TempDir;
 
@@ -2663,7 +2629,7 @@ mod tests {
     /// Session HOME and real HOME both have credentials with the same expiresAt →
     /// real HOME is NOT overwritten (promotion skips when expiry is equal).
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_promote_does_not_overwrite_when_expiry_equal() {
         use tempfile::TempDir;
 
@@ -2703,7 +2669,7 @@ mod tests {
     /// Session HOME has credentials with a newer expiresAt than real HOME →
     /// real HOME IS overwritten (fresh login from an interactive agent session).
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_promote_overwrites_when_session_newer() {
         use tempfile::TempDir;
 
@@ -2744,7 +2710,7 @@ mod tests {
     /// is skipped (the symlink already points to real HOME, there is nothing new
     /// to promote).
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_promote_skips_symlinks() {
         use tempfile::TempDir;
 
@@ -2774,7 +2740,7 @@ mod tests {
     /// Session HOME has a file with invalid JSON → promotion is skipped and real
     /// HOME stays empty.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_promote_skips_invalid_json() {
         use tempfile::TempDir;
 
@@ -2809,7 +2775,7 @@ mod tests {
     /// After the first call the credentials are in real HOME.
     /// After the second call the session HOME has a symlink back to real HOME.
     #[tokio::test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_end_to_end_login_from_session_persists_across_restarts() {
         use tempfile::TempDir;
 
