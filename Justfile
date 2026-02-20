@@ -29,6 +29,14 @@ PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre
 # No default — must be set per developer via `just user-setup` or manually.
 CODESIGN_IDENTITY := env('CODESIGN_IDENTITY', '')
 
+# CI-only: Path to the build keychain containing the signing certificate.
+# When set, the signing recipes unlock this keychain and add it to the
+# search list before calling codesign. This is necessary because the
+# keychain search list may not persist across shell invocations on
+# self-hosted nix-darwin CI runners.
+CODESIGN_KEYCHAIN := env('CODESIGN_KEYCHAIN', '')
+CODESIGN_KEYCHAIN_PASSWORD := env('CODESIGN_KEYCHAIN_PASSWORD', '')
+
 # Apple Developer Team ID (shared across team)
 APPLE_DEVELOPMENT_TEAM := env('APPLE_DEVELOPMENT_TEAM', '22N368X833')
 
@@ -2060,6 +2068,10 @@ build-agent-harbor:
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
     fi
+    @if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
+        /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
+        /usr/bin/security list-keychains -d user -s "{{ CODESIGN_KEYCHAIN }}" /Library/Keychains/System.keychain; \
+    fi
     @echo "🔐 Signing extension bundle..."
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
@@ -2101,6 +2113,15 @@ build-agent-harbor-release:
         echo "💡 Run 'just user-setup' to auto-detect your signing certificate,"; \
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
+    fi
+    @# On CI, unlock the build keychain and add it to the search list so
+    @# codesign can find the signing identity. This is needed because the
+    @# keychain search list does not persist across shell invocations on
+    @# self-hosted nix-darwin runners.
+    @if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
+        /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
+        /usr/bin/security list-keychains -d user -s "{{ CODESIGN_KEYCHAIN }}" /Library/Keychains/System.keychain; \
+        echo "Build keychain unlocked: {{ CODESIGN_KEYCHAIN }}"; \
     fi
     @echo "🔐 Signing extension bundle..."
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \

@@ -871,7 +871,6 @@ jobs:
           /usr/bin/swift --version
 
       - name: Build AgentHarbor (Release)
-        shell: /bin/bash -e {0}
         env:
           # Use the SHA-1 hash extracted during certificate import instead of
           # the identity name. SHA-1 hashes are matched directly against the
@@ -879,26 +878,15 @@ jobs:
           # which avoids issues on CI runners where the System Roots keychain
           # is not in the search list.
           CODESIGN_IDENTITY: ${{ steps.import-cert.outputs.SIGNING_SHA1 }}
+          # Pass the keychain path and password so the Justfile can unlock
+          # the keychain and add it to the search list right before codesign.
+          # This is necessary because the keychain search list does not
+          # persist across shell invocations on nix-darwin CI runners.
+          CODESIGN_KEYCHAIN: ${{ runner.temp }}/build.keychain
+          CODESIGN_KEYCHAIN_PASSWORD: ${{ github.run_id }}
           PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
-          KEYCHAIN_PASSWORD: ${{ github.run_id }}
-        run: |
-          KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
-
-          # Re-apply keychain setup inside nix develop.
-          # The import step configures the keychain search list, but the
-          # nix develop sub-shell may not inherit the keychain preferences.
-          # We explicitly unlock and add the keychain right before running
-          # the build to ensure codesign can find the signing identity.
-          nix develop -c bash -c "
-            /usr/bin/security unlock-keychain -p \"$KEYCHAIN_PASSWORD\" \"$KEYCHAIN_PATH\"
-            /usr/bin/security list-keychains -d user -s \
-                \"$KEYCHAIN_PATH\" \
-                /Library/Keychains/System.keychain
-
-            echo 'CODESIGN_IDENTITY='\$CODESIGN_IDENTITY
-            just build-agent-harbor-release
-          "
+        run: nix develop -c just build-agent-harbor-release
 
       # Create a CLI-only tarball for Homebrew and direct downloads.
       # This packages the ah and ah-fs-snapshots-daemon binaries separately
