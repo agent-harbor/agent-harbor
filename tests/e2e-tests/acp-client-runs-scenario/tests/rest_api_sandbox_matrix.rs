@@ -146,7 +146,6 @@ use acp_client_runs_scenario::test_filesystem_detection::{
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
 use ah_config_types::sandbox::SandboxConfig;
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip_in_ci_result;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -687,26 +686,9 @@ async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
 /// - The sandbox wraps the entire agent process tree (including spawned commands)
 /// - curl fails because network is blocked → test verifies this via tool output
 ///
-/// # Known Issue
-///
-/// This test is currently skipped because the terminal executor's sandbox wrapper
-/// (`ah agent sandbox`) takes too long to initialize when preparing the ZFS/AgentFS
-/// workspace for each terminal command. The sandbox configuration is correctly passed
-/// through the REST API → `ah agent start --sandbox` → AcpSessionConfig → TerminalExecConfig,
-/// but the nested sandbox execution causes timeouts.
-///
-/// The fix for passing sandbox_config to AcpSessionConfig is in place (see
-/// crates/ah-cli/src/agent/start.rs:run_acp_agent_mode), but performance optimization
-/// of the terminal executor's sandbox wrapper is needed.
-///
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     init_tracing();
-
-    // TODO: Optimize terminal executor sandbox wrapper to reduce initialization time.
-    // The sandbox config IS being passed correctly, but `ah agent sandbox` workspace
-    // preparation (ZFS snapshots, AgentFS overlays) is too slow for per-command execution.
-    skip_in_ci_result!("terminal executor sandbox wrapper causes timeouts - needs optimization");
 
     if !is_sandbox_available() {
         warn!("SKIP: Sandbox provider (bwrap) not available");
@@ -724,8 +706,11 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     }
 
     // Build harness with network-isolated sandbox via REST API
+    // Use in_place working copy mode to avoid expensive workspace provisioning.
+    // This test only verifies sandbox network isolation, not filesystem isolation.
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
+        .working_copy_mode("in_place")
         .timeout(Duration::from_secs(60))
         .prompt("Try to access the network using curl")
         .sandbox_config(sandbox_config_network_isolated())
