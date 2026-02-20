@@ -786,6 +786,35 @@ jobs:
       # The profiles were installed in the "Install Provisioning Profiles" step.
       # If secrets are not configured, paths will point to non-existent files and
       # the build script will gracefully skip embedding (for development builds).
+      # Verify the Xcode toolchain is available and properly configured.
+      # On nix-darwin self-hosted runners, the daemon user may not have
+      # /usr/bin/swift working if xcode-select hasn't been configured.
+      # The Nix devshell intentionally unsets DEVELOPER_DIR to use the
+      # system Xcode, so xcode-select -p must point to a valid path.
+      - name: Verify Xcode toolchain
+        shell: /bin/bash -e {0}
+        run: |
+          echo "Active developer dir: $(xcode-select -p 2>&1 || echo 'NOT SET')"
+          echo "Swift location: $(which swift 2>&1 || echo 'NOT FOUND')"
+
+          if ! command -v swift &>/dev/null; then
+            echo "::warning::swift not found in PATH, searching for Xcode installation..."
+            # Try common Xcode locations
+            for xcode_path in \
+              /Applications/Xcode.app/Contents/Developer \
+              /Applications/Xcode*.app/Contents/Developer \
+              /Library/Developer/CommandLineTools; do
+              if [ -d "$xcode_path" ]; then
+                echo "Found Xcode at: $xcode_path"
+                sudo xcode-select --switch "$xcode_path"
+                break
+              fi
+            done
+          fi
+
+          # Verify swift works after any reconfiguration
+          swift --version
+
       - name: Build AgentHarbor (Release)
         env:
           CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
