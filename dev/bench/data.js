@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1771565065025,
+  "lastUpdate": 1771590372275,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -456,6 +456,84 @@ window.BENCHMARK_DATA = {
             "value": 19241860,
             "unit": "bytes",
             "extra": "18.4 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": false,
+          "id": "8415ab3d3b0abaf97fdb2575e067816141e75a1a",
+          "message": "fix(release): use PEM format for rcodesign to avoid PKCS12 AES-256 incompatibility\n\nrcodesign's PFX parser cannot decrypt modern AES-256 encrypted PKCS12\nfiles (error: \"incorrect password given when decrypting PFX data\").\nConvert to PEM format via macOS LibreSSL (/usr/bin/openssl) which reads\nmodern PKCS12 natively, then pass to rcodesign via --pem-source.\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
+          "timestamp": "2026-02-20T13:31:04+02:00",
+          "tree_id": "8463e13b1b9ed033edfc1ad4b933ec56926d71fc",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/8415ab3d3b0abaf97fdb2575e067816141e75a1a"
+        },
+        "date": 1771590370857,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 56907608,
+            "unit": "bytes",
+            "extra": "54.3 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 157194447,
+            "unit": "bytes",
+            "extra": "149.9 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 99404772,
+            "unit": "bytes",
+            "extra": "94.8 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 58835956,
+            "unit": "bytes",
+            "extra": "56.1 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 287062433,
+            "unit": "bytes",
+            "extra": "273.8 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 57718624,
+            "unit": "bytes",
+            "extra": "55.0 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 285875423,
+            "unit": "bytes",
+            "extra": "272.6 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 86606701,
+            "unit": "bytes",
+            "extra": "82.6 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 19241198,
+            "unit": "bytes",
+            "extra": "18.3 MB"
           }
         ]
       }
