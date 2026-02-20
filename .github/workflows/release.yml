@@ -897,13 +897,41 @@ jobs:
         if: ${{ !inputs.dry_run }}
         timeout-minutes: 30
         shell: /bin/bash -e {0}
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          /usr/bin/xcrun notarytool submit "AgentHarbor-${VERSION}.dmg" \
-              --key ~/private_keys/AuthKey.p8 \
-              --key-id "${{ secrets.NOTARY_API_KEY_ID }}" \
-              --issuer "${{ secrets.NOTARY_API_ISSUER_ID }}" \
-              --wait --timeout 20m
+          DMG="AgentHarbor-${VERSION}.dmg"
+          NOTARY_ARGS=(
+            --key ~/private_keys/AuthKey.p8
+            --key-id "$NOTARY_KEY_ID"
+            --issuer "$NOTARY_ISSUER_ID"
+          )
+
+          # Submit and wait up to 20 minutes for Apple to process
+          if /usr/bin/xcrun notarytool submit "$DMG" \
+              "${NOTARY_ARGS[@]}" \
+              --wait --timeout 20m; then
+            echo "✅ Notarization succeeded"
+          else
+            EXIT_CODE=$?
+            echo "⚠️  notarytool exited with code $EXIT_CODE"
+
+            # Fetch submission history and log for diagnostics
+            echo "--- Recent notarization submissions ---"
+            /usr/bin/xcrun notarytool history "${NOTARY_ARGS[@]}" 2>&1 | head -30 || true
+
+            # Try to get the log for the most recent submission
+            SUBMISSION_ID=$(/usr/bin/xcrun notarytool history "${NOTARY_ARGS[@]}" 2>&1 \
+              | grep -m1 'id:' | awk '{print $NF}') || true
+            if [ -n "$SUBMISSION_ID" ]; then
+              echo "--- Notarization log for $SUBMISSION_ID ---"
+              /usr/bin/xcrun notarytool log "$SUBMISSION_ID" "${NOTARY_ARGS[@]}" 2>&1 || true
+            fi
+
+            exit $EXIT_CODE
+          fi
 
       # Staple the notarization ticket into the DMG so that Gatekeeper can
       # verify it offline without contacting Apple's servers.
