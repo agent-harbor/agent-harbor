@@ -492,7 +492,6 @@ test-tui-harness *args: build-rust-test-binaries
 # Requires `just build-mock-tui-dashboard` to be run first.
 test-tui-integration *args: build-mock-tui-dashboard build-rust-test-binaries
     cargo nextest run --test dashboard_integration_tests -p ah-tui -- --ignored {{args}}
-
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; \

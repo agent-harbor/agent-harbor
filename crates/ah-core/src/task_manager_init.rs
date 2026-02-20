@@ -194,7 +194,7 @@ pub fn determine_multiplexer_choice(terminal_envs: &[TerminalEnvironment]) -> Mu
             TerminalEnvironment::Emulator(TerminalEmulator::WindowsTerminal) => {
                 return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::WindowsTerminal);
             }
-            TerminalEnvironment::Ghostty => {
+            TerminalEnvironment::Emulator(TerminalEmulator::Ghostty) => {
                 // Ghostty is a terminal emulator, not a multiplexer. While we have an experimental
                 // Ghostty backend, it currently relies on spawning new Ghostty windows, which is
                 // not the desired UX for Agent Harbor and can be brittle across Ghostty versions.
@@ -231,7 +231,7 @@ pub fn determine_multiplexer_choice(terminal_envs: &[TerminalEnvironment]) -> Mu
             #[cfg(not(all(feature = "tilix", target_os = "linux")))]
             TerminalEnvironment::Emulator(TerminalEmulator::Tilix) => {} // Continue checking
             #[cfg(not(feature = "windows-terminal"))]
-            TerminalEnvironment::WindowsTerminal => {} // Continue checking
+            TerminalEnvironment::Emulator(TerminalEmulator::WindowsTerminal) => {} // Continue checking
             #[cfg(not(feature = "vim"))]
             TerminalEnvironment::Emulator(TerminalEmulator::Vim) => {} // Continue checking
             #[cfg(not(feature = "neovim"))]
@@ -904,9 +904,11 @@ mod tests {
     /// than attempting to spawn new Ghostty windows.
     #[test]
     fn test_ghostty_maps_to_unsupported_environment() {
-        use ah_mux::detection::TerminalEnvironment;
+        use ah_mux::detection::{TerminalEmulator, TerminalEnvironment};
 
-        let choice = determine_multiplexer_choice(&[TerminalEnvironment::Ghostty]);
+        let choice = determine_multiplexer_choice(&[TerminalEnvironment::Emulator(
+            TerminalEmulator::Ghostty,
+        )]);
         assert_eq!(choice, MultiplexerChoice::UnsupportedEnvironment);
     }
 

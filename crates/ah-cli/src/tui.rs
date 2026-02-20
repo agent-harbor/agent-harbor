@@ -825,10 +825,10 @@ impl TuiArgs {
     /// `run_with_multiplexer`).
     async fn create_and_enter_multiplexer_session(
         &self,
-        _repo: Option<String>,
+        repo: Option<String>,
         multiplexer: &dyn Multiplexer,
         fs_snapshots: FsSnapshotsType,
-        _tui_config: TuiConfig,
+        tui_config: TuiConfig,
         auto_name: Option<&str>,
     ) -> Result<()> {
         if !multiplexer.is_available() {
@@ -1008,6 +1008,7 @@ impl TuiArgs {
         // multiplexer environment. This is required for split-view workflows to work since
         // they depend on `current_pane()` and `current_window()`.
         if is_tmux {
+            let window_id = "agent-harbor:0".to_string();
             let session_name = window_id.split(':').next().unwrap_or("ah");
             if let Err(err) = Self::install_tmux_truecolor_support(session_name) {
                 tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
@@ -1442,14 +1443,17 @@ controlling TTY is available for tmux.",
 
         // For development, just run the dashboard directly
         let deps = Self::create_dashboard_dependencies(
+            repo,
             self.remote_server.clone(),
             self.api_key.clone(),
             self.bearer_token.clone(),
             self.multiplexer.as_ref().and_then(|m| m.to_core_type()),
             Some(fs_snapshots),
             Some(vec![]), // Default to no experimental features for development mode
+            None,
             tui_config.clone(),
-        )?;
+        )
+        .await?;
         Self::run_dashboard_with_tmux_runtime_bindings(deps).await
     }
 
@@ -1743,7 +1747,7 @@ controlling TTY is available for tmux.",
             return Ok(());
         }
 
-        Self::ensure_tmux_terminal_rgb_feature(client_termname)?;
+        Self::ensure_tmux_terminal_rgb_feature(&client_termname)?;
 
         // If we had to fallback attach via `TERM=xterm-256color`, keep RGB colors there too.
         let high_confidence_truecolor = hinted_truecolor
@@ -1884,7 +1888,6 @@ controlling TTY is available for tmux.",
                 })
             })
             .is_some()
-    }
     }
 
     fn tmux_client_termname() -> Option<String> {

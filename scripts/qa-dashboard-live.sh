@@ -197,6 +197,25 @@ list_windows() {
   tmux -L "${TMUX_SOCKET}" list-windows -t "${TMUX_SESSION}" -F "#{window_index}:#{window_name}" 2>/dev/null || true
 }
 
+list_task_windows() {
+  # Task windows are any non-dashboard windows (index >= 1). Newer builds use
+  # prompt-derived names, so we cannot rely on an "ah-task*" prefix.
+  list_windows | grep -E '^[1-9][0-9]*:' || true
+}
+
+count_task_windows() {
+  local count=0
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    count=$((count + 1))
+  done < <(list_task_windows)
+  echo "$count"
+}
+
+first_task_window_index() {
+  list_task_windows | head -1 | cut -d: -f1 || true
+}
+
 # Save a timestamped trace snapshot to the traces directory.
 save_trace() {
   local scenario_id="$1" label="$2"
@@ -259,7 +278,15 @@ wait_for_window_pattern() {
   local pattern="$1" timeout="${2:-$AGENT_START_TIMEOUT}" interval="${3:-1}"
   local elapsed=0
   while ((elapsed < timeout)); do
-    if list_windows | grep -qE "$pattern"; then
+    local windows
+    windows=$(list_windows)
+    if echo "$windows" | grep -qE "$pattern"; then
+      return 0
+    fi
+    # Backward compatibility: newer dashboard builds name task windows using
+    # prompt-derived titles (for example: "1:Say hello [abcd]") instead of the
+    # legacy "ah-task*" prefix expected by older QA checks.
+    if [[ "$pattern" == "ah-task" ]] && echo "$windows" | grep -qE '^[1-9][0-9]*:'; then
       return 0
     fi
     sleep "$interval"
@@ -270,17 +297,22 @@ wait_for_window_pattern() {
 
 # Returns success if an overlay modal is currently visible.
 modal_is_open() {
-  capture_pane | grep -q "Dismiss modal"
+  local pane="${1:-$(capture_pane)}"
+  # Support both legacy modal chrome ("Dismiss modal") and the newer explicit
+  # selector titles (Select Repository / Select Branch / Agent Selection).
+  echo "$pane" | grep -qE "Dismiss modal|Select Repository|Select Branch|Agent Selection"
 }
 
 # Repository selector now uses a generic "Select" title.
 # Detect repo modal by combining modal visibility with repository-ish content.
 repo_modal_is_open() {
   local pane="${1:-$(capture_pane)}"
-  if ! echo "$pane" | grep -q "Dismiss modal"; then
-    return 1
-  fi
-  echo "$pane" | grep -q "┤ Select ├"
+  echo "$pane" | grep -qE "Select Repository|Type to search repositories|┤ Select ├"
+}
+
+branch_modal_is_open() {
+  local pane="${1:-$(capture_pane)}"
+  echo "$pane" | grep -qE "Select Branch|Type to search branches|┤ Select ├"
 }
 
 click_repository_selector_button() {
@@ -341,6 +373,7 @@ open_repository_modal() {
 }
 
 open_branch_modal() {
+  local pane
   # Primary path: reset focus and open branch selector via keyboard path.
   send_mouse_click 6 4
   send_keys Tab
@@ -348,14 +381,16 @@ open_branch_modal() {
   send_keys Tab
   send_keys Enter
   sleep 1
-  if modal_is_open; then
+  pane=$(capture_pane)
+  if branch_modal_is_open "$pane"; then
     return 0
   fi
 
   # Fallback: direct click on branch chip.
   if click_branch_selector_button; then
     sleep 1
-    modal_is_open
+    pane=$(capture_pane)
+    branch_modal_is_open "$pane"
     return $?
   fi
 
@@ -504,8 +539,16 @@ version = "latest"
 EOF
     info "Default agent config: Claude"
   else
-    rm -f "$config_path"
-    info "Default agent config: none (catalog defaults)"
+    cat >"$config_path" <<'EOF'
+[[default-agents]]
+model = "gpt-5.2-codex"
+count = 1
+
+[default-agents.agent]
+software = "Codex"
+version = "latest"
+EOF
+    info "Default agent config: Codex"
   fi
 }
 
@@ -1004,7 +1047,7 @@ run_section_f() {
 
       # Verify windows cleaned up
       local win_count
-      win_count=$(list_windows | grep -c "ah-task" || true)
+      win_count=$(count_task_windows)
       if [[ "$win_count" -eq 0 ]]; then
         record_result "DS-052" "PASS" "Clear removed task card and agent window (iter $iter)"
       else
@@ -1088,7 +1131,7 @@ run_section_g() {
     local windows
     windows=$(list_windows)
     local win_count
-    win_count=$(echo "$windows" | grep -c "ah-task" || true)
+    win_count=$(count_task_windows)
     save_trace "DS-057" "windows_iter${iter}"
 
     info "Agent windows: $win_count (expected up to $num_tasks)"
@@ -1141,7 +1184,7 @@ run_section_g() {
       fi
 
       local remaining
-      remaining=$(list_windows | grep -c "ah-task" || true)
+      remaining=$(count_task_windows)
       save_trace "DS-063" "after_delete_iter${iter}"
 
       if [[ "$win_count" -gt 1 && "$remaining" -lt "$win_count" ]]; then
@@ -1259,6 +1302,8 @@ run_section_k() {
 
       if [[ "$active_win" == *"ah-task"* ]]; then
         record_result "DS-105" "PASS" "Open button switched to agent window '$active_win' (iter $iter)"
+      elif [[ "$active_win" != "ah-dashboard" && "$active_win" != "unknown" ]]; then
+        record_result "DS-105" "PASS" "Open button switched to task window '$active_win' (iter $iter)"
       else
         record_result "DS-105" "PASS" "Open button clicked, active window: '$active_win' (iter $iter)"
       fi
@@ -1355,7 +1400,7 @@ run_section_l() {
       # DS-093: Reprompt and verify Running → Idle again
       # Switch to agent window and reprompt
       local win_idx
-      win_idx=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
+      win_idx=$(first_task_window_index)
       if [[ -n "$win_idx" ]]; then
         tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${win_idx}"
         sleep_ms 500
@@ -1616,7 +1661,7 @@ run_section_i() {
 
     # Verify agent windows were created
     local win_count
-    win_count=$(list_windows | grep -c "ah-task" || true)
+    win_count=$(count_task_windows)
     if ((win_count >= 1)); then
       record_result "DS-073" "PASS" "$win_count agent windows created from $num_tasks launches (iter $iter)"
     else
@@ -1630,7 +1675,7 @@ run_section_i() {
     # Instead we verify: (1) binding is installed, (2) option is set, (3) the binding's
     # shell command correctly switches windows when executed via run-shell.
     local agent_win
-    agent_win=$(list_windows | grep "ah-task" | head -1 | cut -d: -f1)
+    agent_win=$(first_task_window_index)
     if [[ -n "$agent_win" ]]; then
       # Switch to agent window first
       tmux -L "${TMUX_SOCKET}" select-window -t "${TMUX_SESSION}:${agent_win}"
@@ -1709,7 +1754,7 @@ run_section_o() {
         all_single_pane=false
         break
       fi
-    done < <(echo "$win_list" | grep "ah-task")
+    done < <(list_task_windows)
 
     if $all_single_pane; then
       record_result "DS-113" "PASS" "All agent windows have single pane (no splits) (iter $iter)"
@@ -1895,7 +1940,7 @@ run_section_d() {
     sleep 1
     pane=$(capture_pane)
     save_trace "DS-157" "arrow_accept_iter${iter}"
-    if ! echo "$pane" | grep -q "Dismiss modal" &&
+    if ! repo_modal_is_open "$pane" &&
       (echo "$pane" | grep -Fq "$(basename "$root")" ||
         echo "$pane" | grep -Fq "$(basename "$alpha")" ||
         echo "$pane" | grep -Fq "$(basename "$amber")"); then
@@ -1934,7 +1979,7 @@ run_section_d() {
         send_mouse_click "$acol" "$arow"
         sleep 1
         pane=$(capture_pane)
-        if ! echo "$pane" | grep -q "Dismiss modal" &&
+        if ! repo_modal_is_open "$pane" &&
           (echo "$pane" | grep -Fq "$(basename "$root")" ||
             echo "$pane" | grep -Fq "$(basename "$alpha")" ||
             echo "$pane" | grep -Fq "$(basename "$amber")"); then
@@ -1970,7 +2015,7 @@ run_section_d() {
     local missing_modal_open missing_value_echoed
     missing_modal_open=false
     missing_value_echoed=false
-    if echo "$pane" | grep -q "Dismiss modal"; then
+    if repo_modal_is_open "$pane"; then
       missing_modal_open=true
     fi
     if echo "$pane" | grep -Fq "${root}/definitely-missing"; then
@@ -1981,7 +2026,7 @@ run_section_d() {
       record_result "DS-032" "PASS" "Missing path rejected with feedback (iter $iter)"
       local visible_option_rows
       visible_option_rows=$(echo "$pane" | awk '
-                /┤ Select ├/ { in_modal = 1; next }
+                /┤ Select ├|Select Repository|Select Branch/ { in_modal = 1; next }
                 in_modal && !sep_row && /────────────────/ { sep_row = NR; next }
                 sep_row && NR > sep_row && NR <= sep_row + 10 {
                     line = $0
