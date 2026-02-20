@@ -170,7 +170,11 @@ resolve_app_path() {
       exit 1
     fi
 
-    blue "Mounting DMG: $path"
+    # All informational output goes to stderr (&2) so that the only
+    # stdout from this function is the resolved app path.  The caller
+    # captures stdout via command substitution:
+    #   app_path=$(resolve_app_path "$TARGET_PATH")
+    blue "Mounting DMG: $path" >&2
 
     # Mount the DMG and capture the mount point
     local mount_output
@@ -181,18 +185,18 @@ resolve_app_path() {
 
     if [[ -z "$TEMP_MOUNT" ]] || [[ ! -d "$TEMP_MOUNT" ]]; then
       red "Error: Failed to mount DMG"
-      echo "$mount_output"
+      echo "$mount_output" >&2
       exit 1
     fi
 
-    echo "  Mounted at: $TEMP_MOUNT"
+    echo "  Mounted at: $TEMP_MOUNT" >&2
 
     # Find the .app inside the DMG
     local app_path
     app_path=$(find "$TEMP_MOUNT" -maxdepth 1 -name "*.app" -type d | head -1)
 
     if [[ -z "$app_path" ]]; then
-      red "Error: No .app bundle found in DMG"
+      red "Error: No .app bundle found in DMG" >&2
       hdiutil detach "$TEMP_MOUNT" -quiet || true
       exit 1
     fi
