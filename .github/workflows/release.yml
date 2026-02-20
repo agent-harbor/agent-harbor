@@ -893,6 +893,7 @@ jobs:
       # notarization quota during testing.
       - name: Notarize
         if: ${{ !inputs.dry_run }}
+        timeout-minutes: 30
         shell: /bin/bash -e {0}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
@@ -900,7 +901,7 @@ jobs:
               --key ~/private_keys/AuthKey.p8 \
               --key-id "${{ secrets.NOTARY_API_KEY_ID }}" \
               --issuer "${{ secrets.NOTARY_API_ISSUER_ID }}" \
-              --wait
+              --wait --timeout 20m
 
       # Staple the notarization ticket into the DMG so that Gatekeeper can
       # verify it offline without contacting Apple's servers.
