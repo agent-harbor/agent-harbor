@@ -214,14 +214,20 @@ impl AgentExecutor {
             agent_args.push(cwd.to_string_lossy().to_string());
         }
 
-        // Add task manager socket path if available (needed for ACP event forwarding)
+        // Add task manager socket path to the inner command only when NOT recording.
+        // When recording is enabled, the outer `ah agent record` command handles the
+        // task manager socket communication, so the inner command should not also connect.
+        // Having both connect causes issues with ACP mode where `run_acp_with_socket_forwarding`
+        // would create a duplicate connection that interferes with event flow.
         if let Some(socket_path) = task_manager_socket_path {
-            agent_args.push("--task-manager-socket".to_string());
-            agent_args.push(socket_path.to_string());
+            if !with_recording {
+                agent_args.push("--task-manager-socket".to_string());
+                agent_args.push(socket_path.to_string());
 
-            // Pass session ID to ah agent start for socket forwarding
-            agent_args.push("--session-id".to_string());
-            agent_args.push(session_id.to_string());
+                // Pass session ID to ah agent start for socket forwarding
+                agent_args.push("--session-id".to_string());
+                agent_args.push(session_id.to_string());
+            }
         }
 
         if with_recording {
