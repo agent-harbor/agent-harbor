@@ -692,7 +692,19 @@ jobs:
           CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
           KEYCHAIN_PASSWORD: ${{ github.run_id }}
         run: |
-          echo "$CERTIFICATE" | base64 --decode > certificate.p12
+          echo "$CERTIFICATE" | base64 --decode > certificate-modern.p12
+
+          # The .p12 stored in GitHub Secrets uses modern AES-256 encryption
+          # (re-packaged per docs/contributors/how-to-set-up-production-code-signing.md
+          # Step 1). macOS's `security import` only supports legacy PKCS12
+          # encryption (3DES/RC2), so we convert through PEM first.
+          # LibreSSL (/usr/bin/openssl on macOS) reads modern formats and
+          # writes legacy 3DES by default on export.
+          /usr/bin/openssl pkcs12 -in certificate-modern.p12 -out cert-and-key.pem \
+              -nodes -passin pass:"$CERTIFICATE_PWD"
+          /usr/bin/openssl pkcs12 -in cert-and-key.pem -export \
+              -out certificate.p12 -passout pass:"$CERTIFICATE_PWD"
+          rm -f cert-and-key.pem certificate-modern.p12
 
           # Use an absolute path for the keychain to avoid permission issues
           # on self-hosted runners where ~/Library/Keychains may not be writable.
