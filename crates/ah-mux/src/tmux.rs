@@ -143,6 +143,26 @@ pub fn has_session_on_socket(socket: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Return true when tmux stderr indicates a dead server on the target socket.
+///
+/// tmux uses different wording across versions/platforms; we match the common
+/// variants we have observed in production and CI logs.
+fn tmux_stderr_indicates_dead_server(stderr: &str) -> bool {
+    let stderr_lc = stderr.to_ascii_lowercase();
+    stderr_lc.contains("server exited unexpectedly")
+        || stderr_lc.contains("no server running")
+        || stderr_lc.contains("failed to connect to server")
+        || stderr_lc.contains("connection refused")
+}
+
+/// Return true when a command error likely came from a stale/dead tmux socket.
+fn command_failed_indicates_stale_socket(error: &MuxError) -> bool {
+    match error {
+        MuxError::CommandFailed(message) => tmux_stderr_indicates_dead_server(message),
+        _ => false,
+    }
+}
+
 fn redact_tmux_args(args: &[&str]) -> Vec<String> {
     let mut redacted: Vec<String> = Vec::with_capacity(args.len());
     let mut redact_next_env = false;
@@ -441,8 +461,7 @@ impl TmuxMultiplexer {
                     }
                     Ok(output) => {
                         let stderr = String::from_utf8_lossy(&output.stderr);
-                        if stderr.contains("server exited") || stderr.contains("no server running")
-                        {
+                        if tmux_stderr_indicates_dead_server(&stderr) {
                             info!(socket = %socket_name, "Removing stale socket");
                             if let Err(e) = fs::remove_file(&socket_path) {
                                 warn!(socket = %socket_name, error = %e, "Failed to remove stale socket");
@@ -874,6 +893,10 @@ impl Multiplexer for TmuxMultiplexer {
             return Ok(());
         }
 
+        // Best-effort cleanup for dead/stale sockets left by crashed servers.
+        // This path is used by normal dashboard startup, unlike TestMultiplexer::start_session.
+        Self::cleanup_stale_tmux_sockets();
+
         // ── Check whether the target session already exists ─────────
         let has_session = {
             let mut cmd = Command::new("tmux");
@@ -893,7 +916,20 @@ impl Multiplexer for TmuxMultiplexer {
             // Build the `new-session` command.
             let args = build_new_session_args(session_name, opts.cwd, opts.env);
             let args_str: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            self.run_tmux_command(&args_str)?;
+            let create_result = self.run_tmux_command(&args_str);
+            if let Err(error) = create_result {
+                if command_failed_indicates_stale_socket(&error) {
+                    warn!(
+                        socket = %self.socket,
+                        error = %error,
+                        "Detected stale tmux socket while creating session; cleaning up and retrying once"
+                    );
+                    Self::cleanup_stale_tmux_sockets();
+                    self.run_tmux_command(&args_str)?;
+                } else {
+                    return Err(error);
+                }
+            }
 
             // If an initial command was provided, send it to the session's
             // first window via send-keys so the session shell runs it.
@@ -1053,6 +1089,7 @@ impl TestMultiplexer for TmuxMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
     use ci_skip_tracker::skip_in_ci;
     use std::io::Write;
 
@@ -1094,6 +1131,42 @@ mod tests {
                     self.path.display(),
                     size
                 );
+            }
+        }
+    }
+
+    /// Restores an environment variable to its previous value on drop.
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::env::set_var(key, value.as_ref());
+            }
+            Self { key, previous }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::env::remove_var(key);
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            #[allow(clippy::disallowed_methods)]
+            match &self.previous {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
             }
         }
     }
@@ -2331,6 +2404,158 @@ mod tests {
         // Clean up.
         let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
         let _ = handle.join();
+    }
+
+    /// Regression: recover when the selected tmux socket path exists but is
+    /// stale/dead. Start-up should clean it and proceed instead of failing.
+    #[cfg(unix)]
+    #[test]
+    fn test_start_session_recovers_from_stale_socket_file() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let mut log = TestLog::new("test_start_session_recovers_from_stale_socket_file");
+        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("valid system time")
+            .as_nanos();
+        // Keep paths short: Unix socket paths are limited (SUN_LEN on macOS),
+        // and long temp_dir() prefixes can make bind() fail in tests.
+        let temp_root =
+            std::path::PathBuf::from(format!("/tmp/ahmux-{}-{}", std::process::id(), unique));
+        let bin_dir = temp_root.join("bin");
+        let state_dir = temp_root.join("state");
+        std::fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+        std::fs::create_dir_all(&state_dir).expect("create fake state dir");
+
+        let uid = Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .expect("resolve uid");
+        let socket_dir = temp_root.join(format!("tmux-{}", uid));
+        std::fs::create_dir_all(&socket_dir).expect("create fake socket dir");
+
+        let socket_name = format!("ahs{}", std::process::id());
+        let stale_socket_path = socket_dir.join(&socket_name);
+        let stale_listener = UnixListener::bind(&stale_socket_path).expect("create stale socket");
+        drop(stale_listener);
+        assert!(
+            stale_socket_path.exists(),
+            "precondition: stale socket must exist"
+        );
+
+        let fake_tmux_log = temp_root.join("fake-tmux.log");
+        let fake_tmux = bin_dir.join("tmux");
+        let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+socket=""
+if [[ "${#args[@]}" -ge 2 && "${args[0]}" == "-L" ]]; then
+  socket="${args[1]}"
+  args=("${args[@]:2}")
+fi
+cmd="${args[0]:-}"
+echo "$*" >> "${AH_TEST_TMUX_LOG}"
+socket_path="${AH_TEST_SOCKET_DIR}/${socket}"
+session_file="${AH_TEST_STATE_DIR}/session-${socket}"
+case "$cmd" in
+  -V)
+    echo "tmux 9.9"
+    exit 0
+    ;;
+  list-sessions)
+    if [[ -S "$socket_path" ]]; then
+      echo "server exited unexpectedly" >&2
+      exit 1
+    fi
+    if [[ -f "$session_file" ]]; then
+      echo "agent-harbor:1"
+      exit 0
+    fi
+    echo "no server running on $socket_path" >&2
+    exit 1
+    ;;
+  has-session)
+    if [[ -f "$session_file" ]]; then
+      exit 0
+    fi
+    echo "no server running on $socket_path" >&2
+    exit 1
+    ;;
+  new-session)
+    if [[ -S "$socket_path" ]]; then
+      echo "server exited unexpectedly" >&2
+      exit 1
+    fi
+    mkdir -p "${AH_TEST_STATE_DIR}"
+    touch "$session_file"
+    exit 0
+    ;;
+  send-keys|attach-session|kill-session|kill-server|display-message|list-windows|list-panes|select-window|select-pane|split-window|new-window)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#;
+        std::fs::write(&fake_tmux, script).expect("write fake tmux script");
+        let mut perms = std::fs::metadata(&fake_tmux).expect("read fake tmux metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_tmux, perms).expect("chmod fake tmux script");
+
+        let path_os = std::env::var_os("PATH").unwrap_or_default();
+        let mut path_entries: Vec<std::path::PathBuf> = vec![bin_dir.clone()];
+        path_entries.extend(std::env::split_paths(&path_os));
+        let merged_path = std::env::join_paths(path_entries).expect("join PATH entries");
+
+        let _path_guard = EnvVarGuard::set("PATH", &merged_path);
+        let _tmux_tmpdir_guard = EnvVarGuard::set("TMUX_TMPDIR", &temp_root);
+        let _ah_socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", &socket_name);
+        let _tmux_guard = EnvVarGuard::unset("TMUX");
+        let _tmux_test_socket_guard = EnvVarGuard::unset("TMUX_TEST_SOCKET");
+        let _fake_log_guard = EnvVarGuard::set("AH_TEST_TMUX_LOG", &fake_tmux_log);
+        let _fake_socket_dir_guard = EnvVarGuard::set("AH_TEST_SOCKET_DIR", &socket_dir);
+        let _fake_state_dir_guard = EnvVarGuard::set("AH_TEST_STATE_DIR", &state_dir);
+
+        let tmux = TmuxMultiplexer::with_session_name("stale-recover-session".to_string());
+        let opts = WindowOptions {
+            cwd: Some(std::path::Path::new("/tmp")),
+            ..Default::default()
+        };
+        let result = tmux.start_session("stale-recover-session", Some("echo recovered"), &opts);
+        assert!(
+            result.is_ok(),
+            "start_session should recover from stale socket; got: {result:?}"
+        );
+        assert!(
+            !stale_socket_path.exists(),
+            "stale socket should be removed during recovery"
+        );
+
+        let fake_log_contents =
+            std::fs::read_to_string(&fake_tmux_log).unwrap_or_else(|_| "<missing fake tmux log>".to_string());
+        let _ = writeln!(
+            log.file,
+            "fake_tmux_log={} stale_socket={} result={:?}\n{}",
+            fake_tmux_log.display(),
+            stale_socket_path.display(),
+            result,
+            fake_log_contents
+        );
+        assert!(
+            fake_log_contents.contains("list-sessions"),
+            "cleanup probe should check list-sessions before startup"
+        );
+        assert!(
+            fake_log_contents.contains("new-session"),
+            "start_session should retry/create a new session after cleanup"
+        );
     }
 
     /// Verifies that `start_session` detects when already inside any tmux
