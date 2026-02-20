@@ -382,13 +382,22 @@ impl TaskExecutor {
     async fn ensure_task_manager_listener(&self) -> anyhow::Result<()> {
         let mut running = self.accept_loop_running.lock().await;
         if *running {
+            info!("Task manager socket listener already running");
             return Ok(());
         }
 
         let socket_path = self.task_manager_socket_path.clone();
+        info!(
+            socket_path = %socket_path.display(),
+            "Task manager socket: starting listener"
+        );
         #[cfg(unix)]
         let _ = std::fs::remove_file(socket_path.clone());
         let listener = IpcListener::bind(&socket_path)?;
+        info!(
+            socket_path = %socket_path.display(),
+            "Task manager socket: listener bound successfully"
+        );
         let listener = Arc::new(Mutex::new(listener));
 
         {
@@ -403,9 +412,11 @@ impl TaskExecutor {
         let hub_root = Arc::clone(&self.task_socket_hub);
         let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
         let listener_root = Arc::clone(&listener);
+        info!("Task manager socket: accept loop spawned, waiting for connections");
         tokio::spawn(async move {
             loop {
                 if !*accept_loop_running.lock().await {
+                    info!("Task manager socket: accept loop stopping");
                     break;
                 }
 
