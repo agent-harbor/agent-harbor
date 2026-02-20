@@ -853,11 +853,34 @@ jobs:
           /usr/bin/swift --version
 
       - name: Build AgentHarbor (Release)
+        shell: /bin/bash -e {0}
         env:
           CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
           PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
-        run: nix develop -c just build-agent-harbor-release
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
+
+          # Ensure the build keychain is unlocked and in the search list.
+          # The import step sets this up, but we re-apply here defensively
+          # in case the nix develop shell or just sub-shell context affects
+          # the keychain search list visibility.
+          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" \
+              $(/usr/bin/security list-keychains -d user | tr -d '"')
+
+          echo "=== Pre-build signing diagnostics ==="
+          echo "HOME=$HOME"
+          echo "Identities in build keychain:"
+          /usr/bin/security find-identity -v "$KEYCHAIN_PATH"
+          echo "All identities in search list:"
+          /usr/bin/security find-identity -v
+          echo "Keychain search list:"
+          /usr/bin/security list-keychains -d user
+          echo "CODESIGN_IDENTITY length: ${#CODESIGN_IDENTITY}"
+
+          nix develop -c just build-agent-harbor-release
 
       # Create a CLI-only tarball for Homebrew and direct downloads.
       # This packages the ah and ah-fs-snapshots-daemon binaries separately
