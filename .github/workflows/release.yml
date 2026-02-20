@@ -919,22 +919,24 @@ jobs:
       #   - Correct entitlements for FSKit extension
       #   - CLI binary signatures with hardened runtime
       #   - Consistent signing identity across all components
+      # Run inside nix develop to ensure grep/sed/etc. are available
+      # (nix-darwin runners don't have these on the base system PATH).
       - name: Verify Signatures
         if: ${{ !inputs.dry_run }}
-        shell: /bin/bash -e {0}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          ./scripts/verify-macos-signing.sh "AgentHarbor-${VERSION}.dmg"
+          nix develop --accept-flake-config -c \
+              ./scripts/verify-macos-signing.sh "AgentHarbor-${VERSION}.dmg"
 
       # For dry-run builds, verify the unsigned/locally-signed artifacts.
       # This catches signing issues before committing to a full release.
       - name: Verify Signatures (dry-run, skip notarization)
         if: ${{ inputs.dry_run }}
-        shell: /bin/bash -e {0}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           # Skip Gatekeeper and notarization checks for dry-run (not notarized)
-          ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "AgentHarbor-${VERSION}.dmg"
+          nix develop --accept-flake-config -c \
+              ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "AgentHarbor-${VERSION}.dmg"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
