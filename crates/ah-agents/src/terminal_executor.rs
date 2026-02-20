@@ -281,11 +281,16 @@ impl TerminalCommandExecutor {
             .unwrap_or_else(|_| "ah".to_string());
 
         // Build sandbox arguments
+        // We add `--fs-snapshots disable` because the workspace is already prepared at the
+        // agent session level. Per-command sandbox execution should only enforce network/process
+        // isolation, not re-prepare workspace snapshots which is expensive and causes timeouts.
         let mut sandbox_args = vec![
             "agent".to_string(),
             "sandbox".to_string(),
             "--type".to_string(),
             "local".to_string(),
+            "--fs-snapshots".to_string(),
+            "disable".to_string(),
         ];
 
         // Add network flag if enabled
