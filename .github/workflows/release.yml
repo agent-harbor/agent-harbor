@@ -767,7 +767,7 @@ jobs:
           # avoids certificate chain validation issues on CI runners where
           # the System Roots keychain may not be in the search list.
           SIGNING_SHA1=$(/usr/bin/security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
-              | head -1 | awk '{print $2}')
+              | head -1 | /usr/bin/awk '{print $2}')
           if [ -z "$SIGNING_SHA1" ]; then
             echo "::error::No valid codesigning identity found in build keychain"
             /usr/bin/security find-identity "$KEYCHAIN_PATH"
