@@ -888,6 +888,11 @@ jobs:
           PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
         run: nix develop -c just build-agent-harbor-release
 
+      # Build the CLI binaries (ah, ah-fs-snapshots-daemon) with Cargo.
+      # These are separate from the GUI .app bundle built by SwiftPM above.
+      - name: Build CLI binaries
+        run: nix develop -c cargo build --release -p ah-cli -p ah-fs-snapshots-daemon
+
       # Create a CLI-only tarball for Homebrew and direct downloads.
       # This packages the ah and ah-fs-snapshots-daemon binaries separately
       # from the GUI .app bundle.
@@ -901,7 +906,7 @@ jobs:
             x86_64) ARCH_NAME="x86_64" ;;
             *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
           esac
-          BUILD_DIR="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release"
+          BUILD_DIR="target/release"
           mkdir -p "ah-macos-${ARCH_NAME}"
           cp "${BUILD_DIR}/ah" "ah-macos-${ARCH_NAME}/"
           cp "${BUILD_DIR}/ah-fs-snapshots-daemon" "ah-macos-${ARCH_NAME}/"
