@@ -750,9 +750,15 @@ jobs:
               -S apple-tool:,apple:,codesign: \
               -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-          # Add the keychain to the search list so codesign can find the
-          # certificate. Preserve existing keychains in the search list.
-          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" \
+          # Add the build keychain and the System keychain to the search
+          # list so codesign can find both the Developer ID certificate and
+          # the Apple Root CA (needed for full certificate chain validation).
+          # Without the System keychain, `security find-identity -v` reports
+          # 0 valid identities even though the certificate is present,
+          # because the chain cannot be verified up to a trusted root.
+          /usr/bin/security list-keychains -d user -s \
+              "$KEYCHAIN_PATH" \
+              /Library/Keychains/System.keychain \
               $(/usr/bin/security list-keychains -d user | tr -d '"')
 
           # Verify the imported identity is valid and visible to codesign.
@@ -867,7 +873,9 @@ jobs:
           # in case the nix develop shell or just sub-shell context affects
           # the keychain search list visibility.
           /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" \
+          /usr/bin/security list-keychains -d user -s \
+              "$KEYCHAIN_PATH" \
+              /Library/Keychains/System.keychain \
               $(/usr/bin/security list-keychains -d user | tr -d '"')
 
           echo "=== Pre-build signing diagnostics ==="
