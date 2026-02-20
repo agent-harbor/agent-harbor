@@ -125,6 +125,24 @@ jobs:
       - name: Build lightweight agent-harbor .rpm package
         run: nix develop -c just bundle-rpm
 
+      - name: Build lightweight agent-harbor-fs .apk package
+        run: nix develop -c just bundle-apk-fs
+
+      - name: Build lightweight agent-harbor-cli .apk package
+        run: nix develop -c just bundle-apk-cli
+
+      - name: Build lightweight agent-harbor .apk package
+        run: nix develop -c just bundle-apk
+
+      - name: Build lightweight agent-harbor-fs Arch package
+        run: nix develop -c just bundle-archlinux-fs
+
+      - name: Build lightweight agent-harbor-cli Arch package
+        run: nix develop -c just bundle-archlinux-cli
+
+      - name: Build lightweight agent-harbor Arch package
+        run: nix develop -c just bundle-archlinux
+
       # =======================================================================
       # Nix bundler packages (M18) - Fully self-contained (~77MB)
       # These bundle the entire Nix store closure for offline/air-gapped use.
@@ -183,47 +201,59 @@ jobs:
       #     bin/ah
       #     bin/agentfs-fuse
       #     bin/ah-fs-snapshots-daemon
+      # Run tarball creation inside nix develop to ensure tools like `file`
+      # are available on NixOS runners.
       - name: Create portable binaries tarball
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          TARBALL_DIR="agent-harbor-portable-x86_64-linux"
+          nix develop -c bash -c '
+            VERSION="${GITHUB_REF_NAME#v}"
+            TARBALL_DIR="agent-harbor-portable-x86_64-linux"
 
-          mkdir -p "${TARBALL_DIR}/bin"
+            mkdir -p "${TARBALL_DIR}/bin"
 
-          # Copy binaries from each portable package (all fully static)
-          cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${TARBALL_DIR}/bin/"
-          cp -L result-ah-portable/bin/ah "${TARBALL_DIR}/bin/"
-          cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${TARBALL_DIR}/bin/"
+            # Copy binaries from each portable package (all fully static)
+            cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${TARBALL_DIR}/bin/"
+            cp -L result-ah-portable/bin/ah "${TARBALL_DIR}/bin/"
+            cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${TARBALL_DIR}/bin/"
 
-          # Create the tarball
-          tar -czvf "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz" "${TARBALL_DIR}"
+            echo "Binary types:"
+            file "${TARBALL_DIR}/bin/"*
 
-          echo "Created portable tarball:"
-          ls -la "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
-          echo ""
-          echo "Contents:"
-          tar -tvf "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
+            # Create the tarball
+            tar -czvf "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz" "${TARBALL_DIR}"
+
+            echo "Created portable tarball:"
+            ls -la "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
+            echo ""
+            echo "Contents:"
+            tar -tvf "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
+          '
 
       # Create a separate tarball for musl static binaries.
       # These are fully static (no library dependencies) and work on ANY Linux.
       - name: Create musl static binaries tarball
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          TARBALL_DIR="agent-harbor-static-x86_64-linux"
+          nix develop -c bash -c '
+            VERSION="${GITHUB_REF_NAME#v}"
+            TARBALL_DIR="agent-harbor-static-x86_64-linux"
 
-          mkdir -p "${TARBALL_DIR}/bin"
+            mkdir -p "${TARBALL_DIR}/bin"
 
-          # Copy musl static binary
-          cp -L result-ah-musl/bin/ah "${TARBALL_DIR}/bin/"
+            # Copy musl static binary
+            cp -L result-ah-musl/bin/ah "${TARBALL_DIR}/bin/"
 
-          # Create the tarball
-          tar -czvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz" "${TARBALL_DIR}"
+            echo "Binary types:"
+            file "${TARBALL_DIR}/bin/"*
 
-          echo "Created static tarball:"
-          ls -la "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
-          echo ""
-          echo "Contents:"
-          tar -tvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
+            # Create the tarball
+            tar -czvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz" "${TARBALL_DIR}"
+
+            echo "Created static tarball:"
+            ls -la "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
+            echo ""
+            echo "Contents:"
+            tar -tvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
+          '
 
       - name: Collect artifacts
         run: |
@@ -250,6 +280,12 @@ jobs:
           echo ""
           echo "Lightweight packages (recommended for standard use):"
           ls dist/*.deb dist/*.rpm 2>/dev/null | grep -v '\-nix' || echo "  (none)"
+          echo ""
+          echo "Alpine APK packages:"
+          ls dist/*.apk 2>/dev/null || echo "  (none)"
+          echo ""
+          echo "Arch Linux packages:"
+          ls dist/*.pkg.tar.zst 2>/dev/null || echo "  (none)"
           echo ""
           echo "Nix bundler packages (for offline/air-gapped environments):"
           ls dist/*-nix*.deb dist/*-nix*.rpm 2>/dev/null || echo "  (none)"
@@ -333,14 +369,18 @@ jobs:
             # Copy x64 packages (match x64, amd64, x86_64 naming)
             find "$RELEASE_DIR" -type f \( \
               -name "*amd64*.deb" -o \
-              -name "*x86_64*.rpm" \
+              -name "*x86_64*.rpm" -o \
+              -name "*x86_64*.AppImage" -o \
+              -name "*x64*.AppImage" \
             \) -exec cp {} dist/ \;
           else
             echo "Looking for packages in electron-app/release/"
             # Fallback: search in any subdirectory
             find electron-app/release -type f \( \
               -name "*amd64*.deb" -o \
-              -name "*x86_64*.rpm" \
+              -name "*x86_64*.rpm" -o \
+              -name "*x86_64*.AppImage" -o \
+              -name "*x64*.AppImage" \
             \) -exec cp {} dist/ \;
           fi
 
@@ -473,6 +513,20 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
+      # Build the webui CSR static assets so they get embedded in the ah binary
+      # via rust-embed. The Nix flake conditionally includes webui/app/dist/client/
+      # in the Rust source when it exists. Since flakes only see git-tracked files,
+      # we must `git add --force` the build output (it's in .gitignore).
+      - name: Build WebUI CSR assets for embedding
+        run: |
+          nix develop -c bash -c '
+            cd webui/app
+            yarn install
+            bash scripts/build-csr.sh
+          '
+          # Make the built assets visible to the Nix flake (flakes only see git-tracked files)
+          git add --force webui/app/dist/client/
+
       - name: Build Docker image
         run: nix build .#packages.x86_64-linux.docker-image -o result-docker
 
@@ -516,6 +570,17 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+
+      # Build the webui CSR static assets so they get embedded in the ah binary
+      # via rust-embed. See the x64 Docker job for detailed comments.
+      - name: Build WebUI CSR assets for embedding
+        run: |
+          nix develop -c bash -c '
+            cd webui/app
+            yarn install
+            bash scripts/build-csr.sh
+          '
+          git add --force webui/app/dist/client/
 
       - name: Build Docker image
         run: nix build .#packages.aarch64-linux.docker-image -o result-docker
@@ -834,10 +899,13 @@ jobs:
       - name: Find package files
         id: find-packages
         run: |
-          # Find the .deb, .rpm, and AppImage files
-          DEB_FILE=$(find dist/ -name '*.deb' -type f | head -1)
-          RPM_FILE=$(find dist/ -name '*.rpm' -type f | head -1)
-          APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | head -1)
+          # Find the .deb, .rpm, and AppImage files.
+          # Use agent-harbor-fs-* for .deb/.rpm: it is self-contained (no
+          # inter-package dependencies) so it can be installed standalone.
+          # The -cli package depends on -fs and would fail without it.
+          DEB_FILE=$(find dist/ -name 'agent-harbor-fs-*.deb' -type f | sort | head -1)
+          RPM_FILE=$(find dist/ -name 'agent-harbor-fs-*.rpm' -type f | sort | head -1)
+          APPIMAGE_FILE=$(find dist/ -name '*.AppImage' -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
           echo "rpm_file=${RPM_FILE}" >> $GITHUB_OUTPUT
@@ -962,13 +1030,19 @@ jobs:
           # Build the YUM repository
           nix develop -c just build-yum-repo dist/packages dist/yum-repo
 
+      # Alpine and Arch repos are built without signing for now (GPG signing
+      # for these formats uses different mechanisms than APT/YUM).
+      - name: Build Alpine APK repository
+        run: nix develop -c just build-alpine-repo-unsigned dist/packages dist/apk-repo
+
+      - name: Build Arch Linux repository
+        run: nix develop -c just build-arch-repo-unsigned dist/packages dist/arch-repo
+
       - name: Verify APT repository installation
-        continue-on-error: true # Non-fatal: combined agent-harbor .deb not yet available
-        run: ./scripts/verify-apt-repo.sh dist/apt-repo
+        run: ./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo
 
       - name: Verify YUM repository installation
-        continue-on-error: true # Non-fatal: lightweight RPM inter-package deps not yet resolved
-        run: ./scripts/verify-yum-repo.sh dist/yum-repo
+        run: ./scripts/verify-yum-repo.sh --skip-gui dist/yum-repo
 
       - name: Verify APT repository structure
         run: |
@@ -989,6 +1063,17 @@ jobs:
           test -f dist/yum-repo/repodata/repomd.xml
           test -f dist/yum-repo/gpg-key.asc
           echo "YUM repository structure verified"
+
+      # Generate index.html landing pages for each repository domain.
+      # These provide setup instructions when users visit the repo URL in a browser.
+      - name: Generate repository index pages
+        run: |
+          ./scripts/generate-repo-index.sh \
+            --apt-repo dist/apt-repo \
+            --yum-repo dist/yum-repo \
+            --apk-repo dist/apk-repo \
+            --arch-repo dist/arch-repo \
+            --version "${GITHUB_REF_NAME#v}"
 
       - name: Upload repositories to Cloudflare R2
         env:
@@ -1152,8 +1237,10 @@ jobs:
           nix develop -c bash -c './scripts/collect-size-metrics.sh --packages > package-sizes.json'
 
       - name: Store package size benchmark
-        continue-on-error: true
         uses: benchmark-action/github-action-benchmark@v1
+        env:
+          # Allow committing to gh-pages branch which doesn't have pre-commit config
+          PREK_ALLOW_NO_CONFIG: '1'
         with:
           name: 'Package Sizes'
           tool: customSmallerIsBetter

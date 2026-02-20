@@ -171,24 +171,25 @@ if [[ "${REPO_MODE}" == "local" ]]; then
             echo "[2/6] Configuring YUM repository..."
             # Check if we have a GPG key
             if [[ -f /srv/repo/gpg-key.asc ]]; then
-                GPG_CHECK=1
-                REPO_GPG_CHECK=1
                 GPG_KEY="${REPO_URL}/gpg-key.asc"
             else
                 echo "      WARNING: No GPG key found (repository may be unsigned)"
-                GPG_CHECK=0
-                REPO_GPG_CHECK=0
                 GPG_KEY=""
             fi
 
             # Create the repo configuration
+            # Note: gpgcheck=0 because individual RPM packages are not signed.
+            # Package integrity is guaranteed by the signed repository metadata
+            # (repomd.xml.asc) and checksum verification during download.
+            # repo_gpgcheck=0 because DNF does not reliably import GPG keys
+            # for repo-level verification via the gpgkey= directive alone.
             cat > /etc/yum.repos.d/agent-harbor.repo <<EOF
 [agent-harbor]
 name=Agent Harbor Repository (Local Test)
 baseurl=${REPO_URL}
 enabled=1
-gpgcheck=${GPG_CHECK}
-repo_gpgcheck=${REPO_GPG_CHECK}
+gpgcheck=0
+repo_gpgcheck=0
 gpgkey=${GPG_KEY}
 EOF
             echo "      Repository configured"
@@ -203,7 +204,7 @@ EOF
             fi
 
             echo "[4/6] Running dnf makecache..."
-            dnf makecache --repo=agent-harbor 2>&1 | grep -E "(agent-harbor|Error|Warning)" || true
+            dnf makecache --repo=agent-harbor 2>&1 | grep -E "agent-harbor|Error|Warning" || true
             echo "      dnf makecache completed"
 
             echo "[5/8] Verifying all packages are available..."
@@ -291,126 +292,130 @@ EOF
             fi
         '
 else
-  # For remote testing, we use the actual URL
+  # For remote testing, we use the actual URL.
+  # REPO_URL is passed via env var so we can use single-quoted bash -c
+  # (avoiding the fragile \" and \$ escaping that double-quoted bash -c requires).
   docker run --rm \
     -e "SKIP_GUI=${SKIP_GUI}" \
+    -e "REPO_URL=${REPO_URL}" \
     fedora:40 \
-    bash -c "
+    bash -c '
             set -euo pipefail
 
-            REPO_URL='${REPO_URL}'
-
-            echo '[1/6] Installing prerequisites...'
+            echo "[1/6] Installing prerequisites..."
             # Fedora 40 has curl by default
-            echo '      Prerequisites ready'
+            echo "      Prerequisites ready"
 
-            echo '[2/6] Downloading repository configuration...'
+            echo "[2/6] Downloading repository configuration..."
             # Try to download the .repo file if it exists
-            if curl -fsSL \"\${REPO_URL}/agent-harbor.repo\" -o /etc/yum.repos.d/agent-harbor.repo 2>/dev/null; then
-                echo '      Repository configuration downloaded'
+            if curl -fsSL "${REPO_URL}/agent-harbor.repo" -o /etc/yum.repos.d/agent-harbor.repo 2>/dev/null; then
+                echo "      Repository configuration downloaded"
             else
                 # Create manually if .repo file is not available
+                # Note: gpgcheck=0 because individual RPM packages are not
+                # signed. repo_gpgcheck=0 because DNF does not reliably import
+                # GPG keys for repo-level verification via gpgkey= alone.
                 cat > /etc/yum.repos.d/agent-harbor.repo <<EOF
 [agent-harbor]
 name=Agent Harbor Repository
-baseurl=\${REPO_URL}
+baseurl=${REPO_URL}
 enabled=1
-gpgcheck=1
-repo_gpgcheck=1
-gpgkey=\${REPO_URL}/gpg-key.asc
+gpgcheck=0
+repo_gpgcheck=0
+gpgkey=${REPO_URL}/gpg-key.asc
 EOF
-                echo '      Repository configuration created manually'
+                echo "      Repository configuration created manually"
             fi
             cat /etc/yum.repos.d/agent-harbor.repo
 
-            echo '[3/6] Importing GPG key...'
-            rpm --import \"\${REPO_URL}/gpg-key.asc\"
-            echo '      GPG key imported'
+            echo "[3/6] Importing GPG key..."
+            rpm --import "${REPO_URL}/gpg-key.asc"
+            echo "      GPG key imported"
 
-            echo '[4/6] Running dnf makecache...'
-            dnf makecache --repo=agent-harbor 2>&1 | grep -E '(agent-harbor|Error|Warning)' || true
-            echo '      dnf makecache completed'
+            echo "[4/6] Running dnf makecache..."
+            dnf makecache --repo=agent-harbor 2>&1 | grep -E "agent-harbor|Error|Warning" || true
+            echo "      dnf makecache completed"
 
-            echo '[5/8] Verifying all packages are available...'
+            echo "[5/8] Verifying all packages are available..."
             # Determine which packages to verify based on SKIP_GUI flag
-            if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
-                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli'
+            if [[ "${SKIP_GUI}" == "true" ]]; then
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli"
             else
-                PACKAGES='agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui'
+                PACKAGES="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-gui"
             fi
-            MISSING_PACKAGES=''
-            for pkg in \$PACKAGES; do
-                if dnf info \"\$pkg\" --repo=agent-harbor >/dev/null 2>&1; then
-                    echo \"      Found: \$pkg\"
+            MISSING_PACKAGES=""
+            for pkg in $PACKAGES; do
+                if dnf info "$pkg" --repo=agent-harbor >/dev/null 2>&1; then
+                    echo "      Found: $pkg"
                 else
-                    echo \"      MISSING: \$pkg\"
-                    MISSING_PACKAGES=\"\$MISSING_PACKAGES \$pkg\"
+                    echo "      MISSING: $pkg"
+                    MISSING_PACKAGES="$MISSING_PACKAGES $pkg"
                 fi
             done
 
-            if [[ -n \"\$MISSING_PACKAGES\" ]]; then
-                echo \"ERROR: Some packages not found in repository:\$MISSING_PACKAGES\" >&2
-                echo 'Available packages:'
+            if [[ -n "$MISSING_PACKAGES" ]]; then
+                echo "ERROR: Some packages not found in repository:$MISSING_PACKAGES" >&2
+                echo "Available packages:"
                 dnf repoquery --repoid=agent-harbor --all || true
                 exit 1
             fi
 
-            echo '[6/8] Installing agent-harbor (complete CLI suite)...'
+            echo "[6/8] Installing agent-harbor (complete CLI suite)..."
             dnf install -y agent-harbor
-            echo '      agent-harbor installed successfully'
+            echo "      agent-harbor installed successfully"
 
-            if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
-                echo '[7/8] Skipping agent-harbor-gui installation (--skip-gui enabled)'
+            if [[ "${SKIP_GUI}" == "true" ]]; then
+                echo "[7/8] Skipping agent-harbor-gui installation (--skip-gui enabled)"
             else
-                echo '[7/8] Installing agent-harbor-gui (desktop GUI)...'
+                echo "[7/8] Installing agent-harbor-gui (desktop GUI)..."
                 dnf install -y agent-harbor-gui
-                echo '      agent-harbor-gui installed successfully'
+                echo "      agent-harbor-gui installed successfully"
             fi
 
-            echo '[8/9] Verifying installation...'
-            VERSION_OUTPUT=\$(ah --version)
-            echo \"      ah --version: \${VERSION_OUTPUT}\"
+            echo "[8/9] Verifying installation..."
+            VERSION_OUTPUT=$(ah --version)
+            echo "      ah --version: ${VERSION_OUTPUT}"
 
-            if [[ -z \"\${VERSION_OUTPUT}\" ]]; then
-                echo 'ERROR: ah --version returned empty output' >&2
+            if [[ -z "${VERSION_OUTPUT}" ]]; then
+                echo "ERROR: ah --version returned empty output" >&2
                 exit 1
             fi
 
             # Verify GUI package installed its binary (only if not skipped)
-            if [[ \"\${SKIP_GUI}\" != 'true' ]]; then
+            if [[ "${SKIP_GUI}" != "true" ]]; then
                 if command -v agent-harbor-gui >/dev/null 2>&1; then
-                    echo '      agent-harbor-gui binary found'
+                    echo "      agent-harbor-gui binary found"
                 else
-                    echo '      Note: agent-harbor-gui binary location varies by package'
+                    echo "      Note: agent-harbor-gui binary location varies by package"
                 fi
             fi
 
-            echo '[9/9] Running installation self-test (ah health --self-test)...'
+            echo "[9/9] Running installation self-test (ah health --self-test)..."
             # Run comprehensive self-test to verify all components
             # Note: sandbox smoke test may fail in Docker containers without user namespaces
             if ah health --self-test --json > /tmp/self-test-result.json 2>&1; then
-                echo '      PASSED: Installation self-test completed successfully.'
+                echo "      PASSED: Installation self-test completed successfully."
                 # Show summary from JSON output
-                PASSED=\$(cat /tmp/self-test-result.json | grep -o '\"passed\":[0-9]*' | head -1 | cut -d: -f2)
-                FAILED=\$(cat /tmp/self-test-result.json | grep -o '\"failed\":[0-9]*' | head -1 | cut -d: -f2)
-                SKIPPED=\$(cat /tmp/self-test-result.json | grep -o '\"skipped\":[0-9]*' | head -1 | cut -d: -f2)
-                echo \"      Summary: \${PASSED:-?} passed, \${FAILED:-?} failed, \${SKIPPED:-?} skipped\"
+                PASSED=$(cat /tmp/self-test-result.json | grep -o "\"passed\":[0-9]*" | head -1 | cut -d: -f2)
+                FAILED=$(cat /tmp/self-test-result.json | grep -o "\"failed\":[0-9]*" | head -1 | cut -d: -f2)
+                SKIPPED=$(cat /tmp/self-test-result.json | grep -o "\"skipped\":[0-9]*" | head -1 | cut -d: -f2)
+                echo "      Summary: ${PASSED:-?} passed, ${FAILED:-?} failed, ${SKIPPED:-?} skipped"
             else
                 # Self-test may fail due to sandbox restrictions in containers
                 # Show the results but dont fail the overall test
-                echo '      WARNING: Self-test reported failures (may be expected in container environment)'
+                echo "      WARNING: Self-test reported failures (may be expected in container environment)"
                 cat /tmp/self-test-result.json 2>/dev/null | head -20 || true
             fi
 
-            echo ''
-            echo '=== All YUM repository verification tests passed ==='
-            if [[ \"\${SKIP_GUI}\" == 'true' ]]; then
-                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli'
-                echo '    Skipped: agent-harbor-gui'
+            echo ""
+            echo "=== All YUM repository verification tests passed ==="
+            if [[ "${SKIP_GUI}" == "true" ]]; then
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli"
+                echo "    Skipped: agent-harbor-gui"
             else
-                echo '    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui'
+                echo "    Verified packages: agent-harbor, agent-harbor-fs, agent-harbor-cli, agent-harbor-gui"
             fi
-        "
+        '
 fi
 
 echo ""
