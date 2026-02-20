@@ -6627,7 +6627,6 @@ __metadata:
     eslint: "npm:9.37.0"
     playwright: "npm:1.57.0"
     prettier: "npm:3.6.2"
-    tsx: "npm:^4.19.0"
     typescript: "npm:5.9.3"
     vite: "npm:^6.0.3"
     vite-plugin-electron: "npm:^0.28.8"
@@ -20631,7 +20630,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"tsx@npm:^4.19.0, tsx@npm:^4.21.0":
+"tsx@npm:^4.21.0":
   version: 4.21.0
   resolution: "tsx@npm:4.21.0"
   dependencies:

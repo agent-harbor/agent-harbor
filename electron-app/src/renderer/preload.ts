@@ -17,7 +17,6 @@ contextBridge.exposeInMainWorld('agentHarborConfig', {
 contextBridge.exposeInMainWorld('electronAPI', {
   // App information
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
-  getBuildInfo: () => ipcRenderer.invoke('get-build-info'),
   getPlatform: () => ipcRenderer.invoke('get-platform'),
 
   // Window controls
@@ -157,24 +156,10 @@ export interface NotificationResult {
   error?: string;
 }
 
-/**
- * Build information embedded at build time.
- */
-export interface BuildInfo {
-  version: string;
-  gitSha: string;
-  gitBranch: string;
-  gitDirty: boolean;
-  gitDescribe: string;
-  buildTimestamp: string;
-  isRelease: boolean;
-}
-
 declare global {
   interface Window {
     electronAPI: {
       getAppVersion: () => Promise<string>;
-      getBuildInfo: () => Promise<BuildInfo>;
       getPlatform: () => Promise<string>;
       minimizeWindow: () => Promise<void>;
       maximizeWindow: () => Promise<void>;
