@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1771541386627,
+  "lastUpdate": 1771565065025,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -340,6 +340,120 @@ window.BENCHMARK_DATA = {
           {
             "name": "Portable Tarball (x86_64-linux)",
             "value": 19242103,
+            "unit": "bytes",
+            "extra": "18.4 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": false,
+          "id": "a7a95cc748c0bf188a128c8fb56c4e92dc7d0d12",
+          "message": "fix(ci): improve Xcode toolchain discovery with diagnostic output\n\nAdd comprehensive diagnostics for Xcode toolchain discovery on the\nself-hosted nix-darwin runner:\n- Search for Xcode installations in /Applications (including versioned)\n- Search for swift in /nix store\n- Check /Library/Developer/ for CLT installation\n- Provide clear error message with instructions if no Xcode found\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
+          "timestamp": "2026-02-20T06:34:51+02:00",
+          "tree_id": "b39223292f7c064ef50561a7d636786a72102f32",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/a7a95cc748c0bf188a128c8fb56c4e92dc7d0d12"
+        },
+        "date": 1771565063582,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 58027560,
+            "unit": "bytes",
+            "extra": "55.3 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 182329388,
+            "unit": "bytes",
+            "extra": "173.9 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 56910702,
+            "unit": "bytes",
+            "extra": "54.3 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 181291124,
+            "unit": "bytes",
+            "extra": "172.9 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1131750,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 16123900,
+            "unit": "bytes",
+            "extra": "15.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 99404496,
+            "unit": "bytes",
+            "extra": "94.8 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 58838152,
+            "unit": "bytes",
+            "extra": "56.1 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 287062980,
+            "unit": "bytes",
+            "extra": "273.8 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 57720816,
+            "unit": "bytes",
+            "extra": "55.0 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 285876073,
+            "unit": "bytes",
+            "extra": "272.6 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1132828,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 16260586,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 86623693,
+            "unit": "bytes",
+            "extra": "82.6 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 19241860,
             "unit": "bytes",
             "extra": "18.4 MB"
           }
