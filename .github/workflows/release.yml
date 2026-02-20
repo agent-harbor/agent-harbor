@@ -67,7 +67,8 @@ on:
 # Do not cancel in-progress runs — a half-published release is worse than waiting.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # Cancel stale/stuck runs when a new commit is pushed to the same ref.
+  cancel-in-progress: true
 
 jobs:
   # --------------------------------------------------------------------------
