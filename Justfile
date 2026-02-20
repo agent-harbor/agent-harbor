@@ -2149,6 +2149,30 @@ build-agent-harbor-release:
     @echo "✅ AgentHarbor (release) built and signed successfully!"
     @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
 
+# Sign a DMG file using the configured codesign identity.
+# Uses the same keychain unlock + codesign pattern as the app signing recipe,
+# ensuring identical behaviour on CI. Called from the release workflow's
+# "Create DMG" step.
+sign-dmg dmg_path:
+    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+        echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the DMG."; \
+        exit 1; \
+    fi
+    @KEYCHAIN_FLAG=""; \
+    if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
+        /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
+        /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
+        /usr/bin/security list-keychains -d user -s "{{ CODESIGN_KEYCHAIN }}" /Library/Keychains/System.keychain; \
+        KEYCHAIN_FLAG="--keychain {{ CODESIGN_KEYCHAIN }}"; \
+        echo "Build keychain unlocked: {{ CODESIGN_KEYCHAIN }}"; \
+    fi; \
+    echo "🔐 Signing DMG: {{ dmg_path }}"; \
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
+        --timestamp \
+        "{{ dmg_path }}"
+    @echo "✅ DMG signed successfully: {{ dmg_path }}"
+
 # Test the AgentHarbor macOS app (builds and validates extension)
 test-agent-harbor:
     @echo "🧪 Testing AgentHarbor macOS app..."

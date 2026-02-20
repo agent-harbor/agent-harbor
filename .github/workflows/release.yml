@@ -944,17 +944,10 @@ jobs:
           # search list + codesign pattern that works for app signing in the
           # Justfile. Single-quoted heredoc prevents premature expansion;
           # all variables are resolved by the inner bash from the environment.
-          nix develop --accept-flake-config -c bash -e -c '
-            /usr/bin/security unlock-keychain -p "$CODESIGN_KEYCHAIN_PASSWORD" "$CODESIGN_KEYCHAIN"
-            /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
-                -s -k "$CODESIGN_KEYCHAIN_PASSWORD" "$CODESIGN_KEYCHAIN"
-            /usr/bin/security list-keychains -d user -s "$CODESIGN_KEYCHAIN" /Library/Keychains/System.keychain
-
-            echo "Signing DMG with identity: $CODESIGN_IDENTITY"
-            /usr/bin/security find-identity -v -p codesigning "$CODESIGN_KEYCHAIN"
-
-            codesign --sign "$CODESIGN_IDENTITY" --timestamp "$DMG_NAME"
-          '
+          # Sign the DMG through `just` so the signing runs through the
+          # exact same code path as app signing (./scripts/nix-env.sh shell,
+          # single recipe line with keychain unlock + codesign).
+          nix develop --accept-flake-config -c just sign-dmg "$DMG_NAME"
 
       # Submit the DMG to Apple's notary service and wait for approval.
       # Notarization is skipped in dry-run mode to avoid consuming Apple
