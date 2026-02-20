@@ -2068,18 +2068,19 @@ build-agent-harbor:
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
     fi
-    @if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
+    @# Sign in a single shell invocation (see release recipe for details). \
+    if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
         /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
         /usr/bin/security list-keychains -d user -s "{{ CODESIGN_KEYCHAIN }}" /Library/Keychains/System.keychain; \
-    fi
-    @echo "🔐 Signing extension bundle..."
+    fi; \
+    echo "🔐 Signing extension bundle..."; \
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
-    @echo "🔐 Signing app bundle..."
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+    echo "🔐 Signing app bundle..."; \
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
@@ -2114,23 +2115,25 @@ build-agent-harbor-release:
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
     fi
-    @# On CI, unlock the build keychain and add it to the search list so
-    @# codesign can find the signing identity. This is needed because the
-    @# keychain search list does not persist across shell invocations on
-    @# self-hosted nix-darwin runners.
-    @if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
+    @# Sign both the extension and host app in a single shell invocation. \
+    @# On CI (when CODESIGN_KEYCHAIN is set), unlock the build keychain \
+    @# and add it to the search list first. This MUST happen in the same \
+    @# shell as codesign because just runs each recipe line in a separate \
+    @# process, and keychain state (unlocked + search list) does not \
+    @# persist across processes on self-hosted nix-darwin CI runners. \
+    if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
         /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
         /usr/bin/security list-keychains -d user -s "{{ CODESIGN_KEYCHAIN }}" /Library/Keychains/System.keychain; \
         echo "Build keychain unlocked: {{ CODESIGN_KEYCHAIN }}"; \
-    fi
-    @echo "🔐 Signing extension bundle..."
+    fi; \
+    echo "🔐 Signing extension bundle..."; \
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
-    @echo "🔐 Signing app bundle..."
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+    echo "🔐 Signing app bundle..."; \
     codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
