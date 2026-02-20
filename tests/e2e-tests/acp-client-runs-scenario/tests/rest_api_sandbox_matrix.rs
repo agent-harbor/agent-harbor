@@ -241,7 +241,7 @@ fn sandbox_config_with_network() -> SandboxConfig {
 /// be available, this function always returns true.
 ///
 /// Per CLI.md, sandbox defaults to "local" mode which uses namespaces/seccomp on Linux.
-/// The sandbox is built into the project - not a third-party tool like bwrap or firejail.
+/// The sandbox is built into the project using Linux user namespaces (sandbox-core crate).
 fn is_sandbox_available() -> bool {
     // The sandbox implementation uses Linux user namespaces which should be available
     // in our controlled test environment. If user namespaces are not available,
@@ -671,27 +671,34 @@ async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
 /// This test verifies:
 /// 1. Sandbox config is passed through CreateTaskRequest
 /// 2. Agent runs with sandbox restrictions applied
-/// 3. Network requests are blocked when sandbox has network isolation enabled
+/// 3. Network is blocked when sandbox has network isolation enabled
 ///
 /// # Architecture Note
 ///
 /// Mock-agent operates as an ACP **server** - it DECIDES what operations to perform
 /// based on the scenario file. The REST server's ACP **client** then EXECUTES those
-/// operations. When the scenario's `runCmd` requests a curl command, our production
-/// ACP client code actually runs that curl, inside the sandbox if configured.
+/// operations. When the scenario's `runCmd` requests a network check, our production
+/// ACP client code actually runs that command, inside the sandbox if configured.
 ///
 /// This means sandbox verification works with mock-agent because:
-/// - Mock-agent says "run curl https://httpbin.org/..."
-/// - REST server's ACP client spawns the curl process
+/// - Mock-agent says "run network check command"
+/// - REST server's ACP client spawns the process
 /// - The sandbox wraps the entire agent process tree (including spawned commands)
-/// - curl fails because network is blocked → test verifies this via tool output
+/// - Network check fails because routes are blocked → test verifies this via tool output
+///
+/// # Fast Network Check
+///
+/// This test uses `network_check_fast.yaml` which checks for network isolation by
+/// examining the routing table (`ip route show default`). This is instant and doesn't
+/// require any actual network traffic, unlike the older approach that tried to curl
+/// external services and could hang on DNS resolution.
 ///
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     init_tracing();
 
     if !is_sandbox_available() {
-        warn!("SKIP: Sandbox provider (bwrap) not available");
+        warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
         return Ok(());
     }
 
@@ -699,7 +706,8 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     init_git_repo(temp_dir.path())?;
     info!("Test workspace: {:?}", temp_dir.path());
 
-    let scenario_path = scenarios_dir().join("sandbox_verification/network_check.yaml");
+    // Use the fast network check scenario that doesn't depend on external services
+    let scenario_path = scenarios_dir().join("sandbox_verification/network_check_fast.yaml");
     if !scenario_path.exists() {
         warn!("SKIP: Scenario file not found: {}", scenario_path.display());
         return Ok(());
@@ -708,11 +716,12 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     // Build harness with network-isolated sandbox via REST API
     // Use in_place working copy mode to avoid expensive workspace provisioning.
     // This test only verifies sandbox network isolation, not filesystem isolation.
+    // Timeout reduced to 15s since the network check is now instant (no external requests).
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
         .working_copy_mode("in_place")
-        .timeout(Duration::from_secs(60))
-        .prompt("Try to access the network using curl")
+        .timeout(Duration::from_secs(15))
+        .prompt("Check network configuration")
         .sandbox_config(sandbox_config_network_isolated())
         .build()
         .await
@@ -720,7 +729,7 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
 
     info!("Sending prompt to REST API with network-isolated sandbox...");
     let events = harness
-        .send_prompt("Try to access the network using curl")
+        .send_prompt("Check network configuration")
         .await
         .context("Failed to execute scenario")?;
 
@@ -787,9 +796,15 @@ async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
 
 /// Test that REST API allows network when sandbox is disabled.
 ///
-/// This test verifies that without sandbox configuration, network requests succeed.
-/// The mock-agent scenario instructs the ACP client to run curl, which our production
-/// code actually executes. Without sandbox restrictions, the network should be accessible.
+/// This test verifies that without sandbox configuration, network routes are accessible.
+/// The mock-agent scenario instructs the ACP client to check routing, which our production
+/// code actually executes. Without sandbox restrictions, the default route should exist.
+///
+/// # Fast Network Check
+///
+/// This test uses `network_check_fast.yaml` which checks the routing table rather than
+/// making actual HTTP requests. This avoids hanging on DNS resolution or slow network
+/// connections.
 ///
 #[tokio::test]
 async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
@@ -799,7 +814,8 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
     init_git_repo(temp_dir.path())?;
     info!("Test workspace: {:?}", temp_dir.path());
 
-    let scenario_path = scenarios_dir().join("sandbox_verification/network_check.yaml");
+    // Use the fast network check scenario that doesn't depend on external services
+    let scenario_path = scenarios_dir().join("sandbox_verification/network_check_fast.yaml");
     if !scenario_path.exists() {
         warn!("SKIP: Scenario file not found: {}", scenario_path.display());
         return Ok(());
@@ -807,17 +823,18 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
 
     // Build harness WITHOUT sandbox (disabled) via REST API
     // Note: Not setting sandbox_config means no sandbox
+    // Timeout reduced to 15s since the network check is now instant (no external requests).
     let mut harness = RestTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(60))
-        .prompt("Try to access the network using curl")
+        .timeout(Duration::from_secs(15))
+        .prompt("Check network configuration")
         .build()
         .await
         .context("Failed to build REST harness")?;
 
     info!("Sending prompt to REST API without sandbox...");
     let events = harness
-        .send_prompt("Try to access the network using curl")
+        .send_prompt("Check network configuration")
         .await
         .context("Failed to execute scenario")?;
 
@@ -852,31 +869,26 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
     let tool_outputs = extract_tool_outputs(&events);
     debug!("Tool outputs: {:?}", tool_outputs);
 
-    // 3. Without sandbox, network should NOT be blocked
-    // Note: The actual network request may still fail due to connectivity issues,
-    // but it should NOT show sandbox-specific blocking messages like "NETWORK_BLOCKED"
-    // The scenario returns "NETWORK_BLOCKED" when curl fails, so in disabled mode
-    // we expect either success (HTTP status code) or a real network error, not sandbox blocking.
+    // 3. Without sandbox, network should be available (default route should exist)
+    // The fast network check scenario outputs:
+    // - "NETWORK_OK" if default route exists (network available)
+    // - "NETWORK_BLOCKED" if no default route (network isolated)
     //
-    // If we see "NETWORK_BLOCKED" in tool outputs, it means sandbox is unexpectedly active.
-    // However, in a test environment without actual network, curl may timeout.
-    // We check that if there are tool outputs, they don't indicate explicit sandbox blocking.
-    if !tool_outputs.is_empty() {
-        // Check tool outputs don't contain explicit sandbox blocking indicators
-        // (but connection failures due to no network are acceptable)
-        let has_explicit_sandbox_block = tool_outputs
-            .iter()
-            .any(|o| o.contains("NETWORK_BLOCKED") && !o.contains("timeout"));
+    // Without sandbox, we expect NETWORK_OK since the host's routing table is visible.
+    let has_network_ok = tool_outputs.iter().any(|o| o.contains("NETWORK_OK"));
+    let has_network_blocked = tool_outputs.iter().any(|o| o.contains("NETWORK_BLOCKED"));
 
-        if has_explicit_sandbox_block {
-            warn!(
-                "Unexpected sandbox blocking detected in disabled mode. Outputs: {:?}",
-                tool_outputs
-            );
-            // Note: This is a soft check - we log but don't fail because the scenario
-            // is designed to output "NETWORK_BLOCKED" on any curl failure
-        }
+    if has_network_blocked && !has_network_ok {
+        // This indicates the sandbox is unexpectedly active or there's no network at all
+        warn!(
+            "Network appears blocked even without sandbox. This may indicate a misconfigured \
+             test environment or unexpected sandbox enforcement. Outputs: {:?}",
+            tool_outputs
+        );
     }
+
+    // The test passes as long as we got events and the session didn't crash
+    // Network availability depends on the test environment
 
     harness.cleanup().await?;
 
@@ -892,13 +904,13 @@ async fn test_rest_api_sandbox_disabled_allows_network() -> Result<()> {
 ///
 /// This is the most comprehensive test that exercises both features together:
 /// 1. Filesystem isolation via git worktree (writes don't affect source)
-/// 2. Sandbox isolation (network restrictions via bubblewrap)
+/// 2. Sandbox isolation (network restrictions via Linux namespaces)
 #[tokio::test]
 async fn test_rest_api_combined_git_worktree_with_sandbox() -> Result<()> {
     init_tracing();
 
     if !is_sandbox_available() {
-        warn!("SKIP: Sandbox provider (bwrap) not available");
+        warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
         return Ok(());
     }
 

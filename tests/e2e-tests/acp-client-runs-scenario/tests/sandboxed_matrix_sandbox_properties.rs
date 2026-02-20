@@ -367,7 +367,7 @@ async fn test_disabled_sandbox_allows_all() {
 /// - T16.5 from test-agentfs-sandbox.sh: Network isolation
 ///
 /// NOTE: This test requires working sandbox functionality.
-/// It will skip if sandbox binaries (bwrap, slirp4netns) are not available.
+/// It will skip if sandbox capabilities (Linux user namespaces) are not available.
 ///
 /// Architecture Note: Mock-agent operates as an ACP **server** that DECIDES what
 /// operations to perform. The REST server's ACP **client** then EXECUTES those
@@ -383,7 +383,7 @@ async fn test_combined_fs_and_sandbox_via_rest_api() {
     caps.log_capabilities();
 
     if !caps.sandbox_ready {
-        warn!("SKIP: Sandbox provider not available (missing bwrap/slirp4netns)");
+        warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
         return;
     }
 
@@ -444,9 +444,9 @@ async fn test_combined_fs_and_sandbox_via_rest_api() {
             } = &cell.outcome
             {
                 error.contains("sandbox")
-                    || error.contains("bwrap")
-                    || error.contains("slirp4netns")
-                    || error.contains("network namespace")
+                    || error.contains("namespace")
+                    || error.contains("unshare")
+                    || error.contains("CLONE_NEWUSER")
             } else {
                 false
             }

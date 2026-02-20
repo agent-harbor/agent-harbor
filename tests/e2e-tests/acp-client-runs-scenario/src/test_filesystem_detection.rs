@@ -71,8 +71,8 @@ pub struct TestFilesystemCapabilities {
     /// Whether the sandbox provider is available.
     ///
     /// True when the sandbox runtime requirements are met:
-    /// - Linux namespaces support
-    /// - Required binaries (bwrap, slirp4netns, etc.)
+    /// - Linux user namespaces support (unprivileged)
+    /// - The sandbox-core crate can create namespace isolation
     pub sandbox_ready: bool,
 
     /// Path to the preferred test filesystem root, if available.
@@ -190,13 +190,13 @@ impl TestFilesystemCapabilities {
             status_messages.push("AgentFS: daemon not running".to_string());
         }
 
-        // Detect sandbox availability by checking for required binaries
-        let sandbox_ready = Self::check_sandbox_binaries();
+        // Detect sandbox availability by checking for user namespace support
+        let sandbox_ready = Self::check_user_namespace_support();
         if sandbox_ready {
-            status_messages.push("Sandbox: required binaries available".to_string());
+            status_messages.push("Sandbox: user namespaces available".to_string());
         } else {
             status_messages
-                .push("Sandbox: required binaries not found (bwrap, slirp4netns)".to_string());
+                .push("Sandbox: user namespaces not available (check kernel config)".to_string());
         }
 
         // Get preferred test root
@@ -346,29 +346,34 @@ impl TestFilesystemCapabilities {
         false
     }
 
-    /// Check if sandbox required binaries are available.
+    /// Check if Linux user namespaces are available for sandboxing.
     ///
-    /// The Linux local sandbox requires:
-    /// - `bwrap` (bubblewrap) for namespace isolation
-    /// - `slirp4netns` for user-mode networking (optional but recommended)
-    fn check_sandbox_binaries() -> bool {
-        use std::process::Command;
+    /// The sandbox-core crate uses Linux user namespaces (CLONE_NEWUSER) for isolation.
+    /// This checks if unprivileged user namespaces are enabled on the system.
+    fn check_user_namespace_support() -> bool {
+        // Check if unprivileged user namespaces are enabled
+        // This sysctl controls whether unprivileged users can create user namespaces
+        if let Ok(content) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone") {
+            if content.trim() == "0" {
+                debug!("Unprivileged user namespaces disabled via sysctl");
+                return false;
+            }
+        }
 
-        // bwrap is required for sandboxing
-        let bwrap_available =
-            Command::new("which").arg("bwrap").output().is_ok_and(|o| o.status.success());
+        // Also check user.max_user_namespaces - if set to 0, namespaces are disabled
+        if let Ok(content) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces") {
+            if let Ok(max) = content.trim().parse::<u64>() {
+                if max == 0 {
+                    debug!("User namespaces disabled (max_user_namespaces=0)");
+                    return false;
+                }
+            }
+        }
 
-        // Also check for bubblewrap as an alternative name
-        let bubblewrap_available = if !bwrap_available {
-            Command::new("which")
-                .arg("bubblewrap")
-                .output()
-                .is_ok_and(|o| o.status.success())
-        } else {
-            false
-        };
-
-        bwrap_available || bubblewrap_available
+        // User namespaces should be available on modern Linux kernels (3.8+)
+        // The actual test is whether we can create them, but that's expensive
+        // to check here. We assume they're available if not explicitly disabled.
+        true
     }
 
     /// Check if a binary is available in PATH.
