@@ -37,6 +37,11 @@ CODESIGN_IDENTITY := env('CODESIGN_IDENTITY', '')
 CODESIGN_KEYCHAIN := env('CODESIGN_KEYCHAIN', '')
 CODESIGN_KEYCHAIN_PASSWORD := env('CODESIGN_KEYCHAIN_PASSWORD', '')
 
+# CI-only: Set to "1" to skip code signing in build recipes. Used on CI
+# where signing is handled separately via rcodesign (which signs directly
+# from PKCS12 files without needing the macOS keychain).
+SKIP_CODESIGN := env('SKIP_CODESIGN', '')
+
 # Apple Developer Team ID (shared across team)
 APPLE_DEVELOPMENT_TEAM := env('APPLE_DEVELOPMENT_TEAM', '22N368X833')
 
@@ -2126,34 +2131,29 @@ build-agent-harbor:
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Info.plist"
-    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+    @if [ "{{ SKIP_CODESIGN }}" = "1" ]; then \
+        echo "⏭️  Skipping code signing (SKIP_CODESIGN=1)"; \
+    elif [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
         echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the app bundle."; \
         echo "💡 Run 'just user-setup' to auto-detect your signing certificate,"; \
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
+    else \
+        echo "🔐 Signing extension bundle..."; \
+        codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+            --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+            --timestamp \
+            --options runtime \
+            --deep \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+        echo "🔐 Signing app bundle..."; \
+        codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+            --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+            --timestamp \
+            --options runtime \
+            --deep \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"; \
     fi
-    @# Sign in a single shell invocation (see release recipe for details).
-    @KEYCHAIN_FLAG=""; \
-    if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
-        /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
-        /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
-        KEYCHAIN_FLAG="--keychain {{ CODESIGN_KEYCHAIN }}"; \
-    fi; \
-    echo "🔐 Signing extension bundle..."; \
-    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
-        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
-        --timestamp \
-        --options runtime \
-        --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
-    echo "🔐 Signing app bundle..."; \
-    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
-        --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
-        --timestamp \
-        --options runtime \
-        --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
     @echo "✅ AgentHarbor (debug) built and signed successfully!"
     @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
 
@@ -2176,41 +2176,30 @@ build-agent-harbor-release:
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Info.plist"
-    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+    @if [ "{{ SKIP_CODESIGN }}" = "1" ]; then \
+        echo "⏭️  Skipping code signing (SKIP_CODESIGN=1, signing handled externally)"; \
+    elif [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
         echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the app bundle."; \
         echo "💡 Run 'just user-setup' to auto-detect your signing certificate,"; \
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
+    else \
+        echo "🔐 Signing extension bundle..."; \
+        codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+            --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+            --timestamp \
+            --options runtime \
+            --deep \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+        echo "🔐 Signing app bundle..."; \
+        codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+            --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+            --timestamp \
+            --options runtime \
+            --deep \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"; \
     fi
-    @# Sign both the extension and host app in a single shell invocation.
-    @# On CI (when CODESIGN_KEYCHAIN is set), unlock the build keychain
-    @# and pass --keychain to codesign so it searches the build keychain
-    @# directly. This avoids reliance on the user keychain search list,
-    @# which does not persist reliably across processes on self-hosted
-    @# nix-darwin CI runners.
-    @KEYCHAIN_FLAG=""; \
-    if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
-        /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
-        /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
-        KEYCHAIN_FLAG="--keychain {{ CODESIGN_KEYCHAIN }}"; \
-        echo "Build keychain unlocked: {{ CODESIGN_KEYCHAIN }}"; \
-    fi; \
-    echo "🔐 Signing extension bundle..."; \
-    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
-        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
-        --timestamp \
-        --options runtime \
-        --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
-    echo "🔐 Signing app bundle..."; \
-    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
-        --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
-        --timestamp \
-        --options runtime \
-        --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
-    @echo "✅ AgentHarbor (release) built and signed successfully!"
+    @echo "✅ AgentHarbor (release) built successfully!"
     @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
 
 # Sign a DMG file using the configured codesign identity.
