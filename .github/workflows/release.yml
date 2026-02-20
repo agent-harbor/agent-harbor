@@ -868,27 +868,25 @@ jobs:
         run: |
           KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
 
-          # Ensure the build keychain is unlocked and in the search list.
-          # The import step sets this up, but we re-apply here defensively
-          # in case the nix develop shell or just sub-shell context affects
-          # the keychain search list visibility.
-          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          /usr/bin/security list-keychains -d user -s \
-              "$KEYCHAIN_PATH" \
-              /Library/Keychains/System.keychain \
-              $(/usr/bin/security list-keychains -d user | tr -d '"')
+          # Re-apply keychain setup inside nix develop.
+          # The import step configures the keychain search list, but the
+          # nix develop sub-shell may not inherit the keychain preferences.
+          # We explicitly unlock and add the keychain right before running
+          # the build to ensure codesign can find the signing identity.
+          nix develop -c bash -c "
+            /usr/bin/security unlock-keychain -p \"$KEYCHAIN_PASSWORD\" \"$KEYCHAIN_PATH\"
+            /usr/bin/security list-keychains -d user -s \
+                \"$KEYCHAIN_PATH\" \
+                /Library/Keychains/System.keychain
 
-          echo "=== Pre-build signing diagnostics ==="
-          echo "HOME=$HOME"
-          echo "Identities in build keychain:"
-          /usr/bin/security find-identity -v "$KEYCHAIN_PATH"
-          echo "All identities in search list:"
-          /usr/bin/security find-identity -v
-          echo "Keychain search list:"
-          /usr/bin/security list-keychains -d user
-          echo "CODESIGN_IDENTITY length: ${#CODESIGN_IDENTITY}"
+            echo '=== Signing environment inside nix develop ==='
+            echo \"HOME=\$HOME\"
+            /usr/bin/security find-identity -v \"$KEYCHAIN_PATH\"
+            /usr/bin/security find-identity -v
+            /usr/bin/security list-keychains -d user
 
-          nix develop -c just build-agent-harbor-release
+            just build-agent-harbor-release
+          "
 
       # Create a CLI-only tarball for Homebrew and direct downloads.
       # This packages the ah and ah-fs-snapshots-daemon binaries separately
