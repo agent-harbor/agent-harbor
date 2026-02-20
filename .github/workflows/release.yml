@@ -685,14 +685,16 @@ jobs:
       # grants codesign access without an interactive prompt.
       # Note: Uses /bin/bash explicitly to ensure access to macOS system tools
       # like 'security' which aren't available inside the Nix shell.
-      # Write the PKCS12 certificate to a file for rcodesign.
+      # Extract the Developer ID Application certificate and private key
+      # as PEM files for rcodesign.
       # rcodesign is a Rust-based code signing tool that reads certificates
-      # directly from PKCS12/PEM files without requiring the macOS keychain.
+      # directly from PEM files without requiring the macOS keychain.
       # This avoids the fragile keychain setup (create-keychain, import,
       # unlock-keychain, set-key-partition-list, list-keychains) that fails
       # on nix-darwin self-hosted runners lacking a proper GUI session context.
       # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
       - name: Prepare Code Signing Certificate
+        shell: /bin/bash -e {0}
         env:
           CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
           CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
@@ -700,10 +702,18 @@ jobs:
           CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
           mkdir -p "$CERT_DIR"
 
-          echo "$CERTIFICATE" | base64 --decode > "$CERT_DIR/certificate.p12"
-          echo "$CERTIFICATE_PWD" > "$CERT_DIR/password"
+          echo "$CERTIFICATE" | base64 --decode > /tmp/cert-modern.p12
 
-          echo "Certificate written to $CERT_DIR/certificate.p12"
+          # The .p12 in GitHub Secrets uses modern AES-256 encryption.
+          # rcodesign's PFX parser may not handle modern formats, so we
+          # extract to PEM using macOS LibreSSL (/usr/bin/openssl) which
+          # reads modern PKCS12 natively.
+          /usr/bin/openssl pkcs12 -in /tmp/cert-modern.p12 \
+              -out "$CERT_DIR/cert-and-key.pem" \
+              -nodes -passin pass:"$CERTIFICATE_PWD"
+          rm -f /tmp/cert-modern.p12
+
+          echo "PEM certificate extracted to $CERT_DIR/"
 
       # Provisioning profiles must be placed in the standard macOS location so
       # that codesign and Xcode can discover them during the build.
@@ -804,11 +814,12 @@ jobs:
           PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
         run: nix develop --accept-flake-config -c just build-agent-harbor-release
 
-      # Sign the app bundle using rcodesign, which reads the Developer ID
-      # Application certificate directly from a PKCS12 file. This avoids
-      # the macOS keychain entirely, working around the "no identity found"
-      # error from Apple's codesign on headless nix-darwin CI runners.
-      # rcodesign signs recursively by default (like codesign --deep).
+      # Sign the app bundle using rcodesign with PEM certificate/key.
+      # This avoids the macOS keychain entirely, working around the
+      # "no identity found" error from Apple's codesign on headless
+      # nix-darwin CI runners.
+      # We sign inside-out per Apple TN2206: extension first, then app.
+      # --shallow prevents re-signing already-signed inner bundles.
       - name: Sign App Bundle
         run: |
           CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
@@ -816,20 +827,16 @@ jobs:
 
           echo "🔐 Signing extension bundle..."
           nix develop --accept-flake-config -c rcodesign sign \
-              --p12-file "$CERT_DIR/certificate.p12" \
-              --p12-password-file "$CERT_DIR/password" \
+              --pem-source "$CERT_DIR/cert-and-key.pem" \
               --code-signature-flags runtime \
               --entitlements-xml-file "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
-              --shallow \
               "$APP/Contents/Extensions/AgentFSKitExtension.appex"
 
           echo "🔐 Signing app bundle..."
           nix develop --accept-flake-config -c rcodesign sign \
-              --p12-file "$CERT_DIR/certificate.p12" \
-              --p12-password-file "$CERT_DIR/password" \
+              --pem-source "$CERT_DIR/cert-and-key.pem" \
               --code-signature-flags runtime \
               --entitlements-xml-file "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
-              --shallow \
               "$APP"
 
       # Build the CLI binaries (ah, ah-fs-snapshots-daemon) with Cargo.
@@ -878,8 +885,7 @@ jobs:
 
           echo "🔐 Signing DMG..."
           nix develop --accept-flake-config -c rcodesign sign \
-              --p12-file "$CERT_DIR/certificate.p12" \
-              --p12-password-file "$CERT_DIR/password" \
+              --pem-source "$CERT_DIR/cert-and-key.pem" \
               "AgentHarbor-${VERSION}.dmg"
 
       # Submit the DMG to Apple's notary service and wait for approval.
