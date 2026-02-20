@@ -793,21 +793,41 @@ jobs:
       - name: Verify Xcode toolchain
         shell: /bin/bash -e {0}
         run: |
+          echo "=== Xcode Diagnostic ==="
           echo "Active developer dir: $(/usr/bin/xcode-select -p 2>&1 || echo 'NOT SET')"
           echo "Swift location: $(/usr/bin/xcrun --find swift 2>&1 || echo 'NOT FOUND')"
+          echo "Searching for Xcode installations..."
+          /usr/bin/find /Applications -maxdepth 1 -name "Xcode*" -type d 2>/dev/null || true
+          /usr/bin/find /nix -name "swift" -type f 2>/dev/null | head -5 || true
+          ls -la /Library/Developer/ 2>/dev/null || echo "/Library/Developer/ does not exist"
 
           if ! /usr/bin/xcrun --find swift &>/dev/null; then
             echo "::warning::swift not found via xcrun, searching for Xcode installation..."
-            # Try common Xcode locations
+            FOUND_XCODE=""
+            # Try common Xcode locations (including versioned Xcode installs)
             for xcode_path in \
               /Applications/Xcode.app/Contents/Developer \
+              /Applications/Xcode_*.app/Contents/Developer \
               /Library/Developer/CommandLineTools; do
-              if [ -d "$xcode_path" ]; then
-                echo "Found Xcode at: $xcode_path"
-                sudo /usr/bin/xcode-select --switch "$xcode_path"
-                break
-              fi
+              # Use find for glob patterns
+              for resolved in $xcode_path; do
+                if [ -d "$resolved" ]; then
+                  echo "Found Xcode at: $resolved"
+                  sudo /usr/bin/xcode-select --switch "$resolved"
+                  FOUND_XCODE="$resolved"
+                  break 2
+                fi
+              done
             done
+
+            if [ -z "$FOUND_XCODE" ]; then
+              echo "::error::No Xcode installation found on this runner."
+              echo "Install Xcode or Xcode Command Line Tools on this macOS runner."
+              echo "  sudo xcode-select --install"
+              echo "  # or"
+              echo "  sudo xcode-select --switch /path/to/Xcode.app"
+              exit 1
+            fi
           fi
 
           # Verify swift works after any reconfiguration
