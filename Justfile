@@ -2061,14 +2061,14 @@ build-agent-harbor:
         exit 1; \
     fi
     @echo "🔐 Signing extension bundle..."
-    codesign --force --sign {{ CODESIGN_IDENTITY }} \
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
     @echo "🔐 Signing app bundle..."
-    codesign --force --sign {{ CODESIGN_IDENTITY }} \
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
         --options runtime \
@@ -2103,14 +2103,14 @@ build-agent-harbor-release:
         exit 1; \
     fi
     @echo "🔐 Signing extension bundle..."
-    codesign --force --sign {{ CODESIGN_IDENTITY }} \
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
     @echo "🔐 Signing app bundle..."
-    codesign --force --sign {{ CODESIGN_IDENTITY }} \
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
         --options runtime \
@@ -2208,9 +2208,11 @@ build-dmg app_path="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/Age
         echo "Error: build-dmg requires macOS"; \
         exit 1; \
     fi
-    ./scripts/build-dmg.sh \
-        --app "{{ app_path }}" \
-        $(if [ -n "${CODESIGN_IDENTITY:-}" ]; then echo "--sign $CODESIGN_IDENTITY"; fi)
+    @if [ -n "${CODESIGN_IDENTITY:-}" ]; then \
+        ./scripts/build-dmg.sh --app "{{ app_path }}" --sign "$CODESIGN_IDENTITY"; \
+    else \
+        ./scripts/build-dmg.sh --app "{{ app_path }}"; \
+    fi
 
 # Build macOS DMG from debug app bundle
 build-dmg-debug:
