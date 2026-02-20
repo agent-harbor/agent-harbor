@@ -921,28 +921,38 @@ jobs:
 
       # Create a compressed DMG from the signed .app bundle, then sign the
       # DMG itself so that Gatekeeper can verify it before mounting.
+      # Uses /bin/bash to ensure macOS system tools (hdiutil, codesign) are
+      # available without relying on the nix shell's PATH.
       - name: Create DMG
+        shell: /bin/bash -e {0}
         env:
-          CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
+          CODESIGN_IDENTITY: ${{ steps.import-cert.outputs.SIGNING_SHA1 }}
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}
         run: |
           APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
           VERSION="${GITHUB_REF_NAME#v}"
+          KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
 
-          hdiutil create -volname "AgentHarbor" \
+          /usr/bin/hdiutil create -volname "AgentHarbor" \
               -srcfolder "$APP" \
               -ov -format UDZO \
               "AgentHarbor-${VERSION}.dmg"
 
-          codesign --sign "$CODESIGN_IDENTITY" --timestamp "AgentHarbor-${VERSION}.dmg"
+          # Unlock the keychain for DMG signing (same session issue as app signing)
+          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" /Library/Keychains/System.keychain
+
+          /usr/bin/codesign --sign "$CODESIGN_IDENTITY" --timestamp "AgentHarbor-${VERSION}.dmg"
 
       # Submit the DMG to Apple's notary service and wait for approval.
       # Notarization is skipped in dry-run mode to avoid consuming Apple
       # notarization quota during testing.
       - name: Notarize
         if: ${{ !inputs.dry_run }}
+        shell: /bin/bash -e {0}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          xcrun notarytool submit "AgentHarbor-${VERSION}.dmg" \
+          /usr/bin/xcrun notarytool submit "AgentHarbor-${VERSION}.dmg" \
               --key ~/private_keys/AuthKey.p8 \
               --key-id "${{ secrets.NOTARY_API_KEY_ID }}" \
               --issuer "${{ secrets.NOTARY_API_ISSUER_ID }}" \
@@ -952,9 +962,10 @@ jobs:
       # verify it offline without contacting Apple's servers.
       - name: Staple Notarization Ticket
         if: ${{ !inputs.dry_run }}
+        shell: /bin/bash -e {0}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          xcrun stapler staple "AgentHarbor-${VERSION}.dmg"
+          /usr/bin/xcrun stapler staple "AgentHarbor-${VERSION}.dmg"
 
       # Verify the signed and notarized DMG passes Gatekeeper assessment.
       # This runs comprehensive checks:
@@ -966,6 +977,7 @@ jobs:
       #   - Consistent signing identity across all components
       - name: Verify Signatures
         if: ${{ !inputs.dry_run }}
+        shell: /bin/bash -e {0}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           ./scripts/verify-macos-signing.sh "AgentHarbor-${VERSION}.dmg"
@@ -974,6 +986,7 @@ jobs:
       # This catches signing issues before committing to a full release.
       - name: Verify Signatures (dry-run, skip notarization)
         if: ${{ inputs.dry_run }}
+        shell: /bin/bash -e {0}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           # Skip Gatekeeper and notarization checks for dry-run (not notarized)
