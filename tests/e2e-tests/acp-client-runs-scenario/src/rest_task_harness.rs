@@ -667,12 +667,26 @@ impl RestTaskHarness {
 
         let mut events = Vec::new();
         let timeout_duration = self.timeout;
+        // Grace period to collect remaining events after terminal state.
+        // Events from multiple sources (recorder, ACP session) may arrive out of order,
+        // with ToolResult events arriving after Status(Completed).
+        let grace_period = Duration::from_millis(200);
+        let mut terminal_seen = false;
+        // Maximum events to collect after terminal state to prevent infinite loop
+        let max_post_terminal_events = 50;
+        let mut post_terminal_count = 0;
 
         info!("Collecting events with timeout: {:?}", timeout_duration);
 
-        // Collect events until we hit a terminal state or timeout
+        // Collect events until we hit a terminal state (plus grace period) or timeout
         loop {
-            let event_result = tokio::time::timeout(timeout_duration, rx.recv()).await;
+            // Use shorter timeout after terminal state to drain remaining events quickly
+            let current_timeout = if terminal_seen {
+                grace_period
+            } else {
+                timeout_duration
+            };
+            let event_result = tokio::time::timeout(current_timeout, rx.recv()).await;
 
             match event_result {
                 Ok(Ok(task_event)) => {
@@ -704,11 +718,22 @@ impl RestTaskHarness {
                     if let Some(test_event) = self.convert_session_event(task_event) {
                         events.push(test_event.clone());
 
+                        if terminal_seen {
+                            post_terminal_count += 1;
+                            if post_terminal_count >= max_post_terminal_events {
+                                info!("Reached max post-terminal events, finishing");
+                                break;
+                            }
+                        }
+
                         // Check if this is a terminal status event
                         if let TestEvent::Status { state, .. } = &test_event {
                             if state.is_terminal() {
-                                info!("Received terminal state: {:?}", state);
-                                break;
+                                info!(
+                                    "Received terminal state: {:?}, collecting remaining events",
+                                    state
+                                );
+                                terminal_seen = true;
                             }
                         }
                     }
@@ -722,13 +747,22 @@ impl RestTaskHarness {
                     break;
                 }
                 Err(_) => {
-                    warn!("Timeout waiting for events");
+                    if terminal_seen {
+                        // Grace period expired - all events collected
+                        debug!("Grace period expired after terminal state, finishing");
+                    } else {
+                        warn!("Timeout waiting for events");
+                    }
                     break;
                 }
             }
         }
 
-        info!("Collected {} events", events.len());
+        info!(
+            "Collected {} events (terminal_seen: {})",
+            events.len(),
+            terminal_seen
+        );
 
         Ok(events)
     }
