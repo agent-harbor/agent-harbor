@@ -128,7 +128,8 @@ async fn live_grid_keyboard_scroll() {
     let after_up = harness.capture_pane().expect("capture after Up");
     assert_dashboard_anchors(&after_up, harness.log_path());
 
-    let debug = format!("INITIAL:\n{initial}\n\nAFTER_SCROLL:\n{after_scroll}\n\nAFTER_UP:\n{after_up}\n");
+    let debug =
+        format!("INITIAL:\n{initial}\n\nAFTER_SCROLL:\n{after_scroll}\n\nAFTER_UP:\n{after_up}\n");
     let _ = std::fs::write(harness.log_path(), debug);
 
     harness.teardown().expect("teardown");

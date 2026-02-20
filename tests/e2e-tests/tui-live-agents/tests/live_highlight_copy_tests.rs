@@ -23,9 +23,7 @@ fn read_copied_buffer_with_fallback(harness: &LiveDashboardHarness) -> String {
             harness
                 .copy_entire_scrollback_to_buffer()
                 .expect("copy entire scrollback fallback");
-            harness
-                .show_buffer()
-                .expect("read tmux buffer after scrollback fallback")
+            harness.show_buffer().expect("read tmux buffer after scrollback fallback")
         }
     }
 }
@@ -167,14 +165,10 @@ async fn live_copy_mode_exit_on_complete() {
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     // Dashboard should be responsive again — paste sentinel and confirm it is accepted.
-    harness
-        .paste_text(COPY_EXIT_SENTINEL)
-        .expect("paste copy-exit sentinel");
+    harness.paste_text(COPY_EXIT_SENTINEL).expect("paste copy-exit sentinel");
     tokio::time::sleep(KEY_SETTLE_DELAY).await;
 
-    let history = harness
-        .capture_pane_history(-2_000)
-        .expect("capture history after copy exit");
+    let history = harness.capture_pane_history(-2_000).expect("capture history after copy exit");
     assert!(
         history.contains(COPY_EXIT_SENTINEL),
         "dashboard did not accept input after copy-mode exit (log: {})",
