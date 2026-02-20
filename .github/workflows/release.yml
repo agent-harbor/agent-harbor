@@ -921,41 +921,40 @@ jobs:
 
       # Create a compressed DMG from the signed .app bundle, then sign the
       # DMG itself so that Gatekeeper can verify it before mounting.
-      # Uses /bin/bash to ensure macOS system tools (hdiutil, codesign) are
-      # available without relying on the nix shell's PATH.
+      # DMG creation uses system hdiutil. Signing runs inside nix develop
+      # to match the environment where app signing succeeds — codesign
+      # requires the nix shell context for reliable keychain access on
+      # self-hosted nix-darwin CI runners.
       - name: Create DMG
-        shell: /bin/bash -e {0}
         env:
           CODESIGN_IDENTITY: ${{ steps.import-cert.outputs.SIGNING_SHA1 }}
-          KEYCHAIN_PASSWORD: ${{ github.run_id }}
+          CODESIGN_KEYCHAIN: ${{ runner.temp }}/build.keychain
+          CODESIGN_KEYCHAIN_PASSWORD: ${{ github.run_id }}
         run: |
           APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
           VERSION="${GITHUB_REF_NAME#v}"
-          KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
+          export DMG_NAME="AgentHarbor-${VERSION}.dmg"
 
           /usr/bin/hdiutil create -volname "AgentHarbor" \
               -srcfolder "$APP" \
               -ov -format UDZO \
-              "AgentHarbor-${VERSION}.dmg"
+              "$DMG_NAME"
 
-          # Unlock the build keychain and sign the DMG.
-          # We pass --keychain explicitly to codesign so it searches the build
-          # keychain directly, rather than relying on the user search list which
-          # does not always persist correctly across GitHub Actions steps on
-          # self-hosted nix-darwin runners.
-          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          /usr/bin/security set-key-partition-list \
-              -S apple-tool:,apple:,codesign: \
-              -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          # Sign the DMG inside nix develop using the same keychain unlock +
+          # search list + codesign pattern that works for app signing in the
+          # Justfile. Single-quoted heredoc prevents premature expansion;
+          # all variables are resolved by the inner bash from the environment.
+          nix develop --accept-flake-config -c bash -e -c '
+            /usr/bin/security unlock-keychain -p "$CODESIGN_KEYCHAIN_PASSWORD" "$CODESIGN_KEYCHAIN"
+            /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
+                -s -k "$CODESIGN_KEYCHAIN_PASSWORD" "$CODESIGN_KEYCHAIN"
+            /usr/bin/security list-keychains -d user -s "$CODESIGN_KEYCHAIN" /Library/Keychains/System.keychain
 
-          echo "Signing DMG with identity: $CODESIGN_IDENTITY"
-          echo "Using keychain: $KEYCHAIN_PATH"
-          /usr/bin/security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+            echo "Signing DMG with identity: $CODESIGN_IDENTITY"
+            /usr/bin/security find-identity -v -p codesigning "$CODESIGN_KEYCHAIN"
 
-          /usr/bin/codesign --sign "$CODESIGN_IDENTITY" \
-              --keychain "$KEYCHAIN_PATH" \
-              --timestamp \
-              "AgentHarbor-${VERSION}.dmg"
+            codesign --sign "$CODESIGN_IDENTITY" --timestamp "$DMG_NAME"
+          '
 
       # Submit the DMG to Apple's notary service and wait for approval.
       # Notarization is skipped in dry-run mode to avoid consuming Apple
