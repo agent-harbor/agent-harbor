@@ -208,8 +208,21 @@ fn normalize_screen_content(content: &str) -> String {
         .replace_all(&normalized, "[CURSOR_POS]")
         .to_string();
 
-    // Normalize other potential non-deterministic content
-    // Add more normalization rules as needed
+    // Normalize git branch indicator with optional diff stats.
+    // The status bar shows "○ <branch-name>" optionally followed by diff stats
+    // like "+12 -0". The branch name and stats change every commit, so we
+    // replace the whole segment to keep snapshots stable.
+    // Pattern: ○ followed by one or more non-│ characters, up to │ or end of line.
+    normalized = regex::Regex::new(r"○ [^│\n]+")
+        .unwrap()
+        .replace_all(&normalized, "○ [BRANCH]")
+        .to_string();
+
+    // Normalize variable-width horizontal box borders (3+ consecutive ─).
+    // The border width changes as the branch/diff-stats content changes length,
+    // which causes spurious snapshot diffs. Collapsing runs to a fixed token
+    // makes the border-line rows deterministic.
+    normalized = regex::Regex::new(r"─{3,}").unwrap().replace_all(&normalized, "───").to_string();
 
     normalized
 }
