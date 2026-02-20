@@ -496,7 +496,11 @@ async fn setup_session_socket(
 /// This is a thin wrapper that converts CLI arguments to the PassthroughRecorder
 /// configuration and runs the recorder. This demonstrates the intended use pattern
 /// where the CLI is minimal and most logic lives in the reusable API.
-async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
+///
+/// This function is public to allow direct invocation from main.rs for headless
+/// passthrough mode, bypassing expensive TuiDependencies initialization that isn't
+/// needed in this code path.
+pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     info!(
         "Using PassthroughRecorder API for headless passthrough recording, task_manager_socket={:?}, session_id={:?}",
         args.task_manager_socket, args.session_id
