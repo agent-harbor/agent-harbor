@@ -838,6 +838,7 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
+ "shellexpand",
  "tempfile",
  "tokio",
  "toml 0.8.23",
