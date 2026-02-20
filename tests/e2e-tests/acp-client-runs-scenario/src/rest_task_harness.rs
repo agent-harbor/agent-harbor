@@ -42,7 +42,6 @@
 //!                                                                   → TestEvent conversion
 //! ```
 
-use crate::port_allocator::allocate_port;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
 use ah_config_types::sandbox::SandboxConfig;
@@ -428,12 +427,7 @@ impl RestTaskHarness {
 
         info!("Starting REST server for testing");
 
-        // Allocate a real port so we know the address before the server starts
-        // (Server::addr() only returns the config address, not the actual bound address)
-        let port = allocate_port().await.context("Failed to allocate port for REST server")?;
-        let bind_addr: SocketAddr = format!("127.0.0.1:{}", port).parse()?;
-
-        // Create server config with allocated port and UNIQUE database file.
+        // Create server config with port 0 for dynamic allocation and UNIQUE database file.
         // CRITICAL: We use a unique temp file database to ensure each test cell
         // has an ISOLATED database. The default ":memory:" uses cache=shared
         // which causes all in-memory DBs in the process to share the same
@@ -446,7 +440,7 @@ impl RestTaskHarness {
             uuid::Uuid::new_v4().as_simple()
         ));
         let config = ServerConfig {
-            bind_addr,
+            bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
             enable_cors: true, // Enable CORS for testing
             database_path: unique_db_path.to_string_lossy().to_string(),
             ..Default::default()
@@ -465,16 +459,20 @@ impl RestTaskHarness {
             .await
             .context("Failed to create server dependencies")?;
 
-        // Create and start the server
+        // Create the server
         let server = Server::with_state(config, deps.into_state())
             .await
             .context("Failed to create server")?;
 
-        info!("REST server starting on {}", bind_addr);
+        // Bind to get the actual address (eliminates race condition with port 0)
+        let bound_server = server.bind().await.context("Failed to bind server")?;
+        let bind_addr = bound_server.local_addr();
+
+        info!("REST server bound to {}", bind_addr);
 
         // Spawn server in background
         let _server_handle = tokio::spawn(async move {
-            if let Err(e) = server.run().await {
+            if let Err(e) = bound_server.serve().await {
                 warn!("REST server error: {}", e);
             }
         });
@@ -482,8 +480,8 @@ impl RestTaskHarness {
         // Store server address
         self.server_addr = Some(bind_addr);
 
-        // Give server a moment to fully start
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Give server a moment to fully start accepting connections
+        tokio::time::sleep(Duration::from_millis(100)).await;
 
         Ok(())
     }
