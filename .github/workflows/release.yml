@@ -909,29 +909,17 @@ jobs:
             --issuer "$NOTARY_ISSUER_ID"
           )
 
-          # Submit and wait up to 20 minutes for Apple to process
-          if /usr/bin/xcrun notarytool submit "$DMG" \
+          # Submit and wait up to 20 minutes for Apple to process.
+          # Note: Apple's notarization service can experience multi-day outages
+          # where all submissions stay "In Progress" indefinitely. The --timeout
+          # flag prevents CI from hanging in such cases.
+          /usr/bin/xcrun notarytool submit "$DMG" \
               "${NOTARY_ARGS[@]}" \
-              --wait --timeout 20m; then
-            echo "✅ Notarization succeeded"
-          else
-            EXIT_CODE=$?
-            echo "⚠️  notarytool exited with code $EXIT_CODE"
+              --wait --timeout 20m
 
-            # Fetch submission history and log for diagnostics
-            echo "--- Recent notarization submissions ---"
-            /usr/bin/xcrun notarytool history "${NOTARY_ARGS[@]}" 2>&1 | head -30 || true
-
-            # Try to get the log for the most recent submission
-            SUBMISSION_ID=$(/usr/bin/xcrun notarytool history "${NOTARY_ARGS[@]}" 2>&1 \
-              | grep -m1 'id:' | awk '{print $NF}') || true
-            if [ -n "$SUBMISSION_ID" ]; then
-              echo "--- Notarization log for $SUBMISSION_ID ---"
-              /usr/bin/xcrun notarytool log "$SUBMISSION_ID" "${NOTARY_ARGS[@]}" 2>&1 || true
-            fi
-
-            exit $EXIT_CODE
-          fi
+          # Show recent submission history for diagnostics
+          echo "--- Recent notarization submissions ---"
+          /usr/bin/xcrun notarytool history "${NOTARY_ARGS[@]}" 2>&1 | head -30 || true
 
       # Staple the notarization ticket into the DMG so that Gatekeeper can
       # verify it offline without contacting Apple's servers.
