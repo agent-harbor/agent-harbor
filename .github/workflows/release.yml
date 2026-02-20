@@ -686,6 +686,7 @@ jobs:
       # Note: Uses /bin/bash explicitly to ensure access to macOS system tools
       # like 'security' which aren't available inside the Nix shell.
       - name: Import Code Signing Certificate
+        id: import-cert
         shell: /bin/bash -e {0}
         env:
           CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
@@ -761,9 +762,20 @@ jobs:
               /Library/Keychains/System.keychain \
               $(/usr/bin/security list-keychains -d user | tr -d '"')
 
-          # Verify the imported identity is valid and visible to codesign.
-          echo "Verifying signing identities in build keychain..."
-          /usr/bin/security find-identity -v "$KEYCHAIN_PATH"
+          # Extract the SHA-1 fingerprint of the imported signing identity.
+          # Using the SHA-1 hash with codesign (instead of the identity name)
+          # avoids certificate chain validation issues on CI runners where
+          # the System Roots keychain may not be in the search list.
+          SIGNING_SHA1=$(/usr/bin/security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+              | head -1 | awk '{print $2}')
+          if [ -z "$SIGNING_SHA1" ]; then
+            echo "::error::No valid codesigning identity found in build keychain"
+            /usr/bin/security find-identity "$KEYCHAIN_PATH"
+            exit 1
+          fi
+          echo "Found signing identity: $SIGNING_SHA1"
+          echo "SIGNING_SHA1=$SIGNING_SHA1" >> "$GITHUB_OUTPUT"
+
           echo "Keychain search list:"
           /usr/bin/security list-keychains -d user
 
@@ -861,7 +873,12 @@ jobs:
       - name: Build AgentHarbor (Release)
         shell: /bin/bash -e {0}
         env:
-          CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
+          # Use the SHA-1 hash extracted during certificate import instead of
+          # the identity name. SHA-1 hashes are matched directly against the
+          # keychain without requiring full certificate chain validation,
+          # which avoids issues on CI runners where the System Roots keychain
+          # is not in the search list.
+          CODESIGN_IDENTITY: ${{ steps.import-cert.outputs.SIGNING_SHA1 }}
           PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
           KEYCHAIN_PASSWORD: ${{ github.run_id }}
@@ -879,12 +896,7 @@ jobs:
                 \"$KEYCHAIN_PATH\" \
                 /Library/Keychains/System.keychain
 
-            echo '=== Signing environment inside nix develop ==='
-            echo \"HOME=\$HOME\"
-            /usr/bin/security find-identity -v \"$KEYCHAIN_PATH\"
-            /usr/bin/security find-identity -v
-            /usr/bin/security list-keychains -d user
-
+            echo 'CODESIGN_IDENTITY='\$CODESIGN_IDENTITY
             just build-agent-harbor-release
           "
 
