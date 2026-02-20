@@ -678,6 +678,14 @@ pub struct Session {
     /// container/VM support, and resource limits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxConfig>,
+    /// LLM provider configuration for agent execution.
+    ///
+    /// When set, the executor uses this to configure agent environment variables:
+    /// - OpenCode/Codex: `OPENAI_BASE_URL`, `OPENAI_API_KEY`/`CODEX_API_KEY`
+    /// - Claude Code: `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`
+    /// - Goose: `OPENAI_HOST`, `OPENAI_API_KEY`
+    #[serde(rename = "llmProvider", skip_serializing_if = "Option::is_none")]
+    pub llm_provider: Option<LlmProviderConfig>,
     pub status: SessionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,

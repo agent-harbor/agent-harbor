@@ -50,7 +50,8 @@ use ah_core::rest_task_manager::GenericRestTaskManager;
 use ah_core::task_manager::TaskManager;
 use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    CreateTaskRequest, LlmProviderConfig, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
+    RuntimeType,
 };
 use ah_rest_client::{RestClient, auth::AuthConfig};
 use ah_rest_server::{Server, config::ServerConfig, dependencies::DefaultServerDependencies};
@@ -244,6 +245,12 @@ pub struct RestTaskHarness {
     /// When set, mock-agent logs are written to `{log_dir}/mock-agent.log`.
     log_dir: Option<PathBuf>,
 
+    /// LLM provider configuration for agent execution.
+    ///
+    /// When set, the server configures the agent with the appropriate environment
+    /// variables for the specified LLM provider (base URL, API key, etc.).
+    llm_provider: Option<LlmProviderConfig>,
+
     /// REST server instance (spawned when needed)
     server: Option<Server>,
 
@@ -315,6 +322,7 @@ impl RestTaskHarness {
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
+            llm_provider: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -350,6 +358,7 @@ impl RestTaskHarness {
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
+            llm_provider: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -567,7 +576,7 @@ impl RestTaskHarness {
             working_copy_mode: self.working_copy_mode.clone(),
             sandbox: self.sandbox_config.clone(),
             agents: vec![agent_choice],
-            llm_provider: None,
+            llm_provider: self.llm_provider.clone(),
             statistics: None,
             delivery: None,
             output: OutputConfig::default(),
@@ -1053,6 +1062,12 @@ pub struct RestTaskHarnessBuilder {
     /// - `mock-agent.log` - Mock agent logs (--log-level debug --log-file)
     /// - `rest-server.log` - REST server logs (captured stderr)
     log_dir: Option<PathBuf>,
+
+    /// LLM provider configuration for agent execution.
+    ///
+    /// When set, the server configures the agent with the appropriate environment
+    /// variables for the specified LLM provider (base URL, API key, etc.).
+    llm_provider: Option<LlmProviderConfig>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -1069,6 +1084,7 @@ impl RestTaskHarnessBuilder {
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
+            llm_provider: None,
         }
     }
 
@@ -1101,6 +1117,7 @@ impl RestTaskHarnessBuilder {
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
+            llm_provider: None,
         }
     }
 
@@ -1115,6 +1132,7 @@ impl RestTaskHarnessBuilder {
             sandbox_config: None,
             commit_hash: None,
             log_dir: None,
+            llm_provider: None,
         }
     }
 
@@ -1227,6 +1245,31 @@ impl RestTaskHarnessBuilder {
         self
     }
 
+    /// Set LLM provider configuration for agent execution.
+    ///
+    /// When set, the REST server configures the agent with appropriate environment
+    /// variables for the specified LLM provider (base URL, API key, etc.).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let llm_config = LlmProviderConfig {
+    ///     api_style: Some("openai".to_string()),
+    ///     base_url: "http://localhost:8000".to_string(),
+    ///     api_key: "test-key".to_string(),
+    ///     model: Some("gpt-4".to_string()),
+    /// };
+    ///
+    /// let harness = RestTaskHarnessBuilder::new_real_agent("opencode-local acp")
+    ///     .llm_provider(llm_config)
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn llm_provider(mut self, config: LlmProviderConfig) -> Self {
+        self.llm_provider = Some(config);
+        self
+    }
+
     /// Set a network-isolated sandbox profile.
     ///
     /// Convenience method that creates a sandbox configuration with network
@@ -1303,6 +1346,7 @@ impl RestTaskHarnessBuilder {
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
+                    llm_provider: self.llm_provider,
                     server: None,
                     server_addr: None,
                     rest_client: None,
@@ -1334,6 +1378,7 @@ impl RestTaskHarnessBuilder {
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
+                    llm_provider: self.llm_provider,
                     server: None,
                     server_addr: None,
                     rest_client: None,

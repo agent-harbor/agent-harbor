@@ -21,8 +21,9 @@ use ah_core::{
     task_manager_ipc::{BoxedIpcStream, IpcListener},
     task_manager_wire::{TaskManagerMessage, socket_dir},
 };
+use ah_domain_types::AgentSoftware;
 use ah_local_db::Database;
-use ah_rest_api_contract::{Session, SessionEvent, SessionStatus};
+use ah_rest_api_contract::{LlmProviderConfig, Session, SessionEvent, SessionStatus};
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -138,6 +139,112 @@ fn parse_working_copy_mode(mode_str: &str) -> WorkingCopyMode {
             );
             WorkingCopyMode::Auto
         }
+    }
+}
+
+/// Configure agent-specific environment variables based on LLM provider configuration.
+///
+/// Different agents require different environment variables for LLM backend configuration:
+///
+/// | Agent       | Environment Variables                                          |
+/// |-------------|----------------------------------------------------------------|
+/// | OpenCode    | `OPENAI_BASE_URL` (with `/v1` suffix), `OPENAI_API_KEY`        |
+/// | Codex       | `OPENAI_BASE_URL` (with `/v1` suffix), `CODEX_API_KEY`         |
+/// | Claude Code | `ANTHROPIC_BASE_URL` (without `/v1` suffix), `ANTHROPIC_API_KEY` |
+/// | Goose       | `OPENAI_HOST` (host only, no path), `OPENAI_API_KEY`           |
+///
+/// # Arguments
+/// * `agent_software` - The agent software type being configured
+/// * `llm_provider` - The LLM provider configuration from the session
+/// * `env_vars` - The environment variables vector to append to
+fn configure_llm_provider_env_vars(
+    agent_software: &AgentSoftware,
+    llm_provider: &LlmProviderConfig,
+    env_vars: &mut Vec<(String, String)>,
+) {
+    let base_url = llm_provider.base_url.as_str();
+
+    match agent_software {
+        AgentSoftware::Opencode => {
+            // OpenCode uses OPENAI_BASE_URL (with /v1 suffix) and OPENAI_API_KEY
+            let url = ensure_v1_suffix(base_url);
+            env_vars.push(("OPENAI_BASE_URL".to_string(), url));
+            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            debug!("Configured OpenCode with OPENAI_BASE_URL and OPENAI_API_KEY");
+        }
+        AgentSoftware::Codex => {
+            // Codex uses OPENAI_BASE_URL (with /v1 suffix) and CODEX_API_KEY
+            let url = ensure_v1_suffix(base_url);
+            env_vars.push(("OPENAI_BASE_URL".to_string(), url));
+            env_vars.push(("CODEX_API_KEY".to_string(), llm_provider.api_key.clone()));
+            debug!("Configured Codex with OPENAI_BASE_URL and CODEX_API_KEY");
+        }
+        AgentSoftware::Claude => {
+            // Claude Code uses ANTHROPIC_BASE_URL (without /v1 suffix) and ANTHROPIC_API_KEY
+            let url = strip_v1_suffix(base_url);
+            env_vars.push(("ANTHROPIC_BASE_URL".to_string(), url));
+            env_vars.push((
+                "ANTHROPIC_API_KEY".to_string(),
+                llm_provider.api_key.clone(),
+            ));
+            debug!("Configured Claude Code with ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY");
+        }
+        AgentSoftware::Goose => {
+            // Goose uses OPENAI_HOST (host-only URL) and OPENAI_API_KEY
+            let url = extract_host_url(base_url);
+            env_vars.push(("OPENAI_HOST".to_string(), url));
+            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            // Also set Goose-specific provider and model env vars
+            env_vars.push(("GOOSE_PROVIDER".to_string(), "openai".to_string()));
+            if let Some(ref model) = llm_provider.model {
+                env_vars.push(("GOOSE_MODEL".to_string(), model.clone()));
+            }
+            debug!("Configured Goose with OPENAI_HOST and OPENAI_API_KEY");
+        }
+        _ => {
+            // For other agents, fall back to generic OpenAI-style env vars
+            let url = ensure_v1_suffix(base_url);
+            env_vars.push(("OPENAI_BASE_URL".to_string(), url));
+            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            debug!(agent = ?agent_software, "Configured agent with generic OpenAI env vars");
+        }
+    }
+}
+
+/// Ensure URL ends with /v1 suffix for OpenAI-compatible APIs.
+fn ensure_v1_suffix(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    if url.ends_with("/v1") {
+        url.to_string()
+    } else {
+        format!("{}/v1", url)
+    }
+}
+
+/// Strip /v1 suffix from URL for Anthropic-style APIs.
+fn strip_v1_suffix(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    if let Some(stripped) = url.strip_suffix("/v1") {
+        stripped.to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+/// Extract host-only URL (scheme + host + port) for Goose.
+fn extract_host_url(url: &str) -> String {
+    // Parse the URL to extract scheme, host, and port
+    if let Ok(parsed) = url::Url::parse(url) {
+        let port_str = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
+        format!(
+            "{}://{}{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or("localhost"),
+            port_str
+        )
+    } else {
+        // Fallback: return as-is if parsing fails
+        url.to_string()
     }
 }
 
@@ -779,6 +886,21 @@ impl TaskExecutor {
                     );
                 }
             }
+        }
+
+        // Configure LLM provider environment variables if specified in the session.
+        // This allows agents to connect to the LLM backend configured via REST API.
+        if let Some(ref llm_provider) = internal_session.session.llm_provider {
+            configure_llm_provider_env_vars(
+                &internal_session.session.agent.agent.software,
+                llm_provider,
+                &mut env_vars,
+            );
+            info!(
+                session_id = %session_id,
+                base_url = %llm_provider.base_url,
+                "Configured LLM provider environment variables for agent"
+            );
         }
 
         // Determine the agent type to use for spawning.

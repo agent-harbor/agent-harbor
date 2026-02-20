@@ -174,6 +174,7 @@ impl SessionStore for InMemorySessionStore {
                         commit: request.repo.commit.clone(),
                     },
                     sandbox: request.sandbox.clone(),
+                    llm_provider: request.llm_provider.clone(),
                     status: SessionStatus::Queued,
                     started_at: None,
                     ended_at: None,
@@ -579,6 +580,8 @@ impl DatabaseSessionStore {
                         commit: None,
                     }),
                 sandbox: sandbox_config,
+                // TODO: Persist and retrieve llm_provider from database
+                llm_provider: None,
                 status: Self::string_to_session_status(&record.status),
                 started_at: Some(
                     DateTime::parse_from_rfc3339(&record.started_at)
@@ -660,6 +663,7 @@ impl SessionStore for DatabaseSessionStore {
                             commit: request.repo.commit.clone(),
                         },
                         sandbox: request.sandbox.clone(),
+                        llm_provider: request.llm_provider.clone(),
                         status: SessionStatus::Queued,
                         started_at: None,
                         ended_at: None,

@@ -99,6 +99,7 @@ impl SessionStore for MockControlSessionStore {
                         commit: request.repo.commit.clone(),
                     },
                     sandbox: request.sandbox.clone(),
+                    llm_provider: request.llm_provider.clone(),
                     status: ah_rest_api_contract::SessionStatus::Queued,
                     started_at: None,
                     ended_at: None,

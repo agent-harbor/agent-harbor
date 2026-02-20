@@ -205,6 +205,20 @@ Notes:
   - OpenCode, Codex, Goose: Native OpenAI format → proxy enabled if `apiStyle: "anthropic"`
   - Claude Code: Native Anthropic format → proxy enabled if `apiStyle: "openai"`
 
+  **Agent Environment Configuration:** When `llmProvider` is specified, the server automatically configures each agent type with the appropriate environment variables:
+
+  | Agent           | Environment Variables                                            |
+  | --------------- | ---------------------------------------------------------------- |
+  | **OpenCode**    | `OPENAI_BASE_URL` (with `/v1` suffix), `OPENAI_API_KEY`          |
+  | **Codex**       | `OPENAI_BASE_URL` (with `/v1` suffix), `CODEX_API_KEY`           |
+  | **Claude Code** | `ANTHROPIC_BASE_URL` (without `/v1` suffix), `ANTHROPIC_API_KEY` |
+  | **Goose**       | `OPENAI_HOST` (without `/v1` suffix), `OPENAI_API_KEY`           |
+
+  The server normalizes the `baseUrl` appropriately for each agent:
+  - For OpenAI-native agents (OpenCode, Codex): Ensures URL ends with `/v1`
+  - For Anthropic-native agents (Claude Code): Uses URL without version suffix
+  - For Goose: Uses host-only URL format as required by Goose's configuration
+
 - `statistics` (optional): Configures token counting and request logging. When enabled, requires the LLM API Proxy:
 
   ```json

@@ -539,6 +539,7 @@ mod tests {
                 commit: None,
             },
             sandbox: None,
+            llm_provider: None,
             status: ah_rest_api_contract::SessionStatus::Queued,
             started_at: None,
             ended_at: None,
