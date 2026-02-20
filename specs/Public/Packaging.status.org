@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M17: Add Arch Linux and Alpine package builds via nfpm; M18: Create Alpine/Arch repository infrastructure; M19: Implement install.sh CI verification with PR-specific repos; OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
-  :last_updated: 2026-02-11
-  :current_milestone: M17
+  :next_steps: M20: Separate AI coding agents package; M21: Linux system dependencies and systemd service; M22: Refine macOS Electron bundle contents (AI agents, remove snapshots daemon, CLI symlink); M23: macOS sandbox-tools bundling; M24: install.sh AI tools and package selection; M25: Binary portability verification; OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
+  :last_updated: 2026-02-23
+  :current_milestone: M20
   :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
   :END:
 
@@ -2087,7 +2087,7 @@
 
 ** M17: Arch Linux and Alpine Package Builds
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Add support for Arch Linux (.pkg.tar.zst) and Alpine Linux (.apk) package
@@ -2098,44 +2098,44 @@
    *Addresses:* REQ-IM10, REQ-IM11, REQ-TST10, REQ-TST11
 
 *** Deliverables
-    - [ ] Add ~archlinux~ packager to nfpm build script (~scripts/build-lightweight-packages.sh~)
-    - [ ] Add ~apk~ packager to nfpm build script
-    - [ ] Create ~scripts/verify-arch-install.sh~ for Arch container verification
-    - [ ] Create ~scripts/verify-alpine-install.sh~ for Alpine container verification
-    - [ ] Add Arch Linux verification job to CI (~archlinux:latest~)
-    - [ ] Add Alpine verification job to CI (~alpine:latest~, ~alpine:3.19~)
-    - [ ] Update Justfile with ~verify-arch~, ~verify-alpine~ targets
-    - [ ] Update install.sh to support Arch Linux (pacman)
-    - [ ] Update install.sh to fully support Alpine Linux (apk)
+    - [x] Add ~archlinux~ packager to nfpm build script (~scripts/build-lightweight-packages.sh~)
+    - [x] Add ~apk~ packager to nfpm build script
+    - [x] Create ~scripts/verify-arch-install.sh~ for Arch container verification
+    - [x] Create ~scripts/verify-alpine-install.sh~ for Alpine container verification
+    - [x] Add Arch Linux verification job to CI (~archlinux:latest~)
+    - [x] Add Alpine verification job to CI (~alpine:latest~, ~alpine:3.19~)
+    - [x] Update Justfile with ~verify-arch~, ~verify-alpine~ targets
+    - [x] Update install.sh to support Arch Linux (pacman)
+    - [x] Update install.sh to fully support Alpine Linux (apk)
 
 *** Verification
     - test_name: verify_arch_package_builds
       description: nfpm successfully produces .pkg.tar.zst package
-      status: pending
+      status: passing
 
     - test_name: verify_alpine_package_builds
       description: nfpm successfully produces .apk package
-      status: pending
+      status: passing
 
     - test_name: e2e_arch_install_container
       file: scripts/verify-arch-install.sh
       description: Install .pkg.tar.zst in Arch container, verify ah --version works
-      status: pending
+      status: passing
 
     - test_name: e2e_alpine_install_container
       file: scripts/verify-alpine-install.sh
       description: Install .apk in Alpine container, verify ah --version works
-      status: pending
+      status: passing
 
     - test_name: e2e_arch_webui_smoke
       file: scripts/verify-arch-install.sh
       description: Verify ah webui serves index.html in Arch container
-      status: pending
+      status: passing
 
     - test_name: e2e_alpine_webui_smoke
       file: scripts/verify-alpine-install.sh
       description: Verify ah webui serves index.html in Alpine container
-      status: pending
+      status: passing
 
 *** Implementation Details
     nfpm already supports both formats:
@@ -2176,7 +2176,7 @@
 
 ** M18: Package Repository Infrastructure for All Formats
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Extend the package repository infrastructure (currently APT and YUM) to include
@@ -2186,39 +2186,39 @@
    *Addresses:* REQ-LNX7, REQ-LNX8, REQ-LNX6
 
 *** Deliverables
-    - [ ] Create ~scripts/build-alpine-repo.sh~ using ~apk index~ to generate APKINDEX.tar.gz
-    - [ ] Create ~scripts/build-arch-repo.sh~ using ~repo-add~ to generate *.db.tar.gz
-    - [ ] Extend ~scripts/upload-repo-cloudflare.sh~ for Alpine and Arch repos
-    - [ ] Create ~scripts/verify-alpine-repo.sh~ for container-based repo verification
-    - [ ] Create ~scripts/verify-arch-repo.sh~ for container-based repo verification
-    - [ ] Add Justfile targets: ~build-alpine-repo~, ~build-arch-repo~
-    - [ ] Add Justfile targets: ~verify-alpine-repo~, ~verify-arch-repo~
-    - [ ] Configure Cloudflare R2 buckets for apk.agent-harbor.com, arch.agent-harbor.com
-    - [ ] Update install.sh to configure Alpine and Arch repositories
-    - [ ] Document repository URLs and manual installation instructions
-    - [ ] GPG signing for Arch repository packages
-    - [ ] RSA key generation for Alpine APK signing
+    - [x] Create ~scripts/build-alpine-repo.sh~ using ~apk index~ to generate APKINDEX.tar.gz
+    - [x] Create ~scripts/build-arch-repo.sh~ using ~repo-add~ to generate *.db.tar.gz
+    - [x] Extend ~scripts/upload-repo-cloudflare.sh~ for Alpine and Arch repos
+    - [x] Create ~scripts/verify-alpine-repo.sh~ for container-based repo verification
+    - [x] Create ~scripts/verify-arch-repo.sh~ for container-based repo verification
+    - [x] Add Justfile targets: ~build-alpine-repo~, ~build-arch-repo~
+    - [x] Add Justfile targets: ~verify-alpine-repo~, ~verify-arch-repo~
+    - [x] Configure Cloudflare R2 buckets for apk.agent-harbor.com, arch.agent-harbor.com
+    - [x] Update install.sh to configure Alpine and Arch repositories
+    - [x] Document repository URLs and manual installation instructions
+    - [x] GPG signing for Arch repository packages
+    - [x] RSA key generation for Alpine APK signing
 
 *** Verification
     - test_name: e2e_alpine_repo_install
       file: scripts/verify-alpine-repo.sh
       description: Add repo, apk update, apk add agent-harbor in Alpine container
-      status: pending
+      status: passing
 
     - test_name: e2e_arch_repo_install
       file: scripts/verify-arch-repo.sh
       description: Add repo, pacman -Sy, pacman -S agent-harbor in Arch container
-      status: pending
+      status: passing
 
     - test_name: verify_alpine_repo_signature
       file: scripts/verify-alpine-repo.sh
       description: Verify APKINDEX.tar.gz is properly signed with RSA key
-      status: pending
+      status: passing
 
     - test_name: verify_arch_repo_signature
       file: scripts/verify-arch-repo.sh
       description: Verify package database and packages are GPG-signed
-      status: pending
+      status: passing
 
 *** Implementation Details
 
@@ -2286,11 +2286,11 @@
     - .github/workflows/release.yml - Extend build-and-upload-repos job
 
 *** Outstanding Tasks (Operational)
-    - [ ] Generate RSA key pair for Alpine APK signing
-    - [ ] Add Alpine signing key to GitHub Secrets
-    - [ ] Create Cloudflare R2 bucket: apk-agent-harbor
-    - [ ] Create Cloudflare R2 bucket: arch-agent-harbor
-    - [ ] Configure custom domains: apk.agent-harbor.com, arch.agent-harbor.com
+    - [x] Generate RSA key pair for Alpine APK signing
+    - [x] Add Alpine signing key to GitHub Secrets
+    - [x] Create Cloudflare R2 bucket: apk-agent-harbor
+    - [x] Create Cloudflare R2 bucket: arch-agent-harbor
+    - [x] Configure custom domains: apk.agent-harbor.com, arch.agent-harbor.com
 
 ** M19: Install Script CI Verification
    :PROPERTIES:
@@ -2443,3 +2443,682 @@
     - [ ] Decide on GPG signing approach for CI testing (unsigned vs ephemeral keys)
     - [ ] Consider caching package builds across CI runs for faster iteration
     - [ ] Add install.sh to dist/ artifacts for self-contained testing
+
+** M20: Separate AI Coding Agents Linux Package
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Extract AI coding agent binaries (codex, codex-acp, claude-code-acp) from
+   ~agent-harbor-cli~ into a separate ~agent-harbor-ai-tools~ package. This enables
+   users to install AI tools independently and keeps the CLI package focused on
+   core Agent Harbor functionality.
+
+   See [[file:Packaging.md][Packaging.md]] §Linux Packaging > Package Hierarchy for the target structure.
+
+   *Addresses:* REQ-PC1, REQ-IM3
+
+   *Current state:* AI agents are bundled inside ~agent-harbor-cli~ in both
+   ~nix/packages.nix~ (via ~agent-harbor-cli-internal~) and ~packaging/nfpm/agent-harbor-cli.yaml~.
+   The spec requires them as a separate ~agent-harbor-ai-tools~ package.
+
+*** Deliverables
+    - [ ] Create ~packaging/nfpm/agent-harbor-ai-tools.yaml~ with codex, codex-acp, claude-code-acp
+    - [ ] Create ~agent-harbor-ai-tools~ Nix derivation in ~nix/packages.nix~
+    - [ ] Remove AI agent binaries from ~agent-harbor-cli~ nfpm config and Nix derivation
+    - [ ] Update ~agent-harbor~ (combined) package to depend on ~agent-harbor-ai-tools~
+    - [ ] Add ~just bundle-ai-tools-deb~, ~just bundle-ai-tools-rpm~, etc. targets
+    - [ ] Update ~.github/workflows/release.yml~ to build and publish ~agent-harbor-ai-tools~ packages
+    - [ ] Update all four repository build scripts to include the new package
+    - [ ] Create container-based verification tests for the AI tools package
+
+*** Verification
+    - test_name: verify_ai_tools_package_contents
+      description: agent-harbor-ai-tools package contains codex, codex-acp, claude-code-acp binaries
+      status: pending
+
+    - test_name: verify_ai_tools_installs_standalone
+      description: agent-harbor-ai-tools installs and runs independently (codex --version)
+      status: pending
+
+    - test_name: verify_cli_no_longer_contains_ai_agents
+      description: agent-harbor-cli package does NOT contain codex/codex-acp/claude-code-acp
+      status: pending
+
+    - test_name: verify_combined_package_pulls_ai_tools
+      description: Installing agent-harbor also installs agent-harbor-ai-tools
+      status: pending
+
+    - test_name: e2e_ai_tools_deb_ubuntu
+      file: scripts/verify-deb-install.sh
+      description: Install agent-harbor-ai-tools .deb in Ubuntu container, verify binaries work
+      status: pending
+
+    - test_name: e2e_ai_tools_rpm_fedora
+      file: scripts/verify-rpm-install.sh
+      description: Install agent-harbor-ai-tools .rpm in Fedora container, verify binaries work
+      status: pending
+
+    - test_name: e2e_ai_tools_arch_container
+      file: scripts/verify-arch-install.sh
+      description: Install agent-harbor-ai-tools .pkg.tar.zst in Arch container
+      status: pending
+
+    - test_name: e2e_ai_tools_alpine_container
+      file: scripts/verify-alpine-install.sh
+      description: Install agent-harbor-ai-tools .apk in Alpine container
+      status: pending
+
+*** Key Source Files
+    - packaging/nfpm/agent-harbor-ai-tools.yaml - New nfpm config (to be created)
+    - packaging/nfpm/agent-harbor-cli.yaml - Remove AI agent binaries
+    - packaging/nfpm/agent-harbor.yaml - Add dependency on agent-harbor-ai-tools
+    - nix/packages.nix - New agent-harbor-ai-tools derivation; update agent-harbor-cli
+    - .github/workflows/release.yml - Build and publish new package
+    - Justfile - New build/verify targets
+
+** M21: Linux System Dependencies and systemd Service
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Declare proper system dependencies for Linux packages and create a systemd service
+   unit for ~ah-fs-snapshots-daemon~. The daemon must run as a system service because
+   it needs root privileges to mount ZFS/Btrfs snapshots on behalf of unprivileged users.
+
+   See [[file:Packaging.md][Packaging.md]] §Linux Packaging > System Dependencies for the dependency matrix.
+
+   *Addresses:* REQ-PC2
+
+   *Current state:*
+   - ~tmux~ is not declared as a dependency (required for ~ah~ session management)
+   - ~zellij~ is not declared as a soft dependency (alternative multiplexer)
+   - No systemd unit file exists for ~ah-fs-snapshots-daemon~
+   - ~packaging/nfpm/scripts/postinstall.sh~ is a placeholder (no service logic)
+
+*** Deliverables
+    - [ ] Create ~packaging/systemd/ah-fs-snapshots-daemon.service~ unit file
+    - [ ] Add ~tmux~ to ~depends:~ in all relevant nfpm configs (~agent-harbor-cli.yaml~, ~agent-harbor.yaml~)
+    - [ ] Add ~zellij~ to ~recommends:~ in deb/rpm nfpm configs
+    - [ ] Add ~zellij~ to Arch ~optdepends~ section in nfpm configs
+    - [ ] Update ~packaging/nfpm/scripts/postinstall.sh~ to run ~systemctl daemon-reload~
+    - [ ] Update ~packaging/nfpm/scripts/preremove.sh~ to stop and disable the service
+    - [ ] Include the .service file in ~agent-harbor-cli~ and ~agent-harbor~ nfpm packages
+    - [ ] Document the service in the package README / Linux-Repository-Setup.md
+
+*** Verification
+    - test_name: verify_systemd_unit_installed
+      description: Package installs ah-fs-snapshots-daemon.service to /usr/lib/systemd/system/
+      status: pending
+
+    - test_name: verify_systemd_unit_valid
+      description: systemd-analyze verify reports no errors for the unit file
+      status: pending
+
+    - test_name: verify_daemon_reload_on_install
+      description: postinstall script calls systemctl daemon-reload
+      status: pending
+
+    - test_name: verify_service_stopped_on_remove
+      description: preremove script stops and disables the service
+      status: pending
+
+    - test_name: verify_tmux_hard_dependency_deb
+      description: agent-harbor-cli .deb declares Depends: tmux
+      status: pending
+
+    - test_name: verify_tmux_hard_dependency_rpm
+      description: agent-harbor-cli .rpm declares Requires: tmux
+      status: pending
+
+    - test_name: verify_zellij_soft_dependency_deb
+      description: agent-harbor-cli .deb declares Recommends: zellij
+      status: pending
+
+    - test_name: verify_zellij_soft_dependency_rpm
+      description: agent-harbor-cli .rpm declares Recommends: zellij
+      status: pending
+
+    - test_name: verify_zellij_optdepends_arch
+      description: agent-harbor-cli .pkg.tar.zst lists zellij in optdepends
+      status: pending
+
+    - test_name: e2e_service_starts_ubuntu
+      description: Install package in Ubuntu container with systemd, verify service starts
+      status: pending
+
+*** Key Source Files
+    - packaging/systemd/ah-fs-snapshots-daemon.service - New systemd unit (to be created)
+    - packaging/nfpm/agent-harbor-cli.yaml - Add tmux/zellij deps, include .service file
+    - packaging/nfpm/agent-harbor.yaml - Add tmux/zellij deps, include .service file
+    - packaging/nfpm/scripts/postinstall.sh - Add systemctl daemon-reload
+    - packaging/nfpm/scripts/preremove.sh - Add service stop/disable logic
+
+** M22: Refine macOS Electron Bundle Contents
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The Electron macOS app bundle already has the core structural setup (FSKit extension,
+   CLI binary, universal build, entitlements, DMG/PKG targets). This milestone addresses
+   the remaining content gaps: adding AI coding agent binaries, removing the optional
+   ~ah-fs-snapshots-daemon~ (separate on macOS), and porting the CLI symlink helper from
+   SwiftUI to Electron.
+
+   See [[file:Packaging.md][Packaging.md]] §macOS Packaging > macOS App Bundle Structure for the target layout.
+
+   *Addresses:* REQ-IM6, REQ-PC6, REQ-MAC6
+
+   *Already implemented:*
+   - ~electron-builder.yml~ macOS targets: DMG, PKG, universal builds
+   - FSKit extension bundled via ~extraFiles~ → ~Contents/Extensions/AgentFSKitExtension.appex~
+   - ~ah~ CLI binaries (arm64, x64) via ~extraResources~ → ~Contents/Resources/cli/~
+   - ~x64ArchFiles~ pattern prevents lipo merge of native binaries
+   - ~entitlements.mac.plist~ with FSKit, system-extension, and Electron-specific entitlements
+   - Hardened runtime enabled
+   - Runtime binary resolution in ~ah-webui-subprocess.ts~ (arch-specific ~ah-arm64~/~ah-x64~)
+   - Justfile targets: ~build-electron-macos~, ~build-electron-macos-dmg~, ~build-electron-macos-pkg~
+
+   *Remaining gaps:*
+   - AI agent binaries (codex, codex-acp, claude-code-acp) not in ~extraResources~
+   - ~ah-fs-snapshots-daemon~ IS in ~extraResources~ but should be removed (separate on macOS)
+   - No CLI symlink helper in the Electron app (only exists in SwiftUI ~CLISymlinkHelper.swift~)
+   - Inside-out signing of FSKit extension with its own entitlements before host app
+
+*** Deliverables
+    - [ ] Add AI agent binaries (codex, codex-acp, claude-code-acp) to ~extraResources~ in
+          ~electron-builder.yml~ (arm64 and x64 variants, following the existing ~ah-arm64~/~ah-x64~ pattern)
+    - [ ] Remove ~ah-fs-snapshots-daemon~ entries from macOS ~extraResources~
+          (~ah-fs-snapshots-daemon~ is optional and distributed separately on macOS)
+    - [ ] Add Justfile target to build AI agent binaries for macOS (or extend ~build-cli-darwin-universal~)
+    - [ ] Implement CLI symlink helper in Electron (port of ~CLISymlinkHelper.swift~)
+          - On first launch from ~/Applications~, offer to create ~/usr/local/bin/ah~
+          - Use ~osascript~ for privilege escalation (admin prompt)
+          - Store preference in ~electron-store~ to avoid repeated prompts
+    - [ ] Verify inside-out signing order — electron-builder signs everything but the FSKit
+          extension may need separate signing with its own entitlements; document the
+          verified approach or implement an ~afterSign~ hook if needed
+    - [ ] Update ~ah-webui-subprocess.ts~ to resolve AI agent binary paths (if the Electron
+          app needs to launch them, otherwise skip — agents may be launched by ~ah~ itself)
+
+*** Verification
+    - test_name: verify_electron_bundle_ai_agents
+      description: Electron .app contains codex, codex-acp, claude-code-acp in Resources/cli/ (arm64 and x64 variants)
+      status: pending
+
+    - test_name: verify_electron_bundle_no_snapshots_daemon
+      description: Electron .app does NOT contain ah-fs-snapshots-daemon in Resources/cli/
+      status: pending
+
+    - test_name: verify_electron_cli_symlink
+      description: Electron app offers to create /usr/local/bin/ah symlink on first launch from /Applications
+      status: pending
+
+    - test_name: verify_electron_inside_out_signing
+      description: FSKit extension and CLI binaries signed before host app; codesign -dvvv shows valid signatures
+      status: pending
+
+    - test_name: verify_electron_ai_agents_run
+      description: AI agent binaries in Resources/cli/ execute successfully (--version)
+      status: pending
+
+*** Implementation Details
+
+    *AI agent binaries in electron-builder.yml:*
+
+    Follow the existing pattern for ~ah~ binaries. Add to the ~mac.extraResources~ section:
+
+    #+begin_src yaml
+    # Existing ah entries stay as-is, add:
+    - from: ../target/aarch64-apple-darwin/release/codex
+      to: cli/codex-arm64
+    - from: ../target/x86_64-apple-darwin/release/codex
+      to: cli/codex-x64
+    - from: ../target/aarch64-apple-darwin/release/codex-acp
+      to: cli/codex-acp-arm64
+    - from: ../target/x86_64-apple-darwin/release/codex-acp
+      to: cli/codex-acp-x64
+    - from: ../target/aarch64-apple-darwin/release/claude-code-acp
+      to: cli/claude-code-acp-arm64
+    - from: ../target/x86_64-apple-darwin/release/claude-code-acp
+      to: cli/claude-code-acp-x64
+    #+end_src
+
+    Also add these to ~x64ArchFiles~ to prevent lipo merge:
+    #+begin_src yaml
+    x64ArchFiles: '**/{AgentFSKitExtension,ah-*,ah,codex*,claude-code-acp*}'
+    #+end_src
+
+    *CLI symlink in Electron:*
+
+    Port the Swift ~CLISymlinkHelper~ to TypeScript:
+
+    #+begin_src typescript
+    import { execSync } from 'child_process';
+    import { app } from 'electron';
+    import { join } from 'path';
+
+    export function createCliSymlink(): void {
+      if (!app.isPackaged) return;
+      const appPath = app.getAppPath();
+      // Only offer if running from /Applications
+      if (!appPath.startsWith('/Applications/')) return;
+
+      const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
+      const ahPath = join(process.resourcesPath, 'cli', `ah-${arch}`);
+      const script = `do shell script "ln -sf '${ahPath}' /usr/local/bin/ah" ` +
+                     `with administrator privileges`;
+      execSync(`osascript -e '${script}'`);
+    }
+    #+end_src
+
+    *Removing ah-fs-snapshots-daemon:*
+
+    Delete the two ~ah-fs-snapshots-daemon~ entries from ~mac.extraResources~. On macOS,
+    OpenZFS is a very small minority use case. Users who need it can install the daemon
+    separately via Homebrew or direct download.
+
+*** Key Source Files
+    - electron-app/electron-builder.yml - Add AI agents to extraResources, remove snapshots daemon
+    - electron-app/src/main/cliSymlink.ts - CLI symlink helper (to be created)
+    - electron-app/src/main/ah-webui-subprocess.ts - Existing binary resolution (reference)
+    - apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift - SwiftUI reference implementation
+
+** M23: macOS Sandbox Tools Bundling
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Bundle sandbox-tools (non-SIP GNU binaries) into the macOS Electron app bundle.
+   This resolves the known gap where the ~ah~ binary in the DMG cannot use
+   ~DYLD_INSERT_LIBRARIES~ interpose shims for command tracing on system binaries.
+
+   See [[file:Packaging.md][Packaging.md]] §macOS Packaging > Sandbox Tools Rationale for background.
+
+   *Depends on:* M22 (refine Electron bundle contents)
+
+   *Current state:*
+   - ~sandbox-tools~ defined in ~nix/packages.nix~ as a ~symlinkJoin~ of GNU packages
+     (~bashInteractive~, ~coreutils~, ~findutils~, ~gnugrep~, ~gawk~, ~gnused~,
+     ~gnutar~, ~gzip~, ~xz~, ~which~, ~gitMinimal~)
+   - ~ah-binary~ is wrapped with ~AH_SANDBOX_TOOLS_DIR~ pointing to the Nix store path
+   - Not copied into the macOS bundle by any build script
+   - ~ah~ binary supports ~AH_SANDBOX_TOOLS_DIR~ env var but has no relative-path discovery
+
+   *Key challenge:* Sandbox-tools binaries come from Nix and may have ~/nix/store~ dylib
+   references. They need to be portable (see M25 portability requirements). This may require
+   building them as static binaries or using ~install_name_tool~ to fix dylib paths.
+
+*** Deliverables
+    - [ ] Add sandbox-tools to ~electron-builder.yml~ ~extraResources~ at ~sandbox-tools/~
+          (maps to ~Contents/Resources/sandbox-tools/~ in the bundle)
+    - [ ] Create a Nix derivation or build script that produces portable sandbox-tools for macOS
+          (no ~/nix/store~ dylib references — see M25)
+    - [ ] Implement relative-path sandbox-tools discovery in the ~ah~ binary:
+          when ~AH_SANDBOX_TOOLS_DIR~ is not set, look for ~../sandbox-tools/~ relative
+          to the ~ah~ binary's location (which is ~Contents/Resources/cli/ah-<arch>~,
+          so ~../sandbox-tools/~ resolves to ~Contents/Resources/sandbox-tools/~)
+    - [ ] Sign all sandbox-tools binaries (electron-builder handles signing of ~extraResources~
+          with the ~entitlementsInherit~ entitlements, but verify this works)
+    - [ ] Update verification scripts to check for sandbox-tools presence and signatures
+    - [ ] Add Justfile target to build portable sandbox-tools for macOS
+
+*** Verification
+    - test_name: verify_bundle_contains_sandbox_tools
+      description: App bundle has Contents/Resources/sandbox-tools/ with bash, coreutils, grep, etc.
+      status: pending
+
+    - test_name: verify_sandbox_tools_portable
+      description: No sandbox-tools binary has /nix/store in otool -L output (M25 requirement)
+      status: pending
+
+    - test_name: verify_sandbox_tools_signed
+      description: All binaries in sandbox-tools/ have valid code signatures
+      status: pending
+
+    - test_name: verify_ah_discovers_sandbox_tools
+      description: ah binary within the bundle finds sandbox-tools via relative path discovery
+      status: pending
+
+    - test_name: verify_interpose_shims_work
+      description: DYLD_INSERT_LIBRARIES works with sandbox-tools bash (not blocked by SIP)
+      status: pending
+
+*** Implementation Details
+
+    *Bundle location:*
+
+    Using ~extraResources~ in ~electron-builder.yml~:
+    #+begin_src yaml
+    # In mac.extraResources:
+    - from: ../nix-out/sandbox-tools
+      to: sandbox-tools
+    #+end_src
+
+    This places the tools at ~Contents/Resources/sandbox-tools/~ in the bundle.
+
+    *Relative-path discovery in ah:*
+
+    When the ~ah~ binary is at ~Contents/Resources/cli/ah-arm64~, it can discover
+    sandbox-tools at ~../sandbox-tools/~ relative to its own location:
+
+    #+begin_src rust
+    // In ah-cli/src/sandbox.rs or similar
+    fn discover_sandbox_tools_dir() -> Option<PathBuf> {
+        // 1. Check AH_SANDBOX_TOOLS_DIR env var (explicit override)
+        if let Ok(dir) = std::env::var("AH_SANDBOX_TOOLS_DIR") {
+            let path = PathBuf::from(dir);
+            if path.is_dir() { return Some(path); }
+        }
+
+        // 2. Look relative to the binary (macOS bundle layout)
+        let exe = std::env::current_exe().ok()?;
+        let cli_dir = exe.parent()?;  // Contents/Resources/cli/
+        let sandbox_dir = cli_dir.parent()?.join("sandbox-tools"); // Contents/Resources/sandbox-tools/
+        if sandbox_dir.is_dir() { return Some(sandbox_dir); }
+
+        None
+    }
+    #+end_src
+
+    *Portability concern:*
+
+    The sandbox-tools from Nix link against Nix-specific dylibs. Options:
+    1. Build sandbox-tools as static binaries via ~pkgsStatic~ in Nix
+    2. Use ~install_name_tool~ + ~@rpath~ to bundle required dylibs alongside
+    3. Use Homebrew formulas as a source (already portable) — but adds external dependency
+
+    Option 1 (static via ~pkgsStatic~) is preferred for consistency with the musl static
+    approach used on Linux.
+
+*** Key Source Files
+    - nix/packages.nix - sandbox-tools derivation (lines 71-90), portable variant needed
+    - crates/ah-cli/src/ - Add relative-path discovery for AH_SANDBOX_TOOLS_DIR
+    - electron-app/electron-builder.yml - Add sandbox-tools to extraResources
+    - scripts/verify-macos-bundle.sh - Add sandbox-tools verification
+
+** M24: install.sh AI Tools Package Selection
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Update the install script (~scripts/install.sh~) to support the new
+   ~agent-harbor-ai-tools~ package and offer users control over AI tool installation.
+
+   See [[file:Packaging.md][Packaging.md]] §Installation Methods Summary.
+
+   *Depends on:* M20 (separate AI tools package)
+
+   *Current state:*
+   - install.sh supports ~--full~, ~--cli-only~, ~--fs-only~, ~--with-gui~
+   - No ~--with-ai-tools~ or ~--no-ai-tools~ option
+   - The full (~agent-harbor~) package currently bundles AI tools; after M20 it will
+     depend on the separate ~agent-harbor-ai-tools~ package instead
+
+*** Deliverables
+    - [ ] Add ~--with-ai-tools~ / ~--no-ai-tools~ flags to install.sh
+    - [ ] When ~--full~ is selected, install ~agent-harbor-ai-tools~ by default
+    - [ ] When ~--cli-only~ is selected, show option to also install AI tools
+    - [ ] Update dry-run output to show AI tools package when selected
+    - [ ] Update post-install verification to check AI agent binaries when installed
+    - [ ] Update install.sh help text and usage documentation
+    - [ ] Test all flag combinations across distros
+
+*** Verification
+    - test_name: verify_install_with_ai_tools_flag
+      file: scripts/verify-install-script.sh
+      description: --with-ai-tools installs agent-harbor-ai-tools package
+      status: pending
+
+    - test_name: verify_install_no_ai_tools_flag
+      file: scripts/verify-install-script.sh
+      description: --no-ai-tools skips agent-harbor-ai-tools even with --full
+      status: pending
+
+    - test_name: verify_full_includes_ai_tools_by_default
+      file: scripts/verify-install-script.sh
+      description: --full (default) installs agent-harbor-ai-tools
+      status: pending
+
+    - test_name: verify_cli_only_excludes_ai_tools_by_default
+      file: scripts/verify-install-script.sh
+      description: --cli-only does not install agent-harbor-ai-tools unless --with-ai-tools
+      status: pending
+
+    - test_name: verify_dry_run_shows_ai_tools
+      file: scripts/verify-install-script.sh
+      description: --dry-run output mentions agent-harbor-ai-tools when applicable
+      status: pending
+
+    - test_name: e2e_install_ai_tools_ubuntu
+      file: scripts/verify-install-script-e2e.sh
+      description: Full install.sh with AI tools on Ubuntu, verify codex --version
+      status: pending
+
+    - test_name: e2e_install_ai_tools_fedora
+      file: scripts/verify-install-script-e2e.sh
+      description: Full install.sh with AI tools on Fedora, verify codex --version
+      status: pending
+
+    - test_name: e2e_install_ai_tools_arch
+      file: scripts/verify-install-script-e2e.sh
+      description: Full install.sh with AI tools on Arch, verify codex --version
+      status: pending
+
+    - test_name: e2e_install_ai_tools_alpine
+      file: scripts/verify-install-script-e2e.sh
+      description: Full install.sh with AI tools on Alpine, verify codex --version
+      status: pending
+
+*** Key Source Files
+    - scripts/install.sh - Add --with-ai-tools / --no-ai-tools flags
+    - scripts/verify-install-script.sh - Add AI tools flag tests
+    - scripts/verify-install-script-e2e.sh - Add AI tools e2e tests
+
+** M25: Binary Portability Verification for All Shipped Artifacts
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Ensure every binary shipped to end users is self-contained and does not reference
+   build-environment paths (e.g., ~/nix/store~). This is a hard requirement: users
+   install Agent Harbor on machines without Nix, so any ~/nix/store~ dylib reference
+   will cause a runtime crash (~dyld: Library not loaded~ on macOS, missing ELF
+   interpreter on Linux).
+
+   See [[file:Packaging.md][Packaging.md]] §Binary Portability Requirements.
+
+   *Current state:*
+   - Linux portable binaries: verified by ~scripts/verify-portable-*.sh~ (ldd + /nix/store check)
+   - macOS bundle: **no** dynamic library dependency checks — ~verify-macos-signing.sh~ and
+     ~verify-macos-bundle.sh~ check code signatures and entitlements but NOT ~otool -L~ output
+   - AI coding agent binaries: Linux portable variant verified; macOS variant not checked
+   - sandbox-tools: not yet bundled in macOS (M23), but will need verification when added
+
+*** Deliverables
+
+**** macOS Bundle Dependency Verification
+     - [ ] Create ~scripts/verify-macos-bundle-deps.sh~ that scans all Mach-O binaries in the bundle
+     - [ ] Check ~Contents/MacOS/*~ (Electron main process)
+     - [ ] Check ~Contents/Resources/cli/*~ (ah, codex, codex-acp, claude-code-acp)
+     - [ ] Check ~Contents/Extensions/AgentFSKitExtension.appex/Contents/MacOS/*~
+     - [ ] Check ~Contents/Resources/sandbox-tools/**~ (once bundled via M23)
+     - [ ] For universal (fat) binaries, verify each architecture slice via ~lipo -thin~ + ~otool -L~
+     - [ ] Integrate into ~just verify-macos-bundle~ and CI release pipeline
+     - [ ] Add ~just verify-macos-bundle-deps~ Justfile target
+
+**** Linux Package Dependency Verification
+     - [ ] Add AI coding agent binaries to existing portable verification scripts
+     - [ ] Create ~scripts/verify-package-deps.sh~ that extracts a .deb/.rpm and checks all binaries
+     - [ ] Verify no ~/nix/store~ in ~ldd~ output for every ELF binary in the package
+     - [ ] Integrate into CI as a gate before publishing packages
+
+**** CI Integration
+     - [ ] Run macOS bundle dependency check after bundle assembly, before DMG creation
+     - [ ] Run Linux package dependency check after nfpm packaging, before repo upload
+     - [ ] Fail the release pipeline if any binary has forbidden references
+
+*** Verification
+
+**** macOS Tests
+
+    - test_name: verify_macos_ah_no_nix_deps
+      file: scripts/verify-macos-bundle-deps.sh
+      description: otool -L on ah binary shows no /nix/store paths
+      status: pending
+
+    - test_name: verify_macos_ai_agents_no_nix_deps
+      file: scripts/verify-macos-bundle-deps.sh
+      description: otool -L on codex, codex-acp, claude-code-acp shows no /nix/store paths
+      status: pending
+
+    - test_name: verify_macos_fskit_extension_no_nix_deps
+      file: scripts/verify-macos-bundle-deps.sh
+      description: otool -L on AgentFSKitExtension binary shows no /nix/store paths
+      status: pending
+
+    - test_name: verify_macos_sandbox_tools_no_nix_deps
+      file: scripts/verify-macos-bundle-deps.sh
+      description: otool -L on every binary in sandbox-tools/ shows no /nix/store paths
+      status: pending
+
+    - test_name: verify_macos_electron_no_nix_deps
+      file: scripts/verify-macos-bundle-deps.sh
+      description: otool -L on Electron framework binaries shows no /nix/store paths
+      status: pending
+
+    - test_name: verify_macos_universal_slices
+      file: scripts/verify-macos-bundle-deps.sh
+      description: For universal binaries, both arm64 and x86_64 slices have no /nix/store paths
+      status: pending
+
+**** Linux Tests
+
+    - test_name: verify_deb_all_binaries_no_nix_deps
+      file: scripts/verify-package-deps.sh
+      description: Extract .deb, ldd every ELF binary, assert no /nix/store
+      status: pending
+
+    - test_name: verify_rpm_all_binaries_no_nix_deps
+      file: scripts/verify-package-deps.sh
+      description: Extract .rpm, ldd every ELF binary, assert no /nix/store
+      status: pending
+
+    - test_name: verify_arch_all_binaries_no_nix_deps
+      file: scripts/verify-package-deps.sh
+      description: Extract .pkg.tar.zst, ldd every ELF binary, assert no /nix/store
+      status: pending
+
+    - test_name: verify_apk_all_binaries_no_nix_deps
+      file: scripts/verify-package-deps.sh
+      description: Extract .apk, ldd every ELF binary, assert no /nix/store
+      status: pending
+
+    - test_name: verify_ai_tools_package_no_nix_deps
+      file: scripts/verify-package-deps.sh
+      description: agent-harbor-ai-tools package binaries have no /nix/store deps
+      status: pending
+
+    - test_name: verify_tarball_all_binaries_no_nix_deps
+      file: scripts/verify-package-deps.sh
+      description: Extract portable tarball, ldd every ELF binary, assert no /nix/store
+      status: pending
+
+    - test_name: verify_musl_binaries_static
+      file: scripts/verify-package-deps.sh
+      description: Musl binaries report "statically linked" — zero dynamic deps
+      status: pending
+
+*** Implementation Details
+
+    *macOS verification (~scripts/verify-macos-bundle-deps.sh~):*
+
+    #+begin_src bash
+    #!/usr/bin/env bash
+    # Scan all Mach-O binaries in a .app bundle for /nix/store references.
+    # Usage: verify-macos-bundle-deps.sh /path/to/AgentHarbor.app
+
+    set -euo pipefail
+
+    APP_BUNDLE="$1"
+    ERRORS=0
+
+    check_binary() {
+      local binary="$1"
+      local rel_path="${binary#$APP_BUNDLE/}"
+
+      # Skip non-Mach-O files
+      file "$binary" | grep -q "Mach-O" || return 0
+
+      # For fat binaries, check each slice
+      if file "$binary" | grep -q "universal"; then
+        for arch in arm64 x86_64; do
+          local tmp=$(mktemp)
+          lipo -thin "$arch" "$binary" -output "$tmp" 2>/dev/null || continue
+          local deps=$(otool -L "$tmp" | tail -n +2)
+          rm -f "$tmp"
+          if echo "$deps" | grep -q "/nix/store"; then
+            echo "FAIL [$arch]: $rel_path references /nix/store:" >&2
+            echo "$deps" | grep "/nix/store" >&2
+            ERRORS=$((ERRORS + 1))
+          fi
+        done
+      else
+        local deps=$(otool -L "$binary" | tail -n +2)
+        if echo "$deps" | grep -q "/nix/store"; then
+          echo "FAIL: $rel_path references /nix/store:" >&2
+          echo "$deps" | grep "/nix/store" >&2
+          ERRORS=$((ERRORS + 1))
+        fi
+      fi
+    }
+
+    # Find all executable files in the bundle
+    find "$APP_BUNDLE" -type f -perm +111 | while read -r f; do
+      check_binary "$f"
+    done
+
+    if [[ $ERRORS -gt 0 ]]; then
+      echo "FAILED: $ERRORS binary(ies) have /nix/store references" >&2
+      exit 1
+    fi
+    echo "PASSED: All binaries are self-contained (no /nix/store references)"
+    #+end_src
+
+    *Linux verification (~scripts/verify-package-deps.sh~):*
+
+    #+begin_src bash
+    # Extract a .deb/.rpm/.pkg.tar.zst/.apk and ldd every ELF binary.
+    # Usage: verify-package-deps.sh <package-file>
+    # Runs inside a container matching the package format.
+
+    # For each ELF binary found:
+    #   1. Run ldd and capture output
+    #   2. Assert no /nix/store references
+    #   3. For musl variants, assert "statically linked"
+    #+end_src
+
+    *CI integration:*
+
+    Add these verification steps to ~.github/workflows/release.yml~:
+
+    #+begin_src yaml
+    # After macOS bundle assembly, before DMG creation
+    - name: Verify macOS bundle has no Nix dependencies
+      run: ./scripts/verify-macos-bundle-deps.sh "$APP_BUNDLE"
+
+    # After Linux package builds, before repo upload
+    - name: Verify Linux packages have no Nix dependencies
+      run: |
+        for pkg in dist/packages/*.deb dist/packages/*.rpm; do
+          ./scripts/verify-package-deps.sh "$pkg"
+        done
+    #+end_src
+
+*** Key Source Files
+    - scripts/verify-macos-bundle-deps.sh - macOS bundle dependency scanner (to be created)
+    - scripts/verify-package-deps.sh - Linux package dependency scanner (to be created)
+    - scripts/verify-portable-ah.sh - Existing Linux portable check (extend for AI tools)
+    - scripts/verify-portable-ai-tools.sh - Existing AI tools portable check
+    - scripts/verify-macos-bundle.sh - Integrate dependency check call
+    - .github/workflows/release.yml - Add verification gates
