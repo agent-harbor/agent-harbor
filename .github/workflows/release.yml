@@ -731,6 +731,19 @@ jobs:
               -P "$CERTIFICATE_PWD" \
               -T /usr/bin/codesign
 
+          # Import Apple intermediate CA certificates so the full certificate
+          # chain is available for identity resolution. Without these, codesign
+          # reports "no identity found" on runners that lack the system-level
+          # Apple intermediate certificates (unlike developer machines where
+          # Xcode installs them into the System keychain).
+          # Reference: https://www.apple.com/certificateauthority/
+          echo "Downloading Apple intermediate CA certificates..."
+          /usr/bin/curl -fsSL -o /tmp/DeveloperIDG2CA.cer \
+              "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer"
+          /usr/bin/security import /tmp/DeveloperIDG2CA.cer \
+              -k "$KEYCHAIN_PATH" -T /usr/bin/codesign
+          rm -f /tmp/DeveloperIDG2CA.cer
+
           # Allow codesign to access the keychain without an interactive prompt.
           # Reference: https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development
           /usr/bin/security set-key-partition-list \
@@ -741,6 +754,12 @@ jobs:
           # certificate. Preserve existing keychains in the search list.
           /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" \
               $(/usr/bin/security list-keychains -d user | tr -d '"')
+
+          # Verify the imported identity is valid and visible to codesign.
+          echo "Verifying signing identities in build keychain..."
+          /usr/bin/security find-identity -v "$KEYCHAIN_PATH"
+          echo "Keychain search list:"
+          /usr/bin/security list-keychains -d user
 
           rm certificate.p12
 
