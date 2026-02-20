@@ -186,6 +186,12 @@
         xcodegen-cached
         # Provide a reproducible Chrome for Puppeteer on macOS (unfree)
         pkgs.google-chrome
+        # rcodesign: Rust-based Apple code signing tool that works without the
+        # macOS keychain. Used on CI (nix-darwin self-hosted runners) where the
+        # Security framework's codesign binary cannot reliably access keychain
+        # identities due to missing GUI session context.
+        # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
+        pkgs.rcodesign
       ];
 
       # Override videoTools to use cached mpv on Darwin

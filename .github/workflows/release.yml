@@ -685,101 +685,25 @@ jobs:
       # grants codesign access without an interactive prompt.
       # Note: Uses /bin/bash explicitly to ensure access to macOS system tools
       # like 'security' which aren't available inside the Nix shell.
-      - name: Import Code Signing Certificate
-        id: import-cert
-        shell: /bin/bash -e {0}
+      # Write the PKCS12 certificate to a file for rcodesign.
+      # rcodesign is a Rust-based code signing tool that reads certificates
+      # directly from PKCS12/PEM files without requiring the macOS keychain.
+      # This avoids the fragile keychain setup (create-keychain, import,
+      # unlock-keychain, set-key-partition-list, list-keychains) that fails
+      # on nix-darwin self-hosted runners lacking a proper GUI session context.
+      # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
+      - name: Prepare Code Signing Certificate
         env:
           CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
           CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
-          KEYCHAIN_PASSWORD: ${{ github.run_id }}
         run: |
-          echo "$CERTIFICATE" | base64 --decode > certificate-modern.p12
+          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
+          mkdir -p "$CERT_DIR"
 
-          # The .p12 stored in GitHub Secrets uses modern AES-256 encryption
-          # (re-packaged per docs/contributors/how-to-set-up-production-code-signing.md
-          # Step 1). macOS's `security import` only supports legacy PKCS12
-          # encryption (3DES/RC2), so we convert through PEM first.
-          # LibreSSL (/usr/bin/openssl on macOS) reads modern formats and
-          # writes legacy 3DES by default on export.
-          /usr/bin/openssl pkcs12 -in certificate-modern.p12 -out cert-and-key.pem \
-              -nodes -passin pass:"$CERTIFICATE_PWD"
-          /usr/bin/openssl pkcs12 -in cert-and-key.pem -export \
-              -out certificate.p12 -passout pass:"$CERTIFICATE_PWD"
-          rm -f cert-and-key.pem certificate-modern.p12
+          echo "$CERTIFICATE" | base64 --decode > "$CERT_DIR/certificate.p12"
+          echo "$CERTIFICATE_PWD" > "$CERT_DIR/password"
 
-          # Use an absolute path for the keychain to avoid permission issues
-          # on self-hosted runners where ~/Library/Keychains may not be writable.
-          KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
-
-          # Ensure the runner user's Library directories exist.
-          # On nix-darwin self-hosted runners the daemon user (e.g. UID 442) may
-          # not have ~/Library/Preferences or ~/Library/Keychains, causing
-          # security commands like default-keychain and list-keychains to fail.
-          mkdir -p ~/Library/Preferences ~/Library/Keychains
-
-          # Remove any stale keychain from a previous run that may not have
-          # cleaned up properly (e.g. if the runner was interrupted).
-          /usr/bin/security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true
-
-          /usr/bin/security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          # Prevent the keychain from auto-locking during long builds
-          /usr/bin/security set-keychain-settings -t 3600 -u "$KEYCHAIN_PATH"
-
-          /usr/bin/security import certificate.p12 \
-              -k "$KEYCHAIN_PATH" \
-              -P "$CERTIFICATE_PWD" \
-              -T /usr/bin/codesign
-
-          # Import Apple intermediate CA certificates so the full certificate
-          # chain is available for identity resolution. Without these, codesign
-          # reports "no identity found" on runners that lack the system-level
-          # Apple intermediate certificates (unlike developer machines where
-          # Xcode installs them into the System keychain).
-          # Reference: https://www.apple.com/certificateauthority/
-          echo "Downloading Apple intermediate CA certificates..."
-          /usr/bin/curl -fsSL -o /tmp/DeveloperIDG2CA.cer \
-              "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer"
-          /usr/bin/security import /tmp/DeveloperIDG2CA.cer \
-              -k "$KEYCHAIN_PATH" -T /usr/bin/codesign
-          rm -f /tmp/DeveloperIDG2CA.cer
-
-          # Allow codesign to access the keychain without an interactive prompt.
-          # Reference: https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development
-          /usr/bin/security set-key-partition-list \
-              -S apple-tool:,apple:,codesign: \
-              -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-
-          # Add the build keychain and the System keychain to the search
-          # list so codesign can find both the Developer ID certificate and
-          # the Apple Root CA (needed for full certificate chain validation).
-          # Without the System keychain, `security find-identity -v` reports
-          # 0 valid identities even though the certificate is present,
-          # because the chain cannot be verified up to a trusted root.
-          /usr/bin/security list-keychains -d user -s \
-              "$KEYCHAIN_PATH" \
-              /Library/Keychains/System.keychain \
-              $(/usr/bin/security list-keychains -d user | tr -d '"')
-
-          # Extract the SHA-1 fingerprint of the imported signing identity.
-          # Using the SHA-1 hash with codesign (instead of the identity name)
-          # avoids certificate chain validation issues on CI runners where
-          # the System Roots keychain may not be in the search list.
-          SIGNING_SHA1=$(/usr/bin/security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
-              | head -1 | /usr/bin/awk '{print $2}')
-          if [ -z "$SIGNING_SHA1" ]; then
-            echo "::error::No valid codesigning identity found in build keychain"
-            /usr/bin/security find-identity "$KEYCHAIN_PATH"
-            exit 1
-          fi
-          echo "Found signing identity: $SIGNING_SHA1"
-          echo "SIGNING_SHA1=$SIGNING_SHA1" >> "$GITHUB_OUTPUT"
-
-          echo "Keychain search list:"
-          /usr/bin/security list-keychains -d user
-
-          rm certificate.p12
+          echo "Certificate written to $CERT_DIR/certificate.p12"
 
       # Provisioning profiles must be placed in the standard macOS location so
       # that codesign and Xcode can discover them during the build.
@@ -872,21 +796,41 @@ jobs:
 
       - name: Build AgentHarbor (Release)
         env:
-          # Use the SHA-1 hash extracted during certificate import instead of
-          # the identity name. SHA-1 hashes are matched directly against the
-          # keychain without requiring full certificate chain validation,
-          # which avoids issues on CI runners where the System Roots keychain
-          # is not in the search list.
-          CODESIGN_IDENTITY: ${{ steps.import-cert.outputs.SIGNING_SHA1 }}
-          # Pass the keychain path and password so the Justfile can unlock
-          # the keychain and add it to the search list right before codesign.
-          # This is necessary because the keychain search list does not
-          # persist across shell invocations on nix-darwin CI runners.
-          CODESIGN_KEYCHAIN: ${{ runner.temp }}/build.keychain
-          CODESIGN_KEYCHAIN_PASSWORD: ${{ github.run_id }}
+          # Skip codesign in the Justfile; signing is handled by rcodesign
+          # in the next step. Apple's codesign binary requires a GUI session
+          # context that is not available on self-hosted nix-darwin runners.
+          SKIP_CODESIGN: 1
           PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
-        run: nix develop -c just build-agent-harbor-release
+        run: nix develop --accept-flake-config -c just build-agent-harbor-release
+
+      # Sign the app bundle using rcodesign, which reads the Developer ID
+      # Application certificate directly from a PKCS12 file. This avoids
+      # the macOS keychain entirely, working around the "no identity found"
+      # error from Apple's codesign on headless nix-darwin CI runners.
+      # rcodesign signs recursively by default (like codesign --deep).
+      - name: Sign App Bundle
+        run: |
+          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
+          APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+
+          echo "🔐 Signing extension bundle..."
+          nix develop --accept-flake-config -c rcodesign sign \
+              --p12-file "$CERT_DIR/certificate.p12" \
+              --p12-password-file "$CERT_DIR/password" \
+              --code-signature-flags runtime \
+              --entitlements-xml-file "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+              --shallow \
+              "$APP/Contents/Extensions/AgentFSKitExtension.appex"
+
+          echo "🔐 Signing app bundle..."
+          nix develop --accept-flake-config -c rcodesign sign \
+              --p12-file "$CERT_DIR/certificate.p12" \
+              --p12-password-file "$CERT_DIR/password" \
+              --code-signature-flags runtime \
+              --entitlements-xml-file "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+              --shallow \
+              "$APP"
 
       # Build the CLI binaries (ah, ah-fs-snapshots-daemon) with Cargo.
       # These are separate from the GUI .app bundle built by SwiftPM above.
@@ -921,33 +865,22 @@ jobs:
 
       # Create a compressed DMG from the signed .app bundle, then sign the
       # DMG itself so that Gatekeeper can verify it before mounting.
-      # DMG creation uses system hdiutil. Signing runs inside nix develop
-      # to match the environment where app signing succeeds — codesign
-      # requires the nix shell context for reliable keychain access on
-      # self-hosted nix-darwin CI runners.
       - name: Create DMG
-        env:
-          CODESIGN_IDENTITY: ${{ steps.import-cert.outputs.SIGNING_SHA1 }}
-          CODESIGN_KEYCHAIN: ${{ runner.temp }}/build.keychain
-          CODESIGN_KEYCHAIN_PASSWORD: ${{ github.run_id }}
         run: |
           APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
           VERSION="${GITHUB_REF_NAME#v}"
-          export DMG_NAME="AgentHarbor-${VERSION}.dmg"
+          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
 
           /usr/bin/hdiutil create -volname "AgentHarbor" \
               -srcfolder "$APP" \
               -ov -format UDZO \
-              "$DMG_NAME"
+              "AgentHarbor-${VERSION}.dmg"
 
-          # Sign the DMG inside nix develop using the same keychain unlock +
-          # search list + codesign pattern that works for app signing in the
-          # Justfile. Single-quoted heredoc prevents premature expansion;
-          # all variables are resolved by the inner bash from the environment.
-          # Sign the DMG through `just` so the signing runs through the
-          # exact same code path as app signing (./scripts/nix-env.sh shell,
-          # single recipe line with keychain unlock + codesign).
-          nix develop --accept-flake-config -c just sign-dmg "$DMG_NAME"
+          echo "🔐 Signing DMG..."
+          nix develop --accept-flake-config -c rcodesign sign \
+              --p12-file "$CERT_DIR/certificate.p12" \
+              --p12-password-file "$CERT_DIR/password" \
+              "AgentHarbor-${VERSION}.dmg"
 
       # Submit the DMG to Apple's notary service and wait for approval.
       # Notarization is skipped in dry-run mode to avoid consuming Apple
@@ -1004,16 +937,13 @@ jobs:
           path: AgentHarbor-*.dmg
           retention-days: 7
 
-      # Always destroy the ephemeral keychain and remove sensitive files,
-      # even if earlier steps failed. This prevents credentials from
-      # persisting on the self-hosted runner between jobs.
-      # Note: Uses /bin/bash explicitly to ensure access to macOS 'security' command.
-      - name: Clean Up Keychain and Credentials
+      # Always remove sensitive files, even if earlier steps failed.
+      # This prevents credentials from persisting on the self-hosted runner.
+      - name: Clean Up Credentials
         if: always()
-        shell: /bin/bash -e {0}
         run: |
-          KEYCHAIN_PATH="${RUNNER_TEMP:-/tmp}/build.keychain"
-          /usr/bin/security delete-keychain "$KEYCHAIN_PATH" || true
+          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
+          rm -rf "$CERT_DIR" || true
           rm -f ~/private_keys/AuthKey.p8 || true
           # Remove provisioning profiles (may not exist if secrets weren't configured)
           rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
