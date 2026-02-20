@@ -1465,21 +1465,25 @@ impl TuiArgs {
         //
         // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
 
-        // Disable tmux mouse mode to allow terminal-level text selection with auto-scroll.
+        // Disable tmux mouse mode so the terminal emulator handles mouse events natively.
         //
         // With mouse mode OFF:
-        //   - Ghostty (or other terminal emulators) handles text selection natively
-        //   - Auto-scroll during drag works (terminal feature)
-        //   - No tmux copy-mode position indicator
-        //   - Pane selection requires keyboard (Ctrl+b arrow keys, F1/F2)
+        //   - Ghostty (or other terminal emulators) handles scrolling natively through
+        //     its own scrollback buffer, which contains every frame tmux rendered.
+        //     For single-pane windows this effectively shows the pane's output history.
+        //   - Text selection with auto-scroll-on-drag works natively (terminal feature).
+        //   - Pane selection requires keyboard (Ctrl+b arrow keys, F1).
         //
         // With mouse mode ON:
-        //   - tmux intercepts mouse events
-        //   - tmux copy-mode handles selection (no auto-scroll)
-        //   - Can click to select panes
+        //   - tmux intercepts ALL mouse events and routes them through copy-mode.
+        //   - Scrolling works via tmux copy-mode (shows position indicator, different feel).
+        //   - Native terminal scrolling is lost.
         //
-        // Trade-off: We prioritize auto-scroll selection over click-to-select-pane.
-        // Users can navigate with F1 (dashboard), F2 (agent), Ctrl+b arrow keys.
+        // Trade-off: We prioritize native terminal scrolling and auto-scroll selection.
+        //
+        // IMPORTANT: No code should set `mouse on` at the session level either — that
+        // overrides this global setting and breaks native scrolling for that session.
+        // See `best_effort_configure_tmux_window_scrollback()` in local_task_manager.rs.
         let status = ah_mux::tmux::tmux_command()
             .args(["set-option", "-g", "mouse", "off"])
             .status()
@@ -1488,7 +1492,7 @@ impl TuiArgs {
             anyhow::bail!("tmux set-option failed for mouse mode");
         }
 
-        // Remove stale overrides from previous runs that broke drag-to-select.
+        // Remove stale overrides from previous runs that set mouse ON.
         // After unbinding, tmux's default handlers provide:
         //   MouseDown1Pane   → select pane + set up drag tracking
         //   DoubleClick1Pane → enter copy-mode, select word

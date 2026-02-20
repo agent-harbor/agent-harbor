@@ -1144,7 +1144,7 @@ fn unique_task_manager_socket_path() -> std::path::PathBuf {
 
 const TMUX_TASKS_WINDOW_TITLE: &str = "ah-tasks";
 const TMUX_TASKS_WINDOW_BG_STYLE: &str = "bg=colour238";
-const TMUX_TASKS_HISTORY_LIMIT: &str = "200000";
+const TMUX_TASKS_HISTORY_LIMIT: &str = "100000";
 const TMUX_TERM_BCE_FRIENDLY: &str = "screen-256color-bce";
 const TMUX_SHARED_TASKS_MAX_PANES: usize = 12;
 
@@ -1248,20 +1248,18 @@ fn best_effort_set_tmux_window_background(window_id: &str) {
         .status();
 }
 
-fn best_effort_enable_tmux_window_mouse(window_id: &str) {
-    // `mouse` is a session option in tmux, not a window option.
-    // Derive the owning session from "<session>:<window-index>" targets.
-    let session_target = window_id
-        .split_once(':')
-        .map(|(session, _)| session)
-        .filter(|session| !session.is_empty())
-        .unwrap_or(window_id);
-
-    // Enable wheel scrolling via tmux copy-mode in task windows.
-    let _ = tmux_command()
-        .args(["set-option", "-t", session_target, "mouse", "on"])
-        .status();
-
+/// Configure scrollback depth for a task window.
+///
+/// Sets a generous `history-limit` so that tmux copy-mode has useful scrollback
+/// even for verbose agent output. Scroll wheel handling is left to the global
+/// mouse configuration set by the TUI startup code in `tui.rs`
+/// (`set-option -g mouse off` + custom WheelUpPane/WheelDownPane bindings).
+///
+/// **Important:** This function intentionally does NOT set `mouse on` at the
+/// session level. Doing so would override the global `mouse off` and cause tmux
+/// to intercept wheel events, breaking native terminal scrolling (Ghostty, etc.)
+/// and sending C-Up/C-Down (command history) instead of scroll events.
+fn best_effort_configure_tmux_window_scrollback(window_id: &str) {
     // Ensure sufficient scrollback in task windows so copy-mode has useful history
     // even for verbose agent output.
     let _ = tmux_command()
@@ -2806,7 +2804,7 @@ where
                             if let Some(window_id) = existing_window {
                                 best_effort_disable_tmux_window_auto_rename(&window_id);
                                 best_effort_set_tmux_window_background(&window_id);
-                                best_effort_enable_tmux_window_mouse(&window_id);
+                                best_effort_configure_tmux_window_scrollback(&window_id);
 
                                 match self.multiplexer.inner().split_pane(
                                     Some(&window_id),
@@ -2851,7 +2849,7 @@ where
                                     Ok(window_id) => {
                                         best_effort_disable_tmux_window_auto_rename(&window_id);
                                         best_effort_set_tmux_window_background(&window_id);
-                                        best_effort_enable_tmux_window_mouse(&window_id);
+                                        best_effort_configure_tmux_window_scrollback(&window_id);
                                         let first_pane = self
                                             .multiplexer
                                             .inner()
@@ -2903,7 +2901,9 @@ where
                                             &shared.window_id,
                                         );
                                         best_effort_set_tmux_window_background(&shared.window_id);
-                                        best_effort_enable_tmux_window_mouse(&shared.window_id);
+                                        best_effort_configure_tmux_window_scrollback(
+                                            &shared.window_id,
+                                        );
                                         (shared.window_id, pane_id)
                                     }
                                     Err(err) => {
@@ -2998,7 +2998,7 @@ where
                             best_effort_rename_tmux_window(&layout_handle.window_id, &window_title);
                             // Keep blank rows visually consistent with rendered rows in agent TUIs.
                             best_effort_set_tmux_window_background(&layout_handle.window_id);
-                            best_effort_enable_tmux_window_mouse(&layout_handle.window_id);
+                            best_effort_configure_tmux_window_scrollback(&layout_handle.window_id);
                         }
                         let agent_pane = layout_handle
                             .panes
@@ -3091,7 +3091,7 @@ where
                         best_effort_tag_tmux_task_pane(&pane_id, &base_task_id, &session_id);
                         best_effort_set_tmux_pane_remain_on_exit(&pane_id);
                         best_effort_set_tmux_window_background(active_window);
-                        best_effort_enable_tmux_window_mouse(active_window);
+                        best_effort_configure_tmux_window_scrollback(active_window);
                     }
 
                     split_source = Some(pane_id);
@@ -5924,11 +5924,11 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn tmux_mouse_enable_uses_session_for_mouse_and_window_for_history() {
+    fn tmux_scrollback_config_sets_history_limit_without_mouse_override() {
         use std::os::unix::fs::PermissionsExt;
 
         let mut log =
-            TestLog::new("tmux_mouse_enable_uses_session_for_mouse_and_window_for_history");
+            TestLog::new("tmux_scrollback_config_sets_history_limit_without_mouse_override");
         let mut fake_tmux_dir = std::env::temp_dir();
         let timestamp = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5956,25 +5956,29 @@ mod tests {
         let path_with_fake_tmux = format!("{}:{existing_path}", fake_tmux_dir.display());
         let _path_guard = EnvVarGuard::new("PATH", Some(&path_with_fake_tmux));
 
-        super::best_effort_enable_tmux_window_mouse("sess:4");
+        super::best_effort_configure_tmux_window_scrollback("sess:4");
 
         let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
         let _ = writeln!(log.file, "tmux log:\n{tmux_log}");
+
+        // history-limit must be set as a window option on the specific window target.
         assert!(
-            tmux_log.contains("set-option -t sess mouse on"),
-            "expected session-target mouse enable command, got:\n{}",
-            tmux_log
-        );
-        assert!(
-            tmux_log.contains("set-window-option -t sess:4 history-limit 200000"),
+            tmux_log.contains("set-window-option -t sess:4 history-limit 100000"),
             "expected window-target history-limit command, got:\n{}",
             tmux_log
         );
+
+        // The function must NOT set `mouse on` at any level. Session-level mouse
+        // overrides the global `mouse off` set by the TUI startup, breaking native
+        // terminal scrolling (Ghostty, etc.) by causing tmux to intercept wheel
+        // events and send C-Up/C-Down instead.
         assert!(
-            !tmux_log.contains("set-option -t sess:4 mouse on"),
-            "window target should not be used for mouse option, got:\n{}",
+            !tmux_log.contains("mouse"),
+            "must not touch mouse setting (conflicts with global mouse off), got:\n{}",
             tmux_log
         );
+
+        // history-limit should not leak to the session level.
         assert!(
             !tmux_log.contains("set-option -t sess history-limit"),
             "session target should not be used for history-limit option, got:\n{}",
