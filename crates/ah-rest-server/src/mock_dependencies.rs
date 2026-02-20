@@ -542,7 +542,7 @@ impl SessionStore for ScenarioSessionStore {
             .unwrap_or_default())
     }
 
-    fn subscribe_session_events(
+    async fn subscribe_session_events(
         &self,
         session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
@@ -1339,11 +1339,11 @@ impl SessionStore for AcpBridgeSessionStore {
         self.inner.store.get_session_events(session_id).await
     }
 
-    fn subscribe_session_events(
+    async fn subscribe_session_events(
         &self,
         session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
-        self.inner.store.subscribe_session_events(session_id)
+        self.inner.store.subscribe_session_events(session_id).await
     }
 }
 

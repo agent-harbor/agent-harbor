@@ -40,7 +40,7 @@ impl MockControlSessionStore {
     fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         // Use O(1) index lookup to find tenant, then push event
         if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
-            if let Some(tenant) = self.mock_state.get_tenant(&tenant_key) {
+            if let Some(mut tenant) = self.mock_state.get_tenant_mut(&tenant_key) {
                 tenant.push_event(session_id, event);
             }
         }
@@ -232,12 +232,19 @@ impl SessionStore for MockControlSessionStore {
         Ok(Vec::new())
     }
 
-    async fn get_session_events(&self, _session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
-        // For mock tests, return empty events
+    async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>> {
+        // Return stored events from the tenant state for historical retrieval.
+        // This solves the race condition where fast-completing tasks broadcast
+        // events before the SSE client can subscribe.
+        if let Some(tenant_key) = self.mock_state.get_tenant_key_for_session(session_id) {
+            if let Some(tenant) = self.mock_state.get_tenant(&tenant_key) {
+                return Ok(tenant.get_events(session_id));
+            }
+        }
         Ok(Vec::new())
     }
 
-    fn subscribe_session_events(
+    async fn subscribe_session_events(
         &self,
         session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {

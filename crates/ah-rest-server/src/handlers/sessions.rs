@@ -411,27 +411,38 @@ pub async fn stream_session_events(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    let stream: SessionSseStream =
-        if let Some(receiver) = state.session_store.subscribe_session_events(&session_id) {
-            let history = state.session_store.get_session_events(&session_id).await?;
-            let history_stream = stream::iter(history.into_iter().map(session_event_to_sse));
-            let live_stream = BroadcastStream::new(receiver).filter_map(|result| async move {
-                match result {
-                    Ok(event) => Some(session_event_to_sse(event)),
-                    Err(_) => None,
+    tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
+    let stream: SessionSseStream = if let Some(receiver) =
+        state.session_store.subscribe_session_events(&session_id).await
+    {
+        let history = state.session_store.get_session_events(&session_id).await?;
+        tracing::info!(
+            session_id = %session_id,
+            history_count = history.len(),
+            "SSE: subscribed successfully, sending historical events"
+        );
+        let history_stream = stream::iter(history.into_iter().map(session_event_to_sse));
+        let live_stream = BroadcastStream::new(receiver).filter_map(|result| async move {
+            match result {
+                Ok(event) => {
+                    tracing::debug!("SSE: broadcasting live event: {:?}", event);
+                    Some(session_event_to_sse(event))
                 }
-            });
-            Box::pin(history_stream.chain(live_stream))
-        } else {
-            let heartbeat = stream::unfold(0, |count| async move {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                Some((
-                    Ok(Event::default().event("heartbeat").data(format!("heartbeat-{}", count))),
-                    count + 1,
-                ))
-            });
-            Box::pin(heartbeat)
-        };
+                Err(_) => None,
+            }
+        });
+        Box::pin(history_stream.chain(live_stream))
+    } else {
+        tracing::warn!(session_id = %session_id, "SSE: subscription failed, falling back to heartbeat");
+        let heartbeat = stream::unfold(0, |count| async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Some((
+                Ok(Event::default().event("heartbeat").data(format!("heartbeat-{}", count))),
+                count + 1,
+            ))
+        });
+        Box::pin(heartbeat)
+    };
 
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))

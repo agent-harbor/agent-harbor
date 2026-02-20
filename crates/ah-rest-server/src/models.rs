@@ -61,7 +61,7 @@ pub trait SessionStore: Send + Sync {
     async fn get_session_events(&self, session_id: &str) -> anyhow::Result<Vec<SessionEvent>>;
 
     /// Optional subscription for live session events (used by mock implementations).
-    fn subscribe_session_events(
+    async fn subscribe_session_events(
         &self,
         _session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
@@ -335,14 +335,11 @@ impl SessionStore for InMemorySessionStore {
         }
     }
 
-    fn subscribe_session_events(
+    async fn subscribe_session_events(
         &self,
         session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
-        self.broadcasters
-            .try_read()
-            .ok()
-            .and_then(|map| map.get(session_id).map(|tx| tx.subscribe()))
+        self.broadcasters.read().await.get(session_id).map(|tx| tx.subscribe())
     }
 
     async fn get_observed_timeline(
@@ -878,12 +875,28 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        tracing::debug!(
+            session_id = %session_id,
+            event = ?event,
+            "DatabaseSessionStore: storing and broadcasting event"
+        );
         {
             let mut events = self.events.write().await;
             events.entry(session_id.to_string()).or_default().push(event.clone());
         }
         if let Some(sender) = self.broadcasters.read().await.get(session_id) {
+            let receiver_count = sender.receiver_count();
+            tracing::debug!(
+                session_id = %session_id,
+                receiver_count = receiver_count,
+                "DatabaseSessionStore: broadcasting to receivers"
+            );
             let _ = sender.send(event.clone());
+        } else {
+            tracing::warn!(
+                session_id = %session_id,
+                "DatabaseSessionStore: no broadcaster found for session"
+            );
         }
 
         // Spawn auto_snapshot in the background so it doesn't block the socket handler
@@ -935,14 +948,11 @@ impl SessionStore for DatabaseSessionStore {
         Ok(events.get(_session_id).cloned().unwrap_or_default())
     }
 
-    fn subscribe_session_events(
+    async fn subscribe_session_events(
         &self,
         session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
-        self.broadcasters
-            .try_read()
-            .ok()
-            .and_then(|map| map.get(session_id).map(|tx| tx.subscribe()))
+        self.broadcasters.read().await.get(session_id).map(|tx| tx.subscribe())
     }
 
     async fn get_observed_timeline(
