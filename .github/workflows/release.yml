@@ -938,11 +938,24 @@ jobs:
               -ov -format UDZO \
               "AgentHarbor-${VERSION}.dmg"
 
-          # Unlock the keychain for DMG signing (same session issue as app signing)
+          # Unlock the build keychain and sign the DMG.
+          # We pass --keychain explicitly to codesign so it searches the build
+          # keychain directly, rather than relying on the user search list which
+          # does not always persist correctly across GitHub Actions steps on
+          # self-hosted nix-darwin runners.
           /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          /usr/bin/security list-keychains -d user -s "$KEYCHAIN_PATH" /Library/Keychains/System.keychain
+          /usr/bin/security set-key-partition-list \
+              -S apple-tool:,apple:,codesign: \
+              -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-          /usr/bin/codesign --sign "$CODESIGN_IDENTITY" --timestamp "AgentHarbor-${VERSION}.dmg"
+          echo "Signing DMG with identity: $CODESIGN_IDENTITY"
+          echo "Using keychain: $KEYCHAIN_PATH"
+          /usr/bin/security find-identity -v -p codesigning "$KEYCHAIN_PATH"
+
+          /usr/bin/codesign --sign "$CODESIGN_IDENTITY" \
+              --keychain "$KEYCHAIN_PATH" \
+              --timestamp \
+              "AgentHarbor-${VERSION}.dmg"
 
       # Submit the DMG to Apple's notary service and wait for approval.
       # Notarization is skipped in dry-run mode to avoid consuming Apple
