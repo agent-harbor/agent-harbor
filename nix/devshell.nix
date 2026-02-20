@@ -261,6 +261,15 @@
             # Clean up environment variables that might point to wrong tools
             unset DEVELOPER_DIR
             unset SDKROOT
+
+            # Ensure macOS system tools (swift, xcrun, codesign, xcodebuild,
+            # etc.) are available. The devshell uses system-installed Xcode
+            # (see comment in darwinPackages above), but nix-darwin shells
+            # don't include /usr/bin in PATH by default. This is critical
+            # for CI runners where the daemon user has a minimal PATH.
+            if [[ ":$PATH:" != *":/usr/bin:"* ]]; then
+              export PATH="$PATH:/usr/bin"
+            fi
             ${detectChromiumRevision}
 
             # Detect the platform-specific chrome directory (chrome-mac-arm64, chrome-mac, chrome-mac-x64)
