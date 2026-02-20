@@ -2069,19 +2069,22 @@ build-agent-harbor:
         exit 1; \
     fi
     @# Sign in a single shell invocation (see release recipe for details). \
+    KEYCHAIN_FLAG=""; \
     if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
         /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
-        /usr/bin/security list-keychains -d user -s "{{ CODESIGN_KEYCHAIN }}" /Library/Keychains/System.keychain; \
+        /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
+        KEYCHAIN_FLAG="--keychain {{ CODESIGN_KEYCHAIN }}"; \
     fi; \
     echo "🔐 Signing extension bundle..."; \
-    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
     echo "🔐 Signing app bundle..."; \
-    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
         --options runtime \
@@ -2117,24 +2120,27 @@ build-agent-harbor-release:
     fi
     @# Sign both the extension and host app in a single shell invocation. \
     @# On CI (when CODESIGN_KEYCHAIN is set), unlock the build keychain \
-    @# and add it to the search list first. This MUST happen in the same \
-    @# shell as codesign because just runs each recipe line in a separate \
-    @# process, and keychain state (unlocked + search list) does not \
-    @# persist across processes on self-hosted nix-darwin CI runners. \
+    @# and pass --keychain to codesign so it searches the build keychain \
+    @# directly. This avoids reliance on the user keychain search list, \
+    @# which does not persist reliably across processes on self-hosted \
+    @# nix-darwin CI runners. \
+    KEYCHAIN_FLAG=""; \
     if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
         /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
-        /usr/bin/security list-keychains -d user -s "{{ CODESIGN_KEYCHAIN }}" /Library/Keychains/System.keychain; \
+        /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
+        KEYCHAIN_FLAG="--keychain {{ CODESIGN_KEYCHAIN }}"; \
         echo "Build keychain unlocked: {{ CODESIGN_KEYCHAIN }}"; \
     fi; \
     echo "🔐 Signing extension bundle..."; \
-    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --timestamp \
         --options runtime \
         --deep \
         "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
     echo "🔐 Signing app bundle..."; \
-    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --timestamp \
         --options runtime \
