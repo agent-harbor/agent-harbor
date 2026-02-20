@@ -829,14 +829,14 @@ jobs:
           echo "🔐 Signing extension bundle..."
           nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
-              --code-signature-flags runtime \
+              --for-notarization \
               --entitlements-xml-file "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
               "$APP/Contents/Extensions/AgentFSKitExtension.appex"
 
           echo "🔐 Signing app bundle..."
           nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
-              --code-signature-flags runtime \
+              --for-notarization \
               --entitlements-xml-file "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
               "$APP"
 
@@ -887,6 +887,7 @@ jobs:
           echo "🔐 Signing DMG..."
           nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
+              --for-notarization \
               "AgentHarbor-${VERSION}.dmg"
 
       # Submit the DMG to Apple's notary service and wait for approval.
