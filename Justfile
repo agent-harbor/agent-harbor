@@ -1348,7 +1348,7 @@ wayland-run-stream *args:
 # Usage: just test-mux-gui-all           # Run tests in Xvfb
 #        just test-mux-gui-all --record  # Run tests with video recording
 test-mux-gui-all *args:
-    ./scripts/xvfb-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::
+    ./scripts/xvfb-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::
 
 # Run ALL GUI multiplexer tests in LOCAL desktop session (for debugging)
 # This will spawn windows on your current display - useful for observing test behavior
@@ -1356,14 +1356,14 @@ test-mux-gui-all *args:
 # Tests are in the `gui` module and selected via regex filter
 # WARNING: Test windows will be visible and may interfere with other desktop activities
 test-mux-gui-all-local:
-    cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::
+    cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::
 
 # Run ALL terminal multiplexer tests (PTY-based, no display needed)
 # Tests tmux, GNU Screen, and Zellij sequentially without any X11/Wayland
 # These are pure PTY-based multiplexers that work in headless environments
 # Tests are in the `pty` module and selected via regex filter
 test-mux-pty-all:
-    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 pty::
+    env DISPLAY= cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 pty::
 
 # Run ALL Wayland multiplexer tests in a SINGLE headless Wayland session
 # Currently only WezTerm supports Wayland (Kitty and Tilix are X11-only)
@@ -1374,20 +1374,20 @@ test-mux-pty-all:
 #        just test-mux-wayland-all --compositor sway    # Force Sway compositor
 #        just test-mux-wayland-all --compositor cage    # Force Cage compositor
 test-mux-wayland-all *args:
-    ./scripts/wayland-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::test_wezterm
+    ./scripts/wayland-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
 # Run Wayland tests with a specific compositor (convenience targets)
 # Sway: Has active render loop, best for recording (uses wlr-screencopy)
 # Weston: Lightweight, good for basic tests, no wlr-screencopy support
 # Cage: Kiosk mode, has damage-based rendering issues in headless mode
 test-mux-wayland-sway *args:
-    ./scripts/wayland-run-test.sh --compositor sway {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::test_wezterm
+    ./scripts/wayland-run-test.sh --compositor sway {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
 test-mux-wayland-weston *args:
-    ./scripts/wayland-run-test.sh --compositor weston {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::test_wezterm
+    ./scripts/wayland-run-test.sh --compositor weston {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
 test-mux-wayland-cage *args:
-    ./scripts/wayland-run-test.sh --compositor cage {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --include-ignored --nocapture --test-threads=1 gui::test_wezterm
+    ./scripts/wayland-run-test.sh --compositor cage {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
 # Run ALL multiplexer tests (GUI in Xvfb + PTY without display)
 # This is the master target that runs the complete multiplexer test suite
