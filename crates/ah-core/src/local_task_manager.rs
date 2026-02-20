@@ -667,7 +667,7 @@ fn log_contains_codex_prompt_hint(message: &str) -> bool {
         lower.contains("context left") || lower.contains("% context") || lower.contains("% contex");
     let has_codex_prompt_marker = message.contains('›');
 
-    (has_shortcuts && has_context) || (has_codex_prompt_marker && has_context)
+    (has_shortcuts || has_codex_prompt_marker) && has_context
 }
 
 /// Returns `true` if the line starts with a user prompt marker.

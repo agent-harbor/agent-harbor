@@ -91,7 +91,7 @@ fn target_search_roots(profile: &str) -> Vec<PathBuf> {
     let mut roots = Vec::new();
 
     if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        roots.push(PathBuf::from(target_dir).join(&profile));
+        roots.push(PathBuf::from(target_dir).join(profile));
     }
 
     roots.push(
@@ -99,7 +99,7 @@ fn target_search_roots(profile: &str) -> Vec<PathBuf> {
             .join("..")
             .join("..")
             .join("target")
-            .join(&profile),
+            .join(profile),
     );
 
     roots.sort();

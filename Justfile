@@ -121,8 +121,17 @@ RUST_TEST_EXCLUDES_WINDOWS := \
   "--exclude agentfs-fuse-stress --exclude agentfs-interpose-shim --exclude agentfs-winfsp-host " + \
   "--exclude ah-fs-snapshots-daemon --exclude fs-snapshots-test-harness --exclude tests-agentfs-daemon-backstore-integration"
 
+# macOS FUSE package exclusions
+# These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
+# macFUSE must be installed separately from https://osxfuse.github.io/ or via Homebrew.
+# If macFUSE is installed, these packages can be tested individually with:
+#   cargo nextest run -p agentfs-fuse
+RUST_TEST_EXCLUDES_MACOS := \
+  "--exclude agentfs-fuse " + \
+  "--exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
+
 CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
-RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { "" } else { "" }
+RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { "" } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { "" }
 RUST_TEST_SELECTOR_WINDOWS := "-p ah-command-trace-e2e-tests -p ah-command-trace-server -p ah-command-trace-client -p ah-command-trace-proto -p stackable-hooks -p ah-fs-snapshots"
 RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 
@@ -770,7 +779,7 @@ insta-check:
 
 # Lint Rust code
 lint-rust:
-    cargo clippy {{RUST_TEST_SELECTOR_PLATFORM}}
+    cargo clippy {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}
 
 # Format Rust code
 fmt-rust:

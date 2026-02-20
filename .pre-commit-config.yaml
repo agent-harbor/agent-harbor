@@ -77,7 +77,16 @@ repos:
             echo "Skipping clippy in nix build." >&2
             exit 0
           fi
-          exec cargo clippy --workspace --exclude agent-client-protocol --tests --all-targets --all-features --no-deps -- -D warnings
+          # Exclude FUSE-dependent packages on macOS when macFUSE is not installed
+          # macFUSE is an external dependency that requires manual installation
+          EXCLUDES="--exclude agent-client-protocol"
+          FEATURES="--all-features"
+          if [ "$(uname)" = "Darwin" ] && [ ! -d "/Library/Filesystems/macfuse.fs" ]; then
+            EXCLUDES="$EXCLUDES --exclude agentfs-fuse --exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
+            # Skip --all-features on macOS without macFUSE to avoid building FUSE dependencies
+            FEATURES=""
+          fi
+          exec cargo clippy --workspace $EXCLUDES --tests --all-targets $FEATURES --no-deps -- -D warnings
           ' --
         language: system
         files: \.rs$

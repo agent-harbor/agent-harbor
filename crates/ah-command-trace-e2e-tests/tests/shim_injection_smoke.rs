@@ -56,9 +56,9 @@ where
 
     let server_task = tokio::spawn(async move {
         let handler = move |request: Request| {
-            let requests = Arc::clone(&requests_for_handler);
+            let _requests = Arc::clone(&requests_for_handler);
             async move {
-                requests.lock().await.push(request.clone());
+                _requests.lock().await.push(request.clone());
                 match request {
                     Request::Handshake(_) => Some(Response::Handshake(HandshakeResponse {
                         success: true,
@@ -66,6 +66,8 @@ where
                     })),
                     Request::CommandStart(_) => None,
                     Request::CommandChunk(_) => None,
+                    Request::CommandEnd(_) => None,
+                    Request::FileWrite(_) => None,
                 }
             }
         };
