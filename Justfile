@@ -2068,8 +2068,8 @@ build-agent-harbor:
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
     fi
-    @# Sign in a single shell invocation (see release recipe for details). \
-    KEYCHAIN_FLAG=""; \
+    @# Sign in a single shell invocation (see release recipe for details).
+    @KEYCHAIN_FLAG=""; \
     if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
         /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
         /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
@@ -2118,13 +2118,13 @@ build-agent-harbor-release:
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
     fi
-    @# Sign both the extension and host app in a single shell invocation. \
-    @# On CI (when CODESIGN_KEYCHAIN is set), unlock the build keychain \
-    @# and pass --keychain to codesign so it searches the build keychain \
-    @# directly. This avoids reliance on the user keychain search list, \
-    @# which does not persist reliably across processes on self-hosted \
-    @# nix-darwin CI runners. \
-    KEYCHAIN_FLAG=""; \
+    @# Sign both the extension and host app in a single shell invocation.
+    @# On CI (when CODESIGN_KEYCHAIN is set), unlock the build keychain
+    @# and pass --keychain to codesign so it searches the build keychain
+    @# directly. This avoids reliance on the user keychain search list,
+    @# which does not persist reliably across processes on self-hosted
+    @# nix-darwin CI runners.
+    @KEYCHAIN_FLAG=""; \
     if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
         /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
         /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
@@ -2162,13 +2162,25 @@ sign-dmg dmg_path:
     if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
         /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
         /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
-            -s -k "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
+            -s -k "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}" 2>&1 | tail -1; \
         /usr/bin/security list-keychains -d user -s "{{ CODESIGN_KEYCHAIN }}" /Library/Keychains/System.keychain; \
         KEYCHAIN_FLAG="--keychain {{ CODESIGN_KEYCHAIN }}"; \
         echo "Build keychain unlocked: {{ CODESIGN_KEYCHAIN }}"; \
     fi; \
-    echo "🔐 Signing DMG: {{ dmg_path }}"; \
-    codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
+    echo "=== Diagnostic: which codesign ==="; \
+    which codesign; \
+    echo "=== Diagnostic: keychain search list ==="; \
+    /usr/bin/security list-keychains -d user; \
+    echo "=== Diagnostic: find-identity in specific keychain ==="; \
+    /usr/bin/security find-identity -v -p codesigning "{{ CODESIGN_KEYCHAIN }}"; \
+    echo "=== Diagnostic: find-identity in search list ==="; \
+    /usr/bin/security find-identity -v -p codesigning; \
+    echo "=== Diagnostic: try ad-hoc signing first ==="; \
+    /usr/bin/codesign --force --sign - "{{ dmg_path }}" && echo "Ad-hoc signing OK" || echo "Ad-hoc signing FAILED"; \
+    echo "=== Diagnostic: try real signing with /usr/bin/codesign ==="; \
+    echo "Identity: {{ CODESIGN_IDENTITY }}"; \
+    echo "Keychain flag: $KEYCHAIN_FLAG"; \
+    /usr/bin/codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
         --timestamp \
         "{{ dmg_path }}"
     @echo "✅ DMG signed successfully: {{ dmg_path }}"
