@@ -743,9 +743,31 @@ fn task_event_to_activity_row(
             })
         }
 
-        // Status, Log, FileRead, and RawAcpMessage events don't map to activity rows
+        // Log events without tool_execution_id are rendered as agent thoughts
+        // (similar to how view_model/task_execution.rs handles them)
+        CoreSessionEvent::Log {
+            message,
+            tool_execution_id: None,
+            level,
+            ..
+        } => {
+            use ah_domain_types::LogLevel;
+            let thought = match level {
+                LogLevel::Error => format!("Error: {}", message),
+                LogLevel::Warn => format!("Warning: {}", message),
+                LogLevel::Info => message.clone(),
+                LogLevel::Debug | LogLevel::Trace => format!("Debug: {}", message),
+            };
+            Some(AgentActivityRow::AgentThought { thought })
+        }
+        // Log events with tool_execution_id are associated with specific tools,
+        // but we don't have a good way to update existing tool rows here.
+        // Status, FileRead, and RawAcpMessage events don't map to activity rows.
         CoreSessionEvent::Status { .. }
-        | CoreSessionEvent::Log { .. }
+        | CoreSessionEvent::Log {
+            tool_execution_id: Some(_),
+            ..
+        }
         | CoreSessionEvent::FileRead { .. }
         | CoreSessionEvent::RawAcpMessage { .. }
         | CoreSessionEvent::WorkspacePrepared { .. } => None,
