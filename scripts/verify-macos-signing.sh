@@ -36,6 +36,11 @@
 
 set -euo pipefail
 
+# Use the system xcrun directly. The Nix dev shell may set SDKROOT to an
+# empty string, which breaks xcrun's SDK lookup ("unable to find sdk: 'macosx'").
+# System tools like `stapler` must be invoked via the system xcrun.
+XCRUN=/usr/bin/xcrun
+
 # Color output helpers
 red() { printf "\033[0;31m%s\033[0m\n" "$*"; }
 yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
@@ -388,7 +393,7 @@ test_stapled_ticket() {
   # stapler validate works on both .app and .dmg
   local stapler_output
   local stapler_exit=0
-  stapler_output=$(xcrun stapler validate "$target" 2>&1) || stapler_exit=$?
+  stapler_output=$($XCRUN stapler validate "$target" 2>&1) || stapler_exit=$?
 
   if [[ $VERBOSE == true ]]; then
     echo "$stapler_output" | sed 's/^/        /'
