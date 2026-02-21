@@ -123,7 +123,7 @@ fn enter_on_existing_task_focuses_task_window_like_open_button() {
             estimated_output_tokens: 0,
             cumulative_running: chrono::Duration::zero(),
             last_running_start: None,
-            token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+            token_usage: Default::default(),
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
         },
