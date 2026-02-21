@@ -28,16 +28,16 @@
 //! See the AgentFS documentation for available configuration options.
 
 use agentfs_core::FsConfig;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "fuse")))]
 use agentfs_fuse_host::AgentFsFuse;
 use anyhow::Result;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "fuse")))]
 use anyhow::anyhow;
 use clap::Parser;
 use std::fs;
 use std::path::PathBuf;
 use tracing::info;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "fuse"))))]
 use tracing::warn;
 
 /// AgentFS FUSE filesystem host
@@ -139,7 +139,7 @@ fn main() -> Result<()> {
 
     info!("Configuration loaded: {:?}", config);
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "fuse")))]
     {
         let filesystem = AgentFsFuse::new(config.clone())?;
         let notifier_reg = filesystem.notifier_registration();
@@ -199,7 +199,7 @@ fn main() -> Result<()> {
         }
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "fuse"))))]
     {
         warn!("FUSE support not available on this platform.");
         info!(
@@ -293,7 +293,7 @@ mod tests {
 
     /// Verifies that the AgentFsFuse adapter can be successfully created
     /// with a default FsConfig when the FUSE feature is enabled.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "fuse")))]
     #[test]
     fn test_adapter_creation() {
         let config = FsConfig::default();
