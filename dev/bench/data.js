@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1771590372275,
+  "lastUpdate": 1771652636248,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -532,6 +532,120 @@ window.BENCHMARK_DATA = {
           {
             "name": "Portable Tarball (x86_64-linux)",
             "value": 19241198,
+            "unit": "bytes",
+            "extra": "18.3 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": false,
+          "id": "50854b05cce4b2f71fdcf47cf1da407da7370c86",
+          "message": "docs(release): document CI vs local notarization differences and unification TODO\n\nAdd a comment block in the release workflow explaining why the\nnotarize/staple/verify steps are kept inline rather than using the\nshared `just notarize-local` script, and outline steps toward\nunifying the two code paths.\n\nCo-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>",
+          "timestamp": "2026-02-21T06:54:15+02:00",
+          "tree_id": "3d3b56889a1a2989da1dde3a6ca182cf4cbee32a",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/50854b05cce4b2f71fdcf47cf1da407da7370c86"
+        },
+        "date": 1771652635033,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 58024804,
+            "unit": "bytes",
+            "extra": "55.3 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 182323040,
+            "unit": "bytes",
+            "extra": "173.9 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 56907008,
+            "unit": "bytes",
+            "extra": "54.3 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 181287732,
+            "unit": "bytes",
+            "extra": "172.9 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1131750,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 16123900,
+            "unit": "bytes",
+            "extra": "15.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 99404728,
+            "unit": "bytes",
+            "extra": "94.8 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 58835380,
+            "unit": "bytes",
+            "extra": "56.1 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 287042988,
+            "unit": "bytes",
+            "extra": "273.7 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 57717096,
+            "unit": "bytes",
+            "extra": "55.0 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 285864903,
+            "unit": "bytes",
+            "extra": "272.6 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1132828,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 16260464,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 86614249,
+            "unit": "bytes",
+            "extra": "82.6 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 19241068,
             "unit": "bytes",
             "extra": "18.3 MB"
           }
