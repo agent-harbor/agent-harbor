@@ -288,54 +288,24 @@ impl ScenarioAgent {
         );
         if let Some(tx) = &*self.notifier.lock().await {
             for (idx, note) in updates.into_iter().enumerate() {
-                // Add delay before each notification to simulate realistic streaming
-                // (skip delay for first notification to avoid initial lag)
-                if idx > 0 {
-                    sleep(Duration::from_millis(100)).await;
-                }
                 // Check for cancellation between notifications
                 if self.get_cancel_flag(session_id).await {
                     return true;
                 }
                 let _ = tx.send(note);
+                // Yield to allow IO loop to process - minimal overhead
+                if idx % 5 == 4 {
+                    tokio::task::yield_now().await;
+                }
             }
             return false;
         }
 
         if let Some(conn) = &*self.client_conn.lock().await {
             for (idx, note) in updates.into_iter().enumerate() {
-                // Add delay before each notification to simulate realistic streaming
-                // (skip delay for first notification to avoid initial lag)
-                if idx > 0 {
-                    sleep(Duration::from_millis(100)).await;
-                }
                 // Check for cancellation between notifications
                 if self.get_cancel_flag(session_id).await {
                     return true;
-                }
-                // Log the notification being sent for debugging
-                let update_type = match &note.update {
-                    SessionUpdate::ToolCall(_) => "ToolCall",
-                    SessionUpdate::ToolCallUpdate(_) => "ToolCallUpdate",
-                    SessionUpdate::AgentThoughtChunk { .. } => "AgentThoughtChunk",
-                    SessionUpdate::AgentMessageChunk { .. } => "AgentMessageChunk",
-                    SessionUpdate::UserMessageChunk { .. } => "UserMessageChunk",
-                    SessionUpdate::Plan(_) => "Plan",
-                    SessionUpdate::AvailableCommandsUpdate { .. } => "AvailableCommandsUpdate",
-                    SessionUpdate::CurrentModeUpdate { .. } => "CurrentModeUpdate",
-                };
-                // Write to file for debugging
-                use std::io::Write;
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("/tmp/mock_agent_debug.log")
-                {
-                    let _ = writeln!(
-                        f,
-                        "[DEBUG mock-agent] stream_notifications: sending {} notification",
-                        update_type
-                    );
                 }
                 tracing::debug!(
                     session_id = %session_id,
@@ -343,12 +313,25 @@ impl ScenarioAgent {
                     update_type = ?std::mem::discriminant(&note.update),
                     "stream_notifications: sending ACP notification"
                 );
+                // Send notification via the SDK
                 let _ = conn.notify(
                     CLIENT_METHOD_NAMES.session_update,
                     Some(
-                        agent_client_protocol_schema::AgentNotification::SessionNotification(note),
+                        agent_client_protocol_schema::AgentNotification::SessionNotification(
+                            note.clone(),
+                        ),
                     ),
                 );
+                // Flush stdout after each notification to ensure the client receives it
+                // before we send the response. This is critical for notifications sent
+                // just before EndTurn, as the process may be killed after the response.
+                use tokio::io::AsyncWriteExt;
+                let _ = tokio::io::stdout().flush().await;
+
+                // Yield every few notifications to give IO loop a chance to write
+                if idx % 3 == 2 {
+                    tokio::task::yield_now().await;
+                }
             }
         }
         false
@@ -507,6 +490,17 @@ impl Agent for ScenarioAgent {
 
                 // Stream notifications and check if cancellation occurred mid-flight
                 cancelled = self.stream_notifications(transcript.live.clone(), &session_id).await;
+
+                // CRITICAL: Yield to allow the SDK's IO loop to write queued notifications
+                // The notify() calls queue data but don't write immediately - the IO loop
+                // must run to flush the write buffer.
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+
+                // Small delay to allow the SDK's IO loop to write queued notifications
+                // before we return the PromptResponse.
+                sleep(Duration::from_millis(50)).await;
 
                 // Wait for all pending terminal tasks to complete before returning.
                 // This ensures that ToolCallUpdate notifications with terminal output

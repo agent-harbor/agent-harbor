@@ -1237,9 +1237,12 @@ impl AcpAgentSession {
                         });
                         let _ = process.stdin_writer.send(cancel_notification.to_string()).await;
 
-                        // Give a short grace period, then kill if still running
+                        // Give a longer grace period to allow the output processor to read
+                        // any remaining notifications (like AgentMessageChunk from llmResponse)
+                        // before we kill the process. The notifications are sent before the
+                        // PromptResponse but may still be in the pipe buffer.
                         drop(process_guard);
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
                         let mut process_guard = agent_process.lock().await;
                         if let Some(process) = process_guard.as_mut() {
