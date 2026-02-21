@@ -36,10 +36,11 @@
 
 set -euo pipefail
 
-# Use the system xcrun directly. The Nix dev shell may set SDKROOT to an
-# empty string, which breaks xcrun's SDK lookup ("unable to find sdk: 'macosx'").
-# System tools like `stapler` must be invoked via the system xcrun.
+# Use system paths for macOS tools. The Nix dev shell may not include
+# /usr/sbin on PATH (where spctl lives) and may set SDKROOT to an empty
+# string which breaks xcrun's SDK lookup ("unable to find sdk: 'macosx'").
 XCRUN=/usr/bin/xcrun
+SPCTL=/usr/sbin/spctl
 
 # Color output helpers
 red() { printf "\033[0;31m%s\033[0m\n" "$*"; }
@@ -426,7 +427,7 @@ test_gatekeeper_assessment() {
   # spctl --assess for applications
   local spctl_output
   local spctl_exit=0
-  spctl_output=$(spctl --assess --type execute --verbose "$app_path" 2>&1) || spctl_exit=$?
+  spctl_output=$($SPCTL --assess --type execute --verbose "$app_path" 2>&1) || spctl_exit=$?
 
   if [[ $VERBOSE == true ]]; then
     echo "$spctl_output" | sed 's/^/        /'
@@ -535,7 +536,7 @@ test_dmg_signature() {
   if [[ $SKIP_GATEKEEPER == false ]]; then
     local spctl_output
     local spctl_exit=0
-    spctl_output=$(spctl --assess --type open --context context:primary-signature --verbose "$dmg_path" 2>&1) || spctl_exit=$?
+    spctl_output=$($SPCTL --assess --type open --context context:primary-signature --verbose "$dmg_path" 2>&1) || spctl_exit=$?
 
     if [[ $spctl_exit -eq 0 ]]; then
       pass "DMG passes Gatekeeper assessment"
