@@ -62,10 +62,10 @@ DEFAULT_APP_PATH="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/Agent
 CRED_TEMP_DIR=""
 
 # Color output helpers
-red()    { printf "\033[0;31m%s\033[0m\n" "$*" >&2; }
+red() { printf "\033[0;31m%s\033[0m\n" "$*" >&2; }
 yellow() { printf "\033[1;33m%s\033[0m\n" "$*" >&2; }
-green()  { printf "\033[0;32m%s\033[0m\n" "$*" >&2; }
-blue()   { printf "\033[0;34m%s\033[0m\n" "$*" >&2; }
+green() { printf "\033[0;32m%s\033[0m\n" "$*" >&2; }
+blue() { printf "\033[0;34m%s\033[0m\n" "$*" >&2; }
 
 # -----------------------------------------------------------------------------
 # Usage
@@ -115,32 +115,32 @@ MAX_WAIT=1800
 
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --skip-build)
-      SKIP_BUILD=true
-      shift
-      ;;
-    --skip-dmg)
-      SKIP_DMG=true
-      shift
-      ;;
-    --dmg)
-      DMG_PATH="$2"
-      SKIP_BUILD=true
-      SKIP_DMG=true
-      shift 2
-      ;;
-    --max-wait)
-      MAX_WAIT="$2"
-      shift 2
-      ;;
-    --help|-h)
-      usage
-      ;;
-    *)
-      red "Error: Unknown option: $1"
-      echo "Run with --help for usage information." >&2
-      exit 1
-      ;;
+  --skip-build)
+    SKIP_BUILD=true
+    shift
+    ;;
+  --skip-dmg)
+    SKIP_DMG=true
+    shift
+    ;;
+  --dmg)
+    DMG_PATH="$2"
+    SKIP_BUILD=true
+    SKIP_DMG=true
+    shift 2
+    ;;
+  --max-wait)
+    MAX_WAIT="$2"
+    shift 2
+    ;;
+  --help | -h)
+    usage
+    ;;
+  *)
+    red "Error: Unknown option: $1"
+    echo "Run with --help for usage information." >&2
+    exit 1
+    ;;
   esac
 done
 
@@ -226,7 +226,7 @@ prepare_api_key_file() {
 
   # Decode the base64-encoded .p8 key to a temporary file
   local p8_path="$CRED_TEMP_DIR/AuthKey.p8"
-  echo "$NOTARY_API_KEY" | base64 --decode > "$p8_path"
+  echo "$NOTARY_API_KEY" | base64 --decode >"$p8_path"
 
   # Use rcodesign to bundle the key components into a single JSON file.
   # This is the format expected by --api-key-file.
@@ -271,8 +271,8 @@ step_create_dmg() {
     else
       yellow "Skipping DMG creation (--skip-dmg)"
       # Find the most recently created DMG in the project root
-      DMG_PATH=$(find "$PROJECT_ROOT" -maxdepth 1 -name "AgentHarbor-*.dmg" -type f -print0 2>/dev/null \
-        | xargs -0 ls -t 2>/dev/null | head -1 || true)
+      DMG_PATH=$(find "$PROJECT_ROOT" -maxdepth 1 -name "AgentHarbor-*.dmg" -type f -print0 2>/dev/null |
+        xargs -0 ls -t 2>/dev/null | head -1 || true)
       if [[ -z "$DMG_PATH" ]]; then
         red "Error: No existing DMG found. Run without --skip-dmg or specify --dmg PATH."
         exit 1
@@ -304,8 +304,8 @@ step_create_dmg() {
   just build-dmg "$app_path"
 
   # Find the DMG that was just created (build-dmg.sh names it AgentHarbor-<version>.dmg)
-  DMG_PATH=$(find "$PROJECT_ROOT" -maxdepth 1 -name "AgentHarbor-*.dmg" -type f -print0 2>/dev/null \
-    | xargs -0 ls -t 2>/dev/null | head -1 || true)
+  DMG_PATH=$(find "$PROJECT_ROOT" -maxdepth 1 -name "AgentHarbor-*.dmg" -type f -print0 2>/dev/null |
+    xargs -0 ls -t 2>/dev/null | head -1 || true)
 
   if [[ -z "$DMG_PATH" || ! -f "$DMG_PATH" ]]; then
     red "Error: DMG was not created. Check build-dmg output above."
@@ -336,8 +336,8 @@ step_notarize_and_staple() {
     --api-key-file "$API_KEY_JSON" \
     --staple \
     --max-wait-seconds "$MAX_WAIT" \
-    "$DMG_PATH" \
-    || submit_exit=$?
+    "$DMG_PATH" ||
+    submit_exit=$?
 
   if [[ $submit_exit -ne 0 ]]; then
     red ""
