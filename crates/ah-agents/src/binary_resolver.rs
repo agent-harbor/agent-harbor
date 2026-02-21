@@ -32,6 +32,7 @@ pub(crate) fn resolve_preferred_binary(
     binary_name: &str,
     override_env_var: &str,
 ) -> ResolvedBinary {
+    // 1. Explicit environment variable override takes highest priority.
     if let Some(value) = std::env::var_os(override_env_var) {
         let value = value.to_string_lossy();
         let trimmed = value.trim();
@@ -44,15 +45,9 @@ pub(crate) fn resolve_preferred_binary(
         }
     }
 
-    if binary_name.eq_ignore_ascii_case("codex") {
-        if let Some(path) = resolve_latest_codex_on_path(binary_name) {
-            return ResolvedBinary {
-                path,
-                source: ResolvedBinarySource::Path,
-            };
-        }
-    }
-
+    // 2. Check user-preferred directories FIRST (e.g., ~/.local/bin, ~/.cargo/bin).
+    //    This ensures locally-installed binaries are preferred over Nix devshell
+    //    versions even when the Nix binary is on PATH.
     if let Some(home) = ah_core::resolve_real_user_home() {
         for candidate_dir in preferred_user_bin_dirs(&home) {
             let candidate = candidate_dir.join(binary_name);
@@ -77,6 +72,18 @@ pub(crate) fn resolve_preferred_binary(
         }
     }
 
+    // 3. For Codex specifically, do version-aware PATH resolution to pick the
+    //    highest version available (preferring non-Nix binaries when available).
+    if binary_name.eq_ignore_ascii_case("codex") {
+        if let Some(path) = resolve_latest_codex_on_path(binary_name) {
+            return ResolvedBinary {
+                path,
+                source: ResolvedBinarySource::Path,
+            };
+        }
+    }
+
+    // 4. Fall back to standard PATH lookup.
     let binary_path =
         which::which(binary_name).ok().and_then(|p| p.to_str().map(|s| s.to_string()));
     if let Some(path) = binary_path {
@@ -110,26 +117,24 @@ fn resolve_latest_codex_on_path(binary_name: &str) -> Option<String> {
         return Some(candidates[0].to_string_lossy().to_string());
     }
 
-    // Inside Nix shells prefer Nix-store Codex binaries over user/homebrew installs
-    // so dashboard runs match the pinned dev-shell toolchain.
-    if running_in_nix_shell() {
-        if let Some(best_nix_idx) = select_best_version_index(&candidates, is_nix_store_path) {
-            return Some(candidates[best_nix_idx].to_string_lossy().to_string());
-        }
-        if let Some(first_nix_idx) = first_matching_index(&candidates, is_nix_store_path) {
-            return Some(candidates[first_nix_idx].to_string_lossy().to_string());
-        }
+    // Prefer locally-installed binaries (non-Nix) over Nix devshell binaries when available.
+    // This allows developers to use their own installed versions (e.g., from npm/homebrew)
+    // rather than being forced to use the potentially older Nix-pinned version.
+    // The AH_CODEX_BINARY env var can still be used for explicit overrides.
+    if let Some(best_local_idx) = select_best_version_index(&candidates, |p| !is_nix_store_path(p))
+    {
+        return Some(candidates[best_local_idx].to_string_lossy().to_string());
+    }
+    if let Some(first_local_idx) = first_matching_index(&candidates, |p| !is_nix_store_path(p)) {
+        return Some(candidates[first_local_idx].to_string_lossy().to_string());
     }
 
+    // Fall back to Nix store binaries if no local install is available.
     if let Some(best_index) = select_best_version_index(&candidates, |_| true) {
         return Some(candidates[best_index].to_string_lossy().to_string());
     }
 
     Some(candidates[0].to_string_lossy().to_string())
-}
-
-fn running_in_nix_shell() -> bool {
-    std::env::var_os("IN_NIX_SHELL").is_some_and(|value| !value.is_empty())
 }
 
 fn is_nix_store_path(path: &Path) -> bool {
@@ -379,25 +384,65 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[serial]
-    fn codex_prefers_nix_store_when_in_nix_shell() {
-        let (mut log, log_path) = create_test_log("codex_prefers_nix_store_when_in_nix_shell");
+    fn codex_prefers_user_local_bin_over_nix_store() {
+        let (mut log, log_path) = create_test_log("codex_prefers_user_local_bin_over_nix_store");
 
         let home = TempDir::new().expect("temp home");
         let _home_guard = EnvVarGuard::set_home(home.path());
         let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
+        // Even inside a nix shell, local installs should be preferred.
         let _nix_guard = EnvVarGuard::set("IN_NIX_SHELL", "1");
 
-        let homebrew_dir = TempDir::new().expect("homebrew path dir");
-        let homebrew_codex = homebrew_dir.path().join("codex");
-        write_codex_executable(&homebrew_codex, "0.98.0");
+        // Put a codex in the user-preferred directory (~/.local/bin)
+        let local_bin = home.path().join(".local").join("bin");
+        let local_codex = local_bin.join("codex");
+        write_codex_executable(&local_codex, "0.98.0");
 
         let nix_root = TempDir::new().expect("nix path root");
         let nix_bin = nix_root.path().join("nix").join("store").join("codex-rs").join("bin");
         let nix_codex = nix_bin.join("codex");
         write_codex_executable(&nix_codex, "0.64.0");
 
-        // Keep the non-nix (newer) Codex first to verify nix-shell preference.
-        let joined = std::env::join_paths([homebrew_dir.path(), &nix_bin]).expect("join PATH");
+        // Only nix Codex is on PATH; local install is in user-preferred dir.
+        let joined = std::env::join_paths([&nix_bin]).expect("join PATH");
+        let _path_guard = EnvVarGuard::set("PATH", joined);
+
+        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        writeln!(log, "Resolved: {:?}", resolved).ok();
+
+        assert_eq!(
+            resolved.path,
+            local_codex.to_string_lossy().to_string(),
+            "expected user-local Codex over nix-store; log: {}",
+            format_log_hint(&log_path, &mut log)
+        );
+        assert_eq!(
+            resolved.source,
+            ResolvedBinarySource::UserPreferred,
+            "expected UserPreferred source; log: {}",
+            format_log_hint(&log_path, &mut log)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn codex_falls_back_to_nix_store_when_no_local_install() {
+        let (mut log, log_path) =
+            create_test_log("codex_falls_back_to_nix_store_when_no_local_install");
+
+        let home = TempDir::new().expect("temp home");
+        let _home_guard = EnvVarGuard::set_home(home.path());
+        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
+        let _nix_guard = EnvVarGuard::set("IN_NIX_SHELL", "1");
+
+        // Only provide a nix-store Codex (no local install).
+        let nix_root = TempDir::new().expect("nix path root");
+        let nix_bin = nix_root.path().join("nix").join("store").join("codex-rs").join("bin");
+        let nix_codex = nix_bin.join("codex");
+        write_codex_executable(&nix_codex, "0.64.0");
+
+        let joined = std::env::join_paths([&nix_bin]).expect("join PATH");
         let _path_guard = EnvVarGuard::set("PATH", joined);
 
         let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
@@ -406,7 +451,7 @@ mod tests {
         assert_eq!(
             resolved.path,
             nix_codex.to_string_lossy().to_string(),
-            "expected Nix-store Codex in nix shell; log: {}",
+            "expected Nix-store Codex when no local install; log: {}",
             format_log_hint(&log_path, &mut log)
         );
         assert_eq!(

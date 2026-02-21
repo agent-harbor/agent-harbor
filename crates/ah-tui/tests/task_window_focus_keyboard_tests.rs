@@ -88,6 +88,7 @@ fn enter_on_existing_task_focuses_task_window_like_open_button() {
         timestamp: "2026-02-09".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
     vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
         TaskExecutionViewModel {
@@ -108,11 +109,23 @@ fn enter_on_existing_task_focuses_task_window_like_open_button() {
                 activity_entries: vec![],
                 pause_delete_buttons: "Pause".to_string(),
             },
-            recent_output: Vec::new(),
+            recent_output: std::collections::VecDeque::new(),
             arena: None,
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
+            show_logs: false,
+            arena_originated: false,
+            battle_complete: false,
+            started_at: None,
+            stopped_at: None,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
+            token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+            collapsed_winner_session_id: None,
+            last_tool_use_event: None,
         },
     )));
     vm.focus_element = DashboardFocusState::ExistingTask(0);

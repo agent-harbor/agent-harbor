@@ -632,11 +632,8 @@ impl TaskEntryViewModel {
                 // Regression guard: empty draft textareas can expose many blank lines, which
                 // traps Down navigation inside the textarea and prevents reaching existing tasks.
                 // Treat "all blank" content as navigationally empty so Down can bubble.
-                let is_effectively_empty = self
-                    .description
-                    .lines()
-                    .iter()
-                    .all(|line| line.trim().is_empty());
+                let is_effectively_empty =
+                    self.description.lines().iter().all(|line| line.trim().is_empty());
                 if is_effectively_empty && !shift_pressed {
                     return KeyboardOperationResult::Bubble {
                         operation: KeyboardOperation::MoveToNextLine,

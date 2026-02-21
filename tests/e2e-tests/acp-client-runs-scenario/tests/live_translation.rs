@@ -61,6 +61,17 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
 
+/// Check if required binaries are available for live E2E tests.
+async fn check_binaries_available() -> Result<()> {
+    let binaries = ["llm-api-proxy", "opencode-local"];
+    for binary in binaries {
+        if which::which(binary).is_err() {
+            anyhow::bail!("Required binary '{}' not found in PATH", binary);
+        }
+    }
+    Ok(())
+}
+
 /// Initialize logging for tests
 fn init_logging() {
     let _ = tracing_subscriber::fmt()

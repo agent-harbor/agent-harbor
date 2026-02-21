@@ -17,13 +17,13 @@
 mod common;
 mod support;
 
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use ah_tui::settings::KeyboardOperation;
 use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{
     DashboardFocusState, ModalState, MouseAction, TaskCardType, TaskExecutionFocusState,
     TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel, ViewModel,
 };
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
 use proptest::prelude::*;
 use ratatui::layout::Rect;
@@ -56,6 +56,7 @@ fn push_running_task_card(vm: &mut ViewModel, task_id: &str) {
         timestamp: "2026-02-13".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     vm.task_cards.push(Arc::new(Mutex::new(TaskExecutionViewModel {
@@ -76,17 +77,21 @@ fn push_running_task_card(vm: &mut ViewModel, task_id: &str) {
             activity_entries: vec![],
             pause_delete_buttons: String::new(),
         },
-        recent_output: Vec::new(),
+        recent_output: std::collections::VecDeque::new(),
         arena: None,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
         show_logs: false,
         arena_originated: false,
+        battle_complete: false,
         started_at: None,
         stopped_at: None,
         estimated_input_tokens: 0,
         estimated_output_tokens: 0,
+        cumulative_running: chrono::Duration::zero(),
+        last_running_start: None,
+        token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     })));
@@ -156,8 +161,7 @@ proptest! {
         if let Some(card) = vm.draft_cards.first_mut() {
             card.description = tui_textarea::TextArea::default();
             if blank_lines > 0 {
-                let blanks = std::iter::repeat("")
-                    .take(blank_lines)
+                let blanks = std::iter::repeat_n("", blank_lines)
                     .collect::<Vec<_>>()
                     .join("\n");
                 card.description.insert_str(&blanks);

@@ -1089,8 +1089,8 @@ impl TestMultiplexer for TmuxMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::{OsStr, OsString};
     use ci_skip_tracker::skip_in_ci;
+    use std::ffi::{OsStr, OsString};
     use std::io::Write;
 
     struct TestLog {
@@ -2505,7 +2505,8 @@ case "$cmd" in
 esac
 "#;
         std::fs::write(&fake_tmux, script).expect("write fake tmux script");
-        let mut perms = std::fs::metadata(&fake_tmux).expect("read fake tmux metadata").permissions();
+        let mut perms =
+            std::fs::metadata(&fake_tmux).expect("read fake tmux metadata").permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_tmux, perms).expect("chmod fake tmux script");
 
@@ -2538,8 +2539,8 @@ esac
             "stale socket should be removed during recovery"
         );
 
-        let fake_log_contents =
-            std::fs::read_to_string(&fake_tmux_log).unwrap_or_else(|_| "<missing fake tmux log>".to_string());
+        let fake_log_contents = std::fs::read_to_string(&fake_tmux_log)
+            .unwrap_or_else(|_| "<missing fake tmux log>".to_string());
         let _ = writeln!(
             log.file,
             "fake_tmux_log={} stale_socket={} result={:?}\n{}",

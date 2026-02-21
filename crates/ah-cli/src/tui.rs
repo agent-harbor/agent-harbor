@@ -536,6 +536,11 @@ impl TuiArgs {
         experimental_features: Option<Vec<ExperimentalFeature>>,
         config: &crate::config::Config,
     ) -> Result<()> {
+        // Prefer a healthy tmux binary on PATH before any tmux interactions.
+        // This is best-effort and never fails; if no healthy candidate is found,
+        // later tmux commands will report their own errors.
+        crate::tmux_binary::prefer_healthy_tmux_binary_on_path();
+
         let tui_config = config.tui().clone();
         let repositories_config = config.repositories().cloned();
         match self.subcommand {

@@ -244,10 +244,7 @@ pub async fn prepare_session_claude_home(
                                 break;
                             }
                             Err(e) => {
-                                warn!(
-                                    "Pre-launch OAuth refresh failed for {:?}: {}",
-                                    cred_path, e
-                                );
+                                warn!("Pre-launch OAuth refresh failed for {:?}: {}", cred_path, e);
                                 // Try the next credential file location.
                             }
                         }

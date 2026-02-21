@@ -93,6 +93,7 @@ mod event_processing_tests {
             timestamp: "2024-01-01T12:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         use ah_tui::view_model::{
@@ -126,8 +127,9 @@ mod event_processing_tests {
                 activity_entries: vec![],
                 pause_delete_buttons: "Pause | Delete".to_string(),
             },
-            recent_output: Vec::new(),
+            recent_output: std::collections::VecDeque::new(),
             arena_originated: false,
+            battle_complete: false,
             arena: None,
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
@@ -137,6 +139,9 @@ mod event_processing_tests {
             stopped_at: None,
             estimated_input_tokens: 0,
             estimated_output_tokens: 0,
+            cumulative_running: chrono::Duration::zero(),
+            last_running_start: None,
+            token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
         };
@@ -253,6 +258,8 @@ mod event_processing_tests {
                     completed,
                     status,
                     pipeline: _,
+                    start_time: _,
+                    end_time: _,
                 } => {
                     assert_eq!(tool_name, "run_terminal_cmd");
                     assert_eq!(tool_execution_id, "tool_exec_123");
@@ -307,6 +314,8 @@ mod event_processing_tests {
                     completed,
                     status,
                     pipeline: _,
+                    start_time: _,
+                    end_time: _,
                 } => {
                     assert_eq!(tool_name, "run_terminal_cmd");
                     assert_eq!(tool_execution_id, "tool_exec_123");
@@ -370,6 +379,8 @@ mod event_processing_tests {
                     completed,
                     status,
                     pipeline: _,
+                    start_time: _,
+                    end_time: _,
                 } => {
                     assert_eq!(tool_name, "run_terminal_cmd");
                     assert_eq!(tool_execution_id, "tool_exec_123");
