@@ -811,19 +811,10 @@ async fn test_read_through_via_rest_api() {
 /// This test exercises a more complex scenario that combines read and write
 /// operations to verify full filesystem functionality through the REST API.
 ///
-/// NOTE: This test is currently ignored due to a bug in mock-agent.
-///
-/// The multi_file_operation.yaml scenario has multiple exchanges (read → write → write)
-/// that cause the mock-agent to hang during REST harness execution.
-///
-/// Root cause: The mock-agent's scenario executor doesn't properly handle multiple
-/// sequential agentFileReads/agentEdits operations in REST mode.
-///
-/// To fix: Investigate mock-agent's executor.rs for proper sequencing of multiple
-/// file operations in a single scenario.
-///
-/// The simpler write_marker and read_seeded_file scenarios ARE verified by other tests.
-#[ignore = "Bug: mock-agent hangs on multi-exchange scenarios via REST - needs executor.rs fix"]
+/// The multi_file_operation.yaml scenario exercises:
+/// - Reading a pre-seeded file (verifies read-through)
+/// - Creating a new marker file (verifies write isolation)
+/// - Additional writes to verify persistence
 #[tokio::test(flavor = "multi_thread")]
 async fn test_multi_file_operations_via_rest_api() {
     init_tracing();
