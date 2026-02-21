@@ -2383,6 +2383,15 @@ verify-macos-signing-local target:
     fi
     ./scripts/verify-macos-signing.sh --skip-notarization "{{ target }}"
 
+# Requires NOTARY_API_KEY, NOTARY_API_KEY_ID, NOTARY_API_ISSUER_ID env vars (same as CI).
+# Run the full local release pipeline: build → sign → DMG → notarize → staple → verify
+notarize-local *args:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: notarize-local requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/notarize-local.sh {{ args }}
+
 # Generate DMG background image (requires ImageMagick)
 # Creates a simple drag-to-Applications background image
 generate-dmg-background:
