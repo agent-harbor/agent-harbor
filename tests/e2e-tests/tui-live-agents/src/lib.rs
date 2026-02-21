@@ -39,6 +39,7 @@
 //! By default, tests use the `mock-tui-dashboard` binary for deterministic behavior.
 //! Set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` for real agent tests.
 
+pub mod authenticated;
 pub mod harness;
 
 /// Check if tmux is available on the system.
@@ -56,24 +57,32 @@ pub fn mock_dashboard_available() -> bool {
     binary.exists()
 }
 
+fn workspace_target_debug_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent() // tests/e2e-tests
+        .and_then(|p| p.parent()) // tests
+        .and_then(|p| p.parent()) // workspace root
+        .expect("Failed to find workspace root")
+        .join("target")
+        .join("debug")
+}
+
 /// Get the path to the dashboard binary to use for tests.
 ///
 /// Prefers `mock-tui-dashboard` (deterministic, fast startup).
 /// Falls back to `ah` binary in the same target directory.
 pub fn dashboard_binary_path() -> std::path::PathBuf {
-    // Check for mock-tui-dashboard in cargo target directories.
-    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent() // tests/e2e-tests
-        .and_then(|p| p.parent()) // tests
-        .and_then(|p| p.parent()) // workspace root
-        .expect("Failed to find workspace root");
-
-    let mock_path = workspace_root.join("target").join("debug").join("mock-tui-dashboard");
+    let mock_path = workspace_target_debug_dir().join("mock-tui-dashboard");
 
     if mock_path.exists() {
         return mock_path;
     }
 
     // Fall back to `ah` binary in the same target directory.
-    workspace_root.join("target").join("debug").join("ah")
+    real_dashboard_binary_path()
+}
+
+/// Get the path to the real `ah` dashboard binary (non-mock).
+pub fn real_dashboard_binary_path() -> std::path::PathBuf {
+    workspace_target_debug_dir().join("ah")
 }

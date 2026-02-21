@@ -253,6 +253,18 @@ Legend:
   `SandboxCommandStarted` and `CommandStart` handlers also update `metadata.repository` when `cwd`
   differs from the current value.
   Focus: task_execution.rs, WorkspacePrepared, metadata.repository, repo_label_from_path.
+- `DS-249` Live authenticated agent repo/branch roundtrip is reflected on dashboard metadata. `AUTO-PASS`
+  Test: `live_authenticated_dashboard_reflects_repo_branch_roundtrip`
+  (`tests/e2e-tests/tui-live-agents/tests/live_authenticated_large_output_tests.rs`)
+  Scenario: Launch a live authenticated Codex agent in repo X on branch Y. Ask the agent to
+  switch to a different repo and verify dashboard repo metadata updates. Ask it to switch branch
+  in that repo and verify dashboard branch metadata updates. Then ask it to return to the original
+  repo/branch and verify the dashboard returns to the original metadata.
+  Notes: Stage waits use explicit sentinels, branch switching uses `git switch --discard-changes`
+  for dirty-repo resilience, and the stage-2 branch assertion uses the observed branch emitted by
+  the live agent command output.
+  Focus: live auth tmux harness (`capture-pane`), dashboard metadata rendering, repo/branch
+  synchronization across sequential agent commands.
 
 ## F) Stop, Clear, Arena Keep Semantics
 

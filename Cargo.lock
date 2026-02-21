@@ -10915,6 +10915,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "ci-skip-tracker",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

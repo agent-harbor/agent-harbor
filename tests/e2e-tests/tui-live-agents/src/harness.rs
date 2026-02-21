@@ -46,36 +46,50 @@ impl LiveDashboardHarness {
         dashboard_binary: &Path,
         extra_args: &[&str],
     ) -> Result<Self> {
+        Self::spawn_with_env(test_name, dashboard_binary, extra_args, &[]).await
+    }
+
+    /// Spawn a new dashboard process inside an isolated tmux session with
+    /// additional environment variables injected via `env KEY=VALUE ...`.
+    pub async fn spawn_with_env(
+        test_name: &str,
+        dashboard_binary: &Path,
+        extra_args: &[&str],
+        env_vars: &[(&str, &str)],
+    ) -> Result<Self> {
         let temp_dir =
             tempfile::TempDir::new().context("Failed to create temp dir for tmux socket")?;
         let socket_path = temp_dir.path().join(format!("tui-live-{test_name}.sock"));
         let session_name = format!("tui-live-{test_name}");
         let log_path = temp_dir.path().join(format!("tui-live-{test_name}.log"));
 
-        // Build the command string for tmux.
-        let mut cmd_parts = vec![dashboard_binary.to_string_lossy().to_string()];
-        for arg in extra_args {
-            cmd_parts.push((*arg).to_string());
-        }
-        let shell_cmd = cmd_parts.join(" ");
-
         // Create an isolated tmux session with the dashboard process.
-        let output = Command::new("tmux")
-            .args([
-                "-S",
-                &socket_path.to_string_lossy(),
-                "new-session",
-                "-d",
-                "-s",
-                &session_name,
-                "-x",
-                "120",
-                "-y",
-                "40",
-                &shell_cmd,
-            ])
-            .output()
-            .context("Failed to spawn tmux session")?;
+        let mut tmux_cmd = Command::new("tmux");
+        tmux_cmd.args([
+            "-S",
+            &socket_path.to_string_lossy(),
+            "new-session",
+            "-d",
+            "-s",
+            &session_name,
+            "-x",
+            "120",
+            "-y",
+            "40",
+        ]);
+
+        if !env_vars.is_empty() {
+            tmux_cmd.arg("env");
+            for (key, value) in env_vars {
+                tmux_cmd.arg(format!("{key}={value}"));
+            }
+        }
+        tmux_cmd.arg(dashboard_binary);
+        for arg in extra_args {
+            tmux_cmd.arg(arg);
+        }
+
+        let output = tmux_cmd.output().context("Failed to spawn tmux session")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -227,6 +241,29 @@ impl LiveDashboardHarness {
         Ok(stdout.lines().map(|line| line.to_string()).collect())
     }
 
+    /// List tmux panes as raw `tmux list-panes` lines.
+    pub fn list_panes(&self) -> Result<Vec<String>> {
+        let output = Command::new("tmux")
+            .args([
+                "-S",
+                &self.socket_path.to_string_lossy(),
+                "list-panes",
+                "-a",
+                "-t",
+                &self.session_name,
+            ])
+            .output()
+            .context("tmux list-panes failed")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("tmux list-panes failed: {stderr}");
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout.lines().map(|line| line.to_string()).collect())
+    }
+
     /// Select a specific tmux window by index.
     pub fn select_window(&self, window_index: usize) -> Result<()> {
         let target = format!("{}:{}", self.session_name, window_index);
@@ -246,6 +283,27 @@ impl LiveDashboardHarness {
             bail!("tmux select-window failed: {stderr}");
         }
         self.active_window_index.store(window_index, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Select a specific pane in a specific window (`session:window.pane`).
+    pub fn select_pane(&self, window_index: usize, pane_index: usize) -> Result<()> {
+        self.select_window(window_index)?;
+        let target = format!("{}:{}.{}", self.session_name, window_index, pane_index);
+        let output = Command::new("tmux")
+            .args([
+                "-S",
+                &self.socket_path.to_string_lossy(),
+                "select-pane",
+                "-t",
+                &target,
+            ])
+            .output()
+            .context("tmux select-pane failed")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("tmux select-pane failed: {stderr}");
+        }
         Ok(())
     }
 
