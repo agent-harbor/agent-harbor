@@ -81,6 +81,7 @@ use crate::rest_task_harness::RestTaskHarnessBuilder;
 use crate::sandbox_verification::{ProfileBasedVerifier, SandboxVerificationResult};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
 use crate::test_harness::{TestEvent, TestHarness};
+use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
 
 /// Execution mode for running scenarios.
 ///
@@ -1724,13 +1725,28 @@ async fn run_scenario_via_rest_api(
         // Build agent command with ACP args
         let agent_command = format!("{} {}", agent.binary_name(), agent.acp_args().join(" "));
 
+        // Create LLM provider config pointing to the proxy.
+        // This tells the REST server to configure the agent with environment variables
+        // (OPENAI_BASE_URL, ANTHROPIC_BASE_URL, etc.) pointing to our test proxy.
+        let llm_api_style = match agent.preferred_api_style() {
+            config_gen::ApiStyle::OpenAi => LlmApiStyle::OpenAi,
+            config_gen::ApiStyle::Anthropic => LlmApiStyle::Anthropic,
+        };
+        let llm_provider_config = LlmProviderConfig {
+            api_style: llm_api_style,
+            base_url: format!("http://127.0.0.1:{}", proxy_port).parse().expect("valid URL"),
+            api_key: "test-api-key".to_string(),
+            model: None,
+        };
+
         // Build the REST task harness using real agent mode
         // Pass the actual working_copy_mode so the server provisions the workspace
         let mut builder = RestTaskHarnessBuilder::new_real_agent(&agent_command)
             .working_dir(source_path.to_path_buf())
             .timeout(timeout)
             .prompt(&initial_prompt)
-            .working_copy_mode(working_copy_mode);
+            .working_copy_mode(working_copy_mode)
+            .llm_provider(llm_provider_config);
 
         // Add commit hash for workspace provisioning (required by TaskExecutor)
         if let Some(hash) = commit_hash {

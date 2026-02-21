@@ -139,7 +139,11 @@
 //! 3. **Real agents need LLM API Proxy** - Non-MockAgent tests spawn the proxy
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
+use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::fs_verification::{CleanupVerifier, FsVerifier};
+use acp_client_runs_scenario::sandboxed_matrix_runner::{
+    ExecutionMode, SandboxedMatrixConfig, run_sandboxed_matrix_test,
+};
 use acp_client_runs_scenario::test_filesystem_detection::{
     SandboxProfile, TestFilesystemCapabilities,
 };
@@ -1897,6 +1901,131 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
     if passed == 0 {
         anyhow::bail!("All mock-agent mode tests failed");
     }
+
+    Ok(())
+}
+
+/// Tests real agents via REST API with LLM API Proxy.
+///
+/// This test validates that real agents can be driven through the REST API path
+/// with proper LLM provider configuration. The REST server configures agents with
+/// environment variables (OPENAI_BASE_URL, ANTHROPIC_BASE_URL, etc.) pointing to
+/// the LLM API Proxy.
+///
+/// # What this tests
+///
+/// 1. LLM API Proxy spawns and serves scenario-based responses
+/// 2. REST server correctly configures agents via `llm_provider` in CreateTaskRequest
+/// 3. TaskExecutor sets the right environment variables for each agent type
+/// 4. Agents connect to the proxy and execute tool calls
+/// 5. Events flow correctly through SSE
+///
+/// # Requirements
+///
+/// - `llm-api-proxy` binary available
+/// - At least one real agent binary available (opencode-local, codex-acp, claude-code-acp, goose-local)
+///
+/// Run with:
+/// ```bash
+/// AH_TEST_REAL_AGENTS=1 just test-rust-single test_real_agents_via_rest_api
+/// ```
+#[tokio::test(flavor = "multi_thread")]
+async fn test_real_agents_via_rest_api() -> Result<()> {
+    init_tracing();
+
+    // Check environment variable to enable real agent tests
+    if std::env::var("AH_TEST_REAL_AGENTS").is_err() {
+        info!("SKIP: Set AH_TEST_REAL_AGENTS=1 to enable real agent tests");
+        return Ok(());
+    }
+
+    // Verify capabilities
+    let caps = TestFilesystemCapabilities::detect();
+    if !caps.llm_proxy_available {
+        info!("SKIP: LLM API Proxy binary not available");
+        return Ok(());
+    }
+
+    caps.log_capabilities();
+
+    // Get scenario file from the main tests/scenarios directory
+    let scenario_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("scenarios")
+        .join("e2e")
+        .join("simple_text.yaml");
+    if !scenario_path.exists() {
+        warn!("SKIP: Scenario file not found: {}", scenario_path.display());
+        return Ok(());
+    }
+
+    // Collect available and testable real agents
+    let agents_to_test: Vec<AgentType> = [
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::ClaudeCode,
+        AgentType::Goose,
+    ]
+    .into_iter()
+    .filter(|&agent| caps.is_agent_available(agent) && agent.is_testable())
+    .collect();
+
+    if agents_to_test.is_empty() {
+        info!("SKIP: No real agent binaries available");
+        return Ok(());
+    }
+
+    info!(
+        "Testing {} agents via REST API with LLM API Proxy: {:?}",
+        agents_to_test.len(),
+        agents_to_test
+    );
+
+    // Configure the sandboxed matrix test to use REST API execution mode.
+    // This tests the full flow: REST API → TaskExecutor → ACP bridge → agent.
+    // The key is that run_scenario_via_rest_api now configures llm_provider
+    // which sets the correct environment variables for each agent type.
+    let config = SandboxedMatrixConfig {
+        agents: agents_to_test.clone(),
+        working_copy_modes: vec!["in_place".to_string()], // Focus on REST API path, not FS modes
+        sandbox_profiles: vec![SandboxProfile::Disabled], // Focus on agent connectivity
+        timeout: Duration::from_secs(120),                // Real agents need more time
+        execution_modes: vec![ExecutionMode::RestApi],
+        log_dir: None, // Enable if debugging: Some(PathBuf::from("/tmp/rest-api-real-agents"))
+    };
+
+    let results = run_sandboxed_matrix_test(&scenario_path, &config).await?;
+
+    // Print detailed results
+    info!("{}", results.detailed_report());
+
+    // Verify results
+    if results.has_failures() {
+        anyhow::bail!(
+            "Some agents failed via REST API: {}",
+            results.detailed_report()
+        );
+    }
+
+    if results.passed_count() == 0 && results.skipped_count() < agents_to_test.len() {
+        anyhow::bail!(
+            "No agents passed and not all were skipped: {}",
+            results.detailed_report()
+        );
+    }
+
+    info!(
+        "REST API real agent tests complete: {} passed, {} skipped, {} failed",
+        results.passed_count(),
+        results.skipped_count(),
+        results.failed_count()
+    );
 
     Ok(())
 }
