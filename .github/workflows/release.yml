@@ -893,6 +893,26 @@ jobs:
       # Submit the DMG to Apple's notary service and wait for approval.
       # Notarization is skipped in dry-run mode to avoid consuming Apple
       # notarization quota during testing.
+      #
+      # NOTE: The local `just notarize-local` script performs these same
+      # notarize + staple + verify steps using `rcodesign` instead of
+      # `notarytool`/`stapler`. The steps are kept separate here for
+      # better visibility in the GitHub Actions UI (each step shows its
+      # own status, logs, and timing) and for conditional dry-run skipping.
+      #
+      # TODO: Unify local and CI into shared `just` targets:
+      #   1. Switch local signing from `codesign --sign CODESIGN_IDENTITY` to
+      #      `rcodesign sign --pem-source`, matching CI. Developers would export
+      #      their signing cert as PEM and configure it in env (same as CI secrets).
+      #   2. Switch CI from `notarytool` + `stapler` to `rcodesign notary-submit --staple`,
+      #      matching the local script (eliminates "Prepare Notarization Key" step
+      #      and xcrun dependency).
+      #   3. Unify DMG creation to use `just build-dmg` in CI (currently CI uses
+      #      raw hdiutil without background image styling, which requires GUI access).
+      #   4. Both local and CI would then share the same `just` targets and the same
+      #      env vars (signing PEM, NOTARY_API_KEY, NOTARY_API_KEY_ID,
+      #      NOTARY_API_ISSUER_ID) configured in ~/.config/agent-harbor-dev/env
+      #      locally and in GitHub Actions secrets for CI.
       - name: Notarize
         if: ${{ !inputs.dry_run }}
         timeout-minutes: 30
