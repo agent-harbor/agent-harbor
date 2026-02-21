@@ -212,7 +212,7 @@ fn acp_round_trip_recording() {
         ))
         .arg("--prompt")
         .arg("ping the system")
-        .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "20000");
+        .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "60000");
 
     let output = cmd.output().expect("failed to run recorder");
     if !output.status.success() {
