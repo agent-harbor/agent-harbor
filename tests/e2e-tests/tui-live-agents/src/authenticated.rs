@@ -29,6 +29,7 @@ const CLAUDE_ALT_REL: &str = ".config/claude/.credentials.json";
 const CLAUDE_JSON_REL: &str = ".claude.json";
 const DEFAULT_WORKSPACE_OAUTH_HOME_ROOT_REL: &str = "target/tui-live-auth-homes";
 const LIVE_AUTH_CONFIG_HOME_REL: &str = ".ah-live-auth-home";
+const LIVE_AUTH_PROVIDER_MODE_ENV: &str = "AH_LIVE_AUTH_PROVIDER_MODE";
 
 /// Provider selection for authenticated launch scenarios.
 #[derive(Debug, Clone)]
@@ -75,18 +76,19 @@ pub struct LaunchWindows {
     pub agent_tmux_session: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct FilterRowControls {
     row: u16,
     minus_col: u16,
     plus_col: u16,
     count: usize,
+    line_text: String,
 }
 
 #[derive(Debug, Clone)]
 struct OAuthCredentialSources {
     codex_auth: PathBuf,
-    claude_auth: PathBuf,
+    claude_auth: Option<PathBuf>,
     candidates: Vec<PathBuf>,
 }
 
@@ -94,6 +96,34 @@ struct OAuthCredentialSources {
 struct AuthenticatedEnvironment {
     dashboard_env: Vec<(String, String)>,
     agent_tmux_socket: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveAuthProviderMode {
+    Dual,
+    CodexOnly,
+}
+
+impl LiveAuthProviderMode {
+    fn current() -> Self {
+        let value = std::env::var(LIVE_AUTH_PROVIDER_MODE_ENV).unwrap_or_default();
+        if value.eq_ignore_ascii_case("codex-only") {
+            Self::CodexOnly
+        } else {
+            Self::Dual
+        }
+    }
+
+    fn requires_claude(self) -> bool {
+        self == Self::Dual
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dual => "dual",
+            Self::CodexOnly => "codex-only",
+        }
+    }
 }
 
 /// Returns a skip reason if authenticated tests cannot run in this environment.
@@ -110,17 +140,17 @@ pub fn authenticated_skip_reason() -> Option<String> {
         ));
     }
 
-    discover_oauth_sources()
+    discover_oauth_sources(LiveAuthProviderMode::current())
         .err()
         .map(|err| format!("missing live OAuth credentials: {err:#}"))
 }
 
-/// Return true when valid Claude+Codex OAuth credential sources are discoverable.
+/// Return true when valid OAuth credential sources are discoverable.
 pub fn live_oauth_credentials_available() -> bool {
-    discover_oauth_sources().is_ok()
+    discover_oauth_sources(LiveAuthProviderMode::current()).is_ok()
 }
 
-fn discover_oauth_sources() -> Result<OAuthCredentialSources> {
+fn discover_oauth_sources(mode: LiveAuthProviderMode) -> Result<OAuthCredentialSources> {
     let candidates = candidate_home_dirs();
     if candidates.is_empty() {
         bail!("no candidate HOME directories discovered for OAuth credential lookup");
@@ -134,14 +164,18 @@ fn discover_oauth_sources() -> Result<OAuthCredentialSources> {
     for home in &candidates {
         let codex_path = home.join(CODEX_AUTH_REL);
         codex_checked.push(codex_path.display().to_string());
-        if codex_auth.is_none() && is_valid_codex_oauth_file(&codex_path)? {
+        if codex_auth.is_none() && is_valid_codex_oauth_file(&codex_path) {
             codex_auth = Some(codex_path);
+        }
+
+        if !mode.requires_claude() {
+            continue;
         }
 
         for rel in [CLAUDE_PRIMARY_REL, CLAUDE_ALT_REL, CLAUDE_JSON_REL] {
             let claude_path = home.join(rel);
             claude_checked.push(claude_path.display().to_string());
-            if claude_auth.is_none() && is_valid_claude_oauth_file(&claude_path)? {
+            if claude_auth.is_none() && is_valid_claude_oauth_file(&claude_path) {
                 claude_auth = Some(claude_path);
                 break;
             }
@@ -154,12 +188,12 @@ fn discover_oauth_sources() -> Result<OAuthCredentialSources> {
             codex_checked.join(", ")
         );
     };
-    let Some(claude_auth) = claude_auth else {
+    if mode.requires_claude() && claude_auth.is_none() {
         bail!(
             "no valid Claude OAuth credential file found (checked: {})",
             claude_checked.join(", ")
         );
-    };
+    }
 
     Ok(OAuthCredentialSources {
         codex_auth,
@@ -199,14 +233,30 @@ fn candidate_home_dirs() -> Vec<PathBuf> {
     homes
 }
 
-fn is_valid_codex_oauth_file(path: &Path) -> Result<bool> {
+fn is_valid_codex_oauth_file(path: &Path) -> bool {
     if !path.is_file() {
-        return Ok(false);
+        return false;
     }
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("read Codex OAuth candidate {}", path.display()))?;
-    let parsed: Value = serde_json::from_str(&content)
-        .with_context(|| format!("parse Codex OAuth JSON {}", path.display()))?;
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            tracing::debug!(
+                "ignore unreadable Codex OAuth candidate {}: {err:#}",
+                path.display()
+            );
+            return false;
+        }
+    };
+    let parsed: Value = match serde_json::from_str(&content) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::debug!(
+                "ignore malformed Codex OAuth candidate {}: {err:#}",
+                path.display()
+            );
+            return false;
+        }
+    };
 
     let oauth_access = parsed
         .pointer("/oauth/access_token")
@@ -226,17 +276,33 @@ fn is_valid_codex_oauth_file(path: &Path) -> Result<bool> {
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
 
-    Ok((oauth_access && oauth_id) || (tokens_access && tokens_id))
+    (oauth_access && oauth_id) || (tokens_access && tokens_id)
 }
 
-fn is_valid_claude_oauth_file(path: &Path) -> Result<bool> {
+fn is_valid_claude_oauth_file(path: &Path) -> bool {
     if !path.is_file() {
-        return Ok(false);
+        return false;
     }
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("read Claude OAuth candidate {}", path.display()))?;
-    let parsed: Value = serde_json::from_str(&content)
-        .with_context(|| format!("parse Claude OAuth JSON {}", path.display()))?;
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => {
+            tracing::debug!(
+                "ignore unreadable Claude OAuth candidate {}: {err:#}",
+                path.display()
+            );
+            return false;
+        }
+    };
+    let parsed: Value = match serde_json::from_str(&content) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::debug!(
+                "ignore malformed Claude OAuth candidate {}: {err:#}",
+                path.display()
+            );
+            return false;
+        }
+    };
 
     let camel = parsed
         .pointer("/claudeAiOauth/accessToken")
@@ -247,12 +313,13 @@ fn is_valid_claude_oauth_file(path: &Path) -> Result<bool> {
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
 
-    Ok(camel || snake)
+    camel || snake
 }
 
 fn prepare_oauth_home(
     artifact_dir: &Path,
     sources: &OAuthCredentialSources,
+    mode: LiveAuthProviderMode,
 ) -> Result<AuthenticatedEnvironment> {
     let oauth_home = oauth_home_dir_for_artifact(artifact_dir)?;
     let codex_dst = oauth_home.join(CODEX_AUTH_REL);
@@ -261,19 +328,31 @@ fn prepare_oauth_home(
     let claude_json_dst = oauth_home.join(CLAUDE_JSON_REL);
 
     copy_oauth_file(&sources.codex_auth, &codex_dst)?;
-    copy_oauth_file(&sources.claude_auth, &claude_primary_dst)?;
-    copy_oauth_file(&sources.claude_auth, &claude_alt_dst)?;
-    copy_oauth_file(&sources.claude_auth, &claude_json_dst)?;
+    if let Some(claude_auth) = &sources.claude_auth {
+        copy_oauth_file(claude_auth, &claude_primary_dst)?;
+        copy_oauth_file(claude_auth, &claude_alt_dst)?;
+        copy_oauth_file(claude_auth, &claude_json_dst)?;
+    }
     let ah_home = write_live_auth_config(&oauth_home)?;
 
     let mut dashboard_env = Vec::new();
     dashboard_env.push(("AH_HOME".to_string(), ah_home.to_string_lossy().to_string()));
-    let primary_home = discover_primary_home_for_dashboard(&sources.candidates);
+    let primary_home = if mode.requires_claude() {
+        discover_primary_home_for_dashboard(&sources.candidates)
+    } else {
+        None
+    };
     if let Some(home) = primary_home.clone() {
         dashboard_env.push(("HOME".to_string(), home.to_string_lossy().to_string()));
         dashboard_env.push((
             "XDG_CONFIG_HOME".to_string(),
             home.join(".config").to_string_lossy().to_string(),
+        ));
+    } else {
+        dashboard_env.push(("HOME".to_string(), oauth_home.to_string_lossy().to_string()));
+        dashboard_env.push((
+            "XDG_CONFIG_HOME".to_string(),
+            oauth_home.join(".config").to_string_lossy().to_string(),
         ));
     }
     if let Some(path) = build_dashboard_path_value(&sources.candidates) {
@@ -294,13 +373,23 @@ fn prepare_oauth_home(
             path.to_string_lossy().to_string(),
         ));
     }
-    if let Some(path) = discover_preferred_local_binary(&sources.candidates, "claude") {
-        let claude_binary =
-            materialize_claude_wrapper_if_possible(primary_home.as_deref(), &oauth_home, &path)
-                .unwrap_or(path);
+    if sources.claude_auth.is_some() {
+        if let Some(path) = discover_preferred_local_binary(&sources.candidates, "claude") {
+            let claude_binary =
+                materialize_claude_wrapper_if_possible(primary_home.as_deref(), &oauth_home, &path)
+                    .unwrap_or(path);
+            dashboard_env.push((
+                "AH_CLAUDE_BINARY".to_string(),
+                claude_binary.to_string_lossy().to_string(),
+            ));
+        }
+    } else if !mode.requires_claude() {
+        // In codex-only live-auth mode, force-disable Claude binary discovery so
+        // arena/default model probing does not attempt to launch an unauthenticated
+        // Claude side.
         dashboard_env.push((
             "AH_CLAUDE_BINARY".to_string(),
-            claude_binary.to_string_lossy().to_string(),
+            "/__ah_disabled__/claude".to_string(),
         ));
     }
 
@@ -574,7 +663,17 @@ pub async fn spawn_authenticated_dashboard(
     test_name: &str,
     artifact_dir: &Path,
 ) -> Result<Option<LiveDashboardHarness>> {
-    let auth_sources = match discover_oauth_sources() {
+    spawn_authenticated_dashboard_with_tui_args(test_name, artifact_dir, &[]).await
+}
+
+/// Spawn authenticated `ah tui` dashboard with additional `tui` arguments.
+pub async fn spawn_authenticated_dashboard_with_tui_args(
+    test_name: &str,
+    artifact_dir: &Path,
+    tui_args: &[&str],
+) -> Result<Option<LiveDashboardHarness>> {
+    let mode = LiveAuthProviderMode::current();
+    let auth_sources = match discover_oauth_sources(mode) {
         Ok(sources) => sources,
         Err(err) => {
             let reason = format!("missing live OAuth credentials: {err:#}");
@@ -584,7 +683,7 @@ pub async fn spawn_authenticated_dashboard(
         }
     };
 
-    let auth_env = match prepare_oauth_home(artifact_dir, &auth_sources) {
+    let auth_env = match prepare_oauth_home(artifact_dir, &auth_sources, mode) {
         Ok(env) => env,
         Err(err) => {
             let reason = format!("failed to prepare OAuth test home: {err:#}");
@@ -619,9 +718,14 @@ pub async fn spawn_authenticated_dashboard(
         artifact_dir,
         "oauth-sources.txt",
         &format!(
-            "codex_source={}\nclaude_source={}\nagent_tmux_socket={}\nextra_env={:?}\n",
+            "auth_mode={}\ncodex_source={}\nclaude_source={}\nagent_tmux_socket={}\nextra_env={:?}\n",
+            mode.as_str(),
             auth_sources.codex_auth.display(),
-            auth_sources.claude_auth.display(),
+            auth_sources
+                .claude_auth
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<disabled>".to_string()),
             auth_env.agent_tmux_socket,
             auth_env.dashboard_env
         ),
@@ -632,13 +736,18 @@ pub async fn spawn_authenticated_dashboard(
         &auth_env.agent_tmux_socket,
     );
 
+    let mut dashboard_args = Vec::with_capacity(1 + tui_args.len());
+    dashboard_args.push("tui");
+    dashboard_args.extend_from_slice(tui_args);
+
     let harness =
-        LiveDashboardHarness::spawn_with_env(test_name, &dashboard_bin, &["tui"], &env_refs)
+        LiveDashboardHarness::spawn_with_env(test_name, &dashboard_bin, &dashboard_args, &env_refs)
             .await
             .with_context(|| {
                 format!(
-                    "spawn authenticated dashboard with {}",
-                    dashboard_bin.display()
+                    "spawn authenticated dashboard with {} args {:?}",
+                    dashboard_bin.display(),
+                    dashboard_args
                 )
             })?;
 
@@ -663,8 +772,32 @@ pub async fn launch_agents_with_prompt(
         .context("set external tmux history-limit for live-auth copy validation")?;
 
     select_first_repository(harness).await?;
-    for selection in selections {
-        set_agent_count_by_filter(harness, selection.filter, selection.count, artifact_dir).await?;
+
+    let draft_pane = harness.capture_pane().unwrap_or_else(|_| "<pane unavailable>".to_string());
+    let arena_enabled = draft_has_arena_opponent_selector(&draft_pane);
+
+    let (expected_agents, requested_filters): (usize, Vec<&str>) = if arena_enabled {
+        let (primary_filter, opponent_filter) =
+            derive_arena_primary_and_opponent_filters(selections)?;
+        set_arena_primary_and_opponent(harness, primary_filter, opponent_filter, artifact_dir)
+            .await
+            .with_context(|| {
+                format!("configure arena primary/opponent to {primary_filter}/{opponent_filter}")
+            })?;
+        (2, vec![primary_filter, opponent_filter])
+    } else {
+        set_agent_counts(harness, selections, artifact_dir).await?;
+        let expected = selections.iter().map(|s| s.count).sum::<usize>();
+        let filters = selections
+            .iter()
+            .filter(|selection| selection.count > 0)
+            .map(|selection| selection.filter)
+            .collect::<Vec<_>>();
+        (expected, filters)
+    };
+
+    if expected_agents == 0 {
+        bail!("launch requested zero agents after selector configuration");
     }
 
     ensure_agent_selection_closed(harness).await?;
@@ -700,12 +833,6 @@ pub async fn launch_agents_with_prompt(
         }
     }
 
-    let expected_agents = selections.iter().map(|s| s.count).sum::<usize>();
-    let requested_filters: Vec<&str> = selections
-        .iter()
-        .filter(|selection| selection.count > 0)
-        .map(|selection| selection.filter)
-        .collect();
     let windows = wait_for_windows_after_launch(
         harness,
         &agent_tmux_socket,
@@ -1442,27 +1569,133 @@ async fn focus_draft_textarea(harness: &LiveDashboardHarness) -> Result<()> {
 }
 
 async fn select_first_repository(harness: &LiveDashboardHarness) -> Result<()> {
-    focus_draft_textarea(harness).await?;
-    harness.send_key_sequence("Tab").context("tab to arena toggle")?;
-    harness.send_key_sequence("Tab").context("tab to repository selector")?;
-    harness.send_key_sequence("Enter").context("open repository selector modal")?;
+    const REPO_MARKERS: [&str; 3] = ["Select Repository", "Repository", "Select a Repository"];
 
-    wait_for_any_text(
-        harness,
-        &["Select Repository", "Repository", "Select a Repository"],
-        MODAL_TIMEOUT,
+    // Fast path: if a concrete repository is already selected on the draft card,
+    // we can proceed without opening the selector modal.
+    let initial_pane = harness.capture_pane().unwrap_or_default();
+    if draft_has_selected_repository(&initial_pane) {
+        return Ok(());
+    }
+
+    // First try direct mouse hit on the repository chip.
+    for (col, row) in [(16_u16, 9_u16), (20_u16, 9_u16), (16_u16, 10_u16)] {
+        harness
+            .send_keys_literal(&sgr_left_click_sequence(col, row))
+            .with_context(|| format!("click repository selector chip at {col},{row}"))?;
+        if wait_for_any_text(harness, &REPO_MARKERS, Duration::from_secs(2)).await.is_ok() {
+            harness.send_key_sequence("Enter").context("select first repository")?;
+            sleep(KEY_SETTLE_DELAY).await;
+            let _ = wait_for_dashboard_ready(harness, MODAL_TIMEOUT).await?;
+            return Ok(());
+        }
+    }
+
+    // Arena-enabled drafts can shift focus order (extra opponent field), so
+    // probe multiple tab offsets before failing.
+    for tab_count in [2_usize, 1, 3, 4] {
+        focus_draft_textarea(harness).await?;
+        for _ in 0..tab_count {
+            harness
+                .send_key_sequence("Tab")
+                .with_context(|| format!("tab {tab_count}x towards repository selector"))?;
+        }
+        harness
+            .send_key_sequence("Enter")
+            .with_context(|| format!("open repository selector modal after {tab_count} tabs"))?;
+
+        if wait_for_any_text(harness, &REPO_MARKERS, Duration::from_secs(2)).await.is_ok() {
+            harness.send_key_sequence("Enter").context("select first repository")?;
+            sleep(KEY_SETTLE_DELAY).await;
+            let _ = wait_for_dashboard_ready(harness, MODAL_TIMEOUT).await?;
+            return Ok(());
+        }
+
+        let pane = harness.capture_pane().unwrap_or_default();
+        if pane.contains("Branch Selection") {
+            harness
+                .send_key_sequence(TMUX_KEY_ESCAPE)
+                .context("dismiss branch selector while probing repository selector")?;
+            let _ = harness.wait_for_text_absent("Branch Selection", MODAL_TIMEOUT).await.context(
+                "wait for branch selector modal to close during repository selector probe",
+            )?;
+        } else if pane.contains("Agent Selection") {
+            harness
+                .send_key_sequence(TMUX_KEY_ESCAPE)
+                .context("dismiss agent selector while probing repository selector")?;
+            let _ = harness.wait_for_text_absent("Agent Selection", MODAL_TIMEOUT).await.context(
+                "wait for agent selector modal to close during repository selector probe",
+            )?;
+        } else if pane.contains("Launch Options") {
+            harness
+                .send_key_sequence(TMUX_KEY_ESCAPE)
+                .context("dismiss launch options while probing repository selector")?;
+            let _ = harness.wait_for_text_absent("Launch Options", MODAL_TIMEOUT).await.context(
+                "wait for launch options modal to close during repository selector probe",
+            )?;
+        }
+        sleep(Duration::from_millis(90)).await;
+    }
+
+    let pane = harness.capture_pane().unwrap_or_else(|_| "<pane unavailable>".to_string());
+    if draft_has_selected_repository(&pane) {
+        tracing::warn!(
+            "repository selector modal probe failed, but draft already has selected repository; continuing"
+        );
+        return Ok(());
+    }
+    bail!(
+        "failed to open repository selector modal after probing tab offsets; dashboard pane:\n{pane}"
     )
-    .await?;
-    harness.send_key_sequence("Enter").context("select first repository")?;
-    sleep(KEY_SETTLE_DELAY).await;
-    let _ = wait_for_dashboard_ready(harness, MODAL_TIMEOUT).await?;
-    Ok(())
 }
 
-async fn set_agent_count_by_filter(
+fn draft_has_selected_repository(pane: &str) -> bool {
+    pane.lines().any(|line| {
+        line.contains("📁")
+            && !line.contains("REPOS")
+            && !line.contains("Select Repository")
+            && !line.contains("Repository Selection")
+    })
+}
+
+fn draft_has_arena_opponent_selector(pane: &str) -> bool {
+    pane.contains("🆚") || pane.contains("Arena Opponent")
+}
+
+fn derive_arena_primary_and_opponent_filters(
+    selections: &[AgentSelection],
+) -> Result<(&'static str, &'static str)> {
+    if selections.len() < 2 {
+        bail!("arena launch requires at least two provider filters");
+    }
+
+    let primary = selections
+        .iter()
+        .find(|selection| selection.count > 0)
+        .map(|selection| selection.filter)
+        .unwrap_or(selections[0].filter);
+
+    let opponent = selections
+        .iter()
+        .find(|selection| selection.filter != primary && selection.count == 0)
+        .or_else(|| selections.iter().find(|selection| selection.filter != primary))
+        .map(|selection| selection.filter)
+        .with_context(|| {
+            format!(
+                "unable to derive arena opponent filter from selections: {:?}",
+                selections
+                    .iter()
+                    .map(|selection| (selection.filter, selection.count))
+                    .collect::<Vec<_>>()
+            )
+        })?;
+
+    Ok((primary, opponent))
+}
+
+async fn set_agent_counts(
     harness: &LiveDashboardHarness,
-    filter: &str,
-    count: usize,
+    selections: &[AgentSelection],
     artifact_dir: &Path,
 ) -> Result<()> {
     focus_draft_textarea(harness).await?;
@@ -1472,50 +1705,187 @@ async fn set_agent_count_by_filter(
     harness.send_key_sequence("Enter").context("open agent selection modal")?;
     wait_for_any_text(harness, &["Agent Selection"], MODAL_TIMEOUT).await?;
 
-    let controls = wait_for_filter_row(harness, filter, artifact_dir).await?;
-    let current_count = controls.count;
-    if current_count > count {
-        for _ in 0..(current_count - count) {
-            click_modal_cell(harness, controls.minus_col, controls.row)
-                .with_context(|| format!("decrement count for '{filter}'"))?;
-            sleep(Duration::from_millis(60)).await;
-        }
-    } else if current_count < count {
-        for _ in 0..(count - current_count) {
-            click_modal_cell(harness, controls.plus_col, controls.row)
-                .with_context(|| format!("increment count for '{filter}'"))?;
-            sleep(Duration::from_millis(60)).await;
-        }
+    for selection in selections {
+        set_agent_count_for_open_modal(harness, selection.filter, selection.count, artifact_dir)
+            .await
+            .with_context(|| {
+                format!(
+                    "set agent count for filter '{}' to {}",
+                    selection.filter, selection.count
+                )
+            })?;
     }
 
-    sleep(KEY_SETTLE_DELAY).await;
-    wait_for_filter_count(harness, filter, count, artifact_dir).await?;
+    close_agent_selection_modal(harness, artifact_dir, "agent-selection")
+        .await
+        .context("close agent selection modal after applying counts")?;
+    Ok(())
+}
 
+async fn set_arena_primary_and_opponent(
+    harness: &LiveDashboardHarness,
+    primary_filter: &str,
+    opponent_filter: &str,
+    artifact_dir: &Path,
+) -> Result<()> {
+    open_agent_selection_modal_from_textarea(harness, &[4, 3, 5, 6], "arena-primary", artifact_dir)
+        .await
+        .context("open primary agent selector modal in arena mode")?;
+
+    // Reset known providers to avoid stale selections from previous drafts/runs.
+    for filter in ["claude", "codex", "gpt"] {
+        set_agent_count_for_open_modal(harness, filter, 0, artifact_dir).await?;
+    }
+    set_agent_count_for_open_modal(harness, primary_filter, 1, artifact_dir).await?;
+    close_agent_selection_modal(harness, artifact_dir, "arena-primary")
+        .await
+        .context("close primary selector modal in arena mode")?;
+
+    open_agent_selection_modal_from_textarea(
+        harness,
+        &[5, 4, 6, 7],
+        "arena-opponent",
+        artifact_dir,
+    )
+    .await
+    .context("open opponent selector modal in arena mode")?;
+    for filter in ["claude", "codex", "gpt"] {
+        set_agent_count_for_open_modal(harness, filter, 0, artifact_dir).await?;
+    }
+    set_agent_count_for_open_modal(harness, opponent_filter, 1, artifact_dir).await?;
+    close_agent_selection_modal(harness, artifact_dir, "arena-opponent")
+        .await
+        .context("close opponent selector modal in arena mode")?;
+
+    Ok(())
+}
+
+async fn open_agent_selection_modal_from_textarea(
+    harness: &LiveDashboardHarness,
+    tab_candidates: &[usize],
+    stage: &str,
+    artifact_dir: &Path,
+) -> Result<()> {
+    for tab_count in tab_candidates {
+        focus_draft_textarea(harness).await?;
+        for _ in 0..*tab_count {
+            harness
+                .send_key_sequence("Tab")
+                .with_context(|| format!("{stage}: tab {tab_count}x toward agent selector"))?;
+        }
+        harness
+            .send_key_sequence("Enter")
+            .with_context(|| format!("{stage}: open agent selector after {tab_count} tabs"))?;
+
+        if wait_for_any_text(harness, &["Agent Selection"], Duration::from_secs(2))
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+
+        let pane = harness.capture_pane().unwrap_or_default();
+        for marker in [
+            "Branch Selection",
+            "Select Branch",
+            "Repository Selection",
+            "Select Repository",
+            "Launch Options",
+            "Advanced Launch Options",
+        ] {
+            if pane.contains(marker) {
+                harness
+                    .send_key_sequence(TMUX_KEY_ESCAPE)
+                    .with_context(|| format!("{stage}: dismiss unexpected modal '{marker}'"))?;
+                let _ = harness.wait_for_text_absent(marker, MODAL_TIMEOUT).await;
+            }
+        }
+        sleep(Duration::from_millis(90)).await;
+    }
+
+    let pane = harness.capture_pane().unwrap_or_else(|_| "<pane unavailable>".to_string());
+    let diag_path = write_artifact_text(
+        artifact_dir,
+        &format!("{stage}-open-agent-selection-timeout.txt"),
+        &pane,
+    )?;
+    bail!(
+        "{stage}: failed to open Agent Selection modal after tab probes {:?}; pane: {}",
+        tab_candidates,
+        artifact_path_with_size(&diag_path)
+    );
+}
+
+async fn close_agent_selection_modal(
+    harness: &LiveDashboardHarness,
+    artifact_dir: &Path,
+    stage: &str,
+) -> Result<()> {
     harness
         .send_key_sequence("Enter")
-        .context("apply filtered agent selection and close modal")?;
+        .with_context(|| format!("{stage}: apply selection and close Agent Selection"))?;
     if let Err(err) = harness.wait_for_text_absent("Agent Selection", MODAL_TIMEOUT).await {
         let pane = harness.capture_pane().unwrap_or_else(|_| "<pane unavailable>".to_string());
         let diag_path = write_artifact_text(
             artifact_dir,
-            &format!("agent-selection-filter-{filter}-close-fallback.txt"),
+            &format!("{stage}-agent-selection-close-fallback.txt"),
             &pane,
         )?;
-        harness.send_key_sequence(TMUX_KEY_ESCAPE).with_context(|| {
-            format!("fallback Escape close for Agent Selection filter '{filter}'")
-        })?;
+        harness
+            .send_key_sequence(TMUX_KEY_ESCAPE)
+            .with_context(|| format!("{stage}: fallback Escape close for Agent Selection modal"))?;
         harness
             .wait_for_text_absent("Agent Selection", MODAL_TIMEOUT)
             .await
             .with_context(|| {
                 format!(
-                    "wait for Agent Selection modal to close for filter '{filter}' after fallback Escape; first close attempt failed: {err:#}; pane: {}",
+                    "{stage}: wait for Agent Selection modal to close after fallback Escape; first close attempt failed: {err:#}; pane: {}",
                     artifact_path_with_size(&diag_path)
                 )
             })?;
     }
     sleep(Duration::from_millis(120)).await;
     let _ = wait_for_dashboard_ready(harness, MODAL_TIMEOUT).await?;
+    Ok(())
+}
+
+async fn set_agent_count_for_open_modal(
+    harness: &LiveDashboardHarness,
+    filter: &str,
+    count: usize,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let Some(rows) = wait_for_filter_rows_optional(harness, filter, artifact_dir).await? else {
+        if count == 0 {
+            return Ok(());
+        }
+        bail!("timed out waiting for filter '{filter}' rows in Agent Selection");
+    };
+
+    // First normalize all matching rows to zero so stale counts do not leak
+    // between models/providers sharing the same filter term.
+    for row in &rows {
+        for _ in 0..row.count {
+            click_modal_cell(harness, row.minus_col, row.row)
+                .with_context(|| format!("decrement count for '{filter}' at row {}", row.row))?;
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // Then apply the desired aggregate count to the first visible matching row.
+    if count > 0 {
+        let primary_row = choose_preferred_row_for_filter(&rows, &filter.to_ascii_lowercase())
+            .with_context(|| format!("missing primary row for non-zero filter '{filter}'"))?;
+        for _ in 0..count {
+            click_modal_cell(harness, primary_row.plus_col, primary_row.row).with_context(
+                || format!("increment count for '{filter}' at row {}", primary_row.row),
+            )?;
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    sleep(KEY_SETTLE_DELAY).await;
+    wait_for_filter_total_count(harness, filter, count, artifact_dir).await?;
     Ok(())
 }
 
@@ -1555,11 +1925,11 @@ async fn type_filter_text(harness: &LiveDashboardHarness, filter: &str) -> Resul
     Ok(())
 }
 
-async fn wait_for_filter_row(
+async fn wait_for_filter_rows_optional(
     harness: &LiveDashboardHarness,
     filter: &str,
     artifact_dir: &Path,
-) -> Result<FilterRowControls> {
+) -> Result<Option<Vec<FilterRowControls>>> {
     let start = Instant::now();
     let filter_lc = filter.to_ascii_lowercase();
     let _ = type_filter_text(harness, filter).await;
@@ -1569,8 +1939,9 @@ async fn wait_for_filter_row(
         let pane = harness
             .capture_pane()
             .context("capture pane while waiting for filtered agent row")?;
-        if let Some(row) = find_visible_filter_row(&pane, &filter_lc) {
-            return Ok(row);
+        let rows = find_visible_filter_rows(&pane, &filter_lc);
+        if !rows.is_empty() {
+            return Ok(Some(rows));
         }
 
         if start.elapsed() > AGENT_CATALOG_TIMEOUT {
@@ -1579,10 +1950,11 @@ async fn wait_for_filter_row(
                 &format!("agent-selection-filter-{filter}-row-timeout.txt"),
                 &pane,
             )?;
-            bail!(
+            tracing::warn!(
                 "timed out waiting for filter '{filter}' row in Agent Selection; pane: {}",
                 artifact_path_with_size(&path)
             );
+            return Ok(None);
         }
 
         harness
@@ -1592,23 +1964,70 @@ async fn wait_for_filter_row(
     }
 }
 
-fn find_visible_filter_row(screen: &str, filter_lc: &str) -> Option<FilterRowControls> {
-    screen.lines().enumerate().find_map(|(idx, line)| {
-        if !line.to_ascii_lowercase().contains(filter_lc) {
-            return None;
-        }
-        let (count, minus_col, plus_col) = parse_selector_count_with_controls(line)?;
-        let row = u16::try_from(idx + 1).ok()?;
-        Some(FilterRowControls {
-            row,
-            minus_col: u16::try_from(minus_col).ok()?,
-            plus_col: u16::try_from(plus_col).ok()?,
-            count,
+fn find_visible_filter_rows(screen: &str, filter_lc: &str) -> Vec<FilterRowControls> {
+    screen
+        .lines()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            if !line.to_ascii_lowercase().contains(filter_lc) {
+                return None;
+            }
+            let (count, minus_col, plus_col) = parse_selector_count_with_controls(line)?;
+            let row = u16::try_from(idx + 1).ok()?;
+            Some(FilterRowControls {
+                row,
+                minus_col: u16::try_from(minus_col).ok()?,
+                plus_col: u16::try_from(plus_col).ok()?,
+                count,
+                line_text: line.to_string(),
+            })
         })
+        .collect()
+}
+
+fn choose_preferred_row_for_filter(
+    rows: &[FilterRowControls],
+    filter_lc: &str,
+) -> Option<FilterRowControls> {
+    rows.iter().max_by_key(|row| filter_match_score(row, filter_lc)).cloned()
+}
+
+fn filter_match_score(row: &FilterRowControls, filter_lc: &str) -> i32 {
+    let lower = row.line_text.to_ascii_lowercase();
+    let mut score = 0_i32;
+
+    if contains_word(&lower, filter_lc) {
+        score += 100;
+    }
+    if lower.trim_start().starts_with(filter_lc) {
+        score += 40;
+    }
+    if lower.contains(filter_lc) {
+        score += 20;
+    }
+    // "gpt" appears in both codex and non-codex labels; prefer non-codex when available.
+    if filter_lc == "gpt" && lower.contains("codex") {
+        score -= 80;
+    }
+    score -= i32::try_from(lower.len() / 8).unwrap_or(0);
+    score -= i32::from(row.row / 10);
+    score
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.match_indices(needle).any(|(idx, _)| {
+        let prev = haystack[..idx].chars().next_back();
+        let next = haystack[idx + needle.len()..].chars().next();
+        let prev_is_word = prev.is_some_and(|c| c.is_ascii_alphanumeric());
+        let next_is_word = next.is_some_and(|c| c.is_ascii_alphanumeric());
+        !prev_is_word && !next_is_word
     })
 }
 
-async fn wait_for_filter_count(
+async fn wait_for_filter_total_count(
     harness: &LiveDashboardHarness,
     filter: &str,
     count: usize,
@@ -1621,7 +2040,9 @@ async fn wait_for_filter_count(
         let pane = harness
             .capture_pane()
             .context("capture pane while confirming filtered agent count")?;
-        if selector_line_matches_count(&pane, &filter_lc, count) {
+        let rows = find_visible_filter_rows(&pane, &filter_lc);
+        let observed_total = selector_rows_total_count(&rows);
+        if observed_total == count {
             return Ok(());
         }
 
@@ -1632,7 +2053,7 @@ async fn wait_for_filter_count(
                 &pane,
             )?;
             bail!(
-                "timed out waiting for filter '{filter}' to show count={count}; pane: {}",
+                "timed out waiting for filter '{filter}' to show total count={count} (observed={observed_total}); pane: {}",
                 artifact_path_with_size(&path)
             );
         }
@@ -1641,15 +2062,8 @@ async fn wait_for_filter_count(
     }
 }
 
-fn selector_line_matches_count(screen: &str, filter_lc: &str, expected_count: usize) -> bool {
-    screen.lines().any(|line| {
-        line.to_ascii_lowercase().contains(filter_lc)
-            && parse_selector_count_from_line(line).is_some_and(|count| count == expected_count)
-    })
-}
-
-fn parse_selector_count_from_line(line: &str) -> Option<usize> {
-    parse_selector_count_with_controls(line).map(|(count, _, _)| count)
+fn selector_rows_total_count(rows: &[FilterRowControls]) -> usize {
+    rows.iter().map(|row| row.count).sum()
 }
 
 fn parse_selector_count_with_controls(line: &str) -> Option<(usize, usize, usize)> {
