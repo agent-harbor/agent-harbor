@@ -405,11 +405,15 @@ fn write_live_auth_config(oauth_home: &Path) -> Result<PathBuf> {
         .with_context(|| format!("create AH_HOME for live auth at {}", ah_home.display()))?;
     let config_path = ah_home.join("config.toml");
 
-    // Keep live-auth tests deterministic and network-capable regardless of host user config.
+    // Keep live-auth tests deterministic while matching project defaults regardless
+    // of host user config.
     let config_toml = r#"[agent]
 sandbox-profile = "disabled"
-allow-network = true
+allow-network = false
+output-format = "text"
+agent-ui-style = "native"
 record-sessions = false
+arena-non-interactive = false
 "#;
 
     std::fs::write(&config_path, config_toml)

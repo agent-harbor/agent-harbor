@@ -19,8 +19,7 @@ use tui_live_agents::authenticated::{
     AgentSelection, OutputSentinel, artifact_path_with_size, assert_scroll_changes_viewport,
     contains_vertical_sequence, copy_full_scrollback, copy_partial_selection_with_drag_semantics,
     create_artifact_dir, launch_agents_with_prompt, paste_back_liveness_check, persist_harness_log,
-    spawn_authenticated_dashboard, spawn_authenticated_dashboard_with_tui_args,
-    wait_for_output_sentinel, write_artifact_text,
+    spawn_authenticated_dashboard, wait_for_output_sentinel, write_artifact_text,
 };
 
 const AGENT_SELECTIONS_DUAL: [AgentSelection; 2] = [
@@ -535,13 +534,7 @@ async fn run_repo_branch_roundtrip_inner() -> Result<()> {
 async fn run_section_b_task_card_ux_inner() -> Result<()> {
     let test_name = "live_authenticated_section_b_task_card_ux_manual";
     let artifact_dir = create_artifact_dir(test_name)?;
-    let Some(harness) = spawn_authenticated_dashboard_with_tui_args(
-        test_name,
-        &artifact_dir,
-        &["--non-interactive"],
-    )
-    .await?
-    else {
+    let Some(harness) = spawn_authenticated_dashboard(test_name, &artifact_dir).await? else {
         return Ok(());
     };
 
