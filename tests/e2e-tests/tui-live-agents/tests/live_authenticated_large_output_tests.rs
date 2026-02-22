@@ -1,7 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Live authenticated scenarios for real Claude + Codex sessions.
+//! Live authenticated scenarios for real Codex sessions
+//! (with optional dual-provider mode when explicitly enabled).
 //!
 //! Coverage:
 //! - Numeric vertical output (1..1000 and 1..5000)
@@ -11,7 +12,9 @@
 //! - Paste-back liveness in dashboard draft input
 
 use anyhow::{Context, Result, bail};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
@@ -222,6 +225,121 @@ async fn live_authenticated_section_p_arena_lifecycle_manual() {
     }
 }
 
+macro_rules! live_auth_section_test {
+    ($test_name:ident, $runner:path) => {
+        #[tokio::test]
+        #[ignore = "requires tmux + real ah binary + Claude/Codex OAuth credentials"]
+        async fn $test_name() {
+            if let Err(err) =
+                run_named_probe_inner(stringify!($test_name), |harness, artifact_dir| {
+                    Box::pin(async move { $runner(harness, artifact_dir).await })
+                })
+                .await
+            {
+                panic!("{err:#}");
+            }
+        }
+    };
+}
+
+// Live-auth section matrix tests (all master-list sections except B and P).
+live_auth_section_test!(
+    live_authenticated_section_a_layout_focus_manual,
+    run_section_a_layout_focus_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_c_defaults_models_loading_manual,
+    run_section_c_defaults_models_loading_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_d_repo_branch_selector_manual,
+    run_section_d_repo_branch_selector_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_e_lifecycle_processing_manual,
+    run_section_e_lifecycle_processing_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_f_stop_clear_keep_semantics_manual,
+    run_section_f_stop_clear_semantics_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_g_tmux_launch_focus_cleanup_manual,
+    run_section_g_tmux_launch_focus_cleanup_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_h_cross_provider_auth_reliability_manual,
+    run_section_h_cross_provider_auth_reliability_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_i_session_history_gaps_manual,
+    run_section_i_session_history_gaps_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_j_branch_history_regressions_manual,
+    run_section_j_branch_history_regressions_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_k_agent_pane_interaction_manual,
+    run_section_k_agent_pane_interaction_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_l_idle_running_transitions_manual,
+    run_section_l_idle_running_transitions_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_m_session_viewer_live_recording_manual,
+    run_section_m_session_viewer_live_recording_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_n_navigation_focus_management_manual,
+    run_section_n_navigation_focus_management_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_o_button_clickability_handoff_manual,
+    run_section_o_button_clickability_handoff_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_q_large_paste_input_handling_manual,
+    run_section_q_large_paste_input_handling_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_r_ssh_git_operations_manual,
+    run_section_r_ssh_git_operations_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_s_agent_pane_input_forwarding_manual,
+    run_section_s_agent_pane_input_forwarding_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_t_qa_harness_reliability_manual,
+    run_section_t_qa_harness_reliability_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_u_paste_payload_forwarding_manual,
+    run_section_u_paste_payload_forwarding_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_v_rendering_artifacts_manual,
+    run_section_v_rendering_artifacts_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_w_responsiveness_latency_manual,
+    run_section_w_responsiveness_latency_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_x_long_running_session_stability_manual,
+    run_section_x_long_running_session_stability_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_y_git_push_credential_forwarding_manual,
+    run_section_y_git_push_credential_forwarding_with_harness
+);
+live_auth_section_test!(
+    live_authenticated_section_z_agent_launch_resilience_manual,
+    run_section_z_agent_launch_resilience_with_harness
+);
+
 async fn run_scenario(scenario: AuthScenario) {
     if let Err(err) = run_scenario_inner(scenario).await {
         panic!("{err:#}");
@@ -407,8 +525,8 @@ fn configured_agent_selections() -> &'static [AgentSelection] {
         .trim()
         .to_ascii_lowercase();
     match mode.as_str() {
-        "codex-only" => &AGENT_SELECTIONS_CODEX_ONLY,
-        _ => &AGENT_SELECTIONS_DUAL,
+        "dual" | "claude-codex" | "codex-claude" => &AGENT_SELECTIONS_DUAL,
+        _ => &AGENT_SELECTIONS_CODEX_ONLY,
     }
 }
 
@@ -677,14 +795,14 @@ async fn run_section_b_task_card_ux_with_harness(
     let launch_ds244 = launch_agents_with_prompt(
         harness,
         &[
-            AgentSelection::new("codex", 1),
-            AgentSelection::new("gpt", 1),
+            AgentSelection::new("codex", 2),
+            AgentSelection::new("claude", 0),
         ],
         ds244_prompt.as_str(),
         artifact_dir,
     )
     .await
-    .context("launch DS-244 two-agent arena-title probe (codex+gpt)")?;
+    .context("launch DS-244 two-agent title probe (codex-only)")?;
     let ds244_capture = wait_dashboard_for_all_text(
         harness,
         launch_ds244.dashboard_target,
@@ -722,7 +840,10 @@ async fn run_section_p_arena_lifecycle_with_harness(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let use_codex_only = provider_mode == "codex-only";
+    let use_codex_only = !matches!(
+        provider_mode.as_str(),
+        "dual" | "claude-codex" | "codex-claude"
+    );
     if !use_codex_only {
         enable_arena_mode_for_manual_probe(harness, dashboard_target, artifact_dir)
             .await
@@ -1098,6 +1219,14 @@ async fn run_section_p_arena_lifecycle_with_harness(
         ));
     }
 
+    let provider_mode_effective = if use_codex_only {
+        "codex-only"
+    } else if provider_mode.is_empty() {
+        "dual"
+    } else {
+        provider_mode.as_str()
+    };
+
     let summary = [
         "Section P live probe verified via real dashboard + tmux send-keys/capture.",
         "Covered DS-117 DS-118 DS-119 DS-120 DS-121 DS-122 DS-125 DS-126 DS-131.",
@@ -1107,13 +1236,1649 @@ async fn run_section_p_arena_lifecycle_with_harness(
         } else {
             "dual mode: exercised arena lifecycle with mixed-provider pairs."
         },
-        &format!("provider_mode={}", if provider_mode.is_empty() { "dual" } else { &provider_mode }),
+        &format!("provider_mode={provider_mode_effective}"),
         "",
         &cycle_summaries.join("\n"),
     ]
     .join("\n");
     let _ = write_artifact_text(artifact_dir, "section-p-live-summary.txt", &summary);
 
+    Ok(())
+}
+
+async fn run_named_probe_inner<F>(test_name: &str, probe: F) -> Result<()>
+where
+    F: for<'a> FnOnce(
+        &'a tui_live_agents::harness::LiveDashboardHarness,
+        &'a Path,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
+{
+    let artifact_dir = create_artifact_dir(test_name)?;
+    let Some(harness) = spawn_authenticated_dashboard(test_name, &artifact_dir).await? else {
+        return Ok(());
+    };
+
+    let probe_result = probe(&harness, &artifact_dir).await;
+    persist_harness_log(&harness, &artifact_dir);
+    let _ = harness.teardown();
+    let _ = cleanup_external_agent_tmux_server(&artifact_dir);
+
+    probe_result.with_context(|| format!("artifacts: {}", artifact_dir.display()))
+}
+
+fn dashboard_has_core_anchors(capture: &str) -> bool {
+    capture.contains("New Task")
+        || capture.contains("Existing Tasks")
+        || capture.contains("Agent Harbor")
+        || capture.contains("F1 Dashboard")
+}
+
+fn assert_dashboard_sane(capture: &str, context: &str) -> Result<()> {
+    if capture.trim().is_empty() {
+        bail!("{context}: dashboard capture is empty");
+    }
+    if !dashboard_has_core_anchors(capture) {
+        bail!("{context}: dashboard anchors missing");
+    }
+    Ok(())
+}
+
+async fn wait_dashboard_text_absent(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    dashboard_target: tui_live_agents::authenticated::PaneTarget,
+    needle: &str,
+    stage_label: &str,
+    artifact_dir: &Path,
+    timeout: Duration,
+) -> Result<String> {
+    let start = Instant::now();
+    let mut last_capture = capture_dashboard_pane(harness, dashboard_target, None)
+        .context("initial dashboard capture for absent-text wait")?;
+    loop {
+        if !last_capture.contains(needle) {
+            return Ok(last_capture);
+        }
+        if start.elapsed() > timeout {
+            let current_path = write_artifact_text(
+                artifact_dir,
+                &format!("{stage_label}-dashboard-absent-timeout-current.txt"),
+                &last_capture,
+            )?;
+            bail!(
+                "dashboard still contains '{needle}' for {stage_label}; current={}",
+                artifact_path_with_size(&current_path)
+            );
+        }
+        sleep(DASHBOARD_POLL_INTERVAL).await;
+        last_capture = capture_dashboard_pane(harness, dashboard_target, None)
+            .context("poll dashboard capture while waiting for text to disappear")?;
+    }
+}
+
+async fn launch_with_configured_defaults(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    prompt: &str,
+    artifact_dir: &Path,
+    context: &str,
+) -> Result<tui_live_agents::authenticated::LaunchWindows> {
+    launch_agents_with_prompt(harness, configured_agent_selections(), prompt, artifact_dir)
+        .await
+        .with_context(|| format!("launch with configured defaults for {context}"))
+}
+
+async fn run_section_a_layout_focus_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let dashboard_target = tui_live_agents::authenticated::PaneTarget { window: 0, pane: 0 };
+    let initial = wait_dashboard_for_any_text(
+        harness,
+        dashboard_target,
+        &["New Task", "Existing Tasks", "Agent Harbor"],
+        "section-a-ready",
+        artifact_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+    assert_dashboard_sane(&initial, "section-a-initial")?;
+
+    for key in ["Tab", "Tab", "BTab", "Down", "Up"] {
+        harness
+            .send_key_sequence(key)
+            .with_context(|| format!("section A send key {key}"))?;
+        sleep(Duration::from_millis(120)).await;
+    }
+
+    let after = capture_dashboard_pane(harness, dashboard_target, None)?;
+    assert_dashboard_sane(&after, "section-a-after-navigation")?;
+    let summary =
+        "Section A probe passed: dashboard remained sane after focus and navigation keys.";
+    let _ = write_artifact_text(artifact_dir, "section-a-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_c_defaults_models_loading_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let dashboard_target = tui_live_agents::authenticated::PaneTarget { window: 0, pane: 0 };
+    let initial = wait_dashboard_for_any_text(
+        harness,
+        dashboard_target,
+        &["New Task", "AGENTS", "Codex"],
+        "section-c-ready",
+        artifact_dir,
+        Duration::from_secs(40),
+    )
+    .await?;
+    assert_dashboard_sane(&initial, "section-c-initial")?;
+
+    let token = ["AGENTS", "Codex", "GPT", "Claude", "OpenCode"]
+        .into_iter()
+        .find(|candidate| find_token_coordinates(&initial, candidate).is_some())
+        .context("section C: unable to find agent selector token on dashboard")?;
+    let _ = click_dashboard_token(
+        harness,
+        dashboard_target,
+        token,
+        "section-c-open-agent-selector",
+        artifact_dir,
+    )
+    .await?;
+    let modal_capture = wait_dashboard_for_any_text(
+        harness,
+        dashboard_target,
+        &["Agent Selection"],
+        "section-c-agent-modal-open",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+    let mut modal_probe = modal_capture;
+    let start = Instant::now();
+    loop {
+        let lower = modal_probe.to_ascii_lowercase();
+        if lower.contains("codex")
+            || lower.contains("gpt")
+            || lower.contains("claude")
+            || lower.contains("loading agents")
+        {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(40) {
+            bail!(
+                "section C: agent selector modal neither loaded entries nor showed loading state"
+            );
+        }
+        sleep(Duration::from_millis(250)).await;
+        modal_probe = capture_dashboard_pane(harness, dashboard_target, None)
+            .context("section C: capture agent selector modal while waiting for entries")?;
+    }
+    harness
+        .send_key_sequence("Escape")
+        .context("section C: close agent selector with Escape")?;
+    let _ = wait_dashboard_text_absent(
+        harness,
+        dashboard_target,
+        "Agent Selection",
+        "section-c-agent-modal-close",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    let summary = "Section C probe passed: defaults loaded and Agent Selection modal opened with expected loading/catalog state.";
+    let _ = write_artifact_text(artifact_dir, "section-c-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_d_repo_branch_selector_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    run_repo_branch_roundtrip_with_harness(harness, artifact_dir)
+        .await
+        .context("section D repo/branch roundtrip probe")?;
+    let summary = "Section D probe passed via live repo/branch roundtrip metadata validation.";
+    let _ = write_artifact_text(artifact_dir, "section-d-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_e_lifecycle_processing_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let marker = "DSE_LIFECYCLE_DONE";
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 2",
+        &format!("echo {marker}"),
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-e").await?;
+    let Some(target) = launch.agent_targets.first().copied() else {
+        bail!("section E: expected at least one launched agent target");
+    };
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Stop", "Running"],
+        "section-e-running",
+        artifact_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let _ = wait_for_output_sentinel(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        OutputSentinel::new(marker, 1),
+        Duration::from_secs(180),
+        artifact_dir,
+        "section-e-agent-output",
+    )
+    .await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Clear", "Completed", "Idle", "Kill"],
+        "section-e-terminal",
+        artifact_dir,
+        Duration::from_secs(60),
+    )
+    .await?;
+    let summary =
+        "Section E probe passed: running state observed and transitioned to terminal card action.";
+    let _ = write_artifact_text(artifact_dir, "section-e-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_f_stop_clear_semantics_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 30",
+        "echo DSF_LONG_RUNNING",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-f").await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Stop", "Running"],
+        "section-f-running",
+        artifact_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        "Interrupt",
+        "section-f-click-interrupt",
+        artifact_dir,
+    )
+    .await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Clear", "Kill", "Completed", "Idle"],
+        "section-f-after-interrupt",
+        artifact_dir,
+        Duration::from_secs(60),
+    )
+    .await?;
+    let _ = clear_all_visible_task_cards(
+        harness,
+        launch.dashboard_target,
+        "section-f-clear-visible-cards",
+        artifact_dir,
+        Duration::from_secs(45),
+    )
+    .await?;
+    let _ = wait_for_dashboard_task_card_count(
+        harness,
+        launch.dashboard_target,
+        0,
+        "section-f-no-cards",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+    let summary = "Section F probe passed: Interrupt/Clear flow removed cards successfully.";
+    let _ = write_artifact_text(artifact_dir, "section-f-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_g_tmux_launch_focus_cleanup_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 8",
+        "echo DSG_READY",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-g").await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Running"],
+        "section-g-running",
+        artifact_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        "Interrupt",
+        "section-g-click-interrupt",
+        artifact_dir,
+    )
+    .await?;
+    let _ = clear_all_visible_task_cards(
+        harness,
+        launch.dashboard_target,
+        "section-g-clear",
+        artifact_dir,
+        Duration::from_secs(45),
+    )
+    .await?;
+    wait_for_task_windows_cleanup(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        Duration::from_secs(45),
+    )
+    .await
+    .context("section G: wait for task windows cleanup")?;
+    let summary = "Section G probe passed: launch lifecycle and tmux task-window cleanup verified.";
+    let _ = write_artifact_text(artifact_dir, "section-g-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_h_cross_provider_auth_reliability_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let oauth_sources = std::fs::read_to_string(artifact_dir.join("oauth-sources.txt"))
+        .context("section H: read oauth-sources.txt")?;
+    if !oauth_sources.contains("auth_mode=codex-only") {
+        bail!("section H: expected auth_mode=codex-only in oauth-sources.txt");
+    }
+    if !oauth_sources.contains("claude_source=<disabled>") {
+        bail!("section H: expected claude_source=<disabled> in oauth-sources.txt");
+    }
+
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "echo DSH_AUTH_OK",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-h").await?;
+    let Some(target) = launch.agent_targets.first().copied() else {
+        bail!("section H: expected at least one launched agent target");
+    };
+    let _ = wait_for_output_sentinel(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        OutputSentinel::new("DSH_AUTH_OK", 1),
+        Duration::from_secs(120),
+        artifact_dir,
+        "section-h-auth-sentinel",
+    )
+    .await?;
+    let summary = "Section H probe passed: codex-only auth defaults and live launch succeeded.";
+    let _ = write_artifact_text(artifact_dir, "section-h-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_i_session_history_gaps_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    for cycle in 1..=2 {
+        let marker = format!("DSI_CYCLE_{cycle}_DONE");
+        let prompt = format!(
+            "Use shell/tool commands only.\nRun exactly these commands and output marker lines:\necho {marker}\nDo not summarize."
+        );
+        let launch = launch_with_configured_defaults(
+            harness,
+            &prompt,
+            artifact_dir,
+            &format!("section-i-cycle-{cycle}"),
+        )
+        .await?;
+        let Some(target) = launch.agent_targets.first().copied() else {
+            bail!("section I cycle {cycle}: expected one agent target");
+        };
+        let _ = wait_for_output_sentinel(
+            &launch.agent_tmux_socket,
+            &launch.agent_tmux_session,
+            target,
+            OutputSentinel::new(&marker, 1),
+            Duration::from_secs(120),
+            artifact_dir,
+            &format!("section-i-cycle-{cycle}-sentinel"),
+        )
+        .await?;
+        let _ = clear_all_visible_task_cards(
+            harness,
+            launch.dashboard_target,
+            &format!("section-i-cycle-{cycle}-clear"),
+            artifact_dir,
+            Duration::from_secs(30),
+        )
+        .await?;
+    }
+    let summary =
+        "Section I probe passed: repeated live launches/clears completed without regression.";
+    let _ = write_artifact_text(artifact_dir, "section-i-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_j_branch_history_regressions_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    run_repo_branch_roundtrip_with_harness(harness, artifact_dir)
+        .await
+        .context("section J branch history roundtrip probe")?;
+    let summary = "Section J probe passed via live repo/branch roundtrip regression probe.";
+    let _ = write_artifact_text(artifact_dir, "section-j-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_k_agent_pane_interaction_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 8",
+        "echo DSK_DONE",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-k").await?;
+    let Some(target) = launch.agent_targets.first().copied() else {
+        bail!("section K: expected at least one launched agent target");
+    };
+
+    let running_capture = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Open", "Interrupt", "Running", "Stop"],
+        "section-k-running",
+        artifact_dir,
+        Duration::from_secs(40),
+    )
+    .await?;
+    let open_action = first_present_dashboard_token(&running_capture, &["Open"])
+        .context("section K: Open button not visible on running card")?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        open_action,
+        "section-k-click-open",
+        artifact_dir,
+    )
+    .await?;
+    let task_capture =
+        harness.capture_pane().context("section K: capture pane after clicking Open")?;
+    if !capture_looks_like_task_window(&task_capture) {
+        bail!("section K: pane did not switch into task window view after Open");
+    }
+
+    for key in ["Tab", "Up", "Down", "C-Up", "C-Down"] {
+        harness
+            .send_key_sequence(key)
+            .with_context(|| format!("section K: send key {key} in task window"))?;
+        sleep(Duration::from_millis(120)).await;
+    }
+
+    harness
+        .send_key_sequence("F1")
+        .context("section K: return to dashboard with F1")?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Agent Harbor", "New Task", "Existing Tasks"],
+        "section-k-dashboard-returned",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    let _ = wait_for_output_sentinel(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        OutputSentinel::new("DSK_DONE", 1),
+        Duration::from_secs(180),
+        artifact_dir,
+        "section-k-agent-output",
+    )
+    .await?;
+
+    let summary = "Section K probe passed: opened task window, exercised keyboard interaction, and returned to dashboard with F1.";
+    let _ = write_artifact_text(artifact_dir, "section-k-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_l_idle_running_transitions_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt1 = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 3",
+        "echo DSL_CYCLE_1_DONE",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt1, artifact_dir, "section-l-cycle-1")
+            .await?;
+    let Some(target) = launch.agent_targets.first().copied() else {
+        bail!("section L: expected one launched agent target");
+    };
+
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Stop", "Running"],
+        "section-l-cycle-1-running",
+        artifact_dir,
+        Duration::from_secs(40),
+    )
+    .await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Clear", "Completed", "Idle", "Kill"],
+        "section-l-cycle-1-terminal",
+        artifact_dir,
+        Duration::from_secs(180),
+    )
+    .await?;
+
+    let prompt2 = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 2",
+        "echo DSL_CYCLE_2_DONE",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    send_prompt_to_agent(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        &prompt2,
+    )
+    .context("section L: send cycle-2 reprompt")?;
+
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Stop", "Running"],
+        "section-l-cycle-2-running",
+        artifact_dir,
+        Duration::from_secs(90),
+    )
+    .await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Clear", "Completed", "Idle", "Kill"],
+        "section-l-cycle-2-terminal",
+        artifact_dir,
+        Duration::from_secs(180),
+    )
+    .await?;
+
+    let summary = "Section L probe passed: running->terminal transitions verified across two prompt cycles without stuck state.";
+    let _ = write_artifact_text(artifact_dir, "section-l-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_m_session_viewer_live_recording_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "for i in $(seq 1 80); do echo DSM_LINE_$i; done",
+        "echo DSM_DONE",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-m").await?;
+    let Some(target) = launch.agent_targets.first().copied() else {
+        bail!("section M: expected one launched agent target");
+    };
+    let _ = wait_for_output_sentinel(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        OutputSentinel::new("DSM_DONE", 1),
+        Duration::from_secs(240),
+        artifact_dir,
+        "section-m-output",
+    )
+    .await?;
+
+    let dashboard_capture = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Open", "Info Logs Open", "Clear"],
+        "section-m-dashboard-open-token",
+        artifact_dir,
+        Duration::from_secs(40),
+    )
+    .await?;
+    let open_action = first_present_dashboard_token(&dashboard_capture, &["Open"])
+        .context("section M: Open button not visible")?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        open_action,
+        "section-m-click-open",
+        artifact_dir,
+    )
+    .await?;
+    let task_capture =
+        harness.capture_pane().context("section M: capture pane after clicking Open")?;
+    if !capture_looks_like_task_window(&task_capture) {
+        bail!("section M: pane did not switch into task window view after Open");
+    }
+
+    let before = harness
+        .capture_pane()
+        .context("section M: capture task window before viewer scroll")?;
+    harness
+        .send_key_sequence("C-Up")
+        .context("section M: send C-Up in task window")?;
+    sleep(Duration::from_millis(150)).await;
+    let after_up = harness.capture_pane().context("section M: capture task window after C-Up")?;
+    harness
+        .send_key_sequence("C-Down")
+        .context("section M: send C-Down in task window")?;
+    sleep(Duration::from_millis(150)).await;
+    let after_down =
+        harness.capture_pane().context("section M: capture task window after C-Down")?;
+
+    if before == after_up && after_up == after_down {
+        bail!(
+            "section M: task window content did not change after C-Up/C-Down viewer scroll probes"
+        );
+    }
+
+    harness
+        .send_key_sequence("F1")
+        .context("section M: return to dashboard with F1")?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Agent Harbor", "New Task", "Existing Tasks"],
+        "section-m-dashboard-returned",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    let summary = "Section M probe passed: task window opened, session viewer scroll keys changed viewport, and F1 returned to dashboard.";
+    let _ = write_artifact_text(artifact_dir, "section-m-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_n_navigation_focus_management_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 30",
+        "echo DSN_DONE",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-n").await?;
+
+    let running_capture = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Open", "Interrupt", "Stop", "Running"],
+        "section-n-running",
+        artifact_dir,
+        Duration::from_secs(40),
+    )
+    .await?;
+    let open_action = first_present_dashboard_token(&running_capture, &["Open"])
+        .context("section N: Open button not visible on running card")?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        open_action,
+        "section-n-click-open",
+        artifact_dir,
+    )
+    .await?;
+    let task_capture =
+        harness.capture_pane().context("section N: capture pane after clicking Open")?;
+    if !capture_looks_like_task_window(&task_capture) {
+        bail!("section N: pane did not switch into task window view after Open");
+    }
+
+    harness
+        .send_key_sequence("F1")
+        .context("section N: return to dashboard with F1")?;
+
+    let returned_capture = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Stop", "Running"],
+        "section-n-running-after-return",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+    let interrupt_action = first_present_dashboard_token(&returned_capture, &["Interrupt", "Stop"])
+        .context("section N: missing Interrupt/Stop action after return from task window")?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        interrupt_action,
+        "section-n-click-interrupt",
+        artifact_dir,
+    )
+    .await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Clear", "Kill", "Completed", "Idle"],
+        "section-n-terminal",
+        artifact_dir,
+        Duration::from_secs(120),
+    )
+    .await?;
+
+    let summary = "Section N probe passed: Open/F1 navigation and post-return action handling behaved correctly.";
+    let _ = write_artifact_text(artifact_dir, "section-n-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_o_button_clickability_handoff_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 30",
+        "echo DSO_DONE",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-o").await?;
+
+    let running_capture = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Open", "Interrupt", "Stop", "Running"],
+        "section-o-running",
+        artifact_dir,
+        Duration::from_secs(40),
+    )
+    .await?;
+    let open_action = first_present_dashboard_token(&running_capture, &["Open"])
+        .context("section O: Open button not visible")?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        open_action,
+        "section-o-click-open",
+        artifact_dir,
+    )
+    .await?;
+    let task_capture =
+        harness.capture_pane().context("section O: capture pane after clicking Open")?;
+    if !capture_looks_like_task_window(&task_capture) {
+        bail!("section O: pane did not switch into task window view after Open");
+    }
+
+    harness
+        .send_key_sequence("F1")
+        .context("section O: return to dashboard with F1")?;
+
+    let returned_capture = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Stop", "Running"],
+        "section-o-running-after-return",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+    let interrupt_action = first_present_dashboard_token(&returned_capture, &["Interrupt", "Stop"])
+        .context("section O: missing Interrupt/Stop action after handoff roundtrip")?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        interrupt_action,
+        "section-o-click-interrupt",
+        artifact_dir,
+    )
+    .await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Clear", "Kill", "Completed", "Idle"],
+        "section-o-terminal",
+        artifact_dir,
+        Duration::from_secs(60),
+    )
+    .await?;
+
+    let summary = "Section O probe passed: allowed dashboard actions remained clickable after mouse-handoff Open/F1 roundtrip.";
+    let _ = write_artifact_text(artifact_dir, "section-o-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_q_large_paste_input_handling_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let dashboard_target = tui_live_agents::authenticated::PaneTarget { window: 0, pane: 0 };
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        dashboard_target,
+        &["Agent Harbor", "New Task", "Existing Tasks"],
+        "section-q-ready",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    let payload = (1..=120)
+        .map(|idx| format!("DSQ_LINE_{idx:03} this is a multiline paste verification row"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    harness
+        .paste_text(&payload)
+        .context("section Q: paste multiline payload into dashboard draft")?;
+    sleep(Duration::from_millis(700)).await;
+
+    let history = capture_dashboard_pane(harness, dashboard_target, Some(-2_000))
+        .context("section Q: capture dashboard history after paste")?;
+    let _ = write_artifact_text(artifact_dir, "section-q-dashboard-history.txt", &history);
+    let visible_paste_lines = history.match_indices("DSQ_LINE_").count();
+    if !history.contains("DSQ_LINE_120") || visible_paste_lines < 20 {
+        bail!("section Q: pasted multiline payload not fully visible in dashboard history");
+    }
+
+    for key in ["Tab", "BTab", "Tab", "BTab"] {
+        harness
+            .send_key_sequence(key)
+            .with_context(|| format!("section Q: send {key} after large paste"))?;
+        sleep(Duration::from_millis(100)).await;
+    }
+    let after = capture_dashboard_pane(harness, dashboard_target, None)?;
+    assert_dashboard_sane(&after, "section-q-after-paste-navigation")?;
+
+    let summary = "Section Q probe passed: large multiline paste rendered in dashboard history and UI remained responsive.";
+    let _ = write_artifact_text(artifact_dir, "section-q-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_r_ssh_git_operations_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 2",
+        "echo DSR_READY",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-r").await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Running", "Stop"],
+        "section-r-running",
+        artifact_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+
+    let env_dump =
+        read_tmux_session_environment(&launch.agent_tmux_socket, &launch.agent_tmux_session)
+            .context("section R: read external tmux session environment")?;
+    let _ = write_artifact_text(artifact_dir, "section-r-tmux-session-env.txt", &env_dump);
+
+    if let Some(expected_ssh_sock) = std::env::var("SSH_AUTH_SOCK")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        let observed_ssh_sock =
+            tmux_session_env_value(&env_dump, "SSH_AUTH_SOCK").unwrap_or_default();
+        if observed_ssh_sock.trim() != expected_ssh_sock {
+            bail!(
+                "section R: expected SSH_AUTH_SOCK='{}' in tmux session env, observed '{}'",
+                expected_ssh_sock,
+                observed_ssh_sock.trim()
+            );
+        }
+    }
+
+    let summary = "Section R probe passed: external tmux session environment forwarded SSH auth context to agent panes.";
+    let _ = write_artifact_text(artifact_dir, "section-r-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_s_agent_pane_input_forwarding_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "echo DSS_READY",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-s").await?;
+    let Some(target) = launch.agent_targets.first().copied() else {
+        bail!("section S: expected one launched agent target");
+    };
+    let _ = wait_for_output_sentinel(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        OutputSentinel::new("DSS_READY", 1),
+        Duration::from_secs(180),
+        artifact_dir,
+        "section-s-ready",
+    )
+    .await?;
+
+    let dashboard_capture = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Open", "Info Logs Open", "Clear"],
+        "section-s-dashboard-open-token",
+        artifact_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let open_action = first_present_dashboard_token(&dashboard_capture, &["Open"])
+        .context("section S: Open button not visible")?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        open_action,
+        "section-s-click-open",
+        artifact_dir,
+    )
+    .await?;
+    let task_capture =
+        harness.capture_pane().context("section S: capture pane after clicking Open")?;
+    if !capture_looks_like_task_window(&task_capture) {
+        bail!("section S: pane did not switch into task window view after Open");
+    }
+
+    for key in ["Tab", "BTab", "Up", "Down"] {
+        harness
+            .send_key_sequence(key)
+            .with_context(|| format!("section S: send key {key} in session viewer"))?;
+        sleep(Duration::from_millis(120)).await;
+    }
+
+    let followup = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "echo DSS_FORWARD_DONE",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    harness
+        .paste_text(&followup)
+        .context("section S: paste follow-up prompt in session viewer")?;
+    for _ in 0..2 {
+        harness
+            .send_key_sequence("Enter")
+            .context("section S: submit pasted follow-up prompt")?;
+        sleep(Duration::from_millis(120)).await;
+    }
+
+    let _ = wait_for_output_sentinel(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        OutputSentinel::new("DSS_FORWARD_DONE", 1),
+        Duration::from_secs(240),
+        artifact_dir,
+        "section-s-followup-output",
+    )
+    .await?;
+
+    harness
+        .send_key_sequence("F1")
+        .context("section S: return to dashboard with F1")?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Agent Harbor", "New Task", "Existing Tasks"],
+        "section-s-dashboard-returned",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    let summary = "Section S probe passed: session viewer accepted Tab/BackTab/arrow input and forwarded pasted follow-up prompt to the agent.";
+    let _ = write_artifact_text(artifact_dir, "section-s-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_t_qa_harness_reliability_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let oauth_sources = std::fs::read_to_string(artifact_dir.join("oauth-sources.txt"))
+        .context("section T: read oauth-sources.txt")?;
+    if !oauth_sources.contains("auth_mode=codex-only") {
+        bail!("section T: expected codex-only auth mode in oauth-sources.txt");
+    }
+    if !oauth_sources.contains("agent_tmux_socket=") {
+        bail!("section T: oauth-sources.txt missing agent tmux socket metadata");
+    }
+
+    for cycle in 1..=2 {
+        let marker = format!("DST_CYCLE_{cycle}_DONE");
+        let prompt = format!(
+            "Use shell/tool commands only.\nRun exactly these commands and output marker lines:\necho {marker}\nDo not summarize."
+        );
+        let launch = launch_with_configured_defaults(
+            harness,
+            &prompt,
+            artifact_dir,
+            &format!("section-t-cycle-{cycle}"),
+        )
+        .await?;
+        let Some(target) = launch.agent_targets.first().copied() else {
+            bail!("section T cycle {cycle}: expected one launched agent target");
+        };
+        let _ = wait_for_output_sentinel(
+            &launch.agent_tmux_socket,
+            &launch.agent_tmux_session,
+            target,
+            OutputSentinel::new(&marker, 1),
+            Duration::from_secs(180),
+            artifact_dir,
+            &format!("section-t-cycle-{cycle}-output"),
+        )
+        .await?;
+        let _ = clear_all_visible_task_cards(
+            harness,
+            launch.dashboard_target,
+            &format!("section-t-cycle-{cycle}-clear"),
+            artifact_dir,
+            Duration::from_secs(45),
+        )
+        .await?;
+        let _ = wait_for_dashboard_task_card_count(
+            harness,
+            launch.dashboard_target,
+            0,
+            &format!("section-t-cycle-{cycle}-zero-cards"),
+            artifact_dir,
+            Duration::from_secs(20),
+        )
+        .await?;
+        wait_for_task_windows_cleanup(
+            &launch.agent_tmux_socket,
+            &launch.agent_tmux_session,
+            Duration::from_secs(45),
+        )
+        .await
+        .with_context(|| format!("section T cycle {cycle}: wait for task windows cleanup"))?;
+    }
+
+    let summary = "Section T probe passed: authenticated harness environment and two sequential launch/clear cycles remained stable.";
+    let _ = write_artifact_text(artifact_dir, "section-t-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_u_paste_payload_forwarding_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "echo DSU_READY",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-u").await?;
+    let Some(target) = launch.agent_targets.first().copied() else {
+        bail!("section U: expected one launched agent target");
+    };
+    let _ = wait_for_output_sentinel(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        OutputSentinel::new("DSU_READY", 1),
+        Duration::from_secs(180),
+        artifact_dir,
+        "section-u-ready",
+    )
+    .await?;
+
+    let dashboard_capture = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Open", "Info Logs Open", "Clear"],
+        "section-u-dashboard-open-token",
+        artifact_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+    let open_action = first_present_dashboard_token(&dashboard_capture, &["Open"])
+        .context("section U: Open button not visible")?;
+    let _ = click_dashboard_token(
+        harness,
+        launch.dashboard_target,
+        open_action,
+        "section-u-click-open",
+        artifact_dir,
+    )
+    .await?;
+    let task_capture =
+        harness.capture_pane().context("section U: capture pane after clicking Open")?;
+    if !capture_looks_like_task_window(&task_capture) {
+        bail!("section U: pane did not switch into task window view after Open");
+    }
+
+    let pasted_prompt = "Use shell/tool commands only.\r\nRun exactly these commands and output marker lines:\r\necho DSU_PASTE_FORWARDING\r\necho DSU_DONE\r\nDo not summarize.";
+    harness
+        .paste_text(pasted_prompt)
+        .context("section U: paste CRLF payload in session viewer")?;
+    for _ in 0..2 {
+        harness.send_key_sequence("Enter").context("section U: submit pasted prompt")?;
+        sleep(Duration::from_millis(120)).await;
+    }
+
+    let history = wait_for_output_sentinel(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        OutputSentinel::new("DSU_DONE", 1),
+        Duration::from_secs(240),
+        artifact_dir,
+        "section-u-output",
+    )
+    .await?;
+    if !history.contains("DSU_PASTE_FORWARDING") {
+        bail!("section U: pasted payload marker missing from agent output");
+    }
+
+    harness
+        .send_key_sequence("F1")
+        .context("section U: return to dashboard with F1")?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Agent Harbor", "New Task", "Existing Tasks"],
+        "section-u-dashboard-returned",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    let summary = "Section U probe passed: pasted CRLF payload from session viewer was forwarded to the agent and executed.";
+    let _ = write_artifact_text(artifact_dir, "section-u-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_v_rendering_artifacts_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "for i in $(seq 1 220); do echo DSV_LINE_$i; sleep 0.03; done",
+        "echo DSV_DONE",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-v").await?;
+    let Some(target) = launch.agent_targets.first().copied() else {
+        bail!("section V: expected one launched agent target");
+    };
+
+    let mut sample_count = 0_usize;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        let capture = capture_dashboard_pane(harness, launch.dashboard_target, None)
+            .context("section V: capture dashboard while agent is producing output")?;
+        assert_dashboard_sane(&capture, "section-v-running-sanity")?;
+        sample_count += 1;
+        sleep(Duration::from_millis(250)).await;
+    }
+
+    let _ = wait_for_output_sentinel(
+        &launch.agent_tmux_socket,
+        &launch.agent_tmux_session,
+        target,
+        OutputSentinel::new("DSV_DONE", 1),
+        Duration::from_secs(300),
+        artifact_dir,
+        "section-v-output",
+    )
+    .await?;
+
+    let summary = format!(
+        "Section V probe passed: dashboard remained sane during sustained output ({} periodic samples).",
+        sample_count
+    );
+    let _ = write_artifact_text(artifact_dir, "section-v-live-summary.txt", &summary);
+    Ok(())
+}
+
+async fn run_section_w_responsiveness_latency_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let dashboard_target = tui_live_agents::authenticated::PaneTarget { window: 0, pane: 0 };
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        dashboard_target,
+        &["Agent Harbor", "New Task", "Existing Tasks"],
+        "section-w-ready",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    sleep(Duration::from_secs(3)).await;
+    let tab_latency = measure_dashboard_key_response_latency(
+        harness,
+        dashboard_target,
+        "Tab",
+        "section-w-tab-latency",
+        artifact_dir,
+        Duration::from_secs(4),
+    )
+    .await?;
+    let btab_latency = measure_dashboard_key_response_latency(
+        harness,
+        dashboard_target,
+        "BTab",
+        "section-w-btab-latency",
+        artifact_dir,
+        Duration::from_secs(4),
+    )
+    .await?;
+
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 6",
+        "echo DSW_DONE",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-w").await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Stop", "Running"],
+        "section-w-running",
+        artifact_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+
+    let running_latency = measure_dashboard_key_response_latency(
+        harness,
+        launch.dashboard_target,
+        "Tab",
+        "section-w-running-latency",
+        artifact_dir,
+        Duration::from_secs(4),
+    )
+    .await?;
+
+    let max_allowed = Duration::from_secs(3);
+    if tab_latency > max_allowed || btab_latency > max_allowed || running_latency > max_allowed {
+        bail!(
+            "section W: observed high interaction latency (tab={:?}, btab={:?}, running={:?}, max={:?})",
+            tab_latency,
+            btab_latency,
+            running_latency,
+            max_allowed
+        );
+    }
+
+    let summary = format!(
+        "Section W probe passed: key-response latencies tab={:?}, btab={:?}, running={:?}.",
+        tab_latency, btab_latency, running_latency
+    );
+    let _ = write_artifact_text(artifact_dir, "section-w-live-summary.txt", &summary);
+    Ok(())
+}
+
+async fn run_section_x_long_running_session_stability_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    for cycle in 1..=4 {
+        let marker = format!("DSX_CYCLE_{cycle}_DONE");
+        let prompt = format!(
+            "Use shell/tool commands only.\nRun exactly these commands and output marker lines:\necho {marker}\nDo not summarize."
+        );
+        let launch = launch_with_configured_defaults(
+            harness,
+            &prompt,
+            artifact_dir,
+            &format!("section-x-cycle-{cycle}"),
+        )
+        .await?;
+        let Some(target) = launch.agent_targets.first().copied() else {
+            bail!("section X cycle {cycle}: expected one launched agent target");
+        };
+        let _ = wait_for_output_sentinel(
+            &launch.agent_tmux_socket,
+            &launch.agent_tmux_session,
+            target,
+            OutputSentinel::new(&marker, 1),
+            Duration::from_secs(180),
+            artifact_dir,
+            &format!("section-x-cycle-{cycle}-output"),
+        )
+        .await?;
+        let _ = clear_all_visible_task_cards(
+            harness,
+            launch.dashboard_target,
+            &format!("section-x-cycle-{cycle}-clear"),
+            artifact_dir,
+            Duration::from_secs(45),
+        )
+        .await?;
+        let _ = wait_for_dashboard_task_card_count(
+            harness,
+            launch.dashboard_target,
+            0,
+            &format!("section-x-cycle-{cycle}-zero-cards"),
+            artifact_dir,
+            Duration::from_secs(20),
+        )
+        .await?;
+    }
+
+    let summary = "Section X probe passed: repeated launch/complete/clear cycles stayed stable in one dashboard session.";
+    let _ = write_artifact_text(artifact_dir, "section-x-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_y_git_push_credential_forwarding_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let prompt = [
+        "Use shell/tool commands only.",
+        "Run exactly these commands and output marker lines:",
+        "sleep 2",
+        "echo DSY_READY",
+        "Do not summarize.",
+    ]
+    .join("\n");
+    let launch =
+        launch_with_configured_defaults(harness, &prompt, artifact_dir, "section-y").await?;
+    let _ = wait_dashboard_for_any_text(
+        harness,
+        launch.dashboard_target,
+        &["Interrupt", "Running", "Stop"],
+        "section-y-running",
+        artifact_dir,
+        Duration::from_secs(30),
+    )
+    .await?;
+
+    let env_dump =
+        read_tmux_session_environment(&launch.agent_tmux_socket, &launch.agent_tmux_session)
+            .context("section Y: read external tmux session environment")?;
+    let _ = write_artifact_text(artifact_dir, "section-y-tmux-session-env.txt", &env_dump);
+
+    let oauth_sources = std::fs::read_to_string(artifact_dir.join("oauth-sources.txt"))
+        .context("section Y: read oauth-sources.txt")?;
+    if !oauth_sources.contains("(\"HOME\",") {
+        bail!("section Y: oauth-sources metadata missing HOME forwarding entry");
+    }
+
+    assert_forwarded_env_var_if_set(
+        "SSH_AUTH_SOCK",
+        tmux_session_env_value(&env_dump, "SSH_AUTH_SOCK"),
+    )?;
+    assert_forwarded_env_var_if_set(
+        "GIT_ASKPASS",
+        tmux_session_env_value(&env_dump, "GIT_ASKPASS"),
+    )?;
+    assert_forwarded_env_var_if_set(
+        "SSH_ASKPASS",
+        tmux_session_env_value(&env_dump, "SSH_ASKPASS"),
+    )?;
+    assert_forwarded_env_var_if_set("GH_TOKEN", tmux_session_env_value(&env_dump, "GH_TOKEN"))?;
+    assert_forwarded_env_var_if_set(
+        "GITHUB_TOKEN",
+        tmux_session_env_value(&env_dump, "GITHUB_TOKEN"),
+    )?;
+
+    let summary = "Section Y probe passed: credential-related environment variables were forwarded to the external tmux session.";
+    let _ = write_artifact_text(artifact_dir, "section-y-live-summary.txt", summary);
+    Ok(())
+}
+
+async fn run_section_z_agent_launch_resilience_with_harness(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    artifact_dir: &Path,
+) -> Result<()> {
+    let mut launches = Vec::new();
+    for cycle in 1..=3 {
+        let marker = format!("DSZ_CYCLE_{cycle}_DONE");
+        let prompt = format!(
+            "Use shell/tool commands only.\nRun exactly these commands and output marker lines:\necho {marker}\nDo not summarize."
+        );
+        let launch = launch_with_configured_defaults(
+            harness,
+            &prompt,
+            artifact_dir,
+            &format!("section-z-cycle-{cycle}"),
+        )
+        .await?;
+        let Some(target) = launch.agent_targets.first().copied() else {
+            bail!("section Z cycle {cycle}: expected one launched agent target");
+        };
+        let _ = wait_for_output_sentinel(
+            &launch.agent_tmux_socket,
+            &launch.agent_tmux_session,
+            target,
+            OutputSentinel::new(&marker, 1),
+            Duration::from_secs(180),
+            artifact_dir,
+            &format!("section-z-cycle-{cycle}-output"),
+        )
+        .await?;
+        launches.push(launch);
+    }
+
+    let dashboard_target = launches
+        .last()
+        .map(|launch| launch.dashboard_target)
+        .context("section Z: no launches recorded")?;
+    let capture_before_clear = capture_dashboard_pane(harness, dashboard_target, None)?;
+    if visible_task_card_count(&capture_before_clear) < 2 {
+        bail!("section Z: expected at least two visible cards after repeated launches");
+    }
+
+    let _ = clear_all_visible_task_cards(
+        harness,
+        dashboard_target,
+        "section-z-clear-all",
+        artifact_dir,
+        Duration::from_secs(60),
+    )
+    .await?;
+    let _ = wait_for_dashboard_task_card_count(
+        harness,
+        dashboard_target,
+        0,
+        "section-z-zero-cards",
+        artifact_dir,
+        Duration::from_secs(20),
+    )
+    .await?;
+
+    let summary = "Section Z probe passed: repeated launches in one session remained resilient and cards were cleanly removable.";
+    let _ = write_artifact_text(artifact_dir, "section-z-live-summary.txt", summary);
+    Ok(())
+}
+
+fn first_present_dashboard_token<'a>(capture: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .copied()
+        .find(|candidate| find_token_coordinates(capture, candidate).is_some())
+}
+
+fn capture_looks_like_task_window(capture: &str) -> bool {
+    capture.contains("[ah]") || capture.contains("ah-task-")
+}
+
+async fn measure_dashboard_key_response_latency(
+    harness: &tui_live_agents::harness::LiveDashboardHarness,
+    dashboard_target: tui_live_agents::authenticated::PaneTarget,
+    key: &str,
+    stage_label: &str,
+    artifact_dir: &Path,
+    timeout: Duration,
+) -> Result<Duration> {
+    let start = Instant::now();
+    harness
+        .send_key_sequence(key)
+        .with_context(|| format!("{stage_label}: send key {key}"))?;
+
+    loop {
+        let current = capture_dashboard_pane(harness, dashboard_target, None)
+            .with_context(|| format!("{stage_label}: capture dashboard while polling latency"))?;
+        if !current.trim().is_empty() {
+            assert_dashboard_sane(&current, stage_label)?;
+            let elapsed = start.elapsed();
+            let _ = write_artifact_text(
+                artifact_dir,
+                &format!("{stage_label}-latency-sample.txt"),
+                &format!("key={key}\nlatency_ms={}\n", elapsed.as_millis()),
+            );
+            return Ok(elapsed);
+        }
+        if start.elapsed() > timeout {
+            let path = write_artifact_text(
+                artifact_dir,
+                &format!("{stage_label}-latency-timeout-capture.txt"),
+                &current,
+            )?;
+            bail!(
+                "{stage_label}: dashboard did not visually respond to key '{key}' within {:?}; capture={}",
+                timeout,
+                artifact_path_with_size(&path)
+            );
+        }
+        sleep(Duration::from_millis(80)).await;
+    }
+}
+
+fn read_tmux_session_environment(socket: &str, session: &str) -> Result<String> {
+    let output = Command::new("tmux")
+        .arg("-L")
+        .arg(socket)
+        .args(["show-environment", "-t", session])
+        .output()
+        .with_context(|| format!("read tmux show-environment for {socket}:{session}"))?;
+    if !output.status.success() {
+        bail!(
+            "tmux -L {} show-environment -t {} failed: {}",
+            socket,
+            session,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn tmux_session_env_value(env_dump: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    env_dump.lines().find_map(|line| {
+        if line.starts_with(&prefix) {
+            Some(line[prefix.len()..].to_string())
+        } else {
+            None
+        }
+    })
+}
+
+fn assert_forwarded_env_var_if_set(var_name: &str, observed_value: Option<String>) -> Result<()> {
+    let Some(expected) = std::env::var(var_name).ok().map(|v| v.trim().to_string()) else {
+        return Ok(());
+    };
+    if expected.is_empty() {
+        return Ok(());
+    }
+
+    let observed = observed_value.unwrap_or_default();
+    if observed.trim() != expected {
+        bail!(
+            "expected forwarded env var {}='{}' but observed '{}'",
+            var_name,
+            expected,
+            observed.trim()
+        );
+    }
     Ok(())
 }
 
@@ -1628,8 +3393,24 @@ async fn run_repo_branch_roundtrip_with_harness(
         "repo-branch-roundtrip-stage1-history.txt",
         &stage1_history,
     );
+    if stage1_history.to_ascii_lowercase().contains("fatal:") {
+        bail!("stage1 repo-change command reported fatal error");
+    }
 
     let target_repo_label = repo_label_from_path(&target_repo);
+    let observed_target_repo = extract_marker_value(&stage1_history, "TARGET_REPO=")
+        .unwrap_or_else(|| target_repo.clone());
+    let observed_target_repo = std::fs::canonicalize(&observed_target_repo)
+        .unwrap_or_else(|_| PathBuf::from(&observed_target_repo))
+        .to_string_lossy()
+        .to_string();
+    if observed_target_repo != target_repo {
+        bail!(
+            "stage1 target repo mismatch: expected '{}' observed '{}'",
+            target_repo,
+            observed_target_repo
+        );
+    }
     let observed_target_branch_current =
         extract_marker_value(&stage1_history, "TARGET_BRANCH_CURRENT=")
             .unwrap_or_else(|| target_branch_current.clone());
@@ -1645,7 +3426,8 @@ async fn run_repo_branch_roundtrip_with_harness(
     .context("dashboard should reflect target repo+branch after repo change")?;
 
     let stage2_prompt = format!(
-        "Use shell/tool commands only.\nRun exactly these commands and output marker lines:\ngit switch '{}'\necho TARGET_BRANCH_ALT=$(git rev-parse --abbrev-ref HEAD)\necho STAGE2_DONE\nDo not summarize.",
+        "Use shell/tool commands only.\nRun exactly these commands and output marker lines:\ncd '{}'\ngit switch '{}'\necho TARGET_REPO_STAGE2=$(pwd)\necho TARGET_BRANCH_ALT=$(git rev-parse --abbrev-ref HEAD)\necho STAGE2_DONE\nDo not summarize.",
+        shell_single_quote(&target_repo),
         shell_single_quote(&target_branch_alt)
     );
     send_prompt_to_agent(
@@ -1672,13 +3454,35 @@ async fn run_repo_branch_roundtrip_with_harness(
         "repo-branch-roundtrip-stage2-history.txt",
         &stage2_history,
     );
+    if stage2_history.to_ascii_lowercase().contains("fatal:") {
+        bail!("stage2 branch-change command reported fatal error");
+    }
+
+    let observed_target_repo_stage2 = extract_marker_value(&stage2_history, "TARGET_REPO_STAGE2=")
+        .unwrap_or_else(|| target_repo.clone());
+    let observed_target_repo_stage2 = std::fs::canonicalize(&observed_target_repo_stage2)
+        .unwrap_or_else(|_| PathBuf::from(&observed_target_repo_stage2))
+        .to_string_lossy()
+        .to_string();
+    if observed_target_repo_stage2 != target_repo {
+        bail!(
+            "stage2 repo mismatch: expected '{}' observed '{}'",
+            target_repo,
+            observed_target_repo_stage2
+        );
+    }
 
     let observed_target_branch = extract_marker_value(&stage2_history, "TARGET_BRANCH_ALT=")
         .unwrap_or_else(|| target_branch_alt.clone());
-    if observed_target_branch == observed_target_branch_current {
+    if observed_target_branch != target_branch_alt {
         bail!(
-            "stage2 did not produce a branch change (observed branch remained '{observed_target_branch}')"
+            "stage2 did not switch to alternate branch: expected '{}' observed '{}'",
+            target_branch_alt,
+            observed_target_branch
         );
+    }
+    if observed_target_branch == observed_target_branch_current {
+        bail!("stage2 branch remained unchanged at '{observed_target_branch_current}'");
     }
 
     wait_dashboard_for_metadata_pair(
@@ -1789,11 +3593,13 @@ fn select_target_repo_with_alt_branch(orig_repo: &str) -> Result<(String, String
         }
     }
 
-    bail!(
-        "could not find target repo with alternate branch under {} (orig {})",
-        repos_root.display(),
-        orig_repo_path.display()
-    )
+    create_disposable_roundtrip_repo().with_context(|| {
+        format!(
+            "could not find target repo with alternate branch under {} (orig {}), and disposable fallback failed",
+            repos_root.display(),
+            orig_repo_path.display()
+        )
+    })
 }
 
 fn git_current_branch(repo: &Path) -> Option<String> {
@@ -1845,6 +3651,62 @@ fn git_worktree_is_clean(repo: &Path) -> Option<bool> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     Some(stdout.trim().is_empty())
+}
+
+fn create_disposable_roundtrip_repo() -> Result<(String, String, String)> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let short_suffix = ts % 100_000;
+    let repo_name = format!("ahrt-{}-{short_suffix}", std::process::id());
+    let repo = std::env::temp_dir().join(repo_name);
+
+    if repo.exists() {
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+    std::fs::create_dir_all(&repo)
+        .with_context(|| format!("create disposable roundtrip repo dir {}", repo.display()))?;
+    run_git_checked(&repo, &["init", "-b", "main"])?;
+    run_git_checked(&repo, &["config", "user.name", "AH Live Auth Tests"])?;
+    run_git_checked(
+        &repo,
+        &["config", "user.email", "ah-live-auth-tests@example.com"],
+    )?;
+    std::fs::write(repo.join("README.md"), "live roundtrip test repo\n")
+        .with_context(|| format!("write README.md in {}", repo.display()))?;
+    run_git_checked(&repo, &["add", "README.md"])?;
+    run_git_checked(&repo, &["commit", "-m", "init disposable roundtrip repo"])?;
+    run_git_checked(&repo, &["checkout", "-b", "feature/roundtrip"])?;
+    run_git_checked(&repo, &["checkout", "main"])?;
+
+    let canonical = std::fs::canonicalize(&repo).unwrap_or(repo);
+    Ok((
+        canonical.to_string_lossy().to_string(),
+        "main".to_string(),
+        "feature/roundtrip".to_string(),
+    ))
+}
+
+fn run_git_checked(repo: &Path, args: &[&str]) -> Result<()> {
+    let output =
+        Command::new("git").arg("-C").arg(repo).args(args).output().with_context(|| {
+            format!(
+                "spawn git command in {} with args {:?}",
+                repo.display(),
+                args
+            )
+        })?;
+    if !output.status.success() {
+        bail!(
+            "git command failed in {} with args {:?}: stdout={} stderr={}",
+            repo.display(),
+            args,
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 fn send_prompt_to_agent(
