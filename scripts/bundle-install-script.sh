@@ -8,43 +8,37 @@
 #   ./scripts/bundle-install-script.sh [options] [output-dir]
 #
 # Options:
-#   --base-url URL      Override the default install base URL
-#                       (default: https://install.agent-harbor.com)
 #   -h, --help          Show this help message
 #
 # Examples:
 #   ./scripts/bundle-install-script.sh
-#   ./scripts/bundle-install-script.sh --base-url https://preview.agent-harbor.com apps/docs/public
+#   STORE_PATH_x86_64_linux=/nix/store/... ./scripts/bundle-install-script.sh apps/docs/public
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Default configuration
-DEFAULT_BASE_URL="https://install.agent-harbor.com"
-INSTALL_BASE_URL="$DEFAULT_BASE_URL"
 OUTPUT_DIR="apps/docs.agent-harbor.com/public"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
   case "$1" in
-  --base-url)
-    INSTALL_BASE_URL="$2"
-    shift 2
-    ;;
   -h | --help)
     echo "Bundle install scripts into a single self-contained file for deployment"
     echo ""
     echo "Usage: $0 [options] [output-dir]"
     echo ""
     echo "Options:"
-    echo "  --base-url URL    Override the default install base URL"
-    echo "                    (default: $DEFAULT_BASE_URL)"
     echo "  -h, --help        Show this help message"
+    echo ""
+    echo "Store paths are embedded via environment variables:"
+    echo "  STORE_PATH_x86_64_linux    Nix store path for x86_64-linux"
+    echo "  STORE_PATH_aarch64_darwin  Nix store path for aarch64-darwin"
     echo ""
     echo "Examples:"
     echo "  $0"
-    echo "  $0 --base-url https://preview.agent-harbor.com apps/docs/public"
+    echo "  STORE_PATH_x86_64_linux=/nix/store/... $0 apps/docs/public"
     exit 0
     ;;
   -*)
@@ -61,7 +55,6 @@ done
 mkdir -p "$OUTPUT_DIR"
 
 echo "Generating bundled install script..."
-echo "  Base URL: $INSTALL_BASE_URL"
 echo "  Output: $OUTPUT_DIR/install.sh"
 
 # Create the bundled script
@@ -71,7 +64,7 @@ cat >"$OUTPUT_DIR/install.sh" <<HEADER_EOF
 # --- BUNDLED INSTALL SCRIPT ---
 # This is an auto-generated bundled version. For development, see install/ directory.
 #
-# Usage: curl -fsSL ${INSTALL_BASE_URL}/install.sh | bash
+# Usage: curl -fsSL https://install.agent-harbor.com/install.sh | bash
 
 set -euo pipefail
 
@@ -80,11 +73,19 @@ set -euo pipefail
 # ============================================================================
 HEADER_EOF
 
-# Embed common.sh (remove shebang and SPDX, inject base URL if different from default)
-if [[ "$INSTALL_BASE_URL" == "$DEFAULT_BASE_URL" ]]; then
-  sed '/^#!/d; /SPDX-License-Identifier/d' "$ROOT_DIR/install/lib/common.sh" >>"$OUTPUT_DIR/install.sh"
-else
-  sed '/^#!/d; /SPDX-License-Identifier/d; s|INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.agent-harbor.com}"|INSTALL_BASE_URL="${INSTALL_BASE_URL:-'$INSTALL_BASE_URL'}"|' "$ROOT_DIR/install/lib/common.sh" >>"$OUTPUT_DIR/install.sh"
+# Embed common.sh (remove shebang and SPDX)
+sed '/^#!/d; /SPDX-License-Identifier/d' "$ROOT_DIR/install/lib/common.sh" >>"$OUTPUT_DIR/install.sh"
+
+# Inject store paths into the embedded script
+# These are populated by the caller (e.g., just generate-install-script)
+if [[ -n "${STORE_PATH_x86_64_linux:-}" ]] || [[ -n "${STORE_PATH_aarch64_darwin:-}" ]]; then
+  # Replace the empty defaults with actual store paths using sed
+  for var in STORE_PATH_x86_64_linux STORE_PATH_aarch64_darwin; do
+    val="${!var:-}"
+    if [[ -n "$val" ]]; then
+      sed -i "s|${var}=\"\${${var}:-}\"|${var}=\"\${${var}:-${val}}\"|" "$OUTPUT_DIR/install.sh"
+    fi
+  done
 fi
 
 # Add embedded backend marker
