@@ -272,6 +272,20 @@ jobs:
             tar -tvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
           '
 
+      # M25: Verify portable/static tarballs have no Nix dependencies.
+      # The portable tarball should have no /nix/store references.
+      # The static tarball should contain fully static binaries.
+      - name: Verify portable tarball dependencies (M25)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+
+          echo "Verifying portable tarball..."
+          nix develop -c ./scripts/verify-package-deps.sh "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
+
+          echo ""
+          echo "Verifying static tarball (should be fully static)..."
+          nix develop -c ./scripts/verify-package-deps.sh --check-static "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
+
       - name: Collect artifacts
         run: |
           mkdir -p dist
@@ -306,6 +320,70 @@ jobs:
           echo ""
           echo "Nix bundler packages (for offline/air-gapped environments):"
           ls dist/*-nix*.deb dist/*-nix*.rpm 2>/dev/null || echo "  (none)"
+
+      # M25: Verify lightweight packages have no Nix store dependencies.
+      # This catches cases where patchelf failed to rewrite all library paths.
+      # We only check lightweight packages (not -nix packages, which intentionally
+      # include the Nix closure for offline/air-gapped environments).
+      - name: Verify package dependencies (M25)
+        run: |
+          echo "Verifying lightweight packages have no /nix/store dependencies..."
+          echo ""
+
+          FAILED=0
+
+          # Check .deb packages (excluding -nix variants)
+          for pkg in dist/*.deb; do
+            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"-nix"* ]]; then
+              echo "Checking: $(basename "$pkg")"
+              if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
+                FAILED=1
+              fi
+              echo ""
+            fi
+          done
+
+          # Check .rpm packages (excluding -nix variants)
+          for pkg in dist/*.rpm; do
+            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"-nix"* ]]; then
+              echo "Checking: $(basename "$pkg")"
+              if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
+                FAILED=1
+              fi
+              echo ""
+            fi
+          done
+
+          # Check .apk packages
+          for pkg in dist/*.apk; do
+            if [[ -f "$pkg" ]]; then
+              echo "Checking: $(basename "$pkg")"
+              if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
+                FAILED=1
+              fi
+              echo ""
+            fi
+          done
+
+          # Check Arch Linux packages
+          for pkg in dist/*.pkg.tar.zst; do
+            if [[ -f "$pkg" ]]; then
+              echo "Checking: $(basename "$pkg")"
+              if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
+                FAILED=1
+              fi
+              echo ""
+            fi
+          done
+
+          if [[ $FAILED -eq 1 ]]; then
+            echo ""
+            echo "ERROR: One or more packages have /nix/store dependencies!"
+            echo "These packages will not work on end-user systems without Nix."
+            exit 1
+          fi
+
+          echo "All lightweight packages verified - no /nix/store dependencies found."
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
