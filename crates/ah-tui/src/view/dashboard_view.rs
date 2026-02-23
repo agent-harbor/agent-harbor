@@ -434,17 +434,19 @@ fn render_tasks_grid(
     // - Optional draft cards.
     // - Filter bar (always, if there is space).
     // - Grid of existing task cards.
-    let has_tasks = !view_model.task_cards.is_empty();
+    let filtered_task_indices: Vec<usize> = view_model.filtered_task_indices().to_vec();
+    let has_tasks = !filtered_task_indices.is_empty();
     let max_y = area.y.saturating_add(area.height);
     let focused_task_idx = match view_model.focus_element {
         DashboardFocusState::ExistingTask(idx) | DashboardFocusState::TaskCard(idx) => Some(idx),
         _ => None,
     };
+    let focused_task_pos = focused_task_idx.and_then(|idx| view_model.filtered_task_position(idx));
 
     // Keep the draft section visible while navigating "at the top" of the dashboard.
     // Once the focused task would require a grid row scroll, we collapse drafts so the
     // task list can take the full viewport.
-    let keep_drafts_for_task_focus = focused_task_idx.is_some_and(|task_idx| {
+    let keep_drafts_for_task_focus = focused_task_pos.is_some_and(|task_pos| {
         let mut preview_cursor_y = area.y;
         for card in &view_model.draft_cards {
             if preview_cursor_y >= max_y {
@@ -473,7 +475,7 @@ fn render_tasks_grid(
         let preview_geom = compute_task_grid_geometry(preview_grid);
         let preview_columns = preview_geom.columns.max(1) as usize;
         let preview_rows = preview_geom.rows as usize;
-        preview_rows > 0 && (task_idx / preview_columns) < preview_rows
+        preview_rows > 0 && (task_pos / preview_columns) < preview_rows
     });
 
     let keep_drafts_visible_at_top = has_tasks
@@ -602,7 +604,7 @@ fn render_tasks_grid(
     // Update layout hints for the ViewModel (used for debugging and future scrollbars).
     view_model.visible_area_height = grid_area.height;
 
-    if capacity == 0 || view_model.task_cards.is_empty() {
+    if capacity == 0 || filtered_task_indices.is_empty() {
         view_model.total_content_height = 0;
         view_model.needs_scrollbar = false;
         view_model.scroll_offset = 0;
@@ -615,7 +617,8 @@ fn render_tasks_grid(
         _ => None,
     };
 
-    let total_tasks = view_model.task_cards.len();
+    let focused_task_pos = focused_task_idx.and_then(|idx| view_model.filtered_task_position(idx));
+    let total_tasks = filtered_task_indices.len();
     let columns = geom.columns.max(1) as usize;
     let rows = geom.rows as usize;
 
@@ -627,8 +630,8 @@ fn render_tasks_grid(
     let mut row_offset = (view_model.scroll_offset as usize).min(max_row_offset);
 
     if view_model.task_list_follow_focus {
-        if let Some(focused_task_idx) = focused_task_idx {
-            let focused_row = focused_task_idx / columns;
+        if let Some(focused_task_pos) = focused_task_pos {
+            let focused_row = focused_task_pos / columns;
             if focused_row < row_offset {
                 row_offset = focused_row;
             } else if focused_row >= row_offset.saturating_add(rows) && rows > 0 {
@@ -648,7 +651,7 @@ fn render_tasks_grid(
 
     let start = row_offset.saturating_mul(columns);
     let end = (start + capacity).min(total_tasks);
-    for (cell_index, task_idx) in (start..end).enumerate() {
+    for (cell_index, filtered_pos) in (start..end).enumerate() {
         let row = (cell_index / geom.columns as usize) as u16;
         let col = (cell_index % geom.columns as usize) as u16;
 
@@ -662,6 +665,7 @@ fn render_tasks_grid(
         }
         view_model.last_rendered_task_card_areas.push(rect);
 
+        let task_idx = filtered_task_indices[filtered_pos];
         let Ok(card_guard) = view_model.task_cards[task_idx].lock() else {
             continue;
         };

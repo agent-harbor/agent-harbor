@@ -1342,15 +1342,22 @@ impl ViewModel {
         }
 
         // Handle modal input when a modal is active
+        let mut task_search_query: Option<String> = None;
+        let mut handled = false;
         if let Some(ref mut modal) = self.active_modal.as_mut() {
             match &modal.modal_type {
                 ModalType::Search { .. } => {
                     // For search modals, add character to input value and refresh filtering.
                     modal.input_value.push(ch);
-                    let _ = modal;
-                    let _ = self.refresh_active_search_modal_options();
-                    self.needs_redraw = true;
-                    return true;
+                    if self.modal_state == ModalState::TaskSearch {
+                        task_search_query = Some(modal.input_value.clone());
+                        handled = true;
+                    } else {
+                        let _ = modal;
+                        let _ = self.refresh_active_search_modal_options();
+                        self.needs_redraw = true;
+                        return true;
+                    }
                 }
                 ModalType::AgentSelection { .. } => {
                     // Model selection modals use the same tree-style filtering as other
@@ -1451,6 +1458,13 @@ impl ViewModel {
                 }
             }
         }
+        if let Some(query) = task_search_query {
+            self.set_task_search_query(query);
+            return true;
+        }
+        if handled {
+            return true;
+        }
 
         // Allow text input when focused on draft-related elements
         if let DashboardFocusState::DraftTask(_) = self.focus_element {
@@ -1524,16 +1538,23 @@ impl ViewModel {
         }
 
         // Handle modal backspace when a modal is active
+        let mut task_search_query: Option<String> = None;
+        let mut handled = false;
         if let Some(ref mut modal) = self.active_modal {
             match &modal.modal_type {
                 ModalType::Search { .. } => {
                     // For search modals, remove last character from input value
                     if !modal.input_value.is_empty() {
                         modal.input_value.pop();
-                        let _ = modal;
-                        let _ = self.refresh_active_search_modal_options();
-                        self.needs_redraw = true;
-                        return true;
+                        if self.modal_state == ModalState::TaskSearch {
+                            task_search_query = Some(modal.input_value.clone());
+                            handled = true;
+                        } else {
+                            let _ = modal;
+                            let _ = self.refresh_active_search_modal_options();
+                            self.needs_redraw = true;
+                            return true;
+                        }
                     }
                 }
                 ModalType::AgentSelection { .. } => {
@@ -1563,6 +1584,13 @@ impl ViewModel {
                 }
             }
         }
+        if let Some(query) = task_search_query {
+            self.set_task_search_query(query);
+            return true;
+        }
+        if handled {
+            return true;
+        }
 
         // Handle backspace on draft cards
         if let DashboardFocusState::DraftTask(idx) = self.focus_element {
@@ -1585,6 +1613,8 @@ impl ViewModel {
     }
 
     pub fn handle_delete(&mut self) -> bool {
+        let mut task_search_query: Option<String> = None;
+        let mut handled = false;
         // Handle modal delete when a modal is active
         if let Some(ref mut modal) = self.active_modal {
             match &modal.modal_type {
@@ -1592,10 +1622,15 @@ impl ViewModel {
                     // For search modals, remove last character from input value (same as backspace)
                     if !modal.input_value.is_empty() {
                         modal.input_value.pop();
-                        let _ = modal;
-                        let _ = self.refresh_active_search_modal_options();
-                        self.needs_redraw = true;
-                        return true;
+                        if self.modal_state == ModalState::TaskSearch {
+                            task_search_query = Some(modal.input_value.clone());
+                            handled = true;
+                        } else {
+                            let _ = modal;
+                            let _ = self.refresh_active_search_modal_options();
+                            self.needs_redraw = true;
+                            return true;
+                        }
                     }
                 }
                 ModalType::AgentSelection { .. } => {
@@ -1622,6 +1657,13 @@ impl ViewModel {
                     return false;
                 }
             }
+        }
+        if let Some(query) = task_search_query {
+            self.set_task_search_query(query);
+            return true;
+        }
+        if handled {
+            return true;
         }
 
         // Delete handling is now done by early delegation to task_entry
@@ -2241,6 +2283,8 @@ impl ViewModel {
 
             // Save the advanced options before removing the card so we can preserve them
             let card_advanced_options = card.advanced_options.clone();
+
+            self.rebuild_task_search_filter();
 
             // Remove the draft card that was just dispatched
             self.draft_cards.remove(draft_card_index);
@@ -3927,6 +3971,49 @@ impl TaskItem {
     }
 }
 
+fn task_matches_query(card: &TaskExecutionViewModel, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+
+    let title = card.title.to_ascii_lowercase();
+    if title.contains(query) {
+        return true;
+    }
+
+    let repository = card.metadata.repository.to_ascii_lowercase();
+    if repository.contains(query) {
+        return true;
+    }
+
+    if card
+        .metadata
+        .models
+        .iter()
+        .any(|model| model.display_name().to_ascii_lowercase().contains(query))
+    {
+        return true;
+    }
+
+    let status_labels: &[&str] = match card.task.state {
+        TaskState::Draft => &["draft"],
+        TaskState::Queued => &["queued"],
+        TaskState::Provisioning => &["provisioning", "starting"],
+        TaskState::Running => &["running"],
+        TaskState::Pausing => &["pausing"],
+        TaskState::Paused => &["paused", "idle"],
+        TaskState::Resuming => &["resuming"],
+        TaskState::Stopping => &["stopping"],
+        TaskState::Stopped => &["stopped"],
+        TaskState::Completed => &["completed", "done"],
+        TaskState::Failed => &["failed", "error"],
+        TaskState::Cancelled => &["cancelled", "canceled"],
+        TaskState::Merged => &["merged"],
+    };
+
+    status_labels.iter().any(|label| label.contains(query))
+}
+
 /// UI-level messages that are handled by the ViewModel
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -4359,6 +4446,8 @@ pub struct ViewModel {
     // Task collections - cards contain the domain objects
     pub draft_cards: Vec<TaskEntryViewModel>, // Draft tasks (editable)
     pub task_cards: Vec<Arc<Mutex<TaskExecutionViewModel>>>, // Regular tasks (active/completed/merged)
+    pub task_search_query: String,
+    pub task_search_filtered_indices: Vec<usize>,
     // Track live session IDs per task so stop actions target the right sessions.
     task_session_ids: std::collections::HashMap<String, Vec<String>>,
     // When a task has multiple sessions (arena, multiple instances), stepping into it should be
@@ -4708,6 +4797,8 @@ impl ViewModel {
 
             draft_cards: draft_cards.clone(),
             task_cards: task_cards.clone(),
+            task_search_query: String::new(),
+            task_search_filtered_indices: (0..task_cards.len()).collect(),
             task_session_ids,
             task_focus_session_cursor,
             selected_card: 0,
@@ -6222,6 +6313,26 @@ impl ViewModel {
             && self.focused_textarea_index().is_some()
         {
             self.autocomplete.suppress_ghost_until_input(&mut self.needs_redraw);
+        }
+
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Esc) {
+            if self.modal_state == ModalState::TaskSearch {
+                self.close_modal(true);
+                return true;
+            }
+            if self.modal_state == ModalState::None && !self.task_search_query.is_empty() {
+                self.clear_task_search_query();
+                return true;
+            }
+        }
+
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Char('/'))
+            && self.modal_state == ModalState::None
+            && !self.is_draft_textarea_focused()
+        {
+            self.open_modal(ModalState::TaskSearch);
+            return true;
         }
 
         // Allow quick access to task info when a task card is focused
@@ -10025,6 +10136,80 @@ impl ViewModel {
         self.footer = self.create_footer_from_minor_modes();
     }
 
+    pub fn filtered_task_indices(&self) -> &[usize] {
+        &self.task_search_filtered_indices
+    }
+
+    pub fn filtered_task_position(&self, task_index: usize) -> Option<usize> {
+        self.task_search_filtered_indices
+            .iter()
+            .position(|idx| *idx == task_index)
+    }
+
+    fn rebuild_task_search_filter(&mut self) {
+        let query = self.task_search_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            self.task_search_filtered_indices = (0..self.task_cards.len()).collect();
+        } else {
+            self.task_search_filtered_indices = self
+                .task_cards
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, card_arc)| {
+                    let card = card_arc.lock().ok()?;
+                    if task_matches_query(&card, &query) {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
+
+        let focus_index = match self.focus_element {
+            DashboardFocusState::ExistingTask(idx) | DashboardFocusState::TaskCard(idx) => {
+                Some(idx)
+            }
+            _ => None,
+        };
+
+        if let Some(focus_index) = focus_index {
+            if !self.task_search_filtered_indices.contains(&focus_index) {
+                if let Some(first) = self.task_search_filtered_indices.first() {
+                    self.focus_element = DashboardFocusState::ExistingTask(*first);
+                } else {
+                    self.focus_element = DashboardFocusState::FilterBarLine;
+                }
+                self.task_list_follow_focus = true;
+                self.update_footer();
+            }
+        }
+
+        self.needs_redraw = true;
+    }
+
+    fn set_task_search_query(&mut self, query: String) {
+        self.task_search_query = query;
+        self.rebuild_task_search_filter();
+    }
+
+    fn clear_task_search_query(&mut self) {
+        if !self.task_search_query.is_empty() {
+            self.task_search_query.clear();
+            self.rebuild_task_search_filter();
+        }
+    }
+
+    fn is_draft_textarea_focused(&self) -> bool {
+        if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+            return self
+                .draft_cards
+                .get(idx)
+                .is_some_and(|card| card.focus_element == CardFocusElement::TaskDescription);
+        }
+        false
+    }
+
     /// Change the current focus state and update dependent UI elements
     /// This should be used instead of directly setting focus_element
     pub fn change_focus(&mut self, new_focus: DashboardFocusState) {
@@ -10041,6 +10226,23 @@ impl ViewModel {
 
     /// Open a modal dialog
     pub fn open_modal(&mut self, modal_state: ModalState) {
+        if matches!(modal_state, ModalState::TaskSearch) {
+            self.modal_state = modal_state;
+            self.active_modal = Some(ModalViewModel {
+                title: "Task Search".to_string(),
+                input_value: self.task_search_query.clone(),
+                filtered_options: Vec::new(),
+                selected_index: 0,
+                modal_type: ModalType::Search {
+                    placeholder: "type to filter tasks (title, repo, model, status)".to_string(),
+                },
+            });
+            self.exit_confirmation_armed = false;
+            self.update_footer();
+            self.needs_redraw = true;
+            return;
+        }
+
         self.modal_state = modal_state;
         if matches!(modal_state, ModalState::RepositorySearch) {
             self.status_bar.status_message = Some(REPOSITORY_PATH_HINT_MESSAGE.to_string());
@@ -10879,6 +11081,7 @@ impl ViewModel {
             self.task_session_ids
                 .insert(task_execution.id.clone(), vec![task_execution.id.clone()]);
         }
+        self.rebuild_task_search_filter();
 
         // UI is already updated since we pushed the cards directly
 
@@ -11352,6 +11555,7 @@ impl ViewModel {
     pub fn refresh_task_cards(&mut self) {
         // Since cards contain the tasks directly, we don't need to recreate them
         // Just update any UI-specific properties if needed
+        self.rebuild_task_search_filter();
     }
 }
 
@@ -11999,6 +12203,15 @@ fn create_modal_view_model(
 
             Some(modal_vm)
         }
+        ModalState::TaskSearch => Some(ModalViewModel {
+            title: "Task Search".to_string(),
+            input_value: String::new(),
+            filtered_options: Vec::new(),
+            selected_index: 0,
+            modal_type: ModalType::Search {
+                placeholder: "type to filter tasks (title, repo, model, status)".to_string(),
+            },
+        }),
         ModalState::LaunchOptions => {
             // Launch options modal is created directly by open_launch_options_modal
             None
@@ -12843,6 +13056,7 @@ impl ViewModel {
         };
 
         self.task_cards.insert(0, Arc::new(Mutex::new(card)));
+        self.rebuild_task_search_filter();
     }
 }
 
