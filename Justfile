@@ -3815,6 +3815,35 @@ verify-portable-all-distros:
     @echo "All portable binary verification complete."
 
 # ============================================================================
+# Package Dependency Verification (M25)
+# ============================================================================
+# Verify that all ELF binaries in Linux packages have no /nix/store references.
+# This ensures packages are truly portable and can run on systems without Nix.
+#
+# Supported package formats: .deb, .rpm, .pkg.tar.zst, .apk, .tar.gz
+#
+# Usage:
+#   just verify-package-deps dist/agent-harbor_1.0.0_amd64.deb
+#   just verify-package-deps-all dist/
+#   just verify-package-deps-static dist/agent-harbor-static-1.0.0-x86_64-linux.tar.gz
+
+# Verify a single package has no /nix/store dependencies
+verify-package-deps package_path:
+    ./scripts/verify-package-deps.sh "{{package_path}}"
+
+# Verify all packages in a directory have no /nix/store dependencies
+verify-package-deps-all package_dir="dist":
+    ./scripts/verify-package-deps.sh --all "{{package_dir}}"
+
+# Verify a static/musl package and ensure binaries are statically linked
+verify-package-deps-static package_path:
+    ./scripts/verify-package-deps.sh --check-static "{{package_path}}"
+
+# Verify package dependencies with verbose output
+verify-package-deps-verbose package_path:
+    ./scripts/verify-package-deps.sh --verbose "{{package_path}}"
+
+# ============================================================================
 # Musl Static Builds (Experimental)
 # ============================================================================
 # Fully static binaries built with musl libc. These have no runtime
