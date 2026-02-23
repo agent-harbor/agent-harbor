@@ -1158,6 +1158,21 @@ impl ProcessManager {
         } else {
             // Normal case: mount tmpfs to isolate /tmp
             self.mount_isolated_tmp()?;
+
+            // Override TMPDIR-related environment variables to point to the fresh /tmp.
+            // The inherited TMPDIR (e.g. from nix dev shells) may reference a subdirectory
+            // under /tmp/ that no longer exists after mounting fresh tmpfs. If left stale,
+            // any code using std::env::temp_dir() or TempDir::new() will fail with ENOENT.
+            // See: https://doc.rust-lang.org/std/env/fn.temp_dir.html (uses TMPDIR on Unix)
+            if let Ok(tmpdir) = std::env::var("TMPDIR") {
+                if tmpdir.starts_with("/tmp/") || tmpdir == "/tmp" {
+                    debug!(
+                        "Resetting TMPDIR from '{}' to '/tmp' after mounting isolated tmpfs",
+                        tmpdir
+                    );
+                    std::env::set_var("TMPDIR", "/tmp");
+                }
+            }
         }
 
         // Hide sensitive directories (SSH keys, credentials, etc.) by mounting
