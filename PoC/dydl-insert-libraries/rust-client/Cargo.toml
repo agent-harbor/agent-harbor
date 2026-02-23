@@ -12,11 +12,11 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-libc = "0.2"
-lazy_static = "1.4"
-ctor = "0.2"
-stackable-hooks = { path = "../../../crates/stackable-hooks" }
 agentfs-core = { path = "../../../crates/agentfs-core" }
 agentfs-proto = { path = "../../../crates/agentfs-proto" }
+ctor = "0.2"
 ethereum_ssz = "0.8"
 ethereum_ssz_derive = "0.8"
+lazy_static = "1.4"
+libc = "0.2"
+stackable-hooks = { path = "../../../crates/stackable-hooks" }
