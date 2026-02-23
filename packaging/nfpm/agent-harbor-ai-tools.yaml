@@ -1,0 +1,99 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# nfpm configuration for agent-harbor-ai-tools (AI coding agents package)
+#
+# This produces a standalone package containing AI coding assistants for use
+# with Agent Harbor or independently. It enables users to install AI tools
+# separately from the core Agent Harbor CLI.
+#
+# M20: Separate AI Coding Agents Package
+# --------------------------------------
+# This package extracts codex, codex-acp, and claude-code-acp from the
+# agent-harbor-cli package, allowing:
+#   - Independent installation of AI tools
+#   - Smaller core CLI package for users who don't need AI agents
+#   - Modular dependency management
+#
+# Contents:
+#   /usr/bin/codex              - OpenAI Codex CLI
+#   /usr/bin/codex-acp          - Codex with ACP support
+#   /usr/bin/claude-code-acp    - Claude Code with ACP support (Node.js)
+#   /usr/lib/agent-harbor/claude-code-acp/ - Claude Code npm package
+#
+# Build with:
+#   nfpm package -f packaging/nfpm/agent-harbor-ai-tools.yaml -p deb -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor-ai-tools.yaml -p rpm -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor-ai-tools.yaml -p archlinux -t dist/
+#   nfpm package -f packaging/nfpm/agent-harbor-ai-tools.yaml -p apk -t dist/
+#
+# See: https://nfpm.goreleaser.com/configuration/
+
+name: agent-harbor-ai-tools
+arch: ${ARCH}
+version: ${VERSION}
+release: 1
+epoch: 0
+maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
+description: |
+  AI coding agents for Agent Harbor (codex, codex-acp, claude-code-acp)
+
+  Standalone package providing AI coding assistants that can be used with
+  Agent Harbor or independently. Includes OpenAI Codex CLI, Codex with ACP
+  support, and Claude Code with ACP support. Requires nodejs for claude-code-acp.
+vendor: 'Schelling Point Labs Inc'
+homepage: 'https://github.com/agent-harbor/agent-harbor'
+license: 'AGPL-3.0-only'
+section: 'devel'
+priority: 'optional'
+
+# Recommended packages (nodejs for claude-code-acp)
+recommends:
+  - nodejs
+
+# Package contents
+contents:
+  # AI coding assistants (ELF binaries)
+  - src: ${BINDIR}/codex
+    dst: /usr/bin/codex
+    file_info:
+      mode: 0755
+
+  - src: ${BINDIR}/codex-acp
+    dst: /usr/bin/codex-acp
+    file_info:
+      mode: 0755
+
+  # claude-code-acp (Node.js wrapper script)
+  # Requires nodejs to be installed. Uses system Node.js via /usr/bin/env node.
+  - src: ${BINDIR}/claude-code-acp
+    dst: /usr/bin/claude-code-acp
+    file_info:
+      mode: 0755
+
+  # claude-code-acp npm package contents (dist/ and node_modules/)
+  # Note: For tree type, nfpm uses default directory permissions (0755).
+  # File mode specified applies to regular files only.
+  - src: ${LIBDIR}/claude-code-acp
+    dst: /usr/lib/agent-harbor/claude-code-acp
+    type: tree
+    file_info:
+      mode: 0644
+
+  # Note: No bundled libraries needed - musl static binaries are self-contained
+
+# RPM-specific settings
+rpm:
+  group: 'Development/Tools'
+  compression: xz
+
+# DEB-specific settings
+deb:
+  compression: xz
+
+# Arch Linux-specific settings
+archlinux:
+  packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+
+# Alpine Linux APK-specific settings
+apk: {}

@@ -14,7 +14,8 @@
 #   - Use portable binaries (patchelf'd to use system linker)
 #   - Declare proper system package dependencies (fuse3)
 #   - Bundle only libseccomp.so.2 (not available on older distros)
-#   - Include AI coding assistants (codex, codex-acp, claude-code-acp)
+#
+# M20: AI coding agents are in the separate agent-harbor-ai-tools package
 #
 # Usage:
 #   ./scripts/build-lightweight-packages.sh <format> [package] [output-dir]
@@ -273,7 +274,7 @@ main() {
     ;;
   esac
 
-  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-cli all"
+  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools all"
   if [[ ! " ${valid_packages} " =~ " ${package} " ]]; then
     error "Unknown package: ${package}"
     echo "Valid packages: ${valid_packages}" >&2
@@ -303,9 +304,14 @@ main() {
 
   # Build packages
   if [[ "${package}" == "all" ]]; then
-    # Build in dependency order: agent-harbor-fs, agent-harbor-cli, agent-harbor
+    # Build in dependency order:
+    # 1. agent-harbor-fs (base)
+    # 2. agent-harbor-cli (depends on fs)
+    # 3. agent-harbor-ai-tools (standalone, M20)
+    # 4. agent-harbor (depends on ai-tools)
     build_package "${format}" "agent-harbor-fs" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor-cli" "${output_dir}" "${staging_dir}" "${version}"
+    build_package "${format}" "agent-harbor-ai-tools" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor" "${output_dir}" "${staging_dir}" "${version}"
     echo ""
     success "All packages built successfully in ${output_dir}/"
