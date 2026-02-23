@@ -39,6 +39,8 @@ import {
   showWebuiErrorNotification,
   setupNotificationIpcHandlers,
 } from './notifications';
+import { checkAndPromptForCliSymlink } from './cli-symlink';
+import { buildInfo, longVersionString } from './build-info';
 const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -808,6 +810,16 @@ app.whenReady().then(async () => {
       console.log('[main] Global keyboard shortcuts initialized');
     } else {
       console.warn('[main] Some global shortcuts failed to register:', shortcutsResult.results);
+    }
+
+    // Prompt to create /usr/local/bin/ah symlink on first macOS launch (M22)
+    // This is a non-blocking async operation that only runs on macOS when the app
+    // is packaged and launched from /Applications. It respects stored preferences
+    // to avoid repeated prompts.
+    if (process.platform === 'darwin') {
+      checkAndPromptForCliSymlink().catch(error => {
+        console.error('[main] CLI symlink check failed:', error);
+      });
     }
 
     // Check for deep link URL in command line arguments (Windows/Linux)
