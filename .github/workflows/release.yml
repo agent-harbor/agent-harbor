@@ -332,9 +332,10 @@ jobs:
 
           FAILED=0
 
-          # Check .deb packages (excluding -nix variants)
+          # Check .deb packages (excluding Nix bundler packages which have version 1.0)
+          # Nix bundler packages intentionally contain the full Nix closure
           for pkg in dist/*.deb; do
-            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"-nix"* ]]; then
+            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"_1.0_"* ]] && [[ ! "$pkg" == *"-nix"* ]]; then
               echo "Checking: $(basename "$pkg")"
               if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
                 FAILED=1
@@ -343,9 +344,9 @@ jobs:
             fi
           done
 
-          # Check .rpm packages (excluding -nix variants)
+          # Check .rpm packages (excluding Nix bundler packages which have version 1.0-1)
           for pkg in dist/*.rpm; do
-            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"-nix"* ]]; then
+            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"-1.0-1."* ]] && [[ ! "$pkg" == *"-nix"* ]]; then
               echo "Checking: $(basename "$pkg")"
               if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
                 FAILED=1
