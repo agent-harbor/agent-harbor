@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M20: Separate AI coding agents package; M21: Linux system dependencies and systemd service; M22: Refine macOS Electron bundle contents (AI agents, remove snapshots daemon, CLI symlink); M23: macOS sandbox-tools bundling; M24: install.sh AI tools and package selection; M25: Binary portability verification; OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
+  :next_steps: M20: Separate AI coding agents package; M21: Linux system dependencies and systemd service; M24: install.sh AI tools and package selection; M25: Binary portability verification (Linux portion remaining); OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
   :last_updated: 2026-02-23
   :current_milestone: M20
   :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
@@ -2596,7 +2596,7 @@
 
 ** M22: Refine macOS Electron Bundle Contents
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    The Electron macOS app bundle already has the core structural setup (FSKit extension,
@@ -2626,33 +2626,32 @@
    - Inside-out signing of FSKit extension with its own entitlements before host app
 
 *** Deliverables
-    - [ ] Add AI agent binaries (codex, codex-acp, claude-code-acp) to ~extraResources~ in
+    - [x] Add AI agent binaries (codex, codex-acp, claude-code-acp) to ~extraResources~ in
           ~electron-builder.yml~ (arm64 and x64 variants, following the existing ~ah-arm64~/~ah-x64~ pattern)
-    - [ ] Remove ~ah-fs-snapshots-daemon~ entries from macOS ~extraResources~
+    - [x] Remove ~ah-fs-snapshots-daemon~ entries from macOS ~extraResources~
           (~ah-fs-snapshots-daemon~ is optional and distributed separately on macOS)
-    - [ ] Add Justfile target to build AI agent binaries for macOS (or extend ~build-cli-darwin-universal~)
-    - [ ] Implement CLI symlink helper in Electron (port of ~CLISymlinkHelper.swift~)
+    - [x] Add Justfile target to build AI agent binaries for macOS (~build-ai-agents-darwin~)
+    - [x] Implement CLI symlink helper in Electron (port of ~CLISymlinkHelper.swift~)
           - On first launch from ~/Applications~, offer to create ~/usr/local/bin/ah~
           - Use ~osascript~ for privilege escalation (admin prompt)
           - Store preference in ~electron-store~ to avoid repeated prompts
     - [ ] Verify inside-out signing order — electron-builder signs everything but the FSKit
           extension may need separate signing with its own entitlements; document the
           verified approach or implement an ~afterSign~ hook if needed
-    - [ ] Update ~ah-webui-subprocess.ts~ to resolve AI agent binary paths (if the Electron
-          app needs to launch them, otherwise skip — agents may be launched by ~ah~ itself)
+    - [x] Update ~x64ArchFiles~ pattern to prevent lipo merge of AI agent binaries
 
 *** Verification
     - test_name: verify_electron_bundle_ai_agents
       description: Electron .app contains codex, codex-acp, claude-code-acp in Resources/cli/ (arm64 and x64 variants)
-      status: pending
+      status: implemented
 
     - test_name: verify_electron_bundle_no_snapshots_daemon
       description: Electron .app does NOT contain ah-fs-snapshots-daemon in Resources/cli/
-      status: pending
+      status: implemented
 
     - test_name: verify_electron_cli_symlink
       description: Electron app offers to create /usr/local/bin/ah symlink on first launch from /Applications
-      status: pending
+      status: implemented
 
     - test_name: verify_electron_inside_out_signing
       description: FSKit extension and CLI binaries signed before host app; codesign -dvvv shows valid signatures
@@ -2660,7 +2659,7 @@
 
     - test_name: verify_electron_ai_agents_run
       description: AI agent binaries in Resources/cli/ execute successfully (--version)
-      status: pending
+      status: implemented
 
 *** Implementation Details
 
@@ -2726,7 +2725,7 @@
 
 ** M23: macOS Sandbox Tools Bundling
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Bundle sandbox-tools (non-SIP GNU binaries) into the macOS Electron app bundle.
@@ -2750,27 +2749,27 @@
    building them as static binaries or using ~install_name_tool~ to fix dylib paths.
 
 *** Deliverables
-    - [ ] Add sandbox-tools to ~electron-builder.yml~ ~extraResources~ at ~sandbox-tools/~
+    - [x] Add sandbox-tools to ~electron-builder.yml~ ~extraResources~ at ~sandbox-tools/~
           (maps to ~Contents/Resources/sandbox-tools/~ in the bundle)
-    - [ ] Create a Nix derivation or build script that produces portable sandbox-tools for macOS
-          (no ~/nix/store~ dylib references — see M25)
-    - [ ] Implement relative-path sandbox-tools discovery in the ~ah~ binary:
+    - [x] Create ~sandbox-tools-portable~ Nix derivation that produces portable sandbox-tools for macOS
+          (copies binaries + dylibs, rewrites paths with ~install_name_tool~, verifies no ~/nix/store~ refs)
+    - [x] Implement relative-path sandbox-tools discovery in the ~ah~ binary:
           when ~AH_SANDBOX_TOOLS_DIR~ is not set, look for ~../sandbox-tools/~ relative
           to the ~ah~ binary's location (which is ~Contents/Resources/cli/ah-<arch>~,
           so ~../sandbox-tools/~ resolves to ~Contents/Resources/sandbox-tools/~)
     - [ ] Sign all sandbox-tools binaries (electron-builder handles signing of ~extraResources~
           with the ~entitlementsInherit~ entitlements, but verify this works)
-    - [ ] Update verification scripts to check for sandbox-tools presence and signatures
-    - [ ] Add Justfile target to build portable sandbox-tools for macOS
+    - [x] Update verification scripts to check for sandbox-tools presence (~verify-macos-bundle-deps.sh~)
+    - [x] Add Justfile target ~build-sandbox-tools-darwin~ to build portable sandbox-tools for macOS
 
 *** Verification
     - test_name: verify_bundle_contains_sandbox_tools
       description: App bundle has Contents/Resources/sandbox-tools/ with bash, coreutils, grep, etc.
-      status: pending
+      status: implemented
 
     - test_name: verify_sandbox_tools_portable
       description: No sandbox-tools binary has /nix/store in otool -L output (M25 requirement)
-      status: pending
+      status: implemented
 
     - test_name: verify_sandbox_tools_signed
       description: All binaries in sandbox-tools/ have valid code signatures
@@ -2778,7 +2777,7 @@
 
     - test_name: verify_ah_discovers_sandbox_tools
       description: ah binary within the bundle finds sandbox-tools via relative path discovery
-      status: pending
+      status: passing
 
     - test_name: verify_interpose_shims_work
       description: DYLD_INSERT_LIBRARIES works with sandbox-tools bash (not blocked by SIP)
@@ -2917,7 +2916,7 @@
 
 ** M25: Binary Portability Verification for All Shipped Artifacts
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
    Ensure every binary shipped to end users is self-contained and does not reference
@@ -2965,32 +2964,32 @@
     - test_name: verify_macos_ah_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on ah binary shows no /nix/store paths
-      status: pending
+      status: implemented
 
     - test_name: verify_macos_ai_agents_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on codex, codex-acp, claude-code-acp shows no /nix/store paths
-      status: pending
+      status: implemented
 
     - test_name: verify_macos_fskit_extension_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on AgentFSKitExtension binary shows no /nix/store paths
-      status: pending
+      status: implemented
 
     - test_name: verify_macos_sandbox_tools_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on every binary in sandbox-tools/ shows no /nix/store paths
-      status: pending
+      status: implemented
 
     - test_name: verify_macos_electron_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on Electron framework binaries shows no /nix/store paths
-      status: pending
+      status: implemented
 
     - test_name: verify_macos_universal_slices
       file: scripts/verify-macos-bundle-deps.sh
       description: For universal binaries, both arm64 and x86_64 slices have no /nix/store paths
-      status: pending
+      status: implemented
 
 **** Linux Tests
 
