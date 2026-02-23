@@ -4,6 +4,7 @@
 # Nix builds
 result
 result-*
+nix-out/
 
 # Ruby/Rails
 .install-markers/
