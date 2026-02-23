@@ -125,6 +125,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
+      store-path-x86-64-linux: ${{ steps.store-paths.outputs.x86_64_linux }}
+      store-path-aarch64-darwin: ${{ steps.store-paths.outputs.aarch64_darwin }}
     permissions:
       contents: read
     steps:
@@ -143,10 +145,23 @@ jobs:
           direnv allow .
           direnv export gha > "$GITHUB_ENV"
 
+      - name: Evaluate store paths
+        id: store-paths
+        run: |
+          X86_64_LINUX=$(nix eval --raw '.#packages.x86_64-linux.ah.outPath' 2>/dev/null || echo "")
+          AARCH64_DARWIN=$(nix eval --raw '.#packages.aarch64-darwin.ah.outPath' 2>/dev/null || echo "")
+          echo "x86_64_linux=$X86_64_LINUX" >> "$GITHUB_OUTPUT"
+          echo "aarch64_darwin=$AARCH64_DARWIN" >> "$GITHUB_OUTPUT"
+          echo "x86_64-linux: $X86_64_LINUX"
+          echo "aarch64-darwin: $AARCH64_DARWIN"
+
       - name: Generate install script
+        env:
+          STORE_PATH_x86_64_linux: ${{ steps.store-paths.outputs.x86_64_linux }}
+          STORE_PATH_aarch64_darwin: ${{ steps.store-paths.outputs.aarch64_darwin }}
         run: |
           mkdir -p apps/docs.agent-harbor.com/public
-          just generate-install-script apps/docs.agent-harbor.com/public
+          scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
 
       - name: Deploy Install Script to Cloudflare Pages
         id: deploy-site
@@ -187,6 +202,7 @@ jobs:
   test-distro:
     needs:
       - generate-test-matrix
+      - deploy-install-script
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -257,6 +273,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CACHE_PACKAGES: ${{ github.event.inputs.cache_packages != 'false' }}
+          STORE_PATH_x86_64_linux: ${{ needs.deploy-install-script.outputs.store-path-x86-64-linux }}
+          STORE_PATH_aarch64_darwin: ${{ needs.deploy-install-script.outputs.store-path-aarch64-darwin }}
         run: |
           echo "::group::Before test - Docker images"
           docker images | grep ah-test-base || echo "No ah-test-base images found"
