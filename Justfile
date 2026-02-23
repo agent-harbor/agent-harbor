@@ -3962,6 +3962,57 @@ build-cli-darwin-x64:
     fi
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
 
+# Build AI agent binaries for macOS Electron packaging
+# These binaries (codex, codex-acp, claude-code-acp) come from external Nix flake
+# inputs, not from Cargo. Each `nix build` invocation produces binaries for the
+# host architecture only. To produce a true universal (fat) build you would need
+# to build on both arm64 and x64 hosts and combine the outputs.
+#
+# This target builds for the CURRENT architecture and copies the binaries into
+# the target/<triple>/release/ directory where electron-builder.yml expects them.
+#
+# For CI universal builds:
+#   Run this target once on an arm64 host and once on an x64 host, or use
+#   cross-compilation support if available in the upstream flake inputs.
+#
+# Output: target/<current-triple>/release/{codex,codex-acp,claude-code-acp}
+build-ai-agents-darwin:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-ai-agents-darwin requires macOS"; \
+        exit 1; \
+    fi
+    @# Determine the Rust target triple for the current architecture
+    @ARCH="$(uname -m)"; \
+    if [ "$ARCH" = "arm64" ]; then \
+        TRIPLE="aarch64-apple-darwin"; \
+    elif [ "$ARCH" = "x86_64" ]; then \
+        TRIPLE="x86_64-apple-darwin"; \
+    else \
+        echo "Error: unsupported architecture: $ARCH"; \
+        exit 1; \
+    fi; \
+    echo "Building AI agent binaries for macOS ($TRIPLE) via Nix..."; \
+    echo "Building ai-coding-agents package..."; \
+    NIX_OUT=$(nix build .#ai-coding-agents --print-out-paths --no-link 2>/dev/null); \
+    if [ -z "$NIX_OUT" ]; then \
+        echo "Error: nix build .#ai-coding-agents failed"; \
+        exit 1; \
+    fi; \
+    echo "Nix output: $NIX_OUT"; \
+    TARGET_DIR="target/$TRIPLE/release"; \
+    mkdir -p "$TARGET_DIR"; \
+    for BIN in codex codex-acp claude-code-acp; do \
+        if [ -f "$NIX_OUT/bin/$BIN" ]; then \
+            cp -f "$NIX_OUT/bin/$BIN" "$TARGET_DIR/$BIN"; \
+            chmod +x "$TARGET_DIR/$BIN"; \
+            echo "  Copied $BIN -> $TARGET_DIR/$BIN"; \
+        else \
+            echo "Warning: $NIX_OUT/bin/$BIN not found, skipping"; \
+        fi; \
+    done; \
+    echo "AI agent binaries for $TRIPLE:"; \
+    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
+
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
 # Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon}
@@ -4031,16 +4082,17 @@ build-electron-windows-msi: electron-build-webui build-cli-windows-x64
 #
 # The Electron app bundles:
 #   - The ah CLI binary (for spawning `ah webui` subprocess)
-#   - The ah-fs-snapshots-daemon binary
+#   - AI coding agent binaries (codex, codex-acp, claude-code-acp)
 #   - The AgentFSKitExtension.appex (FSKit extension for AgentFS)
 #
 # Prerequisites:
 #   - Build CLI binaries: just build-cli-darwin-universal
+#   - Build AI agents:    just build-ai-agents-darwin
 #   - Build FSKit extension: just build-agentfs-extension-release
 
 # Build Electron app for macOS (universal binary - DMG and PKG)
 # This is the full build including all prerequisites
-build-electron-macos: electron-build-webui build-cli-darwin-universal
+build-electron-macos: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos requires macOS"; \
         exit 1; \
@@ -4052,7 +4104,7 @@ build-electron-macos: electron-build-webui build-cli-darwin-universal
     @echo "macOS packages built in electron-app/release/"
 
 # Build Electron DMG only for macOS
-build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal
+build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-dmg requires macOS"; \
         exit 1; \
@@ -4064,7 +4116,7 @@ build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal
     @echo "DMG built in electron-app/release/"
 
 # Build Electron PKG only for macOS
-build-electron-macos-pkg: electron-build-webui build-cli-darwin-universal
+build-electron-macos-pkg: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-pkg requires macOS"; \
         exit 1; \
@@ -4075,8 +4127,8 @@ build-electron-macos-pkg: electron-build-webui build-cli-darwin-universal
     cd electron-app && yarn electron-builder --mac pkg
     @echo "PKG built in electron-app/release/"
 
-# Build Electron for macOS without building CLI binaries
-# Use this if you've already built CLI binaries separately
+# Build Electron for macOS without building CLI or AI agent binaries
+# Use this if you've already built all binaries separately
 build-electron-macos-skip-cli: electron-build-webui
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-skip-cli requires macOS"; \
@@ -4085,6 +4137,9 @@ build-electron-macos-skip-cli: electron-build-webui
     @echo "Checking for pre-built CLI binaries..."
     @test -f target/aarch64-apple-darwin/release/ah || (echo "Missing: target/aarch64-apple-darwin/release/ah" && exit 1)
     @test -f target/x86_64-apple-darwin/release/ah || (echo "Missing: target/x86_64-apple-darwin/release/ah" && exit 1)
+    @echo "Checking for AI agent binaries (at least one arch required)..."
+    @(test -f target/aarch64-apple-darwin/release/codex || test -f target/x86_64-apple-darwin/release/codex) || \
+        (echo "Missing: AI agent binaries - run 'just build-ai-agents-darwin'" && exit 1)
     @echo "Checking for FSKit extension..."
     @test -d adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex || (echo "Missing: AgentFSKitExtension.appex - run 'just build-agentfs-extension-release'" && exit 1)
     @echo "Building Electron app for macOS (universal)..."

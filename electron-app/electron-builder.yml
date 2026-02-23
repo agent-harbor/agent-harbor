@@ -37,7 +37,7 @@ mac:
   # - Already universal binaries (FSKit extension built by: just build-agentfs-extension-universal)
   # - Separate arch-specific binaries we want to keep as-is (CLI binaries for arm64/x64)
   # Pattern uses minimatch syntax with matchBase:true (basename matching for simple patterns)
-  x64ArchFiles: '**/{AgentFSKitExtension,ah-*,ah}'
+  x64ArchFiles: '**/{AgentFSKitExtension,ah-*,ah,codex*,claude-code-acp*}'
   # Code signing configuration (uses environment variables)
   # Set APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID for notarization
   # Bundle CLI binaries for ah webui subprocess
@@ -51,12 +51,28 @@ mac:
       to: cli/ah-x64
       filter:
         - '**/*'
-    - from: ../target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-arm64
+    - from: ../target/aarch64-apple-darwin/release/codex
+      to: cli/codex-arm64
       filter:
         - '**/*'
-    - from: ../target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-x64
+    - from: ../target/x86_64-apple-darwin/release/codex
+      to: cli/codex-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-apple-darwin/release/codex-acp
+      to: cli/codex-acp-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/codex-acp
+      to: cli/codex-acp-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-apple-darwin/release/claude-code-acp
+      to: cli/claude-code-acp-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/claude-code-acp
+      to: cli/claude-code-acp-x64
       filter:
         - '**/*'
   # Bundle FSKit extension for macOS 15.4+ AgentFS support
