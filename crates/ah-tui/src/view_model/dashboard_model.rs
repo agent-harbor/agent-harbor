@@ -1427,7 +1427,7 @@ impl ViewModel {
                     }
 
                     let task_card_arc = Arc::new(Mutex::new(task_card));
-                    self.task_cards.push(task_card_arc.clone());
+                    self.task_cards.insert(0, task_card_arc.clone());
 
                     // Build params for this specific agent instance by recreating the builder
                     // with just this one agent
@@ -6349,7 +6349,7 @@ impl ViewModel {
         for task_execution in &task_executions {
             let task_card = create_task_card_from_execution(task_execution.clone(), &self.settings);
             let task_card_arc = Arc::new(Mutex::new(task_card));
-            self.task_cards.push(task_card_arc);
+            self.task_cards.insert(0, task_card_arc);
         }
 
         // UI is already updated since we pushed the cards directly

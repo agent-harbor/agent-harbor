@@ -2032,7 +2032,7 @@ impl ViewModel {
 
             task_card.launch_command = launch_command_line;
             let task_card_arc = Arc::new(Mutex::new(task_card));
-            self.task_cards.push(task_card_arc.clone());
+            self.task_cards.insert(0, task_card_arc.clone());
             // Trigger full clear + redraw: the grid layout changes when card count
             // changes, and ratatui's diff mechanism won't clear cells that were
             // covered by the old layout but not the new one (stale text artifacts).
@@ -10875,7 +10875,7 @@ impl ViewModel {
         for task_execution in &task_executions {
             let task_card = create_task_card_from_execution(task_execution.clone(), &self.settings);
             let task_card_arc = Arc::new(Mutex::new(task_card));
-            self.task_cards.push(task_card_arc);
+            self.task_cards.insert(0, task_card_arc);
             self.task_session_ids
                 .insert(task_execution.id.clone(), vec![task_execution.id.clone()]);
         }
@@ -12842,7 +12842,7 @@ impl ViewModel {
             token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
         };
 
-        self.task_cards.push(Arc::new(Mutex::new(card)));
+        self.task_cards.insert(0, Arc::new(Mutex::new(card)));
     }
 }
 
