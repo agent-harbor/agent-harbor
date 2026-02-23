@@ -2350,6 +2350,28 @@ verify-macos-signing-local target:
     fi
     ./scripts/verify-macos-signing.sh --skip-notarization "{{ target }}"
 
+# Verify macOS bundle has no Nix store dependencies
+# Scans all Mach-O binaries in the bundle for /nix/store references in dylib paths.
+# These would cause runtime failures on end-user machines that don't have Nix installed.
+# Usage: just verify-macos-bundle-deps                        (auto-finds .app in electron-app/release/)
+#        just verify-macos-bundle-deps path/to/AgentHarbor.app
+verify-macos-bundle-deps app_path="":
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-macos-bundle-deps requires macOS"; \
+        exit 1; \
+    fi
+    @if [ -n "{{app_path}}" ]; then \
+        ./scripts/verify-macos-bundle-deps.sh "{{app_path}}"; \
+    else \
+        APP=$$(find electron-app/release -name "*.app" -maxdepth 3 2>/dev/null | head -1) && \
+        if [ -z "$$APP" ]; then \
+            echo "No .app bundle found in electron-app/release/. Build first with: just build-electron-macos"; \
+            exit 1; \
+        fi && \
+        echo "Auto-detected: $$APP" && \
+        ./scripts/verify-macos-bundle-deps.sh "$$APP"; \
+    fi
+
 # Requires NOTARY_API_KEY, NOTARY_API_KEY_ID, NOTARY_API_ISSUER_ID env vars (same as CI).
 # Run the full local release pipeline: build → sign → DMG → notarize → staple → verify
 notarize-local *args:

@@ -354,6 +354,30 @@ test_info_plist() {
   fi
 }
 
+# Test: verify_no_nix_store_deps
+# Runs the Nix store dependency check script to scan all Mach-O binaries
+# for /nix/store references that would break on end-user machines.
+test_nix_store_deps() {
+  blue "Checking for /nix/store dependencies..."
+
+  local deps_script
+  deps_script="$(cd "$(dirname "$0")" && pwd)/verify-macos-bundle-deps.sh"
+
+  if [[ ! -x "$deps_script" ]]; then
+    fail "Nix store dependency check" "Script not found: $deps_script"
+    return
+  fi
+
+  # Run the deps check script and capture its exit code.
+  # The script's detailed output (individual PASS/FAIL lines and its own
+  # summary) is shown inline; we only integrate the final result here.
+  if "$deps_script" "$BUNDLE_PATH"; then
+    pass "No /nix/store dependencies found"
+  else
+    fail "Nix store dependency check" "One or more binaries reference /nix/store paths (see output above)"
+  fi
+}
+
 # -----------------------------------------------------------------------------
 # Summary
 # -----------------------------------------------------------------------------
@@ -420,6 +444,12 @@ main() {
   test_entitlements
   echo ""
   test_info_plist
+  echo ""
+
+  # Run the Nix store dependency check as an additional verification pass.
+  # This is kept in a separate script (verify-macos-bundle-deps.sh) because it
+  # has its own scanning logic and summary, but we integrate the result here.
+  test_nix_store_deps
 
   # Print summary and exit with appropriate code
   print_summary
