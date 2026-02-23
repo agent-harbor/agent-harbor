@@ -85,11 +85,9 @@ deb:
 
 # Arch Linux-specific settings
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
-# Note: Arch doesn't auto-install recommends, so zellij goes in optdepends
+# Note: nfpm doesn't support optdepends; Arch users should install zellij manually if desired
 archlinux:
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
-  optdepends:
-    - 'zellij: alternative terminal multiplexer to tmux'
 
 # Alpine Linux APK-specific settings
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
