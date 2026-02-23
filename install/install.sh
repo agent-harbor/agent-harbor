@@ -321,11 +321,11 @@ try_nix_install() {
     debug "Nix already installed"
   fi
 
-  # Try to get store path
-  debug "Fetching store paths..."
+  # Get embedded store path for current platform
+  debug "Getting embedded store path..."
   local store_path=""
-  if ! store_path=$(fetch_store_paths "$VERSION"); then
-    warn "Could not fetch store paths from hosted JSON"
+  if ! store_path=$(get_store_path); then
+    warn "No store path available for this platform"
     return 1
   fi
 

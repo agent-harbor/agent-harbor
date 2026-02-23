@@ -16,16 +16,10 @@ set -euo pipefail
 # Configuration
 # ============================================================================
 
-# Base URL for install script and store paths JSON
-INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.agent-harbor.com}"
-
 # Cachix configuration
 CACHIX_URL="${CACHIX_URL:-https://agent-harbor.cachix.org}"
 CACHIX_KEY="${CACHIX_KEY:-agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=}"
 NIXPKGS_KEY="${NIXPKGS_KEY:-cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=}"
-
-# GitHub repository for flake fallback
-GITHUB_REPO="${GITHUB_REPO:-blocksense-network/agent-harbor}"
 
 # Allow disabling colors
 NO_COLOR="${NO_COLOR:-false}"
@@ -340,120 +334,36 @@ ensure_privileges() {
 }
 
 # ============================================================================
-# JSON parsing (minimal, using sed for simple cases)
+# Store paths (embedded at build time)
 # ============================================================================
 
-# Extract a string value from JSON using sed
-# Usage: json_extract <json> <key>
-json_extract() {
-  local json="$1"
-  local key="$2"
-  echo "$json" | sed -n 's/.*"'$key'": *"\([^"]*\)".*/\1/p'
-}
+# Store paths for each platform, embedded directly in the install script.
+# These are populated by `just generate-install-script` at build time.
+# When empty, installation will fall back to an error message.
+STORE_PATH_x86_64_linux="${STORE_PATH_x86_64_linux:-}"
+STORE_PATH_aarch64_darwin="${STORE_PATH_aarch64_darwin:-}"
 
-# ============================================================================
-# Store path fetching (for Nix install)
-# ============================================================================
-
-# Fetch store paths from the hosted store-paths.json file
-# Returns the store path for the current platform
-fetch_store_paths() {
-  local version="$1"
+# Get the embedded store path for the current platform
+# Returns the store path on stdout, or returns 1 if not available
+get_store_path() {
   local platform
   platform=$(detect_platform)
 
-  info "Fetching store path for $platform from $INSTALL_BASE_URL..."
-
-  local store_paths_url="$INSTALL_BASE_URL/store-paths.json"
-  if [[ "$version" != "latest" ]]; then
-    store_paths_url="$INSTALL_BASE_URL/store-paths-$version.json"
-  fi
-
-  debug "Store paths URL: $store_paths_url"
-
-  local store_paths_json
-  if [[ "$VERBOSE" == "true" ]]; then
-    debug "Fetching store paths (verbose mode - errors will be shown)..."
-    if ! store_paths_json=$(fetch "$store_paths_url"); then
-      warn "Failed to download store-paths.json from $store_paths_url"
-      return 1
-    fi
-  else
-    if ! store_paths_json=$(fetch "$store_paths_url" 2>/dev/null); then
-      warn "Failed to download store-paths.json from $store_paths_url"
-      return 1
-    fi
-  fi
-
-  local store_path
-  store_path=$(echo "$store_paths_json" | tr ',' '\n' | grep "\"$platform\"" | head -1 | sed 's/.*"'$platform'": *"\([^"]*\)".*/\1/')
+  local store_path=""
+  case "$platform" in
+  x86_64-linux) store_path="$STORE_PATH_x86_64_linux" ;;
+  aarch64-darwin) store_path="$STORE_PATH_aarch64_darwin" ;;
+  *) die "Unsupported platform: $platform" ;;
+  esac
 
   if [[ -z "$store_path" ]]; then
-    warn "No store path found for platform: $platform in $store_paths_url"
+    warn "No store path embedded for platform: $platform"
+    warn "The install script may not have been built with store paths."
+    warn "Run 'just generate-install-script' to regenerate."
     return 1
   fi
 
-  info "Found store path: $store_path"
-  echo "$store_path"
-}
-
-# Fetch store paths from GitHub release API (fallback)
-fetch_store_paths_from_github() {
-  local version="$1"
-  local platform
-  platform=$(detect_platform)
-
-  local api_url
-  if [[ "$version" == "latest" ]]; then
-    api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
-  else
-    api_url="https://api.github.com/repos/${GITHUB_REPO}/releases/tags/${version}"
-  fi
-
-  debug "GitHub API URL: $api_url"
-
-  local curl_auth=()
-  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    curl_auth=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
-    debug "Using GitHub token for authentication"
-  fi
-
-  local release_json
-  if [[ "$VERBOSE" == "true" ]]; then
-    debug "Fetching from GitHub API (verbose mode - errors will be shown)..."
-    if ! release_json=$(fetch "$api_url" "${curl_auth[@]}"); then
-      warn "Failed to fetch release info from GitHub API"
-      return 1
-    fi
-  else
-    if ! release_json=$(fetch "$api_url" "${curl_auth[@]}" 2>/dev/null); then
-      warn "Failed to fetch release info from GitHub API"
-      return 1
-    fi
-  fi
-
-  local asset_url
-  asset_url=$(echo "$release_json" | tr ',' '\n' | grep '"browser_download_url"' | grep 'store-paths\.json' | head -1 | sed 's/.*"browser_download_url": *"\([^"]*\)".*/\1/')
-
-  if [[ -z "$asset_url" ]]; then
-    warn "store-paths.json not found in release assets"
-    return 1
-  fi
-
-  local store_paths_json
-  if ! store_paths_json=$(fetch "$asset_url" "${curl_auth[@]}" 2>/dev/null); then
-    warn "Failed to download store-paths.json from GitHub"
-    return 1
-  fi
-
-  local store_path
-  store_path=$(echo "$store_paths_json" | tr ',' '\n' | grep "\"$platform\"" | head -1 | sed 's/.*"'$platform'": *"\([^"]*\)".*/\1/')
-
-  if [[ -z "$store_path" ]]; then
-    warn "No store path found for platform: $platform"
-    return 1
-  fi
-
+  info "Store path for $platform: $store_path"
   echo "$store_path"
 }
 
