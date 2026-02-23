@@ -16,7 +16,7 @@
       ...
     }:
     let
-      inherit (pkgs.stdenv.hostPlatform) isLinux;
+      inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
 
       # Common hashes for git dependencies (used by all workspace builds)
       gitDepHashes = {
@@ -96,6 +96,97 @@
           license = licenses.gpl3Plus;
         };
       };
+
+      # Portable sandbox-tools for macOS app bundle distribution.
+      # The standard sandbox-tools is a symlinkJoin pointing into /nix/store,
+      # which only works on machines with Nix installed. For the Electron app
+      # bundle, we need self-contained binaries with no /nix/store references.
+      #
+      # Approach: Copy binaries and rewrite their dylib paths using
+      # install_name_tool (macOS equivalent of patchelf on Linux). This produces
+      # a fully portable directory that can be embedded in the .app bundle at
+      # Contents/Resources/sandbox-tools/.
+      #
+      # See: specs/Public/Packaging.md §Binary Portability Requirements
+      sandbox-tools-portable = pkgs.runCommand "sandbox-tools-portable" {
+        nativeBuildInputs = [ pkgs.darwin.cctools ]; # provides install_name_tool
+      } ''
+        mkdir -p $out/bin $out/lib
+
+        # Copy all binaries from sandbox-tools, resolving symlinks
+        for bin in ${sandbox-tools}/bin/*; do
+          real=$(readlink -f "$bin")
+          cp "$real" "$out/bin/$(basename "$bin")"
+          chmod +w "$out/bin/$(basename "$bin")"
+        done
+
+        # For each binary, find and bundle its non-system dylibs, then rewrite paths
+        for bin in $out/bin/*; do
+          if ! file "$bin" | grep -q "Mach-O"; then
+            continue
+          fi
+
+          # Find all non-system dylib dependencies
+          otool -L "$bin" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r dylib; do
+            # Skip system libraries (they exist on all macOS machines)
+            case "$dylib" in
+              /usr/lib/*|/System/*|@rpath/*|@executable_path/*|@loader_path/*)
+                continue
+                ;;
+            esac
+
+            # Copy the dylib if we haven't already
+            dylib_name=$(basename "$dylib")
+            if [ ! -f "$out/lib/$dylib_name" ]; then
+              if [ -f "$dylib" ]; then
+                cp "$dylib" "$out/lib/$dylib_name"
+                chmod +w "$out/lib/$dylib_name"
+
+                # Recursively handle dylib's own dependencies
+                otool -L "$out/lib/$dylib_name" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r subdylib; do
+                  case "$subdylib" in
+                    /usr/lib/*|/System/*|@rpath/*|@executable_path/*|@loader_path/*)
+                      continue
+                      ;;
+                  esac
+                  sub_name=$(basename "$subdylib")
+                  if [ ! -f "$out/lib/$sub_name" ] && [ -f "$subdylib" ]; then
+                    cp "$subdylib" "$out/lib/$sub_name"
+                    chmod +w "$out/lib/$sub_name"
+                  fi
+                  # Rewrite the sub-dependency in the dylib
+                  install_name_tool -change "$subdylib" "@loader_path/../lib/$sub_name" "$out/lib/$dylib_name" 2>/dev/null || true
+                done
+              fi
+            fi
+
+            # Rewrite the dylib reference in the binary
+            install_name_tool -change "$dylib" "@executable_path/../lib/$dylib_name" "$bin" 2>/dev/null || true
+          done
+        done
+
+        # Verify no /nix/store references remain in the binaries
+        echo "Verifying portability..."
+        for bin in $out/bin/*; do
+          if file "$bin" | grep -q "Mach-O"; then
+            if otool -L "$bin" 2>/dev/null | grep -q "/nix/store"; then
+              echo "ERROR: $bin still references /nix/store:"
+              otool -L "$bin" | grep "/nix/store"
+              exit 1
+            fi
+          fi
+        done
+        for lib in $out/lib/*; do
+          if file "$lib" | grep -q "Mach-O"; then
+            if otool -L "$lib" 2>/dev/null | grep -q "/nix/store"; then
+              echo "ERROR: $lib still references /nix/store:"
+              otool -L "$lib" | grep "/nix/store"
+              exit 1
+            fi
+          fi
+        done
+        echo "All sandbox-tools binaries are portable (no /nix/store references)"
+      '';
 
       # Build the ah binary from the workspace (unwrapped version for portable builds)
       # This version does not include the wrapper script, making it suitable for
@@ -948,6 +1039,12 @@
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
+      }
+      # M23: macOS-only portable sandbox-tools for Electron app bundle distribution.
+      # These are self-contained binaries with no /nix/store references, suitable
+      # for embedding in the .app bundle at Contents/Resources/sandbox-tools/.
+      // lib.optionalAttrs isDarwin {
+        sandbox-tools-portable = sandbox-tools-portable;
       };
 
       # Re-export bundler functions from flake inputs so that
