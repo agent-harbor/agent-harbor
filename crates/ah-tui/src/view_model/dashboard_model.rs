@@ -755,61 +755,68 @@ impl ViewModel {
     /// Handle character input in focused text areas
     pub fn handle_char_input(&mut self, ch: char) -> bool {
         // Handle modal input when a modal is active
+        let mut task_search_query: Option<String> = None;
+        let mut handled = false;
         if let Some(ref mut modal) = self.active_modal.as_mut() {
             match &modal.modal_type {
                 ModalType::Search { .. } => {
                     // For search modals, add character to input value and update filtering
                     modal.input_value.push(ch);
 
-                    // Inline filtering logic to avoid double borrow
-                    let all_options: &[String] = match self.modal_state {
-                        ModalState::RepositorySearch => &self.available_repositories,
-                        ModalState::BranchSearch => &self.available_branches,
-                        ModalState::ModelSearch => {
-                            // For model search, we need to convert ModelInfo to display names
-                            self.model_display_names_cache.get_or_insert_with(|| {
-                                self.available_models.iter().map(|m| m.display_name()).collect()
-                            });
-                            self.model_display_names_cache.as_ref().unwrap()
-                        }
-                        _ => &[],
-                    };
-
-                    let query = modal.input_value.to_lowercase();
-                    let mut filtered: Vec<FilteredOption> = all_options
-                        .iter()
-                        .filter(|option| {
-                            if query.is_empty() {
-                                true // Show all options when no query
-                            } else {
-                                option.to_lowercase().contains(&query)
+                    if self.modal_state == ModalState::TaskSearch {
+                        task_search_query = Some(modal.input_value.clone());
+                        handled = true;
+                    } else {
+                        // Inline filtering logic to avoid double borrow
+                        let all_options: &[String] = match self.modal_state {
+                            ModalState::RepositorySearch => &self.available_repositories,
+                            ModalState::BranchSearch => &self.available_branches,
+                            ModalState::ModelSearch => {
+                                // For model search, we need to convert ModelInfo to display names
+                                self.model_display_names_cache.get_or_insert_with(|| {
+                                    self.available_models.iter().map(|m| m.display_name()).collect()
+                                });
+                                self.model_display_names_cache.as_ref().unwrap()
                             }
-                        })
-                        .cloned()
-                        .map(|opt| FilteredOption::Option {
-                            text: opt,
-                            selected: false,
-                            original_index: None,
-                        })
-                        .collect();
+                            _ => &[],
+                        };
 
-                    // Reset selected index if it's out of bounds
-                    if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                        modal.selected_index = 0;
-                    }
+                        let query = modal.input_value.to_lowercase();
+                        let mut filtered: Vec<FilteredOption> = all_options
+                            .iter()
+                            .filter(|option| {
+                                if query.is_empty() {
+                                    true // Show all options when no query
+                                } else {
+                                    option.to_lowercase().contains(&query)
+                                }
+                            })
+                            .cloned()
+                            .map(|opt| FilteredOption::Option {
+                                text: opt,
+                                selected: false,
+                                original_index: None,
+                            })
+                            .collect();
 
-                    // Mark the selected option
-                    if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                        if let FilteredOption::Option { selected, .. } =
-                            &mut filtered[modal.selected_index]
-                        {
-                            *selected = true;
+                        // Reset selected index if it's out of bounds
+                        if modal.selected_index >= filtered.len() && !filtered.is_empty() {
+                            modal.selected_index = 0;
                         }
-                    }
 
-                    modal.filtered_options = filtered;
-                    self.needs_redraw = true;
-                    return true;
+                        // Mark the selected option
+                        if !filtered.is_empty() && modal.selected_index < filtered.len() {
+                            if let FilteredOption::Option { selected, .. } =
+                                &mut filtered[modal.selected_index]
+                            {
+                                *selected = true;
+                            }
+                        }
+
+                        modal.filtered_options = filtered;
+                        self.needs_redraw = true;
+                        return true;
+                    }
                 }
                 ModalType::AgentSelection { .. } => {
                     // Model selection modals use search input similar to search modals
@@ -894,6 +901,15 @@ impl ViewModel {
                     return false;
                 }
             }
+
+        }
+
+        if let Some(query) = task_search_query {
+            self.set_task_search_query(query);
+            return true;
+        }
+        if handled {
+            return true;
         }
 
         // Allow text input when focused on draft-related elements
@@ -931,6 +947,8 @@ impl ViewModel {
 
     /// Handle backspace in focused text areas and modals
     pub fn handle_backspace(&mut self) -> bool {
+        let mut task_search_query: Option<String> = None;
+        let mut handled = false;
         // Handle modal backspace when a modal is active
         if let Some(ref mut modal) = self.active_modal {
             match &modal.modal_type {
@@ -939,55 +957,63 @@ impl ViewModel {
                     if !modal.input_value.is_empty() {
                         modal.input_value.pop();
 
-                        // Inline filtering logic to avoid double borrow
-                        let all_options: &[String] = match self.modal_state {
-                            ModalState::RepositorySearch => &self.available_repositories,
-                            ModalState::BranchSearch => &self.available_branches,
-                            ModalState::ModelSearch => {
-                                // For model search, we need to convert ModelInfo to display names
-                                self.model_display_names_cache.get_or_insert_with(|| {
-                                    self.available_models.iter().map(|m| m.display_name()).collect()
-                                });
-                                self.model_display_names_cache.as_ref().unwrap()
-                            }
-                            _ => &[],
-                        };
-
-                        let query = modal.input_value.to_lowercase();
-                        let mut filtered: Vec<FilteredOption> = all_options
-                            .iter()
-                            .filter(|option| {
-                                if query.is_empty() {
-                                    true // Show all options when no query
-                                } else {
-                                    option.to_lowercase().contains(&query)
+                        if self.modal_state == ModalState::TaskSearch {
+                            task_search_query = Some(modal.input_value.clone());
+                            handled = true;
+                        } else {
+                            // Inline filtering logic to avoid double borrow
+                            let all_options: &[String] = match self.modal_state {
+                                ModalState::RepositorySearch => &self.available_repositories,
+                                ModalState::BranchSearch => &self.available_branches,
+                                ModalState::ModelSearch => {
+                                    // For model search, we need to convert ModelInfo to display names
+                                    self.model_display_names_cache.get_or_insert_with(|| {
+                                        self.available_models
+                                            .iter()
+                                            .map(|m| m.display_name())
+                                            .collect()
+                                    });
+                                    self.model_display_names_cache.as_ref().unwrap()
                                 }
-                            })
-                            .cloned()
-                            .map(|opt| FilteredOption::Option {
-                                text: opt,
-                                selected: false,
-                                original_index: None,
-                            })
-                            .collect();
+                                _ => &[],
+                            };
 
-                        // Reset selected index if it's out of bounds
-                        if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                            modal.selected_index = 0;
-                        }
+                            let query = modal.input_value.to_lowercase();
+                            let mut filtered: Vec<FilteredOption> = all_options
+                                .iter()
+                                .filter(|option| {
+                                    if query.is_empty() {
+                                        true // Show all options when no query
+                                    } else {
+                                        option.to_lowercase().contains(&query)
+                                    }
+                                })
+                                .cloned()
+                                .map(|opt| FilteredOption::Option {
+                                    text: opt,
+                                    selected: false,
+                                    original_index: None,
+                                })
+                                .collect();
 
-                        // Mark the selected option
-                        if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                            if let FilteredOption::Option { selected, .. } =
-                                &mut filtered[modal.selected_index]
-                            {
-                                *selected = true;
+                            // Reset selected index if it's out of bounds
+                            if modal.selected_index >= filtered.len() && !filtered.is_empty() {
+                                modal.selected_index = 0;
                             }
-                        }
 
-                        modal.filtered_options = filtered;
-                        self.needs_redraw = true;
-                        return true;
+                            // Mark the selected option
+                            if !filtered.is_empty() && modal.selected_index < filtered.len() {
+                                if let FilteredOption::Option { selected, .. } =
+                                    &mut filtered[modal.selected_index]
+                                {
+                                    *selected = true;
+                                }
+                            }
+
+                            modal.filtered_options = filtered;
+                            self.needs_redraw = true;
+                            handled = true;
+                        }
                     }
                 }
                 ModalType::AgentSelection { .. } => {
@@ -996,7 +1022,7 @@ impl ViewModel {
                         modal.input_value.pop();
                         Self::update_model_selection_filtered_options(modal);
                         self.needs_redraw = true;
-                        return true;
+                        handled = true;
                     }
                 }
                 ModalType::Settings { .. } => {
@@ -1008,6 +1034,14 @@ impl ViewModel {
                     return false;
                 }
             }
+        }
+
+        if let Some(query) = task_search_query {
+            self.set_task_search_query(query);
+            return true;
+        }
+        if handled {
+            return true;
         }
 
         // Handle backspace on draft cards
@@ -1031,6 +1065,8 @@ impl ViewModel {
     }
 
     pub fn handle_delete(&mut self) -> bool {
+        let mut task_search_query: Option<String> = None;
+        let mut handled = false;
         // Handle modal delete when a modal is active
         if let Some(ref mut modal) = self.active_modal {
             match &modal.modal_type {
@@ -1039,55 +1075,63 @@ impl ViewModel {
                     if !modal.input_value.is_empty() {
                         modal.input_value.pop();
 
-                        // Inline filtering logic to avoid double borrow
-                        let all_options: &[String] = match self.modal_state {
-                            ModalState::RepositorySearch => &self.available_repositories,
-                            ModalState::BranchSearch => &self.available_branches,
-                            ModalState::ModelSearch => {
-                                // For model search, we need to convert ModelInfo to display names
-                                self.model_display_names_cache.get_or_insert_with(|| {
-                                    self.available_models.iter().map(|m| m.display_name()).collect()
-                                });
-                                self.model_display_names_cache.as_ref().unwrap()
-                            }
-                            _ => &[],
-                        };
-
-                        let query = modal.input_value.to_lowercase();
-                        let mut filtered: Vec<FilteredOption> = all_options
-                            .iter()
-                            .filter(|option| {
-                                if query.is_empty() {
-                                    true // Show all options when no query
-                                } else {
-                                    option.to_lowercase().contains(&query)
+                        if self.modal_state == ModalState::TaskSearch {
+                            task_search_query = Some(modal.input_value.clone());
+                            handled = true;
+                        } else {
+                            // Inline filtering logic to avoid double borrow
+                            let all_options: &[String] = match self.modal_state {
+                                ModalState::RepositorySearch => &self.available_repositories,
+                                ModalState::BranchSearch => &self.available_branches,
+                                ModalState::ModelSearch => {
+                                    // For model search, we need to convert ModelInfo to display names
+                                    self.model_display_names_cache.get_or_insert_with(|| {
+                                        self.available_models
+                                            .iter()
+                                            .map(|m| m.display_name())
+                                            .collect()
+                                    });
+                                    self.model_display_names_cache.as_ref().unwrap()
                                 }
-                            })
-                            .cloned()
-                            .map(|opt| FilteredOption::Option {
-                                text: opt,
-                                selected: false,
-                                original_index: None,
-                            })
-                            .collect();
+                                _ => &[],
+                            };
 
-                        // Reset selected index if it's out of bounds
-                        if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                            modal.selected_index = 0;
-                        }
+                            let query = modal.input_value.to_lowercase();
+                            let mut filtered: Vec<FilteredOption> = all_options
+                                .iter()
+                                .filter(|option| {
+                                    if query.is_empty() {
+                                        true // Show all options when no query
+                                    } else {
+                                        option.to_lowercase().contains(&query)
+                                    }
+                                })
+                                .cloned()
+                                .map(|opt| FilteredOption::Option {
+                                    text: opt,
+                                    selected: false,
+                                    original_index: None,
+                                })
+                                .collect();
 
-                        // Mark the selected option
-                        if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                            if let FilteredOption::Option { selected, .. } =
-                                &mut filtered[modal.selected_index]
-                            {
-                                *selected = true;
+                            // Reset selected index if it's out of bounds
+                            if modal.selected_index >= filtered.len() && !filtered.is_empty() {
+                                modal.selected_index = 0;
                             }
-                        }
 
-                        modal.filtered_options = filtered;
-                        self.needs_redraw = true;
-                        return true;
+                            // Mark the selected option
+                            if !filtered.is_empty() && modal.selected_index < filtered.len() {
+                                if let FilteredOption::Option { selected, .. } =
+                                    &mut filtered[modal.selected_index]
+                                {
+                                    *selected = true;
+                                }
+                            }
+
+                            modal.filtered_options = filtered;
+                            self.needs_redraw = true;
+                            handled = true;
+                        }
                     }
                 }
                 ModalType::AgentSelection { .. } => {
@@ -1106,6 +1150,14 @@ impl ViewModel {
                     return false;
                 }
             }
+        }
+
+        if let Some(query) = task_search_query {
+            self.set_task_search_query(query);
+            return true;
+        }
+        if handled {
+            return true;
         }
 
         // Delete handling is now done by early delegation to task_entry
@@ -1362,6 +1414,7 @@ impl ViewModel {
             // Expand each AgentChoice based on its count field
             let mut task_launch_info: Vec<(Arc<Mutex<TaskExecutionViewModel>>, TaskLaunchParams)> =
                 Vec::new();
+            let mut task_cards_added = false;
             for agent in &launch_agents {
                 // Create `count` task cards for this agent (e.g., if count=3, create 3 cards)
                 for _instance_idx in 0..agent.count {
@@ -1428,6 +1481,7 @@ impl ViewModel {
 
                     let task_card_arc = Arc::new(Mutex::new(task_card));
                     self.task_cards.insert(0, task_card_arc.clone());
+                    task_cards_added = true;
 
                     // Build params for this specific agent instance by recreating the builder
                     // with just this one agent
@@ -1716,6 +1770,10 @@ impl ViewModel {
 
             // Save the advanced options before removing the card so we can preserve them
             let card_advanced_options = card.advanced_options.clone();
+
+            if task_cards_added {
+                self.rebuild_task_search_filter();
+            }
 
             // Remove the draft card that was just dispatched
             self.draft_cards.remove(draft_card_index);
@@ -2029,6 +2087,49 @@ impl TaskItem {
     }
 }
 
+fn task_matches_query(card: &TaskExecutionViewModel, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+
+    let title = card.title.to_ascii_lowercase();
+    if title.contains(query) {
+        return true;
+    }
+
+    let repository = card.metadata.repository.to_ascii_lowercase();
+    if repository.contains(query) {
+        return true;
+    }
+
+    if card
+        .metadata
+        .models
+        .iter()
+        .any(|model| model.display_name().to_ascii_lowercase().contains(query))
+    {
+        return true;
+    }
+
+    let status_labels: &[&str] = match card.task.state {
+        TaskState::Draft => &["draft"],
+        TaskState::Queued => &["queued"],
+        TaskState::Provisioning => &["provisioning", "starting"],
+        TaskState::Running => &["running"],
+        TaskState::Pausing => &["pausing"],
+        TaskState::Paused => &["paused", "idle"],
+        TaskState::Resuming => &["resuming"],
+        TaskState::Stopping => &["stopping"],
+        TaskState::Stopped => &["stopped"],
+        TaskState::Completed => &["completed", "done"],
+        TaskState::Failed => &["failed", "error"],
+        TaskState::Cancelled => &["cancelled", "canceled"],
+        TaskState::Merged => &["merged"],
+    };
+
+    status_labels.iter().any(|label| label.contains(query))
+}
+
 /// UI-level messages that are handled by the ViewModel
 #[derive(Debug, Clone, PartialEq)]
 pub enum Msg {
@@ -2285,6 +2386,8 @@ pub struct ViewModel {
     // Task collections - cards contain the domain objects
     pub draft_cards: Vec<TaskEntryViewModel>, // Draft tasks (editable)
     pub task_cards: Vec<Arc<Mutex<TaskExecutionViewModel>>>, // Regular tasks (active/completed/merged)
+    pub task_search_query: String,
+    pub task_search_filtered_indices: Vec<usize>,
 
     // UI interaction state
     pub selected_card: usize,
@@ -2711,6 +2814,8 @@ impl ViewModel {
 
             draft_cards: draft_cards.clone(),
             task_cards: task_cards.clone(),
+            task_search_query: String::new(),
+            task_search_filtered_indices: (0..task_cards.len()).collect(),
             selected_card: 0,
             last_textarea_area: None,
             active_modal: active_modal.clone(),
@@ -3223,8 +3328,12 @@ impl ViewModel {
             // Text editing operations for modal input
             KeyboardOperation::DeleteCharacterBackward => self.handle_delete(),
             KeyboardOperation::DeleteToEndOfLine => {
-                if let Some(modal) = self.active_modal.as_mut() {
+                let mut task_search_query: Option<String> = None;
+                let handled = if let Some(modal) = self.active_modal.as_mut() {
                     modal.input_value.clear();
+                    if self.modal_state == ModalState::TaskSearch {
+                        task_search_query = Some(modal.input_value.clone());
+                    }
                     // Inline update logic for AgentSelection
                     if let ModalType::AgentSelection { options } = &modal.modal_type {
                         let mut filtered: Vec<FilteredOption> = options
@@ -3255,7 +3364,12 @@ impl ViewModel {
                     true
                 } else {
                     false
+                };
+                if let Some(query) = task_search_query {
+                    self.set_task_search_query(query);
+                    return true;
                 }
+                handled
             }
             KeyboardOperation::MoveToBeginningOfLine => {
                 // For simple string input, beginning is already the start
@@ -3362,6 +3476,26 @@ impl ViewModel {
             && self.focused_textarea_index().is_some()
         {
             self.autocomplete.suppress_ghost_until_input(&mut self.needs_redraw);
+        }
+
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Esc) {
+            if self.modal_state == ModalState::TaskSearch {
+                self.close_modal();
+                return true;
+            }
+            if self.modal_state == ModalState::None && !self.task_search_query.is_empty() {
+                self.clear_task_search_query();
+                return true;
+            }
+        }
+
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Char('/'))
+            && self.modal_state == ModalState::None
+            && !self.is_draft_textarea_focused()
+        {
+            self.open_modal(ModalState::TaskSearch);
+            return true;
         }
 
         // Allow quick access to task info when a task card is focused
@@ -3474,6 +3608,7 @@ impl ViewModel {
             }
 
             // Handle character input for modal input fields
+            let mut task_search_query: Option<String> = None;
             if let Some(modal) = self.active_modal.as_mut() {
                 if let KeyCode::Char(c) = key.code {
                     // Only allow character input for certain modal types
@@ -3481,58 +3616,62 @@ impl ViewModel {
                         ModalType::Search { .. } => {
                             modal.input_value.push(c);
 
-                            // Inline filtering logic for search modals
-                            let all_options: &[String] = match self.modal_state {
-                                ModalState::RepositorySearch => &self.available_repositories,
-                                ModalState::BranchSearch => &self.available_branches,
-                                ModalState::ModelSearch => {
-                                    // For model search, we need to convert ModelInfo to display names
-                                    self.model_display_names_cache.get_or_insert_with(|| {
-                                        self.available_models
-                                            .iter()
-                                            .map(|m| m.display_name())
-                                            .collect()
-                                    });
-                                    self.model_display_names_cache.as_ref().unwrap()
-                                }
-                                _ => &[],
-                            };
-
-                            let query = modal.input_value.to_lowercase();
-                            let mut filtered: Vec<FilteredOption> = all_options
-                                .iter()
-                                .filter(|option| {
-                                    if query.is_empty() {
-                                        true // Show all options when no query
-                                    } else {
-                                        option.to_lowercase().contains(&query)
+                            if self.modal_state == ModalState::TaskSearch {
+                                task_search_query = Some(modal.input_value.clone());
+                            } else {
+                                // Inline filtering logic for search modals
+                                let all_options: &[String] = match self.modal_state {
+                                    ModalState::RepositorySearch => &self.available_repositories,
+                                    ModalState::BranchSearch => &self.available_branches,
+                                    ModalState::ModelSearch => {
+                                        // For model search, we need to convert ModelInfo to display names
+                                        self.model_display_names_cache.get_or_insert_with(|| {
+                                            self.available_models
+                                                .iter()
+                                                .map(|m| m.display_name())
+                                                .collect()
+                                        });
+                                        self.model_display_names_cache.as_ref().unwrap()
                                     }
-                                })
-                                .cloned()
-                                .map(|opt| FilteredOption::Option {
-                                    text: opt,
-                                    selected: false,
-                                    original_index: None,
-                                })
-                                .collect();
+                                    _ => &[],
+                                };
 
-                            // Reset selected index if it's out of bounds
-                            if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                                modal.selected_index = 0;
-                            }
+                                let query = modal.input_value.to_lowercase();
+                                let mut filtered: Vec<FilteredOption> = all_options
+                                    .iter()
+                                    .filter(|option| {
+                                        if query.is_empty() {
+                                            true // Show all options when no query
+                                        } else {
+                                            option.to_lowercase().contains(&query)
+                                        }
+                                    })
+                                    .cloned()
+                                    .map(|opt| FilteredOption::Option {
+                                        text: opt,
+                                        selected: false,
+                                        original_index: None,
+                                    })
+                                    .collect();
 
-                            // Mark the selected option
-                            if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                                if let FilteredOption::Option { selected, .. } =
-                                    &mut filtered[modal.selected_index]
-                                {
-                                    *selected = true;
+                                // Reset selected index if it's out of bounds
+                                if modal.selected_index >= filtered.len() && !filtered.is_empty() {
+                                    modal.selected_index = 0;
                                 }
-                            }
 
-                            modal.filtered_options = filtered;
-                            self.needs_redraw = true;
-                            return true;
+                                // Mark the selected option
+                                if !filtered.is_empty() && modal.selected_index < filtered.len() {
+                                    if let FilteredOption::Option { selected, .. } =
+                                        &mut filtered[modal.selected_index]
+                                    {
+                                        *selected = true;
+                                    }
+                                }
+
+                                modal.filtered_options = filtered;
+                                self.needs_redraw = true;
+                                return true;
+                            }
                         }
                         ModalType::AgentSelection { .. } => {
                             modal.input_value.push(c);
@@ -3543,6 +3682,11 @@ impl ViewModel {
                         _ => {}
                     }
                 }
+            }
+
+            if let Some(query) = task_search_query {
+                self.set_task_search_query(query);
+                return true;
             }
         }
 
@@ -4856,13 +5000,15 @@ impl ViewModel {
                                     // TODO: Implement agent abortion logic when available
                                     // For now, just remove the card
                                     self.task_cards.remove(card_index);
+                                    self.rebuild_task_search_filter();
                                     // Adjust focus after removal
-                                    if self.task_cards.is_empty() {
+                                    if let Some(last) =
+                                        self.task_search_filtered_indices.last().copied()
+                                    {
+                                        self.focus_element =
+                                            DashboardFocusState::ExistingTask(last);
+                                    } else {
                                         self.focus_element = DashboardFocusState::FilterBarLine;
-                                    } else if card_index >= self.task_cards.len() {
-                                        self.focus_element = DashboardFocusState::ExistingTask(
-                                            self.task_cards.len() - 1,
-                                        );
                                     }
                                     self.needs_redraw = true;
                                     return true;
@@ -4875,13 +5021,15 @@ impl ViewModel {
                                     // TODO: Implement archiving logic when available
                                     // For now, just remove from display
                                     self.task_cards.remove(card_index);
+                                    self.rebuild_task_search_filter();
                                     // Adjust focus after removal
-                                    if self.task_cards.is_empty() {
+                                    if let Some(last) =
+                                        self.task_search_filtered_indices.last().copied()
+                                    {
+                                        self.focus_element =
+                                            DashboardFocusState::ExistingTask(last);
+                                    } else {
                                         self.focus_element = DashboardFocusState::FilterBarLine;
-                                    } else if card_index >= self.task_cards.len() {
-                                        self.focus_element = DashboardFocusState::ExistingTask(
-                                            self.task_cards.len() - 1,
-                                        );
                                     }
                                     self.needs_redraw = true;
                                     return true;
@@ -5936,6 +6084,80 @@ impl ViewModel {
         self.footer = self.create_footer_from_minor_modes();
     }
 
+    pub fn filtered_task_indices(&self) -> &[usize] {
+        &self.task_search_filtered_indices
+    }
+
+    pub fn filtered_task_position(&self, task_index: usize) -> Option<usize> {
+        self.task_search_filtered_indices
+            .iter()
+            .position(|idx| *idx == task_index)
+    }
+
+    fn set_task_search_query(&mut self, query: String) {
+        self.task_search_query = query;
+        self.rebuild_task_search_filter();
+    }
+
+    fn clear_task_search_query(&mut self) {
+        if !self.task_search_query.is_empty() {
+            self.task_search_query.clear();
+            self.rebuild_task_search_filter();
+        }
+    }
+
+    fn rebuild_task_search_filter(&mut self) {
+        let query = self.task_search_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            self.task_search_filtered_indices = (0..self.task_cards.len()).collect();
+        } else {
+            self.task_search_filtered_indices = self
+                .task_cards
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, card_arc)| {
+                    let card = card_arc.lock().ok()?;
+                    if task_matches_query(&card, &query) {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+        }
+
+        let focus_index = match self.focus_element {
+            DashboardFocusState::ExistingTask(idx) | DashboardFocusState::TaskCard(idx) => {
+                Some(idx)
+            }
+            _ => None,
+        };
+
+        if let Some(focus_index) = focus_index {
+            if !self.task_search_filtered_indices.contains(&focus_index) {
+                if let Some(first) = self.task_search_filtered_indices.first() {
+                    self.focus_element = DashboardFocusState::ExistingTask(*first);
+                } else {
+                    self.focus_element = DashboardFocusState::FilterBarLine;
+                }
+                self.task_list_follow_focus = true;
+                self.update_footer();
+            }
+        }
+
+        self.needs_redraw = true;
+    }
+
+    fn is_draft_textarea_focused(&self) -> bool {
+        if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+            return self
+                .draft_cards
+                .get(idx)
+                .is_some_and(|card| card.focus_element == CardFocusElement::TaskDescription);
+        }
+        false
+    }
+
     /// Change the current focus state and update dependent UI elements
     /// This should be used instead of directly setting focus_element
     pub fn change_focus(&mut self, new_focus: DashboardFocusState) {
@@ -5952,6 +6174,23 @@ impl ViewModel {
 
     /// Open a modal dialog
     pub fn open_modal(&mut self, modal_state: ModalState) {
+        if matches!(modal_state, ModalState::TaskSearch) {
+            self.modal_state = modal_state;
+            self.active_modal = Some(ModalViewModel {
+                title: "Task Search".to_string(),
+                input_value: self.task_search_query.clone(),
+                filtered_options: Vec::new(),
+                selected_index: 0,
+                modal_type: ModalType::Search {
+                    placeholder: "type to filter tasks (title, repo, model, status)".to_string(),
+                },
+            });
+            self.exit_confirmation_armed = false;
+            self.update_footer();
+            self.needs_redraw = true;
+            return;
+        }
+
         self.modal_state = modal_state;
 
         // Initialize settings dialog if opening Settings modal
@@ -6350,6 +6589,7 @@ impl ViewModel {
             let task_card = create_task_card_from_execution(task_execution.clone(), &self.settings);
             let task_card_arc = Arc::new(Mutex::new(task_card));
             self.task_cards.insert(0, task_card_arc);
+            self.rebuild_task_search_filter();
         }
 
         // UI is already updated since we pushed the cards directly
@@ -6627,8 +6867,8 @@ impl ViewModel {
             DashboardFocusState::DraftTask(idx) => {
                 if idx == 0 {
                     // First draft, wrap to bottom
-                    if !self.task_cards.is_empty() {
-                        DashboardFocusState::ExistingTask(self.task_cards.len() - 1)
+                    if let Some(last) = self.task_search_filtered_indices.last().copied() {
+                        DashboardFocusState::ExistingTask(last)
                     } else {
                         DashboardFocusState::FilterBarLine
                     }
@@ -6646,12 +6886,19 @@ impl ViewModel {
                 }
             }
             DashboardFocusState::ExistingTask(idx) => {
-                if idx == 0 {
-                    // First existing task, go to filter separator
-                    DashboardFocusState::FilterBarSeparator
+                if let Some(position) = self.filtered_task_position(idx) {
+                    if position == 0 {
+                        // First existing task, go to filter separator
+                        DashboardFocusState::FilterBarSeparator
+                    } else {
+                        // Previous existing task in filtered list
+                        let prev_idx = self.task_search_filtered_indices[position - 1];
+                        DashboardFocusState::ExistingTask(prev_idx)
+                    }
+                } else if let Some(first) = self.task_search_filtered_indices.first().copied() {
+                    DashboardFocusState::ExistingTask(first)
                 } else {
-                    // Previous existing task
-                    DashboardFocusState::ExistingTask(idx - 1)
+                    DashboardFocusState::FilterBarSeparator
                 }
             }
             // Other focus elements stay the same
@@ -6683,7 +6930,7 @@ impl ViewModel {
             DashboardFocusState::DraftTask(idx) => {
                 if idx >= self.draft_cards.len() - 1 {
                     // Last draft, go to filter bar line if we have existing tasks, else wrap to first draft
-                    if !self.task_cards.is_empty() {
+                    if !self.task_search_filtered_indices.is_empty() {
                         DashboardFocusState::FilterBarLine
                     } else if !self.draft_cards.is_empty() {
                         // No existing tasks, wrap to first draft
@@ -6698,8 +6945,8 @@ impl ViewModel {
             }
             DashboardFocusState::FilterBarSeparator => {
                 // From filter separator, go to first existing task or wrap to first draft
-                if !self.task_cards.is_empty() {
-                    DashboardFocusState::ExistingTask(0)
+                if let Some(first) = self.task_search_filtered_indices.first().copied() {
+                    DashboardFocusState::ExistingTask(first)
                 } else if !self.draft_cards.is_empty() {
                     DashboardFocusState::DraftTask(0)
                 } else {
@@ -6707,16 +6954,25 @@ impl ViewModel {
                 }
             }
             DashboardFocusState::ExistingTask(idx) => {
-                if idx >= self.task_cards.len() - 1 {
-                    // Last existing task, wrap to first draft or filter bar line
-                    if !self.draft_cards.is_empty() {
-                        DashboardFocusState::DraftTask(0)
+                if let Some(position) = self.filtered_task_position(idx) {
+                    if position >= self.task_search_filtered_indices.len().saturating_sub(1) {
+                        // Last existing task, wrap to first draft or filter bar line
+                        if !self.draft_cards.is_empty() {
+                            DashboardFocusState::DraftTask(0)
+                        } else {
+                            DashboardFocusState::FilterBarLine
+                        }
                     } else {
-                        DashboardFocusState::FilterBarLine
+                        // Next existing task in filtered list
+                        let next_idx = self.task_search_filtered_indices[position + 1];
+                        DashboardFocusState::ExistingTask(next_idx)
                     }
+                } else if let Some(first) = self.task_search_filtered_indices.first().copied() {
+                    DashboardFocusState::ExistingTask(first)
+                } else if !self.draft_cards.is_empty() {
+                    DashboardFocusState::DraftTask(0)
                 } else {
-                    // Next existing task
-                    DashboardFocusState::ExistingTask(idx + 1)
+                    DashboardFocusState::FilterBarLine
                 }
             }
             // Other focus elements stay the same
@@ -6815,6 +7071,7 @@ impl ViewModel {
     pub fn refresh_task_cards(&mut self) {
         // Since cards contain the tasks directly, we don't need to recreate them
         // Just update any UI-specific properties if needed
+        self.rebuild_task_search_filter();
     }
 }
 
@@ -7412,6 +7669,15 @@ fn create_modal_view_model(
                 },
             })
         }
+        ModalState::TaskSearch => Some(ModalViewModel {
+            title: "Task Search".to_string(),
+            input_value: String::new(),
+            filtered_options: Vec::new(),
+            selected_index: 0,
+            modal_type: ModalType::Search {
+                placeholder: "type to filter tasks (title, repo, model, status)".to_string(),
+            },
+        }),
         ModalState::Settings => {
             let mut fields = vec![
                 SettingsFieldViewModel {

@@ -53,6 +53,9 @@ pub fn render_modals(
         ModalState::None => {
             // No modal to render
         }
+        ModalState::TaskSearch => {
+            render_task_search_modal(frame, view_model, area, theme);
+        }
         ModalState::RepositorySearch => {
             // Render repository selector using the specialized view that matches the spec design
             if let Some(repo_selector) = &view_model.repository_selector {
@@ -188,6 +191,87 @@ pub fn render_modals(
             }
         }
     }
+}
+
+fn render_task_search_modal(
+    frame: &mut Frame,
+    view_model: &ViewModel,
+    area: Rect,
+    theme: &Theme,
+) {
+    let modal_width = 64.min(area.width.saturating_sub(4));
+    let modal_height = 6.min(area.height.saturating_sub(4));
+    if modal_width == 0 || modal_height == 0 {
+        return;
+    }
+
+    let modal_area = Rect {
+        x: (area.width.saturating_sub(modal_width)) / 2,
+        y: (area.height.saturating_sub(modal_height)) / 2,
+        width: modal_width,
+        height: modal_height,
+    };
+
+    let mut shadow_area = modal_area;
+    shadow_area.x = shadow_area.x.saturating_add(1);
+    shadow_area.y = shadow_area.y.saturating_add(1);
+    let shadow = Block::default().style(Style::default().bg(theme.shadow));
+    frame.render_widget(Clear, shadow_area);
+    frame.render_widget(shadow, shadow_area);
+
+    let modal_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border_focused))
+        .padding(Padding::new(1, 1, 0, 0))
+        .style(Style::default().bg(theme.surface));
+
+    frame.render_widget(Clear, modal_area);
+    let inner = modal_block.inner(modal_area);
+    frame.render_widget(modal_block, modal_area);
+
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(3)].as_ref())
+        .split(inner);
+
+    let label = "TASK SEARCH";
+    let count_text = format!(
+        "{}/{}",
+        view_model.filtered_task_indices().len(),
+        view_model.task_cards.len()
+    );
+    let label_width = label.len();
+    let count_width = count_text.len();
+    let available = layout[0].width as usize;
+    let spacing = available.saturating_sub(label_width + count_width);
+    let line = Line::from(vec![
+        Span::styled(label, Style::default().fg(theme.dim_text)),
+        Span::raw(" ".repeat(spacing)),
+        Span::styled(count_text, Style::default().fg(theme.dim_text)),
+    ]);
+    let header = Paragraph::new(line).alignment(Alignment::Left);
+    frame.render_widget(header, layout[0]);
+
+    let input_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.surface));
+    frame.render_widget(&input_block, layout[1]);
+
+    let input_area = input_block.inner(layout[1]);
+    let input_text = if view_model.task_search_query.is_empty() {
+        Span::styled(
+            "type to filter tasks (title, repo, model, status)",
+            Style::default().fg(theme.muted),
+        )
+    } else {
+        Span::styled(
+            view_model.task_search_query.as_str(),
+            Style::default().fg(theme.text),
+        )
+    };
+    frame.render_widget(Paragraph::new(Line::from(vec![input_text])), input_area);
 }
 
 /// Render a read-only task info modal with structured field groups
