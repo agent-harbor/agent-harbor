@@ -51,6 +51,7 @@ use acp_client_runs_scenario::test_filesystem_detection::{
 use acp_client_runs_scenario::test_harness::TestEvent;
 use ah_scenario_format::Scenario;
 use anyhow::Result;
+use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -990,6 +991,7 @@ async fn test_cleanup_verification_via_rest_api() {
 /// and sandbox behavior is independent of the agent type - what matters is
 /// the working copy mode and sandbox profile configuration.
 #[tokio::test(flavor = "multi_thread")]
+#[serial]
 async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
     init_tracing();
 
@@ -1106,6 +1108,7 @@ async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
 
 /// Test git_worktree mode specifically via REST API.
 #[tokio::test(flavor = "multi_thread")]
+#[serial]
 async fn test_git_worktree_isolation_via_rest_api() {
     init_tracing();
 
@@ -1160,6 +1163,7 @@ async fn test_git_worktree_isolation_via_rest_api() {
 
 /// Test overlay mode specifically via REST API (if available).
 #[tokio::test(flavor = "multi_thread")]
+#[serial]
 async fn test_overlay_isolation_via_rest_api() {
     init_tracing();
 
@@ -1229,6 +1233,7 @@ async fn test_overlay_isolation_via_rest_api() {
 /// The test requires the ah-fs-snapshots-daemon to be running for unprivileged
 /// ZFS/Btrfs operations. See `just start-ah-fs-snapshots-daemon`.
 #[tokio::test(flavor = "multi_thread")]
+#[serial]
 async fn test_zfs_btrfs_cow_overlay_isolation_via_rest_api() {
     init_tracing();
 
