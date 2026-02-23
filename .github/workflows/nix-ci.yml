@@ -114,21 +114,21 @@ jobs:
           nix build -L .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
   # ============================================================================
-  # Job 3: Deploy Install Script to Cloudflare Pages
+  # Job 3: Build Install Script and Evaluate Store Paths
   # Depends on package builds (for store path evaluation)
   # ============================================================================
-  deploy-install-script:
-    name: Deploy Install with Nix Script
+  build-install-script:
+    name: Build install script
     needs:
       - build-package
     runs-on: [self-hosted, nixos, x86-64-v3]
     timeout-minutes: 10
     outputs:
-      deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
       store-path-x86-64-linux: ${{ steps.store-paths.outputs.x86_64_linux }}
       store-path-aarch64-darwin: ${{ steps.store-paths.outputs.aarch64_darwin }}
     permissions:
       contents: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@v5
 
@@ -163,20 +163,34 @@ jobs:
           mkdir -p apps/docs.agent-harbor.com/public
           scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
 
-      - name: Deploy Install Script to Cloudflare Pages
-        id: deploy-site
-        uses: cloudflare/wrangler-action@v3
+      - name: Comment install script info on PR
+        if: github.event.pull_request.number
+        uses: marocchino/sticky-pull-request-comment@v2.9.4
         with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+          header: 'nix-install-script'
+          number: ${{ github.event.pull_request.number }}
+          message: |
+            ### 📦 Nix Install Script
+
+            Install script generated with embedded store paths:
+
+            | Platform | Store Path |
+            |----------|-----------|
+            | x86_64-linux | `${{ steps.store-paths.outputs.x86_64_linux || 'N/A' }}` |
+            | aarch64-darwin | `${{ steps.store-paths.outputs.aarch64_darwin || 'N/A' }}` |
+
+            **Install via Nix (if store paths are in Cachix):**
+            ```bash
+            nix profile add ${{ steps.store-paths.outputs.x86_64_linux }}  # x86_64-linux
+            nix profile add ${{ steps.store-paths.outputs.aarch64_darwin }}  # aarch64-darwin
+            ```
 
   # ============================================================================
   # Job 4: Generate the distro test matrix
   # ============================================================================
   generate-test-matrix:
     needs:
-      - deploy-install-script
+      - build-install-script
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
@@ -202,7 +216,7 @@ jobs:
   test-distro:
     needs:
       - generate-test-matrix
-      - deploy-install-script
+      - build-install-script
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -273,8 +287,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CACHE_PACKAGES: ${{ github.event.inputs.cache_packages != 'false' }}
-          STORE_PATH_x86_64_linux: ${{ needs.deploy-install-script.outputs.store-path-x86-64-linux }}
-          STORE_PATH_aarch64_darwin: ${{ needs.deploy-install-script.outputs.store-path-aarch64-darwin }}
+          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
+          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
         run: |
           echo "::group::Before test - Docker images"
           docker images | grep ah-test-base || echo "No ah-test-base images found"
@@ -300,7 +314,7 @@ jobs:
     needs:
       - build-devshell
       - build-package
-      - deploy-install-script
+      - build-install-script
       - test-distro
     if: always()
     runs-on: ubuntu-latest
@@ -313,7 +327,9 @@ jobs:
           echo "|-----|--------|" >> $GITHUB_STEP_SUMMARY
           echo "| Build Devshells | ${{ needs.build-devshell.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Build Packages | ${{ needs.build-package.result }} |" >> $GITHUB_STEP_SUMMARY
-          echo "| Deploy Install Script | ${{ needs.deploy-install-script.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Build Install Script | ${{ needs.build-install-script.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Distro Tests | ${{ needs.test-distro.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Install Base URL:** ${{ needs.deploy-install-script.outputs.deployment-url }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Store Paths:**" >> $GITHUB_STEP_SUMMARY
+          echo "- x86_64-linux: \`${{ needs.build-install-script.outputs.store-path-x86-64-linux }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- aarch64-darwin: \`${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}\`" >> $GITHUB_STEP_SUMMARY

@@ -121,4 +121,3 @@ jobs:
             | WebUI | ${{ needs.deploy-webui.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
             | WebUI Storybook | ${{ needs.deploy-webui-storybook.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
             | Website | ${{ needs.deploy-website.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
-            | Install Script | See `nix-ci.yml` workflow → Deploy Install with Nix Script | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
