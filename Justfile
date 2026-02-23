@@ -3281,6 +3281,35 @@ bundle-apk-all:
     ./scripts/build-lightweight-packages.sh apk all
 
 # ============================================================================
+# M20: AI Tools Package Targets
+# ============================================================================
+# Build agent-harbor-ai-tools package (codex, codex-acp, claude-code-acp)
+# These binaries can be installed independently or as part of agent-harbor.
+
+# Build lightweight agent-harbor-ai-tools .deb package
+bundle-ai-tools-deb:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-ai-tools
+
+# Build lightweight agent-harbor-ai-tools .rpm package
+bundle-ai-tools-rpm:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-ai-tools
+
+# Build lightweight agent-harbor-ai-tools Arch Linux package
+bundle-ai-tools-arch:
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-ai-tools
+
+# Build lightweight agent-harbor-ai-tools Alpine package
+bundle-ai-tools-apk:
+    ./scripts/build-lightweight-packages.sh apk agent-harbor-ai-tools
+
+# Build all lightweight agent-harbor-ai-tools packages
+bundle-ai-tools-all:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-ai-tools
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-ai-tools
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-ai-tools
+    ./scripts/build-lightweight-packages.sh apk agent-harbor-ai-tools
+
+# ============================================================================
 # Nix Bundler Packages (self-contained, ~77MB)
 # ============================================================================
 # These targets produce fully self-contained packages using NixOS/bundlers.

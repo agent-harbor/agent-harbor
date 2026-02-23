@@ -7,14 +7,16 @@
 # Core binaries (ah, agentfs-fuse, ah-fs-snapshots-daemon) are statically linked
 # with musl libc for maximum portability across Linux distributions.
 #
+# M20: This package now depends on agent-harbor-ai-tools for AI coding assistants.
+# AI tools (codex, codex-acp, claude-code-acp) are no longer bundled directly.
+#
 # Contents:
 #   /usr/bin/ah                        - Agent Harbor CLI (musl static)
 #   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon (musl static)
 #   /usr/bin/agentfs-fuse              - FUSE filesystem host (musl static)
-#   /usr/bin/codex                     - OpenAI Codex CLI
-#   /usr/bin/codex-acp                 - Codex with ACP support
-#   /usr/bin/claude-code-acp           - Claude Code with ACP support (Node.js)
-#   /usr/lib/agent-harbor/claude-code-acp/ - Claude Code npm package
+#
+# Dependencies (installed automatically):
+#   agent-harbor-ai-tools              - AI coding assistants (codex, codex-acp, claude-code-acp)
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor.yaml -p deb -t dist/
@@ -33,22 +35,20 @@ maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
 description: |
   Agent Harbor - Complete AI Agent Runtime Suite
 
-  Includes the ah CLI, agentfs-fuse filesystem host, snapshot daemon,
-  and AI coding assistants (codex, codex-acp, claude-code-acp).
-  Recommends nodejs for claude-code-acp.
+  Includes the ah CLI, agentfs-fuse filesystem host, and snapshot daemon.
+  Depends on agent-harbor-ai-tools for AI coding assistants
+  (codex, codex-acp, claude-code-acp).
 vendor: 'Schelling Point Labs Inc'
 homepage: 'https://github.com/agent-harbor/agent-harbor'
 license: 'AGPL-3.0-only'
 section: 'devel'
 priority: 'optional'
 
-# Runtime dependencies (system packages)
+# Runtime dependencies
+# M20: agent-harbor-ai-tools provides AI coding assistants
 depends:
   - fuse3
-
-# Recommended packages (nodejs for claude-code-acp)
-recommends:
-  - nodejs
+  - agent-harbor-ai-tools
 
 # Package contents
 contents:
@@ -68,34 +68,8 @@ contents:
     file_info:
       mode: 0755
 
-  # AI coding assistants (ELF binaries)
-  - src: ${BINDIR}/codex
-    dst: /usr/bin/codex
-    file_info:
-      mode: 0755
-
-  - src: ${BINDIR}/codex-acp
-    dst: /usr/bin/codex-acp
-    file_info:
-      mode: 0755
-
-  # claude-code-acp (Node.js wrapper script)
-  # Requires nodejs to be installed. Uses system Node.js via /usr/bin/env node.
-  - src: ${BINDIR}/claude-code-acp
-    dst: /usr/bin/claude-code-acp
-    file_info:
-      mode: 0755
-
-  # claude-code-acp npm package contents (dist/ and node_modules/)
-  # Note: For tree type, nfpm uses default directory permissions (0755).
-  # File mode specified applies to regular files only.
-  - src: ${LIBDIR}/claude-code-acp
-    dst: /usr/lib/agent-harbor/claude-code-acp
-    type: tree
-    file_info:
-      mode: 0644
-
   # Note: No bundled libraries needed - musl static binaries are self-contained
+  # Note: AI tools are installed via agent-harbor-ai-tools dependency
 
 scripts:
   postinstall: ${SCRIPTS_DIR}/postinstall.sh

@@ -24,18 +24,20 @@
 #
 # Available Packages:
 #
-#   Package             | Description                              | Contents
-#   --------------------|------------------------------------------|----------------------------------
-#   agent-harbor-fs     | FUSE filesystem host only                | agentfs-fuse binary (self-contained)
-#   agent-harbor-cli    | CLI tools (includes fs functionality)    | ah, ah-fs-snapshots-daemon, sandbox-tools
-#   agent-harbor        | Full suite (combined package)            | Everything from fs + cli combined
-#   agent-harbor-gui    | Desktop GUI (Electron, separate build)   | Electron app with bundled Chromium
+#   Package                | Description                              | Contents
+#   -----------------------|------------------------------------------|----------------------------------
+#   agent-harbor-fs        | FUSE filesystem host only                | agentfs-fuse binary (self-contained)
+#   agent-harbor-cli       | CLI tools                                | ah, ah-fs-snapshots-daemon
+#   agent-harbor-ai-tools  | AI coding agents (M20)                   | codex, codex-acp, claude-code-acp
+#   agent-harbor           | Full suite (combined package)            | Everything from fs + cli + ai-tools
+#   agent-harbor-gui       | Desktop GUI (Electron, separate build)   | Electron app with bundled Chromium
 #
 # Installation Recommendations:
 #
 #   - Just filesystem operations: Install agent-harbor-fs
-#   - CLI tools for development: Install agent-harbor-cli (or agent-harbor)
-#   - Complete CLI suite: Install agent-harbor
+#   - CLI tools for development: Install agent-harbor-cli
+#   - AI coding assistants only: Install agent-harbor-ai-tools
+#   - Complete CLI suite: Install agent-harbor (includes ai-tools)
 #   - Desktop GUI: Install agent-harbor-gui (works standalone or with CLI)
 #
 # Note: Unlike traditional meta packages (empty packages with just depends),

@@ -13,6 +13,7 @@
 # and runs appropriate tests:
 #   - agent-harbor-fs:  Tests agentfs-fuse --version and --help
 #   - agent-harbor-cli: Tests ah --version, ah-fs-snapshots-daemon --help, ah webui
+#   - agent-harbor-ai-tools: Tests codex, codex-acp, claude-code-acp (M20)
 #   - agent-harbor:     Tests all components (combined package)
 #   - agent-harbor-gui: Tests GUI package (Electron, separate verification script)
 #
@@ -21,6 +22,7 @@
 #   ./scripts/verify-rpm-install.sh --distro rockylinux:9 <path-to-rpm>
 #   ./scripts/verify-rpm-install.sh --test-fs <path-to-agent-harbor-fs.rpm>
 #   ./scripts/verify-rpm-install.sh --test-cli <path-to-agent-harbor-cli.rpm>
+#   ./scripts/verify-rpm-install.sh --test-ai-tools <path-to-agent-harbor-ai-tools.rpm>
 #   ./scripts/verify-rpm-install.sh --test-combined <path-to-agent-harbor.rpm>
 #   ./scripts/verify-rpm-install.sh --test-all <directory-with-rpms>
 #
@@ -44,6 +46,7 @@
 #   - e2e_rpm_uninstall_clean: Verify rpm -e leaves no orphaned files
 #   - test_fs_package: Test agent-harbor-fs installation and verification
 #   - test_cli_package: Test agent-harbor-cli installation and verification
+#   - test_ai_tools_package: Test agent-harbor-ai-tools installation (M20)
 #   - test_combined_package: Test agent-harbor (full) installation
 
 set -euo pipefail
@@ -89,6 +92,7 @@ Options:
                    Supported: ${SUPPORTED_DISTROS[*]}
   --test-fs        Test agent-harbor-fs package specifically
   --test-cli       Test agent-harbor-cli package specifically
+  --test-ai-tools  Test agent-harbor-ai-tools package specifically (M20)
   --test-combined  Test agent-harbor (combined) package specifically
   --test-all       Test all package variants in a directory
   --help           Show this help message
@@ -97,6 +101,7 @@ Examples:
   $0 agent-harbor-1.0.0-1.x86_64.rpm
   $0 --distro rockylinux:9 agent-harbor-1.0.0-1.x86_64.rpm
   $0 --test-fs agent-harbor-fs-1.0.0-1.x86_64.rpm
+  $0 --test-ai-tools agent-harbor-ai-tools-1.0.0-1.x86_64.rpm
   $0 --test-all ./dist/
 EOF
 }
@@ -106,6 +111,9 @@ detect_package_type() {
   local basename="$1"
   if [[ "${basename}" == *"agent-harbor-gui"* ]]; then
     echo "gui"
+  elif [[ "${basename}" == *"agent-harbor-ai-tools"* ]]; then
+    # M20: AI tools package detection
+    echo "ai-tools"
   elif [[ "${basename}" == *"agent-harbor-fs"* ]] && [[ "${basename}" != *"agent-harbor-fs-"* || "${basename}" == *"agent-harbor-fs-"[0-9]* ]]; then
     echo "fs"
   elif [[ "${basename}" == *"agent-harbor-cli"* ]]; then
@@ -199,8 +207,8 @@ test_fs_package() {
 }
 
 # Test agent-harbor-cli package
-# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test,
-#           AI tools (codex, codex-acp, claude-code-acp), clean uninstall
+# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test, clean uninstall
+# M20: AI tools are now in the separate agent-harbor-ai-tools package
 test_cli_package() {
   local rpm_path="$1"
   local rpm_abs
@@ -214,13 +222,13 @@ test_cli_package() {
     bash -c '
       set -euo pipefail
 
-      echo "[1/9] Installing agent-harbor-cli.rpm..."
+      echo "[1/7] Installing agent-harbor-cli.rpm..."
       # Use dnf to install, which handles dependency resolution automatically
       dnf install -y /pkg/agent-harbor-cli.rpm
       echo "      Package installed successfully."
       echo ""
 
-      echo "[2/9] Testing ah --version..."
+      echo "[2/7] Testing ah --version..."
       if ! command -v ah >/dev/null 2>&1; then
         echo "ERROR: ah not found in PATH" >&2
         exit 1
@@ -234,7 +242,7 @@ test_cli_package() {
       echo "      PASSED: ah --version works."
       echo ""
 
-      echo "[3/9] Testing ah-fs-snapshots-daemon --help..."
+      echo "[3/7] Testing ah-fs-snapshots-daemon --help..."
       if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
         HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
         if [[ -z "${HELP_OUTPUT}" ]]; then
@@ -247,51 +255,7 @@ test_cli_package() {
       fi
       echo ""
 
-      # M16: Test AI coding tools (codex, codex-acp, claude-code-acp)
-      echo "[4/9] Testing AI coding tools..."
-      AI_TOOLS_PASSED=0
-      AI_TOOLS_TOTAL=3
-
-      # Test codex
-      if command -v codex >/dev/null 2>&1; then
-        if codex --version >/dev/null 2>&1 || codex --help >/dev/null 2>&1; then
-          echo "      PASSED: codex binary works."
-          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
-        else
-          echo "WARNING: codex binary found but --version/--help failed" >&2
-        fi
-      else
-        echo "WARNING: codex not found in PATH" >&2
-      fi
-
-      # Test codex-acp
-      if command -v codex-acp >/dev/null 2>&1; then
-        if codex-acp --version >/dev/null 2>&1 || codex-acp --help >/dev/null 2>&1; then
-          echo "      PASSED: codex-acp binary works."
-          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
-        else
-          echo "WARNING: codex-acp binary found but --version/--help failed" >&2
-        fi
-      else
-        echo "WARNING: codex-acp not found in PATH" >&2
-      fi
-
-      # Test claude-code-acp
-      if command -v claude-code-acp >/dev/null 2>&1; then
-        if claude-code-acp --version >/dev/null 2>&1 || claude-code-acp --help >/dev/null 2>&1; then
-          echo "      PASSED: claude-code-acp binary works."
-          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
-        else
-          echo "WARNING: claude-code-acp binary found but --version/--help failed" >&2
-        fi
-      else
-        echo "WARNING: claude-code-acp not found in PATH" >&2
-      fi
-
-      echo "      AI tools verified: ${AI_TOOLS_PASSED}/${AI_TOOLS_TOTAL}"
-      echo ""
-
-      echo "[5/9] Testing ah webui smoke test..."
+      echo "[4/7] Testing ah webui smoke test..."
       # Install curl if not present (try curl-minimal for RHEL-based distros first)
       if ! command -v curl >/dev/null 2>&1; then
         if ! dnf install -y curl-minimal 2>/dev/null && ! dnf install -y curl 2>/dev/null; then
@@ -331,7 +295,7 @@ test_cli_package() {
         echo ""
       fi
 
-      echo "[6/9] Testing ah --help..."
+      echo "[5/7] Testing ah --help..."
       HELP_OUTPUT=$(ah --help 2>&1 || true)
       if [[ -z "${HELP_OUTPUT}" ]]; then
         echo "ERROR: ah --help returned empty output" >&2
@@ -340,36 +304,24 @@ test_cli_package() {
       echo "      PASSED: ah --help works."
       echo ""
 
-      echo "[7/9] Verifying AI tool binaries are present..."
-      # List all installed AI-related binaries
-      echo "      Installed AI tools:"
+      # M20: Verify CLI package does NOT contain AI tools (they are in agent-harbor-ai-tools)
+      echo "[6/7] Verifying CLI package does NOT contain AI agents..."
+      AI_AGENTS_FOUND=""
       for tool in codex codex-acp claude-code-acp; do
         if command -v "${tool}" >/dev/null 2>&1; then
-          TOOL_PATH=$(command -v "${tool}")
-          echo "        - ${tool}: ${TOOL_PATH}"
+          AI_AGENTS_FOUND="${AI_AGENTS_FOUND} ${tool}"
         fi
       done
-      echo ""
 
-      echo "[8/9] Running installation self-test (ah health --self-test)..."
-      # Run comprehensive self-test to verify all components
-      # Note: sandbox smoke test may fail in Docker containers without user namespaces
-      if ah health --self-test --json > /tmp/self-test-result.json 2>&1; then
-        echo "      PASSED: Installation self-test completed successfully."
-        # Show summary from JSON output
-        PASSED=$(cat /tmp/self-test-result.json | grep -o '"passed":[0-9]*' | head -1 | cut -d: -f2)
-        FAILED=$(cat /tmp/self-test-result.json | grep -o '"failed":[0-9]*' | head -1 | cut -d: -f2)
-        SKIPPED=$(cat /tmp/self-test-result.json | grep -o '"skipped":[0-9]*' | head -1 | cut -d: -f2)
-        echo "      Summary: ${PASSED:-?} passed, ${FAILED:-?} failed, ${SKIPPED:-?} skipped"
-      else
-        # Self-test may fail due to sandbox restrictions in containers
-        # Show the results but dont fail the overall test
-        echo "      WARNING: Self-test reported failures (may be expected in container environment)"
-        cat /tmp/self-test-result.json 2>/dev/null | head -20 || true
+      if [[ -n "${AI_AGENTS_FOUND}" ]]; then
+        echo "ERROR: CLI package should NOT contain AI agents (found:${AI_AGENTS_FOUND})" >&2
+        echo "       AI tools should be in the separate agent-harbor-ai-tools package" >&2
+        exit 1
       fi
+      echo "      PASSED: CLI package does not contain AI agents (codex, codex-acp, claude-code-acp)."
       echo ""
 
-      echo "[9/9] Testing clean uninstall..."
+      echo "[7/7] Testing clean uninstall..."
       PKG_NAME=$(rpm -qp /pkg/agent-harbor-cli.rpm --queryformat "%{NAME}" 2>/dev/null || echo "agent-harbor-cli")
       rpm -ql "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
       rpm -e "${PKG_NAME}"
@@ -401,6 +353,115 @@ test_cli_package() {
     '
 
   success "agent-harbor-cli package verification complete."
+}
+
+# Test agent-harbor-ai-tools package (M20)
+# Verifies: codex, codex-acp, claude-code-acp --version/--help, clean uninstall
+test_ai_tools_package() {
+  local rpm_path="$1"
+  local rpm_abs
+  rpm_abs="$(cd "$(dirname "${rpm_path}")" && pwd)/$(basename "${rpm_path}")"
+
+  info "Testing agent-harbor-ai-tools package: ${rpm_path}"
+
+  docker run --rm \
+    -v "${rpm_abs}:/pkg/agent-harbor-ai-tools.rpm:ro" \
+    "${DISTRO}" \
+    bash -c '
+      set -euo pipefail
+
+      echo "[1/5] Installing agent-harbor-ai-tools.rpm..."
+      # Use dnf to install, which handles dependency resolution automatically
+      # Install nodejs for claude-code-acp
+      dnf install -y nodejs 2>/dev/null || true
+      dnf install -y /pkg/agent-harbor-ai-tools.rpm
+      echo "      Package installed successfully."
+      echo ""
+
+      echo "[2/5] Testing codex --version..."
+      if ! command -v codex >/dev/null 2>&1; then
+        echo "ERROR: codex not found in PATH" >&2
+        exit 1
+      fi
+      if codex --version >/dev/null 2>&1 || codex --help >/dev/null 2>&1; then
+        echo "      PASSED: codex binary works."
+      else
+        echo "ERROR: codex binary found but --version/--help failed" >&2
+        exit 1
+      fi
+      echo ""
+
+      echo "[3/5] Testing codex-acp --version..."
+      if ! command -v codex-acp >/dev/null 2>&1; then
+        echo "ERROR: codex-acp not found in PATH" >&2
+        exit 1
+      fi
+      if codex-acp --version >/dev/null 2>&1 || codex-acp --help >/dev/null 2>&1; then
+        echo "      PASSED: codex-acp binary works."
+      else
+        echo "ERROR: codex-acp binary found but --version/--help failed" >&2
+        exit 1
+      fi
+      echo ""
+
+      echo "[4/5] Testing claude-code-acp --version..."
+      if ! command -v claude-code-acp >/dev/null 2>&1; then
+        echo "ERROR: claude-code-acp not found in PATH" >&2
+        exit 1
+      fi
+      # claude-code-acp requires nodejs; may fail if nodejs is not installed
+      if claude-code-acp --version >/dev/null 2>&1 || claude-code-acp --help >/dev/null 2>&1; then
+        echo "      PASSED: claude-code-acp binary works."
+      else
+        echo "WARNING: claude-code-acp binary found but --version/--help failed (may need nodejs)" >&2
+        echo "      SKIPPED: claude-code-acp may require nodejs."
+      fi
+      echo ""
+
+      echo "[5/5] Testing clean uninstall..."
+      PKG_NAME=$(rpm -qp /pkg/agent-harbor-ai-tools.rpm --queryformat "%{NAME}" 2>/dev/null || echo "agent-harbor-ai-tools")
+      rpm -ql "${PKG_NAME}" > /tmp/installed-files.txt 2>/dev/null || true
+      rpm -e "${PKG_NAME}"
+      # Clear bash path cache after uninstall
+      hash -r
+
+      if command -v codex >/dev/null 2>&1; then
+        echo "ERROR: codex command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: codex binary removed."
+
+      if command -v codex-acp >/dev/null 2>&1; then
+        echo "ERROR: codex-acp command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: codex-acp binary removed."
+
+      if command -v claude-code-acp >/dev/null 2>&1; then
+        echo "ERROR: claude-code-acp command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: claude-code-acp binary removed."
+
+      ORPHANS=""
+      while IFS= read -r file; do
+        if [[ -f "${file}" ]]; then
+          ORPHANS="${ORPHANS}${file}\n"
+        fi
+      done < /tmp/installed-files.txt
+
+      if [[ -n "${ORPHANS}" ]]; then
+        echo "ERROR: Orphaned files found after uninstall:" >&2
+        echo -e "${ORPHANS}" >&2
+        exit 1
+      fi
+      echo "      PASSED: No orphaned files after uninstall."
+      echo ""
+
+      echo "=== agent-harbor-ai-tools verification PASSED ==="
+    '
+
+  success "agent-harbor-ai-tools package verification complete."
 }
 
 # Test agent-harbor (combined) package
@@ -635,12 +696,13 @@ test_all_packages() {
 
   info "Testing all package variants in: ${dir}"
 
-  # Look for each package type
-  for pkg_type in fs cli full; do
+  # Look for each package type (M20: added ai-tools)
+  for pkg_type in fs cli ai-tools full; do
     local pattern
     case "${pkg_type}" in
     fs) pattern="agent-harbor-fs*.rpm" ;;
     cli) pattern="agent-harbor-cli*.rpm" ;;
+    ai-tools) pattern="agent-harbor-ai-tools*.rpm" ;;
     full) pattern="agent-harbor-[0-9]*.rpm" ;;
     esac
 
@@ -663,6 +725,7 @@ test_all_packages() {
       case "${pkg_type}" in
       fs) test_fs_package "${rpm_file}" || failed_packages=$((failed_packages + 1)) ;;
       cli) test_cli_package "${rpm_file}" || failed_packages=$((failed_packages + 1)) ;;
+      ai-tools) test_ai_tools_package "${rpm_file}" || failed_packages=$((failed_packages + 1)) ;;
       full) test_combined_package "${rpm_file}" || failed_packages=$((failed_packages + 1)) ;;
       esac
     done < <(find "${dir}" -maxdepth 1 -name "${pattern}" -type f -print0 2>/dev/null)
@@ -876,6 +939,10 @@ main() {
       test_mode="cli"
       shift
       ;;
+    --test-ai-tools)
+      test_mode="ai-tools"
+      shift
+      ;;
     --test-combined)
       test_mode="combined"
       shift
@@ -928,6 +995,12 @@ main() {
       exit 1
     fi
     test_cli_package "${target_path}"
+  elif [[ "${test_mode}" == "ai-tools" ]]; then
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+    test_ai_tools_package "${target_path}"
   elif [[ "${test_mode}" == "combined" ]]; then
     if [[ ! -f "${target_path}" ]]; then
       error "File not found: ${target_path}"
@@ -950,6 +1023,7 @@ main() {
     case "${package_type}" in
     fs) test_fs_package "${target_path}" ;;
     cli) test_cli_package "${target_path}" ;;
+    ai-tools) test_ai_tools_package "${target_path}" ;;
     gui)
       warn "GUI package testing should use scripts/verify-electron-linux.sh"
       error "Cannot test GUI package with this script"
