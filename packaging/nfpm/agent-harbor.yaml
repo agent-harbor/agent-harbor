@@ -46,9 +46,16 @@ priority: 'optional'
 
 # Runtime dependencies
 # M20: agent-harbor-ai-tools provides AI coding assistants
+# M21: tmux is required for session management
 depends:
   - fuse3
   - agent-harbor-ai-tools
+  - tmux
+
+# Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
+# zellij is an alternative terminal multiplexer to tmux
+recommends:
+  - zellij
 
 # Package contents
 contents:
@@ -67,6 +74,12 @@ contents:
     dst: /usr/bin/agentfs-fuse
     file_info:
       mode: 0755
+
+  # systemd service unit for ah-fs-snapshots-daemon (M21)
+  - src: ${SYSTEMD_DIR}/ah-fs-snapshots-daemon.service
+    dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.service
+    file_info:
+      mode: 0644
 
   # Note: No bundled libraries needed - musl static binaries are self-contained
   # Note: AI tools are installed via agent-harbor-ai-tools dependency
@@ -88,9 +101,12 @@ deb:
 # Package naming follows Arch conventions: lowercase, hyphens
 # https://nfpm.goreleaser.com/configuration/#archlinux
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
+# Note: Arch doesn't auto-install recommends, so zellij goes in optdepends
 archlinux:
   # Arch uses 'pkgrel' instead of 'release', auto-mapped by nfpm
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+  optdepends:
+    - 'zellij: alternative terminal multiplexer to tmux'
 
 # Alpine Linux APK-specific settings
 # https://nfpm.goreleaser.com/configuration/#apk
