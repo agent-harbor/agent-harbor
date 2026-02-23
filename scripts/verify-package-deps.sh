@@ -210,11 +210,15 @@ extract_rpm() {
   local pkg="$1"
   local dest="$2"
 
+  # Make package path absolute before cd'ing to dest
+  local abs_pkg
+  abs_pkg="$(cd "$(dirname "$pkg")" && pwd)/$(basename "$pkg")"
+
   if command -v rpm2cpio >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1; then
-    (cd "$dest" && rpm2cpio "$pkg" | cpio -idmv 2>/dev/null)
+    (cd "$dest" && rpm2cpio "$abs_pkg" | cpio -idmv 2>/dev/null)
   elif command -v bsdtar >/dev/null 2>&1; then
     # bsdtar can read RPM files directly
-    bsdtar -xf "$pkg" -C "$dest"
+    bsdtar -xf "$abs_pkg" -C "$dest"
   else
     error "Neither rpm2cpio+cpio nor bsdtar is available for .rpm extraction"
     return 1
