@@ -852,19 +852,44 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>> {
+        // IMPORTANT: Check in-memory cache first to avoid race condition with create_session().
+        //
+        // Race condition: create_session() caches the session BEFORE inserting to DB.
+        // If the executor's poll loop calls list_sessions() between these two operations,
+        // reading only from DB would miss newly created sessions that are already in cache.
+        //
+        // Solution: Merge sessions from both cache and DB, preferring cache for sessions
+        // that exist in both (since cache has the most up-to-date data).
+        let cache = self.sessions.read().await;
+
+        let mut sessions_map: std::collections::HashMap<String, Session> =
+            std::collections::HashMap::new();
+
+        // Add all cached sessions first (they have the most current data)
+        for (id, internal) in cache.iter() {
+            sessions_map.insert(id.clone(), internal.session.clone());
+        }
+
+        // Only fall back to DB for sessions not in cache
         let tenant = ah_local_db::TenantContext::default();
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-        let tenant = ah_local_db::TenantContext::default();
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
         let session_records = session_store.list().await?;
-        let mut sessions = Vec::new();
 
         for record in session_records {
-            let task_record = task_store.get_by_session(&record.id).await?;
-            let internal_session = Self::record_to_internal_session(record, task_record);
-            sessions.push(internal_session.session);
+            if !sessions_map.contains_key(&record.id) {
+                // Session not in cache - reconstruct from DB
+                let task_record = task_store.get_by_session(&record.id).await?;
+                let internal_session = Self::record_to_internal_session(record, task_record);
+                sessions_map.insert(
+                    internal_session.session.id.clone(),
+                    internal_session.session,
+                );
+            }
         }
+
+        let mut sessions: Vec<Session> = sessions_map.into_values().collect();
 
         // Apply filters (simplified implementation)
         if let Some(status_filter) = &filters.status {
