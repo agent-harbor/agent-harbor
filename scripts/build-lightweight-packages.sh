@@ -205,6 +205,7 @@ build_package() {
   local BINDIR="${staging_dir}/bin"
   local LIBDIR="${staging_dir}/lib"
   local SCRIPTS_DIR="${PROJECT_ROOT}/packaging/nfpm/scripts"
+  local SYSTEMD_DIR="${PROJECT_ROOT}/packaging/systemd"
 
   # nfpm only expands env vars at top level, not in contents[].src paths.
   # Use sed to expand the specific variables we use in the config.
@@ -215,6 +216,7 @@ build_package() {
     -e "s|\${BINDIR}|${BINDIR}|g" \
     -e "s|\${LIBDIR}|${LIBDIR}|g" \
     -e "s|\${SCRIPTS_DIR}|${SCRIPTS_DIR}|g" \
+    -e "s|\${SYSTEMD_DIR}|${SYSTEMD_DIR}|g" \
     "${config_file}" >"${expanded_config}"
 
   # Build the package
