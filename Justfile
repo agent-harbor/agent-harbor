@@ -4074,6 +4074,24 @@ build-electron-windows-msi: electron-build-webui build-cli-windows-x64
     cd electron-app && yarn electron-builder --win msi --x64
     @echo "MSI installer built in electron-app/release/"
 
+# Build portable sandbox-tools for macOS Electron bundle.
+# Produces self-contained sandbox-tools binaries with no /nix/store references,
+# suitable for embedding in the .app bundle at Contents/Resources/sandbox-tools/.
+# Output: nix-out/sandbox-tools/{bin,lib}/
+build-sandbox-tools-darwin:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-sandbox-tools-darwin requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building portable sandbox-tools for macOS..."
+    @mkdir -p nix-out/sandbox-tools
+    @SANDBOX_TOOLS_PATH=$$(nix build .#sandbox-tools-portable --print-out-paths --no-link) && \
+        echo "Copying sandbox-tools from $$SANDBOX_TOOLS_PATH..." && \
+        rm -rf nix-out/sandbox-tools/* && \
+        cp -r "$$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \
+        cp -r "$$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/ 2>/dev/null || mkdir -p nix-out/sandbox-tools/lib
+    @echo "Portable sandbox-tools ready in nix-out/sandbox-tools/"
+
 # ============================================================================
 # Electron macOS Desktop Application
 # ============================================================================
@@ -4083,16 +4101,18 @@ build-electron-windows-msi: electron-build-webui build-cli-windows-x64
 # The Electron app bundles:
 #   - The ah CLI binary (for spawning `ah webui` subprocess)
 #   - AI coding agent binaries (codex, codex-acp, claude-code-acp)
+#   - Portable sandbox-tools (non-SIP GNU binaries for interpose shims)
 #   - The AgentFSKitExtension.appex (FSKit extension for AgentFS)
 #
 # Prerequisites:
-#   - Build CLI binaries: just build-cli-darwin-universal
-#   - Build AI agents:    just build-ai-agents-darwin
-#   - Build FSKit extension: just build-agentfs-extension-release
+#   - Build CLI binaries:      just build-cli-darwin-universal
+#   - Build AI agents:         just build-ai-agents-darwin
+#   - Build sandbox tools:     just build-sandbox-tools-darwin
+#   - Build FSKit extension:   just build-agentfs-extension-release
 
 # Build Electron app for macOS (universal binary - DMG and PKG)
 # This is the full build including all prerequisites
-build-electron-macos: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin
+build-electron-macos: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos requires macOS"; \
         exit 1; \
@@ -4104,7 +4124,7 @@ build-electron-macos: electron-build-webui build-cli-darwin-universal build-ai-a
     @echo "macOS packages built in electron-app/release/"
 
 # Build Electron DMG only for macOS
-build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin
+build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-dmg requires macOS"; \
         exit 1; \
@@ -4116,7 +4136,7 @@ build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal build-
     @echo "DMG built in electron-app/release/"
 
 # Build Electron PKG only for macOS
-build-electron-macos-pkg: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin
+build-electron-macos-pkg: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-pkg requires macOS"; \
         exit 1; \
@@ -4140,6 +4160,8 @@ build-electron-macos-skip-cli: electron-build-webui
     @echo "Checking for AI agent binaries (at least one arch required)..."
     @(test -f target/aarch64-apple-darwin/release/codex || test -f target/x86_64-apple-darwin/release/codex) || \
         (echo "Missing: AI agent binaries - run 'just build-ai-agents-darwin'" && exit 1)
+    @echo "Checking for sandbox-tools..."
+    @test -d nix-out/sandbox-tools/bin || (echo "Missing: nix-out/sandbox-tools/bin - run 'just build-sandbox-tools-darwin'" && exit 1)
     @echo "Checking for FSKit extension..."
     @test -d adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex || (echo "Missing: AgentFSKitExtension.appex - run 'just build-agentfs-extension-release'" && exit 1)
     @echo "Building Electron app for macOS (universal)..."

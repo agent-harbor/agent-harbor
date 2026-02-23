@@ -75,6 +75,18 @@ mac:
       to: cli/claude-code-acp-x64
       filter:
         - '**/*'
+    # Sandbox tools: non-SIP GNU binaries for DYLD_INSERT_LIBRARIES interpose shims.
+    # These are portable copies (no /nix/store references) of coreutils, bash, grep, etc.
+    # Built by: just build-sandbox-tools-darwin
+    # See: specs/Public/Packaging.md §Sandbox Tools Rationale
+    - from: ../nix-out/sandbox-tools/bin
+      to: sandbox-tools/bin
+      filter:
+        - '**/*'
+    - from: ../nix-out/sandbox-tools/lib
+      to: sandbox-tools/lib
+      filter:
+        - '**/*'
   # Bundle FSKit extension for macOS 15.4+ AgentFS support
   # Built by: just build-fskit-extension
   # Goes into Contents/Extensions/ per Apple requirements
