@@ -517,7 +517,7 @@ pub fn render_draft_card_with_visibility(
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
 
     let border_color = if is_selected {
-        theme.primary
+        theme.border_focused
     } else {
         theme.dim_border
     };
