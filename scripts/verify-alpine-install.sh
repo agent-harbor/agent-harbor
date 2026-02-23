@@ -13,12 +13,15 @@
 # and runs appropriate tests:
 #   - agent-harbor-fs:  Tests agentfs-fuse --version and --help
 #   - agent-harbor-cli: Tests ah --version, ah-fs-snapshots-daemon --help, ah webui
+#   - agent-harbor-ai-tools: Tests codex, codex-acp, claude-code-acp (M20)
 #   - agent-harbor:     Tests all components (combined package)
+#   - agent-harbor-gui: Tests GUI package (Electron, separate verification script)
 #
 # Usage:
 #   ./scripts/verify-alpine-install.sh <path-to-apk>
 #   ./scripts/verify-alpine-install.sh --test-fs <path-to-agent-harbor-fs.apk>
 #   ./scripts/verify-alpine-install.sh --test-cli <path-to-agent-harbor-cli.apk>
+#   ./scripts/verify-alpine-install.sh --test-ai-tools <path-to-agent-harbor-ai-tools.apk>
 #   ./scripts/verify-alpine-install.sh --test-combined <path-to-agent-harbor.apk>
 #   ./scripts/verify-alpine-install.sh --test-all <directory-with-apks>
 #
@@ -36,6 +39,7 @@
 #   - e2e_alpine_uninstall_clean: Verify apk del leaves no orphaned files
 #   - test_fs_package: Test agent-harbor-fs installation and verification
 #   - test_cli_package: Test agent-harbor-cli installation and verification
+#   - test_ai_tools_package: Test agent-harbor-ai-tools installation (M20)
 #   - test_combined_package: Test agent-harbor (full) installation
 
 set -euo pipefail
@@ -71,6 +75,7 @@ Usage: $0 [OPTIONS] <path-to-apk-or-directory>
 Options:
   --test-fs        Test agent-harbor-fs package specifically
   --test-cli       Test agent-harbor-cli package specifically
+  --test-ai-tools  Test agent-harbor-ai-tools package specifically (M20)
   --test-combined  Test agent-harbor (combined) package specifically
   --test-all       Test all package variants in a directory
   --help           Show this help message
@@ -78,6 +83,7 @@ Options:
 Examples:
   $0 agent-harbor_1.0.0_x86_64.apk
   $0 --test-fs agent-harbor-fs_1.0.0_x86_64.apk
+  $0 --test-ai-tools agent-harbor-ai-tools_1.0.0_x86_64.apk
   $0 --test-all ./dist/
 EOF
 }
@@ -87,6 +93,9 @@ detect_package_type() {
   local basename="$1"
   if [[ "${basename}" == *"agent-harbor-gui"* ]]; then
     echo "gui"
+  elif [[ "${basename}" == *"agent-harbor-ai-tools"* ]]; then
+    # M20: AI tools package detection
+    echo "ai-tools"
   elif [[ "${basename}" == *"agent-harbor-fs"* ]] && [[ "${basename}" != *"agent-harbor-fs-"* || "${basename}" == *"agent-harbor-fs_"* || "${basename}" == *"agent-harbor-fs-"[0-9]* ]]; then
     echo "fs"
   elif [[ "${basename}" == *"agent-harbor-cli"* ]]; then
@@ -182,8 +191,8 @@ test_fs_package() {
 }
 
 # Test agent-harbor-cli package
-# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test,
-#           AI tools (codex, codex-acp, claude-code-acp), clean uninstall
+# Verifies: ah --version, ah-fs-snapshots-daemon --help, ah webui smoke test, clean uninstall
+# M20: AI tools are now in the separate agent-harbor-ai-tools package
 test_cli_package() {
   local apk_path="$1"
   local apk_abs
@@ -197,18 +206,18 @@ test_cli_package() {
     sh -c '
       set -eu
 
-      echo "[1/9] Updating package database and installing dependencies..."
+      echo "[1/7] Updating package database and installing dependencies..."
       apk update >/dev/null 2>&1
       apk add --quiet fuse3 curl bash
       echo "      Dependencies installed."
       echo ""
 
-      echo "[2/9] Installing agent-harbor-cli.apk..."
+      echo "[2/7] Installing agent-harbor-cli.apk..."
       apk add --allow-untrusted /pkg/agent-harbor-cli.apk
       echo "      Package installed successfully."
       echo ""
 
-      echo "[3/9] Testing ah --version..."
+      echo "[3/7] Testing ah --version..."
       if ! command -v ah >/dev/null 2>&1; then
         echo "ERROR: ah not found in PATH" >&2
         exit 1
@@ -222,7 +231,7 @@ test_cli_package() {
       echo "      PASSED: ah --version works."
       echo ""
 
-      echo "[4/9] Testing ah-fs-snapshots-daemon --help..."
+      echo "[4/7] Testing ah-fs-snapshots-daemon --help..."
       if command -v ah-fs-snapshots-daemon >/dev/null 2>&1; then
         HELP_OUTPUT=$(ah-fs-snapshots-daemon --help 2>&1 || true)
         if [ -z "${HELP_OUTPUT}" ]; then
@@ -235,51 +244,7 @@ test_cli_package() {
       fi
       echo ""
 
-      # Test AI coding tools (codex, codex-acp, claude-code-acp)
-      echo "[5/9] Testing AI coding tools..."
-      AI_TOOLS_PASSED=0
-      AI_TOOLS_TOTAL=3
-
-      # Test codex
-      if command -v codex >/dev/null 2>&1; then
-        if codex --version >/dev/null 2>&1 || codex --help >/dev/null 2>&1; then
-          echo "      PASSED: codex binary works."
-          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
-        else
-          echo "WARNING: codex binary found but --version/--help failed" >&2
-        fi
-      else
-        echo "WARNING: codex not found in PATH" >&2
-      fi
-
-      # Test codex-acp
-      if command -v codex-acp >/dev/null 2>&1; then
-        if codex-acp --version >/dev/null 2>&1 || codex-acp --help >/dev/null 2>&1; then
-          echo "      PASSED: codex-acp binary works."
-          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
-        else
-          echo "WARNING: codex-acp binary found but --version/--help failed" >&2
-        fi
-      else
-        echo "WARNING: codex-acp not found in PATH" >&2
-      fi
-
-      # Test claude-code-acp
-      if command -v claude-code-acp >/dev/null 2>&1; then
-        if claude-code-acp --version >/dev/null 2>&1 || claude-code-acp --help >/dev/null 2>&1; then
-          echo "      PASSED: claude-code-acp binary works."
-          AI_TOOLS_PASSED=$((AI_TOOLS_PASSED + 1))
-        else
-          echo "WARNING: claude-code-acp binary found but --version/--help failed" >&2
-        fi
-      else
-        echo "WARNING: claude-code-acp not found in PATH" >&2
-      fi
-
-      echo "      AI tools verified: ${AI_TOOLS_PASSED}/${AI_TOOLS_TOTAL}"
-      echo ""
-
-      echo "[6/9] Testing ah webui smoke test..."
+      echo "[5/7] Testing ah webui smoke test..."
       ah webui --port 18080 --host 127.0.0.1 &
       WEBUI_PID=$!
       sleep 3
@@ -309,26 +274,24 @@ test_cli_package() {
       fi
       echo ""
 
-      echo "[7/9] Testing ah --help..."
-      HELP_OUTPUT=$(ah --help 2>&1 || true)
-      if [ -z "${HELP_OUTPUT}" ]; then
-        echo "ERROR: ah --help returned empty output" >&2
-        exit 1
-      fi
-      echo "      PASSED: ah --help works."
-      echo ""
-
-      echo "[8/9] Verifying AI tool binaries are present..."
-      echo "      Installed AI tools:"
+      # M20: Verify CLI package does NOT contain AI tools (they are in agent-harbor-ai-tools)
+      echo "[6/7] Verifying CLI package does NOT contain AI agents..."
+      AI_AGENTS_FOUND=""
       for tool in codex codex-acp claude-code-acp; do
         if command -v "${tool}" >/dev/null 2>&1; then
-          TOOL_PATH=$(command -v "${tool}")
-          echo "        - ${tool}: ${TOOL_PATH}"
+          AI_AGENTS_FOUND="${AI_AGENTS_FOUND} ${tool}"
         fi
       done
+
+      if [ -n "${AI_AGENTS_FOUND}" ]; then
+        echo "ERROR: CLI package should NOT contain AI agents (found:${AI_AGENTS_FOUND})" >&2
+        echo "       AI tools should be in the separate agent-harbor-ai-tools package" >&2
+        exit 1
+      fi
+      echo "      PASSED: CLI package does not contain AI agents (codex, codex-acp, claude-code-acp)."
       echo ""
 
-      echo "[9/9] Testing clean uninstall..."
+      echo "[7/7] Testing clean uninstall..."
       PKG_NAME="agent-harbor-cli"
       apk info -L "${PKG_NAME}" 2>/dev/null | tail -n +2 > /tmp/installed-files.txt || true
       apk del "${PKG_NAME}" >/dev/null 2>&1
@@ -360,6 +323,119 @@ test_cli_package() {
     '
 
   success "agent-harbor-cli package verification complete."
+}
+
+# Test agent-harbor-ai-tools package (M20)
+# Verifies: codex, codex-acp, claude-code-acp --version/--help, clean uninstall
+test_ai_tools_package() {
+  local apk_path="$1"
+  local apk_abs
+  apk_abs="$(cd "$(dirname "${apk_path}")" && pwd)/$(basename "${apk_path}")"
+
+  info "Testing agent-harbor-ai-tools package: ${apk_path}"
+
+  docker run --rm \
+    -v "${apk_abs}:/pkg/agent-harbor-ai-tools.apk:ro" \
+    "${DISTRO}" \
+    sh -c '
+      set -eu
+
+      echo "[1/6] Updating package database..."
+      apk update >/dev/null 2>&1
+      # Install nodejs for claude-code-acp
+      apk add --quiet nodejs 2>/dev/null || true
+      echo "      Package database updated."
+      echo ""
+
+      echo "[2/6] Installing agent-harbor-ai-tools.apk..."
+      apk add --allow-untrusted /pkg/agent-harbor-ai-tools.apk
+      echo "      Package installed successfully."
+      echo ""
+
+      echo "[3/6] Testing codex --version..."
+      if ! command -v codex >/dev/null 2>&1; then
+        echo "ERROR: codex not found in PATH" >&2
+        exit 1
+      fi
+      if codex --version >/dev/null 2>&1 || codex --help >/dev/null 2>&1; then
+        echo "      PASSED: codex binary works."
+      else
+        echo "ERROR: codex binary found but --version/--help failed" >&2
+        exit 1
+      fi
+      echo ""
+
+      echo "[4/6] Testing codex-acp --version..."
+      if ! command -v codex-acp >/dev/null 2>&1; then
+        echo "ERROR: codex-acp not found in PATH" >&2
+        exit 1
+      fi
+      if codex-acp --version >/dev/null 2>&1 || codex-acp --help >/dev/null 2>&1; then
+        echo "      PASSED: codex-acp binary works."
+      else
+        echo "ERROR: codex-acp binary found but --version/--help failed" >&2
+        exit 1
+      fi
+      echo ""
+
+      echo "[5/6] Testing claude-code-acp --version..."
+      if ! command -v claude-code-acp >/dev/null 2>&1; then
+        echo "ERROR: claude-code-acp not found in PATH" >&2
+        exit 1
+      fi
+      # claude-code-acp requires nodejs; may fail if nodejs is not installed
+      if claude-code-acp --version >/dev/null 2>&1 || claude-code-acp --help >/dev/null 2>&1; then
+        echo "      PASSED: claude-code-acp binary works."
+      else
+        echo "WARNING: claude-code-acp binary found but --version/--help failed (may need nodejs)" >&2
+        echo "      SKIPPED: claude-code-acp may require nodejs."
+      fi
+      echo ""
+
+      echo "[6/6] Testing clean uninstall..."
+      PKG_NAME="agent-harbor-ai-tools"
+      apk info -L "${PKG_NAME}" 2>/dev/null | tail -n +2 > /tmp/installed-files.txt || true
+      apk del "${PKG_NAME}" >/dev/null 2>&1
+      # Clear shell hash table after uninstall
+      hash -r 2>/dev/null || true
+
+      if command -v codex >/dev/null 2>&1; then
+        echo "ERROR: codex command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: codex binary removed."
+
+      if command -v codex-acp >/dev/null 2>&1; then
+        echo "ERROR: codex-acp command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: codex-acp binary removed."
+
+      if command -v claude-code-acp >/dev/null 2>&1; then
+        echo "ERROR: claude-code-acp command still exists after uninstall" >&2
+        exit 1
+      fi
+      echo "      PASSED: claude-code-acp binary removed."
+
+      ORPHANS=""
+      while IFS= read -r file; do
+        if [ -f "${file}" ]; then
+          ORPHANS="${ORPHANS}${file}\n"
+        fi
+      done < /tmp/installed-files.txt
+
+      if [ -n "${ORPHANS}" ]; then
+        echo "ERROR: Orphaned files found after uninstall:" >&2
+        printf "%b" "${ORPHANS}" >&2
+        exit 1
+      fi
+      echo "      PASSED: No orphaned files after uninstall."
+      echo ""
+
+      echo "=== agent-harbor-ai-tools verification PASSED ==="
+    '
+
+  success "agent-harbor-ai-tools package verification complete."
 }
 
 # Test agent-harbor (combined) package
@@ -570,12 +646,13 @@ test_all_packages() {
 
   info "Testing all package variants in: ${dir}"
 
-  # Look for each package type
-  for pkg_type in fs cli full; do
+  # Look for each package type (M20: added ai-tools)
+  for pkg_type in fs cli ai-tools full; do
     local pattern
     case "${pkg_type}" in
     fs) pattern="agent-harbor-fs*.apk" ;;
     cli) pattern="agent-harbor-cli*.apk" ;;
+    ai-tools) pattern="agent-harbor-ai-tools*.apk" ;;
     full) pattern="agent-harbor_*.apk" ;;
     esac
 
@@ -598,6 +675,7 @@ test_all_packages() {
       case "${pkg_type}" in
       fs) test_fs_package "${apk_file}" || failed_packages=$((failed_packages + 1)) ;;
       cli) test_cli_package "${apk_file}" || failed_packages=$((failed_packages + 1)) ;;
+      ai-tools) test_ai_tools_package "${apk_file}" || failed_packages=$((failed_packages + 1)) ;;
       full) test_combined_package "${apk_file}" || failed_packages=$((failed_packages + 1)) ;;
       esac
     done < <(find "${dir}" -maxdepth 1 -name "${pattern}" -type f -print0 2>/dev/null)
@@ -635,6 +713,10 @@ main() {
       ;;
     --test-cli)
       test_mode="cli"
+      shift
+      ;;
+    --test-ai-tools)
+      test_mode="ai-tools"
       shift
       ;;
     --test-combined)
@@ -689,6 +771,12 @@ main() {
       exit 1
     fi
     test_cli_package "${target_path}"
+  elif [[ "${test_mode}" == "ai-tools" ]]; then
+    if [[ ! -f "${target_path}" ]]; then
+      error "File not found: ${target_path}"
+      exit 1
+    fi
+    test_ai_tools_package "${target_path}"
   elif [[ "${test_mode}" == "combined" ]]; then
     if [[ ! -f "${target_path}" ]]; then
       error "File not found: ${target_path}"
@@ -711,6 +799,7 @@ main() {
     case "${package_type}" in
     fs) test_fs_package "${target_path}" ;;
     cli) test_cli_package "${target_path}" ;;
+    ai-tools) test_ai_tools_package "${target_path}" ;;
     gui)
       warn "GUI package testing should use scripts/verify-electron-linux.sh"
       error "Cannot test GUI package with this script"

@@ -107,6 +107,7 @@ jobs:
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
       # These are smaller (~15-20MB) and use system dynamic linker.
       # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # M20: agent-harbor-ai-tools is built separately for modular AI tool installation
       # =======================================================================
       - name: Build lightweight agent-harbor-fs .deb package
         run: nix develop -c just bundle-deb-fs
@@ -120,6 +121,13 @@ jobs:
       - name: Build lightweight agent-harbor-cli .rpm package
         run: nix develop -c just bundle-rpm-cli
 
+      # M20: Build AI tools package before agent-harbor (which depends on it)
+      - name: Build lightweight agent-harbor-ai-tools .deb package
+        run: nix develop -c just bundle-ai-tools-deb
+
+      - name: Build lightweight agent-harbor-ai-tools .rpm package
+        run: nix develop -c just bundle-ai-tools-rpm
+
       - name: Build lightweight agent-harbor .deb package
         run: nix develop -c just bundle-deb
 
@@ -132,6 +140,10 @@ jobs:
       - name: Build lightweight agent-harbor-cli .apk package
         run: nix develop -c just bundle-apk-cli
 
+      # M20: Build AI tools Alpine package
+      - name: Build lightweight agent-harbor-ai-tools .apk package
+        run: nix develop -c just bundle-ai-tools-apk
+
       - name: Build lightweight agent-harbor .apk package
         run: nix develop -c just bundle-apk
 
@@ -140,6 +152,10 @@ jobs:
 
       - name: Build lightweight agent-harbor-cli Arch package
         run: nix develop -c just bundle-archlinux-cli
+
+      # M20: Build AI tools Arch package
+      - name: Build lightweight agent-harbor-ai-tools Arch package
+        run: nix develop -c just bundle-ai-tools-arch
 
       - name: Build lightweight agent-harbor Arch package
         run: nix develop -c just bundle-archlinux

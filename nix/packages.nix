@@ -108,85 +108,88 @@
       # Contents/Resources/sandbox-tools/.
       #
       # See: specs/Public/Packaging.md §Binary Portability Requirements
-      sandbox-tools-portable = pkgs.runCommand "sandbox-tools-portable" {
-        nativeBuildInputs = [ pkgs.darwin.cctools ]; # provides install_name_tool
-      } ''
-        mkdir -p $out/bin $out/lib
+      sandbox-tools-portable =
+        pkgs.runCommand "sandbox-tools-portable"
+          {
+            nativeBuildInputs = [ pkgs.darwin.cctools ]; # provides install_name_tool
+          }
+          ''
+            mkdir -p $out/bin $out/lib
 
-        # Copy all binaries from sandbox-tools, resolving symlinks
-        for bin in ${sandbox-tools}/bin/*; do
-          real=$(readlink -f "$bin")
-          cp "$real" "$out/bin/$(basename "$bin")"
-          chmod +w "$out/bin/$(basename "$bin")"
-        done
+            # Copy all binaries from sandbox-tools, resolving symlinks
+            for bin in ${sandbox-tools}/bin/*; do
+              real=$(readlink -f "$bin")
+              cp "$real" "$out/bin/$(basename "$bin")"
+              chmod +w "$out/bin/$(basename "$bin")"
+            done
 
-        # For each binary, find and bundle its non-system dylibs, then rewrite paths
-        for bin in $out/bin/*; do
-          if ! file "$bin" | grep -q "Mach-O"; then
-            continue
-          fi
-
-          # Find all non-system dylib dependencies
-          otool -L "$bin" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r dylib; do
-            # Skip system libraries (they exist on all macOS machines)
-            case "$dylib" in
-              /usr/lib/*|/System/*|@rpath/*|@executable_path/*|@loader_path/*)
+            # For each binary, find and bundle its non-system dylibs, then rewrite paths
+            for bin in $out/bin/*; do
+              if ! file "$bin" | grep -q "Mach-O"; then
                 continue
-                ;;
-            esac
-
-            # Copy the dylib if we haven't already
-            dylib_name=$(basename "$dylib")
-            if [ ! -f "$out/lib/$dylib_name" ]; then
-              if [ -f "$dylib" ]; then
-                cp "$dylib" "$out/lib/$dylib_name"
-                chmod +w "$out/lib/$dylib_name"
-
-                # Recursively handle dylib's own dependencies
-                otool -L "$out/lib/$dylib_name" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r subdylib; do
-                  case "$subdylib" in
-                    /usr/lib/*|/System/*|@rpath/*|@executable_path/*|@loader_path/*)
-                      continue
-                      ;;
-                  esac
-                  sub_name=$(basename "$subdylib")
-                  if [ ! -f "$out/lib/$sub_name" ] && [ -f "$subdylib" ]; then
-                    cp "$subdylib" "$out/lib/$sub_name"
-                    chmod +w "$out/lib/$sub_name"
-                  fi
-                  # Rewrite the sub-dependency in the dylib
-                  install_name_tool -change "$subdylib" "@loader_path/../lib/$sub_name" "$out/lib/$dylib_name" 2>/dev/null || true
-                done
               fi
-            fi
 
-            # Rewrite the dylib reference in the binary
-            install_name_tool -change "$dylib" "@executable_path/../lib/$dylib_name" "$bin" 2>/dev/null || true
-          done
-        done
+              # Find all non-system dylib dependencies
+              otool -L "$bin" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r dylib; do
+                # Skip system libraries (they exist on all macOS machines)
+                case "$dylib" in
+                  /usr/lib/*|/System/*|@rpath/*|@executable_path/*|@loader_path/*)
+                    continue
+                    ;;
+                esac
 
-        # Verify no /nix/store references remain in the binaries
-        echo "Verifying portability..."
-        for bin in $out/bin/*; do
-          if file "$bin" | grep -q "Mach-O"; then
-            if otool -L "$bin" 2>/dev/null | grep -q "/nix/store"; then
-              echo "ERROR: $bin still references /nix/store:"
-              otool -L "$bin" | grep "/nix/store"
-              exit 1
-            fi
-          fi
-        done
-        for lib in $out/lib/*; do
-          if file "$lib" | grep -q "Mach-O"; then
-            if otool -L "$lib" 2>/dev/null | grep -q "/nix/store"; then
-              echo "ERROR: $lib still references /nix/store:"
-              otool -L "$lib" | grep "/nix/store"
-              exit 1
-            fi
-          fi
-        done
-        echo "All sandbox-tools binaries are portable (no /nix/store references)"
-      '';
+                # Copy the dylib if we haven't already
+                dylib_name=$(basename "$dylib")
+                if [ ! -f "$out/lib/$dylib_name" ]; then
+                  if [ -f "$dylib" ]; then
+                    cp "$dylib" "$out/lib/$dylib_name"
+                    chmod +w "$out/lib/$dylib_name"
+
+                    # Recursively handle dylib's own dependencies
+                    otool -L "$out/lib/$dylib_name" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r subdylib; do
+                      case "$subdylib" in
+                        /usr/lib/*|/System/*|@rpath/*|@executable_path/*|@loader_path/*)
+                          continue
+                          ;;
+                      esac
+                      sub_name=$(basename "$subdylib")
+                      if [ ! -f "$out/lib/$sub_name" ] && [ -f "$subdylib" ]; then
+                        cp "$subdylib" "$out/lib/$sub_name"
+                        chmod +w "$out/lib/$sub_name"
+                      fi
+                      # Rewrite the sub-dependency in the dylib
+                      install_name_tool -change "$subdylib" "@loader_path/../lib/$sub_name" "$out/lib/$dylib_name" 2>/dev/null || true
+                    done
+                  fi
+                fi
+
+                # Rewrite the dylib reference in the binary
+                install_name_tool -change "$dylib" "@executable_path/../lib/$dylib_name" "$bin" 2>/dev/null || true
+              done
+            done
+
+            # Verify no /nix/store references remain in the binaries
+            echo "Verifying portability..."
+            for bin in $out/bin/*; do
+              if file "$bin" | grep -q "Mach-O"; then
+                if otool -L "$bin" 2>/dev/null | grep -q "/nix/store"; then
+                  echo "ERROR: $bin still references /nix/store:"
+                  otool -L "$bin" | grep "/nix/store"
+                  exit 1
+                fi
+              fi
+            done
+            for lib in $out/lib/*; do
+              if file "$lib" | grep -q "Mach-O"; then
+                if otool -L "$lib" 2>/dev/null | grep -q "/nix/store"; then
+                  echo "ERROR: $lib still references /nix/store:"
+                  otool -L "$lib" | grep "/nix/store"
+                  exit 1
+                fi
+              fi
+            done
+            echo "All sandbox-tools binaries are portable (no /nix/store references)"
+          '';
 
       # Build the ah binary from the workspace (unwrapped version for portable builds)
       # This version does not include the wrapper script, making it suitable for
@@ -360,8 +363,8 @@
       # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
       # Depends on agent-harbor-fs for FUSE mount support.
       #
-      # M16: Now includes AI coding agents (codex, codex-acp, claude-code-acp)
-      # for AI-assisted development workflows.
+      # M20: AI coding agents (codex, codex-acp, claude-code-acp) have been moved to
+      # the separate agent-harbor-ai-tools package for modular installation.
       #
       # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
       # When installing agent-harbor-cli, users also get agent-harbor-fs binaries
@@ -373,7 +376,7 @@
           ah-binary
           ah-fs-snapshot-daemon-binary
           sandbox-tools
-          ai-coding-agents # M16: Include AI coding assistants (codex, codex-acp, claude-code-acp)
+          # M20: AI tools moved to agent-harbor-ai-tools package
         ];
       };
 
@@ -381,8 +384,8 @@
       # This wrapper creates explicit entry points for all important binaries so that
       # the NixOS bundler (toDEB/toRPM) can create proper /usr/bin symlinks.
       #
-      # M16: Now includes AI coding agents (codex, codex-acp, claude-code-acp)
-      # for AI-assisted development workflows.
+      # M20: AI coding agents (codex, codex-acp, claude-code-acp) have been moved to
+      # the separate agent-harbor-ai-tools package for modular installation.
       #
       # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
       agent-harbor-cli =
@@ -396,13 +399,10 @@
               binaries = [
                 "ah"
                 "ah-fs-snapshots-daemon"
-                "codex"
-                "codex-acp"
-                "claude-code-acp"
               ];
             };
             meta = with pkgs.lib; {
-              description = "Agent Harbor command-line interface with AI coding assistants";
+              description = "Agent Harbor command-line interface";
               license = licenses.agpl3Only;
               mainProgram = "ah";
             };
@@ -420,10 +420,42 @@
             # ah-fs-snapshots-daemon - snapshot management daemon
             ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
 
-            # AI coding agents (M16)
-            ln -s ${agent-harbor-cli-internal}/bin/codex $out/bin/codex
-            ln -s ${agent-harbor-cli-internal}/bin/codex-acp $out/bin/codex-acp
-            ln -s ${agent-harbor-cli-internal}/bin/claude-code-acp $out/bin/claude-code-acp
+            # M20: AI tools moved to agent-harbor-ai-tools package
+          '';
+
+      # ==========================================================================
+      # M20: Separate AI Coding Agents Package
+      # ==========================================================================
+      # agent-harbor-ai-tools: Standalone package containing AI coding assistants.
+      # This package extracts codex, codex-acp, and claude-code-acp into a separate
+      # installable unit, allowing users to install AI tools independently.
+      #
+      # Note: This uses the portable AI tools for lightweight packaging.
+      # For Nix-native installations, use the ai-coding-agents package directly.
+      # ==========================================================================
+      agent-harbor-ai-tools =
+        pkgs.runCommand "agent-harbor-ai-tools"
+          {
+            passthru = {
+              # Export the binaries for bundler detection
+              binaries = [
+                "codex"
+                "codex-acp"
+                "claude-code-acp"
+              ];
+            };
+            meta = with pkgs.lib; {
+              description = "AI coding agents for Agent Harbor (codex, codex-acp, claude-code-acp)";
+              license = licenses.mit;
+            };
+          }
+          ''
+            mkdir -p $out/bin $out/lib
+
+            # AI coding agents (M20)
+            ln -s ${ai-coding-agents}/bin/codex $out/bin/codex
+            ln -s ${ai-coding-agents}/bin/codex-acp $out/bin/codex-acp
+            ln -s ${ai-coding-agents}/bin/claude-code-acp $out/bin/claude-code-acp
           '';
 
       # agent-harbor: Meta package that combines all Agent Harbor components.
@@ -431,13 +463,16 @@
       # - agentfs-fuse (from agent-harbor-fs)
       # - ah and ah-fs-snapshots-daemon (from agent-harbor-cli)
       # - sandbox-tools (bundled toolchain for sandbox environments)
+      # - AI coding agents (from agent-harbor-ai-tools) - M20
       #
-      # For modular installations, use agent-harbor-fs or agent-harbor-cli directly.
+      # For modular installations, use agent-harbor-fs, agent-harbor-cli,
+      # or agent-harbor-ai-tools directly.
       agent-harbor = pkgs.symlinkJoin {
         name = "agent-harbor";
         paths = [
           agent-harbor-fs
           agent-harbor-cli
+          agent-harbor-ai-tools # M20: Include AI tools in full package
         ];
         # Aggregate all runtime dependencies from sub-packages
         passthru = {
@@ -445,6 +480,7 @@
           components = {
             fs = agent-harbor-fs;
             cli = agent-harbor-cli;
+            ai-tools = agent-harbor-ai-tools; # M20
           };
           # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
           runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
@@ -1005,6 +1041,7 @@
       }
       # M13: Linux-only split packages for modular installation
       # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
         agentfs-fuse = agentfs-fuse-binary;
@@ -1013,6 +1050,7 @@
         ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
         agent-harbor-fs = agent-harbor-fs;
         agent-harbor-cli = agent-harbor-cli;
+        agent-harbor-ai-tools = agent-harbor-ai-tools; # M20: Standalone AI tools package
         agent-harbor = agent-harbor;
         docker-image = docker-image;
         # M18: Admin API Docker image for multi-tenant deployments
