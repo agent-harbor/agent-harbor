@@ -42,6 +42,12 @@ priority: 'optional'
 # Runtime dependencies
 depends:
   - agent-harbor-fs
+  - tmux
+
+# Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
+# zellij is an alternative terminal multiplexer to tmux
+recommends:
+  - zellij
 
 # Package contents
 contents:
@@ -55,6 +61,12 @@ contents:
     dst: /usr/bin/ah-fs-snapshots-daemon
     file_info:
       mode: 0755
+
+  # systemd service unit for ah-fs-snapshots-daemon (M21)
+  - src: ${SYSTEMD_DIR}/ah-fs-snapshots-daemon.service
+    dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.service
+    file_info:
+      mode: 0644
 
   # Note: No bundled libraries needed - musl static binaries are self-contained
 
@@ -73,8 +85,11 @@ deb:
 
 # Arch Linux-specific settings
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
+# Note: Arch doesn't auto-install recommends, so zellij goes in optdepends
 archlinux:
   packager: 'Schelling Point Labs <support@schellingpoint.ai>'
+  optdepends:
+    - 'zellij: alternative terminal multiplexer to tmux'
 
 # Alpine Linux APK-specific settings
 # Note: postinstall/preremove scripts are inherited from the global 'scripts:' section
