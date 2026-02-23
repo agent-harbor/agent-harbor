@@ -11,47 +11,47 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-# Serialization
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
-toml = { workspace = true }
 
-# Error handling
-anyhow = { workspace = true }
-thiserror = { workspace = true }
-
-# System interfaces
-dirs = { workspace = true }
-
-# Time handling
-chrono = { workspace = true }
+# Encryption & key management
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 
 # Configuration integration
 ah-config-types = { path = "../ah-config-types" }
 ah-domain-types = { path = "../ah-domain-types" }
+
+# Error handling
+anyhow = { workspace = true }
+argon2 = { version = "0.5", features = ["std", "password-hash"] }
+base64 = "0.22"
+
+# Time handling
+chrono = { workspace = true }
 config-core = { path = "../config-core" }
 
-# Logging
-tracing = { workspace = true }
+# System interfaces
+dirs = { workspace = true }
 
-# File system operations
-tokio = { workspace = true, features = ["fs"] }
+# JSON Schema validation
+jsonschema = "0.17"
+password-hash = "0.5"
+rand = { version = "0.8", features = ["std"] }
 
 # Regular expressions
 regex = "1.10"
 
 # JSON Schema generation
 schemars = "0.8"
+# Serialization
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
 
-# JSON Schema validation
-jsonschema = "0.17"
+# File system operations
+tokio = { workspace = true, features = ["fs"] }
+toml = { workspace = true }
 
-# Encryption & key management
-aes-gcm = { version = "0.10.3", features = ["zeroize"] }
-argon2 = { version = "0.5", features = ["std", "password-hash"] }
-base64 = "0.22"
-password-hash = "0.5"
-rand = { version = "0.8", features = ["std"] }
+# Logging
+tracing = { workspace = true }
 zeroize = { version = "1.6", features = ["zeroize_derive"] }
 
 [dev-dependencies]

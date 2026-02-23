@@ -74,19 +74,19 @@ sqlx = { version = "0.8", default-features = false, features = [
   "tls-rustls",
   "postgres",
 ] }
+
+# Aliases for SSZ crates (matching recorder pattern)
+ssz = { package = "ethereum_ssz", version = "0.8" }
+ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
 tempfile = "3.0"
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { version = "0.7.17", features = ["codec"] }
 tracing = { workspace = true }
 ureq = { version = "2.0", features = ["json"] }
 url = "2.5"
 uuid = { version = "1.0", features = ["v4"] }
 which = "8.0"
-
-# Aliases for SSZ crates (matching recorder pattern)
-ssz = { package = "ethereum_ssz", version = "0.8" }
-ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
-tokio-util = { version = "0.7.17", features = ["codec"] }
 
 [dev-dependencies]
 mockall = "0.12"
