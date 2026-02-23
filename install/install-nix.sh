@@ -22,8 +22,6 @@ source "${SCRIPT_DIR}/lib/common.sh"
 # Configuration
 # ============================================================================
 
-VERSION="${VERSION:-latest}"
-
 # ============================================================================
 # Internal installation function (can be called directly or used standalone)
 # ============================================================================
@@ -38,8 +36,6 @@ run_nix_install_internal() {
   local platform
   platform=$(detect_platform)
   info "Platform: $platform"
-  info "Version: $VERSION"
-
   # Ensure Nix is in PATH first (in case it was installed previously but PATH not set)
   ensure_nix_profile_in_path
 
@@ -53,19 +49,16 @@ run_nix_install_internal() {
     ensure_nix_profile_in_path
   fi
 
-  # Try to get store path
+  # Get embedded store path for current platform
   local store_path=""
-  if ! store_path=$(fetch_store_paths "$VERSION"); then
-    warn "Could not fetch from hosted store-paths.json, trying GitHub API..."
-    if ! store_path=$(fetch_store_paths_from_github "$VERSION"); then
-      error "Could not fetch store path - binary cache unavailable"
-      error ""
-      error "The installer requires pre-built binaries from the Cachix binary cache."
-      error "To build from source instead, clone the repository:"
-      error "  git clone https://github.com/blocksense-network/agent-harbor"
-      error "  cd agent-harbor && nix build .#ah"
-      return 1
-    fi
+  if ! store_path=$(get_store_path); then
+    error "No store path available for this platform"
+    error ""
+    error "The installer requires pre-built binaries from the Cachix binary cache."
+    error "To build from source instead, clone the repository:"
+    error "  git clone https://github.com/blocksense-network/agent-harbor"
+    error "  cd agent-harbor && nix build .#ah"
+    return 1
   fi
 
   # Install from store path

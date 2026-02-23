@@ -114,58 +114,13 @@ jobs:
           nix build -L .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
 
   # ============================================================================
-  # Job 3: Compute branch alias for Cloudflare preview URL
-  # Needed by deploy-install-script and distro tests
-  # ============================================================================
-  compute-branch-alias:
-    runs-on: ubuntu-latest
-    outputs:
-      branch-alias: ${{ steps.branch-alias.outputs.alias }}
-      install-base-url: ${{ steps.branch-alias.outputs.install_base_url }}
-    steps:
-      - name: Compute branch alias for Cloudflare Pages
-        id: branch-alias
-        run: |
-          # Cloudflare Pages transforms branch names for preview URLs:
-          # 1. Lowercase
-          # 2. Replace non-alphanumeric chars with '-'
-          # 3. Trim leading/trailing '-'
-          # 4. Truncate to 28 chars max
-          # See: https://developers.cloudflare.com/pages/platform/preview-exports/
-
-          # Determine branch name based on trigger type
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            BRANCH="${{ github.ref_name }}"
-          else
-            BRANCH="${{ github.head_ref || github.ref_name }}"
-          fi
-
-          ALIAS=$(echo "$BRANCH" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]/-/g; s/^-+//; s/-+$//')
-          ALIAS="${ALIAS:0:28}"
-          ALIAS=$(echo "$ALIAS" | sed -E 's/-+$//')
-          echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
-          echo "Branch: $BRANCH → Alias: $ALIAS"
-
-          # Compute the install base URL
-          # For main branch, use the production URL
-          # For PRs/other branches, use the branch-specific preview URL
-          if [[ "$BRANCH" == "main" ]]; then
-            INSTALL_URL="https://install.agent-harbor.com"
-          else
-            INSTALL_URL="https://${ALIAS}.agent-harbor-install.pages.dev"
-          fi
-          echo "install_base_url=$INSTALL_URL" >> "$GITHUB_OUTPUT"
-          echo "Install Base URL: $INSTALL_URL"
-
-  # ============================================================================
-  # Job 4: Deploy Install Script to Cloudflare Pages
-  # Depends on package builds (for store-paths.json generation) and branch alias
+  # Job 3: Deploy Install Script to Cloudflare Pages
+  # Depends on package builds (for store path evaluation)
   # ============================================================================
   deploy-install-script:
     name: Deploy Install with Nix Script
     needs:
       - build-package
-      - compute-branch-alias
     runs-on: [self-hosted, nixos, x86-64-v3]
     timeout-minutes: 10
     outputs:
@@ -189,18 +144,9 @@ jobs:
           direnv export gha > "$GITHUB_ENV"
 
       - name: Generate install script
-        env:
-          BRANCH_ALIAS: ${{ needs.compute-branch-alias.outputs.branch-alias }}
-          IS_PR: ${{ github.head_ref != '' }}
         run: |
           mkdir -p apps/docs.agent-harbor.com/public
-          if [[ "$IS_PR" == "true" ]]; then
-            just generate-install-script apps/docs.agent-harbor.com/public \
-              --base-url "https://${BRANCH_ALIAS}.agent-harbor-install.pages.dev"
-          else
-            just generate-install-script apps/docs.agent-harbor.com/public
-          fi
-          just generate-store-paths latest apps/docs.agent-harbor.com/public
+          just generate-install-script apps/docs.agent-harbor.com/public
 
       - name: Deploy Install Script to Cloudflare Pages
         id: deploy-site
@@ -211,13 +157,11 @@ jobs:
           command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
 
   # ============================================================================
-  # Job 5: Generate the distro test matrix
-  # Depends on install script deployment (for the URL to test against)
+  # Job 4: Generate the distro test matrix
   # ============================================================================
   generate-test-matrix:
     needs:
       - deploy-install-script
-      - compute-branch-alias
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
@@ -238,13 +182,11 @@ jobs:
           echo "${delimiter}" >> "$GITHUB_OUTPUT"
 
   # ============================================================================
-  # Job 6: Test each distro in parallel using the matrix
-  # Depends on matrix generation and install script deployment
+  # Job 5: Test each distro in parallel using the matrix
   # ============================================================================
   test-distro:
     needs:
       - generate-test-matrix
-      - compute-branch-alias
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -315,7 +257,6 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CACHE_PACKAGES: ${{ github.event.inputs.cache_packages != 'false' }}
-          INSTALL_BASE_URL: ${{ needs.compute-branch-alias.outputs.install-base-url }}
         run: |
           echo "::group::Before test - Docker images"
           docker images | grep ah-test-base || echo "No ah-test-base images found"
@@ -324,7 +265,6 @@ jobs:
           if [ "${CACHE_PACKAGES}" != "false" ]; then
             CACHE_FLAG="--cache-packages"
           fi
-          echo "Testing with INSTALL_BASE_URL: ${INSTALL_BASE_URL}"
           ./tests/nix-install-test/docker-test.sh --ci $CACHE_FLAG ${{ matrix.distro }}
 
       - name: Upload test logs
@@ -336,7 +276,7 @@ jobs:
           retention-days: 7
 
   # ============================================================================
-  # Job 7: Summary
+  # Job 6: Summary
   # ============================================================================
   summary:
     needs:

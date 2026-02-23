@@ -271,7 +271,8 @@ run_ci_test() {
   if ! docker run --rm \
     --name "$container_name" \
     --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
-    --env "INSTALL_BASE_URL=${INSTALL_BASE_URL:-}" \
+    --env "STORE_PATH_x86_64_linux=${STORE_PATH_x86_64_linux:-}" \
+    --env "STORE_PATH_aarch64_darwin=${STORE_PATH_aarch64_darwin:-}" \
     -v "$tmpdir:/test:rw" \
     "$image_to_use" \
     /test/test.sh 2>&1; then
@@ -388,8 +389,7 @@ echo "[1/2] Installing Agent Harbor via Nix (using install-nix.sh)..."
 echo "  -> Running install-nix.sh with NO_CONFIRM=true..."
 
 # Use our new modular install script
-# Pass INSTALL_BASE_URL to use local/preview store-paths.json instead of production
-NO_CONFIRM=true GITHUB_TOKEN="\${GITHUB_TOKEN:-}" INSTALL_BASE_URL="\${INSTALL_BASE_URL:-}" /test/install/install-nix.sh 2>&1 || {
+NO_CONFIRM=true GITHUB_TOKEN="\${GITHUB_TOKEN:-}" /test/install/install-nix.sh 2>&1 || {
   echo "ERROR: install-nix.sh failed"
   exit 1
 }
@@ -941,7 +941,8 @@ watch_mode_with_cache() {
         if ! docker run -d \
           --name "$container_name" \
           --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
-          --env "INSTALL_BASE_URL=${INSTALL_BASE_URL:-}" \
+          --env "STORE_PATH_x86_64_linux=${STORE_PATH_x86_64_linux:-}" \
+          --env "STORE_PATH_aarch64_darwin=${STORE_PATH_aarch64_darwin:-}" \
           -v "$tmpdir:/test:rw" \
           "$image_to_use" \
           /test/test.sh >"$tmpdir/docker-run.log" 2>&1; then
@@ -1360,7 +1361,8 @@ batch_mode() {
 
     if docker run --rm -i \
       --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
-      --env "INSTALL_BASE_URL=${INSTALL_BASE_URL:-}" \
+      --env "STORE_PATH_x86_64_linux=${STORE_PATH_x86_64_linux:-}" \
+      --env "STORE_PATH_aarch64_darwin=${STORE_PATH_aarch64_darwin:-}" \
       -v "$tmpdir:/test:rw" \
       "$distro" \
       /test/test.sh 2>&1 | tee "$tmpdir/output.log"; then
@@ -1423,9 +1425,8 @@ main() {
     echo ""
     echo "Environment Variables:"
     echo "  GITHUB_TOKEN      GitHub token for API access (optional)"
-    echo "  INSTALL_BASE_URL  Base URL for store-paths.json (default: https://install.agent-harbor.com)"
-    echo "                    Set to a local URL (e.g., file:///test/ or http://localhost:8080)"
-    echo "                    to test against a local/preview version instead of production"
+    echo "  STORE_PATH_x86_64_linux    Override Nix store path for x86_64-linux"
+    echo "  STORE_PATH_aarch64_darwin  Override Nix store path for aarch64-darwin"
     echo ""
     echo "Commands:"
     echo "  all        Test all default distros (${#DEFAULT_TEST_DISTROS[@]} total)"
@@ -1442,9 +1443,8 @@ main() {
     echo "  $0 --ci --cache-packages fedora:41 # CI mode with cache"
     echo "  $0 --ci-matrix all                   # Output JSON matrix for GHA"
     echo ""
-    echo "  # Testing against local/preview store-paths.json"
-    echo "  INSTALL_BASE_URL=http://localhost:8080 $0 --ci ubuntu:24.04"
-    echo "  INSTALL_BASE_URL=https://preview.agent-harbor.com $0 --watch all"
+    echo "  # Testing with custom store paths"
+    echo "  STORE_PATH_x86_64_linux=/nix/store/... $0 --ci ubuntu:24.04"
     echo ""
     echo "  # Maintenance"
     echo "  $0 --clean-tests --watch all         # Clean test containers, keep gentoo cache"

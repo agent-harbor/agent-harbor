@@ -1091,14 +1091,13 @@ jobs:
           rm -rf ~/.gnupg/gpg-agent.conf ~/.gnupg/gpg.conf 2>/dev/null || true
 
   # --------------------------------------------------------------------------
-  # Generate Install Manifest
+  # Generate Install Script
   #
-  # Evaluates nix store paths for all supported platforms in one job,
-  # then generates store-paths.json for the install script to use.
-  # This avoids needing to capture outputs from multiple architecture-specific jobs.
+  # Evaluates nix store paths for all supported platforms and embeds them
+  # directly into the bundled install script. No external JSON file needed.
   # --------------------------------------------------------------------------
-  generate-install-manifest:
-    name: Generate install manifest
+  generate-install-script:
+    name: Generate install script
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
@@ -1112,38 +1111,21 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
 
-      - name: Evaluate store paths for all platforms
+      - name: Build & activate the Nix Dev Shell
+        run: |
+          direnv allow .
+          direnv export gha > "$GITHUB_ENV"
+
+      - name: Generate install script with embedded store paths
         run: |
           mkdir -p dist
+          just generate-install-script dist
 
-          # Evaluate store paths for all platforms using nix eval
-          X86_64_LINUX_PATH=$(nix eval --json .#packages.x86_64-linux.ah.outPath | jq -r '.')
-          AARCH64_LINUX_PATH=$(nix eval --json .#packages.aarch64-linux.ah.outPath | jq -r '.')
-          AARCH64_DARWIN_PATH=$(nix eval --json .#packages.aarch64-darwin.ah.outPath | jq -r '.')
-
-          CREATED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-          # Generate store-paths.json
-          cat > dist/store-paths.json <<EOF
-          {
-            "version": "${GITHUB_REF_NAME}",
-            "created_at": "${CREATED_AT}",
-            "store_paths": {
-              "x86_64-linux": "${X86_64_LINUX_PATH}",
-              "aarch64-linux": "${AARCH64_LINUX_PATH}",
-              "aarch64-darwin": "${AARCH64_DARWIN_PATH}"
-            }
-          }
-          EOF
-
-          echo "Generated store-paths.json:"
-          cat dist/store-paths.json
-
-      - name: Upload store-paths.json
+      - name: Upload install script
         uses: actions/upload-artifact@v4
         with:
-          name: store-paths-json
-          path: dist/store-paths.json
+          name: install-script
+          path: dist/install.sh
           retention-days: 7
 
   # --------------------------------------------------------------------------
@@ -1163,7 +1145,7 @@ jobs:
         build-docker-amd64,
         build-macos,
         build-and-upload-repos,
-        generate-install-manifest,
+        generate-install-script,
       ]
     # Use always() so this job runs even if optional jobs (macOS) fail.
     # The explicit success checks ensure we don't publish if required Linux jobs fail.
@@ -1214,10 +1196,10 @@ jobs:
           name: macos-cli-tarball
           path: dist/
 
-      - name: Download store-paths.json
+      - name: Download install script
         uses: actions/download-artifact@v4
         with:
-          name: store-paths-json
+          name: install-script
           path: dist/
 
       - name: Download portable Linux binaries
