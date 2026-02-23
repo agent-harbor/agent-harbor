@@ -815,7 +815,117 @@ fn render_compact_task_card(
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
     };
 
-    let block = Block::default()
+    let action_label = if matches!(
+        state,
+        TaskState::Queued
+            | TaskState::Provisioning
+            | TaskState::Running
+            | TaskState::Pausing
+            | TaskState::Resuming
+            | TaskState::Stopping
+    ) {
+        Some("Interrupt")
+    } else if state == TaskState::Paused {
+        Some("Kill")
+    } else if matches!(
+        state,
+        TaskState::Stopped
+            | TaskState::Completed
+            | TaskState::Failed
+            | TaskState::Cancelled
+            | TaskState::Merged
+    ) {
+        Some("Clear")
+    } else {
+        None
+    };
+
+    let action_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
+        let bg = if matches!(action_label, Some("Interrupt" | "Kill")) {
+            theme.error
+        } else {
+            theme.primary
+        };
+        Style::default().fg(theme.bg).bg(bg).add_modifier(Modifier::BOLD)
+    } else if matches!(action_label, Some("Interrupt" | "Kill")) {
+        Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+    };
+
+    let (bottom_line, bottom_hit_zones) = if is_selected {
+        let info_label = "Info";
+        let logs_label = if card.arena_originated {
+            "Logs"
+        } else if card.show_logs {
+            "Logs*"
+        } else {
+            "Logs"
+        };
+        let open_label = "Open";
+
+        let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
+        let open_style = info_style;
+        let logs_style = if card.arena_originated {
+            Style::default().fg(theme.muted).add_modifier(Modifier::DIM)
+        } else if card.show_logs {
+            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+        };
+
+        let mut segments: Vec<(&str, String, Style)> = vec![
+            ("info", info_label.to_string(), info_style),
+            ("logs", logs_label.to_string(), logs_style),
+            ("open", open_label.to_string(), open_style),
+        ];
+        if let Some(action) = action_label {
+            segments.push(("action", action.to_string(), action_style));
+        }
+
+        let mut spans: Vec<Span> = Vec::new();
+        for (idx, (_, label, style)) in segments.iter().enumerate() {
+            spans.push(Span::styled(label.clone(), *style));
+            if idx + 1 < segments.len() {
+                spans.push(Span::raw(" "));
+            }
+        }
+
+        let line = Line::from(spans).right_aligned();
+        let titles_area = Rect {
+            x: area.x.saturating_add(1),
+            y: area.y + area.height.saturating_sub(1),
+            width: area.width.saturating_sub(2),
+            height: 1,
+        };
+        let line_width = line.width() as u16;
+        let mut cursor_x = titles_area
+            .x
+            .saturating_add(titles_area.width.saturating_sub(line_width));
+
+        let mut zones = TaskCardHitZones::default();
+        for (idx, (key, label, _)) in segments.iter().enumerate() {
+            let width = UnicodeWidthStr::width(label.as_str()) as u16;
+            let rect = Rect::new(cursor_x, titles_area.y, width, 1);
+            match *key {
+                "info" => zones.info_rect = Some(rect),
+                "logs" => zones.logs_rect = Some(rect),
+                "open" => zones.open_rect = Some(rect),
+                "action" => zones.stop_rect = Some(rect),
+                _ => {}
+            }
+            cursor_x = cursor_x.saturating_add(width);
+            if idx + 1 < segments.len() {
+                cursor_x = cursor_x.saturating_add(1);
+            }
+        }
+
+        (Some(line), zones)
+    } else {
+        (None, TaskCardHitZones::default())
+    };
+
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
@@ -824,6 +934,9 @@ fn render_compact_task_card(
             truncate_to_width(&title, area.width.saturating_sub(4) as usize),
             title_style,
         ));
+    if let Some(line) = bottom_line {
+        block = block.title_bottom(line);
+    }
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -900,44 +1013,6 @@ fn render_compact_task_card(
         Style::default().fg(state_color).add_modifier(Modifier::DIM)
     };
 
-    let action_label = if matches!(
-        state,
-        TaskState::Queued
-            | TaskState::Provisioning
-            | TaskState::Running
-            | TaskState::Pausing
-            | TaskState::Resuming
-            | TaskState::Stopping
-    ) {
-        Some("Interrupt")
-    } else if state == TaskState::Paused {
-        Some("Kill")
-    } else if matches!(
-        state,
-        TaskState::Stopped
-            | TaskState::Completed
-            | TaskState::Failed
-            | TaskState::Cancelled
-            | TaskState::Merged
-    ) {
-        Some("Clear")
-    } else {
-        None
-    };
-
-    let action_style = if matches!(card.focus_element, TaskExecutionFocusState::StopButton) {
-        let bg = if matches!(action_label, Some("Interrupt" | "Kill")) {
-            theme.error
-        } else {
-            theme.primary
-        };
-        Style::default().fg(theme.bg).bg(bg).add_modifier(Modifier::BOLD)
-    } else if matches!(action_label, Some("Interrupt" | "Kill")) {
-        Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
-    };
-
     let content_pad_x = 1u16;
     let content_pad_y = 1u16;
     let content_x = inner.x.saturating_add(content_pad_x);
@@ -966,272 +1041,12 @@ fn render_compact_task_card(
         height: 1,
     };
 
-    let info_label = "Info";
-    let logs_label = if card.arena_originated {
-        "Logs" // Arena-originated cards always show metrics; Logs toggle is disabled.
-    } else if card.show_logs {
-        "Logs*"
-    } else {
-        "Logs"
-    };
-    let open_label = "Open";
-    let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
-    let open_style = info_style;
-    // Highlight the Logs button when toggled on so the active state is visible.
-    // For arena-originated cards, dim the button to indicate the toggle is disabled.
-    let logs_style = if card.arena_originated {
-        Style::default().fg(theme.muted).add_modifier(Modifier::DIM)
-    } else if card.show_logs {
-        Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
-    };
-
-    let mut info_rect = None;
-    let mut logs_rect: Option<Rect> = None;
-    let mut open_rect = None;
-    let mut stop_rect = None;
     if inner.height >= 2 {
-        let info_width = UnicodeWidthStr::width(info_label) as u16;
-        let logs_width = UnicodeWidthStr::width(logs_label) as u16;
-        let open_width = UnicodeWidthStr::width(open_label) as u16;
-
-        if !is_selected {
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                    .style(status_style),
-                status_row,
-            );
-        } else
-        if let Some(action) = action_label {
-            let action_width = UnicodeWidthStr::width(action) as u16;
-            // Full layout: Info Logs Open Action
-            let full_buttons_width = info_width
-                .saturating_add(1)
-                .saturating_add(logs_width)
-                .saturating_add(1)
-                .saturating_add(open_width)
-                .saturating_add(1)
-                .saturating_add(action_width);
-            // Fallback 1: Logs Open Action
-            let logs_open_action_width = logs_width
-                .saturating_add(1)
-                .saturating_add(open_width)
-                .saturating_add(1)
-                .saturating_add(action_width);
-            // Fallback 2: Open Action
-            let open_action_width = open_width.saturating_add(1).saturating_add(action_width);
-
-            if action_width > 0
-                && status_row.width > action_width.saturating_add(1)
-                && status_row.width > full_buttons_width.saturating_add(1)
-            {
-                // Full layout: Info Logs Open Action
-                let left_width = status_row.width - full_buttons_width - 1;
-                let left_area = Rect {
-                    x: status_row.x,
-                    y: status_row.y,
-                    width: left_width,
-                    height: 1,
-                };
-                let buttons_x = status_row.x + status_row.width - full_buttons_width;
-                let info_area = Rect {
-                    x: buttons_x,
-                    y: status_row.y,
-                    width: info_width,
-                    height: 1,
-                };
-                let logs_area = Rect {
-                    x: buttons_x + info_width + 1,
-                    y: status_row.y,
-                    width: logs_width,
-                    height: 1,
-                };
-                let open_area = Rect {
-                    x: logs_area.x + logs_width + 1,
-                    y: status_row.y,
-                    width: open_width,
-                    height: 1,
-                };
-                let action_area = Rect {
-                    x: open_area.x + open_width + 1,
-                    y: status_row.y,
-                    width: action_width,
-                    height: 1,
-                };
-
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(info_label).style(info_style), info_area);
-                frame.render_widget(Paragraph::new(logs_label).style(logs_style), logs_area);
-                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
-                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
-
-                info_rect = Some(info_area);
-                logs_rect = Some(logs_area);
-                open_rect = Some(open_area);
-                stop_rect = Some(action_area);
-            } else if action_width > 0
-                && status_row.width > action_width.saturating_add(1)
-                && status_row.width > logs_open_action_width.saturating_add(1)
-            {
-                // Fallback 1: Logs Open Action (no Info)
-                let left_width = status_row.width - logs_open_action_width - 1;
-                let left_area = Rect {
-                    x: status_row.x,
-                    y: status_row.y,
-                    width: left_width,
-                    height: 1,
-                };
-                let buttons_x = status_row.x + status_row.width - logs_open_action_width;
-                let logs_area = Rect {
-                    x: buttons_x,
-                    y: status_row.y,
-                    width: logs_width,
-                    height: 1,
-                };
-                let open_area = Rect {
-                    x: buttons_x + logs_width + 1,
-                    y: status_row.y,
-                    width: open_width,
-                    height: 1,
-                };
-                let action_area = Rect {
-                    x: open_area.x + open_width + 1,
-                    y: status_row.y,
-                    width: action_width,
-                    height: 1,
-                };
-
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(logs_label).style(logs_style), logs_area);
-                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
-                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
-
-                logs_rect = Some(logs_area);
-                open_rect = Some(open_area);
-                stop_rect = Some(action_area);
-            } else if action_width > 0
-                && status_row.width > action_width.saturating_add(1)
-                && status_row.width > open_action_width.saturating_add(1)
-            {
-                // Fallback 2: Open Action (no Info or Logs)
-                let left_width = status_row.width - open_action_width - 1;
-                let left_area = Rect {
-                    x: status_row.x,
-                    y: status_row.y,
-                    width: left_width,
-                    height: 1,
-                };
-                let buttons_x = status_row.x + status_row.width - open_action_width;
-                let open_area = Rect {
-                    x: buttons_x,
-                    y: status_row.y,
-                    width: open_width,
-                    height: 1,
-                };
-                let action_area = Rect {
-                    x: open_area.x + open_width + 1,
-                    y: status_row.y,
-                    width: action_width,
-                    height: 1,
-                };
-
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
-                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
-
-                open_rect = Some(open_area);
-                stop_rect = Some(action_area);
-            } else if action_width > 0 && status_row.width > action_width.saturating_add(1) {
-                // Fallback 3: Action only
-                let left_width = status_row.width - action_width - 1;
-                let left_area = Rect {
-                    x: status_row.x,
-                    y: status_row.y,
-                    width: left_width,
-                    height: 1,
-                };
-                let right_area = Rect {
-                    x: status_row.x + status_row.width - action_width,
-                    y: status_row.y,
-                    width: action_width,
-                    height: 1,
-                };
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(action).style(action_style), right_area);
-                stop_rect = Some(right_area);
-            } else {
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                        .style(status_style),
-                    status_row,
-                );
-            }
-        } else if open_width > 0 && status_row.width > open_width.saturating_add(1) {
-            let left_width = status_row.width - open_width - 1;
-            let left_area = Rect {
-                x: status_row.x,
-                y: status_row.y,
-                width: left_width,
-                height: 1,
-            };
-            let right_area = Rect {
-                x: status_row.x + status_row.width - open_width,
-                y: status_row.y,
-                width: open_width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                    .style(status_style),
-                left_area,
-            );
-            frame.render_widget(Paragraph::new(open_label).style(open_style), right_area);
-            open_rect = Some(right_area);
-        } else if info_width > 0 && status_row.width > info_width.saturating_add(1) {
-            let left_width = status_row.width - info_width - 1;
-            let left_area = Rect {
-                x: status_row.x,
-                y: status_row.y,
-                width: left_width,
-                height: 1,
-            };
-            let right_area = Rect {
-                x: status_row.x + status_row.width - info_width,
-                y: status_row.y,
-                width: info_width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                    .style(status_style),
-                left_area,
-            );
-            frame.render_widget(Paragraph::new(info_label).style(info_style), right_area);
-            info_rect = Some(right_area);
-        } else {
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                    .style(status_style),
-                status_row,
-            );
-        }
+        frame.render_widget(
+            Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
+                .style(status_style),
+            status_row,
+        );
     }
 
     if let Some(arena) = &card.arena {
@@ -1374,10 +1189,10 @@ fn render_compact_task_card(
         }
     }
 
-    hit_zones.info_rect = info_rect;
-    hit_zones.logs_rect = logs_rect;
-    hit_zones.open_rect = open_rect;
-    hit_zones.stop_rect = stop_rect;
+    hit_zones.info_rect = bottom_hit_zones.info_rect;
+    hit_zones.logs_rect = bottom_hit_zones.logs_rect;
+    hit_zones.open_rect = bottom_hit_zones.open_rect;
+    hit_zones.stop_rect = bottom_hit_zones.stop_rect;
     (hit_zones, state)
 }
 
