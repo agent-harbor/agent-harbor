@@ -486,8 +486,14 @@ impl AgentStartArgs {
         // Check if we need to run an ACP agent with task manager socket forwarding.
         // When a task manager socket is provided, we cannot use exec() because we need
         // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
-        let is_acp_with_socket =
-            agent_software == AgentSoftware::Acp && self.task_manager_socket.is_some();
+        //
+        // IMPORTANT: When sandbox mode is enabled, we should NOT use the socket forwarding
+        // path because it bypasses sandbox isolation. The outer `ah agent record` process
+        // handles socket forwarding in this case, and we should use the sandbox exec path
+        // which properly isolates the agent in Linux namespaces.
+        let is_acp_with_socket = agent_software == AgentSoftware::Acp
+            && self.task_manager_socket.is_some()
+            && !self.sandbox;
 
         // Prepare isolated workspace if not in-place mode
         let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
@@ -671,6 +677,30 @@ impl AgentStartArgs {
                 // Create sandbox configuration from CLI parameters
                 tracing::debug!("Linux sandbox: creating sandbox configuration");
 
+                // Collect additional paths that need to be bind-mounted into the sandbox.
+                // This includes the task manager socket directory so the sandboxed agent
+                // can communicate back to the REST server's task manager listener.
+                //
+                // The socket path can come from either:
+                // - CLI argument: --task-manager-socket
+                // - Environment variable: AH_TASK_MANAGER_SOCKET (set by ah agent record)
+                let mut extended_mount_rw: Vec<PathBuf> = self.mount_rw.clone();
+                let socket_path_opt = self
+                    .task_manager_socket
+                    .clone()
+                    .or_else(|| std::env::var("AH_TASK_MANAGER_SOCKET").ok().map(PathBuf::from));
+                if let Some(ref socket_path) = socket_path_opt {
+                    if let Some(socket_dir) = socket_path.parent() {
+                        if socket_dir.exists() {
+                            tracing::info!(
+                                socket_dir = %socket_dir.display(),
+                                "Linux sandbox: adding task manager socket directory to bind mounts"
+                            );
+                            extended_mount_rw.push(socket_dir.to_path_buf());
+                        }
+                    }
+                }
+
                 #[allow(deprecated)]
                 let mut sandbox = crate::sandbox::create_sandbox_from_args(
                     self.allow_network.unwrap_or(false),
@@ -678,7 +708,7 @@ impl AgentStartArgs {
                     self.allow_kvm.unwrap_or(false),
                     self.seccomp.unwrap_or(false),
                     self.seccomp_debug.unwrap_or(false),
-                    &self.mount_rw,
+                    &extended_mount_rw,
                     &self.overlay,
                     Some(&config.working_dir),
                 )?;
@@ -699,7 +729,7 @@ impl AgentStartArgs {
                     args.join(" ")
                 );
 
-                // Extract env vars
+                // Extract env vars from the prepared command
                 let mut env_vars = Vec::new();
                 for (key, val) in cmd.as_std().get_envs() {
                     if let Some(val_str) = val {
@@ -708,6 +738,21 @@ impl AgentStartArgs {
                             val_str.to_string_lossy().to_string(),
                         ));
                     }
+                }
+
+                // Propagate critical environment variables from parent process.
+                // These are set by `ah agent record` to enable event forwarding from
+                // sandboxed processes back to the task manager socket.
+                // Without these, the sandboxed agent cannot communicate events.
+                if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
+                    tracing::info!(
+                        socket_path = %socket_path,
+                        "Linux sandbox: propagating AH_TASK_MANAGER_SOCKET to sandboxed process"
+                    );
+                    env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_path));
+                }
+                if let Ok(session_id) = std::env::var("AH_SESSION_ID") {
+                    env_vars.push(("AH_SESSION_ID".to_string(), session_id));
                 }
 
                 let allow_network = self.allow_network.unwrap_or(false);
