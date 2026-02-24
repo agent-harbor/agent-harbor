@@ -42,6 +42,7 @@
 //!                                                                   → TestEvent conversion
 //! ```
 
+use crate::local_task_harness::ensure_minimal_git_repo;
 use crate::port_allocator::allocate_port;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
@@ -880,6 +881,15 @@ impl RestTaskHarnessBuilder {
         let working_dir = self
             .working_dir
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        // Ensure a minimal git repo exists so that parity tests see the same
+        // filesystem baseline (e.g. README.md) as LocalTaskHarness.
+        ensure_minimal_git_repo(&working_dir).with_context(|| {
+            format!(
+                "Failed to initialize minimal git repository in working_dir={}",
+                working_dir.display()
+            )
+        })?;
 
         match &self.spawn_mode {
             SpawnMode::Simulation { scenario_path } => {
