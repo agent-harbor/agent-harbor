@@ -1205,8 +1205,7 @@ fn test_minor_mode_integration() {
 /// passes through to the agent PTY (e.g., for Codex/Claude prompt history).
 #[test]
 fn live_recording_up_arrow_passes_through_to_agent() {
-    let log = std::fs::File::create("/tmp/ah-test-live-up-passthrough.log").unwrap();
-    let _guard = log;
+    let (_log, _log_path) = common::create_test_log("live_up_passthrough");
 
     let vm = create_test_view_model(120, 40, 100);
     assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
@@ -1221,8 +1220,7 @@ fn live_recording_up_arrow_passes_through_to_agent() {
 /// In LiveRecording mode, Down arrow should NOT be claimed by `resolves_key()`.
 #[test]
 fn live_recording_down_arrow_passes_through_to_agent() {
-    let log = std::fs::File::create("/tmp/ah-test-live-down-passthrough.log").unwrap();
-    let _guard = log;
+    let (_log, _log_path) = common::create_test_log("live_down_passthrough");
 
     let vm = create_test_view_model(120, 40, 100);
     assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
@@ -1238,8 +1236,7 @@ fn live_recording_down_arrow_passes_through_to_agent() {
 /// passes through to the agent PTY (e.g., for Codex prompt queue).
 #[test]
 fn live_recording_tab_passes_through_to_agent() {
-    let log = std::fs::File::create("/tmp/ah-test-live-tab-passthrough.log").unwrap();
-    let _guard = log;
+    let (_log, _log_path) = common::create_test_log("live_tab_passthrough");
 
     let vm = create_test_view_model(120, 40, 100);
     assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
@@ -1254,8 +1251,7 @@ fn live_recording_tab_passes_through_to_agent() {
 /// In LiveRecording mode, Shift+Tab should NOT be claimed by `resolves_key()`.
 #[test]
 fn live_recording_shift_tab_passes_through_to_agent() {
-    let log = std::fs::File::create("/tmp/ah-test-live-shift-tab-passthrough.log").unwrap();
-    let _guard = log;
+    let (_log, _log_path) = common::create_test_log("live_shift_tab_passthrough");
 
     let vm = create_test_view_model(120, 40, 100);
     assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
@@ -1271,7 +1267,7 @@ fn live_recording_shift_tab_passes_through_to_agent() {
 /// Ctrl+F) should still be claimed by `resolves_key()` for terminal scrolling/search.
 #[test]
 fn live_recording_scroll_keys_still_claimed() {
-    let log = std::fs::File::create("/tmp/ah-test-live-scroll-claimed.log").unwrap();
+    let (log, _log_path) = common::create_test_log("live_scroll_claimed");
     let _guard = log;
 
     let vm = create_test_view_model(120, 40, 100);
@@ -1383,8 +1379,7 @@ fn live_recording_agent_input_refocuses_to_bottom() {
 /// In SessionReview mode, Up/Down/Tab should be claimed (no agent PTY to forward to).
 #[test]
 fn session_review_arrow_keys_are_claimed() {
-    let log = std::fs::File::create("/tmp/ah-test-review-arrows-claimed.log").unwrap();
-    let _guard = log;
+    let (_log, _log_path) = common::create_test_log("review_arrows_claimed");
 
     let mut vm = create_test_view_model(120, 40, 100);
     // Switch to SessionReview mode
@@ -1422,8 +1417,7 @@ fn session_review_arrow_keys_are_claimed() {
 /// triggers `handle_tick`) to isolate the `update_row_metadata_with_autofollow` path.
 #[test]
 fn auto_follow_keeps_scroll_offset_at_bottom_on_render() {
-    let log = std::fs::File::create("/tmp/ah-test-auto-follow-scroll-sync.log").unwrap();
-    let _guard = log;
+    let (_log, _log_path) = common::create_test_log("auto_follow_scroll_sync");
 
     use ah_tui::viewer::{ViewerConfig, update_row_metadata_with_autofollow};
 
@@ -1509,8 +1503,7 @@ fn auto_follow_keeps_scroll_offset_at_bottom_on_render() {
 /// content. The fix clamps `total_lines` to `total_lines_in_memory.max(viewport_height)`.
 #[test]
 fn overscroll_clamp_prevents_phantom_lines() {
-    let log_path = "/tmp/ah-test-overscroll-clamp.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("overscroll_clamp");
     use std::io::Write;
 
     let viewport_height = 24usize;
@@ -1591,8 +1584,7 @@ fn overscroll_clamp_prevents_phantom_lines() {
 fn manually_drop_terminal_does_not_panic() {
     use std::mem::ManuallyDrop;
 
-    let log_path = "/tmp/ah-test-manually-drop-terminal.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("manually_drop_terminal");
     use std::io::Write;
 
     // Create a TestBackend-based terminal (doesn't need real stdout)
@@ -1693,8 +1685,7 @@ fn create_codex_style_view_model(
 #[test]
 fn auto_follow_reengages_after_small_scroll_up_and_content_growth() {
     use std::io::Write;
-    let log_path = "/tmp/ah-test-auto-follow-reengages-small-scroll.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("auto_follow_reengages_small_scroll");
     writeln!(
         log,
         "=== auto_follow_reengages_after_small_scroll_up_and_content_growth ==="
@@ -1989,8 +1980,7 @@ fn auto_follow_reengages_after_massive_wheel_inertia_scroll_up_and_content_growt
 #[test]
 fn auto_follow_stays_disabled_after_page_up_and_content_growth() {
     use std::io::Write;
-    let log_path = "/tmp/ah-test-auto-follow-page-up-stays-disabled.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("auto_follow_page_up_stays_disabled");
     writeln!(
         log,
         "=== auto_follow_stays_disabled_after_page_up_and_content_growth ==="
@@ -2053,8 +2043,7 @@ fn auto_follow_stays_disabled_after_page_up_and_content_growth() {
 #[test]
 fn auto_follow_reengages_prevents_codex_drift() {
     use std::io::Write;
-    let log_path = "/tmp/ah-test-auto-follow-codex-drift.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("auto_follow_codex_drift");
     writeln!(log, "=== auto_follow_reengages_prevents_codex_drift ===").unwrap();
 
     // Create a Codex-style view model with 5 initial frames (48-row terminal)

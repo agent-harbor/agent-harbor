@@ -14,6 +14,8 @@
 //!
 //! Ref: tmux input.c — paste always sends `\r` for newlines in raw mode.
 
+mod common;
+
 use std::io::Write;
 use tui_textarea::TextArea;
 
@@ -27,8 +29,7 @@ fn normalize_paste_line_endings(text: &str) -> String {
 /// normalization — the textarea treats them as a single line.
 #[test]
 fn test_cr_only_without_normalization_is_single_line() {
-    let log_path = "/tmp/ah-test-paste-cr-only-raw.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("paste_cr_only_raw");
 
     let text = "ALPHA\rBETA\rGAMMA_END";
     let mut textarea = TextArea::default();
@@ -57,8 +58,7 @@ fn test_cr_only_without_normalization_is_single_line() {
 /// multi-line content. This is the core regression test for the DS-132 fix.
 #[test]
 fn test_cr_only_with_normalization_produces_multiple_lines() {
-    let log_path = "/tmp/ah-test-paste-cr-normalized.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("paste_cr_normalized");
 
     // Simulate what tmux sends: \r instead of \n
     let raw_paste = "ALPHA\rBETA\rGAMMA_END";
@@ -94,8 +94,7 @@ fn test_cr_only_with_normalization_produces_multiple_lines() {
 /// This handles clipboard content from Windows or cross-platform sources.
 #[test]
 fn test_crlf_normalization() {
-    let log_path = "/tmp/ah-test-paste-crlf.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("paste_crlf");
 
     let raw_paste = "line1\r\nline2\r\nline3";
     let normalized = normalize_paste_line_endings(raw_paste);
@@ -120,8 +119,7 @@ fn test_crlf_normalization() {
 /// Verify that Unix-style `\n` line endings (the normal case) still work.
 #[test]
 fn test_lf_passthrough() {
-    let log_path = "/tmp/ah-test-paste-lf.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("paste_lf");
 
     let raw_paste = "line1\nline2\nline3";
     let normalized = normalize_paste_line_endings(raw_paste);
@@ -147,8 +145,7 @@ fn test_lf_passthrough() {
 /// normalization. Exercises the bulk insert path with realistic payload sizes.
 #[test]
 fn test_large_paste_with_cr_normalization() {
-    let log_path = "/tmp/ah-test-paste-large-cr.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("paste_large_cr");
 
     // Build a 100-line payload with \r line endings (tmux style)
     let lines_vec: Vec<String> = (0..100).map(|i| format!("LINE_{:03}", i)).collect();
@@ -181,8 +178,7 @@ fn test_large_paste_with_cr_normalization() {
 /// tmux paste buffers typically end with `\r` after the last line.
 #[test]
 fn test_trailing_cr_produces_trailing_empty_line() {
-    let log_path = "/tmp/ah-test-paste-trailing-cr.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("paste_trailing_cr");
 
     // tmux typically sends: content\r (trailing CR after last line)
     let raw_paste = "ALPHA\rBETA\rGAMMA_END\r";
@@ -212,8 +208,7 @@ fn test_trailing_cr_produces_trailing_empty_line() {
 /// This tests the cursor-aware insert path.
 #[test]
 fn test_paste_into_existing_content() {
-    let log_path = "/tmp/ah-test-paste-existing.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("paste_existing");
 
     let mut textarea = TextArea::default();
     textarea.insert_str("Hello ");
@@ -240,8 +235,7 @@ fn test_paste_into_existing_content() {
 /// This can happen with copy from mixed-platform sources.
 #[test]
 fn test_mixed_line_endings() {
-    let log_path = "/tmp/ah-test-paste-mixed.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("paste_mixed");
 
     // Mix of \r\n (Windows) and \r (tmux) and \n (Unix)
     let raw_paste = "win_line\r\ntmux_line\runix_line\nlast";

@@ -211,6 +211,15 @@ fn normalize_screen_content(content: &str) -> String {
         .replace_all(&normalized, "[CURSOR_POS]")
         .to_string();
 
+    // Normalize the repository folder name shown in the status bar.
+    // The status bar shows "📁 <dirname>" where dirname is the basename of the
+    // working directory. This varies across checkouts (e.g. agent-harbor-2 vs
+    // agent-harbor-4), so we replace it with a fixed token.
+    normalized = regex::Regex::new(r"📁 [^\s│]+")
+        .unwrap()
+        .replace_all(&normalized, "📁 [REPO_DIR]")
+        .to_string();
+
     // Normalize git branch indicator with optional diff stats.
     // The status bar shows "○ <branch-name>" optionally followed by diff stats
     // like "+12 -0". The branch name and stats change every commit, so we
