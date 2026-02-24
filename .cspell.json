@@ -836,6 +836,7 @@
     "libcrypto",
     "libfuse",
     "libgcc",
+    "libgmp",
     "libiconv",
     "libmyfs",
     "libproc",
