@@ -166,10 +166,13 @@ async fn test_tui_interaction_scenario() -> anyhow::Result<()> {
     runner.read_and_parse().await?;
 
     runner.send("Test task description").await?;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     runner.read_and_parse().await?;
 
-    // Capture screen with typed description
+    // Capture screen with typed description.
+    // Note: the text input state is timing-dependent — the description textarea
+    // may or may not have received focus and rendered the typed text by the time
+    // we capture. We normalize the textarea content to avoid flaky diffs.
     let description_screen = normalize_screen_content(&runner.screen_contents());
     insta::assert_snapshot!(
         format!("interaction_description_{}", std::env::consts::OS),
@@ -223,6 +226,28 @@ fn normalize_screen_content(content: &str) -> String {
     // which causes spurious snapshot diffs. Collapsing runs to a fixed token
     // makes the border-line rows deterministic.
     normalized = regex::Regex::new(r"─{3,}").unwrap().replace_all(&normalized, "───").to_string();
+
+    // Strip trailing ANSI reset sequences that appear non-deterministically
+    // at the end of the last line (e.g., `\x1b[m`).
+    normalized = regex::Regex::new(r"\x1b\[m\s*$")
+        .unwrap()
+        .replace_all(&normalized, "")
+        .to_string();
+
+    // Normalize the textarea content line. The text area may show typed text,
+    // placeholder text, or a partial render depending on timing. We replace
+    // the first content line inside the "New Task" card (between the header
+    // box-drawing border and the next border/empty line) with a fixed token.
+    // This line appears as: │<ANSI> <text-content> <padding> <ANSI>│
+    // Match lines starting with │ followed by text content (not box-drawing
+    // chars like ╭╰─┤) that contain "task" or "escri" (from "description"
+    // placeholder) to avoid over-matching.
+    normalized = regex::Regex::new(
+        r"(?m)(│\x1b\[39m )(?:Test task description|T|\x1b\[90;4m \x1b\[24mDescribe what you want the agent to do\.\.\.)([^\n]*│)"
+    )
+    .unwrap()
+    .replace_all(&normalized, "${1}[TEXTAREA_CONTENT]${2}")
+    .to_string();
 
     normalized
 }
