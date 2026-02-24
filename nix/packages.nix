@@ -68,7 +68,11 @@
         ../specs
       ];
 
-      rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths);
+      # Conditionally include webui CSR assets when they exist (built by CI before `nix build`).
+      # The assets must be `git add`-ed for Nix flakes to see them (flakes only see git-tracked files).
+      webuiAssets = if webuiCsrExists then [ ../webui/app/dist/client ] else [ ];
+
+      rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths ++ webuiAssets);
 
       rustWorkspaceSource = fs.toSource {
         root = ../.;
