@@ -203,6 +203,18 @@ pub enum DashboardFocusState {
 
 /// Focus control navigation (similar to main.rs)
 impl ViewModel {
+    /// Test helper method to add a task card for testing purposes.
+    ///
+    /// This is only available in test builds and allows tests to directly
+    /// add task execution view models to the task_cards collection.
+    #[cfg(test)]
+    pub fn add_task_card_for_testing(&mut self, task: TaskExecution) {
+        let mut card = create_task_card_from_execution(task, &self.settings);
+        card.height = calculate_card_height(&card.task, &self.settings);
+        self.task_cards.insert(0, Arc::new(Mutex::new(card)));
+        self.rebuild_task_search_filter();
+    }
+
     fn handle_overlay_navigation(&mut self, direction: NavigationDirection) -> bool {
         if self.handle_modal_navigation(direction) {
             return true;
