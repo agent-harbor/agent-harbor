@@ -32,8 +32,8 @@ fn read_qa_script() -> String {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .ancestors()
-        .find(|p| p.join("Cargo.toml").exists() && p.join("scripts").exists())
-        .expect("could not find workspace root with scripts/ directory");
+        .find(|p| p.join("Cargo.toml").exists() && p.join(QA_SCRIPT_RELATIVE).exists())
+        .expect("could not find workspace root containing the QA script");
 
     let script_path = workspace_root.join(QA_SCRIPT_RELATIVE);
     std::fs::read_to_string(&script_path).unwrap_or_else(|e| {
