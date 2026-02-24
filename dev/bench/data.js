@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1771850368857,
+  "lastUpdate": 1771894157552,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -772,6 +772,144 @@ window.BENCHMARK_DATA = {
           {
             "name": "ah CLI tarball (arm64-darwin)",
             "value": 15650173,
+            "unit": "bytes",
+            "extra": "14.9 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": false,
+          "id": "a0b6b9d7a36c5b651ce1ff39b07c27deb7cf778c",
+          "message": "fix(verify): chmod extracted package files to ensure read access\n\nNix store files often have restrictive permissions (e.g., 444 for files,\n555 for directories) that prevent find from traversing all directories.\nThis was causing the AI tools package verification to fail with\n\"Permission denied\" errors.\n\nAdded chmod -R u+rwX after extraction to ensure we have read/traverse\naccess to all extracted files.\n\nCo-Authored-By: Claude Opus 4.5 <noreply@anthropic.com>",
+          "timestamp": "2026-02-24T02:13:38+02:00",
+          "tree_id": "a108d6e116fe7eb725ab58d6bbe29492b23c205e",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/a0b6b9d7a36c5b651ce1ff39b07c27deb7cf778c"
+        },
+        "date": 1771894155976,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 16294152,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 183217660,
+            "unit": "bytes",
+            "extra": "174.7 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools_0.2.0-1_amd64.deb",
+            "value": 41730906,
+            "unit": "bytes",
+            "extra": "39.8 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 15177266,
+            "unit": "bytes",
+            "extra": "14.5 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 44336720,
+            "unit": "bytes",
+            "extra": "42.3 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1131750,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 16122640,
+            "unit": "bytes",
+            "extra": "15.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 99405924,
+            "unit": "bytes",
+            "extra": "94.8 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 16297672,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 287071362,
+            "unit": "bytes",
+            "extra": "273.8 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools-0.2.0-1.x86_64.rpm",
+            "value": 42540096,
+            "unit": "bytes",
+            "extra": "40.6 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 15180268,
+            "unit": "bytes",
+            "extra": "14.5 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 77526290,
+            "unit": "bytes",
+            "extra": "73.9 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1132828,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 16261918,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 86622797,
+            "unit": "bytes",
+            "extra": "82.6 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 19241418,
+            "unit": "bytes",
+            "extra": "18.4 MB"
+          },
+          {
+            "name": "AgentHarbor.dmg (arm64)",
+            "value": 863586,
+            "unit": "bytes",
+            "extra": "843.3 KB"
+          },
+          {
+            "name": "ah CLI tarball (arm64-darwin)",
+            "value": 15650675,
             "unit": "bytes",
             "extra": "14.9 MB"
           }
