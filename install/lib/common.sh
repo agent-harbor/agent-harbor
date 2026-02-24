@@ -521,7 +521,7 @@ Nix is a powerful package manager that enables reproducible builds and
 will allow Agent Harbor to be installed from our binary cache.
 After installation, Nix will:
 - Create /nix directory for storing packages
-- Configure the Nix daemon (Linux) or nixbld users (macOS)
+- Configure the Nix daemon and nixbld users for multi-user builds
 - Add Cachix binary cache for faster Agent Harbor installs"
 
   # Confirm before installing Nix
