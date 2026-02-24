@@ -54,11 +54,11 @@ warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$*" >&2; }
 success() { printf "${GREEN}[OK]${NC} %s\n" "$*" >&2; }
 error() { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
 
-# Format bytes to human-readable MiB
+# Format bytes to human-readable MiB using numfmt
 format_mib() {
   local bytes="$1"
   if [[ -n "$bytes" && "$bytes" =~ ^[0-9]+$ ]]; then
-    awk "BEGIN {printf \"%.1f MiB\", $bytes / 1048576}"
+    numfmt --to=iec-i --suffix=B --format="%.1f" "$bytes"
   else
     echo "N/A"
   fi
