@@ -206,34 +206,33 @@ resources. A separate native SwiftUI application (`AgentHarbor.app`) exists in t
 repository as a development playground but is **not** shipped to end users.
 
 ```
-Agent Harbor.app/                    # Electron app bundle (universal)
+Agent Harbor.app/                    # Electron app bundle (arch-specific)
   Contents/
     MacOS/
-      Agent Harbor                   # Electron main process (universal binary)
+      Agent Harbor                   # Electron main process
     Extensions/
-      AgentFSKitExtension.appex/     # FSKit filesystem extension (macOS 15.4+, universal)
+      AgentFSKitExtension.appex/     # FSKit filesystem extension (macOS 15.4+)
     Resources/
       cli/
-        ah-arm64                     # CLI binary, Apple Silicon (with embedded webui)
-        ah-x64                       # CLI binary, Intel (with embedded webui)
-        codex-arm64                  # AI coding agent, Apple Silicon
-        codex-x64                    # AI coding agent, Intel
-        codex-acp-arm64              # AI coding agent (ACP variant), Apple Silicon
-        codex-acp-x64               # AI coding agent (ACP variant), Intel
-        claude-code-acp-arm64        # AI coding agent (ACP variant), Apple Silicon
-        claude-code-acp-x64          # AI coding agent (ACP variant), Intel
+        ah-arm64                     # CLI binary (with embedded webui) — in arm64 bundle
+        codex-arm64                  # AI coding agent — in arm64 bundle
+        codex-acp-arm64              # AI coding agent (ACP variant) — in arm64 bundle
+        claude-code-acp-arm64        # AI coding agent (ACP variant) — in arm64 bundle
       sandbox-tools/                 # Non-SIP GNU tools (see Sandbox Tools Rationale)
         bin/
           bash, grep, sed, ...       # GNU alternatives not protected by SIP
+        lib/
+          libgmp.10.dylib, ...       # Bundled dylibs (portable, no /nix/store refs)
     Info.plist
     embedded.provisionprofile        # Production only (Developer ID builds)
 ```
 
-**Note on arch-specific binaries:** electron-builder creates a universal `.app` for macOS
-but the CLI binaries are kept as separate arm64/x64 variants (not lipo-merged) via the
-`x64ArchFiles` pattern. The runtime binary resolver in `ah-webui-subprocess.ts` selects
-the correct variant based on `process.arch`. The FSKit extension is built as a universal
-binary via Xcode (`just build-agentfs-extension-universal`).
+**Arch-specific bundles:** We build separate DMGs for Apple Silicon (arm64) and Intel
+(x86_64) rather than universal binaries. Each bundle contains only the binaries for its
+target architecture, named with an arch suffix (e.g. `ah-arm64`). The runtime binary
+resolver in `ah-webui-subprocess.ts` selects the correct variant based on `process.arch`.
+The FSKit extension is the one exception — it is built as a universal binary via
+`just build-agentfs-extension-universal` since it's loaded by the system.
 
 **Why Electron as the host bundle:** The FSKit extension must live inside a `.app` bundle
 in `/Applications`. Rather than shipping two separate apps (a SwiftUI host just for FSKit +
