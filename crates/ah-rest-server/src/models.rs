@@ -7,8 +7,9 @@ use crate::auto_snapshot;
 use ah_core::observed_events::ObservedEventTimeline;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, LogLevel};
 use ah_local_db::{
-    Database, SessionRecord, SessionStore as DbSessionStore, TaskLaunchParamsRecord,
-    TaskLaunchParamsStore as DbTaskStore,
+    CreateTaskParams, Database, SessionRecord, SessionStore as DbSessionStore,
+    TaskLaunchParamsRecord, TaskLaunchParamsStore as DbTaskLaunchParamsStore,
+    TaskStore as DbTaskStore,
 };
 use ah_rest_api_contract::*;
 use chrono::{DateTime, Utc};
@@ -579,6 +580,39 @@ impl SessionStore for DatabaseSessionStore {
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         let mut session_ids = Vec::new();
 
+        // Create a first-class TaskRecord to group all sessions
+        // This enables task-level status tracking and recovery across restarts
+        let task_id = {
+            let tenant = ah_local_db::TenantContext::default();
+            let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+
+            // Serialize agents to JSON for storage
+            let models_json = serde_json::to_string(&request.agents).ok();
+
+            let create_params = CreateTaskParams {
+                id: None, // Auto-generate UUID
+                prompt: request.prompt.clone(),
+                workspace_path: None, // Will be set when workspace is prepared
+                repository_id: None,  // TODO: Look up repository from catalog by URL
+                branch: request.repo.branch.clone(),
+                models: models_json,
+            };
+
+            match task_store.create(&create_params).await {
+                Ok(task) => {
+                    tracing::debug!("Created task {} for session group", task.id);
+                    Some(task.id.0)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to create task record: {}. Sessions will have no parent task.",
+                        e
+                    );
+                    None
+                }
+            }
+        };
+
         for agent_config in &request.agents {
             for instance in 0..agent_config.count {
                 let session_id = if request.agents.len() == 1 && agent_config.count == 1 {
@@ -597,11 +631,12 @@ impl SessionStore for DatabaseSessionStore {
                     // DB writes scoped to avoid holding the connection across awaits
                     let tenant = ah_local_db::TenantContext::default();
                     let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-                    let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+                    let task_launch_params_store =
+                        DbTaskLaunchParamsStore::new(self.db.pool(), &tenant);
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
-                        task_id: None, // TODO: Link to parent task
+                        task_id: task_id.clone(), // Link to parent task
                         repo_id: None,
                         workspace_id: None,
                         agent_id: None,
@@ -648,7 +683,7 @@ impl SessionStore for DatabaseSessionStore {
                         chatgpt_username: None,
                         codex_workspace: None,
                     };
-                    task_store.insert(&task_launch_params).await?;
+                    task_launch_params_store.insert(&task_launch_params).await?;
                 }
 
                 session_ids.push(session_id.clone());
@@ -677,10 +712,10 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = ah_local_db::TenantContext::default();
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let tenant = ah_local_db::TenantContext::default();
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let task_launch_params_store = DbTaskLaunchParamsStore::new(self.db.pool(), &tenant);
 
         if let Some(session_record) = session_store.get(session_id).await? {
-            let task_record = task_store.get_by_session(session_id).await?;
+            let task_record = task_launch_params_store.get_by_session(session_id).await?;
             let internal_session = Self::record_to_internal_session(session_record, task_record);
             Ok(Some(internal_session))
         } else {
@@ -731,13 +766,13 @@ impl SessionStore for DatabaseSessionStore {
         let tenant = ah_local_db::TenantContext::default();
         let session_store = DbSessionStore::new(self.db.pool(), &tenant);
         let tenant = ah_local_db::TenantContext::default();
-        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let task_launch_params_store = DbTaskLaunchParamsStore::new(self.db.pool(), &tenant);
 
         let session_records = session_store.list().await?;
         let mut sessions = Vec::new();
 
         for record in session_records {
-            let task_record = task_store.get_by_session(&record.id).await?;
+            let task_record = task_launch_params_store.get_by_session(&record.id).await?;
             let internal_session = Self::record_to_internal_session(record, task_record);
             sessions.push(internal_session.session);
         }

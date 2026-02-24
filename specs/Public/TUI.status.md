@@ -4,9 +4,9 @@ This document tracks the implementation status of the [TUI-PRD.md](TUI-PRD.md) f
 
 Goal: deliver a production-ready terminal-based dashboard for creating, monitoring, and managing agent coding sessions with seamless multiplexer integration, keyboard-driven workflows, and REST service connectivity.
 
-**Current Status**: Settings Dialog implementation ~85% complete. Navigation/rendering are complete, and the core persistence path now applies dialog changes into `Settings` and writes `[general]` and `[agent]` options to scoped config files when saving from the Settings modal. MCP Tools config path has been integrated and wired through the entire stack. The agent selection modal now exposes a grouped, collapsible tree view with keyboard and mouse support, and the Active Agents tab supports collapsing/expanding per-agent groups while preserving enable/disable semantics.
-**Test Results**: All existing TUI tests are passing, including new unit and integration tests that cover Settings→dialog hydration, `apply_changes()` for general and agent options, and `save_to_scope()` TOML generation for the `[general]` and `[agent]` sections; persistence is now verified for MCP config path and core agent settings in addition to general settings. Additional tests exercise the agent selector tree navigation and Active Agents group toggling behavior.
-**Last Updated**: January 16, 2026
+**Current Status**: Settings Dialog implementation ~85% complete. Navigation/rendering are complete, and the core persistence path now applies dialog changes into `Settings` and writes `[general]` and `[agent]` options to scoped config files when saving from the Settings modal. MCP Tools config path has been integrated and wired through the entire stack. The agent selection modal now exposes a grouped, collapsible tree view with keyboard and mouse support, and the Active Agents tab supports collapsing/expanding per-agent groups while preserving enable/disable semantics. **Task Manager DB Persistence is now implemented** - tasks and sessions are persisted to SQLite and survive TUI restarts.
+**Test Results**: All existing TUI tests are passing, including new unit and integration tests that cover Settings→dialog hydration, `apply_changes()` for general and agent options, and `save_to_scope()` TOML generation for the `[general]` and `[agent]` sections; persistence is now verified for MCP config path and core agent settings in addition to general settings. Additional tests exercise the agent selector tree navigation and Active Agents group toggling behavior. Task and session database persistence tests pass (test_sqlite_backend_crud, test_task_store_tenant_isolation).
+**Last Updated**: February 16, 2026
 
 Total estimated timeline: 12-16 weeks (broken into major phases with parallel development tracks)
 
@@ -24,7 +24,7 @@ Total estimated timeline: 12-16 weeks (broken into major phases with parallel de
 | Remote mode (REST service, cross-host attach)                         | ⏳ Pending (T3.7)  | Milestone drafted; needs automated verification.                                                                                                                                           |
 | Inline validation & non-intrusive errors                              | ⏳ Pending (T3.9)  | Baseline error handling exists; expand coverage & snapshots.                                                                                                                               |
 | Status bar (backend, last op)                                         | ⏳ Pending (T3.9)  | Add assertions/goldens for backend indicator & last action.                                                                                                                                |
-| Persistence (last selections, theme)                                  | ⏳ Pending (T3.10) | Implement local-db-backed persistence & tests.                                                                                                                                             |
+| Persistence (last selections, theme)                                  | 🟡 Partial (T3.10) | Task/session DB persistence implemented; selections & theme persistence pending.                                                                                                           |
 | Autocomplete in editor (/@ menus)                                     | ✅ Met (T4.2)      | Full inline autocomplete with tui-textarea fork, nucleo matching, and comprehensive tests implemented.                                                                                     |
 | Theming & accessibility (high-contrast)                               | ⏳ Pending (T4.3)  | Themes described in PRD; add implementation & a11y tests.                                                                                                                                  |
 | Task-centric dashboard UI                                             | ⏳ Pending (T3.5)  | Complete dashboard implementation with task cards and branding.                                                                                                                            |
@@ -32,7 +32,41 @@ Total estimated timeline: 12-16 weeks (broken into major phases with parallel de
 
 **Interpretation:** Core infrastructure complete (MVVM, comprehensive multiplexer abstraction with all 11 backends, extensive testing framework). Settings Dialog ~85% implemented: UI/navigation complete, persistence layer fully wired with MCP config path support integrated through entire stack (Settings → ViewModel → TaskManager → AgentExecutor). apply_changes() now handles general and agent settings including MCP tools configuration. Inline autocomplete (T4.2) fully implemented with tui-textarea fork, nucleo matching, and comprehensive tests. Next priorities: Complete remaining apply_changes() fields, implement keyboard shortcut editing, then T3.4 Static dashboard rendering, T3.5 Dashboard UI implementation. Full PRD compliance requires completing T2.6, T3.5-T3.10 core functionality.
 
-### Recent Changes (Last 5 Commits - January 13, 2026)
+### Recent Changes (Last 5 Commits - February 16, 2026)
+
+<!-- cspell:disable-next-line -->
+
+**0. Task Manager Database Persistence (branch: feat/task-manager-db-persistance)**
+
+- ✅ Extended `tasks` table schema with new columns for launch context:
+  - `repository_id TEXT REFERENCES repository_catalog(id)` - FK to repository catalog
+  - `branch TEXT` - branch name at task creation
+  - `models TEXT` - JSON array of AgentChoice configurations
+- ✅ Updated `TaskRecord`, `CreateTaskParams`, `UpdateTaskParams` with new fields
+- ✅ Added first-class task methods to `DatabaseManager`:
+  - `create_task()`, `get_task()`, `list_tasks()`, `update_task()`, `get_task_sessions()`
+  - `get_repository_catalog_by_path()` for repository ID lookup
+- ✅ `LocalTaskManager.launch_task()` now persists tasks and sessions to database:
+  - Creates `TaskRecord` after workspace preparation
+  - Creates `SessionRecord` for each model instance (linked via `task_id`)
+  - Updates task status to "running" after successful launches
+- ✅ `get_initial_tasks()` now loads previously launched tasks from database:
+  - Converts `TaskRecord` to `TaskExecution` domain type
+  - Maps status strings to `TaskState` enum
+- ✅ Session/task status updates on completion:
+  - `handle_recorder_connection()` detects terminal status events
+  - Updates session status in database when Completed/Failed/Cancelled/Stopped
+  - `maybe_finalize_parent_task()` uses "worst status wins" heuristic
+- ✅ REST server updated to use first-class `TaskStore`:
+  - Creates parent `TaskRecord` before sessions
+  - Sessions properly link to parent task via `task_id`
+- **Files Modified**:
+  - `crates/ah-local-db/migrations/20260208000006_add_task_launch_context.up.sql` (new)
+  - `crates/ah-local-db/migrations/20260208000006_add_task_launch_context.down.sql` (new)
+  - `crates/ah-local-db/src/models.rs` - TaskRecord, CreateTaskParams, UpdateTaskParams, TaskStore
+  - `crates/ah-core/src/db/manager.rs` - DatabaseManager task methods
+  - `crates/ah-core/src/local_task_manager.rs` - launch_task(), get_initial_tasks(), status handling
+  - `crates/ah-rest-server/src/models.rs` - DatabaseSessionStore
 
 **1. MCP Tools Integration (commits: 91eea592, bf2eaca4)**
 
@@ -916,13 +950,18 @@ The TUI implementation provides these core capabilities:
 - Validation and ephemeral notifications covered with deterministic fake time.
 - Multiplexer status updates correctly with connection state changes.
 
-### T3.9 Persistence (Selections & Theme)
+### T3.9 Persistence (Selections & Theme) 🟡 **PARTIAL**
 
 **Deliverables**
 
 - Persist last **project/branch/agent** selection and **theme** in config (per repo/user).
 - Draft task auto-save functionality with localStorage integration.
 - Configuration persistence for multiplexer preferences and TUI settings.
+- ✅ **Task/Session Database Persistence** (February 16, 2026):
+  - Tasks and sessions persist to SQLite database
+  - `get_initial_tasks()` loads previously launched tasks on TUI startup
+  - Session status updates persisted on completion
+  - Parent task finalized when all child sessions complete
 
 **Automated Tests**
 
@@ -931,12 +970,15 @@ The TUI implementation provides these core capabilities:
 - `theme_persistence_switches_theme`: golden before/after theme toggle.
 - `draft_autosave_restores_on_reload`: Draft tasks persist and restore across TUI sessions.
 - `multiplexer_prefs_persistence`: Multiplexer settings saved and restored correctly.
+- ✅ `test_sqlite_backend_crud`: Task/session CRUD operations work correctly.
+- ✅ `test_task_store_tenant_isolation`: Multi-tenant task isolation enforced.
 
 **Verification Criteria**
 
 - No I/O flakes: use temp dirs; golden snapshots reflect theme and selection changes.
 - Draft auto-save works with debounced saves and proper invalidation logic.
 - Multiplexer preferences persist across TUI sessions.
+- ✅ Tasks survive TUI restart and appear in task list on reload.
 
 ## Testing Strategies for TUI Development
 
@@ -1214,22 +1256,30 @@ This dual approach ensures the TUI works correctly both as a user interface (Str
 
 - Artifacts produced in CI; docs up to date with current key bindings and flows.
 
-**T3.5 Task Creation and Launch (Local Mode)** (2 weeks)
+**T3.5 Task Creation and Launch (Local Mode)** (2 weeks) 🟡 **PARTIAL**
 
 - **Deliverables**:
   - Task creation workflow from dashboard input in local mode
-  - Local SQLite database integration for session management
+  - ✅ Local SQLite database integration for session management (February 16, 2026)
   - New window creation with split-pane layout (agent right, editor/shell left)
   - Session launch and monitoring integration with local executors
   - Error handling for failed task creation
   - Success feedback and session attachment
   - Local filesystem workspace provisioning
 
+- **Database Persistence Implementation** (February 16, 2026):
+  - ✅ `tasks` table extended with `repository_id`, `branch`, `models` columns
+  - ✅ `LocalTaskManager.launch_task()` creates `TaskRecord` and `SessionRecord` entries
+  - ✅ `get_initial_tasks()` loads previously launched tasks from database
+  - ✅ Session status updates persisted on completion (Completed/Failed/Cancelled/Stopped)
+  - ✅ Parent task status finalized when all child sessions complete
+  - ✅ REST server creates first-class `TaskRecord` with linked sessions
+
 - **Testing Strategy**:
   - Pre-scripted child process testing for deterministic multiplexer behaviors
   - pexpect-based terminal automation for screen content verification
   - Golden file testing for rendered terminal output
-  - Local database integration tests
+  - ✅ Local database integration tests (test_sqlite_backend_crud, test_task_store_tenant_isolation)
   - Workspace provisioning and cleanup tests
   - Error condition testing (multiplexer unavailable, permission issues)
   - Session lifecycle management tests
@@ -1237,7 +1287,7 @@ This dual approach ensures the TUI works correctly both as a user interface (Str
 - **Verification**:
   - Task creation workflow works end-to-end in local mode
   - Split-pane layouts created correctly for all supported multiplexers
-  - Session state properly persisted to local database
+  - ✅ Session state properly persisted to local database
   - Workspace isolation maintained between tasks
   - Error conditions handled gracefully with appropriate user feedback
   - Session monitoring and logs work correctly

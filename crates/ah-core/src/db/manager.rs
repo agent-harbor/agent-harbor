@@ -3,11 +3,14 @@
 
 //! Database integration for task and session persistence.
 
-use ah_local_db::models::{DraftRecord, DraftStore};
+use ah_local_db::models::{
+    DraftRecord, DraftStore, RepositoryCatalogRecord, RepositoryCatalogStore,
+};
 use ah_local_db::{
-    AgentRecord, AgentStore, Database, FsSnapshotRecord, FsSnapshotStore, RepoRecord, RepoStore,
-    RuntimeStore, SessionRecord, SessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore,
-    TenantContext,
+    AgentRecord, AgentStore, CreateTaskParams, Database, FsSnapshotRecord, FsSnapshotStore,
+    RepoRecord, RepoStore, RuntimeStore, SessionRecord, SessionStore, TaskFilter, TaskId,
+    TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskRecord, TaskStore, TenantContext,
+    UpdateTaskParams,
 };
 use ah_repo::VcsRepo;
 
@@ -207,5 +210,89 @@ impl DatabaseManager {
     /// Get access to the underlying database for advanced operations.
     pub fn database(&self) -> &Database {
         &self.db
+    }
+
+    // =========================================================================
+    // First-class Task operations (TaskStore)
+    // =========================================================================
+
+    /// Create a new task and return the created record.
+    ///
+    /// This uses the first-class TaskStore (not the legacy TaskLaunchParamsStore).
+    /// Tasks are the primary user-facing entity representing the user's unit of work.
+    pub async fn create_task(&self, params: &CreateTaskParams) -> crate::Result<TaskRecord> {
+        let tenant = TenantContext::default();
+        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        task_store
+            .create(params)
+            .await
+            .map_err(|e| crate::Error::generic(format!("Failed to create task: {}", e)))
+    }
+
+    /// Get a task by its ID.
+    ///
+    /// Returns None if the task doesn't exist.
+    pub async fn get_task(&self, id: &TaskId) -> crate::Result<Option<TaskRecord>> {
+        let tenant = TenantContext::default();
+        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        task_store
+            .get(id)
+            .await
+            .map_err(|e| crate::Error::generic(format!("Failed to get task: {}", e)))
+    }
+
+    /// List tasks with optional filtering.
+    pub async fn list_tasks(&self, filter: &TaskFilter) -> crate::Result<Vec<TaskRecord>> {
+        let tenant = TenantContext::default();
+        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        task_store
+            .list(filter)
+            .await
+            .map_err(|e| crate::Error::generic(format!("Failed to list tasks: {}", e)))
+    }
+
+    /// Update a task with the given parameters.
+    ///
+    /// Returns an error if the task doesn't exist.
+    pub async fn update_task(
+        &self,
+        id: &TaskId,
+        params: &UpdateTaskParams,
+    ) -> crate::Result<TaskRecord> {
+        let tenant = TenantContext::default();
+        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        task_store
+            .update(id, params)
+            .await
+            .map_err(|e| crate::Error::generic(format!("Failed to update task: {}", e)))
+    }
+
+    /// Get all sessions belonging to a task.
+    pub async fn get_task_sessions(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
+        let tenant = TenantContext::default();
+        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        task_store
+            .get_sessions(task_id)
+            .await
+            .map_err(|e| crate::Error::generic(format!("Failed to get task sessions: {}", e)))
+    }
+
+    // =========================================================================
+    // Repository Catalog operations
+    // =========================================================================
+
+    /// Look up a repository in the catalog by its path.
+    ///
+    /// Returns the repository record if found, or None if the repository
+    /// is not registered in the catalog.
+    pub async fn get_repository_catalog_by_path(
+        &self,
+        path: &str,
+    ) -> crate::Result<Option<RepositoryCatalogRecord>> {
+        let tenant = TenantContext::default();
+        let store = RepositoryCatalogStore::new(self.db.pool(), &tenant);
+        store.get_by_path(path).await.map_err(|e| {
+            crate::Error::generic(format!("Failed to lookup repository by path: {}", e))
+        })
     }
 }

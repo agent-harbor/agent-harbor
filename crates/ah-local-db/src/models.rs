@@ -79,6 +79,18 @@ pub struct TaskRecord {
     pub created_at: String,
     /// Timestamp when this task was last updated (ISO 8601 format)
     pub updated_at: String,
+    /// Repository ID linking to the repository_catalog table.
+    /// This enables proper tracking of which cataloged repository a task belongs to.
+    /// If None, the task was created before multi-repository support or the repository
+    /// was removed from the catalog.
+    pub repository_id: Option<String>,
+    /// Branch name at task creation time.
+    /// This is separate from repository_catalog.current_branch since tasks track their
+    /// original branch context, not the repository's current state.
+    pub branch: Option<String>,
+    /// JSON array of AgentChoice configurations used for this task.
+    /// Format: JSON array of AgentChoice objects (see ah-domain-types/src/task.rs)
+    pub models: Option<String>,
 }
 
 /// Parameters for creating a new task.
@@ -91,6 +103,12 @@ pub struct CreateTaskParams {
     pub prompt: String,
     /// Path to workspace directory for this task
     pub workspace_path: Option<String>,
+    /// Repository ID linking to the repository_catalog table.
+    pub repository_id: Option<String>,
+    /// Branch name at task creation time.
+    pub branch: Option<String>,
+    /// JSON array of AgentChoice configurations.
+    pub models: Option<String>,
 }
 
 /// Parameters for updating a task.
@@ -100,6 +118,12 @@ pub struct UpdateTaskParams {
     pub status: Option<String>,
     /// New workspace path
     pub workspace_path: Option<String>,
+    /// Repository ID linking to the repository_catalog table.
+    pub repository_id: Option<String>,
+    /// Branch name.
+    pub branch: Option<String>,
+    /// JSON array of AgentChoice configurations.
+    pub models: Option<String>,
 }
 
 /// Filter options for listing tasks.
@@ -147,8 +171,8 @@ impl<'a> TaskStore<'a> {
 
         sqlx::query(
             r#"
-            INSERT INTO tasks (id, tenant_id, prompt, workspace_path, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            INSERT INTO tasks (id, tenant_id, prompt, workspace_path, status, created_at, updated_at, repository_id, branch, models)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&id.0)
@@ -157,6 +181,9 @@ impl<'a> TaskStore<'a> {
         .bind(&params.workspace_path)
         .bind(&now)
         .bind(&now)
+        .bind(&params.repository_id)
+        .bind(&params.branch)
+        .bind(&params.models)
         .execute(self.pool)
         .await?;
 
@@ -172,7 +199,7 @@ impl<'a> TaskStore<'a> {
     pub async fn get(&self, id: &TaskId) -> crate::Result<Option<TaskRecord>> {
         let row = sqlx::query(
             r#"
-            SELECT id, prompt, workspace_path, status, created_at, updated_at
+            SELECT id, prompt, workspace_path, status, created_at, updated_at, repository_id, branch, models
             FROM tasks WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -204,18 +231,24 @@ impl<'a> TaskStore<'a> {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let status = params.status.as_ref().unwrap_or(&current.status);
         let workspace_path = params.workspace_path.as_ref().or(current.workspace_path.as_ref());
+        let repository_id = params.repository_id.as_ref().or(current.repository_id.as_ref());
+        let branch = params.branch.as_ref().or(current.branch.as_ref());
+        let models = params.models.as_ref().or(current.models.as_ref());
 
         // Include tenant_id in WHERE clause to prevent cross-tenant modification
         sqlx::query(
             r#"
             UPDATE tasks
-            SET status = ?, workspace_path = ?, updated_at = ?
+            SET status = ?, workspace_path = ?, updated_at = ?, repository_id = ?, branch = ?, models = ?
             WHERE id = ? AND tenant_id = ?
             "#,
         )
         .bind(status)
         .bind(workspace_path)
         .bind(&now)
+        .bind(repository_id)
+        .bind(branch)
+        .bind(models)
         .bind(&id.0)
         .bind(self.tenant.tenant_id().as_str())
         .execute(self.pool)
@@ -231,7 +264,7 @@ impl<'a> TaskStore<'a> {
     /// Only returns tasks belonging to the current tenant.
     pub async fn list(&self, filter: &TaskFilter) -> crate::Result<Vec<TaskRecord>> {
         let mut sql = String::from(
-            "SELECT id, prompt, workspace_path, status, created_at, updated_at \
+            "SELECT id, prompt, workspace_path, status, created_at, updated_at, repository_id, branch, models \
              FROM tasks WHERE tenant_id = ?",
         );
 
@@ -312,6 +345,9 @@ impl<'a> TaskStore<'a> {
             status: row.try_get(3)?,
             created_at: row.try_get(4)?,
             updated_at: row.try_get(5)?,
+            repository_id: row.try_get(6)?,
+            branch: row.try_get(7)?,
+            models: row.try_get(8)?,
         })
     }
 }
@@ -2470,6 +2506,9 @@ mod tests {
                 id: Some(TaskId(id.to_string())),
                 prompt: format!("Test prompt for task {}", id),
                 workspace_path: Some("/test/workspace".to_string()),
+                repository_id: None,
+                branch: None,
+                models: None,
             })
             .await
             .expect("Failed to insert test task");
@@ -3795,6 +3834,9 @@ mod tests {
                 id: Some(TaskId("test-task-default-tenant".to_string())),
                 prompt: "Test with default tenant".to_string(),
                 workspace_path: None,
+                repository_id: None,
+                branch: None,
+                models: None,
             })
             .await
             .expect("Should be able to create task with default tenant");
