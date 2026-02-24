@@ -3057,6 +3057,7 @@ dependencies = [
 name = "cargo-test-catalog"
 version = "0.2.0"
 dependencies = [
+ "ah-domain-types",
  "anyhow",
  "assert_cmd",
  "cargo_metadata",

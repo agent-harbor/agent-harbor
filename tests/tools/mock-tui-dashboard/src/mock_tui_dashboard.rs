@@ -14,7 +14,10 @@ use ah_core::{
 use ah_domain_types::ExperimentalFeature;
 use ah_repo::VcsRepo;
 use ah_rest_mock_client::MockRestClient;
-use ah_tui::{dashboard_loop::run_dashboard, settings::Settings, view::TuiDependencies};
+use ah_tui::{
+    dashboard_loop::run_dashboard, settings::Settings, terminal::TerminalConfig,
+    view::TuiDependencies,
+};
 use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
 use std::{fs::OpenOptions, sync::Arc};
 use strum::IntoEnumIterator;
@@ -25,10 +28,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Initialize tracing for key logging (disabled by default, enable with RUST_LOG=trace)
     // Output goes to tui-mvvm-trace.log file
+    let trace_path =
+        std::env::var("AH_TUI_TRACE_LOG").unwrap_or_else(|_| "tui-mvvm-trace.log".to_string());
     let trace_file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open("tui-mvvm-trace.log")
+        .open(&trace_path)
         .expect("Failed to open trace log file");
 
     tracing_subscriber::fmt()
@@ -73,6 +78,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Use local catalog directly for agent enumeration
     let agents_enumerator = local_catalog as Arc<dyn ah_core::AgentsEnumerator>;
 
+    // When AH_TUI_MINIMAL_TERMINAL=1 is set (by PTY-based integration tests),
+    // use a minimal terminal config that avoids pushing keyboard enhancement
+    // flags (kitty protocol) and mouse capture sequences. Basic PTYs from
+    // test harnesses like expectrl don't implement the kitty protocol, so
+    // crossterm's event reader never receives properly decoded key events
+    // when those flags are active.
+    let terminal_config = if std::env::var("AH_TUI_MINIMAL_TERMINAL").is_ok() {
+        tracing::warn!("AH_TUI_MINIMAL_TERMINAL set — using TerminalConfig::minimal()");
+        Some(TerminalConfig::minimal())
+    } else {
+        tracing::warn!("AH_TUI_MINIMAL_TERMINAL not set — using TerminalConfig::default()");
+        None
+    };
+
     let deps = TuiDependencies {
         tui_config: ah_tui::tui_config::TuiConfig::default(),
         workspace_files,
@@ -91,6 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         settings,
         current_repository: None,
         experimental_features,
+        terminal_config,
     };
 
     // Run the dashboard (handles its own signal/panic handling)

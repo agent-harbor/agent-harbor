@@ -3271,6 +3271,45 @@ pub fn parse_bool_flag(s: &str) -> Result<bool> {
     }
 }
 
+/// Derive the FUSE mount point from an AgentFS daemon socket path.
+///
+/// When `AH_DEV_MODE` is not set in the current process but the daemon was started
+/// with worktree isolation, `get_default_mount_point()` returns the non-isolated
+/// path (e.g. `/run/user/1018/agentfs`). This function extracts the worktree suffix
+/// directly from the socket path to find the correct mount point.
+///
+/// Socket path structure (with worktree isolation):
+///   `{runtime_dir}/agentfsd/{worktree_suffix}/{socket_name}`
+///   → mount: `{runtime_dir}/agentfs-{worktree_suffix}`
+///
+/// Socket path structure (without isolation):
+///   `{runtime_dir}/agentfsd/{socket_name}`
+///   → mount: `{runtime_dir}/agentfs`
+#[cfg(target_os = "linux")]
+fn derive_mount_point_from_socket(socket: &Path) -> Option<std::path::PathBuf> {
+    // socket  = /run/user/1018/agentfsd/agent-harbor-4-c8b5deda/ah-fs-snapshots-daemon
+    // parent  = /run/user/1018/agentfsd/agent-harbor-4-c8b5deda
+    let parent = socket.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+
+    // grandparent = /run/user/1018/agentfsd
+    let grandparent = parent.parent()?;
+    let gp_name = grandparent.file_name()?.to_str()?;
+
+    if gp_name == "agentfsd" {
+        // Worktree-isolated: the intermediate directory is the suffix.
+        // runtime_dir = /run/user/1018
+        let runtime_dir = grandparent.parent()?;
+        Some(runtime_dir.join(format!("agentfs-{}", parent_name)))
+    } else if parent_name == "agentfsd" {
+        // No worktree suffix — socket is directly in agentfsd/.
+        let runtime_dir = parent.parent()?;
+        Some(runtime_dir.join("agentfs"))
+    } else {
+        None
+    }
+}
+
 /// Normalize an AgentFS control endpoint path for the current platform.
 #[cfg(feature = "agentfs")]
 fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) -> PathBuf {
@@ -3312,6 +3351,26 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
 
         if fuse_control.exists() {
             return fuse_control;
+        }
+
+        // Fallback: derive mount point from socket endpoint structure.
+        //
+        // When AH_DEV_MODE is not set in the current process (e.g. the `ah` binary
+        // was invoked by a test script that didn't propagate the env var), but the
+        // daemon was started with worktree isolation, get_default_mount_point()
+        // returns the non-isolated path. We can still find the correct mount by
+        // extracting the worktree suffix embedded in the socket path.
+        if let Some(derived_mount) = derive_mount_point_from_socket(endpoint) {
+            let derived_control = derived_mount.join(".agentfs/control");
+            tracing::debug!(
+                target: "ah::sandbox::agentfs",
+                derived_mount = %derived_mount.display(),
+                derived_control = %derived_control.display(),
+                "Trying derived mount point from socket path structure"
+            );
+            if derived_control.exists() {
+                return derived_control;
+            }
         }
 
         // Fallback: return endpoint as-is (may be a direct control file path)

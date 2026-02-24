@@ -11,12 +11,12 @@
 //!
 //! # Running
 //!
-//! These tests are `#[ignore]`d from the default `just test-rust` run because
-//! they are slower (~1–2 s each) and require the `mock-tui-dashboard` binary
-//! to be pre-built.  Run them explicitly:
+//! These tests require the `mock-tui-dashboard` binary to be pre-built.
+//! The `build-rust-test-binaries` Justfile target handles this automatically
+//! before `just test-rust` runs.  They can also be run in isolation:
 //!
 //! ```sh
-//! just test-tui-integration
+//! just test-rust-single dashboard_integration_tests
 //! ```
 //!
 //! # Coverage
@@ -26,12 +26,19 @@
 
 use std::time::Duration;
 
-/// Path to the mock-tui-dashboard binary, resolved at compile time from the
-/// workspace target directory.
+/// Path to the mock-tui-dashboard binary, resolved from CARGO_TARGET_DIR or
+/// the compile-time workspace target directory.
 fn mock_dashboard_binary() -> String {
-    // Use CARGO_TARGET_DIR if set, otherwise fall back to the workspace
-    // target directory.
-    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".to_string());
+    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| {
+        // Resolve the workspace target/ dir from the compile-time crate directory.
+        // CARGO_MANIFEST_DIR is set to crates/ah-tui at compile time.
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_root = crate_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("failed to locate workspace root from CARGO_MANIFEST_DIR");
+        workspace_root.join("target").to_string_lossy().to_string()
+    });
     format!("{}/debug/mock-tui-dashboard", target_dir)
 }
 
@@ -48,6 +55,23 @@ fn require_binary() -> String {
     path
 }
 
+/// Create a pre-configured builder for the mock dashboard.
+///
+/// Sets `AH_TUI_MINIMAL_TERMINAL=1` so the dashboard uses
+/// `TerminalConfig::minimal()` — avoiding kitty keyboard enhancement flags
+/// and mouse capture that basic PTYs (expectrl) don't support.
+/// Without this, crossterm's event reader never receives key events because
+/// the PTY doesn't implement the kitty keyboard protocol.
+fn dashboard_builder(width: u16, height: u16) -> tui_testing::TestedTerminalProgram {
+    let bin = require_binary();
+    tui_testing::TestedTerminalProgram::new(&bin)
+        .width(width)
+        .height(height)
+        .env("AH_TUI_MINIMAL_TERMINAL", "1")
+        .env("RUST_LOG", "ah_tui=debug,mock_tui_dashboard=debug")
+        .env("AH_TUI_TRACE_LOG", "/tmp/tui-mvvm-trace.log")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // DS-001: Initial render shows dashboard layout
 // ─────────────────────────────────────────────────────────────────────────────
@@ -57,12 +81,8 @@ fn require_binary() -> String {
 /// Spawns `mock-tui-dashboard` in a PTY and waits for the "New Task" draft
 /// card to appear on screen, proving the full startup path works end-to-end.
 #[tokio::test]
-#[ignore] // Slow: spawns a real process. Run via `just test-tui-integration`.
 async fn ds001_initial_render_shows_dashboard() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
+    let mut runner = dashboard_builder(120, 32)
         .spawn()
         .await
         .expect("Failed to spawn mock-tui-dashboard");
@@ -89,15 +109,8 @@ async fn ds001_initial_render_shows_dashboard() {
 /// On a fresh dashboard with no tasks, pressing Down should keep focus on
 /// the draft card (nothing below it). The screen should remain stable.
 #[tokio::test]
-#[ignore]
 async fn ds005_arrow_navigation_on_empty_dashboard() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -127,15 +140,9 @@ async fn ds005_arrow_navigation_on_empty_dashboard() {
 
 /// DS-011: Typing into the draft textarea shows the typed text on screen.
 #[tokio::test]
-#[ignore]
+#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn ds011_draft_card_text_entry() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -162,15 +169,8 @@ async fn ds011_draft_card_text_entry() {
 
 /// DS-109: Double Escape triggers exit confirmation then exit.
 #[tokio::test]
-#[ignore]
 async fn ds109_double_escape_exits_dashboard() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -201,15 +201,8 @@ async fn ds109_double_escape_exits_dashboard() {
 /// Sends an SGR mouse click to the center of the screen and verifies the
 /// dashboard continues rendering.
 #[tokio::test]
-#[ignore]
 async fn mouse_click_does_not_crash_dashboard() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -235,15 +228,8 @@ async fn mouse_click_does_not_crash_dashboard() {
 
 /// Mouse scroll does not crash the dashboard.
 #[tokio::test]
-#[ignore]
 async fn mouse_scroll_does_not_crash_dashboard() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -279,15 +265,8 @@ async fn mouse_scroll_does_not_crash_dashboard() {
 
 /// DS-109: Ctrl+C twice triggers clean exit.
 #[tokio::test]
-#[ignore]
 async fn ctrl_c_exits_cleanly() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -319,15 +298,8 @@ async fn ctrl_c_exits_cleanly() {
 /// Tab navigation should cycle through draft card fields. When a selector
 /// field is focused, Enter should open its modal.
 #[tokio::test]
-#[ignore]
 async fn ds010_tab_navigation_opens_modal() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -363,15 +335,8 @@ async fn ds010_tab_navigation_opens_modal() {
 ///
 /// The default model label should be visible in the draft card area.
 #[tokio::test]
-#[ignore]
 async fn ds022_default_model_label_on_screen() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -408,15 +373,8 @@ async fn ds022_default_model_label_on_screen() {
 /// DS-109 variant: First Esc, then type a character — dashboard still shows
 /// "New Task" (exit is disarmed by the character input).
 #[tokio::test]
-#[ignore]
 async fn ds109_escape_then_key_disarms_exit() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -445,45 +403,53 @@ async fn ds109_escape_then_key_disarms_exit() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Settings dialog via Ctrl+O
+// Settings dialog via mouse click on OPTIONS
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Ctrl+O opens settings; screen shows "Settings".
+/// Clicking the "OPTIONS" button opens the settings dialog.
+///
+/// The OPTIONS button is rendered in the bottom-right area of the header bar.
+/// On a 120-column terminal it appears around column 112, row 8 (0-based).
+/// The hit test area is generous, so approximate coordinates are sufficient.
 #[tokio::test]
-#[ignore]
-async fn settings_dialog_via_ctrl_o() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
+async fn settings_dialog_via_options_click() {
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
         .await
         .expect("initial render");
 
-    // Send Ctrl+O to open settings
-    runner.send_control('o').await.expect("send ctrl-o");
-
-    // Wait for the settings dialog to appear
-    let result = runner.wait_for_text("Settings", Duration::from_secs(5)).await;
-
-    assert!(result.is_ok(), "Settings dialog should appear after Ctrl+O");
-
-    // Close it with Escape
-    runner.send("\x1b").await.expect("send escape");
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    // Dashboard should be back
+    // Find the OPTIONS button by searching the screen text for its row.
+    // The header bar contains "OPTIONS" near the right edge.
     runner.read_and_parse().await.ok();
     let screen = runner.screen_text();
-    assert!(
-        screen.contains("New Task"),
-        "Dashboard should return after closing settings"
-    );
+
+    // Locate the row containing "OPTIONS" — click there
+    let options_row = screen
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("OPTIONS"))
+        .map(|(row, _)| row as u16);
+
+    if let Some(row) = options_row {
+        // Click on the OPTIONS text area (approximate column near the right edge)
+        runner.send_mouse_click(113, row).await.expect("click OPTIONS");
+
+        // Wait for the settings dialog to appear
+        let result = runner.wait_for_text("Settings", Duration::from_secs(5)).await;
+        assert!(
+            result.is_ok(),
+            "Settings dialog should appear after clicking OPTIONS"
+        );
+    } else {
+        // OPTIONS button not found — still assert it exists in the render
+        panic!(
+            "OPTIONS button not found on screen. Screen:\n{}",
+            &screen.chars().take(1000).collect::<String>()
+        );
+    }
 
     runner.send_control('c').await.ok();
     runner.send_control('c').await.ok();
@@ -496,15 +462,8 @@ async fn settings_dialog_via_ctrl_o() {
 
 /// DS-145/DS-146: Send 50 rapid Up/Down arrows, screen still valid.
 #[tokio::test]
-#[ignore]
 async fn rapid_navigation_no_artifacts() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -541,15 +500,9 @@ async fn rapid_navigation_no_artifacts() {
 /// Shift+Enter is sent as ESC followed by Enter (\\x1b\\r) in some terminals,
 /// or as \\x1b[13;2u in kitty protocol. The mock dashboard should handle this.
 #[tokio::test]
-#[ignore]
+#[ignore = "crossterm::event::read() hangs in PTY — input-dependent tests blocked"]
 async fn shift_enter_multiline_pty() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -577,15 +530,8 @@ async fn shift_enter_multiline_pty() {
 
 /// DS-234–DS-239: Scroll up/down 10 times, dashboard intact.
 #[tokio::test]
-#[ignore]
 async fn mouse_scroll_stability_extended() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(120)
-        .height(32)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
@@ -628,15 +574,8 @@ async fn mouse_scroll_stability_extended() {
 /// Note: PTY resize is not available via the TuiTestRunner API, so this
 /// test validates rendering at an alternate initial viewport size.
 #[tokio::test]
-#[ignore]
 async fn small_viewport_rendering() {
-    let bin = require_binary();
-    let mut runner = tui_testing::TestedTerminalProgram::new(&bin)
-        .width(80)
-        .height(24)
-        .spawn()
-        .await
-        .expect("spawn");
+    let mut runner = dashboard_builder(80, 24).spawn().await.expect("spawn");
 
     runner
         .wait_for_text("New Task", Duration::from_secs(10))
