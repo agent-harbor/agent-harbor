@@ -3,18 +3,18 @@ source: crates/ah-tui/tests/dashboard_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║──┤ Existing Tasks ├────────────────────────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌Task 0─────────────────────────────────────────┐  ┌Task 1─────────────────────────────────────────┐║
-║│test-repo • main                               │  │test-repo • main                               │║
-║│● Running • 00:00      Info Logs Open Interrupt│  │● Running • 00:00      Info Logs Open Interrupt│║
-║│GPT-5         ╭┤ Select Branch — agent-harbor ├────────────────────────────────────╮              │║
-║└──────────────│                                                                    │ ─────────────┘║
-║               │ Type to search branches...                                 + New   │               ║
-║               │ ────────────────────────────────────────────────────────────────── │               ║
-║               │ * main ✓ +0 -0                                                     │               ║
-║               │ ○ feature/auth +5 -0                                               │               ║
-║               │ ○ feature/payments +3 -2                                           │               ║
-║               │ ○ bugfix/login +1 -0                                               │               ║
+║  ╭──────────╮                                                                                      ║
+║╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────────╮║
+║│ ╰──────────╯                                                                                     │║
+║│  Describe what you want the agent to do...                                                       │║
+║│              ╭┤ Select Branch — agent-harbor ├────────────────────────────────────╮              │║
+║│              │                                                                    │              │║
+║│              │ Type to search branches...                                 + New   │              │║
+║│              │ ────────────────────────────────────────────────────────────────── │              │║
+║│ ╭─────────┬──│ * main ✓ +0 -0                                                     │ ───────────╮ │║
+║╰─┤ ⚔ ARENA │ 📁  ○ feature/auth +5 -0                                               │  ≡ OPTIONS ├─╯║
+║  ╰─────────┴──│ ○ feature/payments +3 -2                                           │ ───────────╯  ║
+║───────────────│ ○ bugfix/login +1 -0                                               │  creator:all │║
 ║               │ ◈ release/v2.0 +12 -0                                              │               ║
 ║               │                                                                    │               ║
 ║               │                                                                    │               ║

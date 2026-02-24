@@ -3,18 +3,18 @@ source: crates/ah-tui/tests/dashboard_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║──┤ Existing Tasks ├────────────────────────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌Task╭┤ Settings ├────────────────────────────────────────────────────────────────────────────╮────┐║
-║│test│                                                                                        │    │║
-║│● Ru│        General        Keyboard Shortcuts     Agent Settings        Active Agents       │ upt│║
-║│GPT-│                                                                                        │    │║
-║└────│ ────────────────────────────────────────────────────────────────────────────────────   │ ───┘║
-║     │ General Options                                                                        │     ║
-║     │                                                                                        │     ║
-║     │   Theme               catppuccin-mocha         Visual theme for the TUI                │     ║
-║     │   Font Style          Unicode                  Font rendering style                    │     ║
-║     │   High Contrast       Off                      Enhanced contrast for accessibility     │     ║
-║     │   Activity Lines      3                        Number of activity lines per card       │     ║
+║  ╭──────────╮                                                                                      ║
+║╭─┤ N╭┤ Settings ├────────────────────────────────────────────────────────────────────────────╮────╮║
+║│ ╰──│                                                                                        │    │║
+║│  De│        General        Keyboard Shortcuts     Agent Settings        Active Agents       │    │║
+║│    │                                                                                        │    │║
+║│    │ ────────────────────────────────────────────────────────────────────────────────────   │    │║
+║│    │ General Options                                                                        │    │║
+║│    │                                                                                        │    │║
+║│ ╭──│   Theme               catppuccin-mocha         Visual theme for the TUI                │ ─╮ │║
+║╰─┤ ⚔│   Font Style          Unicode                  Font rendering style                    │  ├─╯║
+║  ╰──│   High Contrast       Off                      Enhanced contrast for accessibility     │ ─╯  ║
+║─────│   Activity Lines      3                        Number of activity lines per card       │ ll │║
 ║     │   Card Height         20                       Default height for task cards           │     ║
 ║     │   Dialog Style        Default                  Selection dialog display style          │     ║
 ║     │   Word Wrap           On                       Wrap long lines in text areas           │     ║
