@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/dashboard_view_render.rs
-assertion_line: 714
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
@@ -15,11 +14,11 @@ expression: snapshot
 ║│ ╭─────────┬──────────┬────────────┬───────────╮                             ╭──────┬───────────╮ │║
 ║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
 ║  ╰─────────┴──────────┴────────────┴───────────╯                             ╰──────┴───────────╯  ║
-║──┤ Existing Tasks ├────────────────────────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌Implement JWT auth─────────────────────────────┐                                                   ║
-║│agent-harbor • feature/auth                    │                                                   ║
-║│● Running • 14:30      Info Logs Open Interrupt│                                                   ║
-║└───────────────────────────────────────────────┘                                                   ║
+║───────────────────────────│ TASKS │───────────────────────────│ repo:all  status:all  creator:all │║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║

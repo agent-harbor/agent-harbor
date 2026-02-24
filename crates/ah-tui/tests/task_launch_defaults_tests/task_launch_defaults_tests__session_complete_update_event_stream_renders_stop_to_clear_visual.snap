@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/task_launch_defaults_tests.rs
-assertion_line: 1492
 expression: after
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -15,12 +14,12 @@ expression: after
 ║│ ╭─────────┬───────────┬────────┬────────────────────────╮╭──────┬───────────╮ ║
 ║╰─┤ ⚔ ARENA │ 📁  ah-tui │ ○ main │ 🤖  Codex gpt-5.2-codex ├┤ ⏎ GO │ ≡ OPTIONS ├─║
 ║  ╰─────────┴───────────┴────────┴────────────────────────╯╰──────┴───────────╯ ║
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌⏸ [IDLE] Trigger session-complete …──┐                                         ║
-║│ah-tui • main                        │                                         ║
-║│⏸ Idle • 12:00    Info Logs Open Kill│                                         ║
-║└─────────────────────────────────────┘                                         ║
+║─────────────────│ TASKS │─────────────────│ repo:all  status:all  creator:all │║
 ║                                                                                ║
+║ ╭Trigger session-complete visual tr…──╮                                        ║
+║ │                                     │                                        ║
+║ │                                     │                                        ║
+║ ╰─⏸ Idle • 12:00───Info Logs Open Kill╯                                        ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
