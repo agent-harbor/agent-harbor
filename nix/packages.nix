@@ -172,22 +172,34 @@
               done
             done
 
-            # Verify no /nix/store references remain in the binaries
+            # Rewrite install names of all bundled dylibs so they don't reference /nix/store.
+            # The install name is the dylib's own identity (first entry in otool -L after
+            # the binary path line). Without this, the verification step would flag them.
+            for lib in $out/lib/*; do
+              if file "$lib" | grep -q "Mach-O"; then
+                lib_name=$(basename "$lib")
+                install_name_tool -id "@loader_path/$lib_name" "$lib" 2>/dev/null || true
+              fi
+            done
+
+            # Verify no /nix/store references remain in linked dylibs.
+            # Note: tail -n +2 skips the first line of otool -L output which is
+            # the binary's own identity (a /nix/store path since $out is in the store).
             echo "Verifying portability..."
             for bin in $out/bin/*; do
               if file "$bin" | grep -q "Mach-O"; then
-                if otool -L "$bin" 2>/dev/null | grep -q "/nix/store"; then
+                if otool -L "$bin" 2>/dev/null | tail -n +2 | grep -q "/nix/store"; then
                   echo "ERROR: $bin still references /nix/store:"
-                  otool -L "$bin" | grep "/nix/store"
+                  otool -L "$bin" | tail -n +2 | grep "/nix/store"
                   exit 1
                 fi
               fi
             done
             for lib in $out/lib/*; do
               if file "$lib" | grep -q "Mach-O"; then
-                if otool -L "$lib" 2>/dev/null | grep -q "/nix/store"; then
+                if otool -L "$lib" 2>/dev/null | tail -n +2 | grep -q "/nix/store"; then
                   echo "ERROR: $lib still references /nix/store:"
-                  otool -L "$lib" | grep "/nix/store"
+                  otool -L "$lib" | tail -n +2 | grep "/nix/store"
                   exit 1
                 fi
               fi
@@ -1041,6 +1053,9 @@
         sandbox-tools = sandbox-tools;
         pjdfstest = pjdfstest;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
+        # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
+        # Cross-platform: all inputs provide both Linux and macOS builds.
+        ai-coding-agents = ai-coding-agents;
         default = ah-binary;
       }
       # M13: Linux-only split packages for modular installation
@@ -1059,8 +1074,6 @@
         docker-image = docker-image;
         # M18: Admin API Docker image for multi-tenant deployments
         docker-image-admin-api = docker-image-admin-api;
-        # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
-        ai-coding-agents = ai-coding-agents;
         # M17: Portable AI tool binaries for lightweight packaging
         codex-portable = codex-portable;
         codex-acp-portable = codex-acp-portable;
