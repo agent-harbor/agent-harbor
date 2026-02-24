@@ -1036,7 +1036,8 @@ fn renders_task_search_modal() {
         let mut vm = common::build_view_model();
         let background_cards = common::make_minimal_task_cards(3);
         vm.task_cards.extend(background_cards);
-        vm.task_search_query = "harbor".to_string();
+        vm.task_search_filtered_indices = (0..vm.task_cards.len()).collect();
+        vm.task_search_query = "task".to_string();
         vm.open_modal(ModalState::TaskSearch);
         vm.focus_element = DashboardFocusState::ModalElement;
         vm.update_footer();
@@ -1135,6 +1136,7 @@ fn renders_task_card_actions_bottom_aligned_when_selected() {
             }
         }
         vm.task_cards.extend(cards);
+        vm.task_search_filtered_indices = (0..vm.task_cards.len()).collect();
         vm.focus_element = DashboardFocusState::ExistingTask(0);
         vm.update_footer();
 
