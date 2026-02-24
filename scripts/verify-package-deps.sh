@@ -457,6 +457,11 @@ verify_package() {
     return 1
   fi
 
+  # Ensure we have read/traverse access to all extracted files.
+  # Nix store files often have restrictive permissions that prevent find from
+  # traversing directories (e.g., mode 444 files, mode 555 directories).
+  chmod -R u+rwX "$extract_dir" 2>/dev/null || true
+
   # Find all files and check for ELF binaries
   info "Scanning for ELF binaries..."
   local found_binaries=0
