@@ -336,14 +336,19 @@ struct GridGeometry {
     v_gap: u16,
 }
 
-fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
-    // UX: full-screen 2×4 grid — up to eight agent cards fill the entire viewport.
-    // Scrolling/paging shows additional tasks beyond the visible page.
-    const MAX_COLUMNS: u16 = 2;
-    const MAX_ROWS: u16 = 4;
-    const MIN_CARD_WIDTH: u16 = 34;
-    const H_GAP: u16 = 1;
-    const V_GAP: u16 = 0;
+// UX: full-screen 2×4 grid — up to eight agent cards fill the entire viewport.
+// Scrolling/paging shows additional tasks beyond the visible page.
+const MAX_COLUMNS: u16 = 2;
+const DEFAULT_MAX_ROWS: u16 = 4;
+const MIN_CARD_WIDTH: u16 = 34;
+const MIN_CARD_HEIGHT: u16 = 4;
+const H_GAP: u16 = 1;
+const V_GAP: u16 = 0;
+// Arena cards need more vertical room to show both agent panes.
+const ARENA_MIN_CARD_HEIGHT: u16 = 5;
+
+fn compute_task_grid_geometry(area: Rect, max_rows: u16) -> GridGeometry {
+    let max_rows = max_rows.clamp(1, DEFAULT_MAX_ROWS);
 
     let mut columns = 1;
     for candidate in 2..=MAX_COLUMNS {
@@ -369,9 +374,8 @@ fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
     // Card height is computed dynamically so up to four rows plus gaps
     // fill the entire available height. A minimum of 4 ensures there is at
     // least room for the border + header + one content line.
-    const MIN_CARD_HEIGHT: u16 = 4;
-    let total_v_gaps = MAX_ROWS.saturating_sub(1).saturating_mul(V_GAP);
-    let card_height = (area.height.saturating_sub(total_v_gaps) / MAX_ROWS).max(MIN_CARD_HEIGHT);
+    let total_v_gaps = max_rows.saturating_sub(1).saturating_mul(V_GAP);
+    let card_height = (area.height.saturating_sub(total_v_gaps) / max_rows).max(MIN_CARD_HEIGHT);
 
     let rows = if card_height == 0 {
         0
@@ -379,7 +383,7 @@ fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
         // Max rows such that rows*card_height + (rows-1)*V_GAP <= area.height.
         area.height.saturating_add(V_GAP) / (card_height.saturating_add(V_GAP))
     };
-    let rows = rows.min(MAX_ROWS);
+    let rows = rows.min(max_rows);
 
     GridGeometry {
         columns,
@@ -408,6 +412,23 @@ fn grid_cell_rect(area: Rect, geom: GridGeometry, row: u16, col: u16) -> Rect {
         width: geom.card_widths[col as usize],
         height: geom.card_height,
     }
+}
+
+fn pick_max_rows_for_area(area: Rect, has_arena_cards: bool) -> u16 {
+    if !has_arena_cards {
+        return DEFAULT_MAX_ROWS;
+    }
+
+    let mut chosen = DEFAULT_MAX_ROWS;
+    for rows in (1..=DEFAULT_MAX_ROWS).rev() {
+        let total_v_gaps = rows.saturating_sub(1).saturating_mul(V_GAP);
+        let card_height = (area.height.saturating_sub(total_v_gaps) / rows).max(MIN_CARD_HEIGHT);
+        if card_height >= ARENA_MIN_CARD_HEIGHT {
+            chosen = rows;
+            break;
+        }
+    }
+    chosen
 }
 
 fn render_tasks_grid(
@@ -446,6 +467,14 @@ fn render_tasks_grid(
     // Keep the draft section visible while navigating "at the top" of the dashboard.
     // Once the focused task would require a grid row scroll, we collapse drafts so the
     // task list can take the full viewport.
+    let has_arena_cards = filtered_task_indices.iter().any(|idx| {
+        view_model
+            .task_cards
+            .get(*idx)
+            .and_then(|card| card.lock().ok())
+            .map_or(false, |card| card.arena.is_some())
+    });
+
     let keep_drafts_for_task_focus = focused_task_pos.is_some_and(|task_pos| {
         let mut preview_cursor_y = area.y;
         for card in &view_model.draft_cards {
@@ -472,7 +501,8 @@ fn render_tasks_grid(
             width: area.width,
             height: max_y.saturating_sub(preview_cursor_y),
         };
-        let preview_geom = compute_task_grid_geometry(preview_grid);
+        let preview_max_rows = pick_max_rows_for_area(preview_grid, has_arena_cards);
+        let preview_geom = compute_task_grid_geometry(preview_grid, preview_max_rows);
         let preview_columns = preview_geom.columns.max(1) as usize;
         let preview_rows = preview_geom.rows as usize;
         preview_rows > 0 && (task_pos / preview_columns) < preview_rows
@@ -597,7 +627,9 @@ fn render_tasks_grid(
         height: grid_area.height.saturating_sub(grid_pad_y.saturating_mul(2)),
     };
 
-    let geom = compute_task_grid_geometry(grid_area);
+    let max_rows = pick_max_rows_for_area(grid_area, has_arena_cards);
+
+    let geom = compute_task_grid_geometry(grid_area, max_rows);
     view_model.task_grid_columns = geom.columns.max(1);
     let capacity = (geom.columns as usize).saturating_mul(geom.rows as usize);
 
@@ -1017,51 +1049,64 @@ fn render_compact_task_card(
         Style::default().fg(state_color).add_modifier(Modifier::DIM)
     };
 
+    let is_arena_card = card.arena.is_some();
     let content_pad_x = 1u16;
-    let content_pad_y = 1u16;
+    let content_pad_y = if is_arena_card { 0u16 } else { 1u16 };
     let content_x = inner.x.saturating_add(content_pad_x);
     let content_y = inner.y.saturating_add(content_pad_y);
     let content_width = inner.width.saturating_sub(content_pad_x.saturating_mul(2));
     let content_height = inner.height.saturating_sub(content_pad_y.saturating_mul(2));
 
-    // Row 0: repo/branch
-    if content_height >= 1 && content_width > 0 {
-        frame.render_widget(
-            Paragraph::new(repo_branch).style(Style::default().fg(theme.muted)),
-            Rect {
-                x: content_x,
-                y: content_y,
-                width: content_width,
-                height: 1,
-            },
-        );
-    }
+    let show_arena_metadata = !is_arena_card || content_height >= ARENA_MIN_CARD_HEIGHT;
+    if show_arena_metadata {
+        // Row 0: repo/branch
+        if content_height >= 1 && content_width > 0 {
+            frame.render_widget(
+                Paragraph::new(repo_branch).style(Style::default().fg(theme.muted)),
+                Rect {
+                    x: content_x,
+                    y: content_y,
+                    width: content_width,
+                    height: 1,
+                },
+            );
+        }
 
-    // Row 1: status + action button (right aligned)
-    let status_row = Rect {
-        x: content_x,
-        y: content_y.saturating_add(1),
-        width: content_width,
-        height: 1,
-    };
+        // Row 1: status + action button (right aligned)
+        let status_row = Rect {
+            x: content_x,
+            y: content_y.saturating_add(1),
+            width: content_width,
+            height: 1,
+        };
 
-    if inner.height >= 2 {
-        frame.render_widget(
-            Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                .style(status_style),
-            status_row,
-        );
+        if inner.height >= 2 {
+            frame.render_widget(
+                Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
+                    .style(status_style),
+                status_row,
+            );
+        }
     }
 
     if let Some(arena) = &card.arena {
         // Row 2+: arena panes
-        if content_height >= 3 {
-            let arena_area = Rect {
+        let arena_area = if show_arena_metadata {
+            Rect {
                 x: content_x,
                 y: content_y.saturating_add(2),
                 width: content_width,
                 height: content_height.saturating_sub(2),
-            };
+            }
+        } else {
+            Rect {
+                x: content_x,
+                y: content_y,
+                width: content_width,
+                height: content_height,
+            }
+        };
+        if arena_area.height >= 3 {
             let arena_zones = render_arena_task_contents(frame, arena_area, arena, theme, card_bg);
             hit_zones.arena_keep_left = arena_zones.keep_left;
             hit_zones.arena_keep_right = arena_zones.keep_right;
