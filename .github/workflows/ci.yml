@@ -56,15 +56,14 @@ jobs:
           devshell: default
 
       - name: Run Lint
-        run: nix develop -c sh -c 'yarn && prek run --all-files'
+        run: yarn && prek run --all-files
 
       # Binary size tracking - build release binaries and track sizes over time
       - name: Build release binaries
-        run: nix develop -c cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+        run: cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
 
       - name: Collect binary size metrics
-        # Use nix shell to provide only gawk, avoiding devshell hook output in the JSON
-        run: nix shell nixpkgs#gawk -c ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
+        run: ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
 
       - name: Store binary size benchmark
         # Only run on main where gh-pages branch exists for benchmark storage
