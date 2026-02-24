@@ -1929,7 +1929,10 @@ mod fuse {
         pub label: Option<String>,
     }
 
+    // Scaffolding for FUSE-based snapshot export (mirrors the working interpose path
+    // in AgentFsSession). Will be wired up when FUSE transport supports exports.
     #[derive(Clone)]
+    #[allow(dead_code)]
     pub struct SnapshotExportRecord {
         pub path: PathBuf,
         pub cleanup_token: String,
@@ -2258,6 +2261,9 @@ mod fuse {
             }
         }
 
+        // Scaffolding for FUSE-based snapshot export (mirrors AgentFsClient::snapshot_export).
+        // Will be called when FuseSession implements export support.
+        #[allow(dead_code)]
         pub fn snapshot_export(
             &self,
             snapshot: &str,
@@ -2277,6 +2283,7 @@ mod fuse {
             }
         }
 
+        #[allow(dead_code)]
         pub fn snapshot_export_release(&self, cleanup_token: &str) -> Result<()> {
             let request = Request::snapshot_export_release(cleanup_token.to_string());
             match self.send_request(request)? {
@@ -2312,6 +2319,9 @@ struct FuseSession {
     branch_id: String,
     current_snapshot: Mutex<Option<String>>,
     mode: WorkingCopyMode,
+    // Scaffolding for FUSE-based snapshot export cleanup on session teardown
+    // (mirrors AgentFsSession::readonly_exports in the interpose path).
+    #[allow(dead_code)]
     readonly_exports: Vec<ReadonlyExport>,
 }
 
