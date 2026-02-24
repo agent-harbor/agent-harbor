@@ -476,12 +476,12 @@ jobs:
 
       - name: Verify .deb package (${{ matrix.distro }})
         run: |
-          # Test the CLI package which has minimal inter-package dependencies
-          # (only fuse3 and tmux from apt). The combined agent-harbor package
-          # depends on agent-harbor-ai-tools which isn't in apt repos.
-          DEB_FILE=$(find dist -name "agent-harbor-cli_*.deb" -type f | head -1)
+          # Test the FS package which has no inter-package dependencies
+          # (only depends on fuse3 from apt). Other packages depend on
+          # agent-harbor-fs which isn't in apt repos.
+          DEB_FILE=$(find dist -name "agent-harbor-fs_*.deb" -type f | head -1)
           if [ -z "$DEB_FILE" ]; then
-            echo "Error: No agent-harbor-cli .deb package found in dist/"
+            echo "Error: No agent-harbor-fs .deb package found in dist/"
             exit 1
           fi
           echo "Testing package: $DEB_FILE on ${{ matrix.distro }}"
@@ -526,10 +526,10 @@ jobs:
 
       - name: Verify .rpm package (${{ matrix.distro }})
         run: |
-          # Test the CLI package which has minimal inter-package dependencies
-          RPM_FILE=$(find dist -name "agent-harbor-cli-*.rpm" -type f | head -1)
+          # Test the FS package which has no inter-package dependencies
+          RPM_FILE=$(find dist -name "agent-harbor-fs-*.rpm" -type f | head -1)
           if [ -z "$RPM_FILE" ]; then
-            echo "Error: No agent-harbor-cli .rpm package found in dist/"
+            echo "Error: No agent-harbor-fs .rpm package found in dist/"
             exit 1
           fi
           echo "Testing package: $RPM_FILE on ${{ matrix.distro }}"
@@ -565,10 +565,10 @@ jobs:
 
       - name: Verify Arch Linux package
         run: |
-          # Test the CLI package which has minimal inter-package dependencies
-          PKG_FILE=$(find dist -name "agent-harbor-cli-*.pkg.tar.zst" -type f | head -1)
+          # Test the FS package which has no inter-package dependencies
+          PKG_FILE=$(find dist -name "agent-harbor-fs-*.pkg.tar.zst" -type f | head -1)
           if [ -z "$PKG_FILE" ]; then
-            echo "Error: No agent-harbor-cli .pkg.tar.zst package found in dist/"
+            echo "Error: No agent-harbor-fs .pkg.tar.zst package found in dist/"
             exit 1
           fi
           echo "Testing package: $PKG_FILE on archlinux:latest"
@@ -604,10 +604,10 @@ jobs:
 
       - name: Verify Alpine Linux package
         run: |
-          # Test the CLI package which has minimal inter-package dependencies
-          APK_FILE=$(find dist -name "agent-harbor-cli_*.apk" -type f | head -1)
+          # Test the FS package which has no inter-package dependencies
+          APK_FILE=$(find dist -name "agent-harbor-fs_*.apk" -type f | head -1)
           if [ -z "$APK_FILE" ]; then
-            echo "Error: No agent-harbor-cli .apk package found in dist/"
+            echo "Error: No agent-harbor-fs .apk package found in dist/"
             exit 1
           fi
           echo "Testing package: $APK_FILE on alpine:latest"
