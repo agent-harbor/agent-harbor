@@ -380,14 +380,20 @@ if ($targets.UvPythonFallback) {
 }
 $needsPython = $Force -or (-not (Test-Path $pythonExePrimary) -and (-not $pythonExeFallback -or -not (Test-Path $pythonExeFallback)))
 if ($needsPython) {
-  try {
-    & $uvExe python install "cpython-$pythonVersion-$($targets.UvPythonPrimary)" --install-dir $pythonRoot
-  } catch {
+  & $uvExe python install "cpython-$pythonVersion-$($targets.UvPythonPrimary)" --install-dir $pythonRoot
+  $primaryOk = ($LASTEXITCODE -eq 0) -and (Test-Path $pythonExePrimary)
+
+  if (-not $primaryOk) {
     if (-not $targets.UvPythonFallback) {
-      throw
+      throw "Failed to install Python runtime cpython-$pythonVersion-$($targets.UvPythonPrimary)"
     }
+
     Write-Host "Primary Python runtime unavailable, falling back to $($targets.UvPythonFallback)"
     & $uvExe python install "cpython-$pythonVersion-$($targets.UvPythonFallback)" --install-dir $pythonRoot
+    $fallbackOk = ($LASTEXITCODE -eq 0) -and (Test-Path $pythonExeFallback)
+    if (-not $fallbackOk) {
+      throw "Failed to install Python runtime fallback cpython-$pythonVersion-$($targets.UvPythonFallback)"
+    }
   }
 }
 
