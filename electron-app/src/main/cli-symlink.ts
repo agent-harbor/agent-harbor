@@ -23,10 +23,7 @@ import { app, dialog } from 'electron';
 import { execSync } from 'child_process';
 import { existsSync } from 'fs';
 import { join } from 'path';
-import {
-  getCliSymlinkConfig,
-  setCliSymlinkConfigValue,
-} from './config';
+import { getCliSymlinkConfig, setCliSymlinkConfigValue } from './config';
 
 // ============================================================================
 // Constants
@@ -212,16 +209,12 @@ async function promptForSymlinkCreation(ahPath: string): Promise<void> {
 function createSymlink(ahPath: string): void {
   // The shell command to run with admin privileges.
   // Single-quotes around ahPath protect against spaces in the path.
-  const shellCmd =
-    `mkdir -p /usr/local/bin && rm -f '${SYMLINK_PATH}' && ln -sf '${ahPath}' '${SYMLINK_PATH}'`;
+  const shellCmd = `mkdir -p /usr/local/bin && rm -f '${SYMLINK_PATH}' && ln -sf '${ahPath}' '${SYMLINK_PATH}'`;
 
   // osascript argument: the AppleScript that requests admin privileges.
   // We escape double quotes in the shell command for the AppleScript string literal.
   const escapedCmd = shellCmd.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const osaArgs = [
-    '-e',
-    `do shell script "${escapedCmd}" with administrator privileges`,
-  ];
+  const osaArgs = ['-e', `do shell script "${escapedCmd}" with administrator privileges`];
 
   console.log('[cli-symlink] Running osascript to create symlink...');
 
@@ -250,8 +243,7 @@ function createSymlink(ahPath: string): void {
     const execError = error as { status?: number; stderr?: Buffer; message?: string };
     const stderr = execError.stderr?.toString() ?? '';
     const isCancelled =
-      (execError.status === 1 && stderr.includes('User canceled')) ||
-      stderr.includes('-128');
+      (execError.status === 1 && stderr.includes('User canceled')) || stderr.includes('-128');
 
     if (isCancelled) {
       console.log('[cli-symlink] User cancelled admin authentication');

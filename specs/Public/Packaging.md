@@ -3,33 +3,33 @@
 ## Overview
 
 This document describes the design rationale and constraints that govern how Agent Harbor is
-packaged for distribution. It captures *why* packaging decisions were made, not *what* has been
+packaged for distribution. It captures _why_ packaging decisions were made, not _what_ has been
 implemented — for implementation status and milestone tracking, see
 [Packaging.status.org](Packaging.status.org).
 
 Agent Harbor ships on three platforms:
 
-| Platform | Architectures | Primary Format | Status |
-|----------|---------------|----------------|--------|
-| Linux | x86_64, aarch64 | .deb, .rpm, AppImage, .pkg.tar.zst, .apk, tarball, Docker | Active |
-| macOS | arm64, x86_64 | .dmg (app bundle), Homebrew | Active |
-| Windows | x86_64 | .exe / .msi | Planned |
+| Platform | Architectures   | Primary Format                                            | Status  |
+| -------- | --------------- | --------------------------------------------------------- | ------- |
+| Linux    | x86_64, aarch64 | .deb, .rpm, AppImage, .pkg.tar.zst, .apk, tarball, Docker | Active  |
+| macOS    | arm64, x86_64   | .dmg (app bundle), Homebrew                               | Active  |
+| Windows  | x86_64          | .exe / .msi                                               | Planned |
 
 ## Package Components
 
 Every distributable artifact is composed from these components:
 
-| Component | Description | Platforms | Notes |
-|-----------|-------------|-----------|-------|
-| `ah` CLI | Main CLI tool with embedded webui | All | Standalone binary; webui assets embedded via `rust-embed` |
-| `agentfs-fuse` | FUSE filesystem host | Linux | Mounts agent workspaces via FUSE; requires `fuse3` at runtime |
-| `ah-fs-snapshots-daemon` | ZFS/Btrfs snapshot management daemon | All | Standard on Linux (system service); optional on macOS |
-| `sandbox-tools` | Non-SIP GNU tools for interpose shims | macOS only | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale) |
-| Agent Harbor Electron app | Desktop GUI (electron-builder) | Linux, macOS | On macOS, serves as the host app bundle for the FSKit extension |
-| `AgentFSKitExtension.appex` | FSKit filesystem extension | macOS | Requires macOS 15.4+; bundled as a resource in the Electron app |
-| SwiftUI AgentHarbor.app | Native SwiftUI application | macOS (dev only) | Development playground; **not** shipped to end users |
-| AI coding agents | Bundled codex, codex-acp, claude-code-acp | Linux, macOS | Linux: separate package; macOS: in app bundle Resources |
-| Shell completions | bash/zsh/fish completions | All | Generated via `clap_complete` at build time |
+| Component                   | Description                               | Platforms        | Notes                                                                   |
+| --------------------------- | ----------------------------------------- | ---------------- | ----------------------------------------------------------------------- |
+| `ah` CLI                    | Main CLI tool with embedded webui         | All              | Standalone binary; webui assets embedded via `rust-embed`               |
+| `agentfs-fuse`              | FUSE filesystem host                      | Linux            | Mounts agent workspaces via FUSE; requires `fuse3` at runtime           |
+| `ah-fs-snapshots-daemon`    | ZFS/Btrfs snapshot management daemon      | All              | Standard on Linux (system service); optional on macOS                   |
+| `sandbox-tools`             | Non-SIP GNU tools for interpose shims     | macOS only       | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale) |
+| Agent Harbor Electron app   | Desktop GUI (electron-builder)            | Linux, macOS     | On macOS, serves as the host app bundle for the FSKit extension         |
+| `AgentFSKitExtension.appex` | FSKit filesystem extension                | macOS            | Requires macOS 15.4+; bundled as a resource in the Electron app         |
+| SwiftUI AgentHarbor.app     | Native SwiftUI application                | macOS (dev only) | Development playground; **not** shipped to end users                    |
+| AI coding agents            | Bundled codex, codex-acp, claude-code-acp | Linux, macOS     | Linux: separate package; macOS: in app bundle Resources                 |
+| Shell completions           | bash/zsh/fish completions                 | All              | Generated via `clap_complete` at build time                             |
 
 ---
 
@@ -48,32 +48,32 @@ agent-harbor              (combined — fs + cli + ai-coding-agents)
 └── agent-harbor-gui      (Electron desktop app, separate build)
 ```
 
-| Package | Contents | Use Case |
-|---------|----------|----------|
-| `agent-harbor-fs` | `agentfs-fuse` | Users who only need filesystem mounts |
-| `agent-harbor-cli` | `ah`, `ah-fs-snapshots-daemon` | CLI users, developers |
-| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp` | AI coding agent integrations |
-| `agent-harbor` | Everything from `fs` + `cli` + `ai-tools` | Full installation |
-| `agent-harbor-gui` | Electron app (.deb/.rpm/AppImage) | Desktop users on Linux |
+| Package                 | Contents                                  | Use Case                              |
+| ----------------------- | ----------------------------------------- | ------------------------------------- |
+| `agent-harbor-fs`       | `agentfs-fuse`                            | Users who only need filesystem mounts |
+| `agent-harbor-cli`      | `ah`, `ah-fs-snapshots-daemon`            | CLI users, developers                 |
+| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`   | AI coding agent integrations          |
+| `agent-harbor`          | Everything from `fs` + `cli` + `ai-tools` | Full installation                     |
+| `agent-harbor-gui`      | Electron app (.deb/.rpm/AppImage)         | Desktop users on Linux                |
 
 ### System Dependencies
 
 The `agent-harbor-cli` package declares both hard and soft dependencies on system packages:
 
-| Dependency | Type | Purpose |
-|------------|------|---------|
-| `fuse3` | Hard (via `agent-harbor-fs`) | FUSE filesystem support |
-| `tmux` | Hard | Terminal multiplexer — required for `ah` session management |
-| `zellij` | Soft (Recommends) | Alternative multiplexer — used when available |
+| Dependency | Type                         | Purpose                                                     |
+| ---------- | ---------------------------- | ----------------------------------------------------------- |
+| `fuse3`    | Hard (via `agent-harbor-fs`) | FUSE filesystem support                                     |
+| `tmux`     | Hard                         | Terminal multiplexer — required for `ah` session management |
+| `zellij`   | Soft (Recommends)            | Alternative multiplexer — used when available               |
 
 **Soft dependency support across package formats:**
 
-| Format | Mechanism | Behavior |
-|--------|-----------|----------|
-| `.deb` (APT) | `Recommends` | Installed by default; skippable with `--no-install-recommends` |
-| `.rpm` (DNF) | `Recommends` | Installed by default (since RPM 4.12 / Fedora 24+) |
-| `.pkg.tar.zst` (pacman) | `optdepends` | Shown to user during install; **not** auto-installed |
-| `.apk` (Alpine) | *(not supported)* | No recommends concept — only hard `depends` |
+| Format                  | Mechanism         | Behavior                                                       |
+| ----------------------- | ----------------- | -------------------------------------------------------------- |
+| `.deb` (APT)            | `Recommends`      | Installed by default; skippable with `--no-install-recommends` |
+| `.rpm` (DNF)            | `Recommends`      | Installed by default (since RPM 4.12 / Fedora 24+)             |
+| `.pkg.tar.zst` (pacman) | `optdepends`      | Shown to user during install; **not** auto-installed           |
+| `.apk` (Alpine)         | _(not supported)_ | No recommends concept — only hard `depends`                    |
 
 For nfpm configs, this maps to `recommends:` (deb/rpm) and `suggests:` or manual
 `optdepends` entries (Arch). Alpine users must install `zellij` manually.
@@ -131,7 +131,7 @@ agent-harbor-portable-<version>-x86_64-linux.tar.gz
 #### 4. Musl Static Binaries
 
 Fully static binaries linked against [musl libc](https://musl.libc.org/). Zero external
-dependencies — works on *any* Linux including Alpine (musl-based) and older distributions
+dependencies — works on _any_ Linux including Alpine (musl-based) and older distributions
 (Ubuntu 20.04, Debian 11, CentOS 7) where glibc is too old for the portable approach.
 
 Built via `pkgsStatic` in Nix with `CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl"`.
@@ -151,18 +151,19 @@ Nix-built binaries cannot run on standard Linux systems as-is because:
 3. **RPATH references** — Shared library paths point into `/nix/store`.
 
 The three portable approaches solve this differently:
+
 - **Patchelf**: rewrites the interpreter and RPATH to use system paths + bundled libs
 - **Musl static**: eliminates dynamic linking entirely
 - **Nix bundler**: embeds the entire Nix store closure into the package
 
 ### Linux Package Repositories
 
-| Repository | Format | URL | Status |
-|------------|--------|-----|--------|
-| APT (Debian/Ubuntu) | `.deb` | `https://apt.agent-harbor.com` | Implemented |
-| YUM (Fedora/RHEL) | `.rpm` | `https://yum.agent-harbor.com` | Implemented |
-| Arch (pacman) | `.pkg.tar.zst` | `https://arch.agent-harbor.com` | Implemented |
-| Alpine (apk) | `.apk` | `https://apk.agent-harbor.com` | Implemented |
+| Repository          | Format         | URL                             | Status      |
+| ------------------- | -------------- | ------------------------------- | ----------- |
+| APT (Debian/Ubuntu) | `.deb`         | `https://apt.agent-harbor.com`  | Implemented |
+| YUM (Fedora/RHEL)   | `.rpm`         | `https://yum.agent-harbor.com`  | Implemented |
+| Arch (pacman)       | `.pkg.tar.zst` | `https://arch.agent-harbor.com` | Implemented |
+| Alpine (apk)        | `.apk`         | `https://apk.agent-harbor.com`  | Implemented |
 
 All repositories are static files hosted on Cloudflare R2 (zero egress fees, global CDN).
 Packages are GPG-signed. Alpine uses RSA keys (not GPG) per apk conventions.
@@ -236,7 +237,7 @@ binary via Xcode (`just build-agentfs-extension-universal`).
 
 **Why Electron as the host bundle:** The FSKit extension must live inside a `.app` bundle
 in `/Applications`. Rather than shipping two separate apps (a SwiftUI host just for FSKit +
-an Electron GUI), the Electron app serves both roles: it provides the desktop GUI *and*
+an Electron GUI), the Electron app serves both roles: it provides the desktop GUI _and_
 acts as the host for the system extension. This gives users a single app to install.
 
 **Known gap:** `sandbox-tools` (non-SIP GNU binaries) are **not** currently included in the
@@ -253,7 +254,7 @@ blocks library injection into any binary under `/usr/bin/`, `/usr/sbin/`, or `/b
 **The problem:** When an AI agent runs `/usr/bin/bash` or `/usr/bin/grep`, the interpose
 shim is silently stripped by the kernel. Command tracing sees nothing.
 
-**The solution:** Ship GNU alternatives from Nix that are *not* SIP-protected. The `ah`
+**The solution:** Ship GNU alternatives from Nix that are _not_ SIP-protected. The `ah`
 binary is wrapped with `AH_SANDBOX_TOOLS_DIR` pointing to a directory containing:
 
 - `bashInteractive`, `coreutils`, `findutils`, `gnugrep`, `gawk`, `gnused`
@@ -263,11 +264,13 @@ When sandbox-tools are available, `ah` uses these instead of the system binaries
 interpose shims to work.
 
 **When sandbox-tools are needed:**
+
 - Pre-macOS 15.4, when using the FUSE transport with interpose-based tracing
 - On macOS 15.4+ with FSKit, the filesystem extension intercepts operations at the VFS
   layer, eliminating the need for interpose shims in many (but not all) scenarios
 
 **Current state:**
+
 - In the Nix flake: `sandbox-tools` is a `symlinkJoin` of the GNU packages above, and
   `ah-binary` is wrapped with `AH_SANDBOX_TOOLS_DIR` pointing to it
 - In the DMG: sandbox-tools are **not** included — this is a known gap
@@ -277,11 +280,11 @@ interpose shims to work.
 
 ### What Goes in the DMG vs. What's Separate
 
-| Distribution Channel | Contents | Target User |
-|---------------------|----------|-------------|
-| **DMG** (primary) | `AgentHarbor.app` (Electron) containing GUI + CLI + FSKit extension | Typical macOS users |
-| **Homebrew** (CLI-only) | `ah` binary + shell completions | Developers who don't need GUI/FSKit |
-| **Separate** (Homebrew or direct) | `ah-fs-snapshots-daemon` | OpenZFS users (very small minority on macOS) |
+| Distribution Channel              | Contents                                                            | Target User                                  |
+| --------------------------------- | ------------------------------------------------------------------- | -------------------------------------------- |
+| **DMG** (primary)                 | `AgentHarbor.app` (Electron) containing GUI + CLI + FSKit extension | Typical macOS users                          |
+| **Homebrew** (CLI-only)           | `ah` binary + shell completions                                     | Developers who don't need GUI/FSKit          |
+| **Separate** (Homebrew or direct) | `ah-fs-snapshots-daemon`                                            | OpenZFS users (very small minority on macOS) |
 
 ### DMG Distribution
 
@@ -361,22 +364,22 @@ The host app entitlements include Electron-specific exceptions for the V8 JavaSc
 
 **Host app** (`electron-app/build-resources/entitlements.mac.plist`):
 
-| Entitlement | Purpose |
-|-------------|---------|
-| `com.apple.security.cs.allow-jit` | JIT compilation for Chromium's V8 engine (Electron requirement) |
+| Entitlement                                              | Purpose                                                               |
+| -------------------------------------------------------- | --------------------------------------------------------------------- |
+| `com.apple.security.cs.allow-jit`                        | JIT compilation for Chromium's V8 engine (Electron requirement)       |
 | `com.apple.security.cs.allow-unsigned-executable-memory` | V8 requires loading unsigned executable memory (Electron requirement) |
-| `com.apple.developer.fskit.fsmodule` | Core FSKit filesystem module capability |
-| `com.apple.developer.system-extension.install` | Allows installing/activating the FSKit extension |
-| `com.apple.security.application-groups` | IPC with extension via `group.com.agentharbor.AgentHarbor` |
+| `com.apple.developer.fskit.fsmodule`                     | Core FSKit filesystem module capability                               |
+| `com.apple.developer.system-extension.install`           | Allows installing/activating the FSKit extension                      |
+| `com.apple.security.application-groups`                  | IPC with extension via `group.com.agentharbor.AgentHarbor`            |
 
 **FSKit extension** (`adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.entitlements`):
 
-| Entitlement | Purpose |
-|-------------|---------|
-| `com.apple.security.app-sandbox` | Required for FSKit modules |
-| `com.apple.developer.fskit.fsmodule` | Core FSKit filesystem module capability |
-| `com.apple.security.files.user-selected.read-write` | User file access |
-| `com.apple.security.application-groups` | IPC with host app via `group.com.agentharbor.AgentHarbor` |
+| Entitlement                                         | Purpose                                                   |
+| --------------------------------------------------- | --------------------------------------------------------- |
+| `com.apple.security.app-sandbox`                    | Required for FSKit modules                                |
+| `com.apple.developer.fskit.fsmodule`                | Core FSKit filesystem module capability                   |
+| `com.apple.security.files.user-selected.read-write` | User file access                                          |
+| `com.apple.security.application-groups`             | IPC with host app via `group.com.agentharbor.AgentHarbor` |
 
 The `system-extension.install` entitlement is **restricted** — it requires explicit
 approval from Apple before it can be included in a Developer ID provisioning profile.
@@ -390,6 +393,7 @@ for child processes and helper binaries within the app bundle.
 ### Provisioning Profiles
 
 Production (Developer ID) builds require provisioning profiles embedded at:
+
 - Host app: `Contents/embedded.provisionprofile`
 - Extension: `Contents/Extensions/AgentFSKitExtension.appex/Contents/embedded.provisionprofile`
 
@@ -409,20 +413,20 @@ do not have Nix.
 
 ### Linux
 
-| Binary Type | Requirement | Verification |
-|-------------|-------------|--------------|
-| Portable (patchelf'd) | No `/nix/store` in `ldd` output; system linker; bundled `libseccomp.so.2` | `scripts/verify-portable-*.sh` |
-| Musl static | `ldd` reports "statically linked" or "not a dynamic executable" | `scripts/verify-portable-*.sh` |
-| AI coding agents | Same as above — no `/nix/store` references | `scripts/verify-portable-ai-tools.sh` |
+| Binary Type           | Requirement                                                               | Verification                          |
+| --------------------- | ------------------------------------------------------------------------- | ------------------------------------- |
+| Portable (patchelf'd) | No `/nix/store` in `ldd` output; system linker; bundled `libseccomp.so.2` | `scripts/verify-portable-*.sh`        |
+| Musl static           | `ldd` reports "statically linked" or "not a dynamic executable"           | `scripts/verify-portable-*.sh`        |
+| AI coding agents      | Same as above — no `/nix/store` references                                | `scripts/verify-portable-ai-tools.sh` |
 
 ### macOS
 
-| Binary / Component | Requirement | Verification |
-|---------------------|-------------|--------------|
-| `ah` CLI | `otool -L` shows only system frameworks (`/usr/lib/`, `/System/`) — no `/nix/store` | Needed |
-| AI coding agents | Same — no `/nix/store` dylib references | Needed |
-| `sandbox-tools` | All binaries self-contained — no `/nix/store` dylib references | Needed |
-| `AgentFSKitExtension.appex` | Only system frameworks | Needed |
+| Binary / Component          | Requirement                                                                         | Verification |
+| --------------------------- | ----------------------------------------------------------------------------------- | ------------ |
+| `ah` CLI                    | `otool -L` shows only system frameworks (`/usr/lib/`, `/System/`) — no `/nix/store` | Needed       |
+| AI coding agents            | Same — no `/nix/store` dylib references                                             | Needed       |
+| `sandbox-tools`             | All binaries self-contained — no `/nix/store` dylib references                      | Needed       |
+| `AgentFSKitExtension.appex` | Only system frameworks                                                              | Needed       |
 
 **Why this matters on macOS:** Nix-built macOS binaries link against dylibs in
 `/nix/store/<hash>-*`. When the app bundle is copied to another machine (which is the
@@ -432,6 +436,7 @@ launch with `dyld: Library not loaded`.
 **Detection method:** For each Mach-O binary in the bundle, run `otool -L` and assert
 that no output line contains `/nix/store`. For fat (universal) binaries, check each
 architecture slice. The check must cover:
+
 - All executables in `Contents/MacOS/`
 - All executables in `Contents/Resources/cli/`
 - All executables in `Contents/Resources/sandbox-tools/` (once bundled)
@@ -441,37 +446,37 @@ architecture slice. The check must cover:
 
 ## Installation Methods Summary
 
-| Method | Platform | Target User | Req ID |
-|--------|----------|-------------|--------|
-| Website install script (`curl \| sh`) | Linux | Developers discovering via website | REQ-IM1 |
-| APT/YUM repositories | Linux | Users wanting automatic updates | REQ-IM2 |
-| Direct .deb/.rpm/.pkg.tar.zst/.apk | Linux | Offline installation, air-gapped systems | REQ-IM3 |
-| AppImage | Linux | Users without root, portable installs | REQ-IM4 |
-| Docker image | Linux/macOS | Server deployments, CI/CD pipelines | REQ-IM5 |
-| macOS .dmg | macOS | Typical macOS users (drag-and-drop) | REQ-IM6 |
-| Homebrew formula | macOS | CLI-only users, developers | REQ-IM7 |
-| Nix flake | Linux/macOS | Nix users, development | REQ-IM9 |
-| Arch Linux package | Linux | Arch/Manjaro users | REQ-IM10 |
-| Alpine APK package | Linux | Alpine users, container base images | REQ-IM11 |
-| Windows installer | Windows | Windows users (future) | REQ-IM8 |
+| Method                                | Platform    | Target User                              | Req ID   |
+| ------------------------------------- | ----------- | ---------------------------------------- | -------- |
+| Website install script (`curl \| sh`) | Linux       | Developers discovering via website       | REQ-IM1  |
+| APT/YUM repositories                  | Linux       | Users wanting automatic updates          | REQ-IM2  |
+| Direct .deb/.rpm/.pkg.tar.zst/.apk    | Linux       | Offline installation, air-gapped systems | REQ-IM3  |
+| AppImage                              | Linux       | Users without root, portable installs    | REQ-IM4  |
+| Docker image                          | Linux/macOS | Server deployments, CI/CD pipelines      | REQ-IM5  |
+| macOS .dmg                            | macOS       | Typical macOS users (drag-and-drop)      | REQ-IM6  |
+| Homebrew formula                      | macOS       | CLI-only users, developers               | REQ-IM7  |
+| Nix flake                             | Linux/macOS | Nix users, development                   | REQ-IM9  |
+| Arch Linux package                    | Linux       | Arch/Manjaro users                       | REQ-IM10 |
+| Alpine APK package                    | Linux       | Alpine users, container base images      | REQ-IM11 |
+| Windows installer                     | Windows     | Windows users (future)                   | REQ-IM8  |
 
 ---
 
 ## Key Source Files
 
-| File | Purpose |
-|------|---------|
-| `electron-app/electron-builder.yml` | Electron packaging config (macOS, Linux, Windows targets) |
-| `electron-app/build-resources/entitlements.mac.plist` | macOS host app entitlements (Electron + FSKit + system-extension) |
-| `electron-app/src/main/ah-webui-subprocess.ts` | Runtime `ah` binary resolution (arch-specific) |
-| `nix/packages.nix` | Package derivations, composition, portable/musl builds, sandbox-tools |
-| `packaging/nfpm/` | Lightweight Linux package configs (agent-harbor, -cli, -fs) |
-| `packaging/homebrew/agent-harbor.rb` | Homebrew formula |
-| `packaging/dmg/` | DMG background image and branding |
-| `scripts/build-macos-bundle.sh` | SwiftUI app bundle assembly (dev-only, 6-step pipeline) |
-| `scripts/build-dmg.sh` | DMG creation with drag-to-Applications layout |
-| `scripts/notarize-local.sh` | Local notarization pipeline (rcodesign) |
-| `scripts/verify-macos-signing.sh` | Signing and notarization verification |
-| `.github/workflows/release.yml` | CI release pipeline (all platforms) |
+| File                                                        | Purpose                                                                      |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `electron-app/electron-builder.yml`                         | Electron packaging config (macOS, Linux, Windows targets)                    |
+| `electron-app/build-resources/entitlements.mac.plist`       | macOS host app entitlements (Electron + FSKit + system-extension)            |
+| `electron-app/src/main/ah-webui-subprocess.ts`              | Runtime `ah` binary resolution (arch-specific)                               |
+| `nix/packages.nix`                                          | Package derivations, composition, portable/musl builds, sandbox-tools        |
+| `packaging/nfpm/`                                           | Lightweight Linux package configs (agent-harbor, -cli, -fs)                  |
+| `packaging/homebrew/agent-harbor.rb`                        | Homebrew formula                                                             |
+| `packaging/dmg/`                                            | DMG background image and branding                                            |
+| `scripts/build-macos-bundle.sh`                             | SwiftUI app bundle assembly (dev-only, 6-step pipeline)                      |
+| `scripts/build-dmg.sh`                                      | DMG creation with drag-to-Applications layout                                |
+| `scripts/notarize-local.sh`                                 | Local notarization pipeline (rcodesign)                                      |
+| `scripts/verify-macos-signing.sh`                           | Signing and notarization verification                                        |
+| `.github/workflows/release.yml`                             | CI release pipeline (all platforms)                                          |
 | `apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift` | First-launch `/usr/local/bin/ah` symlink (SwiftUI, to be ported to Electron) |
-| `adapters/macos/xcode/AgentFSKitExtension/` | FSKit extension source and entitlements |
+| `adapters/macos/xcode/AgentFSKitExtension/`                 | FSKit extension source and entitlements                                      |
