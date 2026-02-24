@@ -30,9 +30,6 @@ source "${SCRIPT_DIR}/lib/common.sh"
 # or via main() when run standalone.
 # Returns 0 on success, 1 on failure.
 run_nix_install_internal() {
-  info "Agent Harbor Nix Installer"
-  info "=========================="
-
   local platform
   platform=$(detect_platform)
   info "Platform: $platform"
