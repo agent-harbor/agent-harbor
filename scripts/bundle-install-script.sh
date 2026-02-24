@@ -117,7 +117,7 @@ NATIVE_MARKER
 sed '/^#!/d; /SPDX-License-Identifier/d; /source.*common.sh/d; /SCRIPT_DIR/d; /^set -e/d; /^main()/,/^}$/d; /Standalone entry point/d; /Run if executed directly/d; /BASH_SOURCE.*==.*0/,/^fi$/d; s/^run_native_install_internal()/run_native_backend()/' "$ROOT_DIR/install/install-native.sh" >>"$OUTPUT_DIR/install.sh"
 
 # Add dispatcher logic
-cat >>"$OUTPUT_DIR/install.sh" <<'DISPATCHER_EOF'
+cat >>"$OUTPUT_DIR/install.sh" <<'BASH'
 
 # ============================================================================
 # PART 4: Dispatcher and main entry point
@@ -151,6 +151,9 @@ print_banner() {
   printf "\n"
   printf "Agent Harbor Installation Script\n"
   printf "https://agent-harbor.com\n"
+  printf "\n"
+  printf "For installation options and troubleshooting, visit:\n"
+  printf "https://docs.agent-harbor.com/getting-started/installation\n"
   printf "\n"
 }
 
@@ -199,7 +202,6 @@ parse_args() {
 # Try Nix backend
 # Returns 0 on success, 1 on failure
 try_nix_install() {
-  info "Attempting Nix-based installation..."
   if ! run_nix_backend; then
     return 1
   fi
@@ -247,8 +249,7 @@ auto_install() {
   debug "Native installation not available"
 
   # 3. Fallback to installing Nix
-  warn "Native packages not available"
-  warn "Installing Nix as fallback..."
+  warn "Native packages not available, will install via Nix"
   if try_nix_install; then return 0; fi
 
   die "Both installation methods failed"
@@ -277,7 +278,7 @@ main() {
 }
 
 main "$@"
-DISPATCHER_EOF
+BASH
 
 chmod +x "$OUTPUT_DIR/install.sh"
 echo "Bundled install script generated at: $OUTPUT_DIR/install.sh"
