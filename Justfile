@@ -483,6 +483,37 @@ report-skipped-tests-text:
 report-skipped-tests-github:
     @"{{root-dir}}/scripts/collect-skipped-tests.sh" --github-output
 
+# ---------------------------------------------------------------------------
+# JUnit XML test-result inspection
+# ---------------------------------------------------------------------------
+# These targets wrap scripts/parse-test-results.py which reads the JUnit XML
+# that cargo-nextest emits (configured in .config/nextest.toml).
+# Run any test target first to generate the XML, then inspect results here.
+
+# Show test-result summary (pass/fail/skip/error counts)
+test-results *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} summary
+
+# List failed and errored tests
+test-results-failed *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} failed
+
+# List passed tests with execution time
+test-results-passed *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} passed
+
+# List skipped tests
+test-results-skipped *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} skipped
+
+# Print captured output for all failed tests
+test-results-failures *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} failure-output
+
+# Print captured output for a specific test (substring match)
+test-results-output name *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} test-output "{{name}}"
+
 # Run Rust tests
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
     CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; \

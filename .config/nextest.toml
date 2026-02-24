@@ -17,6 +17,15 @@ slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
 # Matrix tests run 4 agents sequentially, each needing ~2min for scenarios
 global-timeout = "15m"
 
+# Emit JUnit XML report for every nextest run.
+# Output lands in target/nextest/default/junit.xml (already gitignored).
+# Only failure output is stored to keep the XML size manageable.
+[profile.default.junit]
+path = "junit.xml"
+report-name = "agent-harbor-tests"
+store-success-output = false
+store-failure-output = true
+
 # Serialize AgentFS tests across all crates to prevent daemon contention.
 # The #[serial_test::file_serial(agentfs)] attribute only works within a single
 # test binary, but nextest runs multiple binaries in parallel. This test-group
@@ -143,6 +152,14 @@ global-timeout = "10m"
 slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
 # Force all LocalTaskHarness tests to run serially to avoid socket conflicts
 test-threads = 1
+
+# JUnit XML for single-test runs (same conventions as the default profile).
+# Output: target/nextest/single/junit.xml
+[profile.single.junit]
+path = "junit.xml"
+report-name = "agent-harbor-tests-single"
+store-success-output = false
+store-failure-output = true
 
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
