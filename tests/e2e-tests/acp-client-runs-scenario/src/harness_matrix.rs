@@ -216,18 +216,28 @@ impl HarnessMatrixResults {
             return true;
         }
 
-        // Get event counts from each harness
-        let event_counts: Vec<usize> =
-            self.harness_events.iter().map(|(_, events)| events.len()).collect();
+        // Count only "content" events (Text, ToolUse, ToolResult, Thinking, FileEdit,
+        // FileRead) and exclude Status events from the parity count comparison.
+        // Status events are pipeline-level lifecycle signals whose frequency depends
+        // heavily on the harness architecture (e.g. LocalTask emits granular state
+        // transitions through the task-manager socket, while RestTask receives a single
+        // terminal status over SSE).  The meaningful parity check is on content events.
+        let content_event_counts: Vec<usize> = self
+            .harness_events
+            .iter()
+            .map(|(_, events)| {
+                events.iter().filter(|e| !matches!(e, TestEvent::Status { .. })).count()
+            })
+            .collect();
 
-        if event_counts.is_empty() {
+        if content_event_counts.is_empty() {
             return true;
         }
 
-        let min_count = *event_counts.iter().min().unwrap();
-        let max_count = *event_counts.iter().max().unwrap();
+        let min_count = *content_event_counts.iter().min().unwrap();
+        let max_count = *content_event_counts.iter().max().unwrap();
 
-        // Allow up to 50% variation in event counts.
+        // Allow up to 50% variation in content event counts.
         // Different harnesses naturally generate different numbers of events due to their
         // different architectures:
         // - LocalTaskHarness uses mock-agent streaming events through task manager socket
