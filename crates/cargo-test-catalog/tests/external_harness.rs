@@ -98,8 +98,11 @@ const EXTERNAL_TEST_PREFIX: &str = "ext::";
 ///
 /// # Returns
 ///
-/// A Trial configured with the test name and a stub execution function.
-fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> Trial {
+/// `Some(Trial)` when the test should run on the current platform, or `None`
+/// when the YAML-defined `platform` constraint does not match the current OS.
+/// Returning `None` omits the test from the harness entirely (no "ignored" noise
+/// in the output), which is the correct behavior for compile-time platform guards.
+fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> Option<Trial> {
     fn current_platform_tag() -> &'static str {
         if cfg!(target_os = "linux") {
             "linux"
@@ -113,92 +116,11 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
     }
 
     fn agentfs_daemon_socket_exists() -> bool {
-        use std::path::Path;
-
-        // Keep this logic aligned with:
-        // crates/ah-fs-snapshots-daemon/src/client.rs:get_default_socket_path
-        if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
-            return Path::new(&socket_path).exists();
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            if let Ok(home) = std::env::var("HOME") {
-                let candidate = PathBuf::from(home)
-                    .join("Library")
-                    .join("Caches")
-                    .join("agent-harbor")
-                    .join("run")
-                    .join("agentfsd")
-                    .join("ah-fs-snapshots-daemon");
-                if candidate.exists() {
-                    return true;
-                }
-            }
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-                let candidate =
-                    PathBuf::from(runtime_dir).join("agentfsd").join("ah-fs-snapshots-daemon");
-                if candidate.exists() {
-                    return true;
-                }
-            }
-        }
-
-        Path::new("/tmp/agent-harbor/ah-fs-snapshots-daemon").exists()
-    }
-
-    /// Check whether the current process has the ability to call chroot(2).
-    ///
-    /// The AgentFS sandbox relies on chroot for filesystem isolation. This
-    /// requires either running as root (uid 0) or having the
-    /// CAP_SYS_CHROOT Linux capability set on the process.
-    ///
-    /// We check the effective UID via /proc/self/status on Linux and
-    /// the `id -u` command on other Unix systems.
-    fn has_chroot_capability() -> bool {
-        // On Linux, check both euid and CAP_SYS_CHROOT via /proc/self/status.
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-                for line in status.lines() {
-                    // Check effective UID — root (0) always has chroot.
-                    if let Some(uid_str) = line.strip_prefix("Uid:\t") {
-                        // Format: real effective saved filesystem (tab-separated)
-                        let fields: Vec<&str> = uid_str.split_whitespace().collect();
-                        if let Some(euid) = fields.get(1) {
-                            if *euid == "0" {
-                                return true;
-                            }
-                        }
-                    }
-                    // Check capability bitmask — CAP_SYS_CHROOT is bit 18.
-                    if let Some(hex) = line.strip_prefix("CapEff:\t") {
-                        if let Ok(caps) = u64::from_str_radix(hex.trim(), 16) {
-                            const CAP_SYS_CHROOT: u64 = 1 << 18;
-                            if caps & CAP_SYS_CHROOT != 0 {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Fallback for non-Linux Unix: check `id -u`.
-        #[cfg(unix)]
-        {
-            if let Ok(output) = std::process::Command::new("id").arg("-u").output() {
-                if let Ok(uid) = String::from_utf8_lossy(&output.stdout).trim().parse::<u32>() {
-                    return uid == 0;
-                }
-            }
-        }
-
-        false
+        // Delegate to the canonical path resolver which handles:
+        // - AH_FS_SNAPSHOTS_DAEMON_SOCKET env var override
+        // - Platform-specific base directories (XDG_RUNTIME_DIR, ~/Library/Caches, etc.)
+        // - Worktree-isolated socket paths in dev mode
+        ah_domain_types::workspace::get_default_socket_path().exists()
     }
 
     // Use ext:: prefix for consistent naming and filtering
@@ -208,22 +130,19 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
     let test_clone = test;
     let test_name_for_closure = test_name.clone();
 
-    // Mark tests as ignored when the current platform does not match the
-    // YAML-defined platform constraint.
-    let mut ignore_reason: Option<String> = None;
+    // Skip tests entirely when the current platform does not match the
+    // YAML-defined platform constraint. This is a compile-time guard — the
+    // test is omitted from the harness so it produces no "ignored" noise.
     if let Some(ref platform) = test_clone.platform {
         let normalized = platform.trim().to_ascii_lowercase();
         if !normalized.is_empty() && normalized != current_platform_tag() {
-            ignore_reason = Some(format!(
-                "platform mismatch (required={}, current={})",
-                normalized,
-                current_platform_tag()
-            ));
+            return None;
         }
     }
 
     // Mark tests as ignored when required runtime infrastructure is not present.
-    if ignore_reason.is_none() {
+    let mut ignore_reason: Option<String> = None;
+    {
         for req in &test_clone.requires {
             match req.trim().to_ascii_lowercase().as_str() {
                 "agentfs-daemon" => {
@@ -232,14 +151,11 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
                         break;
                     }
                 }
-                "chroot" => {
-                    if !has_chroot_capability() {
-                        ignore_reason = Some(
-                            "chroot not available (requires root or CAP_SYS_CHROOT)".to_string(),
-                        );
-                        break;
-                    }
-                }
+                // "chroot" requirement: the test scripts (e.g. test-agentfs-sandbox.sh)
+                // already handle missing namespace/chroot privileges gracefully by
+                // recording individual assertions as "skip" via is_namespace_failure().
+                // No pre-check needed here — fall through to the default arm.
+                "chroot" => {}
                 _ => {
                     // Unknown requirements are treated as satisfied for now.
                     // This keeps the harness backwards-compatible while we
@@ -307,7 +223,7 @@ fn create_trial(test: ExternalTestDefinition, cwd_override: Option<PathBuf>) -> 
         trial = trial.with_kind(format!("ignored: {}", reason));
     }
 
-    trial
+    Some(trial)
 }
 
 /// Find the workspace root by walking up from a directory looking for Cargo.toml with [workspace].
@@ -440,10 +356,12 @@ fn discover_tests() -> Vec<Trial> {
     // Sort tests by ID for deterministic ordering
     all_tests.sort_by(|a, b| a.id.cmp(&b.id));
 
-    // Convert each test definition to a Trial with its cwd_override
+    // Convert each test definition to a Trial with its cwd_override.
+    // `create_trial` returns `None` for platform-mismatched tests, so
+    // `filter_map` omits them from the harness entirely.
     all_tests
         .into_iter()
-        .map(|test| {
+        .filter_map(|test| {
             let cwd_override = test_cwd_overrides.get(&test.id).cloned().flatten();
             create_trial(test, cwd_override)
         })

@@ -22,8 +22,7 @@ use std::{
 use tracing::{debug, error, warn};
 
 use crate::{
-    Theme, ViewCache,
-    terminal::{self, TerminalConfig},
+    Theme, ViewCache, terminal,
     view::{self, HitTestRegistry, TuiDependencies, header, modals},
     view_model::{MouseAction, Msg as ViewModelMsg, ViewModel, input::InputState},
 };
@@ -36,8 +35,11 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // Track input state for key event preprocessing
     let mut input_state = InputState::new();
 
-    // Setup terminal with signal handlers
-    terminal::setup_terminal(TerminalConfig::default().with_running_flag(running.clone()))?;
+    // Setup terminal with signal handlers.
+    // Use the caller-provided config if any (e.g. minimal config for PTY tests),
+    // otherwise fall back to the full default config.
+    let base_config = deps.terminal_config.unwrap_or_default();
+    terminal::setup_terminal(base_config.with_running_flag(running.clone()))?;
     // Wrap in ManuallyDrop to prevent ratatui's Terminal::drop() from panicking.
     // Terminal::drop() calls show_cursor() which fails when stdout is closed,
     // then eprintln!() panics because stderr is also closed (SIGABRT).
@@ -97,11 +99,18 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // Use coalescing tick channel that never builds a backlog
     let rx_tick = chan::tick(Duration::from_millis(16));
 
-    // Event reader thread
+    // Event reader thread: reads crossterm events from the terminal and forwards
+    // them to the main loop via the `tx_ev` channel.
+    //
+    // NOTE: crossterm::event::read() hangs in PTY environments (all backends tested:
+    // mio, use-dev-tty, EventStream). Raw libc::poll/read on fd 0 works, but crossterm's
+    // internal event source initialization blocks. Tests that require keyboard/mouse
+    // input in a PTY are #[ignore]d until this is resolved.
     thread::spawn(move || {
         while let Ok(ev) = crossterm::event::read() {
-            // Send event to main thread
-            let _ = tx_ev.send(ev);
+            if tx_ev.send(ev).is_err() {
+                break;
+            }
         }
     });
 

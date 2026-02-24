@@ -2148,6 +2148,7 @@ controlling TTY is available for tmux.",
                 tui_config,
                 current_repository,
                 experimental_features,
+                terminal_config: None,
             })
         } else {
             // Local mode
@@ -2266,6 +2267,7 @@ controlling TTY is available for tmux.",
                 tui_config,
                 current_repository,
                 experimental_features,
+                terminal_config: None,
             })
         };
         deps
@@ -2352,6 +2354,7 @@ controlling TTY is available for tmux.",
             tui_config,
             current_repository,
             experimental_features,
+            terminal_config: None,
         })
     }
 
