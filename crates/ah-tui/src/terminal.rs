@@ -566,13 +566,23 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    /// Create a per-user test log file to avoid PermissionDenied errors when
+    /// multiple users run tests on the same machine. The `/tmp` sticky bit
+    /// prevents overwriting files owned by other users, so we isolate logs
+    /// into a user-specific subdirectory.
+    fn create_test_log(name: &str) -> std::fs::File {
+        let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
+        let dir = format!("/tmp/ah-test-logs-{}", user);
+        std::fs::create_dir_all(&dir).expect("create per-user test log directory");
+        std::fs::File::create(format!("{}/{}.log", dir, name)).expect("create test log file")
+    }
+
     /// Regression: unmodified arrow keys must emit the short CSI form (e.g., `ESC [ A`)
     /// that readline and most shells recognize. The longer `ESC [ 1 A` form was echoed
     /// as literal `^[[1A` by bash, breaking prompt history and cursor movement.
     #[test]
     fn arrow_keys_emit_short_csi_without_modifiers() {
-        let log = std::fs::File::create("/tmp/ah-test-arrow-key-bytes.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("arrow_key_bytes");
 
         // Normal cursor mode (app_cursor_mode = false)
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
@@ -607,8 +617,7 @@ mod tests {
     /// Arrow keys with modifiers must include the xterm modifier parameter.
     #[test]
     fn arrow_keys_emit_modifier_parameter() {
-        let log = std::fs::File::create("/tmp/ah-test-arrow-key-modifiers.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("arrow_key_modifiers");
 
         let shift_up = KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT);
         assert_eq!(
@@ -628,8 +637,7 @@ mod tests {
     /// Application cursor mode sends ESC O <letter> for unmodified arrows.
     #[test]
     fn arrow_keys_application_cursor_mode() {
-        let log = std::fs::File::create("/tmp/ah-test-arrow-key-app-cursor.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("arrow_key_app_cursor");
 
         let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
         assert_eq!(
@@ -646,8 +654,7 @@ mod tests {
     /// never received the keystroke.
     #[test]
     fn backtab_emits_csi_z() {
-        let log = std::fs::File::create("/tmp/ah-test-backtab-bytes.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("backtab_bytes");
 
         // KeyCode::BackTab is what crossterm emits for ESC[Z (legacy BackTab)
         let backtab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE);
@@ -688,8 +695,7 @@ mod tests {
     /// Previously, `mod_suffix(mods)[1..]` stripped the semicolon.
     #[test]
     fn modified_tilde_family_keys_include_semicolon_separator() {
-        let log = std::fs::File::create("/tmp/ah-test-modified-tilde-keys.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("modified_tilde_keys");
 
         // Shift+Delete → ESC [ 3 ; 2 ~
         let shift_del = KeyEvent::new(KeyCode::Delete, KeyModifiers::SHIFT);
@@ -739,8 +745,7 @@ mod tests {
     /// E.g. Shift+F1 = ESC[11;2~ (NOT ESC[112~).
     #[test]
     fn modified_function_keys_include_semicolon_separator() {
-        let log = std::fs::File::create("/tmp/ah-test-modified-fkeys.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("modified_fkeys");
 
         // Shift+F1 → ESC [ 11 ; 2 ~
         let shift_f1 = KeyEvent::new(KeyCode::F(1), KeyModifiers::SHIFT);
@@ -778,8 +783,7 @@ mod tests {
     /// Home/End keys without modifiers must emit the short form.
     #[test]
     fn home_end_emit_short_csi_without_modifiers() {
-        let log = std::fs::File::create("/tmp/ah-test-home-end-bytes.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("home_end_bytes");
 
         let home = KeyEvent::new(KeyCode::Home, KeyModifiers::NONE);
         assert_eq!(
@@ -804,8 +808,7 @@ mod tests {
     /// When TERM is absent, `ensure_term_is_set` should set xterm-256color.
     #[test]
     fn ensure_term_is_set_provides_fallback_when_absent() {
-        let log = std::fs::File::create("/tmp/ah-test-ensure-term-fallback.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("ensure_term_fallback");
 
         let _lock = ENV_MUTEX.lock().unwrap();
 
@@ -835,8 +838,7 @@ mod tests {
     /// `ensure_term_is_set` must not overwrite it.
     #[test]
     fn ensure_term_is_set_preserves_existing_valid_value() {
-        let log = std::fs::File::create("/tmp/ah-test-ensure-term-preserves.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("ensure_term_preserves");
 
         let _lock = ENV_MUTEX.lock().unwrap();
 
@@ -868,8 +870,7 @@ mod tests {
     /// must fall back to xterm-256color.
     #[test]
     fn ensure_term_is_set_replaces_invalid_terminfo() {
-        let log = std::fs::File::create("/tmp/ah-test-ensure-term-invalid.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("ensure_term_invalid");
 
         let _lock = ENV_MUTEX.lock().unwrap();
 
@@ -899,8 +900,7 @@ mod tests {
     /// universally available.
     #[test]
     fn term_has_terminfo_finds_xterm_256color() {
-        let log = std::fs::File::create("/tmp/ah-test-terminfo-lookup.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("terminfo_lookup");
 
         assert!(
             term_has_terminfo("xterm-256color"),
@@ -911,8 +911,7 @@ mod tests {
     /// `term_has_terminfo` returns false for a nonexistent terminal.
     #[test]
     fn term_has_terminfo_rejects_nonexistent() {
-        let log = std::fs::File::create("/tmp/ah-test-terminfo-nonexistent.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("terminfo_nonexistent");
 
         assert!(
             !term_has_terminfo("absolutely-nonexistent-terminal-42"),
@@ -923,8 +922,7 @@ mod tests {
     /// `term_has_terminfo` returns false for empty strings.
     #[test]
     fn term_has_terminfo_rejects_empty() {
-        let log = std::fs::File::create("/tmp/ah-test-terminfo-empty.log").unwrap();
-        let _guard = log;
+        let _log = create_test_log("terminfo_empty");
 
         assert!(
             !term_has_terminfo(""),

@@ -30,6 +30,8 @@
 //! process-per-test) would fight over stdin and the singleton. A single function
 //! with sequential sub-cases avoids this entirely.
 
+mod common;
+
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::mpsc;
@@ -221,7 +223,7 @@ impl Drop for PtyEventHarness {
 /// that record.rs depends on.
 #[test]
 fn pty_input_integration_crossterm_event_reader() {
-    let _log = std::fs::File::create("/tmp/ah-test-pty-input-integration.log").unwrap();
+    let (_log, _log_path) = common::create_test_log("pty_input_integration");
 
     let h = PtyEventHarness::new();
 

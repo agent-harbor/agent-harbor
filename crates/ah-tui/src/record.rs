@@ -2729,12 +2729,22 @@ mod paste_payload_tests {
     use super::build_paste_payload;
     use std::io::Write;
 
+    /// Create a per-user test log file to avoid PermissionDenied errors when
+    /// multiple users run tests on the same machine. The `/tmp` sticky bit
+    /// prevents overwriting files owned by other users, so we isolate logs
+    /// into a user-specific subdirectory.
+    fn create_test_log(name: &str) -> std::fs::File {
+        let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
+        let dir = format!("/tmp/ah-test-logs-{}", user);
+        std::fs::create_dir_all(&dir).expect("create per-user test log directory");
+        std::fs::File::create(format!("{}/{}.log", dir, name)).expect("create test log file")
+    }
+
     /// DS-141: When the agent has enabled bracketed paste (ESC[?2004h),
     /// the payload must be wrapped in ESC[200~ / ESC[201~ markers.
     #[test]
     fn bracketed_paste_wraps_in_markers() {
-        let log_path = "/tmp/ah-test-paste-payload-bracketed.log";
-        let mut log = std::fs::File::create(log_path).unwrap();
+        let mut log = create_test_log("paste_payload_bracketed");
 
         let payload = build_paste_payload("hello\nworld", true);
 
@@ -2760,8 +2770,7 @@ mod paste_payload_tests {
     /// is just the raw text bytes with no markers.
     #[test]
     fn no_bracket_sends_raw_text() {
-        let log_path = "/tmp/ah-test-paste-payload-raw.log";
-        let mut log = std::fs::File::create(log_path).unwrap();
+        let mut log = create_test_log("paste_payload_raw");
 
         let payload = build_paste_payload("hello\nworld", false);
 
@@ -2782,8 +2791,7 @@ mod paste_payload_tests {
     /// bracketed mode, the payload should be empty.
     #[test]
     fn empty_paste_produces_empty_or_markers_only() {
-        let log_path = "/tmp/ah-test-paste-payload-empty.log";
-        let mut log = std::fs::File::create(log_path).unwrap();
+        let mut log = create_test_log("paste_payload_empty");
 
         let bracketed = build_paste_payload("", true);
         writeln!(
@@ -2807,8 +2815,7 @@ mod paste_payload_tests {
     /// non-bracketed path, and exactly +12 for the bracketed path.
     #[test]
     fn large_paste_pre_allocation() {
-        let log_path = "/tmp/ah-test-paste-payload-prealloc.log";
-        let mut log = std::fs::File::create(log_path).unwrap();
+        let mut log = create_test_log("paste_payload_prealloc");
 
         let text = "x".repeat(4096);
 
@@ -2834,8 +2841,7 @@ mod paste_payload_tests {
     /// paste would silently stop working on one of the two launch paths.
     #[test]
     fn bracketed_paste_enabled_on_both_terminal_paths() {
-        let log_path = "/tmp/ah-test-paste-both-paths.log";
-        let mut log = std::fs::File::create(log_path).unwrap();
+        let mut log = create_test_log("paste_both_paths");
 
         // Path 1: TerminalConfig::default() — used by dashboard_loop.rs
         let default_config = crate::terminal::TerminalConfig::default();
@@ -2886,8 +2892,7 @@ mod paste_payload_tests {
     /// without corruption. The payload length is in bytes, not characters.
     #[test]
     fn multi_byte_utf8_content() {
-        let log_path = "/tmp/ah-test-paste-payload-utf8.log";
-        let mut log = std::fs::File::create(log_path).unwrap();
+        let mut log = create_test_log("paste_payload_utf8");
 
         // "Hello 🌍" = 6 ASCII bytes + 4 bytes (U+1F30D) = 10 bytes
         let text = "Hello 🌍";
@@ -2916,8 +2921,7 @@ mod paste_payload_tests {
     /// the payload is constructed within a reasonable time.
     #[test]
     fn large_paste_completes_without_timeout() {
-        let log_path = "/tmp/ah-test-paste-large-3kb.log";
-        let mut log = std::fs::File::create(log_path).unwrap();
+        let mut log = create_test_log("paste_large_3kb");
 
         // Generate ~3KB of paste content (60-char lines × 50 lines ≈ 3KB).
         let line = "A".repeat(60);
