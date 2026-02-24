@@ -271,8 +271,12 @@ fn normalize_screen_content(content: &str) -> String {
     // Match lines starting with │ followed by text content (not box-drawing
     // chars like ╭╰─┤) that contain "task" or "escri" (from "description"
     // placeholder) to avoid over-matching.
+    //
+    // The padding between the text and closing │ varies across runs due to
+    // cursor visibility / highlight state. We consume the variable padding
+    // and only preserve the opening border and the closing ANSI+border.
     normalized = regex::Regex::new(
-        r"(?m)(│\x1b\[39m )(?:Test task description|T|\x1b\[90;4m \x1b\[24mDescribe what you want the agent to do\.\.\.)([^\n]*│)"
+        r"(?m)(│\x1b\[39m )(?:Test task description|T|\x1b\[90;4m \x1b\[24mDescribe what you want the agent to do\.\.\.)[^\n]*( \x1b\[38;2;137;180;250m│)"
     )
     .unwrap()
     .replace_all(&normalized, "${1}[TEXTAREA_CONTENT]${2}")

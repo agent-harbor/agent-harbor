@@ -1335,27 +1335,14 @@ impl TaskExecutor {
         // Map working copy mode names from API format to CLI format
         // API uses: "git_worktree", "overlay", "snapshot"
         // CLI expects: "worktree", "cow-overlay", "auto"
-        let cli_mode = match working_copy_mode.as_str() {
-            "git_worktree" => "worktree",
-            "overlay" => "cow-overlay",
-            "snapshot" => "auto", // Let CLI auto-detect for snapshot mode
-            other => other,       // Pass through any other values
-        };
-
-        // Select the appropriate filesystem snapshot provider for the working copy mode.
-        // Without an explicit provider, auto-detection picks the highest-scoring provider
-        // (e.g., ZFS=90) which may not support the requested mode (ZFS rejects worktree mode)
-        // or the source filesystem (ZFS can't operate on tmpfs).
-        //
-        // Mode-to-provider mapping:
-        //   git_worktree → git (Git provider handles worktrees on any filesystem)
-        //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-        //
-        // Note: overlay mode is handled by the agent process (not the executor), see
-        // the early return above and the doc comment on this function.
-        let fs_snapshots = match working_copy_mode.as_str() {
-            "git_worktree" => Some("git"),
-            _ => None, // Use auto-detection for snapshot and other modes
+        let (cli_mode, cli_fs_snapshots) = match working_copy_mode.as_str() {
+            // git_worktree explicitly needs the git provider — without this,
+            // auto-detection may select a filesystem-native provider (e.g. ZFS)
+            // that doesn't support worktree mode.
+            "git_worktree" => ("worktree", Some("git")),
+            "overlay" => ("cow-overlay", None), // auto-detect is fine for overlay
+            "snapshot" => ("auto", None),       // Let CLI auto-detect for snapshot mode
+            other => (other, None),             // Pass through any other values
         };
 
         // Find the ah binary
@@ -1377,8 +1364,10 @@ impl TaskExecutor {
             .arg("--cwd")
             .arg(&source);
 
-        if let Some(provider) = fs_snapshots {
-            cmd.arg("--fs-snapshots").arg(provider);
+        // When a specific provider is required for the mode, pass it explicitly
+        // to prevent auto-detection from selecting an incompatible provider.
+        if let Some(fs_snapshots) = cli_fs_snapshots {
+            cmd.arg("--fs-snapshots").arg(fs_snapshots);
         }
 
         debug!("Executing workspace prepare: {:?}", cmd);

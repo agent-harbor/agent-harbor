@@ -1069,18 +1069,23 @@ impl AcpAgentSession {
             // This is a safety net for agents that don't send an explicit
             // completion signal (PromptResponse / stopReason) before exiting.
             //
-            // When the agent sent an EndTurn response, we intentionally killed it
-            // (SIGKILL), which on Unix yields exit_code == None. We must treat
-            // that as success rather than failure.
+            // If the session is already in WaitingForInput state, a PromptResponse
+            // was already processed (which emitted Paused/Completed). In that case,
+            // the exit code is irrelevant - the agent was intentionally killed after
+            // completing its turn. Keep the older end_turn_received flag as an
+            // additional safeguard for code paths that still rely on it.
+            let current_state = *state.lock().await;
             let graceful_end_turn = end_turn_received.load(Ordering::Acquire);
-            let final_task_state = if exit_code == Some(0) || graceful_end_turn {
-                if graceful_end_turn && exit_code != Some(0) {
-                    debug!(
-                        session_id = %session_id,
-                        exit_code = ?exit_code,
-                        "Agent killed after EndTurn — treating as successful completion"
-                    );
-                }
+            let completed_after_prompt =
+                current_state == SessionState::WaitingForInput || graceful_end_turn;
+            let final_task_state = if completed_after_prompt {
+                debug!(
+                    session_id = %session_id,
+                    exit_code = ?exit_code,
+                    current_state = ?current_state,
+                    graceful_end_turn,
+                    "Agent exited after prompt completion, emitting Completed"
+                );
                 ah_domain_types::TaskState::Completed
             } else {
                 ah_domain_types::TaskState::Failed
@@ -1098,7 +1103,7 @@ impl AcpAgentSession {
             .await;
 
             // Update state and notify (must agree with final_task_state above)
-            let final_state = if exit_code == Some(0) || graceful_end_turn {
+            let final_state = if exit_code == Some(0) || completed_after_prompt {
                 SessionState::Completed
             } else {
                 SessionState::Failed
