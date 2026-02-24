@@ -9,6 +9,7 @@
 mod common;
 mod support;
 
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
