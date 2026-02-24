@@ -57,9 +57,9 @@ jobs:
           push-to-cache: true
 
       - name: Build and push devshell to Cachix
-        run: |
-          set -euo pipefail
-          nix build .#devShells.${{ matrix.system }}.default -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+        env:
+          CACHIX_CACHE: ${{ vars.CACHIX_CACHE }}
+        run: ./scripts/nix-build-cachix.sh ".#devShells.${{ matrix.system }}.default"
 
   # ============================================================================
   # Job 2: Build Nix packages for supported platforms
@@ -92,26 +92,9 @@ jobs:
           push-to-cache: true
 
       - name: Build and push the main AH Nix package to Cachix
-        run: |
-          set -euo pipefail
-
-          # Get output path without building
-          OUT_PATH=$(nix eval --raw .#packages.${{ matrix.system }}.default.outPath 2>/dev/null) || {
-            echo "Failed to evaluate, falling back to build..."
-            nix build -L .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
-            exit 0
-          }
-
-          echo "Output path: $OUT_PATH"
-
-          # Check if path exists in Cachix without downloading
-          if nix path-info --store "https://${{ vars.CACHIX_CACHE }}.cachix.org" "$OUT_PATH" >/dev/null 2>&1; then
-            echo "Package already in Cachix, skipping build and upload"
-            exit 0
-          fi
-
-          echo "Package not in Cachix, building and pushing..."
-          nix build -L .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+        env:
+          CACHIX_CACHE: ${{ vars.CACHIX_CACHE }}
+        run: ./scripts/nix-build-cachix.sh ".#packages.${{ matrix.system }}.default"
 
   # ============================================================================
   # Job 3: Build Install Script and Evaluate Store Paths
@@ -154,13 +137,7 @@ jobs:
 
       - name: Evaluate store paths
         id: store-paths
-        run: |
-          X86_64_LINUX=$(nix eval --raw '.#packages.x86_64-linux.ah.outPath' 2>/dev/null || echo "")
-          AARCH64_DARWIN=$(nix eval --raw '.#packages.aarch64-darwin.ah.outPath' 2>/dev/null || echo "")
-          echo "x86_64_linux=$X86_64_LINUX" >> "$GITHUB_OUTPUT"
-          echo "aarch64_darwin=$AARCH64_DARWIN" >> "$GITHUB_OUTPUT"
-          echo "x86_64-linux: $X86_64_LINUX"
-          echo "aarch64-darwin: $AARCH64_DARWIN"
+        run: ./scripts/nix-eval-store-paths.sh '.#packages.{system}.ah'
 
       - name: Fetch package statistics
         id: pkg-stats
@@ -287,19 +264,7 @@ jobs:
 
       - name: Load cached images
         if: ${{ github.event.inputs.cache_packages != 'false' }}
-        run: |
-          echo "::group::Before load - Docker images"
-          docker images | grep ah-test-base || echo "No ah-test-base images found"
-          echo "::endgroup::"
-          if [ -f /tmp/.docker-cache/${{ matrix.safe_name }}.tar ]; then
-            echo "Loading cached image from /tmp/.docker-cache/${{ matrix.safe_name }}.tar"
-            docker load < /tmp/.docker-cache/${{ matrix.safe_name }}.tar
-            echo "::group::After load - Docker images"
-            docker images | grep ah-test-base || echo "No ah-test-base images found"
-            echo "::endgroup::"
-          else
-            echo "No cached tar file found at /tmp/.docker-cache/${{ matrix.safe_name }}.tar"
-          fi
+        run: ./scripts/ci-docker-cache.sh load -n "${{ matrix.safe_name }}" -v || true
 
       - name: Pre-build cached base image
         if: ${{ github.event.inputs.cache_packages != 'false' }}
@@ -312,37 +277,16 @@ jobs:
 
       - name: Save cached images
         if: ${{ github.event.inputs.cache_packages != 'false' }}
-        run: |
-          mkdir -p /tmp/.docker-cache
-          echo "::group::Before save - Docker images"
-          docker images | grep ah-test-base || echo "No ah-test-base images found"
-          echo "::endgroup::"
-          echo "Looking for image: ah-test-base-${{ matrix.safe_name }}"
-          CACHED_IMG=$(docker images -q ah-test-base-${{ matrix.safe_name }} 2>/dev/null || true)
-          if [ -n "$CACHED_IMG" ]; then
-            echo "Found image ID: $CACHED_IMG"
-            docker save ah-test-base-${{ matrix.safe_name }} > /tmp/.docker-cache/${{ matrix.safe_name }}.tar
-            echo "Image saved to /tmp/.docker-cache/${{ matrix.safe_name }}.tar"
-            ls -lh /tmp/.docker-cache/${{ matrix.safe_name }}.tar
-          else
-            echo "ERROR: Image ah-test-base-${{ matrix.safe_name }} not found!"
-            echo "Available images:"
-            docker images
-            exit 1
-          fi
+        run: ./scripts/ci-docker-cache.sh save -n "${{ matrix.safe_name }}" -i "ah-test-base-${{ matrix.safe_name }}" -v
 
       - name: Test Nix installation
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CACHE_PACKAGES: ${{ github.event.inputs.cache_packages != 'false' }}
           STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
           STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
         run: |
-          echo "::group::Before test - Docker images"
-          docker images | grep ah-test-base || echo "No ah-test-base images found"
-          echo "::endgroup::"
           CACHE_FLAG=""
-          if [ "${CACHE_PACKAGES}" != "false" ]; then
+          if [[ "${{ github.event.inputs.cache_packages }}" != "false" ]]; then
             CACHE_FLAG="--cache-packages"
           fi
           ./tests/nix-install-test/docker-test.sh --ci $CACHE_FLAG ${{ matrix.distro }}
