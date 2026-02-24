@@ -65,6 +65,12 @@ pub struct TuiDependencies {
     pub current_repository: Option<String>,
     /// Whether experimental features are enabled
     pub experimental_features: Vec<ah_domain_types::ExperimentalFeature>,
+    /// Optional terminal configuration override.
+    /// When `None`, uses `TerminalConfig::default()`.
+    /// Set to `Some(TerminalConfig::minimal())` in PTY-based integration tests
+    /// where advanced terminal features (keyboard enhancement, mouse, bracketed
+    /// paste) are not supported by the test harness.
+    pub terminal_config: Option<crate::terminal::TerminalConfig>,
 }
 pub mod activity_card; // ActivityCard trait for card type abstraction
 pub mod agent_session_view; // Agent Activity mock mode rendering

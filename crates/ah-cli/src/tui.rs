@@ -1782,6 +1782,7 @@ impl TuiArgs {
                 tui_config,
                 current_repository,
                 experimental_features,
+                terminal_config: None,
             })
         } else {
             // Local mode
@@ -1900,6 +1901,7 @@ impl TuiArgs {
                 tui_config,
                 current_repository,
                 experimental_features,
+                terminal_config: None,
             })
         };
         deps
@@ -1986,6 +1988,7 @@ impl TuiArgs {
             tui_config,
             current_repository,
             experimental_features,
+            terminal_config: None,
         })
     }
 

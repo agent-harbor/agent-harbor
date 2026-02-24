@@ -69,6 +69,7 @@ CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM := "-p e2e-auto-propagation-shim"
 CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
+CARGO_BUILD_MOCK_TUI_DASHBOARD := "-p mock-tui-dashboard"
 CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
@@ -100,7 +101,8 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
-  CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS
+  CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
+  CARGO_BUILD_MOCK_TUI_DASHBOARD
 
 # Windows currently excludes AgentFS/FUSE-oriented packages until AgentFS core
 # platform abstraction is completed.
@@ -485,9 +487,9 @@ test-tui-harness *args: build-rust-test-binaries
     cargo nextest run --test event_loop_harness_tests -p ah-tui {{args}}
 
 # Run TUI PTY-level integration tests (slow, spawns real processes)
-# Requires `just build-mock-tui-dashboard` to be run first.
-test-tui-integration *args: build-mock-tui-dashboard build-rust-test-binaries
-    cargo nextest run --test dashboard_integration_tests -p ah-tui -- --ignored {{args}}
+# The mock-tui-dashboard binary is built as part of build-rust-test-binaries.
+test-tui-integration *args: build-rust-test-binaries
+    cargo nextest run --test dashboard_integration_tests -p ah-tui {{args}}
 
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries

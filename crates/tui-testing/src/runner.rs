@@ -431,15 +431,24 @@ impl TuiTestRunner {
         &self.screenshot_dir
     }
 
-    /// Send a string to the spawned program
+    /// Send a string to the spawned program.
+    ///
+    /// Writes the string bytes to the PTY master and flushes to ensure they
+    /// reach the slave immediately.
     pub async fn send(&mut self, s: &str) -> Result<()> {
+        use futures_lite::AsyncWriteExt;
         self.session.send(s).await?;
+        self.session.flush().await?;
         Ok(())
     }
 
-    /// Send a control character to the spawned program
+    /// Send a control character to the spawned program.
+    ///
+    /// Flushes after writing to ensure the byte reaches the slave immediately.
     pub async fn send_control(&mut self, c: char) -> Result<()> {
+        use futures_lite::AsyncWriteExt;
         self.session.send_control(c).await?;
+        self.session.flush().await?;
         Ok(())
     }
 
@@ -572,6 +581,7 @@ impl TuiTestRunner {
     /// followed immediately by the release (`m`) so crossterm sees a full
     /// `MouseButton::Left` Down+Up cycle.
     pub async fn send_mouse_click(&mut self, col: u16, row: u16) -> Result<()> {
+        use futures_lite::AsyncWriteExt;
         let c = col + 1; // SGR is 1-based
         let r = row + 1;
         // Button 0 = left mouse button
@@ -579,6 +589,7 @@ impl TuiTestRunner {
         let release = format!("\x1b[<0;{};{}m", c, r);
         self.session.send(&press).await?;
         self.session.send(&release).await?;
+        self.session.flush().await?;
         Ok(())
     }
 
@@ -587,10 +598,12 @@ impl TuiTestRunner {
     /// SGR button 64 = scroll up.  Only a press event is sent (scroll events
     /// have no corresponding release in the SGR protocol).
     pub async fn send_mouse_scroll_up(&mut self, col: u16, row: u16) -> Result<()> {
+        use futures_lite::AsyncWriteExt;
         let c = col + 1;
         let r = row + 1;
         let seq = format!("\x1b[<64;{};{}M", c, r);
         self.session.send(&seq).await?;
+        self.session.flush().await?;
         Ok(())
     }
 
@@ -598,10 +611,12 @@ impl TuiTestRunner {
     ///
     /// SGR button 65 = scroll down.
     pub async fn send_mouse_scroll_down(&mut self, col: u16, row: u16) -> Result<()> {
+        use futures_lite::AsyncWriteExt;
         let c = col + 1;
         let r = row + 1;
         let seq = format!("\x1b[<65;{};{}M", c, r);
         self.session.send(&seq).await?;
+        self.session.flush().await?;
         Ok(())
     }
 
