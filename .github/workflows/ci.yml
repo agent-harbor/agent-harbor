@@ -414,17 +414,17 @@ jobs:
           direnv allow .
           direnv export gha > "$GITHUB_ENV"
 
-      - name: Build lightweight .deb package
-        run: just bundle-deb
+      - name: Build all lightweight .deb packages
+        run: just bundle-deb-all
 
-      - name: Build lightweight .rpm package
-        run: just bundle-rpm
+      - name: Build all lightweight .rpm packages
+        run: just bundle-rpm-all
 
-      - name: Build lightweight Arch Linux package
-        run: just bundle-archlinux
+      - name: Build all lightweight Arch Linux packages
+        run: just bundle-archlinux-all
 
-      - name: Build lightweight Alpine package
-        run: just bundle-apk
+      - name: Build all lightweight Alpine packages
+        run: just bundle-apk-all
 
       - name: Upload packages as artifacts
         uses: actions/upload-artifact@v4
