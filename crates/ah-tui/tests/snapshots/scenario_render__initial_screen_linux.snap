@@ -12,7 +12,7 @@ expression: normalized_screen
 │[39m [90m                                                                            [39m [38;2;137;180;250m│
 │[39m [90m                                                                            [39m [38;2;137;180;250m│
 │ ╭───┬───┬───┬───╮[STATUS_BAR_RIGHT]
-╰─┤[38;2;90;95;110m ⚔ ARENA [38;2;137;180;250m│ 📁 agent-harbor-4 │ ○ [BRANCH]│ 🤖 AGENTS ├┤[STATUS_BUTTONS]
+╰─┤[38;2;90;95;110m ⚔ ARENA [38;2;137;180;250m│ 📁 [REPO_DIR] │ ○ [BRANCH]│ 🤖 AGENTS ├┤[STATUS_BUTTONS]
 [39m  [38;2;137;180;250m╰───┴───┴───┴───╯[STATUS_BAR_RIGHT]
 [38;2;69;71;90m──┤[38;2;205;214;244;1m Existing Tasks [38;2;69;71;90;22m├───┤[38;2;205;214;244m Repo: All [38;2;69;71;90m│[38;2;205;214;244m Status: All [38;2;69;71;90m│[38;2;205;214;244m Creator: All [38;2;69;71;90m├──
 [39m                                                                                
