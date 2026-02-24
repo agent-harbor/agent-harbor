@@ -1363,6 +1363,7 @@ fn render_arena_side(
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(background));
     let inner = block.inner(area);
