@@ -111,107 +111,107 @@ jobs:
       # M20: agent-harbor-ai-tools is built separately for modular AI tool installation
       # =======================================================================
       - name: Build lightweight agent-harbor-fs .deb package
-        run: nix develop -c just bundle-deb-fs
+        run: just bundle-deb-fs
 
       - name: Build lightweight agent-harbor-fs .rpm package
-        run: nix develop -c just bundle-rpm-fs
+        run: just bundle-rpm-fs
 
       - name: Build lightweight agent-harbor-cli .deb package
-        run: nix develop -c just bundle-deb-cli
+        run: just bundle-deb-cli
 
       - name: Build lightweight agent-harbor-cli .rpm package
-        run: nix develop -c just bundle-rpm-cli
+        run: just bundle-rpm-cli
 
       # M20: Build AI tools package before agent-harbor (which depends on it)
       - name: Build lightweight agent-harbor-ai-tools .deb package
-        run: nix develop -c just bundle-ai-tools-deb
+        run: just bundle-ai-tools-deb
 
       - name: Build lightweight agent-harbor-ai-tools .rpm package
-        run: nix develop -c just bundle-ai-tools-rpm
+        run: just bundle-ai-tools-rpm
 
       - name: Build lightweight agent-harbor .deb package
-        run: nix develop -c just bundle-deb
+        run: just bundle-deb
 
       - name: Build lightweight agent-harbor .rpm package
-        run: nix develop -c just bundle-rpm
+        run: just bundle-rpm
 
       - name: Build lightweight agent-harbor-fs .apk package
-        run: nix develop -c just bundle-apk-fs
+        run: just bundle-apk-fs
 
       - name: Build lightweight agent-harbor-cli .apk package
-        run: nix develop -c just bundle-apk-cli
+        run: just bundle-apk-cli
 
       # M20: Build AI tools Alpine package
       - name: Build lightweight agent-harbor-ai-tools .apk package
-        run: nix develop -c just bundle-ai-tools-apk
+        run: just bundle-ai-tools-apk
 
       - name: Build lightweight agent-harbor .apk package
-        run: nix develop -c just bundle-apk
+        run: just bundle-apk
 
       - name: Build lightweight agent-harbor-fs Arch package
-        run: nix develop -c just bundle-archlinux-fs
+        run: just bundle-archlinux-fs
 
       - name: Build lightweight agent-harbor-cli Arch package
-        run: nix develop -c just bundle-archlinux-cli
+        run: just bundle-archlinux-cli
 
       # M20: Build AI tools Arch package
       - name: Build lightweight agent-harbor-ai-tools Arch package
-        run: nix develop -c just bundle-ai-tools-arch
+        run: just bundle-ai-tools-arch
 
       - name: Build lightweight agent-harbor Arch package
-        run: nix develop -c just bundle-archlinux
+        run: just bundle-archlinux
 
       # =======================================================================
       # Nix bundler packages (M18) - Fully self-contained (~77MB)
       # These bundle the entire Nix store closure for offline/air-gapped use.
       # =======================================================================
       - name: Build Nix bundler agent-harbor-fs .deb package
-        run: nix develop -c just bundle-deb-fs-nix
+        run: just bundle-deb-fs-nix
 
       - name: Build Nix bundler agent-harbor-fs .rpm package
-        run: nix develop -c just bundle-rpm-fs-nix
+        run: just bundle-rpm-fs-nix
 
       - name: Build Nix bundler agent-harbor-cli .deb package
-        run: nix develop -c just bundle-deb-cli-nix
+        run: just bundle-deb-cli-nix
 
       - name: Build Nix bundler agent-harbor-cli .rpm package
-        run: nix develop -c just bundle-rpm-cli-nix
+        run: just bundle-rpm-cli-nix
 
       - name: Build Nix bundler agent-harbor .deb package
-        run: nix develop -c just bundle-deb-nix
+        run: just bundle-deb-nix
 
       - name: Build Nix bundler agent-harbor .rpm package
-        run: nix develop -c just bundle-rpm-nix
+        run: just bundle-rpm-nix
 
       - name: Build agent-harbor AppImage (Nix bundler)
-        run: nix develop -c just bundle-appimage
+        run: just bundle-appimage
 
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL
       # statically linked — no external dependencies required.
       - name: Build portable agentfs-fuse binary
-        run: nix develop -c just build-portable-agentfs-fuse
+        run: just build-portable-agentfs-fuse
 
       - name: Build portable ah CLI binary
-        run: nix develop -c just build-portable-ah
+        run: just build-portable-ah
 
       - name: Build portable ah-fs-snapshots-daemon binary
-        run: nix develop -c just build-portable-ah-fs-snapshots-daemon
+        run: just build-portable-ah-fs-snapshots-daemon
 
       - name: Verify portable binaries
         run: |
-          nix develop -c just verify-portable-agentfs-fuse
-          nix develop -c just verify-portable-ah
-          nix develop -c just verify-portable-ah-fs-snapshots-daemon
+          just verify-portable-agentfs-fuse
+          just verify-portable-ah
+          just verify-portable-ah-fs-snapshots-daemon
 
       # Build musl static binaries (M16) for maximum portability.
       # These work on ANY Linux distribution including Alpine (musl-based),
       # older glibc systems (Ubuntu 20.04), and modern systems alike.
       - name: Build musl static ah CLI binary
-        run: nix develop -c just build-musl-ah
+        run: just build-musl-ah
 
       - name: Verify musl static binary on Alpine
-        run: nix develop -c just verify-musl-alpine result-ah-musl
+        run: just verify-musl-alpine result-ah-musl
 
       # Package all portable binaries into a single tarball for easy distribution.
       # The binaries are fully static musl builds — no lib/ directory needed.
@@ -223,7 +223,7 @@ jobs:
       # are available on NixOS runners.
       - name: Create portable binaries tarball
         run: |
-          nix develop -c bash -c '
+          bash -c '
             VERSION="${GITHUB_REF_NAME#v}"
             TARBALL_DIR="agent-harbor-portable-x86_64-linux"
 
@@ -251,7 +251,7 @@ jobs:
       # These are fully static (no library dependencies) and work on ANY Linux.
       - name: Create musl static binaries tarball
         run: |
-          nix develop -c bash -c '
+          bash -c '
             VERSION="${GITHUB_REF_NAME#v}"
             TARBALL_DIR="agent-harbor-static-x86_64-linux"
 
@@ -281,11 +281,11 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
 
           echo "Verifying portable tarball..."
-          nix develop -c ./scripts/verify-package-deps.sh "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
+          ./scripts/verify-package-deps.sh "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
 
           echo ""
           echo "Verifying static tarball (should be fully static)..."
-          nix develop -c ./scripts/verify-package-deps.sh --check-static "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
+          ./scripts/verify-package-deps.sh --check-static "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
 
       - name: Collect artifacts
         run: |
@@ -338,7 +338,7 @@ jobs:
           for pkg in dist/*.deb; do
             if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"_1.0_"* ]] && [[ ! "$pkg" == *"-nix"* ]]; then
               echo "Checking: $(basename "$pkg")"
-              if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
+              if ! ./scripts/verify-package-deps.sh "$pkg"; then
                 FAILED=1
               fi
               echo ""
@@ -349,7 +349,7 @@ jobs:
           for pkg in dist/*.rpm; do
             if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"-1.0-1."* ]] && [[ ! "$pkg" == *"-nix"* ]]; then
               echo "Checking: $(basename "$pkg")"
-              if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
+              if ! ./scripts/verify-package-deps.sh "$pkg"; then
                 FAILED=1
               fi
               echo ""
@@ -360,7 +360,7 @@ jobs:
           for pkg in dist/*.apk; do
             if [[ -f "$pkg" ]]; then
               echo "Checking: $(basename "$pkg")"
-              if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
+              if ! ./scripts/verify-package-deps.sh "$pkg"; then
                 FAILED=1
               fi
               echo ""
@@ -371,7 +371,7 @@ jobs:
           for pkg in dist/*.pkg.tar.zst; do
             if [[ -f "$pkg" ]]; then
               echo "Checking: $(basename "$pkg")"
-              if ! nix develop -c ./scripts/verify-package-deps.sh "$pkg"; then
+              if ! ./scripts/verify-package-deps.sh "$pkg"; then
                 FAILED=1
               fi
               echo ""
@@ -446,10 +446,10 @@ jobs:
           devshell: default
 
       - name: Install dependencies
-        run: nix develop -c yarn install
+        run: yarn install
 
       - name: Build Electron Linux x64 packages
-        run: nix develop -c just build-electron-linux-x64
+        run: just build-electron-linux-x64
 
       - name: Collect x64 artifacts
         run: |
@@ -512,10 +512,10 @@ jobs:
           devshell: default
 
       - name: Install dependencies
-        run: nix develop -c yarn install
+        run: yarn install
 
       - name: Build Electron Linux arm64 packages
-        run: nix develop -c just build-electron-linux-arm64
+        run: just build-electron-linux-arm64
 
       - name: Collect arm64 artifacts
         run: |
@@ -619,7 +619,7 @@ jobs:
       # we must `git add --force` the build output (it's in .gitignore).
       - name: Build WebUI CSR assets for embedding
         run: |
-          nix develop -c bash -c '
+          bash -c '
             cd webui/app
             yarn install
             bash scripts/build-csr.sh
@@ -676,7 +676,7 @@ jobs:
       # via rust-embed. See the x64 Docker job for detailed comments.
       - name: Build WebUI CSR assets for embedding
         run: |
-          nix develop -c bash -c '
+          bash -c '
             cd webui/app
             yarn install
             bash scripts/build-csr.sh
@@ -1285,7 +1285,7 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           # Build the APT repository
-          nix develop -c just build-apt-repo dist/packages dist/apt-repo
+          just build-apt-repo dist/packages dist/apt-repo
 
       - name: Build YUM repository
         env:
@@ -1293,15 +1293,15 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           # Build the YUM repository
-          nix develop -c just build-yum-repo dist/packages dist/yum-repo
+          just build-yum-repo dist/packages dist/yum-repo
 
       # Alpine and Arch repos are built without signing for now (GPG signing
       # for these formats uses different mechanisms than APT/YUM).
       - name: Build Alpine APK repository
-        run: nix develop -c just build-alpine-repo-unsigned dist/packages dist/apk-repo
+        run: just build-alpine-repo-unsigned dist/packages dist/apk-repo
 
       - name: Build Arch Linux repository
-        run: nix develop -c just build-arch-repo-unsigned dist/packages dist/arch-repo
+        run: just build-arch-repo-unsigned dist/packages dist/arch-repo
 
       - name: Verify APT repository installation
         run: ./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo
@@ -1345,7 +1345,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: nix develop -c just upload-repos
+        run: just upload-repos
 
       - name: Clean up GPG keys
         if: always()
@@ -1477,7 +1477,7 @@ jobs:
         run: |
           # Run inside nix develop but write to file inside the script
           # to avoid nix shell banner being captured in the JSON output.
-          nix develop -c bash -c './scripts/collect-size-metrics.sh --packages > package-sizes.json'
+          bash -c './scripts/collect-size-metrics.sh --packages > package-sizes.json'
 
       - name: Store package size benchmark
         uses: benchmark-action/github-action-benchmark@v1
