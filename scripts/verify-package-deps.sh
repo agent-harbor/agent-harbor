@@ -214,22 +214,22 @@ extract_rpm() {
   local abs_pkg
   abs_pkg="$(cd "$(dirname "$pkg")" && pwd)/$(basename "$pkg")"
 
-  if command -v rpm2cpio >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1; then
-    # Use pipefail to catch rpm2cpio errors, show cpio errors on failure
+  # Prefer bsdtar as it handles RPMs more reliably
+  if command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -xf "$abs_pkg" -C "$dest" 2>/dev/null
+  elif command -v rpm2cpio >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1; then
+    # Fallback to rpm2cpio + cpio
     (
       set -o pipefail
-      cd "$dest" && rpm2cpio "$abs_pkg" 2>&1 | cpio -idmv 2>/dev/null
+      cd "$dest" && rpm2cpio "$abs_pkg" | cpio -idmv 2>/dev/null
     )
     local result=$?
     if [[ $result -ne 0 ]]; then
       error "rpm2cpio/cpio failed with exit code $result for: $abs_pkg"
       return 1
     fi
-  elif command -v bsdtar >/dev/null 2>&1; then
-    # bsdtar can read RPM files directly
-    bsdtar -xf "$abs_pkg" -C "$dest"
   else
-    error "Neither rpm2cpio+cpio nor bsdtar is available for .rpm extraction"
+    error "Neither bsdtar nor rpm2cpio+cpio is available for .rpm extraction"
     return 1
   fi
 }

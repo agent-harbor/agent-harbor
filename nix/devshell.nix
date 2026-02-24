@@ -159,6 +159,7 @@
           pkgs.fpm # Ruby-based packaging tool for electron-builder (USE_SYSTEM_FPM=true avoids dynamically linked fpm)
           pkgs.rpm # rpmbuild for creating .rpm packages (required by fpm when building RPMs)
           pkgs.cpio # For extracting .rpm packages (rpm2cpio | cpio)
+          pkgs.libarchive # Provides bsdtar for reliable RPM/tar extraction (used by verify-package-deps.sh)
           pkgs.zstd # For extracting Arch .pkg.tar.zst packages
           pkgs.squashfsTools # mksquashfs for electron-builder AppImage (USE_SYSTEM_MKSQUASHFS=true)
           # M17: nfpm for lightweight deb/rpm packaging from portable binaries
