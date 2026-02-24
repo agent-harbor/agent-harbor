@@ -12987,11 +12987,10 @@ fn create_footer_view_model(
 }
 
 impl ViewModel {
-    /// Test helper method to add a task card for testing purposes
+    /// Test helper method to add a task card for testing purposes.
     ///
-    /// This method is only available in test builds and allows tests to directly
-    /// add task execution view models to the task_cards collection.
-    #[cfg(test)]
+    /// This is kept public for integration tests that exercise ordering and
+    /// filtering without going through the full async task manager path.
     pub fn add_task_card_for_testing(&mut self, task: TaskExecution) {
         let metadata = TaskMetadataViewModel {
             repository: task.repository.clone(),

@@ -205,9 +205,8 @@ pub enum DashboardFocusState {
 impl ViewModel {
     /// Test helper method to add a task card for testing purposes.
     ///
-    /// This is only available in test builds and allows tests to directly
-    /// add task execution view models to the task_cards collection.
-    #[cfg(test)]
+    /// This is kept public for integration tests that exercise ordering and
+    /// filtering without going through the full async task manager path.
     pub fn add_task_card_for_testing(&mut self, task: TaskExecution) {
         let mut card = create_task_card_from_execution(task, &self.settings);
         card.height = calculate_card_height(&card.task, &self.settings);
