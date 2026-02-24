@@ -746,18 +746,17 @@ jobs:
           echo "Multi-arch manifest created for ${IMAGE_BASE}:${VERSION} and ${IMAGE_BASE}:latest"
 
   # --------------------------------------------------------------------------
-  # macOS App Bundle (AgentHarbor.app)
+  # macOS Electron App Bundle (Agent Harbor.app)
   #
-  # Signing follows Apple's inside-out order (TN2206):
-  #   1. Sign AgentFSKitExtension.appex (FSKit extension)
-  #   2. Sign AgentHarbor.app (host app)
-  #   3. Create and sign DMG
-  #   4. Notarize the DMG with Apple
-  #   5. Staple the notarization ticket
+  # Build pipeline:
+  #   1. Build all prerequisites (WebUI, CLI, AI agents, sandbox-tools, FSKit extension)
+  #   2. electron-builder creates .app bundle (unsigned)
+  #   3. Sign with rcodesign (inside-out: extension → app)
+  #   4. Create and sign DMG
+  #   5. Notarize the DMG with Apple
+  #   6. Staple the notarization ticket
   #
-  # The `build-agent-harbor-release` Justfile target handles steps 1-2.
-  # The CODESIGN_IDENTITY env var is read by the Justfile to select the
-  # Developer ID certificate imported into the ephemeral keychain.
+  # Each build produces an arch-specific bundle (arm64 or x64, not universal).
   #
   # See docs/contributors/how-to-set-up-production-code-signing.md
   # --------------------------------------------------------------------------
@@ -900,26 +899,60 @@ jobs:
           # Verify swift works after any reconfiguration
           /usr/bin/swift --version
 
-      - name: Build AgentHarbor (Release)
+      # Build the Electron app bundle with all components:
+      #   - WebUI (static client build)
+      #   - CLI binaries (ah, ah-fs-snapshots-daemon) for current arch
+      #   - AI coding agents (codex, codex-acp, claude-code-acp) for current arch
+      #   - Portable sandbox-tools (GNU coreutils, bash, grep, etc.)
+      #   - FSKit extension (AgentFSKitExtension.appex, universal)
+      # electron-builder creates the .app bundle (unsigned — we sign with rcodesign next).
+      # The --dir flag creates the .app without packaging into DMG/PKG.
+      - name: Build Electron App
         env:
-          # Skip codesign in the Justfile; signing is handled by rcodesign
-          # in the next step. Apple's codesign binary requires a GUI session
-          # context that is not available on self-hosted nix-darwin runners.
+          # Disable electron-builder's auto-discovery of signing identities.
+          # Signing is handled by rcodesign in the next step.
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          # Skip codesign in the FSKit extension build script.
           SKIP_CODESIGN: 1
           PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
-        run: nix develop --accept-flake-config -c just build-agent-harbor-release
+        run: |
+          # Build all prerequisites
+          nix develop --accept-flake-config -c just electron-build-webui
+          nix develop --accept-flake-config -c just build-cli-darwin-current-arch
+          nix develop --accept-flake-config -c just build-ai-agents-darwin
+          nix develop --accept-flake-config -c just build-sandbox-tools-darwin
+          nix develop --accept-flake-config -c just build-agentfs-extension-universal
 
-      # Sign the app bundle using rcodesign with PEM certificate/key.
+          # Create the .app bundle (without signing or DMG packaging)
+          cd electron-app && nix develop --accept-flake-config -c yarn electron-builder --mac --dir
+
+          # Determine the output directory
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+          esac
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "Built: electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+
+      # Sign the Electron app bundle using rcodesign with PEM certificate/key.
       # This avoids the macOS keychain entirely, working around the
       # "no identity found" error from Apple's codesign on headless
       # nix-darwin CI runners.
       # We sign inside-out per Apple TN2206: extension first, then app.
-      # --shallow prevents re-signing already-signed inner bundles.
       - name: Sign App Bundle
         run: |
           CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
-          APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+          esac
+          APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
 
           echo "🔐 Signing extension bundle..."
           nix develop --accept-flake-config -c rcodesign sign \
@@ -932,28 +965,23 @@ jobs:
           nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
-              --entitlements-xml-file "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+              --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               "$APP"
 
-      # Build the CLI binaries (ah, ah-fs-snapshots-daemon) with Cargo.
-      # These are separate from the GUI .app bundle built by SwiftPM above.
-      - name: Build CLI binaries
-        run: nix develop -c cargo build --release -p ah-cli -p ah-fs-snapshots-daemon
-
-      # Create a CLI-only tarball for Homebrew and direct downloads.
-      # This packages the ah and ah-fs-snapshots-daemon binaries separately
-      # from the GUI .app bundle.
+      # Build the CLI binaries for a standalone tarball (Homebrew, direct downloads).
+      # The CLI is also bundled inside the Electron .app above, but we provide
+      # a separate tarball for users who only want the CLI without the GUI.
       - name: Package CLI tarball
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           ARCH="$(uname -m)"
-          # Map uname -m to our naming convention
           case "$ARCH" in
-            arm64) ARCH_NAME="arm64" ;;
-            x86_64) ARCH_NAME="x86_64" ;;
+            arm64) ARCH_NAME="arm64"; TRIPLE="aarch64-apple-darwin" ;;
+            x86_64) ARCH_NAME="x86_64"; TRIPLE="x86_64-apple-darwin" ;;
             *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
           esac
-          BUILD_DIR="target/release"
+          # CLI binaries were already built by build-cli-darwin-current-arch
+          BUILD_DIR="target/${TRIPLE}/release"
           mkdir -p "ah-macos-${ARCH_NAME}"
           cp "${BUILD_DIR}/ah" "ah-macos-${ARCH_NAME}/"
           cp "${BUILD_DIR}/ah-fs-snapshots-daemon" "ah-macos-${ARCH_NAME}/"
@@ -970,8 +998,14 @@ jobs:
       # DMG itself so that Gatekeeper can verify it before mounting.
       - name: Create DMG
         run: |
-          APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
           VERSION="${GITHUB_REF_NAME#v}"
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+          esac
+          APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
           CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
 
           /usr/bin/hdiutil create -volname "AgentHarbor" \
