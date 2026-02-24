@@ -102,6 +102,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
@@ -442,6 +443,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       - name: Install dependencies
         run: nix develop -c yarn install
@@ -507,6 +509,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       - name: Install dependencies
         run: nix develop -c yarn install
@@ -608,6 +611,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       # Build the webui CSR static assets so they get embedded in the ah binary
       # via rust-embed. The Nix flake conditionally includes webui/app/dist/client/
@@ -666,6 +670,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       # Build the webui CSR static assets so they get embedded in the ah binary
       # via rust-embed. See the x64 Docker job for detailed comments.
@@ -774,6 +779,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       # Import the Developer ID Application certificate into a temporary
       # keychain that is destroyed in the cleanup step. The partition list
@@ -1215,6 +1221,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       - name: Download Linux CLI packages
         uses: actions/download-artifact@v4
@@ -1368,11 +1375,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Generate install script with embedded store paths
         run: |
