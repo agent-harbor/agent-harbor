@@ -126,12 +126,16 @@ declare -a JSON_STATS=()
 HASH=$(basename "$STORE_PATH" | cut -d'-' -f1)
 
 if [[ -z "$HASH" ]]; then
+  output_stat "narinfo_url" "N/A"
   output_stat "nar_size" "N/A"
   output_stat "file_size" "N/A"
   output_stat "closure_size" "N/A"
   output_stat "closure_count" "N/A"
   exit 0
 fi
+
+# Output narinfo URL
+output_stat "narinfo_url" "${CACHIX_URL}/${HASH}.narinfo"
 
 # Fetch narinfo from Cachix
 NARINFO=$(curl -sL "$CACHIX_URL/$HASH.narinfo" 2>/dev/null || echo "")
