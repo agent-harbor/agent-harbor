@@ -61,6 +61,160 @@ function Download-File {
   Invoke-WebRequest -Uri $Url -OutFile $OutFile
 }
 
+function Get-WindowsArchFromRustTarget {
+  param([string]$RustTarget)
+  if ($RustTarget -like "aarch64-*") { return "arm64" }
+  if ($RustTarget -like "x86_64-*") { return "x64" }
+  throw "Unsupported Rust target for Windows arch mapping: $RustTarget"
+}
+
+function Get-VswherePath {
+  $vswhereFromPath = Get-Command "vswhere.exe" -ErrorAction SilentlyContinue
+  if ($vswhereFromPath) {
+    return $vswhereFromPath.Source
+  }
+  $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+  $candidate = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+  if (Test-Path $candidate) {
+    return $candidate
+  }
+  return $null
+}
+
+function Get-LatestDirectoryName {
+  param([string]$Path)
+  $dir = Get-ChildItem -Path $Path -Directory -ErrorAction SilentlyContinue |
+    Sort-Object Name -Descending |
+    Select-Object -First 1
+  if (-not $dir) { return $null }
+  return $dir.Name
+}
+
+function Ensure-VsBuildToolsInstalled {
+  param([string]$TargetArch)
+  $vswherePath = Get-VswherePath
+  $requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
+  if ($TargetArch -eq "arm64") {
+    $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+  } else {
+    $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+  }
+
+  $hasRequiredInstall = $false
+  if ($vswherePath) {
+    $installPath = & $vswherePath -latest -products * -requires @($requiresComponents) -property installationPath
+    if ($installPath) {
+      $hasRequiredInstall = $true
+    }
+  }
+  if ($hasRequiredInstall) {
+    return $vswherePath
+  }
+
+  $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
+  if (-not $winget) {
+    throw "Missing Visual Studio Build Tools and winget.exe is unavailable to install them automatically."
+  }
+
+  Write-Host "Visual Studio Build Tools not detected. Installing via winget..."
+  $overrideArgs = @(
+    "--wait",
+    "--quiet",
+    "--norestart",
+    "--add Microsoft.VisualStudio.Workload.VCTools",
+    "--add Microsoft.VisualStudio.Component.Windows11SDK.26100"
+  )
+  if ($TargetArch -eq "arm64") {
+    $overrideArgs += "--add Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+  } else {
+    $overrideArgs += "--add Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+  }
+
+  $overrideJoined = ($overrideArgs -join " ")
+  & $winget.Source install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget --accept-source-agreements --accept-package-agreements --override $overrideJoined
+  if ($LASTEXITCODE -ne 0) {
+    throw "Automatic installation of Visual Studio Build Tools failed (exit $LASTEXITCODE)."
+  }
+
+  $vswherePath = Get-VswherePath
+  if (-not $vswherePath) {
+    throw "Visual Studio Build Tools installation completed, but vswhere.exe was not found."
+  }
+  return $vswherePath
+}
+
+function Ensure-MsvcSdkEnvironment {
+  param(
+    [string]$RustTarget,
+    [string]$LlvmBinDir
+  )
+
+  $targetArch = Get-WindowsArchFromRustTarget -RustTarget $RustTarget
+  $hostArch = $targetArch
+  $vswherePath = Ensure-VsBuildToolsInstalled -TargetArch $targetArch
+  $requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
+  if ($targetArch -eq "arm64") {
+    $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+  } else {
+    $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+  }
+  $vsInstallPath = & $vswherePath -latest -products * -requires @($requiresComponents) -property installationPath
+  if (-not $vsInstallPath) {
+    throw "Visual Studio Build Tools installation is missing required VC/SDK components."
+  }
+
+  $vctoolsVersionFile = Join-Path $vsInstallPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+  $vctoolsVersion = ""
+  if (Test-Path $vctoolsVersionFile) {
+    $vctoolsVersion = (Get-Content $vctoolsVersionFile | Select-Object -First 1).Trim()
+  }
+  if ([string]::IsNullOrWhiteSpace($vctoolsVersion)) {
+    $vctoolsVersion = Get-LatestDirectoryName -Path (Join-Path $vsInstallPath "VC\Tools\MSVC")
+  }
+  if ([string]::IsNullOrWhiteSpace($vctoolsVersion)) {
+    throw "Could not resolve VC tools version under $vsInstallPath."
+  }
+
+  $vcRoot = Join-Path $vsInstallPath "VC\Tools\MSVC\$vctoolsVersion"
+  $vcBin = Join-Path $vcRoot "bin\Host$hostArch\$targetArch"
+  $vcInclude = Join-Path $vcRoot "include"
+  $vcLib = Join-Path $vcRoot "lib\$targetArch"
+  if (-not (Test-Path (Join-Path $vcBin "link.exe"))) {
+    throw "MSVC linker not found at $vcBin\link.exe."
+  }
+
+  $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
+  $sdkIncludeRoot = Join-Path $sdkRoot "Include"
+  $sdkLibRoot = Join-Path $sdkRoot "Lib"
+  $sdkVersion = Get-LatestDirectoryName -Path $sdkIncludeRoot
+  if ([string]::IsNullOrWhiteSpace($sdkVersion)) {
+    throw "Windows SDK include directory not found under $sdkIncludeRoot."
+  }
+
+  $sdkIncludeDirs = @(
+    (Join-Path $sdkIncludeRoot "$sdkVersion\ucrt"),
+    (Join-Path $sdkIncludeRoot "$sdkVersion\um"),
+    (Join-Path $sdkIncludeRoot "$sdkVersion\shared"),
+    (Join-Path $sdkIncludeRoot "$sdkVersion\winrt"),
+    (Join-Path $sdkIncludeRoot "$sdkVersion\cppwinrt")
+  )
+  $sdkLibDirs = @(
+    (Join-Path $sdkLibRoot "$sdkVersion\ucrt\$targetArch"),
+    (Join-Path $sdkLibRoot "$sdkVersion\um\$targetArch")
+  )
+  foreach ($dir in ($sdkIncludeDirs + $sdkLibDirs)) {
+    if (-not (Test-Path $dir)) {
+      throw "Required Windows SDK path is missing: $dir"
+    }
+  }
+
+  $env:PATH = "$LlvmBinDir;$vcBin;$env:PATH"
+  $env:INCLUDE = (@($vcInclude) + $sdkIncludeDirs) -join ";"
+  $env:LIB = (@($vcLib) + $sdkLibDirs) -join ";"
+  $env:CC = "clang-cl"
+  $env:CXX = "clang-cl"
+}
+
 $versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env")
 $rustVersion = $versions["RUST_VERSION"]
 $nodeVersion = $versions["DIY_NODE_VERSION"]
@@ -112,6 +266,10 @@ Ensure-Dir $nodeToolsDir
 Ensure-Dir $customToolsBinDir
 Ensure-Dir $tempDir
 
+# Ensure rustup shims resolve against the project-local DIY toolchain state.
+$env:RUSTUP_HOME = $rustupHome
+$env:CARGO_HOME = $cargoHome
+
 $nodeFile = "node-v$nodeVersion-$($targets.Node).zip"
 $nodeZip = Join-Path $tempDir ("node-" + [Guid]::NewGuid().ToString("N") + ".zip")
 $nodeUrl = "https://nodejs.org/dist/v$nodeVersion/$nodeFile"
@@ -129,13 +287,20 @@ if (-not (Test-Path $corepackCmd)) {
 }
 $env:COREPACK_HOME = $corepackHome
 if ($Force -or -not (Test-Path $yarnCmd)) {
-  & $corepackCmd enable
-  if ($LASTEXITCODE -ne 0) {
-    throw "corepack enable failed with exit code $LASTEXITCODE"
-  }
-  & $corepackCmd prepare "yarn@$yarnVersion" --activate
-  if ($LASTEXITCODE -ne 0) {
-    throw "corepack prepare yarn@$yarnVersion failed with exit code $LASTEXITCODE"
+  # Corepack resolves its own binary by name; ensure nodeInstallDir is discoverable.
+  $previousPath = $env:PATH
+  $env:PATH = "$nodeInstallDir;$previousPath"
+  try {
+    & $corepackCmd enable
+    if ($LASTEXITCODE -ne 0) {
+      throw "corepack enable failed with exit code $LASTEXITCODE"
+    }
+    & $corepackCmd prepare "yarn@$yarnVersion" --activate
+    if ($LASTEXITCODE -ne 0) {
+      throw "corepack prepare yarn@$yarnVersion failed with exit code $LASTEXITCODE"
+    }
+  } finally {
+    $env:PATH = $previousPath
   }
 }
 
@@ -169,8 +334,10 @@ if (-not $needsRust) {
   if (-not (Test-Path $rustcExe)) {
     $needsRust = $true
   } else {
-    $currentRust = (& $rustcExe --version) 2>$null
-    $needsRust = $currentRust -notmatch [regex]::Escape("rustc $rustVersion")
+    # rustup can leave rustc present but unusable until a default toolchain is set.
+    # Probe through cmd.exe so this stays a normal exit-code check.
+    $currentRust = cmd /d /c "`"$rustcExe`" --version 2>nul"
+    $needsRust = ($LASTEXITCODE -ne 0) -or [string]::IsNullOrWhiteSpace($currentRust) -or ($currentRust -notmatch [regex]::Escape("rustc $rustVersion"))
   }
 }
 
@@ -241,7 +408,9 @@ if (-not (Test-Path $llvmExe)) {
   throw "clang.exe not found at $llvmExe after LLVM sync."
 }
 $llvmBinDir = Split-Path -Parent $llvmExe
-$env:PATH = "$llvmBinDir;$env:PATH"
+Ensure-MsvcSdkEnvironment -RustTarget $targets.Rust -LlvmBinDir $llvmBinDir
+$rustLinkerEnv = "CARGO_TARGET_{0}_LINKER" -f (($targets.Rust -replace "-", "_").ToUpperInvariant())
+Set-Item -Path ("Env:" + $rustLinkerEnv) -Value "lld-link.exe"
 
 $cargoExe = Join-Path $cargoHome "bin\cargo.exe"
 if (-not (Test-Path $cargoExe)) {
@@ -268,7 +437,7 @@ if ($Force -or -not (Test-Path $nixpkgsFmtRnixExe)) {
     throw "Failed to install nixpkgs-fmt-rnix $nixpkgsFmtRnixVersion"
   }
 }
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $ahStatusLintDir = Join-Path $repoRoot "crates\ah-status-lint"
 $ahStatusLintExe = Join-Path $cargoHome "bin\ah-status-lint.exe"
 if ($Force -or -not (Test-Path $ahStatusLintExe)) {
