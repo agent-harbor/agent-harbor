@@ -48,6 +48,49 @@ to_windows_path() {
   fi
 }
 
+resolve_powershell_cmd() {
+  if command -v pwsh.exe >/dev/null 2>&1; then
+    echo "pwsh.exe"
+    return
+  fi
+  if command -v pwsh >/dev/null 2>&1; then
+    echo "pwsh"
+    return
+  fi
+  echo "powershell.exe"
+}
+
+run_powershell_file() {
+  local shell_cmd
+  shell_cmd="$(resolve_powershell_cmd)"
+  "$shell_cmd" -NoProfile -ExecutionPolicy Bypass -File "$@"
+}
+
+run_powershell_command() {
+  local shell_cmd
+  shell_cmd="$(resolve_powershell_cmd)"
+  "$shell_cmd" -NoProfile -Command "$@"
+}
+
+detect_windows_arch() {
+  local uname_arch
+  uname_arch="$(uname -m 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+  case "$uname_arch" in
+  *aarch64* | *arm64*) echo "arm64" ; return ;;
+  *x86_64* | *amd64*) echo "x64" ; return ;;
+  esac
+
+  local proc_arch="${PROCESSOR_ARCHITECTURE:-} ${PROCESSOR_ARCHITEW6432:-}"
+  proc_arch="$(echo "$proc_arch" | tr '[:upper:]' '[:lower:]')"
+  case "$proc_arch" in
+  *arm64*) echo "arm64" ; return ;;
+  *amd64* | *x86_64*) echo "x64" ; return ;;
+  esac
+
+  # Conservative default matching prior behavior.
+  echo "x64"
+}
+
 ensure_synced() {
   local -
   set -euo pipefail
@@ -71,7 +114,7 @@ ensure_synced() {
   local neovim_glob="$install_root/neovim/$DIY_NEOVIM_VERSION/**/nvim.exe"
   local wt_glob="$install_root/windows-terminal/$DIY_WINDOWS_TERMINAL_VERSION/**/wt.exe"
   if [[ "$sync" -eq 1 || ! -f "$rustc" ]]; then
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
+    run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
     return
   fi
   shopt -s nullglob
@@ -84,7 +127,7 @@ ensure_synced() {
   local wt_matches=($wt_glob)
   shopt -u globstar nullglob
   if [[ ${#node_matches[@]} -eq 0 || ${#yarn_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
+    run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
 
@@ -109,11 +152,11 @@ activate_env() {
     return 1
   fi
   local py_suffixes=("windows-x86_64-none")
-  local system_type
-  system_type="$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_ComputerSystem).SystemType" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
-  case "$system_type" in
-  *arm64*) py_suffixes=("windows-aarch64-none" "windows-x86_64-none") ;;
-  *x64* | *x86_64*) py_suffixes=("windows-x86_64-none") ;;
+  local windows_arch
+  windows_arch="$(detect_windows_arch)"
+  case "$windows_arch" in
+  arm64) py_suffixes=("windows-aarch64-none" "windows-x86_64-none") ;;
+  x64) py_suffixes=("windows-x86_64-none") ;;
   esac
   local python_exe=""
   local suffix
@@ -184,9 +227,13 @@ activate_env() {
   export PATH="$custom_tools_dir:$node_tools_dir:$CARGO_HOME/bin:$node_dir:$python_bin:$uv_dir:$clang_bin:$jq_dir:$prek_dir:$neovim_bin:$wt_bin:$PATH"
   export CC="${CC:-clang-cl}"
   export CXX="${CXX:-clang-cl}"
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null
+  if ! run_powershell_file "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null 2>&1; then
+    echo "Skipping windows-diy usage marker: PowerShell runtime unavailable" >&2
+  fi
   if [[ "$gc" -eq 1 ]]; then
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-gc.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null
+    if ! run_powershell_file "$(to_windows_path "$script_dir/windows-diy-gc.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null 2>&1; then
+      echo "Skipping windows-diy gc: PowerShell runtime unavailable" >&2
+    fi
   fi
 }
 
