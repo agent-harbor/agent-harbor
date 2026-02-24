@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1771937606580,
+  "lastUpdate": 1771951549902,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -1188,6 +1188,132 @@ window.BENCHMARK_DATA = {
             "value": 15650514,
             "unit": "bytes",
             "extra": "14.9 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": true,
+          "id": "099b125bc049910607e9cfdfda85e98423172c03",
+          "message": "fix(release): switch CI to Electron app bundle and arch-specific macOS builds\n\nThe CI was packaging the tiny SwiftUI dev app (~800KB) instead of the\nfull Electron app bundle with CLI, AI agents, sandbox-tools, and FSKit\nextension. This was the root cause of the undersized release DMG.\n\nChanges:\n- Replace SwiftUI app build step with Electron app build in release.yml,\n  including all prerequisites (webui, CLI, AI agents, sandbox-tools, FSKit)\n- Update signing/notarization/DMG steps to use Electron app paths\n- Switch from universal (fat) to arch-specific macOS builds — each\n  release produces a separate bundle for arm64 and x64\n- Add build-cli-darwin-current-arch target for single-arch CLI builds\n- Update electron-builder.yml to remove universal arch config\n- Fix $$ → $ escaping in Justfile build-sandbox-tools-darwin target\n- Update Packaging.md bundle structure to reflect arch-specific layout",
+          "timestamp": "2026-02-24T17:54:47+02:00",
+          "tree_id": "b304e3c035c77389bef72e6e49ca944fc51a7d84",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/099b125bc049910607e9cfdfda85e98423172c03"
+        },
+        "date": 1771951548110,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 16294106,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 183309660,
+            "unit": "bytes",
+            "extra": "174.8 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools_0.2.0-1_amd64.deb",
+            "value": 41730340,
+            "unit": "bytes",
+            "extra": "39.8 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 15177226,
+            "unit": "bytes",
+            "extra": "14.5 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 44958572,
+            "unit": "bytes",
+            "extra": "42.9 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1131750,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 16126454,
+            "unit": "bytes",
+            "extra": "15.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 99405460,
+            "unit": "bytes",
+            "extra": "94.8 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 16297636,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 287073148,
+            "unit": "bytes",
+            "extra": "273.8 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools-0.2.0-1.x86_64.rpm",
+            "value": 42539520,
+            "unit": "bytes",
+            "extra": "40.6 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 15180228,
+            "unit": "bytes",
+            "extra": "14.5 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 77529114,
+            "unit": "bytes",
+            "extra": "73.9 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1132828,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 16260597,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 86622481,
+            "unit": "bytes",
+            "extra": "82.6 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 19240816,
+            "unit": "bytes",
+            "extra": "18.3 MB"
           }
         ]
       }
