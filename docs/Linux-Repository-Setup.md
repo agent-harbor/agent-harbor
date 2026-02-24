@@ -270,8 +270,8 @@ guides:
 
 - [How to Set Up Cloudflare R2 Repositories](contributors/how-to-set-up-cloudflare-repositories.md) — Setting up the hosting infrastructure
 - [How to Set Up Linux Package Signing](contributors/how-to-set-up-linux-package-signing.md) — GPG key management
-- [Release Checklist](Release-Checklist.md) — Complete release workflow
-=======
+- # [Release Checklist](Release-Checklist.md) — Complete release workflow
+
 # Linux Package Repository Setup
 
 This document describes the APT, YUM, Alpine APK, and Arch Linux package
