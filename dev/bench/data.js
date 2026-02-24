@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1771894157552,
+  "lastUpdate": 1771915381761,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -910,6 +910,144 @@ window.BENCHMARK_DATA = {
           {
             "name": "ah CLI tarball (arm64-darwin)",
             "value": 15650675,
+            "unit": "bytes",
+            "extra": "14.9 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "committer": {
+            "email": "zahary@agent-harbor.com",
+            "name": "Zahary Karadjov",
+            "username": "zah"
+          },
+          "distinct": false,
+          "id": "03c55190c00c756cc29a0c4791e410118290d6f9",
+          "message": "fix(ci): test FS packages instead of CLI to avoid inter-package deps\n\nThe CLI package depends on agent-harbor-fs which isn't in distro repos.\nChanged all package verification jobs to test agent-harbor-fs instead,\nwhich only depends on fuse3 (available in all distro repos).\n\nCo-Authored-By: Claude Opus 4.5 <noreply@anthropic.com>",
+          "timestamp": "2026-02-24T08:05:28+02:00",
+          "tree_id": "124c0e58a372967eacd9ec0ef7b7bdeb6441b6fa",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/03c55190c00c756cc29a0c4791e410118290d6f9"
+        },
+        "date": 1771915380539,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 16294146,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 183196696,
+            "unit": "bytes",
+            "extra": "174.7 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools_0.2.0-1_amd64.deb",
+            "value": 41726580,
+            "unit": "bytes",
+            "extra": "39.8 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 15177258,
+            "unit": "bytes",
+            "extra": "14.5 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 45092364,
+            "unit": "bytes",
+            "extra": "43.0 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1131750,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 16126944,
+            "unit": "bytes",
+            "extra": "15.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 99406092,
+            "unit": "bytes",
+            "extra": "94.8 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 16297668,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 287044955,
+            "unit": "bytes",
+            "extra": "273.7 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools-0.2.0-1.x86_64.rpm",
+            "value": 42535748,
+            "unit": "bytes",
+            "extra": "40.6 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 15180264,
+            "unit": "bytes",
+            "extra": "14.5 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 77534427,
+            "unit": "bytes",
+            "extra": "73.9 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1132828,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 16260456,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 86625837,
+            "unit": "bytes",
+            "extra": "82.6 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 19242574,
+            "unit": "bytes",
+            "extra": "18.4 MB"
+          },
+          {
+            "name": "AgentHarbor.dmg (arm64)",
+            "value": 863555,
+            "unit": "bytes",
+            "extra": "843.3 KB"
+          },
+          {
+            "name": "ah CLI tarball (arm64-darwin)",
+            "value": 15650501,
             "unit": "bytes",
             "extra": "14.9 MB"
           }
