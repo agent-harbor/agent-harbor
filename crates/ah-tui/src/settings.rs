@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ah_domain_types::{
-    AgentChoice, DEFAULT_AGENT_UI_STYLE_STR, DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FORMAT_STR,
-    DEFAULT_RECORD_OUTPUT,
+    AgentChoice, AgentSoftware, DEFAULT_AGENT_UI_STYLE_STR, DEFAULT_ALLOW_NETWORK,
+    DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT,
 };
 use ah_mux_core::SplitMode;
 use serde::{Deserialize, Serialize};
@@ -1796,6 +1796,16 @@ pub struct Settings {
     /// Default agent selections for new tasks
     pub default_agents: Option<Vec<AgentChoice>>,
 
+    /// Software-level agent filter from the `agents` config key (e.g.,
+    /// `["claude-code", "copilot"]`).  This is a coarser preference than
+    /// `default_agents` — it indicates which agent *software* the user wants,
+    /// without specifying exact models or counts.
+    ///
+    /// When `default_agents` is `None`, this list is resolved into concrete
+    /// `AgentChoice` objects once the available models are known (see
+    /// `resolve_configured_agent_software`).
+    pub configured_agent_software: Option<Vec<AgentSoftware>>,
+
     /// Default split mode for task launches
     ///
     /// This is loaded from the config file at TUI startup. During a TUI lifetime,
@@ -1855,6 +1865,7 @@ impl Default for Settings {
             workspace_terms_menu: Some(true),
             keymap: Some(KeymapConfig::default()),
             default_agents: None,
+            configured_agent_software: None,
             default_split_mode: Some(SplitMode::None), // Default to no splitting
             mouse_enabled: Some(true),
             mcp_config_path: None,
@@ -1884,13 +1895,37 @@ impl Settings {
         let paths = config_core::paths::discover_paths(None);
         let config = config_core::load_all(&paths, None)?;
 
-        // Extract default agents if configured
+        // Extract default agents if configured (full AgentChoice objects).
         if let Some(default_agents_config) = config.json.get("default-agents") {
             if let Ok(agents) =
                 serde_json::from_value::<Vec<AgentChoice>>(default_agents_config.clone())
             {
                 if !agents.is_empty() {
                     settings.default_agents = Some(agents);
+                }
+            }
+        }
+
+        // When no explicit `default-agents` are configured, check for the
+        // simpler `agents` key written by `ah onboard`.  This is a list of
+        // agent software identifiers (e.g. ["claude-code", "copilot"]) that
+        // acts as a software-level filter.  It will be resolved into concrete
+        // `default_agents` once the available models are discovered.
+        if settings.default_agents.is_none() {
+            if let Some(agents_config) = config.json.get("agents") {
+                if let Some(agents_arr) = agents_config.as_array() {
+                    let software_ids: Vec<AgentSoftware> = agents_arr
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .filter_map(AgentSoftware::from_str_flexible)
+                        .collect();
+                    if !software_ids.is_empty() {
+                        tracing::info!(
+                            agents = ?software_ids,
+                            "Loaded agent software filter from config"
+                        );
+                        settings.configured_agent_software = Some(software_ids);
+                    }
                 }
             }
         }
@@ -2055,6 +2090,56 @@ impl Settings {
     pub fn record_output(&self) -> bool {
         self.record_output.unwrap_or(DEFAULT_RECORD_OUTPUT)
     }
+
+    /// Resolve the software-level `configured_agent_software` filter into
+    /// concrete `default_agents` entries using the freshly-discovered
+    /// `available_models` from the agent catalog.
+    ///
+    /// This should be called once after the agent enumerator has provided the
+    /// available models (and only when `default_agents` is still `None` — i.e.
+    /// no explicit `default-agents` was set in the config).
+    ///
+    /// Every available model whose software matches one of the configured
+    /// identifiers is cloned **unchanged** into `default_agents` so it
+    /// appears as **enabled** in both the Agent Selector modal and the
+    /// Settings → Active Agents tab.
+    ///
+    /// Important: the cloned entries preserve the original `count` (and all
+    /// other fields) from the catalog so that `PartialEq` comparisons in the
+    /// Settings dialog (`enabled_agents.contains(choice)`) succeed.
+    /// Pre-selection of a single model for the draft card is handled
+    /// separately by the caller.
+    pub fn resolve_configured_agent_software(&mut self, available_models: &[AgentChoice]) {
+        if self.default_agents.is_some() {
+            return;
+        }
+
+        let software_filter = match &self.configured_agent_software {
+            Some(filter) if !filter.is_empty() => filter,
+            _ => return,
+        };
+
+        let resolved: Vec<AgentChoice> = available_models
+            .iter()
+            .filter(|m| software_filter.contains(&m.agent.software))
+            .cloned()
+            .collect();
+
+        if resolved.is_empty() {
+            tracing::warn!(
+                filter = ?software_filter,
+                "No available models matched the configured agent software filter"
+            );
+            return;
+        }
+
+        tracing::info!(
+            count = resolved.len(),
+            filter = ?software_filter,
+            "Resolved configured agent software into default agents"
+        );
+        self.default_agents = Some(resolved);
+    }
 }
 
 // Display implementations replacing inherent to_string methods
@@ -2130,6 +2215,7 @@ impl std::fmt::Display for KeyBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     /// Test that OpenRepositorySwitcher operation has proper metadata configured
@@ -2223,6 +2309,135 @@ mod tests {
         assert!(
             keymap.matches(KeyboardOperation::OpenRepositorySwitcher, &ctrl_uppercase_r),
             "Ctrl+R (uppercase) should match OpenRepositorySwitcher"
+        );
+    }
+
+    // ── resolve_configured_agent_software tests ──────────────────────
+
+    /// Helper: build a minimal `AgentChoice` for test assertions.
+    fn make_agent(software: AgentSoftware, model: &str) -> AgentChoice {
+        AgentChoice {
+            agent: AgentSoftwareBuild {
+                software,
+                version: "latest".to_string(),
+            },
+            model: model.to_string(),
+            count: 0,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }
+    }
+
+    #[test]
+    fn test_resolve_configured_agent_software_populates_default_agents() {
+        let mut settings = Settings {
+            default_agents: None,
+            configured_agent_software: Some(vec![AgentSoftware::Claude, AgentSoftware::Copilot]),
+            ..Settings::default()
+        };
+
+        let available = vec![
+            make_agent(AgentSoftware::Claude, "sonnet"),
+            make_agent(AgentSoftware::Claude, "opus"),
+            make_agent(AgentSoftware::Copilot, "gpt-4"),
+            make_agent(AgentSoftware::Gemini, "pro"),
+        ];
+
+        settings.resolve_configured_agent_software(&available);
+
+        let resolved = settings.default_agents.expect("should be Some after resolution");
+        assert_eq!(
+            resolved.len(),
+            3,
+            "Claude Sonnet, Claude Opus, Copilot GPT-4"
+        );
+
+        // Entries are cloned unchanged from the catalog so that PartialEq
+        // comparisons in the Settings dialog succeed.
+        assert_eq!(resolved[0], available[0], "first entry unchanged");
+        assert_eq!(resolved[1], available[1], "second entry unchanged");
+        assert_eq!(resolved[2], available[2], "third entry unchanged");
+
+        // Gemini should NOT be included
+        assert!(
+            resolved.iter().all(|a| a.agent.software != AgentSoftware::Gemini),
+            "Gemini should not be included"
+        );
+    }
+
+    #[test]
+    fn test_resolve_configured_agent_software_noop_when_default_agents_set() {
+        let explicit = vec![make_agent(AgentSoftware::Gemini, "pro")];
+        let mut settings = Settings {
+            default_agents: Some(explicit.clone()),
+            configured_agent_software: Some(vec![AgentSoftware::Claude]),
+            ..Settings::default()
+        };
+
+        let available = vec![
+            make_agent(AgentSoftware::Claude, "sonnet"),
+            make_agent(AgentSoftware::Gemini, "pro"),
+        ];
+
+        settings.resolve_configured_agent_software(&available);
+
+        // default_agents should be unchanged — explicit config takes precedence
+        let resolved = settings.default_agents.unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].agent.software, AgentSoftware::Gemini);
+    }
+
+    #[test]
+    fn test_resolve_configured_agent_software_noop_when_no_filter() {
+        let mut settings = Settings {
+            default_agents: None,
+            configured_agent_software: None,
+            ..Settings::default()
+        };
+
+        let available = vec![make_agent(AgentSoftware::Claude, "sonnet")];
+
+        settings.resolve_configured_agent_software(&available);
+
+        assert!(
+            settings.default_agents.is_none(),
+            "should remain None without a filter"
+        );
+    }
+
+    #[test]
+    fn test_resolve_configured_agent_software_no_matches() {
+        let mut settings = Settings {
+            default_agents: None,
+            configured_agent_software: Some(vec![AgentSoftware::Copilot]),
+            ..Settings::default()
+        };
+
+        // Only Claude models available — no Copilot match
+        let available = vec![make_agent(AgentSoftware::Claude, "sonnet")];
+
+        settings.resolve_configured_agent_software(&available);
+
+        assert!(
+            settings.default_agents.is_none(),
+            "should stay None when nothing matches the filter"
+        );
+    }
+
+    #[test]
+    fn test_resolve_configured_agent_software_empty_available() {
+        let mut settings = Settings {
+            default_agents: None,
+            configured_agent_software: Some(vec![AgentSoftware::Claude]),
+            ..Settings::default()
+        };
+
+        settings.resolve_configured_agent_software(&[]);
+
+        assert!(
+            settings.default_agents.is_none(),
+            "should stay None with empty catalog"
         );
     }
 }

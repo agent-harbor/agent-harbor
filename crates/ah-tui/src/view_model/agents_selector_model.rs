@@ -7223,6 +7223,28 @@ impl ViewModel {
                     self.available_models.len()
                 );
 
+                // Resolve the software-level `agents` config into concrete
+                // `default_agents` now that we know which models are actually
+                // available.  All matching agents become *enabled* in the
+                // selector; only the first is preselected on the draft card.
+                self.settings.resolve_configured_agent_software(&self.available_models);
+                if self.settings.configured_agent_software.is_some() {
+                    if let Some(first_agent) = self
+                        .settings
+                        .default_agents
+                        .as_ref()
+                        .and_then(|agents| agents.first().cloned())
+                    {
+                        if let Some(draft) = self.draft_cards.first_mut() {
+                            if draft.selected_agents.len() <= 1 {
+                                let mut preselected = first_agent;
+                                preselected.count = 1;
+                                draft.selected_agents = vec![preselected];
+                            }
+                        }
+                    }
+                }
+
                 // Refresh modal if we are currently selecting models, to show the newly discovered ones
                 if self.modal_state == ModalState::ModelSearch {
                     self.open_modal(ModalState::ModelSearch);
