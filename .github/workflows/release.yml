@@ -911,7 +911,7 @@ jobs:
         env:
           # Disable electron-builder's auto-discovery of signing identities.
           # Signing is handled by rcodesign in the next step.
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           # Skip codesign in the FSKit extension build script.
           SKIP_CODESIGN: 1
           PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
