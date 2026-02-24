@@ -227,6 +227,43 @@ fn normalize_screen_content(content: &str) -> String {
     // makes the border-line rows deterministic.
     normalized = regex::Regex::new(r"─{3,}").unwrap().replace_all(&normalized, "───").to_string();
 
+    // Normalize the bottom status-bar lines that get truncated at different
+    // right-edge positions across runs.  Emoji characters (⚔, 📁, 🤖, ⏎)
+    // have ambiguous Unicode widths; the vt100 PTY parser may measure them
+    // differently from crossterm's rendering, shifting the wrap point by a
+    // few cells.  We normalise by trimming content after the first right-
+    // side button group boundary (the second ╭ or second ╰ on the line).
+    //
+    // Status-bar anatomy (3 lines):
+    //   │ ╭───┬───┬───┬───╮  <gap>  ╭───┬───╮ │   ← tops
+    //   ╰─┤ ARENA │ folder │ branch │ AGENTS ├┤ GO │ ≡ OPTIONS ├╯  ← content
+    //     ╰───┴───┴───┴───╯  <gap>  ╰───┴───╯     ← bottoms
+    //
+    // Trim everything after AGENTS (inclusive of the separator after it)
+    // so the variable-width right-side buttons and the gap are removed.
+    normalized = regex::Regex::new(r"(?m)(AGENTS.{0,3})([^\n]*)")
+        .unwrap()
+        .replace_all(&normalized, "${1}[STATUS_BUTTONS]")
+        .to_string();
+
+    // For the top/bottom border lines of the status bar, trim after the
+    // last ╮ or ╯ of the left button group.  The gap between the left and
+    // right groups contains a variable number of spaces (due to emoji width
+    // ambiguity) interspersed with ANSI color codes.  Rather than matching
+    // the complex ANSI-space-ANSI pattern, we match the rightmost ╮ or ╯
+    // on the line and replace everything from the gap onward.
+    //
+    // Pattern: ╮ followed by anything containing ╭ (i.e. the right group
+    // border top), or ╯ followed by anything containing ╰.
+    normalized = regex::Regex::new(r"(?m)(╮)([^\n]*╭[^\n]*)")
+        .unwrap()
+        .replace_all(&normalized, "${1}[STATUS_BAR_RIGHT]")
+        .to_string();
+    normalized = regex::Regex::new(r"(?m)(╯)([^\n]*╰[^\n]*)")
+        .unwrap()
+        .replace_all(&normalized, "${1}[STATUS_BAR_RIGHT]")
+        .to_string();
+
     // Strip trailing ANSI reset sequences that appear non-deterministically
     // at the end of the last line (e.g., `\x1b[m`).
     normalized = regex::Regex::new(r"\x1b\[m\s*$")
