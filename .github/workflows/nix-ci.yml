@@ -124,6 +124,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
     timeout-minutes: 10
     outputs:
+      deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
       store-path-x86-64-linux: ${{ steps.store-paths.outputs.x86_64_linux }}
       store-path-aarch64-darwin: ${{ steps.store-paths.outputs.aarch64_darwin }}
     permissions:
@@ -163,6 +164,14 @@ jobs:
           mkdir -p apps/docs.agent-harbor.com/public
           scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
 
+      - name: Deploy Install Script to Cloudflare Pages
+        id: deploy-site
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+
       - name: Comment install script info on PR
         if: github.event.pull_request.number
         uses: marocchino/sticky-pull-request-comment@v2.9.4
@@ -172,14 +181,19 @@ jobs:
           message: |
             ### 📦 Nix Install Script
 
-            Install script generated with embedded store paths:
+            **Install script:** ${{ steps.deploy-site.outputs.deployment-url }}
 
             | Platform | Store Path |
             |----------|-----------|
             | x86_64-linux | `${{ steps.store-paths.outputs.x86_64_linux || 'N/A' }}` |
             | aarch64-darwin | `${{ steps.store-paths.outputs.aarch64_darwin || 'N/A' }}` |
 
-            **Install via Nix (if store paths are in Cachix):**
+            **Option 1 — Install via the install script:**
+            ```bash
+            curl -fsSL ${{ steps.deploy-site.outputs.deployment-url }}/install.sh | bash
+            ```
+
+            **Option 2 — Install directly via Nix (if store paths are in Cachix):**
             ```bash
             nix profile add ${{ steps.store-paths.outputs.x86_64_linux }}  # x86_64-linux
             nix profile add ${{ steps.store-paths.outputs.aarch64_darwin }}  # aarch64-darwin
@@ -329,6 +343,8 @@ jobs:
           echo "| Build Packages | ${{ needs.build-package.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Build Install Script | ${{ needs.build-install-script.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Distro Tests | ${{ needs.test-distro.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Install Script URL:** ${{ needs.build-install-script.outputs.deployment-url }}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Store Paths:**" >> $GITHUB_STEP_SUMMARY
           echo "- x86_64-linux: \`${{ needs.build-install-script.outputs.store-path-x86-64-linux }}\`" >> $GITHUB_STEP_SUMMARY
