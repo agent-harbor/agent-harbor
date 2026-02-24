@@ -127,6 +127,12 @@ jobs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
       store-path-x86-64-linux: ${{ steps.store-paths.outputs.x86_64_linux }}
       store-path-aarch64-darwin: ${{ steps.store-paths.outputs.aarch64_darwin }}
+      x86-64-linux-nar-size: ${{ steps.pkg-stats.outputs.x86_64_linux_nar_size }}
+      x86-64-linux-compressed: ${{ steps.pkg-stats.outputs.x86_64_linux_file_size }}
+      x86-64-linux-closure: ${{ steps.pkg-stats.outputs.x86_64_linux_closure_size }}
+      aarch64-darwin-nar-size: ${{ steps.pkg-stats.outputs.aarch64_darwin_nar_size }}
+      aarch64-darwin-compressed: ${{ steps.pkg-stats.outputs.aarch64_darwin_file_size }}
+      aarch64-darwin-closure: ${{ steps.pkg-stats.outputs.aarch64_darwin_closure_size }}
     permissions:
       contents: read
       pull-requests: write
@@ -156,6 +162,14 @@ jobs:
           echo "x86_64-linux: $X86_64_LINUX"
           echo "aarch64-darwin: $AARCH64_DARWIN"
 
+      - name: Fetch package statistics
+        id: pkg-stats
+        env:
+          CACHIX_URL: https://${{ vars.CACHIX_CACHE }}.cachix.org
+        run: |
+          ./scripts/fetch-nix-pkg-stats.sh "${{ steps.store-paths.outputs.x86_64_linux }}" "x86_64_linux" || true
+          ./scripts/fetch-nix-pkg-stats.sh "${{ steps.store-paths.outputs.aarch64_darwin }}" "aarch64_darwin" || true
+
       - name: Generate install script
         env:
           STORE_PATH_x86_64_linux: ${{ steps.store-paths.outputs.x86_64_linux }}
@@ -179,25 +193,45 @@ jobs:
           header: 'nix-install-script'
           number: ${{ github.event.pull_request.number }}
           message: |
-            ### 📦 Nix Install Script
+            ### 📦 Install Script Ready!
 
-            **Install script:** ${{ steps.deploy-site.outputs.deployment-url }}
-
-            | Platform | Store Path |
-            |----------|-----------|
-            | x86_64-linux | `${{ steps.store-paths.outputs.x86_64_linux || 'N/A' }}` |
-            | aarch64-darwin | `${{ steps.store-paths.outputs.aarch64_darwin || 'N/A' }}` |
-
-            **Option 1 — Install via the install script:**
+            Test this PR by running:
             ```bash
             curl -fsSL ${{ steps.deploy-site.outputs.deployment-url }}/install.sh | bash
             ```
 
-            **Option 2 — Install directly via Nix (if store paths are in Cachix):**
+            <details>
+            <summary>Alternative: Install directly via Nix</summary>
+
+            If the store paths are already in Cachix, you can install directly:
             ```bash
-            nix profile add ${{ steps.store-paths.outputs.x86_64_linux }}  # x86_64-linux
-            nix profile add ${{ steps.store-paths.outputs.aarch64_darwin }}  # aarch64-darwin
+            # x86_64-linux
+            nix profile install ${{ steps.store-paths.outputs.x86_64_linux }}
+
+            # aarch64-darwin
+            nix profile install ${{ steps.store-paths.outputs.aarch64_darwin }}
             ```
+            </details>
+
+            <details>
+            <summary>Build details</summary>
+
+            #### Package Statistics
+
+            | Platform | Package (NAR) | Compressed | Closure | Deps |
+            |----------|---------------|------------|---------|------|
+            | x86_64-linux | ${{ steps.pkg-stats.outputs.x86_64_linux_nar_size }} | ${{ steps.pkg-stats.outputs.x86_64_linux_file_size }} | ${{ steps.pkg-stats.outputs.x86_64_linux_closure_size }} | ${{ steps.pkg-stats.outputs.x86_64_linux_closure_count }} |
+            | aarch64-darwin | ${{ steps.pkg-stats.outputs.aarch64_darwin_nar_size }} | ${{ steps.pkg-stats.outputs.aarch64_darwin_file_size }} | ${{ steps.pkg-stats.outputs.aarch64_darwin_closure_size }} | ${{ steps.pkg-stats.outputs.aarch64_darwin_closure_count }} |
+
+            #### Store Paths
+
+            | Platform | Store Path |
+            |----------|------------|
+            | x86_64-linux | `${{ steps.store-paths.outputs.x86_64_linux || 'N/A' }}` |
+            | aarch64-darwin | `${{ steps.store-paths.outputs.aarch64_darwin || 'N/A' }}` |
+
+            **Install script URL:** ${{ steps.deploy-site.outputs.deployment-url }}
+            </details>
 
   # ============================================================================
   # Job 4: Generate the distro test matrix
@@ -345,6 +379,13 @@ jobs:
           echo "| Distro Tests | ${{ needs.test-distro.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Install Script URL:** ${{ needs.build-install-script.outputs.deployment-url }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Package Statistics" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Platform | Package (NAR) | Compressed | Closure |" >> $GITHUB_STEP_SUMMARY
+          echo "|----------|---------------|------------|---------|" >> $GITHUB_STEP_SUMMARY
+          echo "| x86_64-linux | ${{ needs.build-install-script.outputs.x86-64-linux-nar-size }} | ${{ needs.build-install-script.outputs.x86-64-linux-compressed }} | ${{ needs.build-install-script.outputs.x86-64-linux-closure }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| aarch64-darwin | ${{ needs.build-install-script.outputs.aarch64-darwin-nar-size }} | ${{ needs.build-install-script.outputs.aarch64-darwin-compressed }} | ${{ needs.build-install-script.outputs.aarch64-darwin-closure }} |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Store Paths:**" >> $GITHUB_STEP_SUMMARY
           echo "- x86_64-linux: \`${{ needs.build-install-script.outputs.store-path-x86-64-linux }}\`" >> $GITHUB_STEP_SUMMARY
