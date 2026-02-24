@@ -97,9 +97,34 @@ impl WorkspaceWorkflowsEnumerator for TestWorkspaceWorkflowsEnumerator {
 /// Create a temporary log file for test debugging
 #[allow(dead_code)] // Useful for diagnosing flaky tests; disabled by default to keep logs minimal.
 pub fn create_test_log(test_name: &str) -> (std::fs::File, std::path::PathBuf) {
-    let mut dir = std::env::temp_dir();
-    dir.push("ah_tui_vm_logs");
-    std::fs::create_dir_all(&dir).expect("create log directory");
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+
+    let mut temp_dir = std::env::temp_dir();
+    temp_dir.push("ah_tui_vm_logs");
+    candidates.push(temp_dir);
+
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let mut dir = std::path::PathBuf::from(target_dir);
+        dir.push("ah_tui_vm_logs");
+        candidates.push(dir);
+    }
+
+    if let Ok(current_dir) = std::env::current_dir() {
+        let mut dir = current_dir;
+        dir.push("target");
+        dir.push("ah_tui_vm_logs");
+        candidates.push(dir);
+    }
+
+    let mut dir = None;
+    for candidate in candidates {
+        if std::fs::create_dir_all(&candidate).is_ok() {
+            dir = Some(candidate);
+            break;
+        }
+    }
+
+    let mut dir = dir.expect("create log directory");
 
     let timestamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
     let file_name = format!(
