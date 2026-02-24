@@ -4069,6 +4069,28 @@ verify-electron-appimage path="":
 
 # Build CLI binaries for macOS (both architectures for universal Electron app)
 # Output: target/{aarch64,x86_64}-apple-darwin/release/{ah,ah-fs-snapshots-daemon}
+# Build CLI binaries for the current macOS architecture
+build-cli-darwin-current-arch:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-cli-darwin-current-arch requires macOS"; \
+        exit 1; \
+    fi
+    @ARCH="$(uname -m)"; \
+    if [ "$ARCH" = "arm64" ]; then \
+        TRIPLE="aarch64-apple-darwin"; \
+    elif [ "$ARCH" = "x86_64" ]; then \
+        TRIPLE="x86_64-apple-darwin"; \
+    else \
+        echo "Error: unsupported architecture: $ARCH"; \
+        exit 1; \
+    fi; \
+    echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
+    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon; \
+    echo "CLI binaries built:"; \
+    echo "  target/$TRIPLE/release/ah"; \
+    echo "  target/$TRIPLE/release/ah-fs-snapshots-daemon"
+
+# Build CLI binaries for both macOS architectures (arm64 + x64)
 build-cli-darwin-universal:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-cli-darwin-universal requires macOS"; \
@@ -4223,11 +4245,11 @@ build-sandbox-tools-darwin:
     fi
     @echo "Building portable sandbox-tools for macOS..."
     @mkdir -p nix-out/sandbox-tools
-    @SANDBOX_TOOLS_PATH=$$(nix build .#sandbox-tools-portable --print-out-paths --no-link) && \
-        echo "Copying sandbox-tools from $$SANDBOX_TOOLS_PATH..." && \
+    @SANDBOX_TOOLS_PATH=$(nix build .#sandbox-tools-portable --print-out-paths --no-link) && \
+        echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..." && \
         rm -rf nix-out/sandbox-tools/* && \
-        cp -r "$$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \
-        cp -r "$$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/ 2>/dev/null || mkdir -p nix-out/sandbox-tools/lib
+        cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \
+        cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/ 2>/dev/null || mkdir -p nix-out/sandbox-tools/lib
     @echo "Portable sandbox-tools ready in nix-out/sandbox-tools/"
 
 # ============================================================================
@@ -4248,38 +4270,40 @@ build-sandbox-tools-darwin:
 #   - Build sandbox tools:     just build-sandbox-tools-darwin
 #   - Build FSKit extension:   just build-agentfs-extension-release
 
-# Build Electron app for macOS (universal binary - DMG and PKG)
-# This is the full build including all prerequisites
-build-electron-macos: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin build-sandbox-tools-darwin
+# Build Electron app for macOS (arch-specific — DMG and PKG)
+# Builds for the current machine's architecture (arm64 or x64).
+# For cross-arch builds, use the arch-specific targets or pass --arm64/--x64
+# to electron-builder directly via build-electron-macos-skip-cli.
+build-electron-macos: electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos requires macOS"; \
         exit 1; \
     fi
-    @echo "Building FSKit extension (universal)..."
+    @echo "Building FSKit extension..."
     just build-agentfs-extension-universal
-    @echo "Building Electron app for macOS (universal)..."
+    @echo "Building Electron app for macOS..."
     cd electron-app && yarn electron-builder --mac
     @echo "macOS packages built in electron-app/release/"
 
-# Build Electron DMG only for macOS
-build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin build-sandbox-tools-darwin
+# Build Electron DMG only for macOS (current architecture)
+build-electron-macos-dmg: electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-dmg requires macOS"; \
         exit 1; \
     fi
-    @echo "Building FSKit extension (universal)..."
+    @echo "Building FSKit extension..."
     just build-agentfs-extension-universal
     @echo "Building Electron DMG for macOS..."
     cd electron-app && yarn electron-builder --mac dmg
     @echo "DMG built in electron-app/release/"
 
-# Build Electron PKG only for macOS
-build-electron-macos-pkg: electron-build-webui build-cli-darwin-universal build-ai-agents-darwin build-sandbox-tools-darwin
+# Build Electron PKG only for macOS (current architecture)
+build-electron-macos-pkg: electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-pkg requires macOS"; \
         exit 1; \
     fi
-    @echo "Building FSKit extension (universal)..."
+    @echo "Building FSKit extension..."
     just build-agentfs-extension-universal
     @echo "Building Electron PKG for macOS..."
     cd electron-app && yarn electron-builder --mac pkg
@@ -4292,17 +4316,18 @@ build-electron-macos-skip-cli: electron-build-webui
         echo "Error: build-electron-macos-skip-cli requires macOS"; \
         exit 1; \
     fi
-    @echo "Checking for pre-built CLI binaries..."
-    @test -f target/aarch64-apple-darwin/release/ah || (echo "Missing: target/aarch64-apple-darwin/release/ah" && exit 1)
-    @test -f target/x86_64-apple-darwin/release/ah || (echo "Missing: target/x86_64-apple-darwin/release/ah" && exit 1)
-    @echo "Checking for AI agent binaries (at least one arch required)..."
-    @(test -f target/aarch64-apple-darwin/release/codex || test -f target/x86_64-apple-darwin/release/codex) || \
-        (echo "Missing: AI agent binaries - run 'just build-ai-agents-darwin'" && exit 1)
+    @ARCH="$(uname -m)"; \
+    if [ "$ARCH" = "arm64" ]; then TRIPLE="aarch64-apple-darwin"; \
+    else TRIPLE="x86_64-apple-darwin"; fi; \
+    echo "Checking for pre-built CLI binaries ($TRIPLE)..."; \
+    test -f "target/$TRIPLE/release/ah" || (echo "Missing: target/$TRIPLE/release/ah" && exit 1); \
+    echo "Checking for AI agent binaries ($TRIPLE)..."; \
+    test -f "target/$TRIPLE/release/codex" || (echo "Missing: AI agent binaries - run 'just build-ai-agents-darwin'" && exit 1)
     @echo "Checking for sandbox-tools..."
     @test -d nix-out/sandbox-tools/bin || (echo "Missing: nix-out/sandbox-tools/bin - run 'just build-sandbox-tools-darwin'" && exit 1)
     @echo "Checking for FSKit extension..."
     @test -d adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex || (echo "Missing: AgentFSKitExtension.appex - run 'just build-agentfs-extension-release'" && exit 1)
-    @echo "Building Electron app for macOS (universal)..."
+    @echo "Building Electron app for macOS..."
     cd electron-app && yarn electron-builder --mac
     @echo "macOS packages built in electron-app/release/"
 
