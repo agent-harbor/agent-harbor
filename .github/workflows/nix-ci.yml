@@ -313,7 +313,7 @@ jobs:
       - build-install-script
       - test-distro
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
       - uses: actions/checkout@v5
 
