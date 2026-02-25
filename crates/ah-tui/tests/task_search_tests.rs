@@ -10,7 +10,9 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
-use ah_tui::view_model::task_execution::{TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel};
+use ah_tui::view_model::task_execution::{
+    TaskCardType, TaskExecutionViewModel, TaskMetadataViewModel,
+};
 use ah_tui::view_model::{DashboardFocusState, ModalState, ViewModel};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -115,33 +117,59 @@ fn task_search_filters_case_insensitive_substrings() {
             "Claude Opus 4.6",
             TaskState::Paused,
         ),
-        make_task_card(2, "Ship release", "infra", "Gemini 2.5", TaskState::Completed),
+        make_task_card(
+            2,
+            "Ship release",
+            "infra",
+            "Gemini 2.5",
+            TaskState::Completed,
+        ),
         make_task_card(3, "Misc", "tools", "GPT-4o", TaskState::Failed),
     ];
     vm.focus_element = DashboardFocusState::ExistingTask(0);
 
     press_key(&mut vm, KeyCode::Char('/'));
     let log_hint = common::format_log_hint(&log_path, &mut log);
-    assert_eq!(vm.modal_state, ModalState::TaskSearch, "Slash should open task search (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::TaskSearch,
+        "Slash should open task search (log: {log_hint})"
+    );
 
     type_query(&mut vm, "fix");
     writeln!(log, "query=fix indices={:?}", vm.filtered_task_indices()).expect("write log");
-    assert_eq!(vm.filtered_task_indices(), &[0], "Title match should filter to task 0 (log: {log_hint})");
+    assert_eq!(
+        vm.filtered_task_indices(),
+        &[0],
+        "Title match should filter to task 0 (log: {log_hint})"
+    );
 
     clear_query(&mut vm);
     type_query(&mut vm, "HARBOR");
     writeln!(log, "query=HARBOR indices={:?}", vm.filtered_task_indices()).expect("write log");
-    assert_eq!(vm.filtered_task_indices(), &[0], "Repo match should be case-insensitive (log: {log_hint})");
+    assert_eq!(
+        vm.filtered_task_indices(),
+        &[0],
+        "Repo match should be case-insensitive (log: {log_hint})"
+    );
 
     clear_query(&mut vm);
     type_query(&mut vm, "opus");
     writeln!(log, "query=opus indices={:?}", vm.filtered_task_indices()).expect("write log");
-    assert_eq!(vm.filtered_task_indices(), &[1], "Model match should filter to task 1 (log: {log_hint})");
+    assert_eq!(
+        vm.filtered_task_indices(),
+        &[1],
+        "Model match should filter to task 1 (log: {log_hint})"
+    );
 
     clear_query(&mut vm);
     type_query(&mut vm, "DONE");
     writeln!(log, "query=DONE indices={:?}", vm.filtered_task_indices()).expect("write log");
-    assert_eq!(vm.filtered_task_indices(), &[2], "Status match should be case-insensitive (log: {log_hint})");
+    assert_eq!(
+        vm.filtered_task_indices(),
+        &[2],
+        "Status match should be case-insensitive (log: {log_hint})"
+    );
 }
 
 #[test]
@@ -158,19 +186,59 @@ fn task_search_escape_closes_then_clears_filter() {
     type_query(&mut vm, "har");
 
     let log_hint = common::format_log_hint(&log_path, &mut log);
-    assert_eq!(vm.modal_state, ModalState::TaskSearch, "Task search modal should be open (log: {log_hint})");
-    assert_eq!(vm.filtered_task_indices(), &[0], "Filter should be active before Esc (log: {log_hint})");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::TaskSearch,
+        "Task search modal should be open (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.filtered_task_indices(),
+        &[0],
+        "Filter should be active before Esc (log: {log_hint})"
+    );
 
     press_key(&mut vm, KeyCode::Esc);
-    writeln!(log, "after esc: modal={:?} query={} indices={:?}", vm.modal_state, vm.task_search_query, vm.filtered_task_indices()).expect("write log");
-    assert_eq!(vm.modal_state, ModalState::None, "First Esc should close modal (log: {log_hint})");
-    assert!(!vm.task_search_query.is_empty(), "Query should persist after closing modal (log: {log_hint})");
-    assert_eq!(vm.filtered_task_indices(), &[0], "Filter should persist after closing modal (log: {log_hint})");
+    writeln!(
+        log,
+        "after esc: modal={:?} query={} indices={:?}",
+        vm.modal_state,
+        vm.task_search_query,
+        vm.filtered_task_indices()
+    )
+    .expect("write log");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "First Esc should close modal (log: {log_hint})"
+    );
+    assert!(
+        !vm.task_search_query.is_empty(),
+        "Query should persist after closing modal (log: {log_hint})"
+    );
+    assert_eq!(
+        vm.filtered_task_indices(),
+        &[0],
+        "Filter should persist after closing modal (log: {log_hint})"
+    );
 
     press_key(&mut vm, KeyCode::Esc);
-    writeln!(log, "after esc esc: modal={:?} query={} indices={:?}", vm.modal_state, vm.task_search_query, vm.filtered_task_indices()).expect("write log");
-    assert_eq!(vm.modal_state, ModalState::None, "Second Esc should not open modal (log: {log_hint})");
-    assert!(vm.task_search_query.is_empty(), "Query should clear on second Esc (log: {log_hint})");
+    writeln!(
+        log,
+        "after esc esc: modal={:?} query={} indices={:?}",
+        vm.modal_state,
+        vm.task_search_query,
+        vm.filtered_task_indices()
+    )
+    .expect("write log");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::None,
+        "Second Esc should not open modal (log: {log_hint})"
+    );
+    assert!(
+        vm.task_search_query.is_empty(),
+        "Query should clear on second Esc (log: {log_hint})"
+    );
     assert_eq!(
         vm.filtered_task_indices().len(),
         vm.task_cards.len(),
@@ -182,7 +250,13 @@ fn task_search_escape_closes_then_clears_filter() {
 fn slash_does_not_open_task_search_when_modal_active() {
     let (mut log, log_path) = common::create_test_log("task_search_blocked_by_modal");
     let mut vm = common::build_view_model();
-    vm.task_cards = vec![make_task_card(0, "Alpha", "agent-harbor", "GPT-5.2", TaskState::Running)];
+    vm.task_cards = vec![make_task_card(
+        0,
+        "Alpha",
+        "agent-harbor",
+        "GPT-5.2",
+        TaskState::Running,
+    )];
 
     vm.open_modal(ModalState::Settings);
     press_key(&mut vm, KeyCode::Char('/'));

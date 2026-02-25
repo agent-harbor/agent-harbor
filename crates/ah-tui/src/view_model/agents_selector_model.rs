@@ -10190,9 +10190,7 @@ impl ViewModel {
     }
 
     pub fn filtered_task_position(&self, task_index: usize) -> Option<usize> {
-        self.task_search_filtered_indices
-            .iter()
-            .position(|idx| *idx == task_index)
+        self.task_search_filtered_indices.iter().position(|idx| *idx == task_index)
     }
 
     fn rebuild_task_search_filter(&mut self) {

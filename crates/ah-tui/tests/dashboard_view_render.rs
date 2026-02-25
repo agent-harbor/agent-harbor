@@ -1127,7 +1127,7 @@ fn renders_task_card_actions_bottom_aligned_when_selected() {
     let settings = make_settings();
     settings.bind(move || {
         let mut vm = common::build_view_model();
-        let mut cards = common::make_minimal_task_cards(1);
+        let cards = common::make_minimal_task_cards(1);
         if let Some(card) = cards.first() {
             if let Ok(mut card) = card.lock() {
                 card.title = "Action row sanity".to_string();

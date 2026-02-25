@@ -14,7 +14,7 @@ expression: ascii
 ║│ ╭─────────┬──────────┬────────────┬───────────╮         ╭──────┬───────────╮ │║
 ║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
 ║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
-║─────────────────│ TASKS │─────────────────│ repo:all  status:all  creator:all │║
+║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
@@ -26,5 +26,5 @@ expression: ascii
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field •║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search •║
 ╚════════════════════════════════════════════════════════════════════════════════╝

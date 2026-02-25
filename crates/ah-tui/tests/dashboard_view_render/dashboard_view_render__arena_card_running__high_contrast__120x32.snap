@@ -14,7 +14,7 @@ expression: snapshot
 ║│ ╭─────────┬──────────┬────────────┬───────────╮                                                 ╭──────┬───────────╮ │║
 ║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
 ║  ╰─────────┴──────────┴────────────┴───────────╯                                                 ╰──────┴───────────╯  ║
-║─────────────────────────────────────│ TASKS │─────────────────────────────────────│ repo:all  status:all  creator:all │║
+║───────────────────────────────────────TASKS────────────────────────────────────────repo: all  status: all  creator: all║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
@@ -34,5 +34,5 @@ expression: snapshot
 ║                                                                                                                        ║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field • Ctrl+N New task • Esc  ↓ 7.7K total out║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search • Ctrl+N New task • Esc  ↓ 7.7K total out║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝
