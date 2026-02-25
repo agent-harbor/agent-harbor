@@ -50,7 +50,7 @@ detect_package_manager() {
   alpine) echo "apk" ;;
   arch | manjaro) echo "pacman" ;;
   opensuse) echo "zypper" ;;
-  macos) echo "brew" ;;
+  darwin) echo "brew" ;;
   *) echo "unknown" ;;
   esac
 }
@@ -388,7 +388,7 @@ install_native() {
   opensuse)
     install_zypper
     ;;
-  darwin | macos)
+  darwin)
     install_brew
     ;;
   *)
@@ -420,7 +420,7 @@ run_native_install_internal() {
   info "Package variant: $PACKAGE_VARIANT"
 
   # macOS doesn't need sudo for brew
-  if [[ "$distro" != "darwin" && "$distro" != "macos" ]]; then
+  if [[ "$distro" != "darwin" ]]; then
     debug "Ensuring root privileges for non-macOS system..."
     ensure_privileges
   fi
