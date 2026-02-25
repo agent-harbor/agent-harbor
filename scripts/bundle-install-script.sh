@@ -135,7 +135,7 @@ cat >>"$OUTPUT_DIR/install.sh" <<'BASH'
 
 VERSION="${VERSION:-latest}"
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
-INSTALL_MODE="${INSTALL_MODE:-auto}"
+INSTALL_MODE="${INSTALL_MODE:-}"
 VERBOSE="${VERBOSE:-false}"
 
 # Export NO_CONFIRM so it's picked up by confirm_danger()
@@ -280,6 +280,20 @@ main() {
   check_existing_installation || return 0
 
   print_banner
+
+  # If no install mode specified, prompt interactively or fall back to auto
+  if [[ -z "$INSTALL_MODE" ]]; then
+    if ! is_non_interactive; then
+      # Interactive terminal: show system checks and let user choose
+      if ! prompt_install_method; then
+        die "Installation method selection failed"
+      fi
+    else
+      # Non-interactive (CI, piped): silently auto-detect
+      INSTALL_MODE="auto"
+    fi
+  fi
+
   local confirm_status="yes"
   [[ "$NO_CONFIRM" == "true" ]] && confirm_status="no"
   info "Mode: $INSTALL_MODE | Version: $VERSION | Variant: $PACKAGE_VARIANT | Confirm: $confirm_status"
