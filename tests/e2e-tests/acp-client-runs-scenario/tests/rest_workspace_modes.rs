@@ -785,11 +785,13 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
 /// # Requirements
 /// - firejail binary in PATH
 #[tokio::test]
-#[ignore = "Requires firejail - run with --ignored"]
 async fn test_workspace_sandbox_firejail() -> Result<()> {
     init_tracing();
 
     if !is_firejail_available() {
+        #[cfg(target_os = "linux")]
+        panic!("firejail not found on Linux — ensure it is in the Nix dev shell");
+        #[cfg(not(target_os = "linux"))]
         skip!("firejail not installed");
     }
 
@@ -862,11 +864,13 @@ echo "Modified" > modified.txt
 /// # Requirements
 /// - bwrap binary in PATH
 #[tokio::test]
-#[ignore = "Requires bubblewrap - run with --ignored"]
 async fn test_workspace_sandbox_bubblewrap() -> Result<()> {
     init_tracing();
 
     if !is_bubblewrap_available() {
+        #[cfg(target_os = "linux")]
+        panic!("bubblewrap (bwrap) not found on Linux — ensure it is in the Nix dev shell");
+        #[cfg(not(target_os = "linux"))]
         skip!("bubblewrap (bwrap) not installed");
     }
 
@@ -936,11 +940,16 @@ async fn test_workspace_sandbox_bubblewrap() -> Result<()> {
 /// - Docker or Podman available
 /// - Container runtime functional
 #[tokio::test]
-#[ignore = "Requires container runtime - run with --ignored"]
 async fn test_workspace_devcontainer() -> Result<()> {
     init_tracing();
 
     if !is_container_runtime_available() {
+        #[cfg(target_os = "linux")]
+        panic!(
+            "No container runtime (Docker/Podman) found on Linux — \
+             ensure docker or podman is in the Nix dev shell"
+        );
+        #[cfg(not(target_os = "linux"))]
         skip!("No container runtime (Docker/Podman) available");
     }
 
