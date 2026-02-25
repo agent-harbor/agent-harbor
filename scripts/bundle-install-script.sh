@@ -158,10 +158,10 @@ print_banner() {
   printf "/_/   \\_\\__, |\\___|_| |_|\\__| |_| |_|\\__,_|_|  |_.__/ \\___/|_|   \n"
   printf "        |___/                                                    \n"
   printf "%b" "${NC}"
-  printf "\n"
-  printf "Agent Harbor Installation Script\n"
-  printf "https://agent-harbor.com\n"
-  printf "\n"
+  echo ""
+  echo "Agent Harbor Installation Script"
+  echo "https://agent-harbor.com"
+  echo ""
 
   # Print build provenance if available
   if [[ -n "$BUILD_COMMIT_SHA" ]] || [[ -n "$BUILD_PR_URL" ]]; then
@@ -170,9 +170,9 @@ print_banner() {
     echo ""
   fi
 
-  printf "For installation options and troubleshooting, visit:\n"
-  printf "https://docs.agent-harbor.com/getting-started/installation\n"
-  printf "\n"
+  echo "For installation options and troubleshooting, visit:"
+  echo "https://docs.agent-harbor.com/getting-started/installation"
+  echo ""
 }
 
 usage() {
