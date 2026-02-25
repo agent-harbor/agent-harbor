@@ -14,7 +14,7 @@ expression: after
 ║│ ╭─────────┬───────────┬────────┬────────────────────────╮╭──────┬───────────╮ ║
 ║╰─┤ ⚔ ARENA │ 📁  ah-tui │ ○ main │ 🤖  Codex gpt-5.2-codex ├┤ ⏎ GO │ ≡ OPTIONS ├─║
 ║  ╰─────────┴───────────┴────────┴────────────────────────╯╰──────┴───────────╯ ║
-║─────────────────│ TASKS │─────────────────│ repo:all  status:all  creator:all │║
+║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
 ║                                                                                ║
 ║ ╭Trigger session-complete visual tr…──╮                                        ║
 ║ │                                     │                                        ║
@@ -26,5 +26,5 @@ expression: after
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field •║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search •║
 ╚════════════════════════════════════════════════════════════════════════════════╝

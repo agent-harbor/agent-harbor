@@ -64,8 +64,7 @@ fn newest_task_cards_render_first() {
     let _ = writeln!(log, "first_id={first_id}");
 
     assert_eq!(
-        first_id,
-        "task-new",
+        first_id, "task-new",
         "expected newest task to appear first (log: {log_hint})"
     );
 }

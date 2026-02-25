@@ -63,10 +63,6 @@ use unicode_width::UnicodeWidthStr;
 
 /// Controls empty lines before/after filter bar
 const DRAW_FILTER_BAR_SPACING: bool = false;
-/// Controls whether to draw top/bottom caps on filter bar
-const DRAW_FILTER_CAPS: bool = false;
-/// Controls empty lines above/below caps (only effective when DRAW_FILTER_CAPS=true)
-const DRAW_CAP_PADDING: bool = false;
 
 // ============================================================================
 // HELPER FUNCTIONS
@@ -472,7 +468,7 @@ fn render_tasks_grid(
             .task_cards
             .get(*idx)
             .and_then(|card| card.lock().ok())
-            .map_or(false, |card| card.arena.is_some())
+            .is_some_and(|card| card.arena.is_some())
     });
 
     let keep_drafts_for_task_focus = focused_task_pos.is_some_and(|task_pos| {
@@ -935,9 +931,8 @@ fn render_compact_task_card(
             height: 1,
         };
         let line_width = line.width() as u16;
-        let mut cursor_x = titles_area
-            .x
-            .saturating_add(titles_area.width.saturating_sub(line_width));
+        let mut cursor_x =
+            titles_area.x.saturating_add(titles_area.width.saturating_sub(line_width));
 
         let mut zones = TaskCardHitZones::default();
         for (idx, (key, label, _)) in segments.iter().enumerate() {
@@ -977,10 +972,7 @@ fn render_compact_task_card(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if inner.height > 0 && inner.width > 0 {
-        frame.render_widget(
-            Block::default().style(Style::default().bg(card_bg)),
-            inner,
-        );
+        frame.render_widget(Block::default().style(Style::default().bg(card_bg)), inner);
     }
     if inner.height == 0 || inner.width == 0 {
         return (hit_zones, state);
@@ -1605,9 +1597,9 @@ fn render_filter_bar(
 ) {
     use crate::view_model::FilterControl;
 
-    let repo_label = "repo:all".to_string(); // TODO: bind to view_model
-    let status_label = "status:all".to_string(); // TODO: bind to view_model
-    let creator_label = "creator:all".to_string(); // TODO: bind to view_model
+    let repo_label = "repo: all".to_string(); // TODO: bind to view_model
+    let status_label = "status: all".to_string(); // TODO: bind to view_model
+    let creator_label = "creator: all".to_string(); // TODO: bind to view_model
 
     let is_separator_focused = matches!(
         view_model.focus_element,
@@ -1622,18 +1614,15 @@ fn render_filter_bar(
     };
     let line_style = Style::default().fg(border_color);
     let label_style = Style::default().fg(theme.muted).add_modifier(Modifier::BOLD);
-    let filter_style = Style::default().fg(theme.dim_text);
+    let filter_style = Style::default().fg(theme.muted);
 
-    let label_text = " TASKS ";
-    let mut filters_text = format!(
-        " {}  {}  {} ",
-        repo_label, status_label, creator_label
-    );
+    let label_text = "TASKS";
+    let mut filters_text = format!("{}  {}  {}", repo_label, status_label, creator_label);
 
     let label_width = UnicodeWidthStr::width(label_text);
     let mut filters_width = UnicodeWidthStr::width(filters_text.as_str());
 
-    let separators_width = 4; // │ label │ mid │ filters │
+    let separators_width = 0;
     let total_fixed = label_width + filters_width + separators_width;
     let available = area.width as usize;
 
@@ -1649,13 +1638,9 @@ fn render_filter_bar(
 
     let line1_spans = vec![
         Span::styled("─".repeat(left_line), line_style),
-        Span::styled("│", line_style),
         Span::styled(label_text, label_style),
-        Span::styled("│", line_style),
         Span::styled("─".repeat(mid_line), line_style),
-        Span::styled("│", line_style),
         Span::styled(filters_text, filter_style),
-        Span::styled("│", line_style),
     ];
 
     frame.render_widget(Paragraph::new(Line::from(line1_spans)), area);
@@ -1665,9 +1650,7 @@ fn render_filter_bar(
     let filter_line_y = area.y;
 
     let right_edge = area.x + area.width;
-    let filters_start_x = right_edge
-        .saturating_sub(1)
-        .saturating_sub(filters_width as u16);
+    let filters_start_x = right_edge.saturating_sub(1).saturating_sub(filters_width as u16);
     let mut cursor_x = filters_start_x;
 
     hit_registry.register(

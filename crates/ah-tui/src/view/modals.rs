@@ -193,12 +193,7 @@ pub fn render_modals(
     }
 }
 
-fn render_task_search_modal(
-    frame: &mut Frame,
-    view_model: &ViewModel,
-    area: Rect,
-    theme: &Theme,
-) {
+fn render_task_search_modal(frame: &mut Frame, view_model: &ViewModel, area: Rect, theme: &Theme) {
     let modal_width = 64.min(area.width.saturating_sub(4));
     let modal_height = 6.min(area.height.saturating_sub(4));
     if modal_width == 0 || modal_height == 0 {

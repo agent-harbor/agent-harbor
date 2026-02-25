@@ -211,28 +211,28 @@ impl Default for Theme {
 
         Self {
             // Colors aligned with the Agent Harbor TUI dashboard mockup palette.
-            bg: Color::Rgb(19, 18, 27),         // #13121b
-            surface: Color::Rgb(30, 29, 46),    // #1e1d2e
-            text: Color::Rgb(232, 232, 232),    // #e8e8e8
-            muted: Color::Rgb(153, 153, 153),   // #999
-            primary: Color::Rgb(121, 151, 220), // #7997dc
-            accent: Color::Rgb(136, 192, 208),  // #88c0d0
-            success: Color::Rgb(0, 172, 72),    // #00ac48
-            warning: Color::Rgb(255, 165, 0),   // #ffa500
-            error: Color::Rgb(255, 77, 77),     // #ff4d4d
-            border: Color::Rgb(42, 42, 42),     // #2a2a2a
+            bg: Color::Rgb(19, 18, 27),                // #13121b
+            surface: Color::Rgb(30, 29, 46),           // #1e1d2e
+            text: Color::Rgb(232, 232, 232),           // #e8e8e8
+            muted: Color::Rgb(153, 153, 153),          // #999
+            primary: Color::Rgb(121, 151, 220),        // #7997dc
+            accent: Color::Rgb(136, 192, 208),         // #88c0d0
+            success: Color::Rgb(0, 172, 72),           // #00ac48
+            warning: Color::Rgb(255, 165, 0),          // #ffa500
+            error: Color::Rgb(255, 77, 77),            // #ff4d4d
+            border: Color::Rgb(42, 42, 42),            // #2a2a2a
             border_focused: Color::Rgb(136, 192, 208), // accent for focus
 
-            dim_text: Color::Rgb(102, 102, 102),   // #666
-            dim_border: Color::Rgb(37, 36, 56),    // #252438
-            dim_error: Color::Rgb(120, 50, 60),    // muted red
+            dim_text: Color::Rgb(102, 102, 102), // #666
+            dim_border: Color::Rgb(37, 36, 56),  // #252438
+            dim_error: Color::Rgb(120, 50, 60),  // muted red
 
-            code_bg: Color::Rgb(15, 14, 22),       // #0f0e16
+            code_bg: Color::Rgb(15, 14, 22),        // #0f0e16
             code_header_bg: Color::Rgb(30, 29, 46), // #1e1d2e
-            command_bg: Color::Rgb(25, 24, 41),    // #191829
-            output_bg: Color::Rgb(19, 18, 27),     // #13121b
+            command_bg: Color::Rgb(25, 24, 41),     // #191829
+            output_bg: Color::Rgb(19, 18, 27),      // #13121b
 
-            tooltip_bg: Color::Rgb(25, 24, 41), // #191829
+            tooltip_bg: Color::Rgb(25, 24, 41),      // #191829
             tooltip_text: Color::Rgb(232, 232, 232), // #e8e8e8
 
             gutter_stderr_bg: Color::Rgb(255, 77, 77), // error
