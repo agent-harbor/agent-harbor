@@ -154,7 +154,8 @@ impl From<AgentSoftware> for AgentType {
             | AgentSoftware::Gemini
             | AgentSoftware::Qwen
             | AgentSoftware::CursorCli
-            | AgentSoftware::Acp => AgentType::OpenCode,
+            | AgentSoftware::Acp
+            | AgentSoftware::Amp => AgentType::OpenCode,
         }
     }
 }

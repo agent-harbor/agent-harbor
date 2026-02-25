@@ -4273,10 +4273,11 @@ mod mouse {
         );
 
         // Verify the count was incremented
+        // Note: "Amp Code" is the first option alphabetically after grouping
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Amp Code").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
                 }
@@ -4296,7 +4297,7 @@ mod mouse {
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Amp Code").unwrap();
                     assert_eq!(first_model.count, 2);
                     assert!(first_model.is_selected);
                 }
@@ -4312,7 +4313,7 @@ mod mouse {
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Amp Code").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
                 }
@@ -4332,7 +4333,7 @@ mod mouse {
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Amp Code").unwrap();
                     assert_eq!(first_model.count, 0);
                     assert!(!first_model.is_selected);
                 }
@@ -4456,10 +4457,11 @@ mod mouse {
         });
 
         // Verify the count was incremented
+        // Note: "Amp Code" is the first option alphabetically after grouping
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Amp Code").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
                 }
@@ -4475,7 +4477,7 @@ mod mouse {
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Amp Code").unwrap();
                     assert_eq!(first_model.count, 2);
                     assert!(first_model.is_selected);
                 }
@@ -4491,7 +4493,7 @@ mod mouse {
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Amp Code").unwrap();
                     assert_eq!(first_model.count, 1);
                     assert!(first_model.is_selected);
                 }
@@ -4511,7 +4513,7 @@ mod mouse {
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
-                    let first_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    let first_model = options.iter().find(|opt| opt.name == "Amp Code").unwrap();
                     assert_eq!(first_model.count, 0);
                     assert!(!first_model.is_selected);
                 }

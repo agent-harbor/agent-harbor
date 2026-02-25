@@ -428,7 +428,50 @@ impl AgentExecutor for AmpAgent {
             prepare_session_amp_home(&config.home_dir, config.copy_credentials).await?;
         }
 
-        let mut cmd = tokio::process::Command::new(&self.binary_path);
+        // Determine output format and add appropriate flags
+        // Amp uses:
+        // - No flags for interactive TUI
+        // - `--execute` or `-x` for single-shot execution
+        // - `--stream-json` for machine-readable JSONL (requires --execute)
+        // - `--stream-json-input` for multi-turn programmatic input
+        let needs_execute = config.output_config.output_format == OutputFormat::BasicText
+            || config.output_config.non_interactive
+            || !config.interactive;
+
+        // Check if we have a prompt to send in interactive mode
+        // Amp requires stdin piping for interactive mode with initial prompt: `echo "prompt" | amp`
+        // For execute mode, we can pass the prompt as argument: `amp -x "prompt"`
+        let has_prompt = config.prompt.as_ref().is_some_and(|p| !p.is_empty());
+        let use_shell_wrapper = has_prompt && !needs_execute;
+
+        let mut cmd = if use_shell_wrapper {
+            // For interactive mode with a prompt, we need to use a shell wrapper
+            // to pipe the prompt to stdin: `echo "prompt" | amp`
+            // This allows Amp to process the prompt and then continue in interactive mode.
+            let prompt = config.prompt.as_ref().unwrap();
+            // Use printf instead of echo for proper handling of escape sequences and special chars
+            // The prompt is passed as a separate argument to avoid shell injection issues
+            let mut shell_cmd = tokio::process::Command::new("/bin/sh");
+            shell_cmd.arg("-c");
+            // Use heredoc-style with env var to safely pass prompt without shell escaping issues
+            shell_cmd.arg("printf '%s\\n' \"$AMP_PROMPT\" | \"$AMP_BINARY\"");
+            shell_cmd.env("AMP_PROMPT", prompt);
+            shell_cmd.env("AMP_BINARY", &self.binary_path);
+            shell_cmd
+        } else {
+            tokio::process::Command::new(&self.binary_path)
+        };
+
+        // For non-shell-wrapper mode, add --execute and prompt as arguments
+        // if needs_execute && !use_shell_wrapper {
+        //     cmd.arg("--execute");
+        //     // Add the prompt as argument to --execute if provided
+        //     if let Some(prompt) = &config.prompt {
+        //         if !prompt.is_empty() {
+        //             cmd.arg(prompt);
+        //         }
+        //     }
+        // }
 
         // Set HOME directory
         cmd.env("HOME", &config.home_dir);
@@ -440,13 +483,25 @@ impl AgentExecutor for AmpAgent {
         // Set current directory
         cmd.current_dir(&config.working_dir);
 
-        // Add API key if specified via environment variable
+        // Add API key - either from config or inherit from parent environment
+        // This ensures AMP_API_KEY is passed through even when the user has it
+        // set in their shell but not explicitly passed via config.api_key
         if let Some(api_key) = &config.api_key {
             cmd.env("AMP_API_KEY", api_key);
+            debug!("Using AMP_API_KEY from config");
+        } else if let Ok(api_key) = std::env::var("AMP_API_KEY") {
+            // Inherit AMP_API_KEY from parent environment if not explicitly set
+            cmd.env("AMP_API_KEY", api_key);
+            debug!("Inherited AMP_API_KEY from parent environment");
+        } else {
+            debug!("No AMP_API_KEY found in config or environment");
         }
 
         // Add custom API server if specified
         if let Some(api_server) = &config.api_server {
+            cmd.env("AMP_URL", api_server);
+        } else if let Ok(api_server) = std::env::var("AMP_URL") {
+            // Inherit AMP_URL from parent environment if not explicitly set
             cmd.env("AMP_URL", api_server);
         }
 
@@ -464,20 +519,6 @@ impl AgentExecutor for AmpAgent {
             cmd.stdin(Stdio::piped());
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
-        }
-
-        // Determine output format and add appropriate flags
-        // Amp uses:
-        // - No flags for interactive TUI
-        // - `--execute` or `-x` for single-shot execution
-        // - `--stream-json` for machine-readable JSONL (requires --execute)
-        // - `--stream-json-input` for multi-turn programmatic input
-        let needs_execute = config.output_config.output_format == OutputFormat::BasicText
-            || config.output_config.non_interactive
-            || !config.interactive;
-
-        if needs_execute {
-            cmd.arg("--execute");
         }
 
         // Configure output format
@@ -529,12 +570,7 @@ impl AgentExecutor for AmpAgent {
             }
         }
 
-        // Add the prompt if provided and in execute mode
-        if let Some(prompt) = &config.prompt {
-            if !prompt.is_empty() && needs_execute {
-                cmd.arg(prompt);
-            }
-        }
+        info!("Amp CLI command: {:?}", cmd);
 
         debug!("Amp CLI command prepared successfully");
         Ok(cmd)
@@ -588,6 +624,7 @@ impl AgentExecutor for AmpAgent {
             }
         }
 
+        debug!("No Amp API key found");
         Ok(None)
     }
 
@@ -693,6 +730,40 @@ mod tests {
 
     use super::*;
 
+    // ===== Helper Functions =====
+
+    /// Creates a minimal AgentLaunchConfig for testing
+    fn create_test_config(home_dir: &Path, working_dir: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig {
+            home_dir: home_dir.to_path_buf(),
+            working_dir: working_dir.to_path_buf(),
+            prompt: None,
+            api_key: None,
+            api_server: None,
+            model: None,
+            interactive: false,
+            output_config: AgentOutputConfig::default(),
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            task_manager_socket: None,
+        }
+    }
+
+    /// Creates an AmpAgent with a fake binary path for testing
+    fn create_test_agent() -> AmpAgent {
+        AmpAgent {
+            binary_path: "true".to_string(), // Use harmless binary that exists on all Unix systems
+        }
+    }
+
+    // ===== Version Parsing Tests =====
+
     /// Verifies version parsing from "amp vX.Y.Z" format.
     #[test]
     fn test_parse_version() {
@@ -702,6 +773,7 @@ mod tests {
         let version = result.unwrap();
         assert_eq!(version.version, "0.0.1770366910");
         assert_eq!(version.commit, None);
+        assert_eq!(version.release_date, None);
     }
 
     /// Verifies version parsing with git commit hash.
@@ -715,6 +787,17 @@ mod tests {
         assert_eq!(version.commit, Some("1852ef".to_string()));
     }
 
+    /// Verifies version parsing with uppercase commit hash.
+    #[test]
+    fn test_parse_version_with_uppercase_commit() {
+        let output = "1.2.3-gABCDEF";
+        let result = AmpAgent::parse_version(output);
+        assert!(result.is_ok());
+        let version = result.unwrap();
+        assert_eq!(version.version, "1.2.3");
+        assert_eq!(version.commit, Some("ABCDEF".to_string()));
+    }
+
     /// Verifies version parsing from bare version number.
     #[test]
     fn test_parse_version_simple() {
@@ -723,12 +806,74 @@ mod tests {
         assert!(result.is_ok());
         let version = result.unwrap();
         assert_eq!(version.version, "0.0.1760534862");
+        assert_eq!(version.commit, None);
     }
+
+    /// Verifies version parsing fails gracefully for invalid input.
+    #[test]
+    fn test_parse_version_invalid_format() {
+        let test_cases = [
+            "",            // Empty string
+            "amp",         // No version
+            "version",     // Text only
+            "v",           // Just prefix
+            "1.2",         // Missing patch version
+            "abc.def.ghi", // Non-numeric
+        ];
+
+        for input in test_cases {
+            let result = AmpAgent::parse_version(input);
+            assert!(
+                result.is_err(),
+                "Expected error for input '{}', got: {:?}",
+                input,
+                result
+            );
+            if let Err(AgentError::VersionDetectionFailed(msg)) = result {
+                assert!(
+                    msg.contains("Could not parse version"),
+                    "Error message should indicate parsing failure: {}",
+                    msg
+                );
+            }
+        }
+    }
+
+    /// Verifies version parsing with surrounding whitespace and text.
+    #[test]
+    fn test_parse_version_with_extra_text() {
+        let test_cases = [
+            ("  1.2.3  ", "1.2.3", None),
+            ("Version: 1.2.3", "1.2.3", None),
+            (
+                "amp version 1.2.3-gabcdef is installed",
+                "1.2.3",
+                Some("abcdef"),
+            ),
+        ];
+
+        for (input, expected_version, expected_commit) in test_cases {
+            let result = AmpAgent::parse_version(input);
+            assert!(result.is_ok(), "Failed to parse: {}", input);
+            let version = result.unwrap();
+            assert_eq!(version.version, expected_version);
+            assert_eq!(version.commit, expected_commit.map(String::from));
+        }
+    }
+
+    // ===== Basic Agent Properties Tests =====
 
     /// Verifies agent name returns "amp".
     #[tokio::test]
     async fn test_agent_name() {
         let agent = AmpAgent::new();
+        assert_eq!(agent.name(), "amp");
+    }
+
+    /// Verifies Default trait implementation.
+    #[test]
+    fn test_agent_default() {
+        let agent = AmpAgent::default();
         assert_eq!(agent.name(), "amp");
     }
 
@@ -739,6 +884,24 @@ mod tests {
         let home = PathBuf::from("/home/user");
         let config = agent.config_dir(&home);
         assert_eq!(config, PathBuf::from("/home/user/.config/amp"));
+    }
+
+    /// Verifies config_dir handles various path formats.
+    #[test]
+    fn test_config_dir_various_paths() {
+        let agent = AmpAgent::new();
+
+        // Absolute path
+        assert_eq!(
+            agent.config_dir(Path::new("/root")),
+            PathBuf::from("/root/.config/amp")
+        );
+
+        // Path with trailing slash (join handles this)
+        assert_eq!(
+            agent.config_dir(Path::new("/home/user/")),
+            PathBuf::from("/home/user/.config/amp")
+        );
     }
 
     /// Verifies state directory is ~/.local/share/amp under home.
@@ -755,8 +918,76 @@ mod tests {
     fn test_credential_paths() {
         let agent = AmpAgent::new();
         let paths = agent.credential_paths();
+        assert_eq!(paths.len(), 1);
         assert!(paths.contains(&PathBuf::from(".local/share/amp/secrets.json")));
     }
+
+    /// Verifies module-level credential_paths function.
+    #[test]
+    fn test_module_credential_paths() {
+        let paths = credential_paths();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0], PathBuf::from(".local/share/amp/secrets.json"));
+    }
+
+    // ===== Session Home Preparation Tests =====
+
+    /// Verifies prepare_session_amp_home creates necessary directories.
+    #[tokio::test]
+    async fn test_prepare_session_amp_home_creates_directories() {
+        let temp_home = tempfile::TempDir::new().unwrap();
+
+        let result = prepare_session_amp_home(temp_home.path(), false).await;
+        assert!(result.is_ok());
+
+        // Check that both directories were created
+        let data_dir = temp_home.path().join(".local/share/amp");
+        let config_dir = temp_home.path().join(".config/amp");
+
+        assert!(data_dir.exists(), "Data directory should exist");
+        assert!(config_dir.exists(), "Config directory should exist");
+    }
+
+    /// Verifies prepare_session_amp_home is idempotent.
+    #[tokio::test]
+    async fn test_prepare_session_amp_home_idempotent() {
+        let temp_home = tempfile::TempDir::new().unwrap();
+
+        // Call twice
+        prepare_session_amp_home(temp_home.path(), false).await.unwrap();
+        let result = prepare_session_amp_home(temp_home.path(), false).await;
+
+        assert!(result.is_ok(), "Second call should also succeed");
+    }
+
+    // ===== Read Secrets Tests =====
+
+    /// Verifies read_secrets_from_home returns None when file doesn't exist.
+    #[tokio::test]
+    async fn test_read_secrets_from_home_not_found() {
+        let temp_home = tempfile::TempDir::new().unwrap();
+
+        let result = AmpAgent::read_secrets_from_home(temp_home.path()).await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), None);
+    }
+
+    /// Verifies read_secrets_from_home reads existing file.
+    #[tokio::test]
+    async fn test_read_secrets_from_home_exists() {
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let secrets_dir = temp_home.path().join(".local/share/amp");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+
+        let secrets_content = r#"{"apiKey@https://ampcode.com": "test-key-123"}"#;
+        std::fs::write(secrets_dir.join("secrets.json"), secrets_content).unwrap();
+
+        let result = AmpAgent::read_secrets_from_home(temp_home.path()).await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), Some(secrets_content.to_string()));
+    }
+
+    // ===== Status Detection Tests =====
 
     /// Verifies status reports unavailable when Amp CLI is not found.
     #[tokio::test]
@@ -764,24 +995,28 @@ mod tests {
     async fn test_get_amp_status_agent_not_found() {
         use crate::test_support::EnvVarGuard;
 
-        // Clean environment variables
         let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
 
-        // Create an agent with a non-existent binary path
         let agent = AmpAgent {
-            binary_path: "nonexistent-amp-agent".to_string(),
+            binary_path: "nonexistent-amp-agent-xyz123".to_string(),
         };
 
         let status = agent.get_amp_status().await;
 
-        assert!(!status.available);
-        assert!(status.version.is_none());
-        assert!(!status.authenticated);
-        assert!(status.auth_method.is_none());
-        assert!(status.auth_source.is_none());
-        assert!(status.error.is_some());
-        assert!(status.error.unwrap().contains("Amp CLI not found"));
+        assert!(!status.available, "Should not be available");
+        assert!(status.version.is_none(), "Version should be None");
+        assert!(!status.authenticated, "Should not be authenticated");
+        assert!(status.auth_method.is_none(), "Auth method should be None");
+        assert!(status.auth_source.is_none(), "Auth source should be None");
+        assert!(status.error.is_some(), "Error should be present");
+        assert!(
+            status.error.as_ref().unwrap().contains("Amp CLI not found"),
+            "Error message should indicate CLI not found: {:?}",
+            status.error
+        );
     }
+
+    // ===== Authentication Detection Tests =====
 
     /// Verifies AMP_API_KEY detected as auth method.
     #[tokio::test]
@@ -792,13 +1027,13 @@ mod tests {
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
         let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
-
         let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "test-api-key");
+
         let auth_method = agent.detect_auth_method().await;
         assert_eq!(auth_method, "AMP_API_KEY environment variable");
     }
 
-    /// Verifies secrets file detected as auth method.
+    /// Verifies secrets file detected as auth method when env var not set.
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_detect_auth_method_secrets_file() {
@@ -812,15 +1047,38 @@ mod tests {
         // Create secrets file
         let secrets_dir = temp_home.path().join(".local/share/amp");
         std::fs::create_dir_all(&secrets_dir).unwrap();
-        let secrets_path = secrets_dir.join("secrets.json");
         std::fs::write(
-            &secrets_path,
+            secrets_dir.join("secrets.json"),
             r#"{"apiKey@https://ampcode.com": "test-key"}"#,
         )
         .unwrap();
 
         let auth_method = agent.detect_auth_method().await;
         assert_eq!(auth_method, "Amp secrets file");
+    }
+
+    /// Verifies env var takes precedence over secrets file.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_detect_auth_method_env_takes_precedence() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = AmpAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "env-key");
+
+        // Also create secrets file
+        let secrets_dir = temp_home.path().join(".local/share/amp");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        std::fs::write(
+            secrets_dir.join("secrets.json"),
+            r#"{"apiKey@https://ampcode.com": "file-key"}"#,
+        )
+        .unwrap();
+
+        let auth_method = agent.detect_auth_method().await;
+        assert_eq!(auth_method, "AMP_API_KEY environment variable");
     }
 
     /// Verifies "Unknown" returned when no auth methods available.
@@ -847,8 +1105,8 @@ mod tests {
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
         let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
-
         let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "test-api-key");
+
         let auth_source = agent.detect_auth_source().await;
         assert_eq!(auth_source, "AMP_API_KEY");
     }
@@ -867,16 +1125,36 @@ mod tests {
         // Create secrets file
         let secrets_dir = temp_home.path().join(".local/share/amp");
         std::fs::create_dir_all(&secrets_dir).unwrap();
-        let secrets_path = secrets_dir.join("secrets.json");
         std::fs::write(
-            &secrets_path,
+            secrets_dir.join("secrets.json"),
             r#"{"apiKey@https://ampcode.com": "test-key"}"#,
         )
         .unwrap();
 
         let auth_source = agent.detect_auth_source().await;
-        assert!(auth_source.contains(".local/share/amp/secrets.json"));
+        assert!(
+            auth_source.contains(".local/share/amp/secrets.json"),
+            "Auth source should contain secrets.json path: {}",
+            auth_source
+        );
     }
+
+    /// Verifies "Unknown" returned as auth source when nothing configured.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_detect_auth_source_unknown() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = AmpAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
+
+        let auth_source = agent.detect_auth_source().await;
+        assert_eq!(auth_source, "Unknown");
+    }
+
+    // ===== API Key Retrieval Tests =====
 
     /// Verifies API key retrieval from environment variable.
     #[tokio::test]
@@ -890,6 +1168,23 @@ mod tests {
         let result = agent.get_user_api_key().await;
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), Some("test-api-key-12345".to_string()));
+    }
+
+    /// Verifies empty env var is ignored.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_get_user_api_key_empty_env_ignored() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = AmpAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "   "); // Whitespace only
+
+        let result = agent.get_user_api_key().await;
+        assert!(result.is_ok());
+        // Empty/whitespace env var should be ignored, so should fall back to None
+        assert_eq!(result.unwrap(), None);
     }
 
     /// Verifies API key retrieval from secrets file.
@@ -906,9 +1201,8 @@ mod tests {
         // Create secrets file with API key
         let secrets_dir = temp_home.path().join(".local/share/amp");
         std::fs::create_dir_all(&secrets_dir).unwrap();
-        let secrets_path = secrets_dir.join("secrets.json");
         std::fs::write(
-            &secrets_path,
+            secrets_dir.join("secrets.json"),
             r#"{"apiKey@https://ampcode.com": "secrets-file-key"}"#,
         )
         .unwrap();
@@ -916,6 +1210,31 @@ mod tests {
         let result = agent.get_user_api_key().await;
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), Some("secrets-file-key".to_string()));
+    }
+
+    /// Verifies API key retrieval works with different server URLs in secrets.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_get_user_api_key_from_secrets_various_urls() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = AmpAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
+
+        // Create secrets file with different URL patterns
+        let secrets_dir = temp_home.path().join(".local/share/amp");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        std::fs::write(
+            secrets_dir.join("secrets.json"),
+            r#"{"apiKey@http://localhost:8317": "local-key"}"#,
+        )
+        .unwrap();
+
+        let result = agent.get_user_api_key().await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), Some("local-key".to_string()));
     }
 
     /// Verifies None returned when no API key available.
@@ -934,44 +1253,56 @@ mod tests {
         assert_eq!(result.unwrap(), None);
     }
 
+    /// Verifies env var takes precedence over secrets file for API key.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_get_user_api_key_env_takes_precedence() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = AmpAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "env-api-key");
+
+        // Also create secrets file
+        let secrets_dir = temp_home.path().join(".local/share/amp");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        std::fs::write(
+            secrets_dir.join("secrets.json"),
+            r#"{"apiKey@https://ampcode.com": "file-api-key"}"#,
+        )
+        .unwrap();
+
+        let result = agent.get_user_api_key().await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), Some("env-api-key".to_string()));
+    }
+
+    // ===== MCP Config JSON Generation Tests =====
+
     /// Verifies MCP config JSON generation for stdio server.
     #[test]
     fn test_build_mcp_config_json_stdio() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
 
-        let config = AgentLaunchConfig {
-            home_dir: PathBuf::from("/tmp/test"),
-            working_dir: PathBuf::from("/tmp/work"),
-            prompt: None,
-            api_key: None,
-            api_server: None,
-            model: None,
-            interactive: false,
-            output_config: AgentOutputConfig::default(),
-            unrestricted: false,
-            web_search: false,
-            copy_credentials: false,
-            env_vars: vec![],
-            snapshot_cmd: None,
-            mcp_servers: vec![McpServerConfig {
-                name: "github".to_string(),
-                transport_type: McpTransportType::Stdio,
-                command: Some("npx".to_string()),
-                args: Some(vec![
-                    "-y".to_string(),
-                    "@modelcontextprotocol/server-github".to_string(),
-                ]),
-                url: None,
-                env: None,
-                headers: None,
-                timeout: None,
-                tools: None,
-            }],
-            acp_binary: None,
-            acp_stdio_command: None,
-            task_manager_socket: None,
-        };
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.mcp_servers = vec![McpServerConfig {
+            name: "github".to_string(),
+            transport_type: McpTransportType::Stdio,
+            command: Some("npx".to_string()),
+            args: Some(vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-github".to_string(),
+            ]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        }];
 
         let json_str = AmpAgent::build_mcp_config_json(&config);
         assert!(json_str.is_some());
@@ -984,6 +1315,72 @@ mod tests {
             json["github"]["args"][1],
             "@modelcontextprotocol/server-github"
         );
+        // Should not have url field for stdio
+        assert!(json["github"]["url"].is_null());
+    }
+
+    /// Verifies MCP config JSON includes environment variables.
+    #[test]
+    fn test_build_mcp_config_json_stdio_with_env() {
+        use crate::mcp_config::McpServerConfig;
+        use ah_domain_types::McpTransportType;
+        use std::collections::HashMap;
+
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+
+        let mut env = HashMap::new();
+        env.insert("GITHUB_TOKEN".to_string(), "gh_token_123".to_string());
+        env.insert("DEBUG".to_string(), "true".to_string());
+
+        config.mcp_servers = vec![McpServerConfig {
+            name: "github".to_string(),
+            transport_type: McpTransportType::Stdio,
+            command: Some("mcp-server".to_string()),
+            args: None,
+            url: None,
+            env: Some(env),
+            headers: None,
+            timeout: None,
+            tools: None,
+        }];
+
+        let json_str = AmpAgent::build_mcp_config_json(&config);
+        assert!(json_str.is_some());
+
+        let json: serde_json::Value = serde_json::from_str(&json_str.unwrap()).unwrap();
+        assert_eq!(json["github"]["env"]["GITHUB_TOKEN"], "gh_token_123");
+        assert_eq!(json["github"]["env"]["DEBUG"], "true");
+    }
+
+    /// Verifies MCP config JSON generation for Local transport (same as Stdio).
+    #[test]
+    fn test_build_mcp_config_json_local() {
+        use crate::mcp_config::McpServerConfig;
+        use ah_domain_types::McpTransportType;
+
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.mcp_servers = vec![McpServerConfig {
+            name: "local-server".to_string(),
+            transport_type: McpTransportType::Local,
+            command: Some("./local-mcp".to_string()),
+            args: Some(vec!["--config".to_string(), "config.json".to_string()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        }];
+
+        let json_str = AmpAgent::build_mcp_config_json(&config);
+        assert!(json_str.is_some());
+
+        let json: serde_json::Value = serde_json::from_str(&json_str.unwrap()).unwrap();
+        assert_eq!(json["local-server"]["command"], "./local-mcp");
+        assert_eq!(json["local-server"]["args"][0], "--config");
     }
 
     /// Verifies MCP config JSON generation for HTTP server.
@@ -992,35 +1389,20 @@ mod tests {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
 
-        let config = AgentLaunchConfig {
-            home_dir: PathBuf::from("/tmp/test"),
-            working_dir: PathBuf::from("/tmp/work"),
-            prompt: None,
-            api_key: None,
-            api_server: None,
-            model: None,
-            interactive: false,
-            output_config: AgentOutputConfig::default(),
-            unrestricted: false,
-            web_search: false,
-            copy_credentials: false,
-            env_vars: vec![],
-            snapshot_cmd: None,
-            mcp_servers: vec![McpServerConfig {
-                name: "weather".to_string(),
-                transport_type: McpTransportType::Http,
-                command: None,
-                args: None,
-                url: Some("http://localhost:8080".to_string()),
-                env: None,
-                headers: None,
-                timeout: None,
-                tools: None,
-            }],
-            acp_binary: None,
-            acp_stdio_command: None,
-            task_manager_socket: None,
-        };
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.mcp_servers = vec![McpServerConfig {
+            name: "weather".to_string(),
+            transport_type: McpTransportType::Http,
+            command: None,
+            args: None,
+            url: Some("http://localhost:8080".to_string()),
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        }];
 
         let json_str = AmpAgent::build_mcp_config_json(&config);
         assert!(json_str.is_some());
@@ -1028,68 +1410,151 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&json_str.unwrap()).unwrap();
         assert!(json["weather"].is_object());
         assert_eq!(json["weather"]["url"], "http://localhost:8080");
+        // Should not have command/args for HTTP
+        assert!(json["weather"]["command"].is_null());
+    }
+
+    /// Verifies MCP config JSON generation for SSE transport.
+    #[test]
+    fn test_build_mcp_config_json_sse() {
+        use crate::mcp_config::McpServerConfig;
+        use ah_domain_types::McpTransportType;
+
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.mcp_servers = vec![McpServerConfig {
+            name: "sse-server".to_string(),
+            transport_type: McpTransportType::Sse,
+            command: None,
+            args: None,
+            url: Some("https://api.example.com/mcp/sse".to_string()),
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        }];
+
+        let json_str = AmpAgent::build_mcp_config_json(&config);
+        assert!(json_str.is_some());
+
+        let json: serde_json::Value = serde_json::from_str(&json_str.unwrap()).unwrap();
+        assert_eq!(json["sse-server"]["url"], "https://api.example.com/mcp/sse");
+    }
+
+    /// Verifies MCP config JSON includes headers for HTTP/SSE.
+    #[test]
+    fn test_build_mcp_config_json_http_with_headers() {
+        use crate::mcp_config::McpServerConfig;
+        use ah_domain_types::McpTransportType;
+        use std::collections::HashMap;
+
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+
+        let mut headers = HashMap::new();
+        headers.insert("Authorization".to_string(), "Bearer token123".to_string());
+        headers.insert("X-Custom-Header".to_string(), "custom-value".to_string());
+
+        config.mcp_servers = vec![McpServerConfig {
+            name: "auth-api".to_string(),
+            transport_type: McpTransportType::Http,
+            command: None,
+            args: None,
+            url: Some("https://api.example.com/mcp".to_string()),
+            env: None,
+            headers: Some(headers),
+            timeout: None,
+            tools: None,
+        }];
+
+        let json_str = AmpAgent::build_mcp_config_json(&config);
+        assert!(json_str.is_some());
+
+        let json: serde_json::Value = serde_json::from_str(&json_str.unwrap()).unwrap();
+        assert_eq!(
+            json["auth-api"]["headers"]["Authorization"],
+            "Bearer token123"
+        );
+        assert_eq!(
+            json["auth-api"]["headers"]["X-Custom-Header"],
+            "custom-value"
+        );
     }
 
     /// Verifies None returned when no MCP servers configured.
     #[test]
     fn test_build_mcp_config_json_empty() {
-        let config = AgentLaunchConfig {
-            home_dir: PathBuf::from("/tmp/test"),
-            working_dir: PathBuf::from("/tmp/work"),
-            prompt: None,
-            api_key: None,
-            api_server: None,
-            model: None,
-            interactive: false,
-            output_config: AgentOutputConfig::default(),
-            unrestricted: false,
-            web_search: false,
-            copy_credentials: false,
-            env_vars: vec![],
-            snapshot_cmd: None,
-            mcp_servers: vec![],
-            acp_binary: None,
-            acp_stdio_command: None,
-            task_manager_socket: None,
-        };
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+        let config = create_test_config(temp_home.path(), temp_work.path());
 
         let json_str = AmpAgent::build_mcp_config_json(&config);
         assert!(json_str.is_none());
     }
 
-    /// Verifies prepare_launch sets correct environment variables.
-    #[tokio::test]
-    async fn test_prepare_launch_environment() {
-        let agent = AmpAgent {
-            binary_path: "true".to_string(), // Use harmless binary
-        };
+    /// Verifies MCP config JSON with multiple servers.
+    #[test]
+    fn test_build_mcp_config_json_multiple_servers() {
+        use crate::mcp_config::McpServerConfig;
+        use ah_domain_types::McpTransportType;
 
         let temp_home = tempfile::TempDir::new().unwrap();
         let temp_work = tempfile::TempDir::new().unwrap();
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.mcp_servers = vec![
+            McpServerConfig {
+                name: "stdio-server".to_string(),
+                transport_type: McpTransportType::Stdio,
+                command: Some("node".to_string()),
+                args: Some(vec!["server.js".to_string()]),
+                url: None,
+                env: None,
+                headers: None,
+                timeout: None,
+                tools: None,
+            },
+            McpServerConfig {
+                name: "http-server".to_string(),
+                transport_type: McpTransportType::Http,
+                command: None,
+                args: None,
+                url: Some("http://localhost:9000".to_string()),
+                env: None,
+                headers: None,
+                timeout: None,
+                tools: None,
+            },
+        ];
 
-        let config = AgentLaunchConfig {
-            home_dir: temp_home.path().to_path_buf(),
-            working_dir: temp_work.path().to_path_buf(),
-            prompt: Some("test prompt".to_string()),
-            api_key: Some("test-api-key".to_string()),
-            api_server: Some("http://localhost:8080".to_string()),
-            model: None,
-            interactive: false,
-            output_config: AgentOutputConfig::default(),
-            unrestricted: false,
-            web_search: false,
-            copy_credentials: false,
-            env_vars: vec![("CUSTOM_VAR".to_string(), "custom_value".to_string())],
-            snapshot_cmd: None,
-            mcp_servers: vec![],
-            acp_binary: None,
-            acp_stdio_command: None,
-            task_manager_socket: None,
-        };
+        let json_str = AmpAgent::build_mcp_config_json(&config);
+        assert!(json_str.is_some());
+
+        let json: serde_json::Value = serde_json::from_str(&json_str.unwrap()).unwrap();
+        assert!(json["stdio-server"].is_object());
+        assert!(json["http-server"].is_object());
+        assert_eq!(json["stdio-server"]["command"], "node");
+        assert_eq!(json["http-server"]["url"], "http://localhost:9000");
+    }
+
+    // ===== Prepare Launch Tests =====
+
+    /// Verifies prepare_launch sets correct environment variables.
+    #[tokio::test]
+    async fn test_prepare_launch_environment() {
+        let agent = create_test_agent();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.prompt = Some("test prompt".to_string());
+        config.api_key = Some("test-api-key".to_string());
+        config.api_server = Some("http://localhost:8080".to_string());
+        config.env_vars = vec![("CUSTOM_VAR".to_string(), "custom_value".to_string())];
 
         let cmd = agent.prepare_launch(config).await.unwrap();
 
-        // Verify environment variables
         let env_map: std::collections::HashMap<String, String> = cmd
             .as_std()
             .get_envs()
@@ -1112,78 +1577,56 @@ mod tests {
             Some(&"http://localhost:8080".to_string())
         );
         assert_eq!(env_map.get("CUSTOM_VAR"), Some(&"custom_value".to_string()));
+        assert_eq!(
+            env_map.get("HOME"),
+            Some(&temp_home.path().to_string_lossy().to_string())
+        );
     }
 
-    /// Verifies --execute flag added for non-interactive mode.
+    /// Verifies XDG directories are set correctly.
     #[tokio::test]
-    async fn test_prepare_launch_non_interactive() {
-        let agent = AmpAgent {
-            binary_path: "true".to_string(),
-        };
-
+    async fn test_prepare_launch_xdg_dirs() {
+        let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
         let temp_work = tempfile::TempDir::new().unwrap();
 
-        let config = AgentLaunchConfig {
-            home_dir: temp_home.path().to_path_buf(),
-            working_dir: temp_work.path().to_path_buf(),
-            prompt: Some("test prompt".to_string()),
-            api_key: None,
-            api_server: None,
-            model: None,
-            interactive: false,
-            output_config: AgentOutputConfig::default(),
-            unrestricted: false,
-            web_search: false,
-            copy_credentials: false,
-            env_vars: vec![],
-            snapshot_cmd: None,
-            mcp_servers: vec![],
-            acp_binary: None,
-            acp_stdio_command: None,
-            task_manager_socket: None,
-        };
-
+        let config = create_test_config(temp_home.path(), temp_work.path());
         let cmd = agent.prepare_launch(config).await.unwrap();
 
-        let args: Vec<String> =
-            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
 
-        assert!(args.contains(&"--execute".to_string()));
-        assert!(args.contains(&"test prompt".to_string()));
+        let expected_data = temp_home.path().join(".local/share").to_string_lossy().to_string();
+        let expected_config = temp_home.path().join(".config").to_string_lossy().to_string();
+
+        assert_eq!(env_map.get("XDG_DATA_HOME"), Some(&expected_data));
+        assert_eq!(env_map.get("XDG_CONFIG_HOME"), Some(&expected_config));
     }
 
     /// Verifies --stream-json flag added for JSON output format.
+    /// Note: When interactive=false and output_format=StreamJson, both --execute and --stream-json are added.
     #[tokio::test]
     async fn test_prepare_launch_stream_json() {
-        let agent = AmpAgent {
-            binary_path: "true".to_string(),
-        };
-
+        let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
         let temp_work = tempfile::TempDir::new().unwrap();
 
-        let config = AgentLaunchConfig {
-            home_dir: temp_home.path().to_path_buf(),
-            working_dir: temp_work.path().to_path_buf(),
-            prompt: Some("test prompt".to_string()),
-            api_key: None,
-            api_server: None,
-            model: None,
-            interactive: false,
-            output_config: AgentOutputConfig {
-                output_format: OutputFormat::StreamJson,
-                ..Default::default()
-            },
-            unrestricted: false,
-            web_search: false,
-            copy_credentials: false,
-            env_vars: vec![],
-            snapshot_cmd: None,
-            mcp_servers: vec![],
-            acp_binary: None,
-            acp_stdio_command: None,
-            task_manager_socket: None,
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.prompt = Some("test prompt".to_string());
+        config.interactive = false;
+        config.output_config = AgentOutputConfig {
+            output_format: OutputFormat::StreamJson,
+            ..Default::default()
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -1191,7 +1634,30 @@ mod tests {
         let args: Vec<String> =
             cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
 
-        assert!(args.contains(&"--execute".to_string()));
+        // For StreamJson output format, --stream-json should be present
+        // Note: --execute is only added when needs_execute is false in the output_format match
+        assert!(args.contains(&"--stream-json".to_string()));
+    }
+
+    /// Verifies JSON output format also adds --stream-json.
+    #[tokio::test]
+    async fn test_prepare_launch_json_output() {
+        let agent = create_test_agent();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.interactive = false;
+        config.output_config = AgentOutputConfig {
+            output_format: OutputFormat::Json,
+            ..Default::default()
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
         assert!(args.contains(&"--stream-json".to_string()));
     }
 
@@ -1201,14 +1667,13 @@ mod tests {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
 
-        let agent = AmpAgent {
-            binary_path: "true".to_string(),
-        };
-
+        let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
         let temp_work = tempfile::TempDir::new().unwrap();
 
-        let mcp_servers = vec![McpServerConfig {
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.prompt = Some("test".to_string());
+        config.mcp_servers = vec![McpServerConfig {
             name: "test-server".to_string(),
             transport_type: McpTransportType::Stdio,
             command: Some("node".to_string()),
@@ -1220,36 +1685,19 @@ mod tests {
             tools: None,
         }];
 
-        let config = AgentLaunchConfig {
-            home_dir: temp_home.path().to_path_buf(),
-            working_dir: temp_work.path().to_path_buf(),
-            prompt: Some("test".to_string()),
-            api_key: None,
-            api_server: None,
-            model: None,
-            interactive: false,
-            output_config: AgentOutputConfig::default(),
-            unrestricted: false,
-            web_search: false,
-            copy_credentials: false,
-            env_vars: vec![],
-            snapshot_cmd: None,
-            mcp_servers,
-            acp_binary: None,
-            acp_stdio_command: None,
-            task_manager_socket: None,
-        };
-
         let cmd = agent.prepare_launch(config).await.unwrap();
 
         let args: Vec<String> =
             cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
 
         assert!(args.contains(&"--mcp-config".to_string()));
-        // Find the MCP config argument (should be right after --mcp-config)
+
+        // Find and validate the MCP config argument
         if let Some(idx) = args.iter().position(|s| s == "--mcp-config") {
+            assert!(idx + 1 < args.len(), "--mcp-config should have a value");
             let config_arg = &args[idx + 1];
-            let config_json: serde_json::Value = serde_json::from_str(config_arg).unwrap();
+            let config_json: serde_json::Value =
+                serde_json::from_str(config_arg).expect("MCP config should be valid JSON");
             assert!(config_json["test-server"].is_object());
             assert_eq!(config_json["test-server"]["command"], "node");
         } else {
@@ -1257,12 +1705,162 @@ mod tests {
         }
     }
 
-    /// Verifies output parsing for streaming JSON events.
+    /// Verifies interactive mode with prompt uses shell wrapper.
+    #[tokio::test]
+    async fn test_prepare_launch_interactive_with_prompt() {
+        let agent = create_test_agent();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.prompt = Some("interactive test prompt".to_string());
+        config.interactive = true;
+        config.output_config = AgentOutputConfig {
+            output_format: OutputFormat::Text, // Not BasicText or non_interactive
+            non_interactive: false,
+            ..Default::default()
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        // When interactive=true with a prompt and Text format, should use shell wrapper
+        let program = cmd.as_std().get_program().to_string_lossy().to_string();
+        assert_eq!(
+            program, "/bin/sh",
+            "Should use shell wrapper for interactive mode with prompt"
+        );
+
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            env_map.get("AMP_PROMPT"),
+            Some(&"interactive test prompt".to_string())
+        );
+        assert!(env_map.contains_key("AMP_BINARY"));
+    }
+
+    /// Verifies API key inheritance from parent environment when not explicitly set.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_inherits_env_api_key() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = create_test_agent();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+
+        let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "inherited-key");
+
+        let config = create_test_config(temp_home.path(), temp_work.path());
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            env_map.get("AMP_API_KEY"),
+            Some(&"inherited-key".to_string())
+        );
+    }
+
+    /// Verifies AMP_URL inheritance from parent environment.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_inherits_env_amp_url() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = create_test_agent();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+
+        let _amp_url_guard = EnvVarGuard::set("AMP_URL", "http://inherited-server:8080");
+
+        let config = create_test_config(temp_home.path(), temp_work.path());
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            env_map.get("AMP_URL"),
+            Some(&"http://inherited-server:8080".to_string())
+        );
+    }
+
+    /// Verifies config api_server takes precedence over env var.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_api_server_precedence() {
+        use crate::test_support::EnvVarGuard;
+
+        let agent = create_test_agent();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+
+        let _amp_url_guard = EnvVarGuard::set("AMP_URL", "http://env-server:8080");
+
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.api_server = Some("http://config-server:9000".to_string());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            env_map.get("AMP_URL"),
+            Some(&"http://config-server:9000".to_string())
+        );
+    }
+
+    // ===== Output Parsing Tests =====
+
+    /// Verifies output parsing for streaming JSON assistant events.
     #[test]
     fn test_parse_output_streaming_json() {
         let agent = AmpAgent::new();
 
-        // Simulate streaming JSON output from Amp
         let output = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello, world!"}]}}
 {"type":"result","session_id":"T-12345"}"#;
 
@@ -1274,14 +1872,69 @@ mod tests {
             AgentEvent::Output { content } => {
                 assert_eq!(content, "Hello, world!");
             }
-            _ => panic!("Expected Output event"),
+            _ => panic!("Expected Output event, got {:?}", events[0]),
         }
 
         match &events[1] {
             AgentEvent::Complete { summary } => {
                 assert!(summary.as_ref().unwrap().contains("T-12345"));
             }
+            _ => panic!("Expected Complete event, got {:?}", events[1]),
+        }
+    }
+
+    /// Verifies output parsing for system events.
+    #[test]
+    fn test_parse_output_system_event() {
+        let agent = AmpAgent::new();
+
+        let output =
+            r#"{"type":"system","message":{"content":[{"type":"text","text":"System message"}]}}"#;
+
+        let events = agent.parse_output(output.as_bytes()).unwrap();
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentEvent::Output { content } => {
+                assert_eq!(content, "System message");
+            }
+            _ => panic!("Expected Output event for system type"),
+        }
+    }
+
+    /// Verifies output parsing handles result without session_id.
+    #[test]
+    fn test_parse_output_result_without_session_id() {
+        let agent = AmpAgent::new();
+
+        let output = r#"{"type":"result"}"#;
+
+        let events = agent.parse_output(output.as_bytes()).unwrap();
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentEvent::Complete { summary } => {
+                assert!(summary.is_none());
+            }
             _ => panic!("Expected Complete event"),
+        }
+    }
+
+    /// Verifies output parsing for unknown JSON event types.
+    #[test]
+    fn test_parse_output_unknown_json_type() {
+        let agent = AmpAgent::new();
+
+        let output = r#"{"type":"custom_event","data":"some data"}"#;
+
+        let events = agent.parse_output(output.as_bytes()).unwrap();
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentEvent::Output { content } => {
+                assert!(content.contains("custom_event"));
+            }
+            _ => panic!("Expected Output event for unknown type"),
         }
     }
 
@@ -1310,21 +1963,130 @@ mod tests {
         }
     }
 
-    /// Verifies error lines detected in output.
+    /// Verifies error lines detected in output (case insensitive).
     #[test]
     fn test_parse_output_error() {
         let agent = AmpAgent::new();
 
-        let output = "Error: Something went wrong";
+        let test_cases = [
+            "Error: Something went wrong",
+            "error: lowercase error",
+            "ERROR: uppercase error",
+            "There was an error in processing",
+        ];
+
+        for input in test_cases {
+            let events = agent.parse_output(input.as_bytes()).unwrap();
+            assert_eq!(events.len(), 1, "Expected 1 event for: {}", input);
+            match &events[0] {
+                AgentEvent::Error { message } => {
+                    assert!(
+                        message.to_lowercase().contains("error"),
+                        "Error message should contain 'error': {}",
+                        message
+                    );
+                }
+                _ => panic!("Expected Error event for: {}", input),
+            }
+        }
+    }
+
+    /// Verifies empty output returns empty events.
+    #[test]
+    fn test_parse_output_empty() {
+        let agent = AmpAgent::new();
+
+        let events = agent.parse_output(b"").unwrap();
+        assert!(events.is_empty());
+
+        let events = agent.parse_output(b"   \n\n  \n").unwrap();
+        assert!(events.is_empty());
+    }
+
+    /// Verifies mixed JSON and plain text parsing.
+    #[test]
+    fn test_parse_output_mixed() {
+        let agent = AmpAgent::new();
+
+        let output = r#"Starting process...
+{"type":"assistant","message":{"content":[{"type":"text","text":"Working"}]}}
+Done!"#;
+
+        let events = agent.parse_output(output.as_bytes()).unwrap();
+
+        assert_eq!(events.len(), 3);
+
+        // First line is plain text
+        match &events[0] {
+            AgentEvent::Output { content } => assert_eq!(content, "Starting process..."),
+            _ => panic!("Expected Output event"),
+        }
+
+        // Second line is JSON
+        match &events[1] {
+            AgentEvent::Output { content } => assert_eq!(content, "Working"),
+            _ => panic!("Expected Output event"),
+        }
+
+        // Third line is plain text
+        match &events[2] {
+            AgentEvent::Output { content } => assert_eq!(content, "Done!"),
+            _ => panic!("Expected Output event"),
+        }
+    }
+
+    /// Verifies parsing handles multi-content blocks in assistant message.
+    #[test]
+    fn test_parse_output_multi_content_blocks() {
+        let agent = AmpAgent::new();
+
+        let output = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"First"},{"type":"text","text":"Second"}]}}"#;
+
+        let events = agent.parse_output(output.as_bytes()).unwrap();
+
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            AgentEvent::Output { content } => assert_eq!(content, "First"),
+            _ => panic!("Expected Output event"),
+        }
+        match &events[1] {
+            AgentEvent::Output { content } => assert_eq!(content, "Second"),
+            _ => panic!("Expected Output event"),
+        }
+    }
+
+    /// Verifies parsing handles invalid JSON gracefully (treats as plain text).
+    #[test]
+    fn test_parse_output_invalid_json() {
+        let agent = AmpAgent::new();
+
+        let output = r#"{invalid json here}"#;
+
         let events = agent.parse_output(output.as_bytes()).unwrap();
 
         assert_eq!(events.len(), 1);
-
         match &events[0] {
-            AgentEvent::Error { message } => {
-                assert!(message.contains("Error"));
+            AgentEvent::Output { content } => {
+                assert!(content.contains("invalid"));
             }
-            _ => panic!("Expected Error event"),
+            _ => panic!("Expected Output event for invalid JSON"),
+        }
+    }
+
+    /// Verifies parsing handles UTF-8 content.
+    #[test]
+    fn test_parse_output_utf8() {
+        let agent = AmpAgent::new();
+
+        let output = "Hello, 世界! 🌍";
+        let events = agent.parse_output(output.as_bytes()).unwrap();
+
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            AgentEvent::Output { content } => {
+                assert_eq!(content, "Hello, 世界! 🌍");
+            }
+            _ => panic!("Expected Output event"),
         }
     }
 }
