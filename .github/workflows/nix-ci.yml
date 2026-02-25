@@ -184,6 +184,8 @@ jobs:
         env:
           STORE_PATH_x86_64_linux: ${{ steps.metadata.outputs.x86_64_linux_path }}
           STORE_PATH_aarch64_darwin: ${{ steps.metadata.outputs.aarch64_darwin_path }}
+          GIT_COMMIT_SHA: ${{ github.sha }}
+          GIT_PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           mkdir -p apps/docs.agent-harbor.com/public
           scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public

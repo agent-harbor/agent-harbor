@@ -13,6 +13,10 @@
 # Examples:
 #   ./scripts/bundle-install-script.sh
 #   STORE_PATH_x86_64_linux=/nix/store/... ./scripts/bundle-install-script.sh apps/docs/public
+#
+# Environment variables for build provenance (set by CI):
+#   GIT_COMMIT_SHA      Git commit SHA (short or full)
+#   GIT_PR_URL          URL to the pull request (if applicable)
 
 set -euo pipefail
 
@@ -67,6 +71,12 @@ cat >"$OUTPUT_DIR/install.sh" <<HEADER_EOF
 # Usage: curl -fsSL https://install.agent-harbor.com/install.sh | bash
 
 set -euo pipefail
+
+# ============================================================================
+# Build provenance (embedded at bundle time)
+# ============================================================================
+BUILD_COMMIT_SHA="${GIT_COMMIT_SHA:-}"
+BUILD_PR_URL="${GIT_PR_URL:-}"
 
 # ============================================================================
 # PART 1: Embedded lib/common.sh
@@ -152,6 +162,14 @@ print_banner() {
   printf "Agent Harbor Installation Script\n"
   printf "https://agent-harbor.com\n"
   printf "\n"
+
+  # Print build provenance if available
+  if [[ -n "$BUILD_COMMIT_SHA" ]] || [[ -n "$BUILD_PR_URL" ]]; then
+    [[ -n "$BUILD_PR_URL" ]] && echo "* PR: $BUILD_PR_URL"
+    [[ -n "$BUILD_COMMIT_SHA" ]] && echo "* Commit: $BUILD_COMMIT_SHA"
+    echo ""
+  fi
+
   printf "For installation options and troubleshooting, visit:\n"
   printf "https://docs.agent-harbor.com/getting-started/installation\n"
   printf "\n"
