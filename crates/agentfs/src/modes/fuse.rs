@@ -792,19 +792,32 @@ mod tests {
             fuse_impl::find_fuse_host_path().is_ok()
         }
 
-        /// Skip message for when FUSE is not available.
-        fn skip_reason() -> Option<String> {
+        /// Assert that FUSE infrastructure is available.
+        ///
+        /// On Linux, FUSE and the agentfs-fuse-host binary are required — missing
+        /// infrastructure is a hard test failure. On macOS, the test is skipped
+        /// gracefully since macFUSE availability is environment-dependent.
+        fn require_fuse_or_skip() {
             if !fuse_available() {
-                return Some(
-                    "FUSE not installed (macFUSE/FUSE-T on macOS, libfuse on Linux)".to_string(),
-                );
+                #[cfg(target_os = "linux")]
+                panic!("FUSE not installed (libfuse). This is required on Linux.");
+                #[cfg(not(target_os = "linux"))]
+                {
+                    warn!("Skipping test: FUSE not installed (macFUSE/FUSE-T)");
+                    return;
+                }
             }
             if !fuse_host_available() {
-                return Some(
-                    "agentfs-fuse-host not built. Run: cargo build -p agentfs-fuse-host --features fuse".to_string(),
+                #[cfg(target_os = "linux")]
+                panic!(
+                    "agentfs-fuse-host not built. Run: cargo build -p agentfs-fuse-host --features fuse"
                 );
+                #[cfg(not(target_os = "linux"))]
+                {
+                    warn!("Skipping test: agentfs-fuse-host not built");
+                    return;
+                }
             }
-            // On macOS, check if macFUSE kext is loaded
             #[cfg(target_os = "macos")]
             {
                 let kext_check = std::process::Command::new("kextstat")
@@ -814,13 +827,11 @@ mod tests {
                     .output();
                 if let Ok(output) = kext_check {
                     if !output.status.success() || output.stdout.is_empty() {
-                        return Some(
-                            "macFUSE kernel extension not loaded. Try: sudo kextload /Library/Filesystems/macfuse.fs/Contents/Extensions/12/macfuse.kext (adjust version number as needed)".to_string(),
-                        );
+                        warn!("Skipping test: macFUSE kernel extension not loaded");
+                        return;
                     }
                 }
             }
-            None
         }
 
         /// Test that FuseMode can set up and tear down in standalone mode.
@@ -830,12 +841,8 @@ mod tests {
         /// - Waiting for the control file to be accessible
         /// - Graceful teardown of the FUSE mount
         #[tokio::test]
-        #[ignore = "requires FUSE and agentfs-fuse-host binary"]
         async fn test_fuse_mode_standalone_setup_teardown() {
-            if let Some(ref reason) = skip_reason() {
-                warn!("Skipping test: {}", reason);
-                return;
-            }
+            require_fuse_or_skip();
 
             let mode = FuseMode::new();
             let config = ModeConfig {
@@ -890,12 +897,8 @@ mod tests {
         /// - stdout/stderr are captured correctly
         /// - Exit codes are reported correctly
         #[tokio::test]
-        #[ignore = "requires FUSE and agentfs-fuse-host binary"]
         async fn test_fuse_mode_execute_command() {
-            if let Some(ref reason) = skip_reason() {
-                warn!("Skipping test: {}", reason);
-                return;
-            }
+            require_fuse_or_skip();
 
             let mode = FuseMode::new();
             let config = ModeConfig {
@@ -946,12 +949,8 @@ mod tests {
         ///
         /// This test verifies actual filesystem operations work through FUSE.
         #[tokio::test]
-        #[ignore = "requires FUSE and agentfs-fuse-host binary"]
         async fn test_fuse_mode_file_operations() {
-            if let Some(ref reason) = skip_reason() {
-                warn!("Skipping test: {}", reason);
-                return;
-            }
+            require_fuse_or_skip();
 
             let mode = FuseMode::new();
             let config = ModeConfig {
@@ -1017,12 +1016,8 @@ mod tests {
 
         /// Test that teardown handles already-unmounted filesystems gracefully.
         #[tokio::test]
-        #[ignore = "requires FUSE and agentfs-fuse-host binary"]
         async fn test_fuse_mode_teardown_idempotent() {
-            if let Some(ref reason) = skip_reason() {
-                warn!("Skipping test: {}", reason);
-                return;
-            }
+            require_fuse_or_skip();
 
             let mode = FuseMode::new();
             let config = ModeConfig {

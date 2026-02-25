@@ -328,7 +328,6 @@ async fn test_workspace_in_place() -> Result<()> {
 /// # Requirements
 /// - Working directory must be a git repository
 #[tokio::test]
-#[ignore = "Requires git worktree support - run with --ignored"]
 async fn test_workspace_git_worktree() -> Result<()> {
     init_tracing();
 
@@ -375,7 +374,6 @@ async fn test_workspace_git_worktree() -> Result<()> {
 
 /// Test git worktree isolation - changes in worktree don't affect source.
 #[tokio::test]
-#[ignore = "Requires git worktree support - run with --ignored"]
 async fn test_workspace_git_worktree_isolation() -> Result<()> {
     init_tracing();
 
@@ -468,7 +466,7 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 /// # Requirements
 /// - Linux with overlayfs module or fuse-overlayfs
 #[tokio::test]
-#[ignore = "Requires OverlayFS support - run with --ignored"]
+#[ignore = "Requires fuse-overlayfs which is not available in the Nix dev shell"]
 async fn test_workspace_overlay() -> Result<()> {
     init_tracing();
 

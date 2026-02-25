@@ -330,35 +330,37 @@ impl WezTermMultiplexer {
     pub fn list_tabs(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
         info!("Listing WezTerm tabs with title filter: {:?}", title_substr);
 
-        let windows_json = self.list_all_entities()?;
-        let windows = windows_json
+        let entities_json = self.list_all_entities()?;
+        let entities = entities_json
             .as_array()
             .ok_or_else(|| MuxError::Other("Expected JSON array from wezterm list".to_string()))?;
 
         let mut result = Vec::new();
-        let mut seen_windows = std::collections::HashSet::new();
+        // Deduplicate by tab_id (not window_id).  The flat list from
+        // `wezterm cli list` has one entry per *pane*, so multiple panes in the
+        // same tab would otherwise produce duplicate tab IDs.
+        let mut seen_tabs = std::collections::HashSet::new();
 
-        for window_obj in windows {
-            if let Some(window_id) = window_obj.get("window_id").and_then(|id| id.as_u64()) {
-                let window_id_str = window_id.to_string();
+        for entity in entities {
+            if let Some(tab_id) = entity.get("tab_id").and_then(|id| id.as_u64()) {
+                let tab_id_str = tab_id.to_string();
 
-                // Avoid duplicate window IDs (WezTerm list includes tabs and panes)
-                if !seen_windows.insert(window_id_str.clone()) {
+                if !seen_tabs.insert(tab_id_str.clone()) {
                     continue;
                 }
 
                 if let Some(substr) = title_substr {
-                    // Check title in window, tabs, or panes
-                    let title_matches = window_obj
-                        .get("title")
+                    // Check tab_title first (set via `wezterm cli set-tab-title`),
+                    // then fall back to the pane title (the running process name).
+                    let tab_title_matches = entity
+                        .get("tab_title")
                         .and_then(|t| t.as_str())
                         .map(|title| title.contains(substr))
                         .unwrap_or(false);
 
-                    // Also check tab titles if window title doesn't match
-                    let tab_matches = if !title_matches {
-                        window_obj
-                            .get("tab_title")
+                    let pane_title_matches = if !tab_title_matches {
+                        entity
+                            .get("title")
                             .and_then(|t| t.as_str())
                             .map(|title| title.contains(substr))
                             .unwrap_or(false)
@@ -366,11 +368,11 @@ impl WezTermMultiplexer {
                         false
                     };
 
-                    if title_matches || tab_matches {
-                        result.push(window_id_str);
+                    if tab_title_matches || pane_title_matches {
+                        result.push(tab_id_str);
                     }
                 } else {
-                    result.push(window_id_str);
+                    result.push(tab_id_str);
                 }
             }
         }
@@ -760,47 +762,36 @@ impl Multiplexer for WezTermMultiplexer {
 
     #[instrument(skip(self))]
     fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-        // Multiplexer "window" corresponds to WezTerm "tab"
+        // Multiplexer "window" corresponds to WezTerm "tab".
+        // The `window` parameter is a tab_id (as returned by `list_tabs`/`list_windows`
+        // and `find_tab_for_pane_id`).  We filter the flat entity list by `tab_id`.
         info!(
             "Listing WezTerm panes for tab (Multiplexer window): {}",
             window
         );
 
-        let windows_json = self.list_all_entities()?;
-        let windows = windows_json
+        let entities_json = self.list_all_entities()?;
+        let entities = entities_json
             .as_array()
             .ok_or_else(|| MuxError::Other("Expected JSON array from wezterm list".to_string()))?;
 
         let mut result = Vec::new();
-        let window_id_num = window.parse::<u64>().ok();
+        let tab_id_num = window.parse::<u64>().ok();
 
-        for window_obj in windows {
-            // Filter by window_id if it's numeric
-            let window_matches = if let Some(target_id) = window_id_num {
-                window_obj.get("window_id").and_then(|w| w.as_u64()) == Some(target_id)
+        for entity in entities {
+            // Filter by tab_id (the Multiplexer "window" = WezTerm "tab").
+            let tab_matches = if let Some(target_tab) = tab_id_num {
+                entity.get("tab_id").and_then(|t| t.as_u64()) == Some(target_tab)
             } else {
-                true // If window ID is not numeric, include panes from all windows
+                true // If window ID is not numeric, include panes from all tabs
             };
 
-            if !window_matches {
+            if !tab_matches {
                 continue;
             }
 
-            // Extract panes from tabs within the window
-            if let Some(tabs) = window_obj.get("tabs").and_then(|t| t.as_array()) {
-                for tab in tabs {
-                    if let Some(panes) = tab.get("panes").and_then(|p| p.as_array()) {
-                        for pane in panes {
-                            if let Some(pane_id) = pane.get("pane_id").and_then(|id| id.as_u64()) {
-                                result.push(pane_id.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Also check if the window object itself contains pane info (flat structure)
-            if let Some(pane_id) = window_obj.get("pane_id").and_then(|id| id.as_u64()) {
+            // The flat structure from `wezterm cli list` has pane_id at the top level.
+            if let Some(pane_id) = entity.get("pane_id").and_then(|id| id.as_u64()) {
                 result.push(pane_id.to_string());
             }
         }
@@ -1026,27 +1017,41 @@ mod tests {
         }
     }
 
-    /// Prepare wezterm environment and resource limits; return false to skip tests.
+    /// Prepare wezterm environment and resource limits.
+    ///
+    /// On Linux, panics if the environment cannot be set up (wezterm binary
+    /// missing, DISPLAY not set, or fd limit too low). On other platforms,
+    /// returns `false` to allow graceful skipping.
     fn ensure_wezterm_ready() -> bool {
         const MIN_NOFILE: u64 = 4096;
 
-        if !std::env::var("WEZTERM_TESTS").map(|v| v == "1").unwrap_or(false) {
-            eprintln!(
-                "Skipping wezterm test: set WEZTERM_TESTS=1 to enable wezterm integration tests"
-            );
-            return false;
-        }
-
         if !ensure_fd_limit(MIN_NOFILE) {
-            eprintln!(
-                "Skipping wezterm test: unable to raise RLIMIT_NOFILE to at least {MIN_NOFILE}"
+            #[cfg(target_os = "linux")]
+            panic!(
+                "Unable to raise RLIMIT_NOFILE to at least {MIN_NOFILE}. \
+                 WezTerm requires sufficient file descriptors."
             );
-            return false;
+            #[cfg(not(target_os = "linux"))]
+            {
+                eprintln!(
+                    "Skipping wezterm test: unable to raise RLIMIT_NOFILE to at least {MIN_NOFILE}"
+                );
+                return false;
+            }
         }
 
         if let Err(err) = setup_test_wezterm() {
-            eprintln!("Skipping wezterm test: {err}");
-            return false;
+            #[cfg(target_os = "linux")]
+            panic!(
+                "WezTerm test setup failed on Linux: {err}. \
+                 Ensure wezterm is installed and DISPLAY is set \
+                 (tests run under Xvfb via just test-rust)."
+            );
+            #[cfg(not(target_os = "linux"))]
+            {
+                eprintln!("Skipping wezterm test: {err}");
+                return false;
+            }
         }
 
         true
@@ -1071,10 +1076,14 @@ mod tests {
     ///   automatically start a `wezterm-mux-server` instance if needed.
     ///
     /// - Finally, for test runs that are *not* inside an existing WezTerm
-    ///   session, it sets the `WEZTERM_PANE` environment variable to a dummy
-    ///   pane id (`"42"`). This provides a fallback “current pane” for CLI
-    ///   operations that require `WEZTERM_PANE` to be set when no GUI client
-    ///   is present.
+    ///   session, it sets the `WEZTERM_PANE` environment variable to the
+    ///   actual initial pane ID from the mux-server. This provides a
+    ///   “current pane” for CLI operations that require `WEZTERM_PANE` to
+    ///   be set when no GUI client is present.
+    ///
+    /// Tests share a single mux-server instance. Each test creates and cleans
+    /// up its own panes/tabs, and the production code filters by `tab_id`
+    /// (not `window_id`), so leftover state from other tests cannot interfere.
     ///
     /// The function returns `Ok(())` on success, or an `anyhow::Error` if
     /// wezterm is unavailable or the CLI cannot establish mux connectivity.
@@ -1088,14 +1097,32 @@ mod tests {
         WezTermMultiplexer::check_version()
             .map_err(|_| anyhow::anyhow!("wezterm not available in PATH"))?;
 
-        // Ensure we can talk to mux (this auto-starts mux-server if needed)
+        // Ensure a mux-server is running (test_cli_connectivity auto-starts
+        // one if needed).  Tests are designed to be state-independent — each
+        // test creates and cleans up its own panes/tabs, and the production code
+        // filters by `tab_id`, so leftover panes from other tests don't interfere.
         WezTermMultiplexer::test_cli_connectivity()
             .map_err(|e| anyhow::anyhow!("WezTerm CLI not responsive: {e}"))?;
 
-        // Set WEZTERM_PANE env for cases when test run outside of wezterm
+        // Set WEZTERM_PANE env for cases when test runs outside of wezterm.
+        // Query the mux-server for the actual active pane ID.
         if !crate::detection::is_in_wezterm() {
+            let pane_id = std::process::Command::new("wezterm")
+                .args(["cli", "list", "--format", "json"])
+                .output()
+                .ok()
+                .and_then(|output| {
+                    if output.status.success() {
+                        let json: serde_json::Value =
+                            serde_json::from_slice(&output.stdout).ok()?;
+                        json.as_array()?.first()?.get("pane_id")?.as_u64().map(|id| id.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| "0".to_string());
             unsafe {
-                std::env::set_var("WEZTERM_PANE", "42");
+                std::env::set_var("WEZTERM_PANE", &pane_id);
             }
         }
 
@@ -1338,14 +1365,24 @@ mod tests {
         // Give focus operation time to complete
         thread::sleep(Duration::from_millis(200));
 
-        // Verify the window was created and can be focused
-        // Check that WEZTERM_PANE env var was set correctly
-        if let Ok(pane_env) = std::env::var("WEZTERM_PANE") {
-            assert_eq!(
-                pane_env, window_id,
-                "WEZTERM_PANE should match focused window"
-            );
+        // Verify the pane was created by checking it exists in the mux-server.
+        // Note: open_window returns a pane_id (from wezterm cli spawn), while
+        // WEZTERM_PANE is set during setup to the initial pane — they won't match.
+        let all_windows = mux.list_windows(None).expect("Should list windows");
+        let mut found = false;
+        for win in &all_windows {
+            if let Ok(panes) = mux.list_panes(win) {
+                if panes.contains(&window_id) {
+                    found = true;
+                    break;
+                }
+            }
         }
+        assert!(
+            found,
+            "Newly created pane {} should appear in some window's pane list",
+            window_id
+        );
         tracing::debug!(window_id, "Focused window created successfully");
 
         // Cleanup
@@ -1939,17 +1976,14 @@ mod tests {
 
     /// GUI tests that require a running WezTerm instance with a display server.
     ///
-    /// These tests are marked `#[ignore]` so they don't run during normal CI (`just test-rust`).
-    /// Run them with: `just test-mux-wezterm` (inside Xvfb) or:
-    /// ```sh
-    /// cargo nextest run -p ah-mux --run-ignored=only -E 'test(/::gui::/)'
-    /// ```
+    /// These tests run under Xvfb automatically via `just test-rust`. On Linux,
+    /// they hard-fail if DISPLAY is not set or wezterm is unavailable. On other
+    /// platforms, they are skipped gracefully if a display server is unavailable.
     mod gui {
         use super::*;
 
         /// Verifies that a test WezTerm instance can be started.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_start_wezterm_instance() {
             tracing::debug!("Testing start_test_wezterm function");
@@ -1961,7 +1995,6 @@ mod tests {
 
         /// Verifies tab creation with custom title and working directory.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_open_tab_with_title_and_cwd() {
             if !ensure_wezterm_ready() {
@@ -1989,7 +2022,6 @@ mod tests {
 
         /// Verifies that a tab can be opened with focus enabled.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_open_tab_with_focus() {
             if !ensure_wezterm_ready() {
@@ -2012,13 +2044,24 @@ mod tests {
             // Give focus operation time to complete
             thread::sleep(Duration::from_millis(200));
 
-            // Verify the window was created and is listed.
-            // Note: WEZTERM_PANE is set by wezterm for shells it spawns, not by our
-            // open_window call, so we verify via list_windows instead.
-            let windows = mux.list_windows(None).expect("Should list windows");
+            // Verify the pane was created by querying its existence.
+            // Note: open_window returns a pane_id (from wezterm cli spawn), while
+            // list_windows returns window_ids — these are different WezTerm concepts.
+            // We verify by checking list_panes which returns actual pane IDs.
+            let all_windows = mux.list_windows(None).expect("Should list windows");
+            let mut found = false;
+            for win in &all_windows {
+                if let Ok(panes) = mux.list_panes(win) {
+                    if panes.contains(&window_id) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
             assert!(
-                windows.contains(&window_id),
-                "Newly created focused window should appear in window list"
+                found,
+                "Newly created pane {} should appear in some window's pane list (windows: {:?})",
+                window_id, all_windows
             );
             tracing::debug!(window_id, "Focused window created successfully");
 
@@ -2028,7 +2071,6 @@ mod tests {
 
         /// Verifies horizontal and vertical pane splitting functionality.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_split_pane_horizontal_vertical() {
             if !ensure_wezterm_ready() {
@@ -2086,7 +2128,6 @@ mod tests {
 
         /// Verifies pane splitting with an initial command execution.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_split_pane_with_initial_command() {
             if !ensure_wezterm_ready() {
@@ -2131,7 +2172,6 @@ mod tests {
 
         /// Verifies command execution and text sending to panes.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_run_command_and_send_text() {
             if !ensure_wezterm_ready() {
@@ -2171,7 +2211,6 @@ mod tests {
 
         /// Verifies window and pane focus switching operations.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_focus_window_and_pane() {
             if !ensure_wezterm_ready() {
@@ -2224,7 +2263,6 @@ mod tests {
 
         /// Verifies window listing with optional title filtering.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_list_windows_and_filtering() {
             if !ensure_wezterm_ready() {
@@ -2290,7 +2328,6 @@ mod tests {
 
         /// Verifies listing of panes within a tab.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_list_panes() {
             setup_test_wezterm().expect("Should start test wezterm");
@@ -2340,7 +2377,6 @@ mod tests {
 
         /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_complex_layout_creation() {
             setup_test_wezterm().expect("Should start test wezterm");
@@ -2421,7 +2457,6 @@ mod tests {
 
         /// Verifies graceful error handling for operations on invalid panes.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_error_handling_invalid_pane() {
             if !ensure_wezterm_ready() {
@@ -2452,7 +2487,6 @@ mod tests {
 
         /// Verifies setting tab title after creation.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_set_tab_title() {
             setup_test_wezterm().expect("Should start test wezterm");
@@ -2487,7 +2521,6 @@ mod tests {
 
         /// Verifies pane killing and pane count decreases correctly.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-wezterm
         #[serial_test::file_serial]
         fn test_kill_pane() {
             setup_test_wezterm().expect("Should start test wezterm");

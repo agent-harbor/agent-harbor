@@ -812,7 +812,6 @@ mod tests {
 
     /// Test that all enum variants are handled
     #[tokio::test]
-    #[ignore = "TODO: Fix test and re-enable in CI"]
     async fn test_all_multiplexer_variants_handled() {
         let config = TaskManagerConfig {
             recording_disabled: true,

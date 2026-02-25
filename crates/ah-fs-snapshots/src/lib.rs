@@ -181,6 +181,32 @@ pub fn provider_for_kind(
     Ok(provider)
 }
 
+/// Check whether a path resides under an AgentFS FUSE mount point.
+///
+/// AgentFS FUSE mounts live under `/run/user/<uid>/agentfs*` — these are
+/// user-owned runtime directories, not system directories. The path pattern is:
+///   /run/user/<uid>/agentfs-<worktree-suffix>/...
+/// or the simpler:
+///   /run/user/<uid>/agentfs/...
+fn is_agentfs_runtime_path(path: &Path) -> bool {
+    // Expected form: /run/user/<uid>/agentfs*[/...]
+    let components: Vec<_> = path.components().collect();
+    // Need at least: / run user <uid> agentfs*
+    if components.len() < 5 {
+        return false;
+    }
+    use std::path::Component;
+    matches!(
+        (&components[0], &components[1], &components[2]),
+        (Component::RootDir, Component::Normal(a), Component::Normal(b))
+        if a.to_str() == Some("run") && b.to_str() == Some("user")
+    ) && components[3]
+        .as_os_str()
+        .to_str()
+        .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit()))
+        && components[4].as_os_str().to_str().is_some_and(|s| s.starts_with("agentfs"))
+}
+
 /// Validate a destination path for workspace creation.
 fn validate_destination_path(dest: &Path) -> Result<()> {
     // Check if the destination path can be created as a directory
@@ -202,10 +228,16 @@ fn validate_destination_path(dest: &Path) -> Result<()> {
         }
     }
 
-    // Ensure it's not trying to create in system directories
+    // Ensure it's not trying to create in system directories.
+    // Exception: paths under /run/user/<uid>/agentfs* are AgentFS FUSE mount points,
+    // which are legitimate user-owned workspace directories — not system directories.
     let invalid_paths = ["/dev", "/proc", "/sys", "/run"];
     for invalid in &invalid_paths {
         if dest.starts_with(invalid) {
+            // Allow AgentFS FUSE mount points under /run/user/<uid>/agentfs*
+            if *invalid == "/run" && is_agentfs_runtime_path(dest) {
+                continue;
+            }
             return Err(Error::provider(format!(
                 "Cannot create workspace in system directory: {}",
                 dest.display()
@@ -239,6 +271,34 @@ mod tests {
         assert!(validate_destination_path(Path::new("/proc/version")).is_err());
         assert!(validate_destination_path(Path::new("/sys/class")).is_err());
         assert!(validate_destination_path(Path::new("/run/lock")).is_err());
+
+        // Non-agentfs paths under /run are still rejected
+        assert!(validate_destination_path(Path::new("/run/systemd/private")).is_err());
+
+        // AgentFS exemption is tested via is_agentfs_runtime_path below.
+        // validate_destination_path also validates parent directory existence,
+        // so testing it with agentfs paths requires a running FUSE mount.
+    }
+
+    /// Verifies that is_agentfs_runtime_path correctly identifies AgentFS mount paths.
+    #[test]
+    fn test_is_agentfs_runtime_path() {
+        // Valid AgentFS paths
+        assert!(is_agentfs_runtime_path(Path::new(
+            "/run/user/1018/agentfs-agent-harbor-2-917dc666/workspace"
+        )));
+        assert!(is_agentfs_runtime_path(Path::new(
+            "/run/user/1000/agentfs/branches"
+        )));
+        assert!(is_agentfs_runtime_path(Path::new("/run/user/0/agentfs")));
+
+        // Not AgentFS paths
+        assert!(!is_agentfs_runtime_path(Path::new("/run/lock")));
+        assert!(!is_agentfs_runtime_path(Path::new("/run/user/1000/dbus")));
+        assert!(!is_agentfs_runtime_path(Path::new("/run/systemd")));
+        assert!(!is_agentfs_runtime_path(Path::new("/tmp/agentfs")));
+        // Too short (only /run/user/<uid>, missing agentfs component)
+        assert!(!is_agentfs_runtime_path(Path::new("/run/user/1000")));
     }
 
     /// Verifies that provider selection finds the best provider for git repos.
