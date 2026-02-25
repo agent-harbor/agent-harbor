@@ -173,6 +173,9 @@ pub mod copilot;
 #[cfg(feature = "gemini")]
 pub mod gemini;
 
+#[cfg(feature = "amp")]
+pub mod amp;
+
 // OpenCode agent implementation (always available for ACP wrapper support)
 // The full AgentExecutor implementation is feature-gated, but credential helpers are always available
 pub mod opencode;
@@ -290,6 +293,11 @@ pub fn opencode() -> opencode::OpenCode {
     opencode::OpenCode::new()
 }
 
+#[cfg(feature = "amp")]
+pub fn amp() -> amp::AmpAgent {
+    amp::AmpAgent::new()
+}
+
 /// Get an agent executor by name
 ///
 /// This function returns a boxed trait object for the requested agent.
@@ -325,6 +333,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         #[cfg(feature = "opencode")]
         "opencode" => Some(Box::new(opencode::OpenCode::new())),
+
+        #[cfg(feature = "amp")]
+        "amp" => Some(Box::new(amp::AmpAgent::new())),
 
         _ => None,
     }
@@ -517,5 +528,22 @@ mod tests {
         let agent = agent_by_name("opencode");
         assert!(agent.is_some());
         assert_eq!(agent.unwrap().name(), "opencode");
+    }
+
+    /// Verifies amp() returns agent with correct name.
+    #[cfg(feature = "amp")]
+    #[test]
+    fn test_amp_constructor() {
+        let agent = amp();
+        assert_eq!(agent.name(), "amp");
+    }
+
+    /// Verifies agent_by_name("amp") returns Amp agent.
+    #[cfg(feature = "amp")]
+    #[test]
+    fn test_agent_by_name_amp() {
+        let agent = agent_by_name("amp");
+        assert!(agent.is_some());
+        assert_eq!(agent.unwrap().name(), "amp");
     }
 }

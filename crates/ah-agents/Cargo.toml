@@ -19,6 +19,7 @@ default = [
   "gemini",
   "acp",
   "opencode",
+  "amp",
 ]
 # Feature gates for each agent backend
 claude = []
