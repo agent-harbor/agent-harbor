@@ -16,15 +16,14 @@
 //!
 //! # Running Tests
 //!
-//! These tests are marked with `#[ignore]` because they require a running AgentFS daemon.
-//! They also use `#[serial_test::file_serial(agentfs)]` to prevent concurrent daemon access.
+//! These tests require the AgentFS daemon binaries to be built. On Linux, missing
+//! binaries cause a hard test failure. On macOS, the tests skip gracefully.
+//! They use `#[serial_test::file_serial(agentfs)]` to prevent concurrent daemon access.
 //!
-//! To run manually:
+//! To run:
 //!
 //! ```bash
-//! export AGENTFS_SOCKET_PATH=/tmp/agentfs-test.sock
-//! export AGENTFS_REPO_ROOT=/tmp/test-repo
-//! cargo test -p agentfs-concurrency-stress-tests -- --ignored --nocapture prop_
+//! cargo test -p agentfs-concurrency-stress-tests -- --nocapture prop_
 //! ```
 //!
 //! # Configuration
@@ -49,12 +48,21 @@ use proptest::prelude::*;
 use std::time::Duration;
 
 #[cfg(test)]
-/// Check if the daemon binaries are available for testing.
+/// Assert that daemon binaries are available for testing.
 ///
-/// Returns `true` if the required daemon binaries (agentfs-daemon or agentfs-fuse-host)
-/// are built and available.
-fn daemon_binaries_available() -> bool {
-    crate::check_daemon_binaries_available().is_none()
+/// On Linux, the daemon binaries (agentfs-fuse-host) are required — missing
+/// binaries are a hard test failure. On other platforms, the test returns
+/// early (graceful skip) since daemon availability is environment-dependent.
+fn require_daemon_binaries_or_skip() {
+    if let Some(reason) = crate::check_daemon_binaries_available() {
+        #[cfg(target_os = "linux")]
+        panic!("Required daemon binaries not available: {reason}");
+        #[cfg(not(target_os = "linux"))]
+        {
+            eprintln!("Skipping test: {reason}");
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -90,18 +98,16 @@ proptest! {
     /// - All checksums match expected values
     /// - Files have expected sizes and permissions
     ///
-    /// The test is marked `#[ignore]` and requires daemon binaries to be built.
+    /// The test requires the AgentFS daemon to be running; times out without it.
     #[test]
-    #[ignore]
+    #[ignore = "Requires running AgentFS daemon — times out in regular test suite"]
     #[serial_test::file_serial(agentfs)]
     fn prop_no_data_corruption(
         _ops in arb_operation_sequence(10..100),
         config in arb_quick_stress_test_config(),
     ) {
-        // Skip if daemon binaries not available
-        if !daemon_binaries_available() {
-            return Ok(());
-        }
+        // Hard-fail on Linux if daemon binaries are missing; skip on other platforms.
+        require_daemon_binaries_or_skip();
 
         // Create and run stress test harness with managed daemon
         let mut harness = StressTestHarness::with_managed_daemon(config, crate::DaemonMode::Auto)
@@ -129,18 +135,16 @@ proptest! {
     /// - Writes to branch A don't affect reads in branch B
     /// - Branches make independent progress
     ///
-    /// The test is marked `#[ignore]` and requires daemon binaries to be built.
+    /// The test requires the AgentFS daemon to be running; times out without it.
     #[test]
-    #[ignore]
+    #[ignore = "Requires running AgentFS daemon — times out in regular test suite"]
     #[serial_test::file_serial(agentfs)]
     fn prop_branch_isolation(
         _ops in arb_operation_sequence(10..100),
         config in arb_quick_stress_test_config(),
     ) {
-        // Skip if daemon binaries not available
-        if !daemon_binaries_available() {
-            return Ok(());
-        }
+        // Hard-fail on Linux if daemon binaries are missing; skip on other platforms.
+        require_daemon_binaries_or_skip();
 
         // Ensure we have multiple branches for isolation testing
         let mut config = config;
@@ -174,18 +178,16 @@ proptest! {
     /// The timeout is enforced by proptest's built-in timeout mechanism.
     /// If the test hangs, it indicates a potential deadlock.
     ///
-    /// The test is marked `#[ignore]` and requires daemon binaries to be built.
+    /// The test requires the AgentFS daemon to be running; times out without it.
     #[test]
-    #[ignore]
+    #[ignore = "Requires running AgentFS daemon — times out in regular test suite"]
     #[serial_test::file_serial(agentfs)]
     fn prop_no_deadlocks(
         _ops in arb_operation_sequence(10..100),
         config in arb_quick_stress_test_config(),
     ) {
-        // Skip if daemon binaries not available
-        if !daemon_binaries_available() {
-            return Ok(());
-        }
+        // Hard-fail on Linux if daemon binaries are missing; skip on other platforms.
+        require_daemon_binaries_or_skip();
 
         // Set a timeout for the harness run to detect deadlocks
         let start = std::time::Instant::now();
@@ -222,15 +224,13 @@ proptest! {
 /// - Test failures can be reliably reproduced
 /// - Shrinking will work correctly during debugging
 #[test]
-#[ignore]
+#[ignore = "Requires running AgentFS daemon — times out in regular test suite"]
 #[serial_test::file_serial(agentfs)]
 fn prop_deterministic_replay() {
     use rand::{Rng, SeedableRng};
 
-    // Skip if daemon binaries not available
-    if !daemon_binaries_available() {
-        return;
-    }
+    // Hard-fail on Linux if daemon binaries are missing; skip on other platforms.
+    require_daemon_binaries_or_skip();
 
     // Create a deterministic RNG with a fixed seed
     let seed = 42u64;
@@ -286,8 +286,8 @@ mod tests {
     /// Verifies that daemon availability check does not panic.
     #[test]
     fn test_daemon_available_check() {
-        // This test just verifies the helper functions don't panic
-        let _available = daemon_binaries_available();
+        // This test just verifies the helper function doesn't panic
+        let _reason = crate::check_daemon_binaries_available();
     }
 
     /// Verifies that quick_proptest_config returns expected test parameters.

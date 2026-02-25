@@ -434,7 +434,6 @@ fn test_sandbox_environment_variables() {
 /// sandbox isolation - without tmpfs mounting over /tmp, files would leak.
 #[test]
 #[serial_test::file_serial]
-#[ignore = "This test passes locally on macOS and Linux, but fails in CI due to unknown reasons"]
 fn test_sandbox_tmp_isolation() {
     use std::path::Path;
 

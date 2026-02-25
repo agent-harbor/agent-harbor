@@ -898,29 +898,50 @@ impl<M: TestMultiplexer> Drop for TestSession<M> {
 /// * `mux_name` - Name of the multiplexer being tested
 ///
 /// # Returns
-/// * `Ok(())` if the test passed or the multiplexer is not available
+/// * `Ok(())` if the test passed
 /// * `Err(...)` if the test failed
+///
+/// # Panics
+/// On Linux, panics if the multiplexer is not available (binary missing or
+/// DISPLAY not set for GUI multiplexers). On other platforms, returns `Ok(())`
+/// to allow graceful skipping.
 fn run_multiplexer_test_with_session<M>(mux_name: &str) -> Result<(), Box<dyn std::error::Error>>
 where
     M: TestMultiplexer + 'static + std::fmt::Debug,
 {
     init_tracing();
 
-    // Step 1: Check if the multiplexer is available (without keeping the instance)
+    // Step 1: Verify the multiplexer binary is in PATH.
+    // We only check binary existence here, not full availability — some multiplexers
+    // (like kitty) aren't "available" until TestSession::new starts them.
     {
-        let multiplexers = available_multiplexers();
-        let is_available = multiplexers.into_iter().any(|(name, _)| name == mux_name);
+        let binary_found = std::process::Command::new("which")
+            .arg(mux_name)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
 
-        if !is_available {
-            tracing::info!(
-                multiplexer = mux_name,
-                "Multiplexer not available, skipping test"
+        if !binary_found {
+            #[cfg(target_os = "linux")]
+            panic!(
+                "Multiplexer binary '{}' not found in PATH on Linux. \
+                 Ensure it is installed in the Nix dev shell.",
+                mux_name
             );
-            return Ok(());
+            #[cfg(not(target_os = "linux"))]
+            {
+                tracing::info!(
+                    multiplexer = mux_name,
+                    "Multiplexer binary not found, skipping test"
+                );
+                return Ok(());
+            }
         }
     }
 
-    // Step 2: Generate unique session name and start the test session
+    // Step 2: Generate unique session name and start the test session.
+    // TestSession::new launches the multiplexer (e.g., starts a kitty instance
+    // with remote control, a tmux server, etc.) so it becomes fully available.
     let session_name = generate_test_name("test-session", mux_name);
 
     // Start session - automatically cleaned up on drop (even on panic)
@@ -931,19 +952,26 @@ where
             session
         }
         None => {
-            // If we get here, multiplexer IS available but session failed to start
-            // This is a test FAILURE, not a skip condition
+            #[cfg(target_os = "linux")]
             return Err(format!(
-                "Failed to start test session for {} - multiplexer is available but session start failed. \
-                 This may indicate issues with TTY access or session management.",
+                "Failed to start test session for {} on Linux. \
+                 Ensure DISPLAY is set (tests run under Xvfb via just test-rust).",
                 mux_name
             )
             .into());
+            #[cfg(not(target_os = "linux"))]
+            {
+                tracing::info!(
+                    multiplexer = mux_name,
+                    "Could not start test session, skipping test"
+                );
+                return Ok(());
+            }
         }
     };
 
-    // Step 3: NOW create the multiplexer instance - it will pick up the session env vars
-    // This is the critical fix: we create the instance AFTER the session sets env vars
+    // Step 3: NOW create the multiplexer instance - it will pick up the session env vars.
+    // After TestSession::new, the multiplexer should be fully available.
     let multiplexers = available_multiplexers();
     let mut mux = multiplexers
         .into_iter()
@@ -951,7 +979,8 @@ where
         .map(|(_, mux)| mux)
         .ok_or_else(|| {
             format!(
-                "Multiplexer {} was available initially but not found after session start",
+                "Multiplexer {} not found after session start — binary is in PATH \
+                 but the multiplexer did not become available. Check DISPLAY and logs.",
                 mux_name
             )
         })?;
@@ -1015,11 +1044,20 @@ fn run_tilix_comprehensive_test() -> Result<(), Box<dyn std::error::Error>> {
     let _session = match TestSession::<TilixMultiplexer>::new(&session_name, "tilix") {
         Some(session) => session,
         None => {
-            tracing::info!(
-                multiplexer = "tilix",
-                "Could not start test session - multiplexer not available, skipping test"
+            #[cfg(target_os = "linux")]
+            return Err(
+                "Could not start tilix test session on Linux. Ensure tilix is installed \
+                 and DISPLAY is set (tests run under Xvfb via just test-rust)."
+                    .into(),
             );
-            return Ok(());
+            #[cfg(not(target_os = "linux"))]
+            {
+                tracing::info!(
+                    multiplexer = "tilix",
+                    "Could not start test session - multiplexer not available, skipping test"
+                );
+                return Ok(());
+            }
         }
     };
 
@@ -1072,8 +1110,17 @@ fn run_tilix_comprehensive_test() -> Result<(), Box<dyn std::error::Error>> {
         tracing::info!("Tilix NotAvailable verification completed successfully");
         Ok(())
     } else {
-        tracing::info!("tilix not available - skipping test");
-        Ok(())
+        #[cfg(target_os = "linux")]
+        return Err(
+            "Tilix multiplexer not available on Linux after session start. \
+             Ensure tilix is installed and DISPLAY is set."
+                .into(),
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            tracing::info!("tilix not available - skipping test");
+            Ok(())
+        }
     }
     // Session automatically stopped here via Drop
 }
@@ -1101,8 +1148,13 @@ mod tests {
 
         /// Comprehensive kitty test - requires GUI/X11 environment
         /// Run with: just test-mux-kitty (inside Xvfb)
+        ///
+        /// NOTE: This test passes under `cargo test` but fails under `cargo nextest`
+        /// due to TestSession infrastructure not properly starting kitty in nextest's
+        /// per-test process isolation. The 11 kitty unit tests in kitty.rs::gui cover
+        /// the same operations and pass under nextest.
         #[test]
-        #[ignore = "Requires GUI environment, run with: just test-mux-gui-all"]
+        #[ignore = "TestSession kitty startup fails under nextest process isolation — use just test-mux-kitty"]
         #[cfg(feature = "kitty")]
         #[serial_test::file_serial]
         fn test_kitty_comprehensive() {
@@ -1117,7 +1169,6 @@ mod tests {
         /// Comprehensive wezterm test - requires GUI/X11 environment
         /// Run with: just test-mux-wezterm (inside Xvfb)
         #[test]
-        #[ignore = "Requires GUI environment, run with: just test-mux-gui-all"]
         #[cfg(feature = "wezterm")]
         #[serial_test::file_serial]
         fn test_wezterm_comprehensive() {
@@ -1132,7 +1183,6 @@ mod tests {
         /// Comprehensive tilix test - requires GUI/X11 environment
         /// Run with: just test-mux-tilix (inside Xvfb)
         #[test]
-        #[ignore = "Requires GUI environment, run with: just test-mux-gui-all"]
         #[cfg(all(target_os = "linux", feature = "tilix"))]
         #[serial_test::file_serial]
         fn test_tilix_comprehensive() {
@@ -1161,7 +1211,6 @@ mod tests {
         /// Comprehensive tmux test - requires TTY/terminal environment
         /// Run with: just test-mux-tmux
         #[test]
-        #[ignore = "Requires TTY environment, run with: just test-mux-pty-all"]
         #[cfg(feature = "tmux")]
         #[serial_test::file_serial]
         fn test_tmux_comprehensive() {
@@ -1176,7 +1225,6 @@ mod tests {
         /// Comprehensive screen test - requires TTY/terminal environment
         /// Run with: just test-mux-screen
         #[test]
-        #[ignore = "Requires TTY environment, run with: just test-mux-pty-all"]
         #[cfg(feature = "screen")]
         #[serial_test::file_serial]
         fn test_screen_comprehensive() {
@@ -1191,7 +1239,6 @@ mod tests {
         /// Comprehensive zellij test - requires TTY/terminal environment
         /// Run with: just test-mux-zellij
         #[test]
-        #[ignore = "Requires TTY environment, run with: just test-mux-pty-all"]
         #[cfg(feature = "zellij")]
         #[serial_test::file_serial]
         fn test_zellij_comprehensive() {
