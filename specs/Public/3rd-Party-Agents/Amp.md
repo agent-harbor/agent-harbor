@@ -4,11 +4,20 @@
 
 Amp is Sourcegraph's autonomous AI coding agent, launched in July 2025 as the official successor to Cody. It provides agentic capabilities for complex coding tasks.
 
-- **Website**: <https://ampcode.com/> and <https://sourcegraph.com/amp>
-- **Documentation**: To be determined from CLI help output
-- **GitHub**: Not yet publicly available (as of documentation)
+- **Website**:
+  - <https://ampcode.com/>
+  - <https://sourcegraph.com/amp>
+- **Documentation**:
+  - <https://ampcode.com/manual>
+  - <https://ampcode.com/manual/appendix>
+  - <https://ampcode.com/security>
+- **GitHub**: (Core CLI source is not publicly available as a clean OSS repo, but several official/community repos exist.)
+  - Official examples/guides: <https://github.com/sourcegraph/amp-examples-and-guides>
+  - Official contrib tools/commands: <https://github.com/sourcegraph/amp-contrib>
+- **Version tested**: Not executed locally in this research environment.
+  Reverse-engineering references (community extraction): Amp CLI v0.0.1770366910-g1852ef (dated 2026-02-06)
 - **nix-ai-tools**: Available as `amp` package (version 0.0.1760534862-gbac8c1)
-- **Short description**: Autonomous coding agent built for teams with no token constraints, successor to Cody
+- **Short description**: Autonomous coding agent built for teams with no token constraints, successor to Cody. It runs as a terminal TUI and editor extensions, organises conversations into “threads” (server-stored, shareable) and can use built-in tools, toolboxes, and MCP servers. Amp supports a non-interactive “execute” mode and a streaming JSON interface designed for programmatic integrations.
 
 ## Important Context
 
@@ -30,95 +39,370 @@ Amp provides multiple access methods:
 
 3. **Browser-based**: Can run directly in browser
 
-**Command-line options**: To be documented from `amp --help` output.
+**Direct prompt on the CLI**
 
-**Interactive vs non-interactive**: Capabilities to be determined through testing.
+- Interactive TUI (no prompt): `amp` starts the interactive terminal UI.
+- Execute (single-shot) mode with prompt: `amp -x "…"` (aka `--execute`) sends one message, waits for the agent to end its turn, prints the final message, then exits.
+- Piping as the first message: `echo "…" | amp` starts interactive mode, using stdin as the first message.
+- Execute mode can also take stdin: `echo "…" | amp -x` (no argument to `-x`).
 
-**Machine-readable output**: Unknown; requires investigation.
+**Interactive vs non-interactive controls**
 
-**Session resumption**: Thread-based interaction model suggests session persistence; details to be documented.
+- Interactive mode is the default (`amp` with no args).
+- Non-interactive mode is explicitly `-x/--execute`.
+- For programmatic "multi-turn over stdin" (still non-interactive from a UI perspective), use `--stream-json-input`.
 
-**Model specification**: To be determined from help output and configuration.
+**Human-readable vs machine-readable output**
+
+- Human-readable output:
+  - Interactive TUI: default `amp`.
+  - Execute mode prints the final assistant message as plain text.
+- Machine-readable output:
+  - `--stream-json` emits "one JSON object per line" on stdout (system/user/assistant/result events). It requires `--execute`.
+  - `--stream-json-input` changes stdin semantics so you can feed structured user messages (and keep the process alive until stdin closes and the assistant finishes).
+  - `--stream-json-thinking` includes thinking blocks but extends schema and is "not Claude Code compatible".
+
+**Options related to resuming previous sessions**
+
+- Amp's unit of "session" is a thread (thread id like `T-...`). The streaming JSON interface exposes `session_id` in events and in the final `result` object.
+- You can continue an existing thread via `amp threads continue …`, including in combination with `--execute` and `--stream-json`.
+- Amp threads are also stored server-side and accessible via the web UI; thread data explicitly includes user messages, model outputs, tool results, and attachments.
+
+**Options specifying which model will be used**
+
+- Officially documented model selection is via "agent modes" (smart/rush/deep) rather than a direct "pick exact model" flag. The manual describes the modes and says you can switch modes in the CLI via the command palette (`Ctrl+O`) or shortcut (`Ctrl+S`).
+- The official manual does not document a stable "CLI flag to set mode at startup" (check `amp --help` in your environment).
+- Unofficial / reverse-engineered note: a community extraction of the CLI bundle claims a `--mode` CLI option exists and maps to `experimental.agentMode` (values including smart/large/deep/rush/free). Treat this as unstable until verified against your installed `amp --help`.
+
+**Concrete examples**
+
+```bash
+# 1) Interactive TUI
+amp
+```
+
+```bash
+# 2) Single-shot non-interactive execution (plain text)
+amp -x "List markdown files in the current directory. Output filenames only."
+```
+
+```bash
+# 3) Programmatic integration with streaming JSON (single-turn)
+amp --execute "what is 3 + 5?" --stream-json
+```
+
+```bash
+# 4) Programmatic multi-turn conversation over stdin (stream-json + structured input)
+# NOTE: Amp exits only after BOTH: (a) assistant is done and (b) stdin is closed.
+# (So keep stdin open while you still want to send message objects.)
+cat <<'JSONL' | amp -x --stream-json --stream-json-input
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"what's 2+2?"}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"and now add 7 to that"}]}}
+JSONL
+```
 
 ### Support for custom hooks
 
-**Status: UNKNOWN**
+**Status: YES** (preview feature documented in the Owner's Manual)
 
-Amp does not document per-step hooks in available materials. Investigation needed to determine hook support for Agent Time Travel integration.
+Amp supports hooks configured in an `amp.hooks` array in editor settings (example: `.vscode/settings.json`). Hook events are currently tool-scoped:
+
+- `tool:pre-execute` (before a tool runs)
+- `tool:post-execute` (after a tool runs)
+
+**What can hooks do? (important limitation for Agent Time Travel)**
+
+The documented hook "action" types are _not_ general "run an arbitrary command" callbacks:
+
+- `send-user-message`: injects a user message; in `tool:pre-execute` it is described as interrupting the agent and cancelling the tool call before it starts.
+- `redact-tool-input`: post-execute redaction of stored tool input (useful for side-effect-only tools or sensitive inputs).
+
+**Implication for Agent Time Travel**
+
+If "time travel" requires _executing a deterministic snapshot command after every tool call_, Amp's documented hook actions do not directly provide "run external command after each step". You can approximate step boundaries in two ways:
+
+- Use `--stream-json` and treat each emitted tool / assistant / result event as a step boundary in your own supervisor process. (Amp explicitly positions streaming JSON for "programmatic integration and real-time conversation monitoring".)
+- Use the permissions system "delegate" mechanism to call an external program before tool execution (not after). This is the closest _officially documented_ "run a program on every tool use", and it is explicitly described as being invoked every time Amp wants to run a tool (example shows delegating Bash decisions to `amp-permission-helper`).
+
+**A practical pattern for supervised time travel**
+
+If you need **after-each-step snapshots**, the most robust integration approach is to make _your TUI app_ the supervisor:
+
+- Launch Amp in `--execute --stream-json --stream-json-input`.
+- Maintain your own event loop:
+  - Send user message JSON objects on stdin.
+  - Parse stdout JSONL events.
+  - On each tool completion (or each assistant message boundary), run your snapshot routine (git commit, filesystem copy, overlayfs snapshot, etc.) in _your_ process.
+- Treat Amp's own hooks as optional guardrails (e.g., blocking dangerous edits or redacting tool inputs), rather than as the primary time-travel mechanism.
 
 ### How to skip the initial onboarding screens on first launch of the agent?
 
-**Status: TO BE DETERMINED**
+**Status: DOCUMENTED**
 
-Amp likely requires:
+Amp's docs explicitly support non-interactive environments by providing the access token via environment variable:
 
-- Sourcegraph account or authentication
-- API keys or tokens
-- Configuration for first launch
+- Set `AMP_API_KEY` to your Amp access token for "non-interactive environments (e.g. scripts, CI/CD pipelines)".
 
-Methods to investigate:
-
-- Environment variables
-- Configuration files
-- Command-line authentication flags
+In addition, Amp documents that the CLI stores credentials on disk (see "Credentials" section below). Pre-populating the secrets file is a reasonable way to avoid an interactive login prompt in automated tests, but the secrets file format is not fully specified in the official manual; a third-party integration guide shows an example mapping format (keyed by URL).
 
 ### Checkpointing (point-in-time restore of chat + filesystem)
 
-**Status: UNKNOWN**
+**Status: NO official checkpointing; message-level restore semantics available**
 
-- **Official checkpointing**: Not documented
-- **Thread-based interactions**: May provide session history
-- Investigation required
+**Does Amp have official checkpointing?**
+
+Amp does not present an "explicit checkpoint ID" system in the CLI docs (no "checkpoint create/list/restore" commands are documented in the manual sections reviewed).
+
+**What Amp does have (closest equivalent): message-level restore semantics**
+
+Amp documents an **Edit & Undo** behaviour: editing a prior message "automatically reverts any changes the agent made after that message". In the CLI, you navigate to prior messages with `Tab` to edit.
+
+**Scope and granularity**
+
+- Scope is "changes the agent made", not a guaranteed full filesystem snapshot. That wording strongly implies it only reverts edits Amp performed (and is not necessarily aware of out-of-band changes you or other processes made).
+- Granularity is effectively "per message" (the restore point is an earlier message in the thread).
+
+**Restore semantics**
+
+- User action: edit an earlier message; Amp reverts later agent changes as part of that edit workflow.
+- There is also mention of reverting individual file changes via an `N files changed` indicator in the UI.
+
+**Operational notes**
+
+Because this is not documented as a full snapshot system, you should not assume it can restore:
+
+- files created/edited outside Amp tools,
+- non-file resources (DB state, external services),
+- or exact repo state unless your app enforces it (e.g., by running Amp in a controlled worktree or container).
 
 ### Session continuation (conversation resume)
 
-Amp uses thread-based interactions:
+Amp's "session" is a **thread**:
 
-- **Threads**: Shared by default for team collaboration
-- **Context preservation**: Threads maintain conversation and workflow context
-- **Resume capabilities**: Exact mechanism to be determined
+- Threads are stored and synced via Amp Server; server-side thread data includes conversation, tool results, and attachments.
+- The streaming JSON interface includes a `session_id` (example shows `T-...`) and the final `result` object also includes the same `session_id`.
 
-The thread model suggests strong session persistence capabilities.
+**How to resume the latest/specific session**
+
+- Resume/continue by thread ID with `amp threads continue …`. The manual explicitly shows combining this with `--execute --stream-json`.
+
+**What is persisted**
+
+- Officially, the server persists the thread contents.
+- Locally, Amp also maintains local thread history (as part of "Amp Client" responsibilities), but the precise CLI cache rules are not fully specified in the official manual.
 
 ### Where are chat sessions stored?
 
-**Status: UNKNOWN**
+You need to think about **two storage planes**:
 
-Likely locations:
+**Server-side (authoritative)**
 
-- **Linux/macOS**: `~/.amp/` or `~/.config/amp/`
-- **Windows**: `%APPDATA%\amp\` or `%LOCALAPPDATA%\amp\`
+- Amp Server stores conversations ("threads") in its PostgreSQL database (used for thread syncing, storage, sharing, auditing).
 
-Investigation required.
+**Client-side (local cache / files)**
+
+- Official doc (security reference) explicitly states:
+  - VS Code extension caches thread history in VS Code `globalStorage`.
+  - Amp CLI stores credentials in a secrets file path (see "Credentials").
+- Reverse-engineered (community) evidence indicates Amp CLI stores thread JSON files locally under the XDG data directory:
+  - Default: `$XDG_DATA_HOME/amp/threads/T-*.json`
+  - Fallback: `~/.local/share/amp/threads/T-*.json`
+
+For Windows, the same reverse-engineering code explicitly handles Windows `file:///C:/…` URIs, but it does not hardcode the Windows threads directory path. The official security reference _does_ provide Windows-style credential path conventions (`%USERPROFILE%\.local\share\amp\secrets.json`), which strongly suggests a parallel `%USERPROFILE%\.local\share\amp\threads\` layout—however, treat that specific directory inference as "likely" rather than guaranteed unless you verify on a Windows machine.
 
 ### What is the format of the persistent chat sessions?
 
-**Status: UNKNOWN**
+**Server-side export formats**
 
-Thread format to be determined through testing.
+- Amp exposes thread content in multiple ways (e.g., threads can be retrieved as Markdown via endpoints according to a community extraction; also the web UI shows threads). Treat server-side export format as implementation-dependent.
+
+**Local CLI thread cache (reverse-engineered)**
+
+A community parser (built to ingest Amp logs) documents an "observed" JSON format for `T-*.json` thread files. Key fields include:
+
+- top-level: `v`, `id` (`T-...`), `created`, optional `title`, `env.initial.trees[0].uri`, `messages` array
+- each message: `role` (`user`/`assistant`), `messageId`, `content` blocks (text/tool_use/etc)
+
+Minimal illustrative snippet (structure only; fields may vary by version):
+
+```json
+{
+  "v": 123,
+  "id": "T-12345678-1234-1234-1234-1234567890ab",
+  "created": 1766934709176,
+  "title": "optional",
+  "env": { "initial": { "trees": [{ "uri": "file:///path/to/project" }] } },
+  "messages": [
+    {
+      "role": "user",
+      "messageId": 0,
+      "content": [{ "type": "text", "text": "Hello" }]
+    },
+    {
+      "role": "assistant",
+      "messageId": 1,
+      "content": [{ "type": "text", "text": "Hi!" }]
+    }
+  ]
+}
+```
+
+**Would it be easy to trim a session to a point in time?**
+
+If your CLI thread cache is indeed one JSON file per thread with a `messages` array, "surgical trimming" is conceptually straightforward: remove entries after index _N_. However, you should expect:
+
+- versioning changes (`v` field, additional metadata),
+- potential cross-references (message IDs, tool results),
+- and possible server reconciliation issues if the CLI syncs local changes back to the server.
+
+So trimming is feasible for _local replay experiments_, but risky as a production technique unless you validate against the specific Amp version you ship.
+
+### Reverse‑engineering policy for session formats
+
+Because the on-disk thread/session format is not fully documented in the official manual, the safest approach is to treat formats as **versioned, best-effort, and subject to change**, and to keep per-version fixtures in your repo.
+
+A concrete, low-risk reverse-engineering workflow aligned with how Amp appears to store thread logs:
+
+- Create a minimal thread locally (two user turns, no external tools) using `amp --execute --stream-json` so you can capture the `session_id` deterministically from stdout.
+- Locate the corresponding local file by searching for the thread ID under the inferred default directory:
+  - `$XDG_DATA_HOME/amp/threads/` or `~/.local/share/amp/threads/` on Linux.
+- Back up the original `T-*.json`, then:
+  - inspect whether it matches the reverse-engineered "messages array" layout,
+  - try trimming the messages array,
+  - relaunch Amp and confirm whether the CLI can still load/continue the thread.
+- Keep these as per-version integration tests, because Amp's own docs emphasise rapid iteration and "no backcompat, no legacy features" in product philosophy (meaning formats may evolve).
 
 ### How to run the agent with a set of MCP servers?
 
-**Status: UNKNOWN**
+**Status: DOCUMENTED**
 
-MCP support not documented in available materials. As a modern AI agent, MCP support is likely but needs confirmation.
+Amp supports MCP (Model Context Protocol) servers in three main ways: **CLI add**, **settings files**, and **runtime CLI override**.
+
+**CLI: add MCP servers**
+
+- Local stdio-style server:
+  ```bash
+  amp mcp add context7 -- npx -y @upstash/context7-mcp
+  ```
+- Remote URL-based server:
+  ```bash
+  amp mcp add linear https://mcp.linear.app/sse
+  ```
+
+Amp states MCP server definitions use `command/args/env` for local servers and `url/headers` for remote servers.
+
+**Config file: global and workspace**
+
+- Global settings file location by OS:
+  - macOS/Linux: `~/.config/amp/settings.json`
+  - Windows: `%USERPROFILE%\.config\amp\settings.json`
+- Workspace settings: `.amp/settings.json` in your project directory (merged with global settings when you run `amp` in that workspace).
+
+**Configuration schema example** (officially shown in the manual, including `${VAR_NAME}` interpolation):
+
+```json
+{
+  "amp.mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest", "--headless"]
+    },
+    "linear": {
+      "url": "https://mcp.linear.app/sse"
+    },
+    "sourcegraph": {
+      "url": "${SRC_ENDPOINT}/.api/mcp/v1",
+      "headers": { "Authorization": "token ${SRC_ACCESS_TOKEN}" }
+    }
+  }
+}
+```
+
+**Runtime: pass MCP servers without persisting config**
+
+Amp documents a `--mcp-config` flag that can be used with `-x` to specify an MCP server "without modifying your configuration file", e.g.:
+
+```bash
+amp --mcp-config '{"everything":{"command":"npx","args":["-y","@modelcontextprotocol/server-everything"]}}' \
+  -x "What tools are available to you?"
+```
+
+**Project-scoped vs global, and trust**
+
+- Loading order (highest precedence first):
+  1. CLI flags (`--mcp-config`)
+  2. User/workspace config (`amp.mcpServers`)
+  3. Skills (loaded only if not already configured above)
+- Workspace MCP trust: MCP servers in `.amp/settings.json` require explicit approval; Amp documents `amp mcp approve <server-name>` and mentions `amp mcp doctor` reporting "awaiting approval".
+  This matters for TUI automation: if you rely on workspace-scoped MCP config, your integration must either drive that approval flow or prefer `--mcp-config`/global settings (which "do not require approval").
 
 ### Credentials
 
-Amp authentication:
+**Where are agent login credentials stored?**
 
-**Requirements:**
+Amp's security reference explicitly states the Amp CLI stores credentials in:
 
-- Sourcegraph account (likely)
-- Team configuration for shared threads
-- API keys or tokens
+- Linux and macOS: `~/.local/share/amp/secrets.json`
+- Windows: `%USERPROFILE%\.local\share\amp\secrets.json`
 
-**Storage locations (to be confirmed):**
+This is an important integration detail: your TUI app can detect whether the user is "logged in" (or at least has stored credentials) by checking for this file, but you must handle it securely.
 
-- Configuration directory: `~/.amp/` or similar
-- Credentials stored via Sourcegraph authentication
+**Secrets file format (reverse-engineered / third-party evidence)**
 
-**Investigation needed** for exact paths and configuration format.
+A third-party Amp/CLIProxy integration guide shows an example `secrets.json` mapping keyed by the Amp URL:
+
+```json
+{
+  "apiKey@http://localhost:8317": "your-client-secret-key"
+}
+```
+
+This suggests the secrets file may store per-endpoint API keys (especially when `amp.url` is pointed at a proxy). Treat this as "likely format" but validate against your installed Amp version before relying on it.
+
+**OAuth tokens for MCP**
+
+For remote MCP servers using OAuth, the manual states OAuth tokens are stored in `~/.amp/oauth/` and refreshed automatically.
+
+### Settings and config paths
+
+- CLI configuration file (global) by OS:
+  - macOS: `~/.config/amp/settings.json`
+  - Linux: `~/.config/amp/settings.json`
+  - Windows: `%USERPROFILE%\.config\amp\settings.json`
+- Workspace settings file: `.amp/settings.json` inside the project directory.
+- Enterprise managed settings (admin-enforced overrides) by OS:
+  - macOS: `/Library/Application Support/ampcode/managed-settings.json`
+  - Linux: `/etc/ampcode/managed-settings.json`
+  - Windows: `C:\ProgramData\ampcode\managed-settings.json`
+
+### Agent Harbor Output Options Mapping
+
+Amp's "official integration surface" for a TUI supervisor is:
+
+- `amp` for interactive TUI
+- `amp --execute/-x` for single-shot, plain text output
+- `amp --execute --stream-json` for machine-readable JSONL events
+- `--stream-json-input` for programmatic multi-turn via stdin
+- `amp threads continue ...` to resume a previous thread, often paired with `--stream-json` for structured logging
+
+**Mapping Table**
+
+| AH Options                    | Agent Native Option                                                                                                       | Notes                                                                                                                               |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `--output-format=text`        | (default) `amp`                                                                                                           | Full interactive terminal UI.                                                                                                       |
+| `--output-format=basic-text`  | `amp -x/--execute "<prompt>"`                                                                                             | Single-shot execution: prints last assistant message and exits.                                                                     |
+| `--output-format=json`        | **No documented "single JSON at end" flag**; use `--stream-json` and capture only the final `{"type":"result",...}` event | Amp's documented structured output is JSONL streaming; your wrapper can convert the final `result` event into a single JSON object. |
+| `--output-format=stream-json` | `amp --execute --stream-json`                                                                                             | Native JSONL events; one JSON object per line on stdout. Requires `--execute`.                                                      |
+| `--non-interactive`           | `--execute/-x`                                                                                                            | Non-interactive by design (single-shot). For multi-turn automation, add `--stream-json-input` and keep stdin open.                  |
+
+**Supported Combinations**
+
+| Output Format | Output Flavor | Non-Interactive | Supported | Fallback                                                                                                                               |
+| ------------- | ------------- | --------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| text          | native        | no              | ✓         | –                                                                                                                                      |
+| basic-text    | native        | no              | ~         | If "basic-text" means "no TUI", use `--execute`. If a caller insists on multi-turn, switch to `stream-json-input` and render yourself. |
+| json          | native        | yes             | ~         | Emulate: run `--stream-json` and emit only the final `result` event as one JSON object.                                                |
+| stream-json   | native        | yes             | ✓         | –                                                                                                                                      |
 
 ### Known issues and quirks
 
@@ -130,6 +414,15 @@ Amp authentication:
 - **Multi-platform**: CLI, VS Code extension, and browser access
 - **July 2025 launch**: Relatively new platform, may have evolving features
 - **Available in nix-ai-tools**: Included in numtide/nix-ai-tools flake
+
+**Additional quirks relevant to Agent Harbor integration**
+
+- **Billing behaviour in execute mode**: Amp explicitly notes that execute mode (`amp -x`) consumes paid credits only (not ad-supported free-tier credits), because ads cannot be shown in non-interactive contexts. This matters for automated tests and CI usage.
+- **`--stream-json` requires `--execute`**; it "cannot be used standalone". Also, `--stream-json-input` requires `--stream-json`, and `--stream-json-thinking` implies `--stream-json`.
+- **Multi-turn process lifecycle**: with `--stream-json-input`, Amp will only exit once both the assistant is done and stdin is closed—this is critical for preventing hung processes in your supervisor.
+- **Workspace MCP trust prompts**: MCP servers in `.amp/settings.json` require explicit approval (`amp mcp approve …`). If you're driving Amp from your own TUI without a human present, prefer `--mcp-config` or global settings, or implement an approval bootstrap step.
+- **Credential storage is file-based for the CLI**: the secrets file path is explicitly documented; you should treat it as sensitive material in any diagnostics bundle your app collects.
+- **Threads exist both locally and on the server**: Amp Server stores threads in a database for sharing and auditing, while the CLI appears to cache thread JSON files locally (reverse-engineered). This duality means your integration should treat `session_id` (thread id) as the stable identifier, not any particular local file path.
 
 ## Capabilities
 
@@ -144,15 +437,25 @@ Amp can perform complex autonomous tasks:
 
 ## Research Status
 
-This document requires hands-on testing. Key next steps:
+This document has been populated from research. Key items documented:
 
-1. Install Amp from nix-ai-tools: `nix run github:numtide/nix-ai-tools#amp`
-2. Run `amp --help` to document command-line interface
-3. Test authentication and initial setup
-4. Document thread-based interaction model
-5. Locate configuration and session storage
-6. Test MCP server support if available
-7. Evaluate for Agent Harbor integration
+- Command-line interface (execute mode, streaming JSON, multi-turn)
+- Custom hooks (preview feature; limitations for Agent Time Travel)
+- Onboarding bypass via `AMP_API_KEY`
+- Checkpointing (message-level Edit & Undo; no full snapshot)
+- Session continuation via `amp threads continue`
+- Chat session storage (server + local XDG paths)
+- Thread format (reverse-engineered JSON structure)
+- MCP server configuration (CLI, config files, `--mcp-config`)
+- Credentials and settings paths
+- Agent Harbor output options mapping
+
+**Verification recommended** (hands-on testing):
+
+1. Run `amp --help` to confirm `--mode` and other flags match this document
+2. Validate local thread cache paths and format on your Amp version
+3. Test `--mcp-config` and workspace MCP approval flow
+4. Confirm `AMP_API_KEY` behaviour in CI
 
 **Note**: Amp is available in the nix-ai-tools flake and has been added to Agent Harbor's flake.nix.
 
@@ -174,4 +477,4 @@ amp
 
 **Priority**: High - official Cody successor with team features and no token limits
 
-**Investigation needed**: Complete CLI documentation, authentication flow, session management, and hook capabilities.
+**Documentation status**: CLI, authentication, session management, hooks, and MCP support are documented above. Hands-on verification recommended for your Amp version.
