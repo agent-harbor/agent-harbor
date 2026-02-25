@@ -398,6 +398,129 @@ $cmd"
 }
 
 # ============================================================================
+# Interactive installation method selection
+# ============================================================================
+
+# Display installation method comparison and prompt user for choice.
+# Sets INSTALL_MODE to "nix" or "native" based on user input.
+# Returns 0 on success, 1 if cannot prompt (non-interactive) or user cancels.
+prompt_install_method() {
+  # If we're in non-interactive mode without explicit choice, we can't prompt
+  if is_non_interactive; then
+    error "Cannot prompt for installation method in non-interactive mode."
+    error "Please specify --nix or --native explicitly."
+    error ""
+    error "Example: curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix"
+    return 1
+  fi
+
+  printf "\n"
+  step "Choose Installation Method"
+  printf "\n"
+
+  printf "%bNix Installation:%b\n" "${BOLD}" "${NC}"
+  printf "  %b+%b Fast binary cache install (seconds, not minutes)\n" "${GREEN}" "${NC}"
+  printf "  %b+%b ALL AI agents included (Claude Code, Goose, Gemini, OpenCode, Codex, etc.)\n" "${GREEN}" "${NC}"
+  printf "  %b+%b All multiplexers included (tmux, zellij, screen, kitty, wezterm)\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Node.js, npm, and all runtimes included\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Works identically on ANY Linux distro or macOS\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Reproducible builds and atomic updates/rollbacks\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Isolated in /nix - doesn't interfere with system\n" "${GREEN}" "${NC}"
+  printf "  %b-%b One-time Nix setup required (~1GB storage)\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b Newer ecosystem, may be unfamiliar\n" "${YELLOW}" "${NC}"
+  printf "\n"
+
+  printf "%bNative Installation:%b\n" "${BOLD}" "${NC}"
+  printf "  %b+%b Uses system package manager (apt, dnf, yum, etc.)\n" "${GREEN}" "${NC}"
+  printf "  %b+%b No extra package manager needed\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Familiar workflow for sysadmins\n" "${GREEN}" "${NC}"
+  printf "  %b+%b Integrates with system updates\n" "${GREEN}" "${NC}"
+  printf "  %b-%b %bCRITICAL:%b NO AI agents in distro repos!\n" "${YELLOW}" "${RED}" "${YELLOW}" "${NC}"
+  printf "  %b-%b   - Claude Code, Goose, Gemini, OpenCode (currently) NOT in apt/dnf/yum\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b   - Must manually install EACH via npm/curl/Homebrew\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b   - Must manually set up Node.js/npm yourself\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b Terminal multiplexers available (tmux/screen everywhere)\n" "${YELLOW}" "${NC}"
+  printf "  %b-%b Platform-specific commands, root/sudo often required\n" "${YELLOW}" "${NC}"
+  printf "\n"
+
+  # Check if native is available for this platform
+  local distro
+  distro=$(detect_os)
+  local native_available="yes"
+
+  case "$distro" in
+  debian | ubuntu | fedora | rhel | centos | rocky | almalinux | amzn | alpine | arch | manjaro | opensuse | darwin | macos)
+    native_available="yes"
+    ;;
+  *)
+    native_available="no"
+    printf "%b[Note]%b Native installation not available for: %s\n" "${YELLOW}" "${NC}" "$distro"
+    printf "%b[Note]%b Nix installation is recommended for this platform.\n\n" "${YELLOW}" "${NC}"
+    ;;
+  esac
+
+  # Check if Nix is already installed (makes it the better choice)
+  local nix_installed="no"
+  if check_nix_installed 2>/dev/null; then
+    nix_installed="yes"
+    printf "%b[Note]%b Nix is already installed on this system - choosing Nix is recommended.\n\n" "${GREEN}" "${NC}"
+  fi
+
+  # Prompt for choice
+  local prompt_text="[1/2]"
+  local default_choice="1"
+
+  if [[ "$nix_installed" == "yes" ]]; then
+    prompt_text="[1/2, default: 1]"
+    default_choice="1"
+  elif [[ "$native_available" == "no" ]]; then
+    prompt_text="[1/2, default: 1]"
+    default_choice="1"
+  else
+    prompt_text="[1/2, default: 2]"
+    default_choice="2"
+  fi
+
+  printf "%b[CHOICE]%b Which installation method would you prefer? %s " "${BLUE}" "${NC}" "$prompt_text"
+  printf "\n"
+  printf "  1) Nix - Fast binary cache installation\n"
+  printf "  2) Native - Use system package manager\n"
+  printf "\n"
+  printf "Enter your choice %s: " "$prompt_text"
+
+  local response
+  if ! read -r response </dev/tty 2>/dev/null; then
+    warn "Could not read from terminal, using default: $default_choice"
+    response="$default_choice"
+  fi
+
+  # Normalize and validate response
+  response=$(echo "$response" | tr -d '[:space:]')
+  if [[ -z "$response" ]]; then
+    response="$default_choice"
+  fi
+
+  case "$response" in
+  1 | nix | Nix | NIX)
+    INSTALL_MODE="nix"
+    info "Selected: Nix installation"
+    ;;
+  2 | native | Native | NATIVE)
+    INSTALL_MODE="native"
+    info "Selected: Native installation"
+    ;;
+  *)
+    warn "Invalid choice: $response"
+    info "Please enter '1' for Nix or '2' for Native"
+    return 1
+    ;;
+  esac
+
+  printf "\n"
+  return 0
+}
+
+# ============================================================================
 # Nix installation helpers
 # ============================================================================
 

@@ -135,7 +135,7 @@ cat >>"$OUTPUT_DIR/install.sh" <<'BASH'
 
 VERSION="${VERSION:-latest}"
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
-INSTALL_MODE="${INSTALL_MODE:-auto}"
+INSTALL_MODE="${INSTALL_MODE:-}"
 VERBOSE="${VERBOSE:-false}"
 
 # Export NO_CONFIRM so it's picked up by confirm_danger()
@@ -184,15 +184,17 @@ Usage:
   curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- [OPTIONS]
 
 Options:
-  --nix               Force Nix-based installation
-  --native            Force native package manager installation
-  --auto              Auto-detect best method (default: prefer native)
+  --nix               Use Nix-based installation (uses Cachix binary cache)
+  --native            Use native package manager installation (APT/YUM/DNF/APK/Brew)
   --variant NAME      Package variant (agent-harbor, agent-harbor-cli, agent-harbor-fs)
   --version VERSION   Specific version to install (default: latest)
   --yes, -y           Skip confirmation prompts (same as --no-confirm)
   --no-confirm        Skip confirmation prompts (for automation)
   --verbose           Enable verbose debug output
   -h, --help          Show this help message
+
+If neither --nix nor --native is specified, an interactive prompt will ask you
+to choose. In non-interactive mode (e.g., CI), you must specify one explicitly.
 
 Environment Variables:
   NO_CONFIRM=true     Same as --yes / --no-confirm
@@ -205,7 +207,6 @@ parse_args() {
     case "$1" in
     --nix) INSTALL_MODE="nix"; shift ;;
     --native) INSTALL_MODE="native"; shift ;;
-    --auto) INSTALL_MODE="auto"; shift ;;
     --variant) PACKAGE_VARIANT="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
     --yes|-y) NO_CONFIRM="true"; shift ;;
@@ -238,41 +239,6 @@ try_native_install() {
   return 0
 }
 
-# Auto-detect: prefer native, fallback to Nix
-auto_install() {
-  info "Auto-detecting best installation method..."
-
-  # Ensure Nix is in PATH first (in case it was installed previously but PATH not set)
-  ensure_nix_profile_in_path
-
-  # 1. Existing Nix? Use it (developer fast path)
-  debug "Checking if Nix is installed..."
-  if check_nix_installed; then
-    info "Nix detected - using Nix install"
-    debug "Running try_nix_install..."
-    if try_nix_install; then return 0; fi
-    warn "Nix install failed, trying native..."
-  else
-    debug "Nix not found in PATH"
-  fi
-
-  # 2. Prefer native packages (no Nix needed for users)
-  debug "Trying native installation..."
-  # Suppress stderr in non-verbose mode to avoid cluttering output
-  if [[ "$VERBOSE" == "true" ]]; then
-    if try_native_install; then return 0; fi
-  else
-    if try_native_install 2>/dev/null; then return 0; fi
-  fi
-  debug "Native installation not available"
-
-  # 3. Fallback to installing Nix
-  warn "Native packages not available, will install via Nix"
-  if try_nix_install; then return 0; fi
-
-  die "Both installation methods failed"
-}
-
 main() {
   parse_args "$@"
 
@@ -280,6 +246,15 @@ main() {
   check_existing_installation || return 0
 
   print_banner
+
+  # If install mode not specified, prompt user interactively
+  if [[ -z "$INSTALL_MODE" ]]; then
+    debug "No install mode specified, prompting user..."
+    if ! prompt_install_method; then
+      die "Installation method selection failed"
+    fi
+  fi
+
   local confirm_status="yes"
   [[ "$NO_CONFIRM" == "true" ]] && confirm_status="no"
   info "Mode: $INSTALL_MODE | Version: $VERSION | Variant: $PACKAGE_VARIANT | Confirm: $confirm_status"
@@ -287,7 +262,6 @@ main() {
   case "$INSTALL_MODE" in
     nix) try_nix_install || die "Nix install failed" ;;
     native) try_native_install || die "Native install failed" ;;
-    auto) auto_install || die "Installation failed" ;;
     *) die "Unknown mode: $INSTALL_MODE" ;;
   esac
 
