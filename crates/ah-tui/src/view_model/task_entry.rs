@@ -1392,20 +1392,16 @@ impl TaskEntryViewModel {
                 KeyboardOperationResult::Handled // Placeholder
             }
             KeyboardOperation::IncrementalSearchForward => {
-                // Incremental search forward (Ctrl+S) - start search mode
-                // Set search pattern (would need search dialog/input in real implementation)
-                let _ = self.description.set_search_pattern("search_term");
-                let _ = self.description.search_forward(false);
-                self.autocomplete.after_textarea_change(&self.description, needs_redraw);
-                KeyboardOperationResult::Handled
+                // Incremental search forward (Ctrl+F) is handled at the dashboard level.
+                KeyboardOperationResult::Bubble {
+                    operation: KeyboardOperation::IncrementalSearchForward,
+                }
             }
             KeyboardOperation::IncrementalSearchBackward => {
-                // Incremental search backward (Ctrl+R) - start reverse search mode
-                // Set search pattern and search backward
-                let _ = self.description.set_search_pattern("search_term");
-                let _ = self.description.search_back(false);
-                self.autocomplete.after_textarea_change(&self.description, needs_redraw);
-                KeyboardOperationResult::Handled
+                // Incremental search backward (Ctrl+R) is handled at the dashboard level.
+                KeyboardOperationResult::Bubble {
+                    operation: KeyboardOperation::IncrementalSearchBackward,
+                }
             }
             KeyboardOperation::FindNext => {
                 // Find next (F3) - jump to next search match

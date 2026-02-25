@@ -247,6 +247,38 @@ fn task_search_escape_closes_then_clears_filter() {
 }
 
 #[test]
+fn task_search_ctrl_f_opens_modal() {
+    let (mut log, log_path) = common::create_test_log("task_search_ctrl_f_opens_modal");
+    let mut vm = common::build_view_model();
+    vm.task_cards = vec![make_task_card(
+        0,
+        "Ctrl-F",
+        "agent-harbor",
+        "GPT-5.2",
+        TaskState::Running,
+    )];
+    vm.focus_element = DashboardFocusState::ExistingTask(0);
+
+    let key = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    vm.handle_key_event(key);
+
+    let log_hint = common::format_log_hint(&log_path, &mut log);
+    writeln!(
+        log,
+        "modal_state={:?} query={} indices={:?}",
+        vm.modal_state,
+        vm.task_search_query,
+        vm.filtered_task_indices()
+    )
+    .expect("write log");
+    assert_eq!(
+        vm.modal_state,
+        ModalState::TaskSearch,
+        "Ctrl+F should open task search (log: {log_hint})"
+    );
+}
+
+#[test]
 fn slash_does_not_open_task_search_when_modal_active() {
     let (mut log, log_path) = common::create_test_log("task_search_blocked_by_modal");
     let mut vm = common::build_view_model();
