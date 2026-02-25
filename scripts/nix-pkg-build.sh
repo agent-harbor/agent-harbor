@@ -75,7 +75,6 @@ platform_to_key() {
 # =============================================================================
 cmd_build() {
   local cachix_cache="${CACHIX_CACHE:-}"
-  local skip_check=false
   local no_push=false
   local flake_output=""
 
@@ -86,29 +85,29 @@ cmd_build() {
       cachix_cache="$2"
       shift 2
       ;;
-    -s | --skip-check)
-      skip_check=true
-      shift
-      ;;
     -n | --no-push)
       no_push=true
       shift
       ;;
     -h | --help)
       cat <<EOF
-Build a Nix flake output and push to Cachix, with smart caching
+Build a Nix flake output and push to Cachix
 
 Usage: $0 build [options] <flake-output>
 
 Options:
   -c, --cache NAME       Cachix cache name (default: from CACHIX_CACHE env)
-  -s, --skip-check       Skip the cache check and always build
   -n, --no-push          Build only, don't push to Cachix
   -h, --help             Show this help message
 
 Environment Variables:
   CACHIX_CACHE           Default Cachix cache name
   NO_COLOR               Disable colored output
+
+Notes:
+  If the package is already in Cachix and configured as a substituter,
+  nix build will download it rather than rebuild. The push step is
+  idempotent (cachix push skips already-cached paths).
 
 Examples:
   $0 build .#packages.x86_64-linux.default
@@ -144,52 +143,20 @@ EOF
     return 1
   fi
 
-  # Build and push logic
-  build_and_push() {
-    info "Building $flake_output..."
-    local out_paths
-    out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths)
+  # Build the package (substitutes from cache if available)
+  info "Building $flake_output..."
+  local out_paths
+  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths)
 
-    if [[ "$no_push" == "false" ]]; then
-      info "Pushing to Cachix ($cachix_cache)..."
-      echo "$out_paths" | cachix push "$cachix_cache"
-      success "Built and pushed to Cachix"
-    else
-      success "Build complete (no push)"
-    fi
-
-    echo "$out_paths"
-  }
-
-  # Try to evaluate the output path without building
-  info "Evaluating output path for $flake_output..."
-  local out_path
-  out_path=$(nix eval --raw "${flake_output}.outPath" 2>/dev/null) || {
-    warn "Failed to evaluate output path, falling back to build..."
-    build_and_push
-    return 0
-  }
-
-  info "Output path: $out_path"
-
-  # Skip cache check if requested or if not pushing
-  if [[ "$skip_check" == "true" || "$no_push" == "true" ]]; then
-    build_and_push
-    return 0
+  if [[ "$no_push" == "false" ]]; then
+    info "Pushing to Cachix ($cachix_cache)..."
+    echo "$out_paths" | cachix push "$cachix_cache"
+    success "Built and pushed to Cachix"
+  else
+    success "Build complete (no push)"
   fi
 
-  # Check if path exists in Cachix without downloading
-  local cachix_store="https://${cachix_cache}.cachix.org"
-  info "Checking if package exists in Cachix..."
-
-  if nix path-info --store "$cachix_store" "$out_path" >/dev/null 2>&1; then
-    success "Package already in Cachix, skipping build and upload"
-    echo "$out_path"
-    return 0
-  fi
-
-  info "Package not in Cachix, building and pushing..."
-  build_and_push
+  echo "$out_paths"
 }
 
 # =============================================================================
@@ -455,7 +422,13 @@ EOF
     output_stat "file_size" "N/A"
   fi
 
-  # Get closure size (only works if package is in local store)
+  # Get closure size (requires package to be in local store)
+  # When called standalone, the package may only exist in Cachix, so download if needed
+  if ! nix path-info "$store_path" >/dev/null 2>&1; then
+    info "Package not in local store, downloading from Cachix..."
+    nix copy --from "$cachix_url" "$store_path" 2>/dev/null || true
+  fi
+
   local closure_info
   closure_info=$(nix path-info -rSh "$store_path" 2>/dev/null | tail -1 || echo "")
 
@@ -499,7 +472,6 @@ cmd_metadata() {
   local cachix_cache="${CACHIX_CACHE:-}"
   local cachix_url="${CACHIX_URL:-}"
   local output_file=""
-  local skip_check=false
   local no_push=false
   local flake_output=""
   local wait_time=2 # seconds to wait for Cachix indexing
@@ -518,10 +490,6 @@ cmd_metadata() {
     -o | --output)
       output_file="$2"
       shift 2
-      ;;
-    -s | --skip-check)
-      skip_check=true
-      shift
       ;;
     -n | --no-push)
       no_push=true
@@ -544,7 +512,6 @@ Options:
   -c, --cache NAME       Cachix cache name (default: from CACHIX_CACHE env)
   -u, --cachix-url URL   Cachix cache URL (default: https://{cache}.cachix.org)
   -o, --output FILE      Output JSON file (default: stdout)
-  -s, --skip-check       Skip the cache check and always build
   -n, --no-push          Build only, don't push to Cachix
   -w, --wait SECONDS     Wait time for Cachix indexing (default: 2)
   -h, --help             Show this help message
@@ -611,11 +578,10 @@ EOF
     system="unknown"
   fi
 
-  # Build the package using cmd_build
+  # Build the package using cmd_build (always builds or substitutes, ensuring local store presence)
   info "Building package..."
   local build_args=()
   [[ -n "$cachix_cache" ]] && build_args+=(-c "$cachix_cache")
-  [[ "$skip_check" == "true" ]] && build_args+=(-s)
   [[ "$no_push" == "true" ]] && build_args+=(-n)
   build_args+=("$flake_output")
 
@@ -656,7 +622,7 @@ EOF
     fi
   fi
 
-  # Get closure info
+  # Get closure info (package is always in local store after cmd_build)
   local closure_size="N/A"
   local closure_count="N/A"
 
