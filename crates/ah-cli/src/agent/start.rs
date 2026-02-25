@@ -464,6 +464,7 @@ impl AgentStartArgs {
             AgentSoftware::CursorCli => Box::new(ah_agents::cursor_cli()),
             AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
             AgentSoftware::Acp => Box::new(ah_agents::acp()),
+            AgentSoftware::Amp => Box::new(ah_agents::amp()),
             // Cloud agents should use ACP protocol via TypeScript adapters
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot

@@ -1127,8 +1127,8 @@ mod viewmodel_tests {
                     // Should have all available agents from the catalog.
                     // Note: Claude and Codex are single entries (not separate ACP variants).
                     // The count depends on the default catalog which includes:
-                    // Claude, Codex, Copilot, Gemini, OpenCode, Cursor CLI, Goose = 7 agents
-                    assert_eq!(options.len(), 7);
+                    // Claude, Codex, Copilot, Gemini, OpenCode, Cursor CLI, Goose, Amp = 8 agents
+                    assert_eq!(options.len(), 8);
                     // Find the "Claude Code" that was selected
                     let test_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
                     assert_eq!(test_model.count, 1);
