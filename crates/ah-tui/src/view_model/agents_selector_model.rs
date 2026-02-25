@@ -186,6 +186,8 @@ static DRAFT_BUTTON_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::MoveForwardOneCharacter,
     KeyboardOperation::MoveBackwardOneCharacter,
     KeyboardOperation::ActivateCurrentItem,
+    KeyboardOperation::IncrementalSearchForward,
+    KeyboardOperation::IncrementalSearchBackward,
 ]);
 
 // Minor mode for navigating matched items in selection dialogs
@@ -238,6 +240,8 @@ static DASHBOARD_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     // Global shortcuts
     KeyboardOperation::OpenRepositorySwitcher,
     KeyboardOperation::OpenBranchSwitcher,
+    KeyboardOperation::IncrementalSearchForward,
+    KeyboardOperation::IncrementalSearchBackward,
     KeyboardOperation::MoveToNextLine,
     KeyboardOperation::MoveToPreviousLine,
     KeyboardOperation::MoveToNextField,
@@ -8293,30 +8297,16 @@ impl ViewModel {
                 false
             }
             KeyboardOperation::IncrementalSearchForward => {
-                // Incremental search forward (Ctrl+S) - start search mode
-                if let DashboardFocusState::DraftTask(idx) = self.focus_element {
-                    if let Some(card) = self.draft_cards.get_mut(idx) {
-                        if card.focus_element == CardFocusElement::TaskDescription {
-                            // Set search pattern (would need search dialog/input in real implementation)
-                            let _ = card.description.set_search_pattern("search_term");
-                            card.description.search_forward(false);
-                            return true;
-                        }
-                    }
+                if self.modal_state == ModalState::None {
+                    self.open_modal(ModalState::TaskSearch);
+                    return true;
                 }
                 false
             }
             KeyboardOperation::IncrementalSearchBackward => {
-                // Incremental search backward (Ctrl+R) - start reverse search mode
-                if let DashboardFocusState::DraftTask(idx) = self.focus_element {
-                    if let Some(card) = self.draft_cards.get_mut(idx) {
-                        if card.focus_element == CardFocusElement::TaskDescription {
-                            // Set search pattern and search backward
-                            let _ = card.description.set_search_pattern("search_term");
-                            card.description.search_back(false);
-                            return true;
-                        }
-                    }
+                if self.modal_state == ModalState::None {
+                    self.open_modal(ModalState::TaskSearch);
+                    return true;
                 }
                 false
             }
