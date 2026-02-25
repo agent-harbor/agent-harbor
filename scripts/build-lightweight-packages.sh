@@ -14,7 +14,8 @@
 #   - Use portable binaries (patchelf'd to use system linker)
 #   - Declare proper system package dependencies (fuse3)
 #   - Bundle only libseccomp.so.2 (not available on older distros)
-#   - Include AI coding assistants (codex, codex-acp, claude-code-acp)
+#
+# M20: AI coding agents are in the separate agent-harbor-ai-tools package
 #
 # Usage:
 #   ./scripts/build-lightweight-packages.sh <format> [package] [output-dir]
@@ -144,15 +145,15 @@ collect_binaries() {
 
   # Agent Harbor core binaries
   local ah_portable
-  ah_portable=$(nix build .#ah-portable --print-out-paths --no-link 2>/dev/null)
+  ah_portable=$(nix build .#ah-portable --print-out-paths --no-link)
   local daemon_portable
-  daemon_portable=$(nix build .#ah-fs-snapshots-daemon-portable --print-out-paths --no-link 2>/dev/null)
+  daemon_portable=$(nix build .#ah-fs-snapshots-daemon-portable --print-out-paths --no-link)
   local agentfs_portable
-  agentfs_portable=$(nix build .#agentfs-fuse-portable --print-out-paths --no-link 2>/dev/null)
+  agentfs_portable=$(nix build .#agentfs-fuse-portable --print-out-paths --no-link)
 
   # AI coding tools
   local ai_tools_portable
-  ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --no-link 2>/dev/null)
+  ai_tools_portable=$(nix build .#ai-coding-agents-portable --print-out-paths --no-link)
 
   # Copy binaries
   cp "${ah_portable}/bin/ah" "${staging_dir}/bin/"
@@ -204,6 +205,7 @@ build_package() {
   local BINDIR="${staging_dir}/bin"
   local LIBDIR="${staging_dir}/lib"
   local SCRIPTS_DIR="${PROJECT_ROOT}/packaging/nfpm/scripts"
+  local SYSTEMD_DIR="${PROJECT_ROOT}/packaging/systemd"
 
   # nfpm only expands env vars at top level, not in contents[].src paths.
   # Use sed to expand the specific variables we use in the config.
@@ -214,6 +216,7 @@ build_package() {
     -e "s|\${BINDIR}|${BINDIR}|g" \
     -e "s|\${LIBDIR}|${LIBDIR}|g" \
     -e "s|\${SCRIPTS_DIR}|${SCRIPTS_DIR}|g" \
+    -e "s|\${SYSTEMD_DIR}|${SYSTEMD_DIR}|g" \
     "${config_file}" >"${expanded_config}"
 
   # Build the package
@@ -273,7 +276,7 @@ main() {
     ;;
   esac
 
-  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-cli all"
+  local valid_packages="agent-harbor agent-harbor-fs agent-harbor-cli agent-harbor-ai-tools all"
   if [[ ! " ${valid_packages} " =~ " ${package} " ]]; then
     error "Unknown package: ${package}"
     echo "Valid packages: ${valid_packages}" >&2
@@ -303,9 +306,14 @@ main() {
 
   # Build packages
   if [[ "${package}" == "all" ]]; then
-    # Build in dependency order: agent-harbor-fs, agent-harbor-cli, agent-harbor
+    # Build in dependency order:
+    # 1. agent-harbor-fs (base)
+    # 2. agent-harbor-cli (depends on fs)
+    # 3. agent-harbor-ai-tools (standalone, M20)
+    # 4. agent-harbor (depends on ai-tools)
     build_package "${format}" "agent-harbor-fs" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor-cli" "${output_dir}" "${staging_dir}" "${version}"
+    build_package "${format}" "agent-harbor-ai-tools" "${output_dir}" "${staging_dir}" "${version}"
     build_package "${format}" "agent-harbor" "${output_dir}" "${staging_dir}" "${version}"
     echo ""
     success "All packages built successfully in ${output_dir}/"

@@ -15,16 +15,8 @@ name = "winfsp-sys"
 version = "0.2.2+winfsp-2.0"
 description = "Raw bindings to WinFSP"
 readme = "./README.md"
-keywords = [
-    "filesystem",
-    "winfsp",
-    "fuse",
-]
-categories = [
-    "filesystem",
-    "os::windows-apis",
-    "external-ffi-bindings",
-]
+keywords = ["filesystem", "winfsp", "fuse"]
+categories = ["filesystem", "os::windows-apis", "external-ffi-bindings"]
 license = "GPL-3.0"
 repository = "https://github.com/SnowflakePowered/winfsp-rs"
 

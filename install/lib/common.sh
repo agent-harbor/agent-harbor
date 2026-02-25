@@ -1,0 +1,648 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Common utilities for Agent Harbor installation scripts
+# This library provides shared functions for platform detection,
+# command checking, HTTP fetching, logging, and error handling.
+#
+# Usage:
+#   source "$(dirname "$0")/lib/common.sh"
+
+# Enable strict mode if not already enabled
+set -euo pipefail
+
+# ============================================================================
+# Configuration
+# ============================================================================
+
+# Cachix configuration
+CACHIX_URL="${CACHIX_URL:-https://agent-harbor.cachix.org}"
+CACHIX_KEY="${CACHIX_KEY:-agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=}"
+NIXPKGS_KEY="${NIXPKGS_KEY:-cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=}"
+
+# Allow disabling colors
+NO_COLOR="${NO_COLOR:-false}"
+
+# ============================================================================
+# Terminal colors
+# ============================================================================
+
+setup_colors() {
+  if [[ "${NO_COLOR}" == "true" ]] || ! [[ -t 1 ]]; then
+    RED=''
+    GREEN=''
+    YELLOW=''
+    BLUE=''
+    BOLD=''
+    NC=''
+  else
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'
+    BOLD='\033[1m'
+    NC='\033[0m'
+  fi
+}
+
+# Initialize colors
+setup_colors
+
+# ============================================================================
+# Logging functions
+# ============================================================================
+
+# Verbose mode flag - set to "true" to enable debug output
+VERBOSE="${VERBOSE:-false}"
+
+info() {
+  printf "%b[INFO]%b %s\n" "${GREEN}" "${NC}" "$*" >&2
+}
+
+warn() {
+  printf "%b[WARN]%b %s\n" "${YELLOW}" "${NC}" "$*" >&2
+}
+
+error() {
+  printf "%b[ERROR]%b %s\n" "${RED}" "${NC}" "$*" >&2
+}
+
+die() {
+  error "$*"
+  exit 1
+}
+
+step() {
+  printf "\n%b==>%b %b%s%b\n" "${BLUE}" "${NC}" "${BOLD}" "$*" "${NC}" >&2
+}
+
+# Debug logging - only prints when VERBOSE is "true"
+debug() {
+  if [[ "$VERBOSE" == "true" ]]; then
+    printf "%b[DEBUG]%b %s\n" "${BLUE}" "${NC}" "$*" >&2
+  fi
+}
+
+# ============================================================================
+# Confirmation for dangerous commands
+# ============================================================================
+
+# Check if running in non-interactive mode (no terminal access)
+# Returns 0 if non-interactive, 1 if interactive
+is_non_interactive() {
+  # If stdin is a TTY, we're definitely interactive
+  if [[ -t 0 ]] && [[ -t 1 ]]; then
+    return 1
+  fi
+
+  # Even with piped stdin (curl | bash), we might have a controlling terminal
+  # Check if /dev/tty is available for user interaction
+  if [[ -r /dev/tty ]] && [[ -c /dev/tty ]]; then
+    # We can read from the controlling terminal
+    return 1
+  fi
+
+  # No TTY access at all - truly non-interactive
+  return 0
+}
+
+# Confirm a dangerous action with the user
+# Usage: confirm_danger <intent_description> <command_description> [default_answer]
+#   intent_description: What we're trying to accomplish (e.g., "Install Nix package manager")
+#   command_description: The actual command that will run (e.g., "curl ... | sh -s -- install")
+#   default_answer: "y" or "n" (default: "y" if interactive, "n" if non-interactive)
+# Returns: 0 if confirmed, 1 if declined
+confirm_danger() {
+  local intent="$1"
+  local command="$2"
+  local default_answer="${3:-}"
+
+  # Auto-confirm if explicitly requested
+  if [[ "${NO_CONFIRM:-false}" == "true" ]]; then
+    return 0
+  fi
+
+  # Set default based on interactivity if not provided
+  if [[ -z "$default_answer" ]]; then
+    if is_non_interactive; then
+      default_answer="n"
+    else
+      default_answer="y"
+    fi
+  fi
+
+  printf "\n" >&2
+  step "$intent"
+
+  # Print the command in a visually distinct block
+  printf "%b┃%b %s\n" "${BLUE}" "${NC}" "This will run the following command:" >&2
+  printf "%b┃%b\n" "${BLUE}" "${NC}" >&2
+  # Indent multi-line commands for readability
+  echo "$command" | while IFS= read -r line; do
+    printf "%b┃%b   %s\n" "${BLUE}" "${NC}" "$line" >&2
+  done
+  printf "%b┃%b\n" "${BLUE}" "${NC}" >&2
+
+  # In non-interactive mode, use default answer
+  if is_non_interactive; then
+    if [[ "$default_answer" == "y" ]]; then
+      info "Non-interactive mode: proceeding (default: yes)"
+      return 0
+    else
+      warn "Non-interactive mode: skipping (default: no)"
+      return 1
+    fi
+  fi
+
+  # Interactive prompt
+  local prompt_text
+  if [[ "$default_answer" == "y" ]]; then
+    prompt_text="[Y/n]"
+  else
+    prompt_text="[y/N]"
+  fi
+
+  printf "%b[CONFIRM]%b Do you want to proceed? %s " "${YELLOW}" "${NC}" "$prompt_text" >&2
+
+  local response
+  if ! read -r response </dev/tty 2>/dev/null; then
+    # Failed to read from terminal (race condition or terminal detached)
+    warn "Could not read from terminal, using default: $default_answer"
+    if [[ "$default_answer" == "y" ]]; then
+      return 0
+    else
+      return 1
+    fi
+  fi
+
+  # Normalize response
+  response=$(echo "$response" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+
+  if [[ -z "$response" ]]; then
+    response="$default_answer"
+  fi
+
+  if [[ "$response" == "y" || "$response" == "yes" ]]; then
+    return 0
+  fi
+
+  warn "User declined: $intent"
+  return 1
+}
+
+# ============================================================================
+# Command checking
+# ============================================================================
+
+# Check if a command exists
+need_cmd() {
+  if ! command -v "$1" >/dev/null 2>&1; then
+    die "Required command not found: $1"
+  fi
+}
+
+# Check if a command exists, return 0/1
+has_cmd() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+# ============================================================================
+# HTTP fetching
+# ============================================================================
+
+# Fetch a URL to stdout using curl or wget
+# Usage: fetch <url> [extra_curl_args...]
+fetch() {
+  local url="$1"
+  shift
+
+  if has_cmd curl; then
+    curl -fsSL "$@" "$url"
+  elif has_cmd wget; then
+    wget -q "$@" -O - "$url"
+  else
+    die "Neither curl nor wget is available. Please install one of them."
+  fi
+}
+
+# Fetch a URL and save to file
+# Usage: fetch_to <url> <output_file> [extra_curl_args...]
+fetch_to() {
+  local url="$1"
+  local output="$2"
+  shift 2
+
+  if has_cmd curl; then
+    curl -fsSL "$@" -o "$output" "$url"
+  elif has_cmd wget; then
+    wget -q "$@" -O "$output" "$url"
+  else
+    die "Neither curl nor wget is available. Please install one of them."
+  fi
+}
+
+# ============================================================================
+# Platform detection
+# ============================================================================
+
+# Detect platform in nix format: x86_64-linux, aarch64-linux, etc.
+detect_platform() {
+  local arch os
+  arch=$(uname -m)
+  os=$(uname -s | tr '[:upper:]' '[:lower:]')
+
+  case "$os" in
+  linux)
+    case "$arch" in
+    x86_64 | amd64) echo "x86_64-linux" ;;
+    aarch64 | arm64) echo "aarch64-linux" ;;
+    *) die "Unsupported Linux architecture: $arch" ;;
+    esac
+    ;;
+  darwin)
+    case "$arch" in
+    x86_64 | amd64) echo "x86_64-darwin" ;;
+    aarch64 | arm64) echo "aarch64-darwin" ;;
+    *) die "Unsupported macOS architecture: $arch" ;;
+    esac
+    ;;
+  *) die "Unsupported operating system: $os" ;;
+  esac
+}
+
+# Detect OS/distribution ID
+detect_os() {
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck source=/dev/null
+    source /etc/os-release
+    echo "$ID"
+  elif command -v uname >/dev/null 2>&1; then
+    uname -s | tr '[:upper:]' '[:lower:]'
+  else
+    echo "unknown"
+  fi
+}
+
+# Detect OS version
+detect_os_version() {
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck source=/dev/null
+    source /etc/os-release
+    echo "$VERSION_ID"
+  else
+    echo "unknown"
+  fi
+}
+
+# ============================================================================
+# Privilege escalation
+# ============================================================================
+
+# Check if running as root
+is_root() {
+  [[ "$(id -u)" -eq 0 ]]
+}
+
+# Return "sudo" if not root, empty string if root
+# Usage: $(maybe_sudo) command...
+maybe_sudo() {
+  if is_root; then
+    echo ""
+  else
+    echo "sudo"
+  fi
+}
+
+# Check if we have root privileges, set up sudo if needed
+ensure_privileges() {
+  if is_root; then
+    # Already root
+    return 0
+  fi
+
+  if ! has_cmd sudo; then
+    die "This script requires root privileges, but sudo is not available."
+  fi
+
+  info "This script requires root privileges. You may be prompted for your password."
+
+  # Validate sudo credentials
+  if ! sudo -v >/dev/null 2>&1; then
+    die "sudo authentication failed. Please ensure you have sudo access."
+  fi
+}
+
+# ============================================================================
+# Store paths (embedded at build time)
+# ============================================================================
+
+# Store paths for each platform, embedded directly in the install script.
+# These are populated by `just generate-install-script` at build time.
+# When empty, installation will fall back to an error message.
+STORE_PATH_x86_64_linux="${STORE_PATH_x86_64_linux:-}"
+STORE_PATH_aarch64_darwin="${STORE_PATH_aarch64_darwin:-}"
+
+# Get the embedded store path for the current platform
+# Returns the store path on stdout, or returns 1 if not available
+get_store_path() {
+  local platform
+  platform=$(detect_platform)
+
+  local store_path=""
+  case "$platform" in
+  x86_64-linux) store_path="$STORE_PATH_x86_64_linux" ;;
+  aarch64-darwin) store_path="$STORE_PATH_aarch64_darwin" ;;
+  *) die "Unsupported platform: $platform" ;;
+  esac
+
+  if [[ -z "$store_path" ]]; then
+    warn "No store path embedded for platform: $platform"
+    warn "The install script may not have been built with store paths."
+    warn "Run 'just generate-install-script' to regenerate."
+    return 1
+  fi
+
+  info "Store path for $platform: $store_path"
+  echo "$store_path"
+}
+
+# ============================================================================
+# Package manager confirmation helpers
+# ============================================================================
+
+# Confirm native package manager installation
+# This provides a consistent confirmation experience across all package managers
+# Usage: confirm_package_manager_install <pm_name> <pm_description> [commands...]
+confirm_package_manager_install() {
+  local pm_name="$1"
+  local pm_description="$2"
+  shift 2
+
+  local intent="Install Agent Harbor via $pm_name
+This will use $pm_description to install Agent Harbor and set up
+our official repository for future updates."
+
+  # Build command list from remaining arguments
+  local commands=""
+  for cmd in "$@"; do
+    if [[ -n "$commands" ]]; then
+      commands="$commands
+$cmd"
+    else
+      commands="$cmd"
+    fi
+  done
+
+  confirm_danger "$intent" "$commands" "y"
+}
+
+# ============================================================================
+# Nix installation helpers
+# ============================================================================
+
+# Check if Nix is already installed
+check_nix_installed() {
+  debug "Checking for 'nix' command..."
+  has_cmd nix
+}
+
+# Ensure Nix profile directories are in PATH
+# This is needed when running via "curl | bash" where the current shell
+# doesn't inherit the user's normal shell environment with .nix-profile/bin
+ensure_nix_profile_in_path() {
+  # User profile (nix profile add installs here)
+  if [[ -d "$HOME/.nix-profile/bin" ]] && [[ ":$PATH:" != *":$HOME/.nix-profile/bin:"* ]]; then
+    export PATH="$HOME/.nix-profile/bin:$PATH"
+  fi
+  # System profile (daemon installs here)
+  if [[ -d "/nix/var/nix/profiles/default/bin" ]] && [[ ":$PATH:" != *":/nix/var/nix/profiles/default/bin:"* ]]; then
+    export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+  fi
+}
+
+# Check if Agent Harbor CLI is already installed
+# Returns 0 if installed, 1 otherwise
+is_ah_installed() {
+  ensure_nix_profile_in_path
+  command -v ah >/dev/null 2>&1
+}
+
+# Handle already-installed scenario
+# Prints appropriate message and returns 0 (caller decides what to do)
+handle_already_installed() {
+  info "Agent Harbor CLI is already installed"
+  ah --version
+  info "Run 'ah --help' to get started, or reinstall to update"
+  return 0
+}
+
+# Verify installation and print appropriate message
+# Returns 0 if ah is found, 1 otherwise (but doesn't exit)
+verify_installation() {
+  # Ensure PATH is up to date before checking
+  ensure_nix_profile_in_path
+
+  # Detect if we can persist PATH changes:
+  # - Sourced script: yes (runs in parent shell)
+  # - Terminal stdin: no (script cannot modify parent environment)
+  # - Pipe stdin: no (curl|bash, script cannot modify parent environment)
+  local can_persist_path=false
+  if [[ -t 0 ]] && [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+    # Interactive terminal AND sourced (source script.sh)
+    can_persist_path=true
+  fi
+
+  if is_ah_installed; then
+    info ""
+    info "✅ Agent Harbor CLI installed!"
+    ah --version
+
+    # If PATH changes won't persist, advise user
+    if [[ "$can_persist_path" != true ]]; then
+      info ""
+      info "Note: Run 'exec \$SHELL' to use 'ah' in this terminal"
+      info "      (Scripts cannot modify parent shell environment)"
+    fi
+    return 0
+  else
+    warn "'ah' not immediately available in current shell"
+    info ""
+    info "Installation complete! 🎉"
+    info "To use 'ah', start a new shell session or run: exec \$SHELL"
+    return 1
+  fi
+}
+
+# Unified entry point handler - checks if installed, returns 1 to signal "proceed with install"
+# Usage: check_existing_installation || return 0
+check_existing_installation() {
+  ensure_nix_profile_in_path
+  if is_ah_installed; then
+    handle_already_installed
+    return 1 # Signal to caller: don't proceed with installation
+  fi
+  return 0 # Proceed with installation
+}
+
+# Install Nix package manager
+# Returns 0 on success, 1 on failure.
+install_nix() {
+  if check_nix_installed; then
+    info "Nix already installed: $(nix --version)"
+    return 0
+  fi
+
+  local os
+  os=$(uname -s | tr '[:upper:]' '[:lower:]')
+
+  # Build the command description based on platform
+  local nix_installer_cmd
+  local intent="Install Nix package manager"
+
+  case "$os" in
+  linux)
+    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install linux --no-confirm --init none"
+    ;;
+  darwin)
+    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install macos --no-confirm"
+    ;;
+  *)
+    error "Unsupported platform for Nix installation: $os"
+    return 1
+    ;;
+  esac
+
+  # Add context about what Nix is
+  local full_intent
+  full_intent="$intent
+This will install the Nix package manager from the official NixOS installer.
+Nix is a powerful package manager that enables reproducible builds and
+will allow Agent Harbor to be installed from our binary cache.
+After installation, Nix will:
+- Create /nix directory for storing packages
+- Configure the Nix daemon and nixbld users for multi-user builds
+- Add Cachix binary cache for faster Agent Harbor installs"
+
+  # Confirm before installing Nix
+  if ! confirm_danger "$full_intent" "$nix_installer_cmd" "y"; then
+    warn "Nix installation declined by user"
+    info "You can install Nix manually: https://nixos.org/download"
+    return 1
+  fi
+
+  info "Installing Nix package manager..."
+
+  case "$os" in
+  linux)
+    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install linux --no-confirm --init none; then
+      error "Nix installer failed on Linux"
+      return 1
+    fi
+    ;;
+  darwin)
+    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install macos --no-confirm; then
+      error "Nix installer failed on macOS"
+      return 1
+    fi
+    ;;
+  esac
+
+  # Source the Nix environment (Linux only)
+  if [[ "$os" == "linux" ]]; then
+    # shellcheck source=/dev/null
+    if [[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]]; then
+      . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+    fi
+  fi
+
+  # Configure Nix
+  mkdir -p ~/.config/nix
+
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    echo "access-tokens = github.com=$GITHUB_TOKEN" >>~/.config/nix/nix.conf
+  fi
+
+  cat >>~/.config/nix/nix.conf <<EOF
+experimental-features = nix-command flakes
+extra-substituters = $CACHIX_URL
+extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY
+narinfo-cache-negative-ttl = 0
+EOF
+
+  info "Nix installed and configured"
+}
+
+# Install a package using nix profile (handles different nix versions)
+nix_profile_install() {
+  local target="$1"
+  local extra_args=("${@:2}")
+
+  # Try nix profile add first (preferred, non-deprecated)
+  if [[ "$VERBOSE" == "true" ]]; then
+    debug "Checking if 'nix profile add' is available..."
+    if nix profile add --help >/dev/null 2>&1; then
+      info "Using 'nix profile add'"
+      nix profile add "$target" "${extra_args[@]}"
+      return 0
+    fi
+  else
+    if nix profile add --help >/dev/null 2>&1; then
+      info "Using 'nix profile add'"
+      nix profile add "$target" "${extra_args[@]}"
+      return 0
+    fi
+  fi
+
+  # Fall back to nix profile install (deprecated alias)
+  if [[ "$VERBOSE" == "true" ]]; then
+    debug "Falling back to 'nix profile install'..."
+  fi
+  if nix profile install --help >/dev/null 2>&1; then
+    warn "Using 'nix profile install' (deprecated alias)"
+    nix profile install "$target" "${extra_args[@]}"
+    return 0
+  fi
+
+  # Fall back to nix-env (legacy)
+  if [[ "$VERBOSE" == "true" ]]; then
+    debug "Falling back to 'nix-env -i'..."
+  fi
+  warn "Using 'nix-env -i' (legacy nix-env)"
+  nix-env -i "$target"
+  return 0
+}
+
+# Install from a store path using nix-store -r + nix profile add
+# Returns 0 on success, 1 on failure.
+install_from_store_path() {
+  local store_path="$1"
+
+  info "Installing from store path: $store_path"
+  debug "Cachix URL: $CACHIX_URL"
+
+  # Fetch from binary cache
+  debug "Fetching from binary cache with nix-store -r..."
+  if ! nix-store -r "$store_path" \
+    --option extra-substituters "$CACHIX_URL" \
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
+    --option narinfo-cache-negative-ttl 0; then
+    warn "Failed to fetch from binary cache"
+    return 1
+  fi
+
+  # Add to user profile
+  if ! nix_profile_install "$store_path" \
+    --option extra-substituters "$CACHIX_URL" \
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
+    warn "Profile install failed, binary available at: $store_path/bin"
+    return 1
+  fi
+}
+
+# Note: Git-based flake installation has been removed.
+# The installer only supports binary cache installation via nix-store.
+# This ensures fast, reproducible installs without requiring source builds.
+# To install from source, clone the repository and build manually:
+#   git clone https://github.com/blocksense-network/agent-harbor
+#   cd agent-harbor && nix build .#ah

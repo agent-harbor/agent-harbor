@@ -1,0 +1,66 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# systemd service unit for ah-fs-snapshots-daemon
+#
+# The ah-fs-snapshots-daemon provides filesystem snapshot support for Agent Harbor.
+# It needs to run as root because it requires privileges to mount ZFS/Btrfs snapshots
+# on behalf of unprivileged users. The daemon listens for snapshot requests from the
+# 'ah' CLI tool and handles the privileged mount operations.
+#
+# After installing the agent-harbor or agent-harbor-cli package, enable and start
+# this service:
+#
+#   sudo systemctl enable ah-fs-snapshots-daemon
+#   sudo systemctl start ah-fs-snapshots-daemon
+#
+# To check the service status:
+#
+#   systemctl status ah-fs-snapshots-daemon
+#   journalctl -u ah-fs-snapshots-daemon
+#
+# See: https://www.freedesktop.org/software/systemd/man/systemd.service.html
+
+[Unit]
+Description=Agent Harbor Filesystem Snapshots Daemon
+Documentation=https://github.com/agent-harbor/agent-harbor
+Documentation=man:ah-fs-snapshots-daemon(1)
+
+# Start after network and local filesystems are available
+After=network.target local-fs.target
+
+# Optional dependencies for ZFS/Btrfs support
+# These are "soft" dependencies - the service will start even if they're not present
+Wants=zfs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ah-fs-snapshots-daemon
+
+# Restart policy: restart on failure but not on clean exit
+Restart=on-failure
+RestartSec=5
+
+# Give the daemon time to clean up mounts on stop
+TimeoutStopSec=30
+
+# Security hardening - restrict capabilities while still allowing mount operations
+# The daemon needs CAP_SYS_ADMIN for mount operations
+NoNewPrivileges=no
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+# Allow writing to mount points and runtime directories
+ReadWritePaths=/mnt /var/lib/agent-harbor /run/agent-harbor
+
+# Restrict network access - daemon only needs local communication
+RestrictAddressFamilies=AF_UNIX AF_LOCAL
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ah-fs-snapshots-daemon
+
+[Install]
+WantedBy=multi-user.target

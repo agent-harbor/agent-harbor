@@ -67,7 +67,8 @@ on:
 # Do not cancel in-progress runs — a half-published release is worse than waiting.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # Cancel stale/stuck runs when a new commit is pushed to the same ref.
+  cancel-in-progress: true
 
 jobs:
   # --------------------------------------------------------------------------
@@ -101,99 +102,116 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       # =======================================================================
       # Lightweight packages (M17/M18) - Built with nfpm from portable binaries
       # These are smaller (~15-20MB) and use system dynamic linker.
       # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # M20: agent-harbor-ai-tools is built separately for modular AI tool installation
       # =======================================================================
       - name: Build lightweight agent-harbor-fs .deb package
-        run: nix develop -c just bundle-deb-fs
+        run: just bundle-deb-fs
 
       - name: Build lightweight agent-harbor-fs .rpm package
-        run: nix develop -c just bundle-rpm-fs
+        run: just bundle-rpm-fs
 
       - name: Build lightweight agent-harbor-cli .deb package
-        run: nix develop -c just bundle-deb-cli
+        run: just bundle-deb-cli
 
       - name: Build lightweight agent-harbor-cli .rpm package
-        run: nix develop -c just bundle-rpm-cli
+        run: just bundle-rpm-cli
+
+      # M20: Build AI tools package before agent-harbor (which depends on it)
+      - name: Build lightweight agent-harbor-ai-tools .deb package
+        run: just bundle-ai-tools-deb
+
+      - name: Build lightweight agent-harbor-ai-tools .rpm package
+        run: just bundle-ai-tools-rpm
 
       - name: Build lightweight agent-harbor .deb package
-        run: nix develop -c just bundle-deb
+        run: just bundle-deb
 
       - name: Build lightweight agent-harbor .rpm package
-        run: nix develop -c just bundle-rpm
+        run: just bundle-rpm
 
       - name: Build lightweight agent-harbor-fs .apk package
-        run: nix develop -c just bundle-apk-fs
+        run: just bundle-apk-fs
 
       - name: Build lightweight agent-harbor-cli .apk package
-        run: nix develop -c just bundle-apk-cli
+        run: just bundle-apk-cli
+
+      # M20: Build AI tools Alpine package
+      - name: Build lightweight agent-harbor-ai-tools .apk package
+        run: just bundle-ai-tools-apk
 
       - name: Build lightweight agent-harbor .apk package
-        run: nix develop -c just bundle-apk
+        run: just bundle-apk
 
       - name: Build lightweight agent-harbor-fs Arch package
-        run: nix develop -c just bundle-archlinux-fs
+        run: just bundle-archlinux-fs
 
       - name: Build lightweight agent-harbor-cli Arch package
-        run: nix develop -c just bundle-archlinux-cli
+        run: just bundle-archlinux-cli
+
+      # M20: Build AI tools Arch package
+      - name: Build lightweight agent-harbor-ai-tools Arch package
+        run: just bundle-ai-tools-arch
 
       - name: Build lightweight agent-harbor Arch package
-        run: nix develop -c just bundle-archlinux
+        run: just bundle-archlinux
 
       # =======================================================================
       # Nix bundler packages (M18) - Fully self-contained (~77MB)
       # These bundle the entire Nix store closure for offline/air-gapped use.
       # =======================================================================
       - name: Build Nix bundler agent-harbor-fs .deb package
-        run: nix develop -c just bundle-deb-fs-nix
+        run: just bundle-deb-fs-nix
 
       - name: Build Nix bundler agent-harbor-fs .rpm package
-        run: nix develop -c just bundle-rpm-fs-nix
+        run: just bundle-rpm-fs-nix
 
       - name: Build Nix bundler agent-harbor-cli .deb package
-        run: nix develop -c just bundle-deb-cli-nix
+        run: just bundle-deb-cli-nix
 
       - name: Build Nix bundler agent-harbor-cli .rpm package
-        run: nix develop -c just bundle-rpm-cli-nix
+        run: just bundle-rpm-cli-nix
 
       - name: Build Nix bundler agent-harbor .deb package
-        run: nix develop -c just bundle-deb-nix
+        run: just bundle-deb-nix
 
       - name: Build Nix bundler agent-harbor .rpm package
-        run: nix develop -c just bundle-rpm-nix
+        run: just bundle-rpm-nix
 
       - name: Build agent-harbor AppImage (Nix bundler)
-        run: nix develop -c just bundle-appimage
+        run: just bundle-appimage
 
       # Build portable binaries for distribution without package managers.
       # These are fully static musl builds with libseccomp and OpenSSL
       # statically linked — no external dependencies required.
       - name: Build portable agentfs-fuse binary
-        run: nix develop -c just build-portable-agentfs-fuse
+        run: just build-portable-agentfs-fuse
 
       - name: Build portable ah CLI binary
-        run: nix develop -c just build-portable-ah
+        run: just build-portable-ah
 
       - name: Build portable ah-fs-snapshots-daemon binary
-        run: nix develop -c just build-portable-ah-fs-snapshots-daemon
+        run: just build-portable-ah-fs-snapshots-daemon
 
       - name: Verify portable binaries
         run: |
-          nix develop -c just verify-portable-agentfs-fuse
-          nix develop -c just verify-portable-ah
-          nix develop -c just verify-portable-ah-fs-snapshots-daemon
+          just verify-portable-agentfs-fuse
+          just verify-portable-ah
+          just verify-portable-ah-fs-snapshots-daemon
 
       # Build musl static binaries (M16) for maximum portability.
       # These work on ANY Linux distribution including Alpine (musl-based),
       # older glibc systems (Ubuntu 20.04), and modern systems alike.
       - name: Build musl static ah CLI binary
-        run: nix develop -c just build-musl-ah
+        run: just build-musl-ah
 
       - name: Verify musl static binary on Alpine
-        run: nix develop -c just verify-musl-alpine result-ah-musl
+        run: just verify-musl-alpine result-ah-musl
 
       # Package all portable binaries into a single tarball for easy distribution.
       # The binaries are fully static musl builds — no lib/ directory needed.
@@ -205,7 +223,7 @@ jobs:
       # are available on NixOS runners.
       - name: Create portable binaries tarball
         run: |
-          nix develop -c bash -c '
+          bash -c '
             VERSION="${GITHUB_REF_NAME#v}"
             TARBALL_DIR="agent-harbor-portable-x86_64-linux"
 
@@ -233,7 +251,7 @@ jobs:
       # These are fully static (no library dependencies) and work on ANY Linux.
       - name: Create musl static binaries tarball
         run: |
-          nix develop -c bash -c '
+          bash -c '
             VERSION="${GITHUB_REF_NAME#v}"
             TARBALL_DIR="agent-harbor-static-x86_64-linux"
 
@@ -254,6 +272,20 @@ jobs:
             echo "Contents:"
             tar -tvf "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
           '
+
+      # M25: Verify portable/static tarballs have no Nix dependencies.
+      # The portable tarball should have no /nix/store references.
+      # The static tarball should contain fully static binaries.
+      - name: Verify portable tarball dependencies (M25)
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+
+          echo "Verifying portable tarball..."
+          ./scripts/verify-package-deps.sh "agent-harbor-portable-${VERSION}-x86_64-linux.tar.gz"
+
+          echo ""
+          echo "Verifying static tarball (should be fully static)..."
+          ./scripts/verify-package-deps.sh --check-static "agent-harbor-static-${VERSION}-x86_64-linux.tar.gz"
 
       - name: Collect artifacts
         run: |
@@ -289,6 +321,71 @@ jobs:
           echo ""
           echo "Nix bundler packages (for offline/air-gapped environments):"
           ls dist/*-nix*.deb dist/*-nix*.rpm 2>/dev/null || echo "  (none)"
+
+      # M25: Verify lightweight packages have no Nix store dependencies.
+      # This catches cases where patchelf failed to rewrite all library paths.
+      # We only check lightweight packages (not -nix packages, which intentionally
+      # include the Nix closure for offline/air-gapped environments).
+      - name: Verify package dependencies (M25)
+        run: |
+          echo "Verifying lightweight packages have no /nix/store dependencies..."
+          echo ""
+
+          FAILED=0
+
+          # Check .deb packages (excluding Nix bundler packages which have version 1.0)
+          # Nix bundler packages intentionally contain the full Nix closure
+          for pkg in dist/*.deb; do
+            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"_1.0_"* ]] && [[ ! "$pkg" == *"-nix"* ]]; then
+              echo "Checking: $(basename "$pkg")"
+              if ! ./scripts/verify-package-deps.sh "$pkg"; then
+                FAILED=1
+              fi
+              echo ""
+            fi
+          done
+
+          # Check .rpm packages (excluding Nix bundler packages which have version 1.0-1)
+          for pkg in dist/*.rpm; do
+            if [[ -f "$pkg" ]] && [[ ! "$pkg" == *"-1.0-1."* ]] && [[ ! "$pkg" == *"-nix"* ]]; then
+              echo "Checking: $(basename "$pkg")"
+              if ! ./scripts/verify-package-deps.sh "$pkg"; then
+                FAILED=1
+              fi
+              echo ""
+            fi
+          done
+
+          # Check .apk packages
+          for pkg in dist/*.apk; do
+            if [[ -f "$pkg" ]]; then
+              echo "Checking: $(basename "$pkg")"
+              if ! ./scripts/verify-package-deps.sh "$pkg"; then
+                FAILED=1
+              fi
+              echo ""
+            fi
+          done
+
+          # Check Arch Linux packages
+          for pkg in dist/*.pkg.tar.zst; do
+            if [[ -f "$pkg" ]]; then
+              echo "Checking: $(basename "$pkg")"
+              if ! ./scripts/verify-package-deps.sh "$pkg"; then
+                FAILED=1
+              fi
+              echo ""
+            fi
+          done
+
+          if [[ $FAILED -eq 1 ]]; then
+            echo ""
+            echo "ERROR: One or more packages have /nix/store dependencies!"
+            echo "These packages will not work on end-user systems without Nix."
+            exit 1
+          fi
+
+          echo "All lightweight packages verified - no /nix/store dependencies found."
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -346,12 +443,13 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       - name: Install dependencies
-        run: nix develop -c yarn install
+        run: yarn install
 
       - name: Build Electron Linux x64 packages
-        run: nix develop -c just build-electron-linux-x64
+        run: just build-electron-linux-x64
 
       - name: Collect x64 artifacts
         run: |
@@ -411,12 +509,13 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       - name: Install dependencies
-        run: nix develop -c yarn install
+        run: yarn install
 
       - name: Build Electron Linux arm64 packages
-        run: nix develop -c just build-electron-linux-arm64
+        run: just build-electron-linux-arm64
 
       - name: Collect arm64 artifacts
         run: |
@@ -512,6 +611,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       # Build the webui CSR static assets so they get embedded in the ah binary
       # via rust-embed. The Nix flake conditionally includes webui/app/dist/client/
@@ -519,7 +619,7 @@ jobs:
       # we must `git add --force` the build output (it's in .gitignore).
       - name: Build WebUI CSR assets for embedding
         run: |
-          nix develop -c bash -c '
+          bash -c '
             cd webui/app
             yarn install
             bash scripts/build-csr.sh
@@ -570,12 +670,13 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       # Build the webui CSR static assets so they get embedded in the ah binary
       # via rust-embed. See the x64 Docker job for detailed comments.
       - name: Build WebUI CSR assets for embedding
         run: |
-          nix develop -c bash -c '
+          bash -c '
             cd webui/app
             yarn install
             bash scripts/build-csr.sh
@@ -650,18 +751,17 @@ jobs:
           echo "Multi-arch manifest created for ${IMAGE_BASE}:${VERSION} and ${IMAGE_BASE}:latest"
 
   # --------------------------------------------------------------------------
-  # macOS App Bundle (AgentHarbor.app)
+  # macOS Electron App Bundle (Agent Harbor.app)
   #
-  # Signing follows Apple's inside-out order (TN2206):
-  #   1. Sign AgentFSKitExtension.appex (FSKit extension)
-  #   2. Sign AgentHarbor.app (host app)
-  #   3. Create and sign DMG
-  #   4. Notarize the DMG with Apple
-  #   5. Staple the notarization ticket
+  # Build pipeline:
+  #   1. Build all prerequisites (WebUI, CLI, AI agents, sandbox-tools, FSKit extension)
+  #   2. electron-builder creates .app bundle (unsigned)
+  #   3. Sign with rcodesign (inside-out: extension → app)
+  #   4. Create and sign DMG
+  #   5. Notarize the DMG with Apple
+  #   6. Staple the notarization ticket
   #
-  # The `build-agent-harbor-release` Justfile target handles steps 1-2.
-  # The CODESIGN_IDENTITY env var is read by the Justfile to select the
-  # Developer ID certificate imported into the ephemeral keychain.
+  # Each build produces an arch-specific bundle (arm64 or x64, not universal).
   #
   # See docs/contributors/how-to-set-up-production-code-signing.md
   # --------------------------------------------------------------------------
@@ -679,37 +779,42 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       # Import the Developer ID Application certificate into a temporary
       # keychain that is destroyed in the cleanup step. The partition list
       # grants codesign access without an interactive prompt.
       # Note: Uses /bin/bash explicitly to ensure access to macOS system tools
       # like 'security' which aren't available inside the Nix shell.
-      - name: Import Code Signing Certificate
+      # Extract the Developer ID Application certificate and private key
+      # as PEM files for rcodesign.
+      # rcodesign is a Rust-based code signing tool that reads certificates
+      # directly from PEM files without requiring the macOS keychain.
+      # This avoids the fragile keychain setup (create-keychain, import,
+      # unlock-keychain, set-key-partition-list, list-keychains) that fails
+      # on nix-darwin self-hosted runners lacking a proper GUI session context.
+      # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
+      - name: Prepare Code Signing Certificate
         shell: /bin/bash -e {0}
         env:
           CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
           CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
-          KEYCHAIN_PASSWORD: ${{ github.run_id }}
         run: |
-          echo "$CERTIFICATE" | base64 --decode > certificate.p12
+          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
+          mkdir -p "$CERT_DIR"
 
-          /usr/bin/security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
-          /usr/bin/security default-keychain -s build.keychain
-          /usr/bin/security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+          echo "$CERTIFICATE" | base64 --decode > /tmp/cert-modern.p12
 
-          /usr/bin/security import certificate.p12 \
-              -k build.keychain \
-              -P "$CERTIFICATE_PWD" \
-              -T /usr/bin/codesign
+          # The .p12 in GitHub Secrets uses modern AES-256 encryption.
+          # rcodesign's PFX parser may not handle modern formats, so we
+          # extract to PEM using macOS LibreSSL (/usr/bin/openssl) which
+          # reads modern PKCS12 natively.
+          /usr/bin/openssl pkcs12 -in /tmp/cert-modern.p12 \
+              -out "$CERT_DIR/cert-and-key.pem" \
+              -nodes -passin pass:"$CERTIFICATE_PWD"
+          rm -f /tmp/cert-modern.p12
 
-          # Allow codesign to access the keychain without an interactive prompt.
-          # Reference: https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development
-          /usr/bin/security set-key-partition-list \
-              -S apple-tool:,apple:,codesign: \
-              -s -k "$KEYCHAIN_PASSWORD" build.keychain
-
-          rm certificate.p12
+          echo "PEM certificate extracted to $CERT_DIR/"
 
       # Provisioning profiles must be placed in the standard macOS location so
       # that codesign and Xcode can discover them during the build.
@@ -753,27 +858,136 @@ jobs:
       # The profiles were installed in the "Install Provisioning Profiles" step.
       # If secrets are not configured, paths will point to non-existent files and
       # the build script will gracefully skip embedding (for development builds).
-      - name: Build AgentHarbor (Release)
+      # Verify the Xcode toolchain is available and properly configured.
+      # On nix-darwin self-hosted runners, the PATH inside Nix shells may not
+      # include /usr/bin, so swift/xcrun/xcode-select are unavailable.
+      # We use absolute paths here and configure xcode-select if needed.
+      - name: Verify Xcode toolchain
+        shell: /bin/bash -e {0}
+        run: |
+          echo "=== Xcode Diagnostic ==="
+          echo "Active developer dir: $(/usr/bin/xcode-select -p 2>&1 || echo 'NOT SET')"
+          echo "Swift location: $(/usr/bin/xcrun --find swift 2>&1 || echo 'NOT FOUND')"
+          echo "Searching for Xcode installations..."
+          /usr/bin/find /Applications -maxdepth 1 -name "Xcode*" -type d 2>/dev/null || true
+          /usr/bin/find /nix -name "swift" -type f 2>/dev/null | head -5 || true
+          ls -la /Library/Developer/ 2>/dev/null || echo "/Library/Developer/ does not exist"
+
+          if ! /usr/bin/xcrun --find swift &>/dev/null; then
+            echo "::warning::swift not found via xcrun, searching for Xcode installation..."
+            FOUND_XCODE=""
+            # Try common Xcode locations (including versioned Xcode installs)
+            for xcode_path in \
+              /Applications/Xcode.app/Contents/Developer \
+              /Applications/Xcode_*.app/Contents/Developer \
+              /Library/Developer/CommandLineTools; do
+              # Use find for glob patterns
+              for resolved in $xcode_path; do
+                if [ -d "$resolved" ]; then
+                  echo "Found Xcode at: $resolved"
+                  sudo /usr/bin/xcode-select --switch "$resolved"
+                  FOUND_XCODE="$resolved"
+                  break 2
+                fi
+              done
+            done
+
+            if [ -z "$FOUND_XCODE" ]; then
+              echo "::error::No Xcode installation found on this runner."
+              echo "Install Xcode or Xcode Command Line Tools on this macOS runner."
+              echo "  sudo xcode-select --install"
+              echo "  # or"
+              echo "  sudo xcode-select --switch /path/to/Xcode.app"
+              exit 1
+            fi
+          fi
+
+          # Verify swift works after any reconfiguration
+          /usr/bin/swift --version
+
+      # Build the Electron app bundle with all components:
+      #   - WebUI (static client build)
+      #   - CLI binaries (ah, ah-fs-snapshots-daemon) for current arch
+      #   - AI coding agents (codex, codex-acp, claude-code-acp) for current arch
+      #   - Portable sandbox-tools (GNU coreutils, bash, grep, etc.)
+      #   - FSKit extension (AgentFSKitExtension.appex, universal)
+      # electron-builder creates the .app bundle (unsigned — we sign with rcodesign next).
+      # The --dir flag creates the .app without packaging into DMG/PKG.
+      - name: Build Electron App
         env:
-          CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
+          # Disable electron-builder's auto-discovery of signing identities.
+          # Signing is handled by rcodesign in the next step.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # Skip codesign in the FSKit extension build script.
+          SKIP_CODESIGN: 1
           PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
           PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
-        run: nix develop -c just build-agent-harbor-release
+        run: |
+          # Build all prerequisites
+          nix develop --accept-flake-config -c just electron-build-webui
+          nix develop --accept-flake-config -c just build-cli-darwin-current-arch
+          nix develop --accept-flake-config -c just build-ai-agents-darwin
+          nix develop --accept-flake-config -c just build-sandbox-tools-darwin
+          nix develop --accept-flake-config -c just build-agentfs-extension-universal
 
-      # Create a CLI-only tarball for Homebrew and direct downloads.
-      # This packages the ah and ah-fs-snapshots-daemon binaries separately
-      # from the GUI .app bundle.
+          # Create the .app bundle (without signing or DMG packaging)
+          cd electron-app && nix develop --accept-flake-config -c yarn electron-builder --mac --dir
+
+          # Determine the output directory
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+          esac
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "Built: electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+
+      # Sign the Electron app bundle using rcodesign with PEM certificate/key.
+      # This avoids the macOS keychain entirely, working around the
+      # "no identity found" error from Apple's codesign on headless
+      # nix-darwin CI runners.
+      # We sign inside-out per Apple TN2206: extension first, then app.
+      - name: Sign App Bundle
+        run: |
+          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+          esac
+          APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+
+          echo "🔐 Signing extension bundle..."
+          nix develop --accept-flake-config -c rcodesign sign \
+              --pem-source "$CERT_DIR/cert-and-key.pem" \
+              --for-notarization \
+              --entitlements-xml-file "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+              "$APP/Contents/Extensions/AgentFSKitExtension.appex"
+
+          echo "🔐 Signing app bundle..."
+          nix develop --accept-flake-config -c rcodesign sign \
+              --pem-source "$CERT_DIR/cert-and-key.pem" \
+              --for-notarization \
+              --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
+              "$APP"
+
+      # Build the CLI binaries for a standalone tarball (Homebrew, direct downloads).
+      # The CLI is also bundled inside the Electron .app above, but we provide
+      # a separate tarball for users who only want the CLI without the GUI.
       - name: Package CLI tarball
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           ARCH="$(uname -m)"
-          # Map uname -m to our naming convention
           case "$ARCH" in
-            arm64) ARCH_NAME="arm64" ;;
-            x86_64) ARCH_NAME="x86_64" ;;
+            arm64) ARCH_NAME="arm64"; TRIPLE="aarch64-apple-darwin" ;;
+            x86_64) ARCH_NAME="x86_64"; TRIPLE="x86_64-apple-darwin" ;;
             *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
           esac
-          BUILD_DIR="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release"
+          # CLI binaries were already built by build-cli-darwin-current-arch
+          BUILD_DIR="target/${TRIPLE}/release"
           mkdir -p "ah-macos-${ARCH_NAME}"
           cp "${BUILD_DIR}/ah" "ah-macos-${ARCH_NAME}/"
           cp "${BUILD_DIR}/ah-fs-snapshots-daemon" "ah-macos-${ARCH_NAME}/"
@@ -789,39 +1003,87 @@ jobs:
       # Create a compressed DMG from the signed .app bundle, then sign the
       # DMG itself so that Gatekeeper can verify it before mounting.
       - name: Create DMG
-        env:
-          CODESIGN_IDENTITY: ${{ secrets.PROD_MACOS_SIGNING_IDENTITY }}
         run: |
-          APP="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
           VERSION="${GITHUB_REF_NAME#v}"
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            arm64) ARCH_NAME="arm64" ;;
+            x86_64) ARCH_NAME="x64" ;;
+            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+          esac
+          APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
 
-          hdiutil create -volname "AgentHarbor" \
+          /usr/bin/hdiutil create -volname "AgentHarbor" \
               -srcfolder "$APP" \
               -ov -format UDZO \
               "AgentHarbor-${VERSION}.dmg"
 
-          codesign --sign "$CODESIGN_IDENTITY" --timestamp "AgentHarbor-${VERSION}.dmg"
+          echo "🔐 Signing DMG..."
+          nix develop --accept-flake-config -c rcodesign sign \
+              --pem-source "$CERT_DIR/cert-and-key.pem" \
+              --for-notarization \
+              "AgentHarbor-${VERSION}.dmg"
 
       # Submit the DMG to Apple's notary service and wait for approval.
       # Notarization is skipped in dry-run mode to avoid consuming Apple
       # notarization quota during testing.
+      #
+      # NOTE: The local `just notarize-local` script performs these same
+      # notarize + staple + verify steps using `rcodesign` instead of
+      # `notarytool`/`stapler`. The steps are kept separate here for
+      # better visibility in the GitHub Actions UI (each step shows its
+      # own status, logs, and timing) and for conditional dry-run skipping.
+      #
+      # TODO: Unify local and CI into shared `just` targets:
+      #   1. Switch local signing from `codesign --sign CODESIGN_IDENTITY` to
+      #      `rcodesign sign --pem-source`, matching CI. Developers would export
+      #      their signing cert as PEM and configure it in env (same as CI secrets).
+      #   2. Switch CI from `notarytool` + `stapler` to `rcodesign notary-submit --staple`,
+      #      matching the local script (eliminates "Prepare Notarization Key" step
+      #      and xcrun dependency).
+      #   3. Unify DMG creation to use `just build-dmg` in CI (currently CI uses
+      #      raw hdiutil without background image styling, which requires GUI access).
+      #   4. Both local and CI would then share the same `just` targets and the same
+      #      env vars (signing PEM, NOTARY_API_KEY, NOTARY_API_KEY_ID,
+      #      NOTARY_API_ISSUER_ID) configured in ~/.config/agent-harbor-dev/env
+      #      locally and in GitHub Actions secrets for CI.
       - name: Notarize
         if: ${{ !inputs.dry_run }}
+        timeout-minutes: 30
+        shell: /bin/bash -e {0}
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          xcrun notarytool submit "AgentHarbor-${VERSION}.dmg" \
-              --key ~/private_keys/AuthKey.p8 \
-              --key-id "${{ secrets.NOTARY_API_KEY_ID }}" \
-              --issuer "${{ secrets.NOTARY_API_ISSUER_ID }}" \
-              --wait
+          DMG="AgentHarbor-${VERSION}.dmg"
+          NOTARY_ARGS=(
+            --key ~/private_keys/AuthKey.p8
+            --key-id "$NOTARY_KEY_ID"
+            --issuer "$NOTARY_ISSUER_ID"
+          )
+
+          # Submit and wait up to 20 minutes for Apple to process.
+          # Note: Apple's notarization service can experience multi-day outages
+          # where all submissions stay "In Progress" indefinitely. The --timeout
+          # flag prevents CI from hanging in such cases.
+          /usr/bin/xcrun notarytool submit "$DMG" \
+              "${NOTARY_ARGS[@]}" \
+              --wait --timeout 20m
+
+          # Show recent submission history for diagnostics
+          echo "--- Recent notarization submissions ---"
+          /usr/bin/xcrun notarytool history "${NOTARY_ARGS[@]}" 2>&1 | head -30 || true
 
       # Staple the notarization ticket into the DMG so that Gatekeeper can
       # verify it offline without contacting Apple's servers.
       - name: Staple Notarization Ticket
         if: ${{ !inputs.dry_run }}
+        shell: /bin/bash -e {0}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          xcrun stapler staple "AgentHarbor-${VERSION}.dmg"
+          /usr/bin/xcrun stapler staple "AgentHarbor-${VERSION}.dmg"
 
       # Verify the signed and notarized DMG passes Gatekeeper assessment.
       # This runs comprehensive checks:
@@ -831,11 +1093,14 @@ jobs:
       #   - Correct entitlements for FSKit extension
       #   - CLI binary signatures with hardened runtime
       #   - Consistent signing identity across all components
+      # Run inside nix develop to ensure grep/sed/etc. are available
+      # (nix-darwin runners don't have these on the base system PATH).
       - name: Verify Signatures
         if: ${{ !inputs.dry_run }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          ./scripts/verify-macos-signing.sh "AgentHarbor-${VERSION}.dmg"
+          nix develop --accept-flake-config -c \
+              ./scripts/verify-macos-signing.sh "AgentHarbor-${VERSION}.dmg"
 
       # For dry-run builds, verify the unsigned/locally-signed artifacts.
       # This catches signing issues before committing to a full release.
@@ -844,7 +1109,8 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           # Skip Gatekeeper and notarization checks for dry-run (not notarized)
-          ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "AgentHarbor-${VERSION}.dmg"
+          nix develop --accept-flake-config -c \
+              ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "AgentHarbor-${VERSION}.dmg"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
@@ -853,15 +1119,13 @@ jobs:
           path: AgentHarbor-*.dmg
           retention-days: 7
 
-      # Always destroy the ephemeral keychain and remove sensitive files,
-      # even if earlier steps failed. This prevents credentials from
-      # persisting on the self-hosted runner between jobs.
-      # Note: Uses /bin/bash explicitly to ensure access to macOS 'security' command.
-      - name: Clean Up Keychain and Credentials
+      # Always remove sensitive files, even if earlier steps failed.
+      # This prevents credentials from persisting on the self-hosted runner.
+      - name: Clean Up Credentials
         if: always()
-        shell: /bin/bash -e {0}
         run: |
-          /usr/bin/security delete-keychain build.keychain || true
+          CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
+          rm -rf "$CERT_DIR" || true
           rm -f ~/private_keys/AuthKey.p8 || true
           # Remove provisioning profiles (may not exist if secrets weren't configured)
           rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
@@ -957,6 +1221,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       - name: Download Linux CLI packages
         uses: actions/download-artifact@v4
@@ -1020,7 +1285,7 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           # Build the APT repository
-          nix develop -c just build-apt-repo dist/packages dist/apt-repo
+          just build-apt-repo dist/packages dist/apt-repo
 
       - name: Build YUM repository
         env:
@@ -1028,15 +1293,15 @@ jobs:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           # Build the YUM repository
-          nix develop -c just build-yum-repo dist/packages dist/yum-repo
+          just build-yum-repo dist/packages dist/yum-repo
 
       # Alpine and Arch repos are built without signing for now (GPG signing
       # for these formats uses different mechanisms than APT/YUM).
       - name: Build Alpine APK repository
-        run: nix develop -c just build-alpine-repo-unsigned dist/packages dist/apk-repo
+        run: just build-alpine-repo-unsigned dist/packages dist/apk-repo
 
       - name: Build Arch Linux repository
-        run: nix develop -c just build-arch-repo-unsigned dist/packages dist/arch-repo
+        run: just build-arch-repo-unsigned dist/packages dist/arch-repo
 
       - name: Verify APT repository installation
         run: ./scripts/verify-apt-repo.sh --skip-gui dist/apt-repo
@@ -1080,7 +1345,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: nix develop -c just upload-repos
+        run: just upload-repos
 
       - name: Clean up GPG keys
         if: always()
@@ -1091,14 +1356,13 @@ jobs:
           rm -rf ~/.gnupg/gpg-agent.conf ~/.gnupg/gpg.conf 2>/dev/null || true
 
   # --------------------------------------------------------------------------
-  # Generate Install Manifest
+  # Generate Install Script
   #
-  # Evaluates nix store paths for all supported platforms in one job,
-  # then generates store-paths.json for the install script to use.
-  # This avoids needing to capture outputs from multiple architecture-specific jobs.
+  # Evaluates nix store paths for all supported platforms and embeds them
+  # directly into the bundled install script. No external JSON file needed.
   # --------------------------------------------------------------------------
-  generate-install-manifest:
-    name: Generate install manifest
+  generate-install-script:
+    name: Generate install script
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
@@ -1111,39 +1375,18 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
-      - name: Evaluate store paths for all platforms
+      - name: Generate install script with embedded store paths
         run: |
           mkdir -p dist
+          just generate-install-script dist
 
-          # Evaluate store paths for all platforms using nix eval
-          X86_64_LINUX_PATH=$(nix eval --json .#packages.x86_64-linux.ah.outPath | jq -r '.')
-          AARCH64_LINUX_PATH=$(nix eval --json .#packages.aarch64-linux.ah.outPath | jq -r '.')
-          AARCH64_DARWIN_PATH=$(nix eval --json .#packages.aarch64-darwin.ah.outPath | jq -r '.')
-
-          CREATED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-          # Generate store-paths.json
-          cat > dist/store-paths.json <<EOF
-          {
-            "version": "${GITHUB_REF_NAME}",
-            "created_at": "${CREATED_AT}",
-            "store_paths": {
-              "x86_64-linux": "${X86_64_LINUX_PATH}",
-              "aarch64-linux": "${AARCH64_LINUX_PATH}",
-              "aarch64-darwin": "${AARCH64_DARWIN_PATH}"
-            }
-          }
-          EOF
-
-          echo "Generated store-paths.json:"
-          cat dist/store-paths.json
-
-      - name: Upload store-paths.json
+      - name: Upload install script
         uses: actions/upload-artifact@v4
         with:
-          name: store-paths-json
-          path: dist/store-paths.json
+          name: install-script
+          path: dist/install.sh
           retention-days: 7
 
   # --------------------------------------------------------------------------
@@ -1163,7 +1406,7 @@ jobs:
         build-docker-amd64,
         build-macos,
         build-and-upload-repos,
-        generate-install-manifest,
+        generate-install-script,
       ]
     # Use always() so this job runs even if optional jobs (macOS) fail.
     # The explicit success checks ensure we don't publish if required Linux jobs fail.
@@ -1214,10 +1457,10 @@ jobs:
           name: macos-cli-tarball
           path: dist/
 
-      - name: Download store-paths.json
+      - name: Download install script
         uses: actions/download-artifact@v4
         with:
-          name: store-paths-json
+          name: install-script
           path: dist/
 
       - name: Download portable Linux binaries
@@ -1234,7 +1477,7 @@ jobs:
         run: |
           # Run inside nix develop but write to file inside the script
           # to avoid nix shell banner being captured in the JSON output.
-          nix develop -c bash -c './scripts/collect-size-metrics.sh --packages > package-sizes.json'
+          bash -c './scripts/collect-size-metrics.sh --packages > package-sizes.json'
 
       - name: Store package size benchmark
         uses: benchmark-action/github-action-benchmark@v1

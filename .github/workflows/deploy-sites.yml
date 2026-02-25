@@ -4,27 +4,25 @@
 name: Deploy sites
 
 on:
+  # Run on PRs to show pending status immediately
+  pull_request:
+    branches: [main]
+
   # Enable option to manually run the action:
   workflow_dispatch:
 
-  # Deploy previews on PRs that target `main`:
-  pull_request:
-    branches:
-      - main
-
-  # Deploy production on pushes to `main`:
-  push:
-    branches:
-      - main
-
-  # Run the pipeline for each PR part of merge queues as well
-  merge_group:
+  # Deploy after CI succeeds (ensures packages are built and in Cachix)
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
+    branches: [main, '**']
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Job 1: Deploy Docs site (runs immediately, no dependency on CI)
   deploy-docs-site:
     name: Deploy Docs site
     uses: ./.github/workflows/reusable-deploy-site.yml
@@ -42,6 +40,7 @@ jobs:
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
 
+  # Job 2: Deploy WebUI (runs immediately, no dependency on CI)
   deploy-webui:
     name: Deploy WebUI
     uses: ./.github/workflows/reusable-deploy-site.yml
@@ -59,6 +58,7 @@ jobs:
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
 
+  # Job 3: Deploy WebUI Storybook (runs immediately, no dependency on CI)
   deploy-webui-storybook:
     name: Deploy WebUI Storybook
     uses: ./.github/workflows/reusable-deploy-site.yml
@@ -76,6 +76,7 @@ jobs:
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
 
+  # Job 4: Deploy Website (runs immediately, no dependency on CI)
   deploy-website:
     name: Deploy Website
     uses: ./.github/workflows/reusable-deploy-site.yml
@@ -94,35 +95,14 @@ jobs:
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
       NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
 
-  deploy-install-script:
-    name: Deploy Install with Nix Script
-    uses: ./.github/workflows/reusable-deploy-site.yml
-    with:
-      label: Install Script
-      cf_project: agent-harbor-install
-      build_command: just generate-install-script apps/docs.agent-harbor.com/public
-      dist_path: apps/docs.agent-harbor.com/public
-    permissions:
-      contents: read
-    secrets:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
-      NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
-      NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
+  # Note: Install script deployment has been moved to nix-ci.yml
 
+  # Job 5: Comment deployment links on PR
   comment-deployments:
     name: Comment all deployment links
     runs-on: ubuntu-latest
     if: github.event.pull_request.number && always()
-    needs:
-      [
-        deploy-docs-site,
-        deploy-webui,
-        deploy-webui-storybook,
-        deploy-website,
-        deploy-install-script,
-      ]
+    needs: [deploy-docs-site, deploy-webui, deploy-webui-storybook, deploy-website]
     permissions:
       pull-requests: write
     steps:
@@ -141,4 +121,3 @@ jobs:
             | WebUI | ${{ needs.deploy-webui.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
             | WebUI Storybook | ${{ needs.deploy-webui-storybook.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
             | Website | ${{ needs.deploy-website.outputs.deployment-url }} | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |
-            | Install Script | ${{ needs.deploy-install-script.outputs.deployment-url }}/install.sh | ${{ github.event.pull_request.updated_at }} | `${{ github.sha }}` |

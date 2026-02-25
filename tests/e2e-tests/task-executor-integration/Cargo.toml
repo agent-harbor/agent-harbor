@@ -32,16 +32,18 @@ ah-rest-client = { workspace = true }
 ah-rest-server = { workspace = true }
 ah-scenario-format = { workspace = true }
 
-# LLM API proxy support
-llm-api-proxy = { workspace = true }
-
 # Core dependencies
 anyhow = "1.0"
 async-trait = "0.1"
-thiserror = "1.0"
-tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# LLM API proxy support
+llm-api-proxy = { workspace = true }
+
+# Unix signal handling
+nix = { version = "0.30", features = ["signal"] }
+
+# HTTP client for health checks
+reqwest = { version = "0.12", features = ["json"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -50,15 +52,13 @@ serde_yaml = "0.9"
 
 # Testing utilities
 tempfile = "3.8"
+thiserror = "1.0"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # UUID generation
 uuid = { version = "1.0", features = ["v4"] }
-
-# HTTP client for health checks
-reqwest = { version = "0.12", features = ["json"] }
-
-# Unix signal handling
-nix = { version = "0.30", features = ["signal"] }
 
 [dev-dependencies]
 serial_test = { workspace = true }

@@ -21,15 +21,15 @@ ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+
+# Aliases for SSZ crates (matching recorder pattern)
+ssz = { package = "ethereum_ssz", version = "0.8" }
+ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
 thiserror = { workspace = true }
 url = { workspace = true }
 utoipa = { version = "4.0", features = ["chrono", "uuid"], optional = true }
 uuid = { version = "1.0", features = ["v4", "serde"] }
 validator = { version = "0.18", features = ["derive"] }
-
-# Aliases for SSZ crates (matching recorder pattern)
-ssz = { package = "ethereum_ssz", version = "0.8" }
-ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
 
 [dev-dependencies]
 tokio = { workspace = true }

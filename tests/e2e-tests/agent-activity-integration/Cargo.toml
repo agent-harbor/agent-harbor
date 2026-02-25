@@ -50,26 +50,26 @@ name = "test-pipeline-filter"
 path = "programs/test_pipeline_filter.rs"
 
 [dependencies]
-clap = { version = "4.5", features = ["derive"] }
-# libc for low-level process operations (fork, wait, etc.)
-libc = "0.2"
-# signal-hook for portable signal handling
-signal-hook = "0.3"
+
+# Dependencies for E2E test harness with real command tracing
+ah-agents = { workspace = true }
+ah-command-trace-e2e-tests = { workspace = true }
 
 # Dependencies for screenshot test harness
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-tui = { workspace = true }
+anyhow = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
 insta = { version = "1.40", features = ["json"] }
+# libc for low-level process operations (fork, wait, etc.)
+libc = "0.2"
 ratatui = "0.29"
 regex = "1.0"
 serde_json = { workspace = true }
-
-# Dependencies for E2E test harness with real command tracing
-ah-agents = { workspace = true }
-ah-command-trace-e2e-tests = { workspace = true }
-anyhow = { workspace = true }
+# signal-hook for portable signal handling
+signal-hook = "0.3"
 tempfile = "3"
 tokio = { version = "1", features = [
   "macros",

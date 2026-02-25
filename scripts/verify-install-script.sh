@@ -665,6 +665,174 @@ test_no_sudo_error() {
 }
 
 # ============================================================================
+# M24: AI Tools Package Selection Tests
+# ============================================================================
+
+test_with_ai_tools_flag() {
+  log_step "Testing: --with-ai-tools flag in dry-run mode"
+
+  # Test --cli-only --with-ai-tools
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --cli-only --with-ai-tools --no-color 2>&1) || true
+
+  # Check that AI tools info message appears
+  if ! echo "${OUTPUT}" | grep -q "AI tools: Will also install agent-harbor-ai-tools"; then
+    log_error "Missing 'AI tools: Will also install' message with --cli-only --with-ai-tools"
+    record_fail "--with-ai-tools flag (cli-only)"
+    return 1
+  fi
+
+  # Check that agent-harbor-ai-tools appears in packages list
+  if ! echo "${OUTPUT}" | grep -q "agent-harbor-ai-tools"; then
+    log_error "agent-harbor-ai-tools not listed in packages to install"
+    record_fail "--with-ai-tools flag (package list)"
+    return 1
+  fi
+
+  # Test --fs-only --with-ai-tools
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --fs-only --with-ai-tools --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "AI tools: Will also install agent-harbor-ai-tools"; then
+    log_error "Missing AI tools message with --fs-only --with-ai-tools"
+    record_fail "--with-ai-tools flag (fs-only)"
+    return 1
+  fi
+
+  # Test WITH_AI_TOOLS environment variable
+  OUTPUT=$(WITH_AI_TOOLS=true "${INSTALL_SCRIPT}" --dry-run --cli-only --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "AI tools: Will also install agent-harbor-ai-tools"; then
+    log_error "WITH_AI_TOOLS=true environment variable does not work"
+    record_fail "--with-ai-tools flag (env var)"
+    return 1
+  fi
+
+  record_pass "--with-ai-tools flag (all variations)"
+  return 0
+}
+
+test_no_ai_tools_flag() {
+  log_step "Testing: --no-ai-tools flag in dry-run mode"
+
+  # Test --full --no-ai-tools - should switch to agent-harbor-cli
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --full --no-ai-tools --no-color 2>&1) || true
+
+  # Check that it says "AI tools: not included"
+  if ! echo "${OUTPUT}" | grep -q "AI tools: not included"; then
+    log_error "Missing 'AI tools: not included' message with --full --no-ai-tools"
+    record_fail "--no-ai-tools flag (message)"
+    return 1
+  fi
+
+  # Check that package variant switches to agent-harbor-cli (not the combined agent-harbor)
+  if ! echo "${OUTPUT}" | grep -q "Package variant: agent-harbor-cli"; then
+    log_error "--full --no-ai-tools should switch to agent-harbor-cli package"
+    record_fail "--no-ai-tools flag (package switch)"
+    return 1
+  fi
+
+  # Test NO_AI_TOOLS environment variable
+  OUTPUT=$(NO_AI_TOOLS=true "${INSTALL_SCRIPT}" --dry-run --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "AI tools: not included"; then
+    log_error "NO_AI_TOOLS=true environment variable does not work"
+    record_fail "--no-ai-tools flag (env var)"
+    return 1
+  fi
+
+  record_pass "--no-ai-tools flag (all variations)"
+  return 0
+}
+
+test_full_includes_ai_tools_by_default() {
+  log_step "Testing: --full includes AI tools by default"
+
+  # Test default (--full)
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --no-color 2>&1) || true
+
+  # Check that AI tools are included via dependency
+  if ! echo "${OUTPUT}" | grep -q "AI tools: included (via agent-harbor package dependency)"; then
+    log_error "--full should include AI tools via package dependency"
+    record_fail "Full includes AI tools by default"
+    return 1
+  fi
+
+  # Explicit --full should also show AI tools included
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --full --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "AI tools: included (via agent-harbor package dependency)"; then
+    log_error "Explicit --full should include AI tools via package dependency"
+    record_fail "Full includes AI tools by default (explicit)"
+    return 1
+  fi
+
+  record_pass "Full includes AI tools by default"
+  return 0
+}
+
+test_cli_only_excludes_ai_tools_by_default() {
+  log_step "Testing: --cli-only excludes AI tools by default"
+
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --cli-only --no-color 2>&1) || true
+
+  # Check that AI tools are NOT included
+  if ! echo "${OUTPUT}" | grep -q "AI tools: not included"; then
+    log_error "--cli-only should NOT include AI tools by default"
+    record_fail "CLI-only excludes AI tools by default"
+    return 1
+  fi
+
+  # Check that agent-harbor-ai-tools is NOT in the output
+  if echo "${OUTPUT}" | grep -q "agent-harbor-ai-tools"; then
+    log_error "--cli-only should not mention agent-harbor-ai-tools package"
+    record_fail "CLI-only excludes AI tools by default (package)"
+    return 1
+  fi
+
+  record_pass "CLI-only excludes AI tools by default"
+  return 0
+}
+
+test_dry_run_shows_ai_tools() {
+  log_step "Testing: --dry-run shows AI tools when applicable"
+
+  # Test dry-run with --cli-only --with-ai-tools shows AI tools verification
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --cli-only --with-ai-tools --no-color 2>&1) || true
+
+  # Check that dry-run shows AI tools verification commands
+  if ! echo "${OUTPUT}" | grep -q "codex --version"; then
+    log_error "Dry-run should show 'codex --version' verification when AI tools are selected"
+    record_fail "Dry-run shows AI tools (codex)"
+    return 1
+  fi
+
+  if ! echo "${OUTPUT}" | grep -q "codex-acp --version"; then
+    log_error "Dry-run should show 'codex-acp --version' verification when AI tools are selected"
+    record_fail "Dry-run shows AI tools (codex-acp)"
+    return 1
+  fi
+
+  if ! echo "${OUTPUT}" | grep -q "claude-code-acp --version"; then
+    log_error "Dry-run should show 'claude-code-acp --version' verification when AI tools are selected"
+    record_fail "Dry-run shows AI tools (claude-code-acp)"
+    return 1
+  fi
+
+  record_pass "Dry-run shows AI tools (all binaries)"
+  return 0
+}
+
+test_ai_tools_mutual_exclusivity() {
+  log_step "Testing: --with-ai-tools and --no-ai-tools mutual exclusivity"
+
+  # Test --with-ai-tools --no-ai-tools (should fail)
+  OUTPUT=$("${INSTALL_SCRIPT}" --dry-run --with-ai-tools --no-ai-tools --no-color 2>&1) || true
+  if ! echo "${OUTPUT}" | grep -q "mutually exclusive"; then
+    log_error "--with-ai-tools --no-ai-tools should fail with mutual exclusivity error"
+    record_fail "AI tools mutual exclusivity"
+    return 1
+  fi
+
+  record_pass "AI tools mutual exclusivity"
+  return 0
+}
+
+# ============================================================================
 # Main
 # ============================================================================
 
@@ -682,6 +850,14 @@ main() {
   test_with_gui_flag || true
   test_package_variant_flags || true
   test_mutual_exclusivity || true
+
+  # M24: AI tools package selection tests
+  test_with_ai_tools_flag || true
+  test_no_ai_tools_flag || true
+  test_full_includes_ai_tools_by_default || true
+  test_cli_only_excludes_ai_tools_by_default || true
+  test_dry_run_shows_ai_tools || true
+  test_ai_tools_mutual_exclusivity || true
 
   # Run container tests unless syntax-only
   if [[ "${SYNTAX_ONLY}" != "true" ]]; then

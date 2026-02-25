@@ -59,6 +59,7 @@
         autotoolsBuildDeps
         playwrightTools
         nativeBuildTools
+        dataProcessingTools
         ;
 
       # Yarn plugins
@@ -79,6 +80,7 @@
         ++ autotoolsBuildDeps
         ++ playwrightTools
         ++ nativeBuildTools
+        ++ dataProcessingTools
         ++ pythonCompressionLibs
         ++ [
           rustToolchain
@@ -156,6 +158,9 @@
           pkgs.p7zip # 7zip for electron-builder (USE_SYSTEM_7ZA=true avoids dynamically linked 7zip-bin)
           pkgs.fpm # Ruby-based packaging tool for electron-builder (USE_SYSTEM_FPM=true avoids dynamically linked fpm)
           pkgs.rpm # rpmbuild for creating .rpm packages (required by fpm when building RPMs)
+          pkgs.cpio # For extracting .rpm packages (rpm2cpio | cpio)
+          pkgs.libarchive # Provides bsdtar for reliable RPM/tar extraction (used by verify-package-deps.sh)
+          pkgs.zstd # For extracting Arch .pkg.tar.zst packages
           pkgs.squashfsTools # mksquashfs for electron-builder AppImage (USE_SYSTEM_MKSQUASHFS=true)
           # M17: nfpm for lightweight deb/rpm packaging from portable binaries
           pkgs.nfpm # Packaging tool for creating .deb/.rpm from config files
@@ -189,6 +194,12 @@
         xcodegen-cached
         # Provide a reproducible Chrome for Puppeteer on macOS (unfree)
         pkgs.google-chrome
+        # rcodesign: Rust-based Apple code signing tool that works without the
+        # macOS keychain. Used on CI (nix-darwin self-hosted runners) where the
+        # Security framework's codesign binary cannot reliably access keychain
+        # identities due to missing GUI session context.
+        # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
+        pkgs.rcodesign
       ];
 
       # Override videoTools to use cached mpv on Darwin
@@ -261,6 +272,15 @@
             # Clean up environment variables that might point to wrong tools
             unset DEVELOPER_DIR
             unset SDKROOT
+
+            # Ensure macOS system tools (swift, xcrun, codesign, xcodebuild,
+            # etc.) are available. The devshell uses system-installed Xcode
+            # (see comment in darwinPackages above), but nix-darwin shells
+            # don't include /usr/bin in PATH by default. This is critical
+            # for CI runners where the daemon user has a minimal PATH.
+            if [[ ":$PATH:" != *":/usr/bin:"* ]]; then
+              export PATH="$PATH:/usr/bin"
+            fi
             ${detectChromiumRevision}
 
             # Detect the platform-specific chrome directory (chrome-mac-arm64, chrome-mac, chrome-mac-x64)

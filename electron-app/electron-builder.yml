@@ -17,31 +17,27 @@ files:
   - '!*.md'
 
 # macOS configuration
+# We build arch-specific bundles (one for arm64, one for x64) rather than
+# universal binaries. Each bundle only contains binaries for its target arch.
+# The arch is determined by the build machine or --arm64/--x64 CLI flag.
 mac:
   icon: assets/icon.icns
   category: public.app-category.developer-tools
   target:
     - target: dmg
-      arch:
-        - universal
     - target: pkg
-      arch:
-        - universal
   hardenedRuntime: true
   gatekeeperAssess: false
   entitlements: build-resources/entitlements.mac.plist
   entitlementsInherit: build-resources/entitlements.mac.plist
-  # For universal builds: pattern for files that are identical in both arch builds.
-  # These files won't be lipo-merged - the x64 version will be used as-is.
-  # This includes:
-  # - Already universal binaries (FSKit extension built by: just build-agentfs-extension-universal)
-  # - Separate arch-specific binaries we want to keep as-is (CLI binaries for arm64/x64)
-  # Pattern uses minimatch syntax with matchBase:true (basename matching for simple patterns)
-  x64ArchFiles: '**/{AgentFSKitExtension,ah-*,ah}'
   # Code signing configuration (uses environment variables)
   # Set APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID for notarization
-  # Bundle CLI binaries for ah webui subprocess
-  # Built by: just build-cli-darwin-universal (or arch-specific)
+  #
+  # Bundle CLI and AI agent binaries for the current architecture.
+  # The arch suffix (arm64/x64) is kept in filenames because the runtime
+  # resolver (ah-webui-subprocess.ts, cli-symlink.ts) uses process.arch
+  # to select the correct binary.
+  # Built by: just build-cli-darwin-arm64 (or build-cli-darwin-x64)
   extraResources:
     - from: ../target/aarch64-apple-darwin/release/ah
       to: cli/ah-arm64
@@ -51,12 +47,40 @@ mac:
       to: cli/ah-x64
       filter:
         - '**/*'
-    - from: ../target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-arm64
+    - from: ../target/aarch64-apple-darwin/release/codex
+      to: cli/codex-arm64
       filter:
         - '**/*'
-    - from: ../target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon
-      to: cli/ah-fs-snapshots-daemon-x64
+    - from: ../target/x86_64-apple-darwin/release/codex
+      to: cli/codex-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-apple-darwin/release/codex-acp
+      to: cli/codex-acp-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/codex-acp
+      to: cli/codex-acp-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-apple-darwin/release/claude-code-acp
+      to: cli/claude-code-acp-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/claude-code-acp
+      to: cli/claude-code-acp-x64
+      filter:
+        - '**/*'
+    # Sandbox tools: non-SIP GNU binaries for DYLD_INSERT_LIBRARIES interpose shims.
+    # These are portable copies (no /nix/store references) of coreutils, bash, grep, etc.
+    # Built by: just build-sandbox-tools-darwin
+    # See: specs/Public/Packaging.md §Sandbox Tools Rationale
+    - from: ../nix-out/sandbox-tools/bin
+      to: sandbox-tools/bin
+      filter:
+        - '**/*'
+    - from: ../nix-out/sandbox-tools/lib
+      to: sandbox-tools/lib
       filter:
         - '**/*'
   # Bundle FSKit extension for macOS 15.4+ AgentFS support

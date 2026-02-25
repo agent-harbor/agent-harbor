@@ -16,7 +16,16 @@
       ...
     }:
     let
-      inherit (pkgs.stdenv.hostPlatform) isLinux;
+      inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+
+      # Common hashes for git dependencies (used by all workspace builds)
+      gitDepHashes = {
+        "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
+        "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
+        "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
+        "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
+        "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-wy9KqHHrMPFZwC2stBNuOqTSXeVWMzPgJ7LUlyg4s24=";
+      };
 
       # Import AI coding agents musl builds (for cross-distro compatibility)
       aiMuslBuilds = import ./ai-coding-agents-musl.nix {
@@ -25,6 +34,8 @@
       };
 
       # Rust workspace source files
+      # NOTE: Must include ALL workspace.members from Cargo.toml
+      # workspace.exclude does NOT exclude explicitly listed members!
       fs = pkgs.lib.fileset;
 
       # When webui CSR assets have been pre-built (e.g. by CI before `nix build`),
@@ -36,32 +47,33 @@
       # See: crates/ah-rest-server/src/webui_assets.rs
       webuiCsrExists = builtins.pathExists ../webui/app/dist/client;
 
-      rustWorkspaceFiles = fs.unions (
-        [
-          ../Cargo.toml
-          ../Cargo.lock
-          # FIXME: uncomment when we bring it back
-          # ../rust-toolchain.toml
-          ../clippy.toml
-          ../rustfmt.toml
-          ../src
-          ../crates
-          ../bins
-          ../tests
-          ../assets
-          ../resources
-          ../specs
-          # Windows-specific vendored dependencies (detours-rs, winfsp-sys)
-          # Required in Cargo workspace even for Linux builds
-          ../third_party
-        ]
-        ++ lib.optionals webuiCsrExists [
-          # Pre-built webui CSR static assets for rust-embed embedding.
-          # Path must match the #[folder] attribute in webui_assets.rs:
-          #   #[folder = "../../webui/app/dist/client/"]
-          ../webui/app/dist/client
-        ]
-      );
+      cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
+
+      # Convert member paths (e.g., "crates/ah-cli") to fileset paths
+      memberToPath = member: ../. + "/${member}";
+      workspaceMemberPaths = map memberToPath cargoToml.workspace.members;
+
+      # Root-level files and directories always needed for the build
+      # NOTE: ../src is NOT in workspace.members (it's the root workspace lib)
+      rootFiles = [
+        ../Cargo.toml
+        ../Cargo.lock
+        # FIXME: uncomment when we bring it back
+        # ../rust-toolchain.toml
+        ../clippy.toml
+        ../rustfmt.toml
+        ../src
+        ../assets
+        ../resources
+        ../specs
+      ];
+
+      # Conditionally include webui CSR assets when they exist (built by CI before `nix build`).
+      # The assets must be `git add`-ed for Nix flakes to see them (flakes only see git-tracked files).
+      webuiAssets = if webuiCsrExists then [ ../webui/app/dist/client ] else [ ];
+
+      rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths ++ webuiAssets);
+
       rustWorkspaceSource = fs.toSource {
         root = ../.;
         fileset = rustWorkspaceFiles;
@@ -89,6 +101,112 @@
         };
       };
 
+      # Portable sandbox-tools for macOS app bundle distribution.
+      # The standard sandbox-tools is a symlinkJoin pointing into /nix/store,
+      # which only works on machines with Nix installed. For the Electron app
+      # bundle, we need self-contained binaries with no /nix/store references.
+      #
+      # Approach: Copy binaries and rewrite their dylib paths using
+      # install_name_tool (macOS equivalent of patchelf on Linux). This produces
+      # a fully portable directory that can be embedded in the .app bundle at
+      # Contents/Resources/sandbox-tools/.
+      #
+      # See: specs/Public/Packaging.md §Binary Portability Requirements
+      sandbox-tools-portable =
+        pkgs.runCommand "sandbox-tools-portable"
+          {
+            nativeBuildInputs = [ pkgs.darwin.cctools ]; # provides install_name_tool
+          }
+          ''
+            mkdir -p $out/bin $out/lib
+
+            # Copy all binaries from sandbox-tools, resolving symlinks
+            for bin in ${sandbox-tools}/bin/*; do
+              real=$(readlink -f "$bin")
+              cp "$real" "$out/bin/$(basename "$bin")"
+              chmod +w "$out/bin/$(basename "$bin")"
+            done
+
+            # For each binary, find and bundle its non-system dylibs, then rewrite paths
+            for bin in $out/bin/*; do
+              if ! file "$bin" | grep -q "Mach-O"; then
+                continue
+              fi
+
+              # Find all non-system dylib dependencies
+              otool -L "$bin" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r dylib; do
+                # Skip system libraries (they exist on all macOS machines)
+                case "$dylib" in
+                  /usr/lib/*|/System/*|@rpath/*|@executable_path/*|@loader_path/*)
+                    continue
+                    ;;
+                esac
+
+                # Copy the dylib if we haven't already
+                dylib_name=$(basename "$dylib")
+                if [ ! -f "$out/lib/$dylib_name" ]; then
+                  if [ -f "$dylib" ]; then
+                    cp "$dylib" "$out/lib/$dylib_name"
+                    chmod +w "$out/lib/$dylib_name"
+
+                    # Recursively handle dylib's own dependencies
+                    otool -L "$out/lib/$dylib_name" 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r subdylib; do
+                      case "$subdylib" in
+                        /usr/lib/*|/System/*|@rpath/*|@executable_path/*|@loader_path/*)
+                          continue
+                          ;;
+                      esac
+                      sub_name=$(basename "$subdylib")
+                      if [ ! -f "$out/lib/$sub_name" ] && [ -f "$subdylib" ]; then
+                        cp "$subdylib" "$out/lib/$sub_name"
+                        chmod +w "$out/lib/$sub_name"
+                      fi
+                      # Rewrite the sub-dependency in the dylib
+                      install_name_tool -change "$subdylib" "@loader_path/../lib/$sub_name" "$out/lib/$dylib_name" 2>/dev/null || true
+                    done
+                  fi
+                fi
+
+                # Rewrite the dylib reference in the binary
+                install_name_tool -change "$dylib" "@executable_path/../lib/$dylib_name" "$bin" 2>/dev/null || true
+              done
+            done
+
+            # Rewrite install names of all bundled dylibs so they don't reference /nix/store.
+            # The install name is the dylib's own identity (first entry in otool -L after
+            # the binary path line). Without this, the verification step would flag them.
+            for lib in $out/lib/*; do
+              if file "$lib" | grep -q "Mach-O"; then
+                lib_name=$(basename "$lib")
+                install_name_tool -id "@loader_path/$lib_name" "$lib" 2>/dev/null || true
+              fi
+            done
+
+            # Verify no /nix/store references remain in linked dylibs.
+            # Note: tail -n +2 skips the first line of otool -L output which is
+            # the binary's own identity (a /nix/store path since $out is in the store).
+            echo "Verifying portability..."
+            for bin in $out/bin/*; do
+              if file "$bin" | grep -q "Mach-O"; then
+                if otool -L "$bin" 2>/dev/null | tail -n +2 | grep -q "/nix/store"; then
+                  echo "ERROR: $bin still references /nix/store:"
+                  otool -L "$bin" | tail -n +2 | grep "/nix/store"
+                  exit 1
+                fi
+              fi
+            done
+            for lib in $out/lib/*; do
+              if file "$lib" | grep -q "Mach-O"; then
+                if otool -L "$lib" 2>/dev/null | tail -n +2 | grep -q "/nix/store"; then
+                  echo "ERROR: $lib still references /nix/store:"
+                  otool -L "$lib" | tail -n +2 | grep "/nix/store"
+                  exit 1
+                fi
+              fi
+            done
+            echo "All sandbox-tools binaries are portable (no /nix/store references)"
+          '';
+
       # Build the ah binary from the workspace (unwrapped version for portable builds)
       # This version does not include the wrapper script, making it suitable for
       # portable distributions where the sandbox-tools path is not known at build time.
@@ -98,12 +216,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [
           pkgs.pkg-config
@@ -134,12 +247,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [
           pkgs.pkg-config
@@ -176,12 +284,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -222,12 +325,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -281,8 +379,8 @@
       # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
       # Depends on agent-harbor-fs for FUSE mount support.
       #
-      # M16: Now includes AI coding agents (codex, codex-acp, claude-code-acp)
-      # for AI-assisted development workflows.
+      # M20: AI coding agents (codex, codex-acp, claude-code-acp) have been moved to
+      # the separate agent-harbor-ai-tools package for modular installation.
       #
       # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
       # When installing agent-harbor-cli, users also get agent-harbor-fs binaries
@@ -294,7 +392,7 @@
           ah-binary
           ah-fs-snapshot-daemon-binary
           sandbox-tools
-          ai-coding-agents # M16: Include AI coding assistants (codex, codex-acp, claude-code-acp)
+          # M20: AI tools moved to agent-harbor-ai-tools package
         ];
       };
 
@@ -302,8 +400,8 @@
       # This wrapper creates explicit entry points for all important binaries so that
       # the NixOS bundler (toDEB/toRPM) can create proper /usr/bin symlinks.
       #
-      # M16: Now includes AI coding agents (codex, codex-acp, claude-code-acp)
-      # for AI-assisted development workflows.
+      # M20: AI coding agents (codex, codex-acp, claude-code-acp) have been moved to
+      # the separate agent-harbor-ai-tools package for modular installation.
       #
       # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
       agent-harbor-cli =
@@ -317,13 +415,10 @@
               binaries = [
                 "ah"
                 "ah-fs-snapshots-daemon"
-                "codex"
-                "codex-acp"
-                "claude-code-acp"
               ];
             };
             meta = with pkgs.lib; {
-              description = "Agent Harbor command-line interface with AI coding assistants";
+              description = "Agent Harbor command-line interface";
               license = licenses.agpl3Only;
               mainProgram = "ah";
             };
@@ -341,10 +436,42 @@
             # ah-fs-snapshots-daemon - snapshot management daemon
             ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
 
-            # AI coding agents (M16)
-            ln -s ${agent-harbor-cli-internal}/bin/codex $out/bin/codex
-            ln -s ${agent-harbor-cli-internal}/bin/codex-acp $out/bin/codex-acp
-            ln -s ${agent-harbor-cli-internal}/bin/claude-code-acp $out/bin/claude-code-acp
+            # M20: AI tools moved to agent-harbor-ai-tools package
+          '';
+
+      # ==========================================================================
+      # M20: Separate AI Coding Agents Package
+      # ==========================================================================
+      # agent-harbor-ai-tools: Standalone package containing AI coding assistants.
+      # This package extracts codex, codex-acp, and claude-code-acp into a separate
+      # installable unit, allowing users to install AI tools independently.
+      #
+      # Note: This uses the portable AI tools for lightweight packaging.
+      # For Nix-native installations, use the ai-coding-agents package directly.
+      # ==========================================================================
+      agent-harbor-ai-tools =
+        pkgs.runCommand "agent-harbor-ai-tools"
+          {
+            passthru = {
+              # Export the binaries for bundler detection
+              binaries = [
+                "codex"
+                "codex-acp"
+                "claude-code-acp"
+              ];
+            };
+            meta = with pkgs.lib; {
+              description = "AI coding agents for Agent Harbor (codex, codex-acp, claude-code-acp)";
+              license = licenses.mit;
+            };
+          }
+          ''
+            mkdir -p $out/bin $out/lib
+
+            # AI coding agents (M20)
+            ln -s ${ai-coding-agents}/bin/codex $out/bin/codex
+            ln -s ${ai-coding-agents}/bin/codex-acp $out/bin/codex-acp
+            ln -s ${ai-coding-agents}/bin/claude-code-acp $out/bin/claude-code-acp
           '';
 
       # agent-harbor: Meta package that combines all Agent Harbor components.
@@ -352,13 +479,16 @@
       # - agentfs-fuse (from agent-harbor-fs)
       # - ah and ah-fs-snapshots-daemon (from agent-harbor-cli)
       # - sandbox-tools (bundled toolchain for sandbox environments)
+      # - AI coding agents (from agent-harbor-ai-tools) - M20
       #
-      # For modular installations, use agent-harbor-fs or agent-harbor-cli directly.
+      # For modular installations, use agent-harbor-fs, agent-harbor-cli,
+      # or agent-harbor-ai-tools directly.
       agent-harbor = pkgs.symlinkJoin {
         name = "agent-harbor";
         paths = [
           agent-harbor-fs
           agent-harbor-cli
+          agent-harbor-ai-tools # M20: Include AI tools in full package
         ];
         # Aggregate all runtime dependencies from sub-packages
         passthru = {
@@ -366,6 +496,7 @@
           components = {
             fs = agent-harbor-fs;
             cli = agent-harbor-cli;
+            ai-tools = agent-harbor-ai-tools; # M20
           };
           # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
           runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
@@ -416,12 +547,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -631,12 +757,7 @@
           src = rustWorkspaceSource;
           cargoLock = {
             lockFile = ../Cargo.lock;
-            outputHashes = {
-              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-            };
+            outputHashes = gitDepHashes;
           };
           cargoBuildFlags = [
             "-p"
@@ -680,12 +801,7 @@
           src = rustWorkspaceSource;
           cargoLock = {
             lockFile = ../Cargo.lock;
-            outputHashes = {
-              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-            };
+            outputHashes = gitDepHashes;
           };
           cargoBuildFlags = [
             "-p"
@@ -735,12 +851,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -774,12 +885,7 @@
         src = rustWorkspaceSource;
         cargoLock = {
           lockFile = ../Cargo.lock;
-          outputHashes = {
-            "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-            "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-            "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-            "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-          };
+          outputHashes = gitDepHashes;
         };
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = [
@@ -812,12 +918,7 @@
           src = rustWorkspaceSource;
           cargoLock = {
             lockFile = ../Cargo.lock;
-            outputHashes = {
-              "fuser-0.16.0" = "sha256-bBfrLExanTcggqipyyY70hEyBroa4gW9y9wWTJAe1M4=";
-              "tui-textarea-0.7.0" = "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=";
-              "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
-              "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
-            };
+            outputHashes = gitDepHashes;
           };
           cargoBuildFlags = [
             "-p"
@@ -954,10 +1055,14 @@
         sandbox-tools = sandbox-tools;
         pjdfstest = pjdfstest;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
+        # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
+        # Cross-platform: all inputs provide both Linux and macOS builds.
+        ai-coding-agents = ai-coding-agents;
         default = ah-binary;
       }
       # M13: Linux-only split packages for modular installation
       # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
         agentfs-fuse = agentfs-fuse-binary;
@@ -966,12 +1071,11 @@
         ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
         agent-harbor-fs = agent-harbor-fs;
         agent-harbor-cli = agent-harbor-cli;
+        agent-harbor-ai-tools = agent-harbor-ai-tools; # M20: Standalone AI tools package
         agent-harbor = agent-harbor;
         docker-image = docker-image;
         # M18: Admin API Docker image for multi-tenant deployments
         docker-image-admin-api = docker-image-admin-api;
-        # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
-        ai-coding-agents = ai-coding-agents;
         # M17: Portable AI tool binaries for lightweight packaging
         codex-portable = codex-portable;
         codex-acp-portable = codex-acp-portable;
@@ -992,6 +1096,12 @@
       }
       // lib.optionalAttrs (isLinux && yaml-automation-runner != null) {
         yaml-automation-runner = yaml-automation-runner;
+      }
+      # M23: macOS-only portable sandbox-tools for Electron app bundle distribution.
+      # These are self-contained binaries with no /nix/store references, suitable
+      # for embedding in the .app bundle at Contents/Resources/sandbox-tools/.
+      // lib.optionalAttrs isDarwin {
+        sandbox-tools-portable = sandbox-tools-portable;
       };
 
       # Re-export bundler functions from flake inputs so that

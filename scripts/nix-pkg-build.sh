@@ -1,0 +1,954 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Unified Nix package build script with subcommands
+#
+# This script consolidates all Nix package operations into a single tool:
+# - build:    Build a flake output and push to Cachix (was: nix-build-cachix.sh)
+# - eval:     Evaluate store paths for platforms (was: nix-eval-store-paths.sh)
+# - stats:    Fetch package statistics from narinfo (was: fetch-nix-pkg-stats.sh)
+# - metadata: Build + stats in one step, output JSON (for CI)
+# - comment:  Generate PR comment/summary markdown from metadata JSON
+#
+# Usage:
+#   nix-pkg-build.sh <command> [options] <args>
+#
+# Commands:
+#   build     Build flake output and push to Cachix
+#   eval      Evaluate store paths for platforms
+#   stats     Fetch package statistics from narinfo
+#   metadata  Build + stats in one step, output JSON
+#   comment   Generate PR comment/summary markdown from metadata JSON
+#
+# Examples:
+#   nix-pkg-build.sh build .#packages.x86_64-linux.default
+#   nix-pkg-build.sh eval '.#packages.{system}.ah'
+#   nix-pkg-build.sh stats /nix/store/xxx-pkg x86_64_linux
+#   nix-pkg-build.sh metadata --output /tmp/meta.json .#packages.x86_64-linux.default
+#   nix-pkg-build.sh comment --format pr-comment /tmp/x86_64-linux.json /tmp/aarch64-darwin.json
+
+set -euo pipefail
+
+# =============================================================================
+# Global Configuration and Helpers
+# =============================================================================
+
+# Colors (disabled if NO_COLOR is set)
+if [[ -z "${NO_COLOR:-}" ]]; then
+  GREEN='\033[0;32m'
+  YELLOW='\033[0;33m'
+  BLUE='\033[0;34m'
+  RED='\033[0;31m'
+  NC='\033[0m'
+else
+  GREEN=''
+  YELLOW=''
+  BLUE=''
+  RED=''
+  NC=''
+fi
+
+info() { printf "${BLUE}[INFO]${NC} %s\n" "$*" >&2; }
+warn() { printf "${YELLOW}[WARN]${NC} %s\n" "$*" >&2; }
+success() { printf "${GREEN}[OK]${NC} %s\n" "$*" >&2; }
+error() { printf "${RED}[ERROR]${NC} %s\n" "$*" >&2; }
+
+# Format bytes to human-readable MiB using numfmt
+format_mib() {
+  local bytes="$1"
+  if [[ -n "$bytes" && "$bytes" =~ ^[0-9]+$ ]]; then
+    numfmt --to=iec-i --suffix=B --format="%.1f" "$bytes"
+  else
+    echo "N/A"
+  fi
+}
+
+# Convert platform name to output key (replace - with _)
+platform_to_key() {
+  echo "$1" | tr '-' '_'
+}
+
+# =============================================================================
+# Command: build
+# Build a Nix flake output and push to Cachix, with smart caching
+# =============================================================================
+cmd_build() {
+  local cachix_cache="${CACHIX_CACHE:-}"
+  local no_push=false
+  local flake_output=""
+
+  # Parse arguments
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -c | --cache)
+      cachix_cache="$2"
+      shift 2
+      ;;
+    -n | --no-push)
+      no_push=true
+      shift
+      ;;
+    -h | --help)
+      cat <<EOF
+Build a Nix flake output and push to Cachix
+
+Usage: $0 build [options] <flake-output>
+
+Options:
+  -c, --cache NAME       Cachix cache name (default: from CACHIX_CACHE env)
+  -n, --no-push          Build only, don't push to Cachix
+  -h, --help             Show this help message
+
+Environment Variables:
+  CACHIX_CACHE           Default Cachix cache name
+  NO_COLOR               Disable colored output
+
+Notes:
+  If the package is already in Cachix and configured as a substituter,
+  nix build will download it rather than rebuild. The push step is
+  idempotent (cachix push skips already-cached paths).
+
+Examples:
+  $0 build .#packages.x86_64-linux.default
+  CACHIX_CACHE=mycache $0 build .#devShells.x86_64-linux.default
+  $0 build --cache agent-harbor .#packages.x86_64-linux.ah
+EOF
+      return 0
+      ;;
+    -*)
+      error "Unknown option: $1"
+      return 1
+      ;;
+    *)
+      if [[ -z "$flake_output" ]]; then
+        flake_output="$1"
+      else
+        error "Too many arguments"
+        return 1
+      fi
+      shift
+      ;;
+    esac
+  done
+
+  if [[ -z "$flake_output" ]]; then
+    error "flake-output is required"
+    echo "Usage: $0 build [options] <flake-output>" >&2
+    return 1
+  fi
+
+  if [[ -z "$cachix_cache" && "$no_push" == "false" ]]; then
+    error "CACHIX_CACHE environment variable or --cache option is required"
+    return 1
+  fi
+
+  # Build the package (substitutes from cache if available)
+  info "Building $flake_output..."
+  local out_paths
+  out_paths=$(nix build -L "$flake_output" --no-link --print-out-paths)
+
+  if [[ "$no_push" == "false" ]]; then
+    info "Pushing to Cachix ($cachix_cache)..."
+    echo "$out_paths" | cachix push "$cachix_cache"
+    success "Built and pushed to Cachix"
+  else
+    success "Build complete (no push)"
+  fi
+
+  echo "$out_paths"
+}
+
+# =============================================================================
+# Command: eval
+# Evaluate Nix store paths for multiple platforms
+# =============================================================================
+cmd_eval() {
+  local platforms="x86_64-linux,aarch64-darwin"
+  local output_format="github"
+  local flake_pattern=""
+
+  # Parse arguments
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -p | --platforms)
+      platforms="$2"
+      shift 2
+      ;;
+    -o | --output-format)
+      output_format="$2"
+      shift 2
+      ;;
+    -h | --help)
+      cat <<EOF
+Evaluate Nix store paths for multiple platforms
+
+Usage: $0 eval [options] <flake-output-pattern>
+
+Options:
+  -p, --platforms LIST   Comma-separated list of platforms (default: x86_64-linux,aarch64-darwin)
+  -o, --output-format    Output format: 'github' (default), 'json', 'env', or 'human'
+  -h, --help             Show this help message
+
+The flake-output-pattern should contain {system} as a placeholder for the platform.
+
+Environment Variables:
+  GITHUB_OUTPUT          GitHub Actions output file (for github format)
+  NO_COLOR               Disable colored output
+
+Examples:
+  $0 eval '.#packages.{system}.ah'
+  $0 eval -p x86_64-linux '.#packages.{system}.default'
+  $0 eval --output-format json '.#packages.{system}.ah'
+EOF
+      return 0
+      ;;
+    -*)
+      error "Unknown option: $1"
+      return 1
+      ;;
+    *)
+      if [[ -z "$flake_pattern" ]]; then
+        flake_pattern="$1"
+      else
+        error "Too many arguments"
+        return 1
+      fi
+      shift
+      ;;
+    esac
+  done
+
+  if [[ -z "$flake_pattern" ]]; then
+    error "flake-output-pattern is required"
+    echo "Usage: $0 eval [options] <flake-output-pattern>" >&2
+    return 1
+  fi
+
+  # Output a key-value pair in the appropriate format
+  local -a json_paths=()
+  output_path() {
+    local platform="$1"
+    local path="$2"
+    local key
+    key=$(platform_to_key "$platform")
+
+    case "$output_format" in
+    github)
+      if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+        echo "${key}=${path}" >>"$GITHUB_OUTPUT"
+      fi
+      echo "${key}=${path}"
+      ;;
+    json)
+      json_paths+=("\"${platform}\": \"${path}\"")
+      ;;
+    env)
+      echo "STORE_PATH_${key}=\"${path}\""
+      ;;
+    human)
+      printf "%-20s %s\n" "${platform}:" "$path"
+      ;;
+    esac
+  }
+
+  # Convert comma-separated platforms to array
+  IFS=',' read -ra platform_array <<<"$platforms"
+
+  # Evaluate each platform
+  for platform in "${platform_array[@]}"; do
+    # Substitute {system} in the pattern
+    local flake_output="${flake_pattern//\{system\}/$platform}"
+
+    info "Evaluating $flake_output..."
+
+    # Try to evaluate the output path
+    local store_path
+    store_path=$(nix eval --raw "${flake_output}.outPath" 2>/dev/null || echo "")
+
+    if [[ -n "$store_path" ]]; then
+      output_path "$platform" "$store_path"
+      info "$platform: $store_path"
+    else
+      output_path "$platform" ""
+      info "$platform: (failed to evaluate)"
+    fi
+  done
+
+  # Output JSON if that format was selected
+  if [[ "$output_format" == "json" ]]; then
+    local paths_joined
+    paths_joined=$(
+      IFS=', '
+      echo "${json_paths[*]}"
+    )
+    cat <<EOF
+{
+  "pattern": "$flake_pattern",
+  "platforms": [$(
+      printf '"%s"' "${platform_array[0]}"
+      for p in "${platform_array[@]:1}"; do printf ', "%s"' "$p"; done
+    )],
+  $paths_joined
+}
+EOF
+  fi
+}
+
+# =============================================================================
+# Command: stats
+# Fetch Nix package statistics from Cachix narinfo
+# =============================================================================
+cmd_stats() {
+  local cachix_url="${CACHIX_URL:-https://agent-harbor.cachix.org}"
+  local output_format="github"
+  local store_path=""
+  local output_prefix=""
+
+  # Parse arguments
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -c | --cachix-url)
+      cachix_url="$2"
+      shift 2
+      ;;
+    -o | --output-format)
+      output_format="$2"
+      shift 2
+      ;;
+    -h | --help)
+      cat <<EOF
+Fetch Nix package statistics from Cachix narinfo
+
+Usage: $0 stats [options] <store-path> [prefix]
+
+Options:
+  -c, --cachix-url URL   Cachix cache URL (default: https://agent-harbor.cachix.org)
+  -o, --output-format    Output format: 'github' (default), 'json', or 'human'
+  -h, --help             Show this help message
+
+Environment Variables:
+  CACHIX_URL             Override the Cachix cache URL
+  GITHUB_OUTPUT          GitHub Actions output file (for github format)
+
+Examples:
+  $0 stats /nix/store/abc123-pkg x86_64_linux
+  $0 stats --output-format json /nix/store/abc123-pkg
+EOF
+      return 0
+      ;;
+    -*)
+      error "Unknown option: $1"
+      return 1
+      ;;
+    *)
+      if [[ -z "$store_path" ]]; then
+        store_path="$1"
+      elif [[ -z "$output_prefix" ]]; then
+        output_prefix="$1"
+      else
+        error "Too many arguments"
+        return 1
+      fi
+      shift
+      ;;
+    esac
+  done
+
+  if [[ -z "$store_path" ]]; then
+    error "store-path is required"
+    echo "Usage: $0 stats [options] <store-path> [prefix]" >&2
+    return 1
+  fi
+
+  # Set default prefix if not provided
+  if [[ -z "$output_prefix" ]]; then
+    output_prefix="pkg"
+  fi
+
+  # Output functions for different formats
+  local -a json_stats=()
+  output_stat() {
+    local key="$1"
+    local value="$2"
+
+    case "$output_format" in
+    github)
+      if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+        echo "${output_prefix}_${key}=${value}" >>"$GITHUB_OUTPUT"
+      fi
+      echo "${output_prefix}_${key}=${value}"
+      ;;
+    json)
+      json_stats+=("\"${key}\": \"${value}\"")
+      ;;
+    human)
+      printf "%-20s %s\n" "${key}:" "$value"
+      ;;
+    esac
+  }
+
+  # Extract hash from store path
+  local hash
+  hash=$(basename "$store_path" | cut -d'-' -f1)
+
+  if [[ -z "$hash" ]]; then
+    output_stat "narinfo_url" "N/A"
+    output_stat "nar_size" "N/A"
+    output_stat "file_size" "N/A"
+    output_stat "closure_size" "N/A"
+    output_stat "closure_count" "N/A"
+    return 0
+  fi
+
+  # Output narinfo URL
+  output_stat "narinfo_url" "${cachix_url}/${hash}.narinfo"
+
+  # Fetch narinfo from Cachix
+  local narinfo
+  narinfo=$(curl -sL "$cachix_url/$hash.narinfo" 2>/dev/null || echo "")
+
+  if [[ -n "$narinfo" ]]; then
+    # Parse narinfo fields
+    local nar_size file_size
+    nar_size=$(echo "$narinfo" | grep "^NarSize:" | awk '{print $2}')
+    file_size=$(echo "$narinfo" | grep "^FileSize:" | awk '{print $2}')
+
+    # Output formatted sizes
+    output_stat "nar_size" "$(format_mib "$nar_size")"
+    output_stat "file_size" "$(format_mib "$file_size")"
+  else
+    output_stat "nar_size" "N/A"
+    output_stat "file_size" "N/A"
+  fi
+
+  # Get closure size (requires package to be in local store)
+  # When called standalone, the package may only exist in Cachix, so download if needed
+  if ! nix path-info "$store_path" >/dev/null 2>&1; then
+    info "Package not in local store, downloading from Cachix..."
+    nix copy --from "$cachix_url" "$store_path" 2>/dev/null || true
+  fi
+
+  local closure_info
+  closure_info=$(nix path-info -rSh "$store_path" 2>/dev/null | tail -1 || echo "")
+
+  if [[ -n "$closure_info" ]]; then
+    # Extract closure size (last two fields: value + unit)
+    local closure_size
+    closure_size=$(echo "$closure_info" | awk '{print $(NF-1), $NF}')
+    output_stat "closure_size" "$closure_size"
+
+    # Count packages in closure
+    local closure_count
+    closure_count=$(nix path-info -r "$store_path" 2>/dev/null | wc -l || echo "N/A")
+    output_stat "closure_count" "$closure_count"
+  else
+    output_stat "closure_size" "N/A"
+    output_stat "closure_count" "N/A"
+  fi
+
+  # Output JSON if that format was selected
+  if [[ "$output_format" == "json" ]]; then
+    local stats_joined
+    stats_joined=$(
+      IFS=', '
+      echo "${json_stats[*]}"
+    )
+    cat <<EOF
+{
+  "store_path": "$store_path",
+  "cachix_url": "$cachix_url",
+  $stats_joined
+}
+EOF
+  fi
+}
+
+# =============================================================================
+# Command: metadata
+# Build + stats in one step, output JSON (for CI)
+# =============================================================================
+cmd_metadata() {
+  local cachix_cache="${CACHIX_CACHE:-}"
+  local cachix_url="${CACHIX_URL:-}"
+  local output_file=""
+  local no_push=false
+  local flake_output=""
+  local wait_time=2 # seconds to wait for Cachix indexing
+
+  # Parse arguments
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -c | --cache)
+      cachix_cache="$2"
+      shift 2
+      ;;
+    -u | --cachix-url)
+      cachix_url="$2"
+      shift 2
+      ;;
+    -o | --output)
+      output_file="$2"
+      shift 2
+      ;;
+    -n | --no-push)
+      no_push=true
+      shift
+      ;;
+    -w | --wait)
+      wait_time="$2"
+      shift 2
+      ;;
+    -h | --help)
+      cat <<EOF
+Build + stats in one step, output JSON (for CI)
+
+This command builds a package, pushes it to Cachix, fetches narinfo stats,
+and outputs combined metadata as JSON.
+
+Usage: $0 metadata [options] <flake-output>
+
+Options:
+  -c, --cache NAME       Cachix cache name (default: from CACHIX_CACHE env)
+  -u, --cachix-url URL   Cachix cache URL (default: https://{cache}.cachix.org)
+  -o, --output FILE      Output JSON file (default: stdout)
+  -n, --no-push          Build only, don't push to Cachix
+  -w, --wait SECONDS     Wait time for Cachix indexing (default: 2)
+  -h, --help             Show this help message
+
+Environment Variables:
+  CACHIX_CACHE           Default Cachix cache name
+  CACHIX_URL             Default Cachix cache URL
+  NO_COLOR               Disable colored output
+
+Output JSON structure:
+  {
+    "system": "x86_64-linux",
+    "store_path": "/nix/store/xxx-pkg",
+    "narinfo_url": "https://cache.cachix.org/xxx.narinfo",
+    "nar_size": "40.2 MiB",
+    "file_size": "15.5 MiB",
+    "closure_size": "196.7 MiB",
+    "closure_count": "44"
+  }
+
+Examples:
+  $0 metadata -o /tmp/meta.json .#packages.x86_64-linux.default
+  CACHIX_CACHE=mycache $0 metadata .#packages.x86_64-linux.default
+EOF
+      return 0
+      ;;
+    -*)
+      error "Unknown option: $1"
+      return 1
+      ;;
+    *)
+      if [[ -z "$flake_output" ]]; then
+        flake_output="$1"
+      else
+        error "Too many arguments"
+        return 1
+      fi
+      shift
+      ;;
+    esac
+  done
+
+  if [[ -z "$flake_output" ]]; then
+    error "flake-output is required"
+    echo "Usage: $0 metadata [options] <flake-output>" >&2
+    return 1
+  fi
+
+  if [[ -z "$cachix_cache" && "$no_push" == "false" ]]; then
+    error "CACHIX_CACHE environment variable or --cache option is required"
+    return 1
+  fi
+
+  # Set default cachix_url if not provided
+  if [[ -z "$cachix_url" && -n "$cachix_cache" ]]; then
+    cachix_url="https://${cachix_cache}.cachix.org"
+  fi
+
+  # Extract system from flake output (e.g., .#packages.x86_64-linux.default -> x86_64-linux)
+  local system
+  system=$(echo "$flake_output" | sed -n 's/.*\.\(x86_64-linux\|aarch64-linux\|x86_64-darwin\|aarch64-darwin\).*/\1/p')
+  if [[ -z "$system" ]]; then
+    warn "Could not extract system from flake output, defaulting to 'unknown'"
+    system="unknown"
+  fi
+
+  # Build the package using cmd_build (always builds or substitutes, ensuring local store presence)
+  info "Building package..."
+  local build_args=()
+  [[ -n "$cachix_cache" ]] && build_args+=(-c "$cachix_cache")
+  [[ "$no_push" == "true" ]] && build_args+=(-n)
+  build_args+=("$flake_output")
+
+  local store_path
+  store_path=$(cmd_build "${build_args[@]}")
+
+  if [[ -z "$store_path" ]]; then
+    error "Build failed, no store path returned"
+    return 1
+  fi
+
+  # Wait briefly for Cachix to index the narinfo
+  if [[ "$no_push" == "false" && "$wait_time" -gt 0 ]]; then
+    info "Waiting ${wait_time}s for Cachix indexing..."
+    sleep "$wait_time"
+  fi
+
+  # Extract hash and compute narinfo URL
+  local hash
+  hash=$(basename "$store_path" | cut -d'-' -f1)
+  local narinfo_url="${cachix_url}/${hash}.narinfo"
+
+  # Fetch narinfo stats
+  local nar_size="N/A"
+  local file_size="N/A"
+
+  if [[ -n "$cachix_url" ]]; then
+    info "Fetching narinfo from $narinfo_url..."
+    local narinfo
+    narinfo=$(curl -sL "$narinfo_url" 2>/dev/null || echo "")
+
+    if [[ -n "$narinfo" ]]; then
+      local nar_bytes file_bytes
+      nar_bytes=$(echo "$narinfo" | grep "^NarSize:" | awk '{print $2}')
+      file_bytes=$(echo "$narinfo" | grep "^FileSize:" | awk '{print $2}')
+      nar_size=$(format_mib "$nar_bytes")
+      file_size=$(format_mib "$file_bytes")
+    fi
+  fi
+
+  # Get closure info (package is always in local store after cmd_build)
+  local closure_size="N/A"
+  local closure_count="N/A"
+
+  local closure_info
+  closure_info=$(nix path-info -rSh "$store_path" 2>/dev/null | tail -1 || echo "")
+
+  if [[ -n "$closure_info" ]]; then
+    closure_size=$(echo "$closure_info" | awk '{print $(NF-1), $NF}')
+    closure_count=$(nix path-info -r "$store_path" 2>/dev/null | wc -l || echo "N/A")
+  fi
+
+  # Build JSON output
+  local json_output
+  json_output=$(
+    cat <<EOF
+{
+  "system": "$system",
+  "store_path": "$store_path",
+  "narinfo_url": "$narinfo_url",
+  "nar_size": "$nar_size",
+  "file_size": "$file_size",
+  "closure_size": "$closure_size",
+  "closure_count": "$closure_count"
+}
+EOF
+  )
+
+  # Output to file or stdout
+  if [[ -n "$output_file" ]]; then
+    # Ensure parent directory exists
+    mkdir -p "$(dirname "$output_file")"
+    echo "$json_output" >"$output_file"
+    success "Metadata written to $output_file"
+  else
+    echo "$json_output"
+  fi
+}
+
+# =============================================================================
+# Command: comment
+# Generate PR comment/summary markdown from metadata JSON
+# =============================================================================
+cmd_comment() {
+  local format="pr-comment"
+  local deployment_url=""
+  local job_status=""
+  local github_output=false
+  local metadata_files=()
+
+  # Parse arguments
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -f | --format)
+      format="$2"
+      shift 2
+      ;;
+    -d | --deployment-url)
+      deployment_url="$2"
+      shift 2
+      ;;
+    -j | --job-status)
+      job_status="$2"
+      shift 2
+      ;;
+    -g | --github-output)
+      github_output=true
+      shift
+      ;;
+    -h | --help)
+      cat <<EOF
+Generate PR comment/summary markdown from metadata JSON
+
+Usage: $0 comment [options] <metadata-file>...
+
+Options:
+  -f, --format FORMAT         Output format: 'pr-comment' (default) or 'summary'
+  -d, --deployment-url URL    Deployment URL to include in output
+  -j, --job-status STATUS     Job status for summary (format: job1=status,job2=status)
+  -g, --github-output         Output to GITHUB_OUTPUT as 'body' variable
+  -h, --help                  Show this help message
+
+Input JSON structure (per metadata file):
+  {
+    "system": "x86_64-linux",
+    "store_path": "/nix/store/xxx-pkg",
+    "narinfo_url": "https://cache.cachix.org/xxx.narinfo",
+    "nar_size": "40.2 MiB",
+    "file_size": "15.5 MiB",
+    "closure_size": "196.7 MiB",
+    "closure_count": "44"
+  }
+
+Examples:
+  $0 comment --format pr-comment /tmp/x86_64-linux.json /tmp/aarch64-darwin.json
+  $0 comment --format summary --job-status "devshell=success,package=success" metadata/*.json
+  $0 comment --github-output --deployment-url "https://test.pages.dev" *.json
+EOF
+      return 0
+      ;;
+    -*)
+      error "Unknown option: $1"
+      return 1
+      ;;
+    *)
+      metadata_files+=("$1")
+      shift
+      ;;
+    esac
+  done
+
+  if [[ ${#metadata_files[@]} -eq 0 ]]; then
+    error "At least one metadata file is required"
+    echo "Usage: $0 comment [options] <metadata-file>..." >&2
+    return 1
+  fi
+
+  # Verify all files exist
+  for file in "${metadata_files[@]}"; do
+    if [[ ! -f "$file" ]]; then
+      error "Metadata file not found: $file"
+      return 1
+    fi
+  done
+
+  # Generate markdown based on format
+  local markdown=""
+
+  case "$format" in
+  pr-comment)
+    markdown=$(generate_pr_comment "${metadata_files[@]}")
+    ;;
+  summary)
+    markdown=$(generate_summary "${metadata_files[@]}")
+    ;;
+  *)
+    error "Unknown format: $format"
+    return 1
+    ;;
+  esac
+
+  # Output
+  if [[ "$github_output" == "true" && -n "${GITHUB_OUTPUT:-}" ]]; then
+    # Use heredoc delimiter for multiline output
+    local delimiter
+    delimiter=$(openssl rand -hex 8 2>/dev/null || echo "EOF_$(date +%s)")
+    {
+      echo "body<<${delimiter}"
+      echo "$markdown"
+      echo "${delimiter}"
+    } >>"$GITHUB_OUTPUT"
+    info "PR comment body written to GITHUB_OUTPUT"
+  fi
+
+  # Always output to stdout as well
+  echo "$markdown"
+}
+
+# Generate PR comment markdown
+generate_pr_comment() {
+  local files=("$@")
+
+  # Start building the comment
+  local comment=""
+
+  comment+="### 📦 Install Script Ready!\n\n"
+
+  if [[ -n "$deployment_url" ]]; then
+    comment+="Test this PR by running:\n"
+    comment+="\`\`\`bash\n"
+    comment+="curl -fsSL ${deployment_url}/install.sh | bash\n"
+    comment+="\`\`\`\n\n"
+  fi
+
+  comment+="<details>\n"
+  comment+="<summary>Alternative: Install directly via Nix</summary>\n\n"
+  comment+="If the store paths are already in Cachix, you can install directly:\n"
+  comment+="\`\`\`bash\n"
+
+  # Add install commands for each platform
+  for file in "${files[@]}"; do
+    local system store_path
+    system=$(jq -r '.system' "$file")
+    store_path=$(jq -r '.store_path' "$file")
+    comment+="# ${system}\n"
+    comment+="nix profile install ${store_path}\n\n"
+  done
+
+  comment+="\`\`\`\n"
+  comment+="</details>\n\n"
+
+  comment+="<details>\n"
+  comment+="<summary>Build details</summary>\n\n"
+
+  # Build the stats table
+  comment+="| Platform | Store Path | NAR | Compressed | Closure | Deps |\n"
+  comment+="|----------|------------|-----|------------|---------|------|\n"
+
+  for file in "${files[@]}"; do
+    local system store_path narinfo_url nar_size file_size closure_size closure_count
+    system=$(jq -r '.system' "$file")
+    store_path=$(jq -r '.store_path' "$file")
+    narinfo_url=$(jq -r '.narinfo_url' "$file")
+    nar_size=$(jq -r '.nar_size' "$file")
+    file_size=$(jq -r '.file_size' "$file")
+    closure_size=$(jq -r '.closure_size' "$file")
+    closure_count=$(jq -r '.closure_count' "$file")
+
+    comment+="| ${system} | [\`${store_path}\`](${narinfo_url}) | ${nar_size} | ${file_size} | ${closure_size} | ${closure_count} |\n"
+  done
+
+  if [[ -n "$deployment_url" ]]; then
+    comment+="\n**Install script URL:** ${deployment_url}\n"
+  fi
+
+  comment+="</details>"
+
+  # Use printf to properly interpret escape sequences
+  printf '%b' "$comment"
+}
+
+# Generate workflow summary markdown
+generate_summary() {
+  local files=("$@")
+
+  local summary=""
+
+  summary+="## Nix CI Results\n\n"
+
+  # Job status table if provided
+  if [[ -n "$job_status" ]]; then
+    summary+="| Job | Status |\n"
+    summary+="|-----|--------|\n"
+
+    # Parse job_status (format: job1=status,job2=status)
+    IFS=',' read -ra status_pairs <<<"$job_status"
+    for pair in "${status_pairs[@]}"; do
+      local job status
+      job=$(echo "$pair" | cut -d'=' -f1)
+      status=$(echo "$pair" | cut -d'=' -f2)
+      summary+="| ${job} | ${status} |\n"
+    done
+
+    summary+="\n"
+  fi
+
+  if [[ -n "$deployment_url" ]]; then
+    summary+="**Install Script URL:** ${deployment_url}\n\n"
+  fi
+
+  summary+="### Package Statistics\n\n"
+  summary+="| Platform | Store Path | NAR | Compressed | Closure |\n"
+  summary+="|----------|------------|-----|------------|---------|"
+
+  for file in "${files[@]}"; do
+    local system store_path narinfo_url nar_size file_size closure_size
+    system=$(jq -r '.system' "$file")
+    store_path=$(jq -r '.store_path' "$file")
+    narinfo_url=$(jq -r '.narinfo_url' "$file")
+    nar_size=$(jq -r '.nar_size' "$file")
+    file_size=$(jq -r '.file_size' "$file")
+    closure_size=$(jq -r '.closure_size' "$file")
+
+    summary+="\n| ${system} | [\`${store_path}\`](${narinfo_url}) | ${nar_size} | ${file_size} | ${closure_size} |"
+  done
+
+  printf '%b' "$summary"
+}
+
+# =============================================================================
+# Main entry point
+# =============================================================================
+usage() {
+  cat <<EOF
+Unified Nix package build script with subcommands
+
+Usage: $0 <command> [options] <args>
+
+Commands:
+  build     Build flake output and push to Cachix
+  eval      Evaluate store paths for platforms
+  stats     Fetch package statistics from narinfo
+  metadata  Build + stats in one step, output JSON
+  comment   Generate PR comment/summary markdown from metadata JSON
+
+Run '$0 <command> --help' for more information on a specific command.
+
+Examples:
+  $0 build .#packages.x86_64-linux.default
+  $0 eval '.#packages.{system}.ah'
+  $0 stats /nix/store/xxx-pkg x86_64_linux
+  $0 metadata --output /tmp/meta.json .#packages.x86_64-linux.default
+  $0 comment --format pr-comment /tmp/x86_64-linux.json /tmp/aarch64-darwin.json
+EOF
+}
+
+main() {
+  local command="${1:-}"
+  shift || true
+
+  case "$command" in
+  build)
+    cmd_build "$@"
+    ;;
+  eval)
+    cmd_eval "$@"
+    ;;
+  stats)
+    cmd_stats "$@"
+    ;;
+  metadata)
+    cmd_metadata "$@"
+    ;;
+  comment)
+    cmd_comment "$@"
+    ;;
+  -h | --help | "")
+    usage
+    [[ -z "$command" ]] && exit 1
+    exit 0
+    ;;
+  *)
+    error "Unknown command: $command"
+    usage
+    exit 1
+    ;;
+  esac
+}
+
+main "$@"

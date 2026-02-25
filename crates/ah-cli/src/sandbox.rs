@@ -2332,6 +2332,29 @@ fn discover_sandbox_tools_dir() -> Option<PathBuf> {
         }
     }
 
+    // macOS app bundle relative-path discovery:
+    // When ah is at .../Contents/Resources/cli/ah-arm64, look for
+    // .../Contents/Resources/sandbox-tools/ (one level up from cli/).
+    // This allows the Electron app bundle to ship sandbox-tools alongside the CLI
+    // without requiring Nix on the target machine.
+    if let Ok(exe) = std::env::current_exe() {
+        // Resolve symlinks to get the actual binary path
+        if let Ok(canonical) = exe.canonicalize() {
+            if let Some(cli_dir) = canonical.parent() {
+                let sandbox_dir = cli_dir.join("..").join("sandbox-tools");
+                if let Ok(resolved) = sandbox_dir.canonicalize() {
+                    if resolved.is_dir() && resolved.join("bin").is_dir() {
+                        tracing::debug!(
+                            sandbox_tools_dir = %resolved.display(),
+                            "Discovered sandbox-tools relative to binary"
+                        );
+                        return Some(resolved);
+                    }
+                }
+            }
+        }
+    }
+
     // Fallback for dev shells where the wrapper did not set AH_SANDBOX_TOOLS_DIR:
     // attempt to locate a nix-store sandbox-tools package. This keeps mac interpose
     // tests working even when the binary is built directly with `cargo build`.
@@ -3631,6 +3654,44 @@ mod tests {
         } else {
             panic!("sandbox-tools dir not discovered from /nix/store");
         }
+    }
+
+    /// Tests that the relative-path discovery logic correctly resolves a
+    /// sandbox-tools directory placed adjacent to the binary, as in a macOS
+    /// app bundle layout (Contents/Resources/cli/ah-arm64 + Contents/Resources/sandbox-tools/).
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn discover_sandbox_tools_dir_via_relative_path() {
+        // Create a temp directory mimicking the macOS app bundle layout:
+        //   tmp/cli/ah-arm64          (dummy executable)
+        //   tmp/sandbox-tools/bin/    (directory marker)
+        let tmp = tempfile::tempdir().unwrap();
+        let cli_dir = tmp.path().join("cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let sandbox_bin_dir = tmp.path().join("sandbox-tools").join("bin");
+        std::fs::create_dir_all(&sandbox_bin_dir).unwrap();
+
+        // Create a dummy executable in cli/ (not used for current_exe, just structure)
+        let dummy_exe = cli_dir.join("ah-arm64");
+        std::fs::write(&dummy_exe, "#!/bin/sh\n").unwrap();
+
+        // Note: We cannot easily redirect current_exe() to our temp directory, so
+        // this test verifies the path resolution logic that discover_sandbox_tools_dir
+        // uses: from the binary's parent (cli/), go up one level (..) and into sandbox-tools/.
+        let expected = tmp.path().join("sandbox-tools");
+        let parent = cli_dir.as_path(); // simulates canonical.parent() in the real code
+        let sandbox_path = parent.join("..").join("sandbox-tools");
+        let resolved = sandbox_path.canonicalize().unwrap();
+        assert!(resolved.is_dir(), "sandbox-tools directory should exist");
+        assert!(
+            resolved.join("bin").is_dir(),
+            "sandbox-tools/bin directory should exist"
+        );
+        assert_eq!(
+            resolved,
+            expected.canonicalize().unwrap(),
+            "resolved path should match the expected sandbox-tools directory"
+        );
     }
 
     /// Tests AgentFS sandbox provider flags and execution on macOS.

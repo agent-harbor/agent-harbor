@@ -17,9 +17,6 @@ path = "src/main.rs"
 ah-logging = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 # Sandbox crates
 sandbox-cgroups = { workspace = true }
@@ -28,6 +25,9 @@ sandbox-fs = { workspace = true }
 sandbox-net = { workspace = true }
 sandbox-proto = { workspace = true }
 sandbox-seccomp = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

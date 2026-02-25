@@ -86,12 +86,36 @@ export interface ShortcutsConfig {
 }
 
 /**
+ * CLI symlink configuration options.
+ * These track whether the user has been asked about creating a /usr/local/bin/ah
+ * symlink on macOS, and whether they declined.
+ *
+ * See CLISymlinkHelper.swift for the original SwiftUI implementation.
+ */
+export interface CliSymlinkConfig {
+  /**
+   * Whether the user has already been asked about creating the CLI symlink.
+   * Prevents repeated prompts after the user responds or cancels the admin auth.
+   * @default false
+   */
+  hasAsked: boolean;
+
+  /**
+   * Whether the user explicitly chose "Don't Ask Again".
+   * When true, the symlink prompt will never appear again.
+   * @default false
+   */
+  userDeclined: boolean;
+}
+
+/**
  * Complete application configuration schema.
  * This extends as new configuration sections are added.
  */
 export interface AppConfig {
   webui: WebuiConfig;
   shortcuts: ShortcutsConfig;
+  cliSymlink: CliSymlinkConfig;
   // Window state is managed separately in index.ts for historical reasons,
   // but could be moved here in the future.
 }
@@ -114,6 +138,15 @@ export const DEFAULT_WEBUI_CONFIG: WebuiConfig = {
   startupTimeout: 10000,
   restartOnCrash: true,
   maxRestartAttempts: 3,
+};
+
+/**
+ * Default CLI symlink configuration values.
+ * On fresh install, neither flag is set so the user will be prompted once.
+ */
+export const DEFAULT_CLI_SYMLINK_CONFIG: CliSymlinkConfig = {
+  hasAsked: false,
+  userDeclined: false,
 };
 
 /**
@@ -154,6 +187,7 @@ function getStore(): Store<AppConfig> {
       defaults: {
         webui: DEFAULT_WEBUI_CONFIG,
         shortcuts: DEFAULT_SHORTCUTS_CONFIG,
+        cliSymlink: DEFAULT_CLI_SYMLINK_CONFIG,
       },
     });
   }
@@ -318,6 +352,60 @@ export function setShortcutsConfig(config: Partial<ShortcutsConfig>): void {
 export function resetShortcutsConfig(): void {
   const store = getStore();
   store.set('shortcuts', DEFAULT_SHORTCUTS_CONFIG);
+}
+
+// ============================================================================
+// CLI Symlink Configuration API
+// ============================================================================
+
+/**
+ * Get the complete CLI symlink configuration with defaults applied.
+ * Missing or undefined values are replaced with defaults.
+ *
+ * @returns Complete CLI symlink configuration object
+ */
+export function getCliSymlinkConfig(): CliSymlinkConfig {
+  const store = getStore();
+  const storedConfig = (store.get('cliSymlink') ?? {}) as Partial<CliSymlinkConfig>;
+
+  // Merge with defaults to ensure all fields are present
+  return {
+    ...DEFAULT_CLI_SYMLINK_CONFIG,
+    ...storedConfig,
+  };
+}
+
+/**
+ * Get a single CLI symlink configuration value.
+ *
+ * @param key - The configuration key to retrieve
+ * @returns The configuration value, or the default if not set
+ */
+export function getCliSymlinkConfigValue<K extends keyof CliSymlinkConfig>(
+  key: K,
+): CliSymlinkConfig[K] {
+  const store = getStore();
+  const value = store.get(`cliSymlink.${key}`) as CliSymlinkConfig[K] | undefined;
+
+  if (value === undefined) {
+    return DEFAULT_CLI_SYMLINK_CONFIG[key];
+  }
+
+  return value;
+}
+
+/**
+ * Update a single CLI symlink configuration value.
+ *
+ * @param key - The configuration key to update
+ * @param value - The new value
+ */
+export function setCliSymlinkConfigValue<K extends keyof CliSymlinkConfig>(
+  key: K,
+  value: CliSymlinkConfig[K],
+): void {
+  const store = getStore();
+  store.set(`cliSymlink.${key}`, value);
 }
 
 /**
