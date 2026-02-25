@@ -123,7 +123,15 @@ echo "Socket: $SOCKET_PATH"
 echo "Stop it with: just stop-ah-fs-snapshots-daemon"
 echo "Logs: $LOG_DIR/ah-fs-snapshots-daemon.log (platform-default if dir missing)"
 
+# On NixOS, the fusermount3 binary in /nix/store lacks the suid bit required for
+# non-root users to mount FUSE filesystems. The suid wrapper lives at
+# /run/wrappers/bin/fusermount3. Prepend it to PATH so that the fuser crate's
+# detect_fusermount_bin() finds the suid wrapper first — this is critical when the
+# daemon drops privileges and spawns agentfs-fuse-host as a non-root user.
+DAEMON_PATH="/run/wrappers/bin:$PATH"
+
 sudo -b \
+  PATH="$DAEMON_PATH" \
   AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
   AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
   AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
@@ -165,9 +173,15 @@ fi
 RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
 
 mkdir -p "$(dirname "$MOUNT_POINT")" "$RUNTIME_INTERPOSE_DIR"
-# `allow_other` requires `user_allow_other` in `/etc/fuse.conf` on many Linux systems.
-# Default to single-user mounts unless explicitly requested.
-ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-0}"
+# `allow_other` is required for sandbox tests because the sandbox creates a user
+# namespace with UID remapping. Without `allow_other`, the FUSE kernel module rejects
+# access from the remapped UID. Requires `user_allow_other` in `/etc/fuse.conf`.
+# Default to enabled on Linux (needed for sandboxing), can be overridden to 0 if needed.
+if [ "$OS_NAME" = "Linux" ]; then
+  ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-1}"
+else
+  ALLOW_OTHER="${AGENTFS_FUSE_ALLOW_OTHER:-0}"
+fi
 ALLOW_ROOT="${AGENTFS_FUSE_ALLOW_ROOT:-0}"
 # Auto-unmount can also be restricted when mounting without `allow_other`/`allow_root`.
 AUTO_UNMOUNT="${AGENTFS_FUSE_AUTO_UNMOUNT:-0}"

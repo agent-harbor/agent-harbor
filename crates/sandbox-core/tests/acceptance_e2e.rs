@@ -459,7 +459,6 @@ fn test_sandbox_can_write_to_tmp() {
 /// Files created in /tmp inside the sandbox should NOT appear on the host's /tmp
 /// because the sandbox mounts a fresh tmpfs over it.
 #[test]
-#[ignore = "This test requires special handling because we can't easily check host /tmp from inside the test"]
 fn test_sandbox_tmp_isolation_from_host() {
     let unique_id = std::process::id();
     let marker_file = format!("/tmp/sandbox_isolation_marker_{}", unique_id);
@@ -686,7 +685,6 @@ fn test_cgroup_v2_availability() {
 /// When a PID limit is set, the sandbox should prevent fork bombs by
 /// refusing to create more processes than allowed.
 #[test]
-#[ignore = "Requires root or cgroup delegation to set up cgroup limits"]
 fn test_sandbox_pid_limit_enforcement() {
     // This test would create a cgroup with pids.max=10 and try to fork bomb
     // It requires cgroup delegation which isn't available without root
@@ -720,7 +718,6 @@ fn test_sandbox_pid_limit_enforcement() {
 ///
 /// When a memory limit is set, processes that exceed it should be OOM killed.
 #[test]
-#[ignore = "Requires root or cgroup delegation to set up cgroup limits"]
 fn test_sandbox_memory_limit_enforcement() {
     // This would allocate memory until hitting the limit
     // Requires cgroup delegation

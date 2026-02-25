@@ -195,15 +195,18 @@ impl FuseHarness {
             }
         }
 
-        // `allow_other` requires `user_allow_other` to be set in `/etc/fuse.conf` on many
-        // Linux runners. Default to single-user mounts unless explicitly requested.
+        // `allow_other` requires `user_allow_other` to be set in `/etc/fuse.conf`.
+        // On Linux, `allow_other` is needed because the sandbox creates a user namespace
+        // with UID remapping, and without `allow_other` the FUSE kernel module rejects
+        // access from the remapped UID. Default to enabled on Linux, disabled elsewhere.
+        let default_allow_other = cfg!(target_os = "linux");
         let allow_other = std::env::var("AGENTFS_FUSE_ALLOW_OTHER")
             .ok()
             .map(|value| {
                 let value = value.trim().to_ascii_lowercase();
                 !(value.is_empty() || value == "0" || value == "false" || value == "no")
             })
-            .unwrap_or(false);
+            .unwrap_or(default_allow_other);
 
         // On many systems, `fusermount3` rejects `allow_root` unless `user_allow_other` is
         // enabled in `/etc/fuse.conf` (same restriction as `allow_other`). To keep the
