@@ -164,20 +164,28 @@ where
         accept_loop_running: Arc<Mutex<bool>>,
         db_manager: DatabaseManager,
     ) {
+        // Take ownership of the listener to avoid holding mutex across await.
+        // This is safe because only this task needs to accept connections.
+        let listener = {
+            let mut guard = shared_listener.lock().await;
+            guard.take()
+        };
+
+        let Some(mut listener) = listener else {
+            tracing::error!("Shared listener is None at accept loop start");
+            return;
+        };
+
         // Accept connections and spawn handlers concurrently to support multiple
         // simultaneous connections (e.g., one for recording, one for control)
-
         while *accept_loop_running.lock().unwrap() {
-            let listener_opt = {
-                let mut guard = shared_listener.lock().await;
-                match guard.as_mut() {
-                    Some(listener) => Some(listener.accept().await),
-                    None => None,
-                }
-            };
+            // Use select with a timeout to allow periodic checking of accept_loop_running
+            let accept_result =
+                tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept())
+                    .await;
 
-            match listener_opt {
-                Some(Ok(stream)) => {
+            match accept_result {
+                Ok(Ok(stream)) => {
                     tracing::debug!("Accepted recorder connection");
 
                     // Clone the event_senders for the connection handler
@@ -193,7 +201,7 @@ where
                         db_manager,
                     ));
                 }
-                Some(Err(e)) => {
+                Ok(Err(e)) => {
                     tracing::warn!("Failed to accept connection: {}", e);
                     // Continue the loop unless it's a permanent error
                     if e.kind() == std::io::ErrorKind::NotConnected {
@@ -202,9 +210,9 @@ where
                     // Add a small delay to prevent busy looping on errors
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                None => {
-                    tracing::error!("Shared listener is None");
-                    break;
+                Err(_timeout) => {
+                    // Timeout elapsed, loop back to check accept_loop_running
+                    continue;
                 }
             }
 

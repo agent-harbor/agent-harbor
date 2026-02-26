@@ -15,27 +15,57 @@ use ah_local_db::{
 use ah_repo::VcsRepo;
 
 /// Database manager for AH core operations.
+///
+/// The manager holds a tenant context that scopes all database operations.
+/// For single-user mode, the default tenant is used. For multi-tenant mode,
+/// create a manager with a specific tenant context using `with_tenant()`.
 #[derive(Clone)]
 pub struct DatabaseManager {
     db: Database,
+    tenant: TenantContext,
 }
 
 impl DatabaseManager {
-    /// Create a new database manager with default database path.
+    /// Create a new database manager with default database path and default tenant.
     pub async fn new() -> crate::Result<Self> {
         let db = Database::open_default().await?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            tenant: TenantContext::default(),
+        })
     }
 
-    /// Create a new database manager with custom database path.
+    /// Create a new database manager with custom database path and default tenant.
     pub async fn with_path(url: &str) -> crate::Result<Self> {
         let db = Database::open(url, &ah_local_db::PoolConfig::default()).await?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            tenant: TenantContext::default(),
+        })
     }
 
-    /// Create a database manager with an existing database instance.
+    /// Create a database manager with an existing database instance and default tenant.
     pub fn with_database(db: Database) -> Self {
-        Self { db }
+        Self {
+            db,
+            tenant: TenantContext::default(),
+        }
+    }
+
+    /// Create a new database manager with a specific tenant context.
+    ///
+    /// Use this for multi-tenant scenarios where operations should be scoped
+    /// to a specific tenant rather than the default tenant.
+    pub fn with_tenant(self, tenant: TenantContext) -> Self {
+        Self {
+            db: self.db,
+            tenant,
+        }
+    }
+
+    /// Get the current tenant context.
+    pub fn tenant(&self) -> &TenantContext {
+        &self.tenant
     }
 
     /// Get or create repository record.
@@ -43,8 +73,7 @@ impl DatabaseManager {
         let root_path = repo.root().to_string_lossy().to_string();
         let default_branch = repo.default_branch();
 
-        let tenant = TenantContext::default();
-        let repo_store = RepoStore::new(self.db.pool(), &tenant);
+        let repo_store = RepoStore::new(self.db.pool(), &self.tenant);
 
         // Try to find existing repo
         if let Some(existing) = repo_store.get_by_root_path(&root_path).await? {
@@ -66,8 +95,7 @@ impl DatabaseManager {
 
     /// List all repositories.
     pub async fn list_repositories(&self) -> crate::Result<Vec<RepoRecord>> {
-        let tenant = TenantContext::default();
-        let repo_store = RepoStore::new(self.db.pool(), &tenant);
+        let repo_store = RepoStore::new(self.db.pool(), &self.tenant);
         repo_store
             .list()
             .await
@@ -76,8 +104,7 @@ impl DatabaseManager {
 
     /// Get repository by ID.
     pub async fn get_repository_by_id(&self, id: i64) -> crate::Result<Option<RepoRecord>> {
-        let tenant = TenantContext::default();
-        let repo_store = RepoStore::new(self.db.pool(), &tenant);
+        let repo_store = RepoStore::new(self.db.pool(), &self.tenant);
         repo_store
             .get_by_id(id)
             .await
@@ -86,8 +113,7 @@ impl DatabaseManager {
 
     /// List all draft tasks.
     pub async fn list_drafts(&self) -> crate::Result<Vec<DraftRecord>> {
-        let tenant = TenantContext::default();
-        let draft_store = DraftStore::new(self.db.pool(), &tenant);
+        let draft_store = DraftStore::new(self.db.pool(), &self.tenant);
         draft_store
             .list()
             .await
@@ -96,8 +122,7 @@ impl DatabaseManager {
 
     /// Get draft by ID.
     pub async fn get_draft_by_id(&self, id: &str) -> crate::Result<Option<DraftRecord>> {
-        let tenant = TenantContext::default();
-        let draft_store = DraftStore::new(self.db.pool(), &tenant);
+        let draft_store = DraftStore::new(self.db.pool(), &self.tenant);
         draft_store
             .get_by_id(id)
             .await
@@ -106,8 +131,7 @@ impl DatabaseManager {
 
     /// Save a draft task (insert or update).
     pub async fn save_draft(&self, record: &DraftRecord) -> crate::Result<()> {
-        let tenant = TenantContext::default();
-        let draft_store = DraftStore::new(self.db.pool(), &tenant);
+        let draft_store = DraftStore::new(self.db.pool(), &self.tenant);
 
         // Check if draft already exists
         if draft_store.get_by_id(&record.id).await?.is_some() {
@@ -127,8 +151,7 @@ impl DatabaseManager {
 
     /// Delete a draft task.
     pub async fn delete_draft(&self, id: &str) -> crate::Result<()> {
-        let tenant = TenantContext::default();
-        let draft_store = DraftStore::new(self.db.pool(), &tenant);
+        let draft_store = DraftStore::new(self.db.pool(), &self.tenant);
         draft_store
             .delete(id)
             .await
@@ -137,8 +160,7 @@ impl DatabaseManager {
 
     /// Get or create agent record.
     pub async fn get_or_create_agent(&self, name: &str, version: &str) -> crate::Result<i64> {
-        let tenant = TenantContext::default();
-        let agent_store = AgentStore::new(self.db.pool(), &tenant);
+        let agent_store = AgentStore::new(self.db.pool(), &self.tenant);
 
         // Try to find existing agent
         if let Some(existing) = agent_store.get_by_name_version(name, version).await? {
@@ -158,15 +180,13 @@ impl DatabaseManager {
 
     /// Get or create runtime record (defaults to local).
     pub async fn get_or_create_local_runtime(&self) -> crate::Result<i64> {
-        let tenant = TenantContext::default();
-        let runtime_store = RuntimeStore::new(self.db.pool(), &tenant);
+        let runtime_store = RuntimeStore::new(self.db.pool(), &self.tenant);
         Ok(runtime_store.get_or_insert_local().await?)
     }
 
     /// Create a new session record.
     pub async fn create_session(&self, session_record: &SessionRecord) -> crate::Result<()> {
-        let tenant = TenantContext::default();
-        let session_store = SessionStore::new(self.db.pool(), &tenant);
+        let session_store = SessionStore::new(self.db.pool(), &self.tenant);
         Ok(session_store.insert(session_record).await?)
     }
 
@@ -175,8 +195,7 @@ impl DatabaseManager {
         &self,
         task_record: &TaskLaunchParamsRecord,
     ) -> crate::Result<i64> {
-        let tenant = TenantContext::default();
-        let task_store = TaskLaunchParamsStore::new(self.db.pool(), &tenant);
+        let task_store = TaskLaunchParamsStore::new(self.db.pool(), &self.tenant);
         Ok(task_store.insert(task_record).await?)
     }
 
@@ -185,8 +204,7 @@ impl DatabaseManager {
         &self,
         snapshot_record: &FsSnapshotRecord,
     ) -> crate::Result<i64> {
-        let tenant = TenantContext::default();
-        let snapshot_store = FsSnapshotStore::new(self.db.pool(), &tenant);
+        let snapshot_store = FsSnapshotStore::new(self.db.pool(), &self.tenant);
         Ok(snapshot_store.insert(snapshot_record).await?)
     }
 
@@ -197,12 +215,11 @@ impl DatabaseManager {
         status: &str,
         ended_at: Option<&str>,
     ) -> crate::Result<()> {
-        let tenant = TenantContext::default();
-        let session_store = SessionStore::new(self.db.pool(), &tenant);
+        let session_store = SessionStore::new(self.db.pool(), &self.tenant);
         Ok(session_store.update_status(session_id, status, ended_at).await?)
     }
 
-    /// Generate a new ULID-style session ID.
+    /// Generate a new UUID v4 session ID.
     pub fn generate_session_id() -> String {
         uuid::Uuid::new_v4().to_string()
     }
@@ -221,8 +238,7 @@ impl DatabaseManager {
     /// This uses the first-class TaskStore (not the legacy TaskLaunchParamsStore).
     /// Tasks are the primary user-facing entity representing the user's unit of work.
     pub async fn create_task(&self, params: &CreateTaskParams) -> crate::Result<TaskRecord> {
-        let tenant = TenantContext::default();
-        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        let task_store = TaskStore::new(self.db.pool(), &self.tenant);
         task_store
             .create(params)
             .await
@@ -233,8 +249,7 @@ impl DatabaseManager {
     ///
     /// Returns None if the task doesn't exist.
     pub async fn get_task(&self, id: &TaskId) -> crate::Result<Option<TaskRecord>> {
-        let tenant = TenantContext::default();
-        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        let task_store = TaskStore::new(self.db.pool(), &self.tenant);
         task_store
             .get(id)
             .await
@@ -243,8 +258,7 @@ impl DatabaseManager {
 
     /// List tasks with optional filtering.
     pub async fn list_tasks(&self, filter: &TaskFilter) -> crate::Result<Vec<TaskRecord>> {
-        let tenant = TenantContext::default();
-        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        let task_store = TaskStore::new(self.db.pool(), &self.tenant);
         task_store
             .list(filter)
             .await
@@ -259,8 +273,7 @@ impl DatabaseManager {
         id: &TaskId,
         params: &UpdateTaskParams,
     ) -> crate::Result<TaskRecord> {
-        let tenant = TenantContext::default();
-        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        let task_store = TaskStore::new(self.db.pool(), &self.tenant);
         task_store
             .update(id, params)
             .await
@@ -269,8 +282,7 @@ impl DatabaseManager {
 
     /// Get all sessions belonging to a task.
     pub async fn get_task_sessions(&self, task_id: &TaskId) -> crate::Result<Vec<SessionRecord>> {
-        let tenant = TenantContext::default();
-        let task_store = TaskStore::new(self.db.pool(), &tenant);
+        let task_store = TaskStore::new(self.db.pool(), &self.tenant);
         task_store
             .get_sessions(task_id)
             .await
@@ -289,8 +301,7 @@ impl DatabaseManager {
         &self,
         path: &str,
     ) -> crate::Result<Option<RepositoryCatalogRecord>> {
-        let tenant = TenantContext::default();
-        let store = RepositoryCatalogStore::new(self.db.pool(), &tenant);
+        let store = RepositoryCatalogStore::new(self.db.pool(), &self.tenant);
         store.get_by_path(path).await.map_err(|e| {
             crate::Error::generic(format!("Failed to lookup repository by path: {}", e))
         })
