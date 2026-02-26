@@ -4074,6 +4074,14 @@ impl AdvancedLaunchOptions {
             allow_egress: settings.allow_network(),
             record_output: settings.record_output(),
             arena_non_interactive: settings.arena_non_interactive(),
+            working_copy_mode: settings
+                .agent_working_copy_mode
+                .clone()
+                .unwrap_or_else(|| "in-place".to_string()),
+            fs_snapshots: settings
+                .agent_fs_snapshots_provider
+                .clone()
+                .unwrap_or_else(|| "disable".to_string()),
             ..Self::default()
         }
     }
