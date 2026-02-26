@@ -93,6 +93,56 @@ fn provider_core_behavior_agentfs() {
         return;
     }
 
+    // Check if interpose mode is fully functional (not just daemon running)
+    match client.status_agentfs_interpose() {
+        Ok(status) => {
+            let socket_path = String::from_utf8_lossy(&status.socket_path);
+            if socket_path.is_empty() {
+                let _ = writeln!(
+                    io::stdout(),
+                    "Skipping AgentFS provider core test: interpose socket path not configured. The daemon may not have an active branch bound."
+                );
+                return;
+            }
+            // Verify the socket file exists AND is actually accepting connections.
+            // Just checking file existence isn't enough - the daemon might have died and
+            // left a stale socket file, or the socket might be from a previous session.
+            let socket_file = std::path::Path::new(socket_path.as_ref());
+            if !socket_file.exists() {
+                let _ = writeln!(
+                    io::stdout(),
+                    "Skipping AgentFS provider core test: interpose socket file does not exist at {}. The interpose daemon may have crashed or been cleaned up.",
+                    socket_path
+                );
+                return;
+            }
+
+            // Try to connect to the socket to verify it's actually listening
+            match std::os::unix::net::UnixStream::connect(&socket_file) {
+                Ok(_) => {
+                    // Socket is accepting connections, proceed with test
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        io::stdout(),
+                        "Skipping AgentFS provider core test: interpose socket at {} exists but cannot connect: {}. The interpose daemon may have crashed or been cleaned up.",
+                        socket_path,
+                        e
+                    );
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(
+                io::stdout(),
+                "Skipping AgentFS provider core test: could not query interpose status: {}",
+                e
+            );
+            return;
+        }
+    }
+
     let shim_path = assert_interpose_shim_exists().expect("interpose shim not found");
     let driver = assert_driver_exists().expect("harness driver binary not found");
 

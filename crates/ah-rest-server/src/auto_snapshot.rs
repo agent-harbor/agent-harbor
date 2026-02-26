@@ -342,11 +342,17 @@ mod tests {
 
     /// Verifies diff events are emitted after a second file edit in the workspace.
     ///
-    /// This test works with any snapshot provider (Git, ZFS, Btrfs) that supports
-    /// mounting readonly snapshots for diffing.
+    /// This test relies on the Git provider being selected for the test repo.
+    /// When AgentFS provider is enabled via AH_ENABLE_AGENTFS_PROVIDER=1, it takes
+    /// priority over Git and requires workspaces to be created through AgentFS.
     #[tokio::test]
     async fn diff_emitted_after_second_file_edit() {
         skip_in_ci_async!("test needs to be fixed for CI environment");
+        // Skip when AgentFS is enabled - it would be selected over Git but the workspace
+        // isn't set up for AgentFS operations
+        if std::env::var("AH_ENABLE_AGENTFS_PROVIDER").map(|v| v == "1").unwrap_or(false) {
+            ci_skip_tracker::skip_void!("test assumes Git provider but AgentFS is enabled");
+        }
         reset_snapshot_state();
         let repo = create_git_repo(None).await.expect("git repo");
         let file_path = repo.path.join("foo.txt");
