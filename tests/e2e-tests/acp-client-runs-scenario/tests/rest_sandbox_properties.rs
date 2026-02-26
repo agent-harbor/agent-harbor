@@ -941,6 +941,7 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
 ///
 /// # Requirements
 ///
+/// - Linux operating system (Btrfs is Linux-only)
 /// - Btrfs filesystem configured via `just create-test-filesystems`
 /// - ah-fs-snapshots-daemon running via `just start-ah-fs-snapshots-daemon`
 #[tokio::test]
@@ -953,6 +954,11 @@ async fn test_btrfs_snapshot_isolation() -> Result<()> {
     // Skip in CI - requires Btrfs test filesystem and daemon which are not set up in CI
     skip_in_ci_result!("Btrfs test filesystem not available in CI");
 
+    // Skip on non-Linux platforms - Btrfs is a Linux-only filesystem
+    if cfg!(not(target_os = "linux")) {
+        skip!("Btrfs is only available on Linux");
+    }
+
     // Check for btrfs command
     if !Command::new("which")
         .arg("btrfs")
@@ -960,7 +966,7 @@ async fn test_btrfs_snapshot_isolation() -> Result<()> {
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
-        panic!("FAIL: btrfs command not available. Ensure btrfs-progs is installed.");
+        skip!("btrfs command not available - install btrfs-progs or run `just create-test-filesystems`");
     }
 
     // Use the standard Btrfs test path from create-test-filesystems
@@ -976,22 +982,22 @@ async fn test_btrfs_snapshot_isolation() -> Result<()> {
     let btrfs_base = match test_path {
         Some(path) => PathBuf::from(path),
         None => {
-            panic!("FAIL: No Btrfs test path available. Run `just create-test-filesystems`.");
+            skip!("No Btrfs test path available - run `just create-test-filesystems`");
         }
     };
 
     if !btrfs_base.exists() {
-        panic!(
-            "FAIL: Btrfs test path {:?} does not exist. Run `just create-test-filesystems`.",
+        skip!(&format!(
+            "Btrfs test path {:?} does not exist - run `just create-test-filesystems`",
             btrfs_base
-        );
+        ));
     }
 
     if !is_btrfs_path(&btrfs_base) {
-        panic!(
-            "FAIL: {} is not on a Btrfs filesystem. Run `just create-test-filesystems`.",
+        skip!(&format!(
+            "{} is not on a Btrfs filesystem - run `just create-test-filesystems`",
             btrfs_base.display()
-        );
+        ));
     }
 
     info!("Using Btrfs path: {:?}", btrfs_base);
