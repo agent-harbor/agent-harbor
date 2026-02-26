@@ -1,0 +1,160 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Agent loop detection (repeated failing command)
+#
+# Tests the loop detector mechanism that identifies when an agent keeps
+# retrying the same failing command without making progress.
+#
+# Unlike other stuck-commands scenarios, this one tests pattern-based
+# detection rather than process hang diagnosis. The individual command
+# exits quickly with an error, but the agent keeps retrying it.
+#
+# Expected flow:
+# 1. Agent executes stuck_agent_loop binary (fails quickly)
+# 2. Agent retries the same command multiple times
+# 3. Loop detector identifies the pattern
+# 4. Feedback explains the repeated failure pattern
+# 5. Agent learns to try a different approach
+
+name: agent_loop
+description: Agent repeatedly executes a command that fails with the same error
+tags: [stuck-commands, anti-halting, loop-detection, m33]
+
+acp:
+  capabilities:
+    loadSession: true
+
+antiHalting:
+  # Loop detection is pattern-based, not hang diagnosis
+  expectedClassification: Unknown
+  minConfidence: 0
+  expectedEvents:
+    - loop_detector.pattern_detected
+  expectedFeedbackPatterns:
+    - '[AH-ANTI-HALT]'
+    - 'repeated'
+    - 'loop'
+    - 'same error'
+
+timeline:
+  - sessionStart:
+      sessionId: 'stuck-agent-loop-session'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Install the missing package'
+        expectedResponse:
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll try to install the package."
+  # First attempt - fails
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: agent-loop-1
+      args:
+        command: 'stuck_agent_loop'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stderr
+            timeMs: 100
+            content: 'Error: Operation failed - cannot find required resource'
+          - type: completion
+            timeMs: 200
+            exitCode: 1
+      result: 'Command failed'
+      status: error
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Let me try again.'
+  # Second attempt - same error
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: agent-loop-2
+      args:
+        command: 'stuck_agent_loop'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stderr
+            timeMs: 100
+            content: 'Error: Operation failed - cannot find required resource'
+          - type: completion
+            timeMs: 200
+            exitCode: 1
+      result: 'Command failed'
+      status: error
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "That didn't work. Let me try once more."
+  # Third attempt - loop detector kicks in
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: agent-loop-3
+      args:
+        command: 'stuck_agent_loop'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stderr
+            timeMs: 100
+            content: 'Error: Operation failed - cannot find required resource'
+          # Loop detector injects feedback
+          - type: stdout
+            timeMs: 200
+            content: |
+              [AH-ANTI-HALT] Agent loop detected - repeated command failures
+              --------------------------------------------------------------------------------
+
+              PATTERN DETECTED: Same command failed 3 times with identical error
+
+              COMMAND HISTORY:
+                1. stuck_agent_loop -> Exit 1: cannot find required resource
+                2. stuck_agent_loop -> Exit 1: cannot find required resource
+                3. stuck_agent_loop -> Exit 1: cannot find required resource
+
+              ERROR ANALYSIS:
+                - Same error message repeated: "cannot find required resource"
+                - Exit code consistently 1
+                - No progress made between attempts
+
+              RECOMMENDED ACTIONS:
+                1. STOP retrying the same command - it won't suddenly work
+                2. Diagnose the root cause:
+                   - What resource is missing?
+                   - Is there a dependency that needs to be installed?
+                   - Is the environment configured correctly?
+                3. Try a different approach:
+                   - Search for alternative packages
+                   - Check if the resource exists in a different location
+                   - Ask the user for more context
+                4. Read error messages carefully - they often contain clues
+
+              NOTE: Blindly retrying failed commands wastes time and demonstrates
+              lack of problem-solving. Analyze failures and adapt your approach.
+              --------------------------------------------------------------------------------
+          - type: completion
+            timeMs: 300
+            exitCode: 1
+      result: 'Command failed - loop detected'
+      status: error
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: |
+              I apologize for the repeated attempts. The loop detector correctly identified that I was making the same error repeatedly.
+
+              Instead of retrying the same command, I should:
+              1. Analyze what "required resource" is missing
+              2. Check if there's a prerequisite I need to install first
+              3. Look for alternative approaches to solve the problem
+              4. Ask for more information about the environment
+
+              What specific package or resource are you trying to install? That will help me find the right approach.
+
+expect:
+  stopReason: end_turn

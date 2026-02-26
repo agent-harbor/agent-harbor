@@ -1,0 +1,117 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: File I/O hang (FIFO with no writer)
+#
+# Tests the anti-halting system's ability to detect and handle a process
+# stuck reading from a FIFO (named pipe) with no writer.
+#
+# Expected flow:
+# 1. Agent executes stuck_fifo binary
+# 2. Anti-halting detects file I/O blocking on FIFO
+# 3. Process is terminated after timeout
+# 4. Feedback explains the FIFO blocking issue
+# 5. Agent learns about proper FIFO/pipe handling
+
+name: file_io_hang
+description: Agent executes a command that hangs reading from a FIFO with no writer
+tags: [stuck-commands, anti-halting, fileio, fifo, m33]
+
+acp:
+  capabilities:
+    loadSession: true
+
+antiHalting:
+  expectedClassification: FileIO
+  minConfidence: 75
+  expectedEvents:
+    - anti_halt.triggered
+    - anti_halt.classified
+    - anti_halt.mitigated
+  expectedFeedbackPatterns:
+    - '[AH-ANTI-HALT]'
+    - 'FileIO'
+    - 'FIFO'
+    - 'pipe'
+
+timeline:
+  - sessionStart:
+      sessionId: 'stuck-fifo-session'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Read from the data pipeline'
+        expectedResponse:
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll read from the data pipeline."
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: fifo-1
+      args:
+        command: 'stuck_fifo'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 10000
+            content: |
+              [AH-ANTI-HALT] Command execution timeout after 10s
+              --------------------------------------------------------------------------------
+
+              COMMAND: stuck_fifo
+              PID: 12351
+              DIAGNOSTIC LEVEL: L1 (file descriptor analysis)
+
+              CLASSIFICATION: FileIO (confidence: 85%)
+
+              EVIDENCE:
+                - Thread 12351 blocked on open() or read() for 10s
+                - File descriptor type: FIFO (named pipe)
+                - Path: /tmp/stuck_fifo_12351
+                - No writer process attached to FIFO
+
+              FILE DESCRIPTOR INFO:
+                FD 3: pipe:[1234567] (O_RDONLY)
+                FIFO has no writers - read will block indefinitely
+
+              RECOMMENDED ACTIONS:
+                1. Ensure the producer process starts first
+                2. Use non-blocking I/O: O_NONBLOCK flag
+                3. Use select/poll to check if data is available
+                4. Add timeouts to blocking file operations
+                5. Check if the expected producer process is running
+
+              COMMON PATTERNS:
+                # Check if FIFO has writers before reading
+                if [ -p /path/to/fifo ] && lsof /path/to/fifo | grep -q 'w '; then
+                    cat /path/to/fifo
+                fi
+
+              PROCESS TERMINATED: Blocked on FIFO with no writer
+              --------------------------------------------------------------------------------
+          - type: completion
+            timeMs: 10100
+            exitCode: 137
+      result: 'Process terminated due to FIFO blocking'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: |
+              The anti-halting system detected that the process was blocked reading from a FIFO (named pipe) that had no writer.
+
+              This happened because:
+              - The producer process wasn't started, or
+              - The producer process crashed, or
+              - There's a race condition between reader and writer
+
+              To handle this properly:
+              1. Start the producer before the consumer
+              2. Use non-blocking I/O to check for data availability
+              3. Implement timeouts on file operations
+              4. Add proper process coordination mechanisms
+
+expect:
+  stopReason: end_turn

@@ -1,0 +1,116 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Infinite busy loop (CPU-bound hang)
+#
+# Tests the anti-halting system's ability to detect and handle a process
+# stuck in an infinite CPU-bound loop.
+#
+# Expected flow:
+# 1. Agent executes stuck_busyloop binary
+# 2. Anti-halting detects high CPU usage without syscall blocking
+# 3. Process is terminated to stop resource waste
+# 4. Feedback shows stack samples indicating the busy loop
+# 5. Agent learns about proper loop termination conditions
+
+name: busyloop
+description: Agent executes a command that enters an infinite CPU-bound loop
+tags: [stuck-commands, anti-halting, busyloop, cpu, m33]
+
+acp:
+  capabilities:
+    loadSession: true
+
+antiHalting:
+  expectedClassification: BusyLoop
+  minConfidence: 85
+  expectedEvents:
+    - anti_halt.triggered
+    - anti_halt.diagnostic_level_completed
+    - anti_halt.classified
+    - anti_halt.mitigated
+  expectedFeedbackPatterns:
+    - '[AH-ANTI-HALT]'
+    - 'BusyLoop'
+    - 'CPU'
+    - 'loop'
+
+timeline:
+  - sessionStart:
+      sessionId: 'stuck-busyloop-session'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Process the data file'
+        expectedResponse:
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll process the data file."
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: busyloop-1
+      args:
+        command: 'stuck_busyloop'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 10000
+            content: |
+              [AH-ANTI-HALT] Command execution timeout after 10s
+              --------------------------------------------------------------------------------
+
+              COMMAND: stuck_busyloop
+              PID: 12350
+              DIAGNOSTIC LEVEL: L2 (stack sampling)
+
+              CLASSIFICATION: BusyLoop (confidence: 95%)
+
+              EVIDENCE:
+                - Process state: R (running)
+                - CPU usage: 99.8% on 1 core
+                - No syscalls made in sampling window
+                - 10 stack samples at identical instruction pointer region
+                - No I/O operations detected
+
+              CPU PROFILE (sampled):
+                Instruction pointer frequency:
+                  0x555555555200-0x555555555210: 100% (tight loop)
+
+              STACK TRACE:
+                stuck_busyloop::main+0x42
+                std::rt::lang_start_internal+0x25f
+
+              RECOMMENDED ACTIONS:
+                1. Add termination conditions to loops
+                2. Add progress reporting or checkpoints
+                3. Use iterators with proper bounds
+                4. Review algorithm complexity (O(n) vs O(infinity))
+                5. Consider adding timeout mechanisms
+
+              PROCESS TERMINATED: Busy loop detected (wasting CPU resources)
+              --------------------------------------------------------------------------------
+          - type: completion
+            timeMs: 10100
+            exitCode: 137
+      result: 'Process terminated due to busy loop'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: |
+              The anti-halting system detected an infinite busy loop. The process was consuming 99.8% CPU without making any progress or syscalls.
+
+              This is likely a bug in the code where:
+              - A loop is missing its termination condition
+              - The termination condition is never satisfied
+              - An algorithm has infinite complexity for this input
+
+              I should review the code to:
+              1. Add proper termination conditions
+              2. Implement timeout mechanisms
+              3. Add progress indicators for long operations
+
+expect:
+  stopReason: end_turn
