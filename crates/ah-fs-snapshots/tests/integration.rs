@@ -344,7 +344,9 @@ fn test_agentfs_provider_matrix() {
                 );
                 return;
             }
-            // Also verify the socket file actually exists
+            // Verify the socket file exists AND is actually accepting connections.
+            // Just checking file existence isn't enough - the daemon might have died and
+            // left a stale socket file, or the socket might be from a previous session.
             let socket_file = std::path::Path::new(socket_path.as_ref());
             if !socket_file.exists() {
                 tracing::info!(
@@ -352,6 +354,21 @@ fn test_agentfs_provider_matrix() {
                     socket_path
                 );
                 return;
+            }
+
+            // Try to connect to the socket to verify it's actually listening
+            match std::os::unix::net::UnixStream::connect(&socket_file) {
+                Ok(_) => {
+                    // Socket is accepting connections, proceed with test
+                }
+                Err(e) => {
+                    tracing::info!(
+                        "Skipping AgentFS provider matrix test: interpose socket at {} exists but cannot connect: {}. The interpose daemon may have crashed or been cleaned up.",
+                        socket_path,
+                        e
+                    );
+                    return;
+                }
             }
         }
         Err(e) => {
