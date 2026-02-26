@@ -11,9 +11,9 @@ use fs_snapshots_test_harness::assert_interpose_shim_exists;
 use std::io::{self, Write};
 use std::process::Command as StdCommand;
 
-#[cfg(feature = "btrfs")]
+#[cfg(all(feature = "btrfs", target_os = "linux"))]
 use fs_snapshots_test_harness::{btrfs_available, btrfs_is_root};
-#[cfg(feature = "zfs")]
+#[cfg(all(feature = "zfs", any(target_os = "linux", target_os = "macos")))]
 use fs_snapshots_test_harness::{zfs_available, zfs_is_root};
 
 #[cfg(all(feature = "agentfs", target_os = "macos"))]
@@ -68,7 +68,7 @@ fn configure_agentfs_env(
 }
 
 /// Integration test for ZFS snapshot providers executed via the harness driver.
-#[cfg(feature = "zfs")]
+#[cfg(all(feature = "zfs", any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn test_zfs_snapshot_integration() {
     if !zfs_is_root() {
@@ -108,12 +108,12 @@ fn test_zfs_snapshot_integration() {
 }
 
 /// Stubbed variant used when the ZFS feature is disabled for this crate.
-#[cfg(not(feature = "zfs"))]
+#[cfg(not(all(feature = "zfs", any(target_os = "linux", target_os = "macos"))))]
 #[test]
 fn test_zfs_snapshot_integration() {
     let _ = writeln!(
         io::stdout(),
-        "Skipping ZFS integration test: zfs feature disabled"
+        "Skipping ZFS integration test: zfs feature disabled or unsupported platform"
     );
 }
 
@@ -156,7 +156,7 @@ fn test_git_snapshot_integration() {
 }
 
 /// Tests Btrfs snapshot integration via harness driver.
-#[cfg(feature = "btrfs")]
+#[cfg(all(feature = "btrfs", target_os = "linux"))]
 #[test]
 fn test_btrfs_snapshot_integration() {
     if !btrfs_is_root() {
@@ -196,12 +196,12 @@ fn test_btrfs_snapshot_integration() {
 }
 
 /// Stub for Btrfs integration test when feature is disabled.
-#[cfg(not(feature = "btrfs"))]
+#[cfg(not(all(feature = "btrfs", target_os = "linux")))]
 #[test]
 fn test_btrfs_snapshot_integration() {
     let _ = writeln!(
         io::stdout(),
-        "Skipping Btrfs integration test: btrfs feature disabled"
+        "Skipping Btrfs integration test: btrfs feature disabled or unsupported platform"
     );
 }
 
@@ -236,7 +236,7 @@ fn test_git_provider_matrix() {
 }
 
 /// Tests ZFS provider matrix via harness driver.
-#[cfg(feature = "zfs")]
+#[cfg(all(feature = "zfs", any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn test_zfs_provider_matrix() {
     if !zfs_is_root() {
@@ -278,7 +278,7 @@ fn test_zfs_provider_matrix() {
 }
 
 /// Tests Btrfs provider matrix via harness driver.
-#[cfg(feature = "btrfs")]
+#[cfg(all(feature = "btrfs", target_os = "linux"))]
 #[test]
 fn test_btrfs_provider_matrix() {
     if !btrfs_is_root() {

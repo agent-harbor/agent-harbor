@@ -520,7 +520,11 @@ if (-not $needsNextest) {
     $needsNextest = $true
   } else {
     $currentNextest = & $nextestExe --version 2>$null
-    $needsNextest = ($LASTEXITCODE -ne 0) -or [string]::IsNullOrWhiteSpace($currentNextest) -or ($currentNextest -notmatch [regex]::Escape("cargo-nextest $nextestVersion"))
+    $currentNextestLine = $null
+    if ($currentNextest) {
+      $currentNextestLine = $currentNextest | Select-Object -First 1
+    }
+    $needsNextest = ($LASTEXITCODE -ne 0) -or [string]::IsNullOrWhiteSpace($currentNextestLine) -or ($currentNextestLine -notmatch [regex]::Escape("cargo-nextest $nextestVersion"))
   }
 }
 if ($needsNextest) {
