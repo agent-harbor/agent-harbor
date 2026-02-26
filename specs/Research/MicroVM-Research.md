@@ -63,7 +63,7 @@ References
 
 This approach satisfies the “single source of truth” requirement: the same package list and base config produce (a) layered OCI images for DevContainers, (b) Lima VM disk images, and (c) MicroVM images for Firecracker/Cloud Hypervisor/QEMU microvm.
 
-Ideally, we would have a shared image generation process allow the same list of software packages to be specified for our [Lima-VM-Images](../Public/Lima-VM-Images.md) and our [DevContainer Layered Images](../Public/Nix-Devcontainer/Devcontainer-Design.md#Layered%20Images).
+Ideally, we would have a shared image generation process allow the same list of software packages to be specified for our [VM images](../Public/VM-Orchestration/VM-Orchestration-Overview.md) and our [DevContainer Layered Images](../Public/Nix-Devcontainer/Devcontainer-Design.md#Layered%20Images).
 
 ## Are there up-to-date benchmarks showing how the start-up times of various MicroVMs compare?
 

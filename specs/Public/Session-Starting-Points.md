@@ -1,0 +1,646 @@
+---
+title: Session Starting Points
+status: Draft
+last_updated: 2026-02-20
+---
+
+# Session Starting Points
+
+## Summary
+
+This specification defines the framework for managing **starting points** for agent sessions across all execution contexts. A starting point is a prepared workspace state from which an agent task begins execution, potentially including pre-built artifacts, cached dependencies, and a known filesystem state.
+
+The framework generalizes the snapshot-based workspace provisioning beyond the REST server's current implementation to cover:
+
+- Local mode (single-machine, no server)
+- REST server (networked, multi-tenant)
+- Long-lived devcontainer sandboxes (filesystem snapshots inside container)
+- Long-lived VM sandboxes (filesystem snapshots inside VM)
+
+In all cases, starting points are **filesystem snapshots** (ZFS, Btrfs, or Git-based) created inside the execution environment. This unified model means the same `FsSnapshotProvider` abstractions work everywhere.
+
+## Goals
+
+1. **Fast task launch**: Minimize time from task creation to agent execution by reusing cached build states.
+2. **Space efficiency**: Enable sharing of common baseline states across tasks via copy-on-write semantics.
+3. **User control**: Allow users to choose between predictable clean starting points and their actual development state.
+4. **Cross-context consistency**: Provide uniform abstractions that work across host filesystems, containers, and VMs.
+5. **Cross-architecture support**: Handle scenarios where the execution environment has a different architecture than the host.
+
+## Non-Goals
+
+- Replacing VCS (git) for version control
+- Long-term artifact storage or caching (that's CI/CD territory)
+- Full backup/restore functionality
+
+## Core Concepts
+
+### Starting Point Types
+
+#### Clean Starting Points
+
+A **clean starting point** is created from:
+
+1. A clean checkout of a repository at a specific commit
+2. A full build of all targets (or a configured subset)
+3. A snapshot captured after the build completes successfully
+
+Properties:
+
+- **Reproducible**: Same commit always produces equivalent starting point
+- **Space-efficient**: Multiple tasks from the same commit share the baseline
+- **Predictable**: Known state, no developer-specific modifications
+- **Creation cost**: Requires compute time for checkout + build
+
+Use cases:
+
+- CI/CD-style task execution
+- Reproducible bug investigation
+- Clean-room code review
+- Space-constrained environments
+
+#### Dirty Starting Points
+
+A **dirty starting point** is captured from an in-progress development session, including:
+
+- Uncommitted changes (staged and unstaged)
+- Partially built artifacts
+- Developer-specific tool state (editor configs, shell history in workspace)
+
+Properties:
+
+- **Zero setup time**: Already exists from ongoing work
+- **Reflects actual state**: Matches what the developer sees locally
+- **May be bloated**: Accumulated build artifacts, temporary files
+- **Unpredictable**: State depends on developer's workflow
+
+Use cases:
+
+- "Continue where I left off" workflows
+- Quick iteration on a specific task
+- Long-horizon session branching (fork from a mid-session state)
+- Time-sensitive users who prioritize speed over space
+
+### Starting Point Lifecycle
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        Starting Point Lifecycle                          │
+├─────────────────────────────────────────────────────────────────────────┤
+│                                                                          │
+│  [Repository @ Commit]                                                   │
+│         │                                                                │
+│         ├──────────────────────────────────────────┐                     │
+│         │                                          │                     │
+│         ▼                                          ▼                     │
+│  ┌─────────────┐                           ┌─────────────┐               │
+│  │ Clean Build │                           │ Development │               │
+│  │  Pipeline   │                           │   Session   │               │
+│  └──────┬──────┘                           └──────┬──────┘               │
+│         │                                          │                     │
+│         ▼                                          ▼                     │
+│  ┌─────────────┐                           ┌─────────────┐               │
+│  │    Clean    │                           │    Dirty    │               │
+│  │  Snapshot   │                           │  Snapshot   │               │
+│  └──────┬──────┘                           └──────┬──────┘               │
+│         │                                          │                     │
+│         └──────────────────┬───────────────────────┘                     │
+│                            │                                             │
+│                            ▼                                             │
+│                   ┌─────────────────┐                                    │
+│                   │ Starting Point  │                                    │
+│                   │    Selection    │                                    │
+│                   └────────┬────────┘                                    │
+│                            │                                             │
+│                            ▼                                             │
+│                   ┌─────────────────┐                                    │
+│                   │  Agent Session  │                                    │
+│                   │   (new branch)  │                                    │
+│                   └─────────────────┘                                    │
+│                                                                          │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+## Execution Environment Models
+
+Before discussing storage backends, we must distinguish between two execution models:
+
+### Per-Task Environments (Ephemeral)
+
+Each task gets a fresh, isolated environment:
+
+- **Per-task VMs**: New VM spawned for each task from a base image
+- **Per-task containers**: New container spawned for each task from a base image
+
+In this model, starting points would be stored as:
+
+- QCOW2 backing files (VMs)
+- OCI image layers (containers)
+
+**Tradeoffs**: Maximum isolation, but higher resource overhead and slower startup.
+
+### Long-Lived Environments (Persistent)
+
+A single environment stays alive during development:
+
+- **Long-lived VMs**: VM enrolled via Lima, stays running, tasks execute inside
+- **Long-lived devcontainers**: Container stays running, tasks execute inside
+
+In this model, starting points are **filesystem snapshots inside the environment**:
+
+- The VM/container has ZFS or Btrfs configured on its filesystem
+- The same `FsSnapshotProvider` abstractions apply
+- The environment behaves like a remote execution host
+
+**Tradeoffs**: Better resource utilization, faster task launch, but shared state between tasks.
+
+### Recommended Model: Long-Lived Environments
+
+Agent Harbor adopts the **long-lived environment model** as the default for devcontainers and VMs:
+
+1. **Resource efficiency**: No VM/container startup overhead per task
+2. **Unified abstractions**: Same `FsSnapshotProvider` works everywhere
+3. **Developer experience**: Matches how developers actually work (persistent dev environments)
+4. **Alignment with VM orchestration**: See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning and enrollment
+
+Per-task ephemeral environments may be supported as an opt-in mode for CI/CD scenarios requiring maximum isolation.
+
+## Storage Backends
+
+With the long-lived environment model, starting points are always filesystem snapshots. The storage backend depends on what's available in the execution environment:
+
+| Execution Host          | Storage Backend                | Snapshot Mechanism         | CoW Support |
+| ----------------------- | ------------------------------ | -------------------------- | ----------- |
+| Local (macOS/Linux)     | ZFS/Btrfs/AgentFS/Git          | See FS-Snapshots-Overview  | Yes         |
+| REST Server             | Same as local + LRU cache      | Delegated to provider      | Yes         |
+| Long-lived devcontainer | ZFS/Btrfs/Git inside container | Container must have CoW FS | Yes         |
+| Long-lived VM (Lima)    | ZFS/Btrfs inside VM            | VM image includes CoW FS   | Yes         |
+
+### Host Filesystem Providers
+
+See [FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md) for detailed provider specifications. The `FsSnapshotProvider` trait provides:
+
+- `prepare_writable_workspace()`: Create isolated workspace from baseline
+- `snapshot_now()`: Capture current state as a starting point
+- `branch_from_snapshot()`: Create new workspace from existing starting point
+
+### Devcontainer Filesystem Requirements
+
+For starting points to work inside devcontainers, the container must support CoW snapshots:
+
+1. **ZFS inside container**: Container runs with `--privileged` or appropriate capabilities, ZFS pool created on container volume
+2. **Btrfs inside container**: Container volume formatted as Btrfs subvolume
+3. **Git fallback**: Always available, but no true CoW - uses worktrees
+
+The devcontainer image build process should configure the appropriate filesystem. See [Sandboxing/Agent-Harbor-Sandboxing-Strategies.md](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md).
+
+### VM Filesystem Requirements
+
+Lima VM images must include CoW filesystem support:
+
+1. **ZFS**: VM image includes ZFS kernel modules and userspace tools
+2. **Btrfs**: VM root or data partition formatted as Btrfs
+
+See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning. VMs are provisioned with standard Agent Harbor installation, and ZFS/Btrfs can be optionally configured for optimal snapshot performance.
+
+### Ephemeral Environment Backends (Future/Opt-in)
+
+If per-task ephemeral environments are enabled, additional backends apply:
+
+| Context            | Storage Backend     | Snapshot Mechanism          |
+| ------------------ | ------------------- | --------------------------- |
+| Per-task container | OCI image layers    | `docker commit` or buildkit |
+| Per-task VM        | QCOW2 backing files | VM disk snapshots           |
+
+These are not the default model but may be implemented for CI/CD isolation requirements.
+
+## Cross-Architecture Handling
+
+When the execution environment has a different architecture than the development host (e.g., ARM Mac developing for x86 Linux microVM, or x86 Windows with ARM devcontainer), build artifacts cannot be directly copied.
+
+### Strategy: Ancestor Commit + Delta Application
+
+1. **Find closest cached ancestor**: Search for the nearest ancestor commit that has a cached starting point in the target architecture.
+
+2. **Compute working copy delta**: Calculate the diff between the ancestor commit and the desired starting state (which may include uncommitted changes).
+
+3. **Apply delta in target environment**:
+   - Start from the cached ancestor starting point
+   - Apply the commit delta (cherry-pick or rebase equivalent)
+   - Apply any uncommitted changes as a patch
+   - Optionally: incremental rebuild affected targets
+   - Snapshot the result as the task's starting point
+
+```
+Host (ARM Mac)                    Target (x86 Linux MicroVM)
+──────────────────                ─────────────────────────────
+Working copy @ HEAD~3             Cached starting point @ HEAD~5
+  + commits HEAD~3..HEAD            │
+  + uncommitted changes             ▼
+         │                        Apply commits HEAD~5..HEAD~3
+         │                          │
+         ▼                          ▼
+  Compute delta ─────────────────► Apply delta
+                                    │
+                                    ▼
+                                  Incremental rebuild (once)
+                                    │
+                                    ▼
+                                  Snapshot as starting point
+                                    │
+                      ┌─────────────┼─────────────┐
+                      ▼             ▼             ▼
+                   Agent 1      Agent 2      Agent N
+```
+
+**Multi-agent tasks**: When a task launches multiple agents, the incremental rebuild executes only once. The resulting state is snapshotted and all agents start from the same starting point, each in their own isolated workspace branch.
+
+### Incremental Rebuild Optimization
+
+After applying the delta, a full rebuild may not be necessary:
+
+1. **Dependency analysis**: Determine which targets are affected by changed files
+2. **Incremental build**: Only rebuild affected targets
+3. **Cache warming**: Build system caches (ccache, sccache, Cargo incremental, etc.) may still be warm from the ancestor build
+
+This is particularly effective for:
+
+- Small deltas (few commits, few changed files)
+- Projects with good incremental build support
+- Cases where the ancestor starting point is recent
+
+## Cost-Based Selection Policy
+
+When both clean and dirty starting points are available, the system uses a configurable cost function to decide which to use (when the user hasn't explicitly specified).
+
+### Cost Model
+
+```
+cost(starting_point) = setup_time_weight * setup_time
+                     + disk_space_weight * disk_usage
+                     + predictability_weight * unpredictability_score
+```
+
+Where:
+
+- `setup_time`: Time to prepare the starting point for use (0 for dirty, build_time for clean if not cached)
+- `disk_usage`: Incremental disk space consumed by this starting point
+- `unpredictability_score`: 0 for clean, estimated based on age/divergence for dirty
+
+### Default Weights
+
+Most users are time-sensitive, so defaults favor fast launch:
+
+```toml
+[session.starting-points.cost-weights]
+setup-time = 1.0      # High weight: prefer fast launch
+disk-space = 0.1      # Low weight: disk is cheap
+predictability = 0.2  # Medium weight: some preference for clean
+```
+
+Space-conscious profile:
+
+```toml
+[session.starting-points.cost-weights]
+setup-time = 0.3
+disk-space = 1.0      # High weight: minimize disk usage
+predictability = 0.5
+```
+
+### Decision Algorithm
+
+```
+function select_starting_point(task):
+    available = list_available_starting_points(task.repo, task.target_commit)
+
+    if user_preference == "clean":
+        return find_or_create_clean(task.target_commit)
+
+    if user_preference == "dirty":
+        dirty = find_dirty_starting_point(task.working_copy)
+        if dirty:
+            return dirty
+        # Fall back to clean if no dirty available
+        return find_or_create_clean(task.target_commit)
+
+    # Auto mode: use cost function
+    candidates = []
+    for sp in available:
+        candidates.append((sp, compute_cost(sp)))
+
+    # Include option to create new clean if none cached
+    if not has_clean_for_commit(task.target_commit):
+        estimated_clean = estimate_clean_creation(task.target_commit)
+        candidates.append((estimated_clean, compute_cost(estimated_clean)))
+
+    return min(candidates, key=lambda x: x[1])[0]
+```
+
+## User Configuration
+
+### CLI Flags
+
+```bash
+# Explicit starting point selection
+ah task --starting-point clean "Fix the authentication bug"
+ah task --starting-point dirty "Continue the refactoring"
+ah task --starting-point auto "Implement the new feature"  # default
+
+# Use specific snapshot
+ah task --from-snapshot snap-abc123 "Review the changes"
+
+# Force clean starting point creation (even if cached)
+ah task --starting-point clean --rebuild "Test from scratch"
+```
+
+### Configuration File
+
+In `ah.toml` or `.ah/config.toml`:
+
+```toml
+[session.starting-points]
+# Default mode: "auto" | "clean" | "dirty"
+default-mode = "auto"
+
+# Cost weights for auto mode
+[session.starting-points.cost-weights]
+setup-time = 1.0
+disk-space = 0.1
+predictability = 0.2
+
+# Clean starting point settings
+[session.starting-points.clean]
+# Build command to run when creating clean starting points
+build-command = "just build"
+# Targets to build (if build system supports selective builds)
+targets = ["all"]
+# Maximum age before considering a clean starting point stale
+max-age = "7d"
+
+# Dirty starting point settings
+[session.starting-points.dirty]
+# Maximum size before suggesting cleanup
+max-size = "10GB"
+# Paths to exclude from dirty snapshots (reduce bloat)
+exclude = [
+    "**/node_modules/.cache",
+    "**/target/debug/incremental",
+    "**/.pytest_cache",
+]
+
+# Cache management
+[session.starting-points.cache]
+# Maximum total disk space for starting point cache
+max-total-size = "100GB"
+# LRU eviction when cache exceeds this threshold
+eviction-threshold = "90GB"
+# Per-repository quota (optional)
+per-repo-quota = "20GB"
+```
+
+### Environment Variables
+
+```bash
+AH_STARTING_POINT_MODE=clean|dirty|auto
+AH_STARTING_POINT_MAX_CACHE_SIZE=100GB
+```
+
+## Integration with Existing Systems
+
+### FS-Snapshots Integration
+
+The `StartingPointProvider` trait extends the concepts from `FsSnapshotProvider`:
+
+```rust
+/// A starting point that can be used to launch agent sessions.
+pub struct StartingPoint {
+    /// Unique identifier for this starting point.
+    pub id: StartingPointId,
+
+    /// The type of starting point (clean or dirty).
+    pub kind: StartingPointKind,
+
+    /// Repository URL this starting point is associated with.
+    pub repo_url: String,
+
+    /// The base commit this starting point was created from.
+    pub base_commit: String,
+
+    /// For dirty starting points: the working copy state (uncommitted changes).
+    pub working_copy_patch: Option<Vec<u8>>,
+
+    /// Storage backend metadata.
+    pub storage: StorageBackend,
+
+    /// Creation timestamp.
+    pub created_at: DateTime<Utc>,
+
+    /// Disk space consumed by this starting point (delta from parent).
+    pub disk_usage_bytes: u64,
+
+    /// Time taken to create this starting point.
+    pub creation_duration: Duration,
+}
+
+pub enum StartingPointKind {
+    /// Clean checkout + full build at a specific commit.
+    Clean,
+    /// Captured from in-progress development (may include uncommitted changes).
+    Dirty,
+}
+
+pub enum StorageBackend {
+    /// Filesystem snapshot (ZFS, Btrfs, AgentFS, Git).
+    /// Used for all execution contexts: local, long-lived containers, long-lived VMs.
+    /// This is the primary and recommended backend.
+    FsSnapshot(FsSnapshotRef),
+
+    /// OCI container image layer (future: per-task ephemeral containers).
+    ContainerImage { image_ref: String, layer_id: String },
+
+    /// VM disk snapshot (future: per-task ephemeral VMs).
+    VmDisk { backing_file: PathBuf, format: VmDiskFormat },
+}
+
+/// Trait for managing starting points across different storage backends.
+#[async_trait]
+pub trait StartingPointProvider: Send + Sync {
+    /// List available starting points for a repository.
+    async fn list(&self, repo_url: &str) -> Result<Vec<StartingPoint>>;
+
+    /// Find a starting point matching the given criteria.
+    async fn find(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        kind: Option<StartingPointKind>,
+    ) -> Result<Option<StartingPoint>>;
+
+    /// Create a clean starting point by building at a commit.
+    async fn create_clean(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        build_config: &BuildConfig,
+    ) -> Result<StartingPoint>;
+
+    /// Capture a dirty starting point from current working copy.
+    async fn capture_dirty(
+        &self,
+        workspace: &PreparedWorkspace,
+    ) -> Result<StartingPoint>;
+
+    /// Prepare a workspace from a starting point for agent execution.
+    async fn prepare_workspace(
+        &self,
+        starting_point: &StartingPoint,
+        working_copy_mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace>;
+
+    /// Delete a starting point and reclaim storage.
+    async fn delete(&self, id: &StartingPointId) -> Result<()>;
+
+    /// Get storage statistics.
+    async fn storage_stats(&self) -> Result<StorageStats>;
+}
+```
+
+### REST Server Integration
+
+The REST server's `TaskExecutor` uses `StartingPointProvider` for workspace provisioning:
+
+```rust
+impl TaskExecutor {
+    async fn provision_workspace(&self, session: &Session) -> Result<PreparedWorkspace> {
+        let provider = self.starting_point_provider();
+
+        // Determine user preference from session config
+        let mode = session.config.starting_point_mode.unwrap_or(StartingPointMode::Auto);
+
+        let starting_point = match mode {
+            StartingPointMode::Clean => {
+                provider.find_or_create_clean(&session.repo_url, &session.commit).await?
+            }
+            StartingPointMode::Dirty => {
+                provider.find_dirty(&session.repo_url)
+                    .await?
+                    .ok_or_else(|| anyhow!("No dirty starting point available"))?
+            }
+            StartingPointMode::Auto => {
+                self.select_starting_point_by_cost(&session).await?
+            }
+            StartingPointMode::Specific(id) => {
+                provider.get(&id).await?
+            }
+        };
+
+        provider.prepare_workspace(&starting_point, session.working_copy_mode).await
+    }
+}
+```
+
+### Long-Horizon Task Execution Integration
+
+Long-horizon sessions use dirty starting points for session branching and review workflows:
+
+- When forking a session at a specific moment, the current workspace state becomes a dirty starting point
+- The forked session starts from that dirty starting point with the injected message
+- **Review agents**: When an implementer agent completes its work, review agents are launched using the implementer's final workspace state as their starting point. This ensures reviewers see exactly the code changes the implementer produced.
+- See [Agent-Time-Travel.md](Agent-Time-Travel.md) for session branching details
+- See [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) for the implementer→reviewer workflow
+
+### Sandboxing Integration
+
+All sandbox strategies use `FsSnapshotProvider` for starting points:
+
+- **Local sandbox**: Uses host filesystem's `FsSnapshotProvider` directly
+- **Long-lived devcontainer**: Uses `FsSnapshotProvider` inside the container (via `RemoteStartingPointProvider`)
+- **Long-lived VM**: Uses `FsSnapshotProvider` inside the VM (via `RemoteStartingPointProvider`)
+
+The sandbox launcher executes snapshot operations via `SandboxExecutor`, which abstracts local vs. remote execution. This unified model means the same snapshot abstractions work everywhere.
+
+For future per-task ephemeral environments (opt-in), alternative providers may be implemented:
+
+- **Per-task container**: `ContainerImageProvider` (OCI layers)
+- **Per-task VM**: `VmDiskProvider` (QCOW2 backing files)
+
+## Cache Management
+
+### LRU Eviction
+
+Starting points are evicted using LRU (Least Recently Used) when cache limits are exceeded:
+
+1. Track last-used timestamp for each starting point
+2. When total cache size exceeds `eviction-threshold`, identify candidates
+3. Evict least-recently-used starting points until under threshold
+4. Never evict starting points currently in use by active sessions
+
+### Garbage Collection
+
+Periodic garbage collection removes:
+
+- Orphaned starting points (no associated repository)
+- Starting points older than `max-age` (if configured)
+- Corrupted or incomplete starting points
+
+```bash
+# Manual garbage collection
+ah cache gc --starting-points
+
+# Show cache status
+ah cache status
+```
+
+## Diagnostics
+
+### Status Command
+
+```bash
+$ ah starting-points status
+
+Repository: github.com/user/project
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Clean Starting Points:
+  ID              Commit      Age    Size     Build Time
+  sp-abc123       a1b2c3d     2d     1.2 GB   3m 42s
+  sp-def456       e5f6g7h     5d     1.1 GB   3m 38s
+
+Dirty Starting Points:
+  ID              Base        Age    Size     Working Copy
+  sp-dirty-001    a1b2c3d     4h     2.8 GB   +15 files, -3 files
+
+Cache Statistics:
+  Total size:     5.1 GB / 100 GB (5.1%)
+  Starting points: 3
+  Oldest:         5 days
+  Most used:      sp-abc123 (12 launches)
+```
+
+### Doctor Command
+
+```bash
+$ ah doctor --starting-points
+
+Checking starting points...
+  ✓ Cache directory exists and is writable
+  ✓ Provider available: ZFS (score: 100)
+  ✓ 3 starting points in cache
+  ⚠ 1 starting point may be stale (older than 7 days)
+  ✓ No orphaned starting points
+  ✓ Total cache size within limits
+```
+
+## Implementation Status
+
+See [Session-Starting-Points.status.org](Session-Starting-Points.status.org) for implementation milestones and progress tracking.
+
+## Related Specifications
+
+- [FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md): Host filesystem snapshot providers
+- [Agent-Time-Travel.md](Agent-Time-Travel.md): Session branching using dirty starting points
+- [REST-Service/API.md](REST-Service/API.md): Task execution workflow in REST server
+- [Sandboxing/Agent-Harbor-Sandboxing-Strategies.md](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md): Sandbox strategies
+- [Local-Mode.md](Local-Mode.md): Local mode operation
+- [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md): Long-horizon session management
+- [Configuration.md](Configuration.md): Configuration file format
