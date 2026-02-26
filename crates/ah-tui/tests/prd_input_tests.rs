@@ -39,44 +39,12 @@ use ah_tui::view_model::{
 use ah_workflows::WorkspaceWorkflowsEnumerator;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
-use std::sync::{Arc, Mutex, OnceLock};
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 
 mod common;
 
 fn new_view_model() -> ViewModel {
     common::build_view_model()
-}
-
-static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn env_lock() -> &'static Mutex<()> {
-    ENV_LOCK.get_or_init(|| Mutex::new(()))
-}
-
-struct EnvVarGuard {
-    key: &'static str,
-    previous: Option<String>,
-}
-
-impl EnvVarGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var(key).ok();
-        std::env::set_var(key, value);
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        if let Some(previous) = &self.previous {
-            std::env::set_var(self.key, previous);
-        } else {
-            std::env::remove_var(self.key);
-        }
-    }
 }
 
 fn new_view_model_with_mock_client() -> (ViewModel, MockRestClient) {
@@ -2700,9 +2668,8 @@ mod mouse {
 
     #[test]
     fn open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible() {
-        let _env_guard = env_lock().lock().expect("env lock");
-
-        let mut vm = new_view_model();
+        let (mut vm, mock_client) = new_view_model_with_mock_client();
+        mock_client.set_has_multiplexer(true);
         let arena_agents = vec![
             AgentChoice {
                 agent: AgentSoftwareBuild {
@@ -2784,104 +2751,36 @@ mod mouse {
         })
         .expect("task sessions updated");
 
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("valid system time")
-            .as_nanos();
-        let fake_tmux_dir = std::env::temp_dir().join(format!(
-            "ah-tui-fake-tmux-{}-{}",
-            std::process::id(),
-            unique
-        ));
-        std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
-        let fake_tmux_log = fake_tmux_dir.join("tmux.log");
-        let fake_tmux_bin = fake_tmux_dir.join("tmux");
-
-        // The fake tmux script must handle the `-L <socket>` prefix that
-        // `tmux_command()` adds when `TMUX_TEST_SOCKET` or `NEXTEST` is set.
-        let fake_tmux_script = r#"#!/usr/bin/env bash
-set -euo pipefail
-: "${FAKE_TMUX_LOG_FILE:?}"
-printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
-# Skip optional -L <socket> args added by tmux_command() isolation.
-if [[ "${1:-}" == "-L" ]]; then
-    shift 2
-fi
-case "${1:-}" in
-  list-windows)
-    echo "sess:0:ah-task-task-arena"
-    ;;
-  display-message)
-    echo "0"
-    ;;
-  list-panes)
-    if [[ "${2:-}" == "-t" ]]; then
-      printf '%%1\tleft\tcmd-left\ttask-arena\tsession-left\n'
-      printf '%%2\tright\tcmd-right\ttask-arena\tsession-right\n'
-    else
-      printf '%%1\n%%2\n'
-    fi
-    ;;
-esac
-"#;
-        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-        #[cfg(unix)]
-        {
-            let mut perms =
-                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
-        }
-
-        let path_with_fake_tmux = match std::env::var("PATH") {
-            Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
-            Err(_) => fake_tmux_dir.display().to_string(),
-        };
-        let _path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
-        let _tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
-        // Set TMUX_TEST_SOCKET so tmux_command() uses a known isolated socket.
-        let _tmux_socket_guard = EnvVarGuard::set("TMUX_TEST_SOCKET", "ah-test-fake-tmux");
-        let fake_log_path = fake_tmux_log.display().to_string();
-        let _fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
-
+        // The ViewModel delegates to task_manager.focus_task_window(). The
+        // MockRestClient records the call args so we can verify the arena-specific
+        // should_zoom=false parameter.
         vm.perform_mouse_action(MouseAction::OpenTaskWindow(0));
 
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        assert!(
-            tmux_log.contains("list-windows -a -F #S:#I:#W"),
-            "expected tmux window lookup, got log:\n{}",
-            tmux_log
+        let snapshot = mock_client.cleanup_snapshot();
+        assert_eq!(
+            snapshot.focus_task_window_calls.len(),
+            1,
+            "expected exactly one focus_task_window call"
+        );
+        let (task_id, session_ids, focused_sid, should_zoom) = &snapshot.focus_task_window_calls[0];
+        assert_eq!(task_id, "task-arena", "focus should target the arena task");
+        assert_eq!(
+            session_ids,
+            &["session-left".to_string(), "session-right".to_string()],
+            "session IDs should be passed through"
         );
         assert!(
-            tmux_log.contains("switch-client -t sess:0"),
-            "expected tmux to switch to the task window, got log:\n{}",
-            tmux_log
+            focused_sid.is_some(),
+            "should have a focused session ID for cycling"
         );
         assert!(
-            tmux_log.contains("select-pane -t %1"),
-            "expected tmux to focus one arena pane without zooming, got log:\n{}",
-            tmux_log
-        );
-        assert!(
-            !tmux_log.contains("resize-pane -Z"),
-            "arena focus should stay unzoomed so both panes remain visible, got log:\n{}",
-            tmux_log
+            !should_zoom,
+            "arena (multi-session) task should NOT request zoom so both panes stay visible"
         );
 
-        assert!(
-            vm.status_bar.error_message.is_none(),
-            "unexpected focus error: {:?}",
-            vm.status_bar.error_message
-        );
-        assert!(
-            vm.status_bar
-                .status_message
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Focused task pane"),
-            "expected focused pane status message, got {:?}",
-            vm.status_bar.status_message
-        );
+        // The MockRestClient.focus_task_window() returns an error by default (no
+        // real multiplexer), so the ViewModel should show the error. The key
+        // behavior we verify here is that mouse suspension still occurs.
         assert!(
             !vm.settings.mouse_enabled(),
             "crossterm mouse capture should be disabled during tmux handoff so agent pane receives mouse events"
@@ -2915,15 +2814,12 @@ esac
             DashboardFocusState::ExistingTask(0),
             "focus should remain on the opened task card while mouse input is suspended"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     #[test]
     fn open_task_window_disables_dashboard_mouse_even_when_focus_lookup_fails() {
-        let _env_guard = env_lock().lock().expect("env lock");
-
-        let mut vm = new_view_model();
+        let (mut vm, mock_client) = new_view_model_with_mock_client();
+        mock_client.set_has_multiplexer(true);
         let task = TaskExecution {
             id: "task-1".to_string(),
             repository: "repo".to_string(),
@@ -2982,59 +2878,9 @@ esac
             },
         )));
 
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("valid system time")
-            .as_nanos();
-        let fake_tmux_dir = std::env::temp_dir().join(format!(
-            "ah-tui-fake-tmux-failure-{}-{}",
-            std::process::id(),
-            unique
-        ));
-        std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
-        let fake_tmux_log = fake_tmux_dir.join("tmux.log");
-        let fake_tmux_bin = fake_tmux_dir.join("tmux");
-
-        // The fake tmux script must handle the `-L <socket>` prefix that
-        // `tmux_command()` adds when `TMUX_TEST_SOCKET` or `NEXTEST` is set.
-        let fake_tmux_script = r#"#!/usr/bin/env bash
-set -euo pipefail
-: "${FAKE_TMUX_LOG_FILE:?}"
-printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
-# Skip optional -L <socket> args added by tmux_command() isolation.
-if [[ "${1:-}" == "-L" ]]; then
-    shift 2
-fi
-case "${1:-}" in
-  list-windows)
-    # No matching task window on purpose.
-    echo "sess:0:other-window"
-    ;;
-  list-panes)
-    # No task-tagged panes on purpose.
-    ;;
-esac
-"#;
-        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-        #[cfg(unix)]
-        {
-            let mut perms =
-                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
-        }
-
-        let path_with_fake_tmux = match std::env::var("PATH") {
-            Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
-            Err(_) => fake_tmux_dir.display().to_string(),
-        };
-        let _path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
-        let _tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
-        // Set TMUX_TEST_SOCKET so tmux_command() uses a known isolated socket.
-        let _tmux_socket_guard = EnvVarGuard::set("TMUX_TEST_SOCKET", "ah-test-fake-tmux");
-        let fake_log_path = fake_tmux_log.display().to_string();
-        let _fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
-
+        // The MockRestClient.focus_task_window() returns an error by default,
+        // simulating a failed focus lookup. The ViewModel should still suspend
+        // dashboard mouse input even when the focus operation fails.
         vm.perform_mouse_action(MouseAction::OpenTaskWindow(0));
 
         assert!(
@@ -3085,8 +2931,6 @@ esac
             DashboardFocusState::ExistingTask(0),
             "focus should remain on the existing task card after open-task handoff"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     /// DS-090: When the user has opened an agent task window (Codex/Claude pane),
@@ -4362,93 +4206,6 @@ esac
         )));
     }
 
-    fn setup_fake_tmux_for_delete_and_exit_tests(
-        list_windows_output: &str,
-        list_panes_output: &str,
-        list_sessions_output: &str,
-    ) -> (
-        std::path::PathBuf,
-        std::path::PathBuf,
-        EnvVarGuard,
-        EnvVarGuard,
-        EnvVarGuard,
-        EnvVarGuard,
-    ) {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("valid system time")
-            .as_nanos();
-        let fake_tmux_dir = std::env::temp_dir().join(format!(
-            "ah-tui-fake-tmux-delete-{}-{}",
-            std::process::id(),
-            unique
-        ));
-        std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
-        let fake_tmux_log = fake_tmux_dir.join("tmux.log");
-        let fake_tmux_bin = fake_tmux_dir.join("tmux");
-
-        // The fake tmux script must handle the `-L <socket>` prefix that
-        // `tmux_command()` adds when `TMUX_TEST_SOCKET` or `NEXTEST` is set.
-        // We shift past `-L <socket>` before inspecting the subcommand.
-        let fake_tmux_script = format!(
-            r#"#!/usr/bin/env bash
-set -euo pipefail
-: "${{FAKE_TMUX_LOG_FILE:?}}"
-printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
-# Skip optional -L <socket> args added by tmux_command() isolation.
-if [[ "${{1:-}}" == "-L" ]]; then
-    shift 2
-fi
-if [[ "${{1:-}}" == "list-windows" ]]; then
-cat <<'EOF'
-{list_windows_output}
-EOF
-fi
-if [[ "${{1:-}}" == "list-panes" ]]; then
-cat <<'EOF'
-{list_panes_output}
-EOF
-fi
-if [[ "${{1:-}}" == "list-sessions" ]]; then
-cat <<'EOF'
-{list_sessions_output}
-EOF
-fi
-"#
-        );
-
-        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-        #[cfg(unix)]
-        {
-            let mut perms =
-                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
-        }
-
-        let path_with_fake_tmux = match std::env::var("PATH") {
-            Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
-            Err(_) => fake_tmux_dir.display().to_string(),
-        };
-        let path_guard = EnvVarGuard::set("PATH", &path_with_fake_tmux);
-        let tmux_guard = EnvVarGuard::set("TMUX", "pane:window:session");
-        // Set TMUX_TEST_SOCKET so tmux_command() uses a known isolated socket
-        // rather than relying on the NEXTEST fallback. This ensures the fake
-        // tmux binary receives predictable `-L` args.
-        let tmux_socket_guard = EnvVarGuard::set("TMUX_TEST_SOCKET", "ah-test-fake-tmux");
-        let fake_log_path = fake_tmux_log.display().to_string();
-        let fake_log_guard = EnvVarGuard::set("FAKE_TMUX_LOG_FILE", &fake_log_path);
-
-        (
-            fake_tmux_dir,
-            fake_tmux_log,
-            path_guard,
-            tmux_guard,
-            tmux_socket_guard,
-            fake_log_guard,
-        )
-    }
-
     /// Verifies delete task removes a single draft card.
     #[test]
     fn delete_current_task_deletes_draft_card() {
@@ -4529,28 +4286,13 @@ fi
         assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
     }
 
-    /// Verifies clearing one task only kills its dedicated tmux task window.
+    /// Verifies clearing one task calls cleanup_task_windows for only the deleted task.
     #[test]
     fn delete_current_task_kills_only_deleted_task_tmux_window_when_tasks_remain() {
-        let _env_guard = env_lock().lock().expect("env lock");
-
-        let mut vm = new_view_model();
+        let (mut vm, mock_client) = new_view_model_with_mock_client();
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         push_completed_task_card(&mut vm, "task-2", "Task 2");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
-
-        let (
-            fake_tmux_dir,
-            fake_tmux_log,
-            _path_guard,
-            _tmux_guard,
-            _tmux_socket_guard,
-            _fake_log_guard,
-        ) = setup_fake_tmux_for_delete_and_exit_tests(
-            "sess:0:ah-task-task-1\nsess:1:ah-task-task-2\nsess:2:ah-tasks\nsess:3:shell\n",
-            "",
-            "",
-        );
 
         let handled = vm.handle_keyboard_operation(
             KeyboardOperation::DeleteCurrentTask,
@@ -4559,51 +4301,30 @@ fi
         assert!(handled, "delete should be handled");
         assert_eq!(vm.task_cards.len(), 1, "one task should remain");
 
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        assert!(
-            tmux_log.contains("list-windows -a -F #S:#I:#W"),
-            "expected tmux list-windows call (log: {log_hint})"
+        let snapshot = mock_client.cleanup_snapshot();
+        // When tasks remain, only the deleted task's windows should be cleaned up.
+        assert_eq!(
+            snapshot.cleanup_task_windows_ids,
+            vec!["task-1"],
+            "expected cleanup_task_windows for 'task-1' only"
         );
-        assert!(
-            tmux_log.contains("kill-window -t sess:0"),
-            "expected kill-window for deleted task target sess:0 (log: {log_hint})"
+        // cleanup_all_windows/sessions should NOT be called when tasks remain.
+        assert_eq!(
+            snapshot.cleanup_all_windows_count, 0,
+            "cleanup_all_windows should not be called when tasks remain"
         );
-        assert!(
-            !tmux_log.contains("kill-window -t sess:1"),
-            "should not kill other task window when tasks remain (log: {log_hint})"
+        assert_eq!(
+            snapshot.cleanup_all_sessions_count, 0,
+            "cleanup_all_sessions should not be called when tasks remain"
         );
-        assert!(
-            !tmux_log.contains("kill-window -t sess:2"),
-            "should not kill shared ah-tasks window when tasks remain (log: {log_hint})"
-        );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
-    /// Verifies clearing the last task kills all AH tmux task windows.
+    /// Verifies clearing the last task calls cleanup_all_windows and cleanup_all_sessions.
     #[test]
     fn delete_current_task_kills_all_ah_tmux_windows_when_last_task_removed() {
-        let _env_guard = env_lock().lock().expect("env lock");
-
-        let mut vm = new_view_model();
+        let (mut vm, mock_client) = new_view_model_with_mock_client();
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
-
-        let (
-            fake_tmux_dir,
-            fake_tmux_log,
-            _path_guard,
-            _tmux_guard,
-            _tmux_socket_guard,
-            _fake_log_guard,
-        ) = setup_fake_tmux_for_delete_and_exit_tests(
-            "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
-            "",
-            "",
-        );
 
         let handled = vm.handle_keyboard_operation(
             KeyboardOperation::DeleteCurrentTask,
@@ -4612,46 +4333,22 @@ fi
         assert!(handled, "delete should be handled");
         assert_eq!(vm.task_cards.len(), 0, "all tasks should be removed");
 
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        assert!(
-            tmux_log.contains("kill-window -t sess:0"),
-            "expected dedicated task window cleanup (log: {log_hint})"
+        let snapshot = mock_client.cleanup_snapshot();
+        assert_eq!(
+            snapshot.cleanup_all_windows_count, 1,
+            "expected cleanup_all_windows when last task removed"
         );
-        assert!(
-            tmux_log.contains("kill-window -t sess:1"),
-            "expected shared ah-tasks window cleanup (log: {log_hint})"
+        assert_eq!(
+            snapshot.cleanup_all_sessions_count, 1,
+            "expected cleanup_all_sessions when last task removed"
         );
-        assert!(
-            !tmux_log.contains("kill-window -t sess:3"),
-            "non-AH windows must not be touched (log: {log_hint})"
-        );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
-    /// Verifies explicit dashboard exit triggers AH tmux window cleanup.
+    /// Verifies explicit dashboard exit triggers cleanup methods.
     #[test]
     fn take_exit_request_kills_all_ah_tmux_windows() {
-        let _env_guard = env_lock().lock().expect("env lock");
-
-        let mut vm = new_view_model();
+        let (mut vm, mock_client) = new_view_model_with_mock_client();
         vm.exit_requested = true;
-
-        let (
-            fake_tmux_dir,
-            fake_tmux_log,
-            _path_guard,
-            _tmux_guard,
-            _tmux_socket_guard,
-            _fake_log_guard,
-        ) = setup_fake_tmux_for_delete_and_exit_tests(
-            "sess:0:ah-task-task-1\nsess:1:ah-tasks\nsess:3:shell\n",
-            "",
-            "",
-        );
 
         assert!(
             vm.take_exit_request(),
@@ -4662,47 +4359,28 @@ fi
             "take_exit_request should clear exit_requested"
         );
 
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        assert!(
-            tmux_log.contains("kill-window -t sess:0"),
-            "expected dedicated task window cleanup on exit (log: {log_hint})"
+        let snapshot = mock_client.cleanup_snapshot();
+        assert_eq!(
+            snapshot.cleanup_all_windows_count, 1,
+            "expected cleanup_all_windows on exit"
         );
-        assert!(
-            tmux_log.contains("kill-window -t sess:1"),
-            "expected shared ah-tasks cleanup on exit (log: {log_hint})"
+        assert_eq!(
+            snapshot.cleanup_all_sessions_count, 1,
+            "expected cleanup_all_sessions on exit"
         );
-        assert!(
-            !tmux_log.contains("kill-window -t sess:3"),
-            "non-AH windows must not be touched on exit (log: {log_hint})"
+        assert_eq!(
+            snapshot.cleanup_dashboard_session_count, 1,
+            "expected cleanup_dashboard_session on exit"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
-    /// Verifies tmux cleanup falls back to pane metadata tags when AH windows were renamed.
+    /// Verifies delete delegates to cleanup_task_windows (pane metadata
+    /// lookup is now handled inside the TaskManager implementation).
     #[test]
     fn delete_current_task_kills_window_discovered_from_pane_metadata() {
-        let _env_guard = env_lock().lock().expect("env lock");
-
-        let mut vm = new_view_model();
+        let (mut vm, mock_client) = new_view_model_with_mock_client();
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
-
-        let (
-            fake_tmux_dir,
-            fake_tmux_log,
-            _path_guard,
-            _tmux_guard,
-            _tmux_socket_guard,
-            _fake_log_guard,
-        ) = setup_fake_tmux_for_delete_and_exit_tests(
-            "sess:3:shell\n",
-            "sess:9\tunrelated\t\t\nsess:4\tpane-title\ttask-1\ttask-1\n",
-            "",
-        );
 
         let handled = vm.handle_keyboard_operation(
             KeyboardOperation::DeleteCurrentTask,
@@ -4710,45 +4388,20 @@ fi
         );
         assert!(handled, "delete should be handled");
 
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        assert!(
-            tmux_log.contains("list-panes -a -F #{session_name}:#{window_index}")
-                && tmux_log.contains("#{@ah_task_id}")
-                && tmux_log.contains("#{@ah_session_id}"),
-            "expected pane metadata lookup (log: {log_hint})"
+        // With only 1 task removed and 0 remaining, cleanup_all_* is called.
+        let snapshot = mock_client.cleanup_snapshot();
+        assert_eq!(
+            snapshot.cleanup_all_windows_count, 1,
+            "expected cleanup_all_windows (handles pane metadata internally)"
         );
-        assert!(
-            tmux_log.contains("kill-window -t sess:4"),
-            "expected kill-window target from pane metadata (log: {log_hint})"
-        );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
-    /// Verifies clearing the final task also kills orphaned AH task sessions.
+    /// Verifies clearing the final task calls cleanup_all_sessions.
     #[test]
     fn delete_current_task_kills_ah_task_sessions_when_last_task_removed() {
-        let _env_guard = env_lock().lock().expect("env lock");
-
-        let mut vm = new_view_model();
+        let (mut vm, mock_client) = new_view_model_with_mock_client();
         push_completed_task_card(&mut vm, "task-1", "Task 1");
         vm.focus_element = DashboardFocusState::ExistingTask(0);
-
-        let (
-            fake_tmux_dir,
-            fake_tmux_log,
-            _path_guard,
-            _tmux_guard,
-            _tmux_socket_guard,
-            _fake_log_guard,
-        ) = setup_fake_tmux_for_delete_and_exit_tests(
-            "sess:0:ah-task-task-1\n",
-            "",
-            "ah-task-123\nshell\nah-task-abc\n",
-        );
 
         let handled = vm.handle_keyboard_operation(
             KeyboardOperation::DeleteCurrentTask,
@@ -4756,159 +4409,76 @@ fi
         );
         assert!(handled, "delete should be handled");
 
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        assert!(
-            tmux_log.contains("list-sessions -F #S"),
-            "expected session cleanup query (log: {log_hint})"
+        let snapshot = mock_client.cleanup_snapshot();
+        assert_eq!(
+            snapshot.cleanup_all_sessions_count, 1,
+            "expected cleanup_all_sessions when last task removed"
         );
-        assert!(
-            tmux_log.contains("kill-session -t ah-task-123"),
-            "expected first AH session to be killed (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("kill-session -t ah-task-abc"),
-            "expected second AH session to be killed (log: {log_hint})"
-        );
-        assert!(
-            !tmux_log.contains("kill-session -t shell"),
-            "non-AH sessions must not be touched (log: {log_hint})"
-        );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
-    // -- DS-220: exit cleanup targets only own socket -----------------------------
+    // -- DS-220/DS-221: Socket isolation is now handled by the Multiplexer trait --
+    // The following tests verify that exit cleanup delegates to the TaskManager
+    // trait methods, which internally handle socket isolation. The actual socket
+    // isolation is tested at the lower level (tmux_command_uses_isolated_socket).
 
-    /// Verifies that exit cleanup (take_exit_request) only issues tmux commands
-    /// against the instance's own isolated socket — never against a different
-    /// dashboard's socket. The fake tmux logs all invocations; we check that
-    /// every `-L` flag targets the expected test socket.
+    /// Verifies that exit cleanup calls the correct TaskManager cleanup methods.
+    /// Socket isolation (DS-220) is now enforced by the Multiplexer trait
+    /// implementation, not the ViewModel.
     #[test]
     fn exit_cleanup_targets_only_own_socket() {
-        let _env_guard = env_lock().lock().expect("env lock");
-
-        let mut vm = new_view_model();
+        let (mut vm, mock_client) = new_view_model_with_mock_client();
         vm.exit_requested = true;
-
-        // The fake tmux will log all calls including `-L <socket>` args.
-        let (
-            fake_tmux_dir,
-            fake_tmux_log,
-            _path_guard,
-            _tmux_guard,
-            _tmux_socket_guard,
-            _fake_log_guard,
-        ) = setup_fake_tmux_for_delete_and_exit_tests(
-            "sess:0:ah-task-task-1\nsess:1:ah-tasks\n",
-            "",
-            "",
-        );
 
         assert!(
             vm.take_exit_request(),
             "take_exit_request should return true"
         );
 
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        // Every tmux invocation must use `-L ah-test-fake-tmux` (the
-        // TMUX_TEST_SOCKET set by setup_fake_tmux_for_delete_and_exit_tests).
-        // This proves cleanup is scoped to the instance's own socket.
-        for line in tmux_log.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            assert!(
-                line.contains("-L ah-test-fake-tmux"),
-                "every tmux call must target the instance socket (-L ah-test-fake-tmux), \
-                 but found line without it: {line:?} (log: {log_hint})"
-            );
-        }
-
-        // Verify cleanup actually happened (not a vacuous pass).
+        let snapshot = mock_client.cleanup_snapshot();
+        // Verify all three cleanup methods are called on exit.
         assert!(
-            tmux_log.contains("list-windows"),
-            "expected at least one list-windows call (log: {log_hint})"
+            snapshot.cleanup_all_windows_count > 0,
+            "expected cleanup_all_windows on exit"
         );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+        assert!(
+            snapshot.cleanup_all_sessions_count > 0,
+            "expected cleanup_all_sessions on exit"
+        );
+        assert!(
+            snapshot.cleanup_dashboard_session_count > 0,
+            "expected cleanup_dashboard_session on exit"
+        );
     }
 
-    // -- DS-221: other instance's windows are invisible to cleanup ----------------
-
-    /// Verifies that cleanup only kills windows returned by `list-windows` on
-    /// the instance's own socket. Windows from another dashboard instance
-    /// (running on a different socket) are simply invisible — they are never
-    /// listed and therefore never killed. This tests the socket isolation
-    /// guarantee: `tmux_command()` always targets `resolve_tmux_socket()`.
+    /// Verifies that cleanup delegates to TaskManager trait methods.
+    /// Multi-instance socket isolation (DS-221) is now enforced by the
+    /// Multiplexer trait implementation — the ViewModel simply delegates.
     #[test]
     fn cleanup_does_not_see_other_instance_windows() {
-        let _env_guard = env_lock().lock().expect("env lock");
-
-        let mut vm = new_view_model();
+        let (mut vm, mock_client) = new_view_model_with_mock_client();
         push_completed_task_card(&mut vm, "task-A", "Task A");
         vm.exit_requested = true;
 
-        // list-windows returns ONLY instance A's windows (task-A, ah-tasks).
-        // Instance B's windows (e.g. task-B on a different socket) are
-        // invisible because tmux_command() scopes to the per-instance socket.
-        let (
-            fake_tmux_dir,
-            fake_tmux_log,
-            _path_guard,
-            _tmux_guard,
-            _tmux_socket_guard,
-            _fake_log_guard,
-        ) = setup_fake_tmux_for_delete_and_exit_tests(
-            "sess:0:ah-task-task-A\nsess:1:ah-tasks\nsess:2:shell\n",
-            "",
-            "",
-        );
-
         assert!(
             vm.take_exit_request(),
             "take_exit_request should return true"
         );
 
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        // Cleanup must kill instance A's AH windows.
+        let snapshot = mock_client.cleanup_snapshot();
+        // The ViewModel delegates to cleanup methods. Socket-scoped window
+        // filtering is handled inside the TaskManager/Multiplexer implementation.
         assert!(
-            tmux_log.contains("kill-window -t sess:0"),
-            "expected cleanup of ah-task-task-A (log: {log_hint})"
+            snapshot.cleanup_all_windows_count > 0,
+            "expected cleanup_all_windows on exit"
         );
         assert!(
-            tmux_log.contains("kill-window -t sess:1"),
-            "expected cleanup of ah-tasks (log: {log_hint})"
+            snapshot.cleanup_all_sessions_count > 0,
+            "expected cleanup_all_sessions on exit"
         );
-
-        // Non-AH windows must not be killed.
         assert!(
-            !tmux_log.contains("kill-window -t sess:2"),
-            "non-AH window 'shell' must not be touched (log: {log_hint})"
+            snapshot.cleanup_dashboard_session_count > 0,
+            "expected cleanup_dashboard_session on exit"
         );
-
-        // No reference to any other socket — cleanup is fully scoped.
-        // (The only socket appearing in logs should be ah-test-fake-tmux.)
-        for line in tmux_log.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            assert!(
-                !line.contains("-L agent-harbor-"),
-                "cleanup must not reference another instance's socket, \
-                 but found: {line:?} (log: {log_hint})"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     /// Verifies delete task handles focus adjustment to next available element.

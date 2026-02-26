@@ -10,6 +10,30 @@
 pub type WindowId = String;
 pub type PaneId = String;
 
+/// Structured information about a pane, returned by [`Multiplexer::list_panes_detailed`].
+#[derive(Debug, Clone, Default)]
+pub struct PaneInfo {
+    pub pane_id: PaneId,
+    pub title: String,
+    pub start_command: String,
+    /// Arbitrary metadata key/value pairs (e.g. tmux user options like `@ah_task_id`).
+    pub metadata: std::collections::HashMap<String, String>,
+}
+
+/// Structured information about a window (tmux window / Zellij tab).
+#[derive(Debug, Clone, Default)]
+pub struct WindowInfo {
+    pub window_id: WindowId,
+    pub name: String,
+    pub session_name: String,
+}
+
+/// Structured information about a multiplexer session.
+#[derive(Debug, Clone, Default)]
+pub struct SessionInfo {
+    pub name: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitDirection {
     Horizontal,
@@ -154,6 +178,135 @@ pub trait Multiplexer {
     ) -> Result<(), MuxError> {
         let _ = (session_name, command, opts);
         Err(MuxError::NotAvailable(self.id()))
+    }
+
+    // ── Window lifecycle ────────────────────────────────────────────
+
+    /// Rename a window/tab.
+    fn rename_window(&self, window: &WindowId, name: &str) -> Result<(), MuxError> {
+        let _ = (window, name);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Kill (close) a window/tab.
+    fn kill_window(&self, window: &WindowId) -> Result<(), MuxError> {
+        let _ = window;
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    // ── Session lifecycle ───────────────────────────────────────────
+
+    /// Kill (destroy) a named session.
+    fn kill_session(&self, session_name: &str) -> Result<(), MuxError> {
+        let _ = session_name;
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// List all sessions managed by this multiplexer.
+    fn list_sessions(&self) -> Result<Vec<SessionInfo>, MuxError> {
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    // ── Pane metadata ───────────────────────────────────────────────
+
+    /// Set the title of a pane (e.g. tmux `select-pane -T`).
+    fn set_pane_title(&self, pane: &PaneId, title: &str) -> Result<(), MuxError> {
+        let _ = (pane, title);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Set a user-defined metadata key/value on a pane (e.g. tmux `set-option -p @key value`).
+    fn set_pane_metadata(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
+        let _ = (pane, key, value);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// List all panes across all sessions with detailed metadata.
+    ///
+    /// The `metadata_keys` parameter specifies which user-option keys to include
+    /// in the returned `PaneInfo::metadata` map (e.g. `["ah_task_id", "ah_session_id"]`).
+    ///
+    /// Returns a list of `(WindowInfo, Vec<PaneInfo>)` pairs grouped by window.
+    fn list_panes_detailed(
+        &self,
+        metadata_keys: &[&str],
+    ) -> Result<Vec<(WindowInfo, Vec<PaneInfo>)>, MuxError> {
+        let _ = metadata_keys;
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    // ── Options ─────────────────────────────────────────────────────
+
+    /// Set an option on a specific pane (e.g. tmux `set-option -p -t <pane>`).
+    fn set_pane_option(&self, pane: &PaneId, option: &str, value: &str) -> Result<(), MuxError> {
+        let _ = (pane, option, value);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Set a window-level option (e.g. tmux `set-window-option -t <window>`).
+    fn set_window_option(
+        &self,
+        window: &WindowId,
+        option: &str,
+        value: &str,
+    ) -> Result<(), MuxError> {
+        let _ = (window, option, value);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Set a session-level option (e.g. tmux `set-option -t <session>`).
+    fn set_session_option(&self, session: &str, option: &str, value: &str) -> Result<(), MuxError> {
+        let _ = (session, option, value);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Set a global option (e.g. tmux `set-option -g`).
+    fn set_global_option(&self, option: &str, value: &str) -> Result<(), MuxError> {
+        let _ = (option, value);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Get the value of a server/session option (e.g. tmux `show-options -v`).
+    fn get_option(&self, option: &str) -> Result<String, MuxError> {
+        let _ = option;
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    // ── Navigation / zoom ───────────────────────────────────────────
+
+    /// Switch the attached client's view to a different target (session, window, or pane).
+    fn switch_client(&self, target: &str) -> Result<(), MuxError> {
+        let _ = target;
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Query a format string from the multiplexer (e.g. tmux `display-message -p`).
+    fn display_message(&self, format: &str) -> Result<String, MuxError> {
+        let _ = format;
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Check whether a pane is currently zoomed (maximized within its window).
+    fn is_pane_zoomed(&self, pane: &PaneId) -> Result<bool, MuxError> {
+        let _ = pane;
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Toggle zoom on a pane (maximize/restore within its window).
+    fn toggle_pane_zoom(&self, pane: &PaneId) -> Result<(), MuxError> {
+        let _ = pane;
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    // ── Command wrapping ────────────────────────────────────────────
+
+    /// Wrap a command string with multiplexer-specific environment adjustments.
+    ///
+    /// The default implementation returns the command unchanged. tmux overrides
+    /// this to prepend `env TERM=screen-256color-bce` for BCE support when the
+    /// terminfo entry is available.
+    fn wrap_command(&self, command: &str) -> String {
+        command.to_string()
     }
 }
 

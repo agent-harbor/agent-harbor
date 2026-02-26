@@ -957,6 +957,250 @@ impl Multiplexer for TmuxMultiplexer {
 
         Ok(panes)
     }
+
+    // ── Window lifecycle ────────────────────────────────────────────
+
+    fn rename_window(&self, window: &WindowId, name: &str) -> Result<(), MuxError> {
+        self.run_tmux_command(&["rename-window", "-t", window, name])?;
+        Ok(())
+    }
+
+    fn kill_window(&self, window: &WindowId) -> Result<(), MuxError> {
+        self.run_tmux_command(&["kill-window", "-t", window])?;
+        Ok(())
+    }
+
+    // ── Session lifecycle ───────────────────────────────────────────
+
+    fn kill_session(&self, session_name: &str) -> Result<(), MuxError> {
+        self.run_tmux_command(&["kill-session", "-t", session_name])?;
+        Ok(())
+    }
+
+    fn list_sessions(&self) -> Result<Vec<SessionInfo>, MuxError> {
+        let output = self.run_tmux_command(&["list-sessions", "-F", "#S"])?;
+        Ok(output
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| SessionInfo {
+                name: l.trim().to_string(),
+            })
+            .collect())
+    }
+
+    // ── Pane metadata ───────────────────────────────────────────────
+
+    fn set_pane_title(&self, pane: &PaneId, title: &str) -> Result<(), MuxError> {
+        self.run_tmux_command(&["select-pane", "-t", pane, "-T", title])?;
+        Ok(())
+    }
+
+    fn set_pane_metadata(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
+        // tmux user options are prefixed with `@`.
+        let option_name = if key.starts_with('@') {
+            key.to_string()
+        } else {
+            format!("@{key}")
+        };
+        self.run_tmux_command(&["set-option", "-p", "-t", pane, &option_name, value])?;
+        Ok(())
+    }
+
+    fn list_panes_detailed(
+        &self,
+        metadata_keys: &[&str],
+    ) -> Result<Vec<(WindowInfo, Vec<PaneInfo>)>, MuxError> {
+        // Build a dynamic format string that includes the requested metadata keys.
+        // Base fields: session, window_index, window_name, pane_id, pane_title, pane_start_command
+        // Each metadata key is queried as #{@key}.
+        let mut format_parts = vec![
+            "#S".to_string(),                    // 0: session name
+            "#{window_index}".to_string(),       // 1: window index
+            "#W".to_string(),                    // 2: window name
+            "#{pane_id}".to_string(),            // 3: pane id
+            "#{pane_title}".to_string(),         // 4: pane title
+            "#{pane_start_command}".to_string(), // 5: pane start command
+        ];
+        for key in metadata_keys {
+            let at_key = if key.starts_with('@') {
+                format!("#{{{key}}}")
+            } else {
+                format!("#{{@{key}}}")
+            };
+            format_parts.push(at_key);
+        }
+        let format_str = format_parts.join("\t");
+
+        let output = self.run_tmux_command(&["list-panes", "-a", "-F", &format_str])?;
+
+        // Group panes by (session, window_index) → (WindowInfo, Vec<PaneInfo>).
+        // We use a Vec to preserve the tmux output order.
+        let mut window_order: Vec<String> = Vec::new();
+        let mut window_map: std::collections::HashMap<String, (WindowInfo, Vec<PaneInfo>)> =
+            std::collections::HashMap::new();
+
+        for line in output.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 6 {
+                continue;
+            }
+            let session_name = parts[0].to_string();
+            let window_index = parts[1].to_string();
+            let window_name = parts[2].to_string();
+            let pane_id = parts[3].to_string();
+            let pane_title = parts[4].to_string();
+            let start_command = parts[5].to_string();
+
+            let mut metadata = std::collections::HashMap::new();
+            for (i, key) in metadata_keys.iter().enumerate() {
+                if let Some(val) = parts.get(6 + i) {
+                    if !val.is_empty() {
+                        metadata.insert(key.to_string(), val.to_string());
+                    }
+                }
+            }
+
+            let window_id = format!("{session_name}:{window_index}");
+            if !window_map.contains_key(&window_id) {
+                window_order.push(window_id.clone());
+                window_map.insert(
+                    window_id.clone(),
+                    (
+                        WindowInfo {
+                            window_id: window_id.clone(),
+                            name: window_name.clone(),
+                            session_name: session_name.clone(),
+                        },
+                        Vec::new(),
+                    ),
+                );
+            }
+            window_map
+                .get_mut(&window_id)
+                .expect("window_id was just inserted")
+                .1
+                .push(PaneInfo {
+                    pane_id,
+                    title: pane_title,
+                    start_command,
+                    metadata,
+                });
+        }
+
+        Ok(window_order.into_iter().filter_map(|id| window_map.remove(&id)).collect())
+    }
+
+    // ── Options ─────────────────────────────────────────────────────
+
+    fn set_pane_option(&self, pane: &PaneId, option: &str, value: &str) -> Result<(), MuxError> {
+        self.run_tmux_command(&["set-option", "-p", "-t", pane, option, value])?;
+        Ok(())
+    }
+
+    fn set_window_option(
+        &self,
+        window: &WindowId,
+        option: &str,
+        value: &str,
+    ) -> Result<(), MuxError> {
+        self.run_tmux_command(&["set-window-option", "-t", window, option, value])?;
+        Ok(())
+    }
+
+    fn set_session_option(&self, session: &str, option: &str, value: &str) -> Result<(), MuxError> {
+        self.run_tmux_command(&["set-option", "-t", session, option, value])?;
+        Ok(())
+    }
+
+    fn set_global_option(&self, option: &str, value: &str) -> Result<(), MuxError> {
+        self.run_tmux_command(&["set-option", "-g", option, value])?;
+        Ok(())
+    }
+
+    fn get_option(&self, option: &str) -> Result<String, MuxError> {
+        self.run_tmux_command(&["show-options", "-v", option])
+    }
+
+    // ── Navigation / zoom ───────────────────────────────────────────
+
+    fn switch_client(&self, target: &str) -> Result<(), MuxError> {
+        self.run_tmux_command(&["switch-client", "-t", target])?;
+        Ok(())
+    }
+
+    fn display_message(&self, format: &str) -> Result<String, MuxError> {
+        self.run_tmux_command(&["display-message", "-p", format])
+    }
+
+    fn is_pane_zoomed(&self, pane: &PaneId) -> Result<bool, MuxError> {
+        let output =
+            self.run_tmux_command(&["display-message", "-t", pane, "-p", "#{window_zoomed_flag}"])?;
+        match output.trim() {
+            "1" => Ok(true),
+            _ => Ok(false),
+        }
+    }
+
+    fn toggle_pane_zoom(&self, pane: &PaneId) -> Result<(), MuxError> {
+        self.run_tmux_command(&["resize-pane", "-Z", "-t", pane])?;
+        Ok(())
+    }
+
+    // ── Command wrapping ────────────────────────────────────────────
+
+    fn wrap_command(&self, command: &str) -> String {
+        // Some terminal UIs rely on background-colour erase (BCE) semantics.
+        // tmux defaults panes to TERM=tmux-256color which does not advertise BCE.
+        // Wrap the command so the agent process sees a BCE-friendly TERM.
+        const BCE_TERM: &str = "screen-256color-bce";
+        if terminfo_entry_exists(BCE_TERM) {
+            format!("env TERM={BCE_TERM} {command}")
+        } else {
+            command.to_string()
+        }
+    }
+}
+
+/// Check whether a terminfo database entry exists for the given terminal type.
+///
+/// Searches `TERMINFO`, `TERMINFO_DIRS` environment variables and common
+/// fallback directories. Uses the ncurses subdirectory naming convention
+/// (`<first-char>/<term>` for alphabetic names, `<hex>/<term>` otherwise).
+///
+/// Ref: <https://invisible-island.net/ncurses/man/terminfo.5.html>
+pub fn terminfo_entry_exists(term: &str) -> bool {
+    let Some(first_byte) = term.as_bytes().first().copied() else {
+        return false;
+    };
+
+    let subdir = if first_byte.is_ascii_alphabetic() {
+        String::from_utf8_lossy(&[first_byte]).to_string()
+    } else {
+        format!("{first_byte:02x}")
+    };
+
+    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = std::env::var_os("TERMINFO") {
+        if !dir.is_empty() {
+            dirs.push(std::path::PathBuf::from(dir));
+        }
+    }
+    if let Some(dirs_var) = std::env::var_os("TERMINFO_DIRS") {
+        for dir in dirs_var.to_string_lossy().split(':') {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                dirs.push(std::path::PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    // Common fallbacks (TERMINFO_DIRS isn't always set, and TERMINFO may be unset).
+    dirs.push(std::path::PathBuf::from("/etc/terminfo"));
+    dirs.push(std::path::PathBuf::from("/usr/share/terminfo"));
+    dirs.push(std::path::PathBuf::from("/lib/terminfo"));
+    dirs.push(std::path::PathBuf::from("/usr/lib/terminfo"));
+
+    dirs.into_iter().any(|dir| dir.join(&subdir).join(term).exists())
 }
 
 impl TestMultiplexer for TmuxMultiplexer {

@@ -1117,6 +1117,85 @@ impl Multiplexer for ZellijMultiplexer {
         info!("Detached from Zellij session");
         Ok(())
     }
+
+    // ── Session lifecycle ───────────────────────────────────────────
+
+    fn kill_session(&self, session_name: &str) -> Result<(), MuxError> {
+        let output = Command::new("zellij")
+            .args(["kill-session", session_name])
+            .output()
+            .map_err(MuxError::Io)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.contains("not found") && !stderr.contains("No session") {
+                return Err(MuxError::CommandFailed(format!(
+                    "zellij kill-session '{}' failed: {}",
+                    session_name, stderr
+                )));
+            }
+        }
+
+        let output = Command::new("zellij")
+            .args(["delete-session", session_name, "--force"])
+            .output()
+            .map_err(MuxError::Io)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.contains("not found") && !stderr.contains("No session") {
+                warn!(
+                    session = %session_name,
+                    %stderr,
+                    "zellij delete-session --force failed (non-fatal)"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    fn list_sessions(&self) -> Result<Vec<SessionInfo>, MuxError> {
+        let output = Command::new("zellij")
+            .args(["list-sessions", "--short"])
+            .output()
+            .map_err(MuxError::Io)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(MuxError::CommandFailed(format!(
+                "zellij list-sessions failed: {}",
+                stderr
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| SessionInfo {
+                name: l.trim().to_string(),
+            })
+            .collect())
+    }
+
+    // ── Window lifecycle ────────────────────────────────────────────
+
+    fn rename_window(&self, _window: &WindowId, name: &str) -> Result<(), MuxError> {
+        if std::env::var("ZELLIJ_SESSION_NAME").is_err() {
+            return Err(MuxError::NotAvailable(
+                "zellij rename-tab requires running inside a Zellij session",
+            ));
+        }
+        let output = Command::new("zellij")
+            .args(["action", "rename-tab", name])
+            .output()
+            .map_err(MuxError::Io)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(MuxError::CommandFailed(format!(
+                "zellij action rename-tab failed: {}",
+                stderr
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl TestMultiplexer for ZellijMultiplexer {

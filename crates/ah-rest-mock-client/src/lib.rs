@@ -48,6 +48,21 @@ fn create_agent_choice(display_name: &str, count: usize) -> AgentChoice {
     }
 }
 
+/// Tracks calls to cleanup and focus methods for test assertions.
+#[derive(Debug, Default, Clone)]
+pub struct CleanupTracker {
+    /// Number of times `cleanup_all_windows()` was called.
+    pub cleanup_all_windows_count: usize,
+    /// Number of times `cleanup_all_sessions()` was called.
+    pub cleanup_all_sessions_count: usize,
+    /// Number of times `cleanup_dashboard_session()` was called.
+    pub cleanup_dashboard_session_count: usize,
+    /// Task IDs passed to `cleanup_task_windows()`.
+    pub cleanup_task_windows_ids: Vec<String>,
+    /// Arguments passed to `focus_task_window()`: (task_id, session_ids, focused_session_id, should_zoom).
+    pub focus_task_window_calls: Vec<(String, Vec<String>, Option<String>, bool)>,
+}
+
 /// Mock REST client implementing the TaskManager trait
 #[derive(Debug, Clone)]
 pub struct MockRestClient {
@@ -62,6 +77,12 @@ pub struct MockRestClient {
     /// Whether to return mock data when no tasks are stored
     return_mock_data: bool,
     next_task_id: Arc<RwLock<u64>>,
+    /// Tracks calls to cleanup and focus methods for test assertions.
+    cleanup_tracker: Arc<std::sync::Mutex<CleanupTracker>>,
+    /// Whether the mock has a multiplexer attached (controls multiplexer_id return).
+    /// Uses `AtomicBool` for interior mutability so tests can toggle this after the
+    /// mock has been cloned into an `Arc<dyn TaskManager>`.
+    has_multiplexer: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MockRestClient {
@@ -79,7 +100,24 @@ impl MockRestClient {
             simulate_failures: false,
             return_mock_data: false,
             next_task_id: Arc::new(RwLock::new(1)),
+            cleanup_tracker: Arc::new(std::sync::Mutex::new(CleanupTracker::default())),
+            has_multiplexer: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Return a reference to the cleanup tracker for test assertions.
+    pub fn cleanup_tracker(&self) -> Arc<std::sync::Mutex<CleanupTracker>> {
+        Arc::clone(&self.cleanup_tracker)
+    }
+
+    /// Get a snapshot of the cleanup tracker state.
+    pub fn cleanup_snapshot(&self) -> CleanupTracker {
+        self.cleanup_tracker.lock().expect("cleanup tracker lock").clone()
+    }
+
+    /// Set whether this mock client simulates having a multiplexer.
+    pub fn set_has_multiplexer(&self, has: bool) {
+        self.has_multiplexer.store(has, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Create a mock client with custom delay
@@ -408,6 +446,61 @@ impl TaskManager for MockRestClient {
 
     fn description(&self) -> &str {
         "Mock REST Client (for testing TaskManager interface)"
+    }
+
+    fn focus_task_window(
+        &self,
+        task_id: &str,
+        session_ids: &[String],
+        focused_session_id: Option<&str>,
+        should_zoom: bool,
+    ) -> Result<String, String> {
+        let mut tracker = self.cleanup_tracker.lock().expect("cleanup tracker lock");
+        tracker.focus_task_window_calls.push((
+            task_id.to_string(),
+            session_ids.to_vec(),
+            focused_session_id.map(|s| s.to_string()),
+            should_zoom,
+        ));
+        // Return an error by default — no real multiplexer to focus.
+        Err("Task window/pane not found; if launched in split view, use multiplexer pane navigation".to_string())
+    }
+
+    fn cleanup_all_windows(&self) {
+        self.cleanup_tracker
+            .lock()
+            .expect("cleanup tracker lock")
+            .cleanup_all_windows_count += 1;
+    }
+
+    fn cleanup_task_windows(&self, task_id: &str) {
+        self.cleanup_tracker
+            .lock()
+            .expect("cleanup tracker lock")
+            .cleanup_task_windows_ids
+            .push(task_id.to_string());
+    }
+
+    fn cleanup_all_sessions(&self) {
+        self.cleanup_tracker
+            .lock()
+            .expect("cleanup tracker lock")
+            .cleanup_all_sessions_count += 1;
+    }
+
+    fn cleanup_dashboard_session(&self) {
+        self.cleanup_tracker
+            .lock()
+            .expect("cleanup tracker lock")
+            .cleanup_dashboard_session_count += 1;
+    }
+
+    fn multiplexer_id(&self) -> &str {
+        if self.has_multiplexer.load(std::sync::atomic::Ordering::Relaxed) {
+            "tmux"
+        } else {
+            "unknown"
+        }
     }
 }
 

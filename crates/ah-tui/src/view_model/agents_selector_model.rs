@@ -67,7 +67,7 @@ use crate::view_model::{
     TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
     TaskMetadataViewModel,
 };
-use ah_core::agent_executor::{AgentExecutor, ah_full_path};
+use ah_core::agent_executor::AgentExecutor;
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
 use ah_core::task_manager::SaveDraftResult;
@@ -84,12 +84,11 @@ use crossbeam_channel::Sender as UiSender;
 use futures::stream::StreamExt;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Modifier, Style};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 use uuid;
 
 /// Type alias for repository data returned from async loading:
@@ -106,8 +105,6 @@ const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const REPOSITORY_PATH_HINT_MESSAGE: &str = "Tip: type any directory path and press Enter to use it";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const AGENTS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-const TMUX_SHARED_TASKS_WINDOW_TITLE: &str = "ah-tasks";
-const TMUX_TASK_WINDOW_PREFIX: &str = "ah-task-";
 // Column width for labels in the Task Info modal so that values line up
 // in a visually distinct value column.
 const TASK_INFO_LABEL_WIDTH: usize = 18;
@@ -2558,12 +2555,8 @@ impl ViewModel {
             "focus_task_window: starting focus resolution"
         );
 
-        // Zellij: use `go-to-tab-name` to switch to the agent's tab.
-        if std::env::var("ZELLIJ_SESSION_NAME").is_ok() {
-            return self.focus_task_window_zellij(task_id);
-        }
-
-        if std::env::var_os("TMUX").is_none() {
+        let mux_id = self.task_manager.multiplexer_id();
+        if mux_id == "unknown" {
             self.status_bar.status_message = None;
             self.status_bar.error_message =
                 Some("Task focus requires a multiplexer (tmux or zellij)".to_string());
@@ -2608,567 +2601,82 @@ impl ViewModel {
             "focus_task_window: resolved focus parameters"
         );
 
-        let tmux_stdout = |args: &[&str]| -> Result<String, String> {
-            let output = Self::tmux_command()
-                .args(args)
-                .output()
-                .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(format!(
-                    "tmux {} failed: {}",
-                    args.join(" "),
-                    if stderr.is_empty() {
-                        "unknown error"
-                    } else {
-                        &stderr
-                    }
-                ));
-            }
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-        };
-
-        let tmux_ok = |args: &[&str]| -> Result<(), String> {
-            let output = Self::tmux_command()
-                .args(args)
-                .output()
-                .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(format!(
-                    "tmux {} failed: {}",
-                    args.join(" "),
-                    if stderr.is_empty() {
-                        "unknown error"
-                    } else {
-                        &stderr
-                    }
-                ));
-            }
-            Ok(())
-        };
-
-        let switch_client_to_session = |session: &str| -> Result<(), String> {
-            let session = session.trim();
-            if session.is_empty() {
-                return Ok(());
-            }
-            tmux_ok(&["switch-client", "-t", session])
-        };
-
-        let window_zoomed_flag = || -> Result<bool, String> {
-            match tmux_stdout(&["display-message", "-p", "#{window_zoomed_flag}"])?.as_str() {
-                "1" => Ok(true),
-                "0" => Ok(false),
-                other => Err(format!(
-                    "Unexpected tmux window_zoomed_flag value: {}",
-                    other
-                )),
-            }
-        };
-
-        let pane_count_for_active_window = || -> Result<usize, String> {
-            let panes = tmux_stdout(&["list-panes", "-F", "#{pane_id}"])?;
-            Ok(panes.lines().filter(|line| !line.trim().is_empty()).count())
-        };
-
-        let ensure_unzoomed = || -> Result<(), String> {
-            if window_zoomed_flag()? {
-                // `resize-pane -Z` toggles zoom. When the window is zoomed, toggling ensures
-                // we can reliably select a different pane before re-zooming it.
-                tmux_ok(&["resize-pane", "-Z"])?;
-            }
-            Ok(())
-        };
-
-        let ensure_zoomed_single_pane_view = || -> Result<(), String> {
-            // Only zoom when there are multiple panes; single-pane windows are already effectively
-            // "single agent" views.
-            if pane_count_for_active_window()? <= 1 {
-                return Ok(());
-            }
-            if !window_zoomed_flag()? {
-                tmux_ok(&["resize-pane", "-Z"])?;
-            }
-            Ok(())
-        };
-
-        // Prefer focusing the dedicated task window when tasks are launched in "new tab" mode.
-        // When tasks are launched in split-view mode, there may be no task-specific window name,
-        // so we fall back to locating the pane by matching the (recorded) session IDs in the
-        // pane start command.
-        let find_pane_for_session_in_window = |window_target: &str,
-                                               desired_session_id: &str|
-         -> Result<Option<String>, String> {
-            let panes = tmux_stdout(&[
-                "list-panes",
-                "-t",
-                window_target,
-                "-F",
-                "#{pane_id}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
-            ])?;
-
-            for line in panes.lines() {
-                let mut parts = line.splitn(5, '\t');
-                let pane_id = parts.next().unwrap_or("").trim();
-                let pane_title = parts.next().unwrap_or("");
-                let start_command = parts.next().unwrap_or("");
-                let tagged_task_id = parts.next().unwrap_or("").trim();
-                let tagged_session_id = parts.next().unwrap_or("").trim();
-
-                if pane_id.is_empty() {
-                    continue;
+        // Delegate the actual focus operation to the task manager, which uses the
+        // Multiplexer trait for backend-agnostic window/pane navigation.
+        match self.task_manager.focus_task_window(
+            task_id,
+            &session_ids,
+            focused_session_id.as_deref(),
+            should_zoom,
+        ) {
+            Ok(mut msg) => {
+                self.status_bar.error_message = None;
+                if dashboard_mouse_handoff {
+                    msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
                 }
-
-                let matched_by_tags =
-                    tagged_session_id == desired_session_id || tagged_task_id == desired_session_id;
-                let matched_by_text = pane_title.contains(desired_session_id)
-                    || start_command.contains(desired_session_id);
-
-                if matched_by_tags || matched_by_text {
-                    return Ok(Some(pane_id.to_string()));
-                }
+                self.status_bar.status_message = Some(msg);
             }
-
-            Ok(None)
-        };
-
-        let window_prefix = format!("ah-task-{}", task_id);
-        let list_output =
-            Self::tmux_command().args(["list-windows", "-a", "-F", "#S:#I:#W"]).output();
-
-        let list_output = match list_output {
-            Ok(output) => output,
             Err(err) => {
+                // Check if this is a battle-complete card (non-interactive arena that
+                // finished). In that case the multiplexer panes are gone, so try to
+                // open a replay viewer instead of showing a generic error.
+                let is_battle_complete = self.task_cards.iter().any(|card_arc| {
+                    card_arc.lock().is_ok_and(|card| card.id == task_id && card.battle_complete)
+                });
+
                 self.status_bar.status_message = None;
-                self.status_bar.error_message =
-                    Some(format!("Failed to query tmux windows: {}", err));
-                self.needs_redraw = true;
-                return true;
-            }
-        };
-
-        if !list_output.status.success() {
-            let stderr = String::from_utf8_lossy(&list_output.stderr).trim().to_string();
-            self.status_bar.status_message = None;
-            self.status_bar.error_message = Some(format!(
-                "tmux list-windows failed: {}",
-                if stderr.is_empty() {
-                    "unknown error"
-                } else {
-                    &stderr
-                }
-            ));
-            self.needs_redraw = true;
-            return true;
-        }
-
-        let mut target: Option<(String, String)> = None;
-        for line in String::from_utf8_lossy(&list_output.stdout).lines() {
-            let mut parts = line.splitn(3, ':');
-            let session = parts.next().unwrap_or("");
-            let index = parts.next().unwrap_or("");
-            let name = parts.next().unwrap_or("");
-            if name.starts_with(&window_prefix) {
-                target = Some((session.to_string(), format!("{session}:{index}")));
-                break;
-            }
-        }
-
-        if let Some((target_session, target_window)) = target {
-            debug!(
-                task_id = %task_id,
-                target_session = %target_session,
-                target_window = %target_window,
-                "focus_task_window: Tier 1 — found dedicated task window by name"
-            );
-            if let Err(error) = switch_client_to_session(&target_session) {
-                self.status_bar.status_message = None;
-                self.status_bar.error_message = Some(format!(
-                    "Failed to switch tmux client to session: {}",
-                    error
-                ));
-                self.needs_redraw = true;
-                return true;
-            }
-
-            // Use `switch-client` instead of `select-window` because the dashboard
-            // and agent panes may live in different tmux sessions (dashboard in
-            // "agent-harbor", agents in "ah"). `switch-client -t session:window`
-            // handles both cross-session and same-session navigation.
-            let switch_output =
-                Self::tmux_command().args(["switch-client", "-t", &target_window]).output();
-
-            match switch_output {
-                Ok(output) if output.status.success() => {
+                if is_battle_complete {
                     self.status_bar.error_message = None;
-                    let mut focused_pane = false;
 
-                    // Make sure the active window isn't zoomed so pane selection works reliably.
-                    if let Err(error) = ensure_unzoomed() {
-                        self.status_bar.error_message =
-                            Some(format!("Failed to prepare focused task window: {}", error));
-                    }
+                    // Extract the winner session ID (or fall back to any available side)
+                    let session_id = self.task_cards.iter().find_map(|card_arc| {
+                        let card = card_arc.lock().ok()?;
+                        if card.id != task_id {
+                            return None;
+                        }
+                        card.collapsed_winner_session_id.clone().or_else(|| {
+                            card.arena.as_ref().and_then(|a| {
+                                a.left.session_id.clone().or_else(|| a.right.session_id.clone())
+                            })
+                        })
+                    });
 
-                    if let Some(desired_session_id) = focused_session_id.as_deref() {
-                        match find_pane_for_session_in_window(&target_window, desired_session_id) {
-                            Ok(Some(pane_id)) => {
-                                debug!(
-                                    task_id = %task_id,
-                                    pane_id = %pane_id,
-                                    desired_session_id = %desired_session_id,
-                                    "focus_task_window: Tier 1 — found specific pane in window"
-                                );
-                                let args = ["select-pane", "-t", pane_id.as_str()];
-                                if let Err(error) = tmux_ok(&args) {
-                                    self.status_bar.error_message =
-                                        Some(format!("Failed to select task pane: {}", error));
-                                } else {
-                                    focused_pane = true;
+                    if let Some(sid) = session_id {
+                        match AgentExecutor::find_recording_for_session(&sid) {
+                            Ok(Some(ahr_path)) => {
+                                let path_str = ahr_path.to_string_lossy().to_string();
+                                match self.task_manager.open_replay_viewer(&path_str) {
+                                    Ok(()) => {
+                                        self.status_bar.status_message =
+                                            Some("Opened session replay viewer".to_string());
+                                    }
+                                    Err(e) => {
+                                        self.status_bar.error_message =
+                                            Some(format!("Failed to open replay viewer: {}", e));
+                                    }
                                 }
                             }
                             Ok(None) => {
-                                debug!(
-                                    task_id = %task_id,
-                                    desired_session_id = %desired_session_id,
-                                    target_window = %target_window,
-                                    "focus_task_window: Tier 1 — no pane matched desired session in window"
-                                );
+                                self.status_bar.status_message =
+                                    Some(format!("Recording not found for session {}", sid));
                             }
-                            Err(error) => {
+                            Err(e) => {
                                 self.status_bar.error_message =
-                                    Some(format!("Failed to locate task panes in tmux: {}", error));
+                                    Some(format!("Failed to find recording: {}", e));
                             }
                         }
-                    }
-
-                    if should_zoom {
-                        if let Err(error) = ensure_zoomed_single_pane_view() {
-                            self.status_bar.error_message =
-                                Some(format!("Failed to zoom focused task pane: {}", error));
-                        }
-                    } else if let Err(error) = ensure_unzoomed() {
-                        self.status_bar.error_message =
-                            Some(format!("Failed to unzoom focused task pane: {}", error));
-                    }
-
-                    let mut msg = if focused_pane {
-                        "Focused task pane".to_string()
                     } else {
-                        "Focused task window".to_string()
-                    };
-                    if session_ids.len() > 1 {
-                        if let Some(desired_session_id) = focused_session_id.as_deref() {
-                            msg.push_str(&format!(" ({})", desired_session_id));
-                        }
-                    }
-                    if dashboard_mouse_handoff {
-                        msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
-                    }
-                    self.status_bar.status_message = Some(msg);
-                    self.needs_redraw = true;
-                    return true;
-                }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    self.status_bar.status_message = None;
-                    self.status_bar.error_message = Some(format!(
-                        "tmux switch-client failed: {}",
-                        if stderr.is_empty() {
-                            "unknown error"
-                        } else {
-                            &stderr
-                        }
-                    ));
-                    self.needs_redraw = true;
-                    return true;
-                }
-                Err(err) => {
-                    self.status_bar.status_message = None;
-                    self.status_bar.error_message =
-                        Some(format!("Failed to switch tmux client: {}", err));
-                    self.needs_redraw = true;
-                    return true;
-                }
-            }
-        }
-
-        debug!(
-            task_id = %task_id,
-            "focus_task_window: Tier 1 miss — no window named '{}', falling back to Tier 2 pane scan",
-            window_prefix
-        );
-
-        let mut match_terms = Vec::new();
-        match_terms.push(task_id.to_string());
-        for id in &session_ids {
-            if !match_terms.contains(id) {
-                match_terms.push(id.clone());
-            }
-        }
-
-        let panes_output = Self::tmux_command()
-            .args([
-                "list-panes",
-                "-a",
-                "-F",
-                "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
-            ])
-            .output();
-
-        let panes_output = match panes_output {
-            Ok(output) => output,
-            Err(err) => {
-                self.status_bar.status_message = None;
-                self.status_bar.error_message =
-                    Some(format!("Failed to query tmux panes: {}", err));
-                self.needs_redraw = true;
-                return true;
-            }
-        };
-
-        if !panes_output.status.success() {
-            let stderr = String::from_utf8_lossy(&panes_output.stderr).trim().to_string();
-            self.status_bar.status_message = None;
-            self.status_bar.error_message = Some(format!(
-                "tmux list-panes failed: {}",
-                if stderr.is_empty() {
-                    "unknown error"
-                } else {
-                    &stderr
-                }
-            ));
-            self.needs_redraw = true;
-            return true;
-        }
-
-        let mut preferred_target: Option<(String, String)> = None;
-        let mut fallback_target: Option<(String, String)> = None;
-        for line in String::from_utf8_lossy(&panes_output.stdout).lines() {
-            let mut parts = line.splitn(6, '\t');
-            let pane_id = parts.next().unwrap_or("").to_string();
-            let window_target = parts.next().unwrap_or("").to_string();
-            let pane_title = parts.next().unwrap_or("");
-            let start_command = parts.next().unwrap_or("");
-            let tagged_task_id = parts.next().unwrap_or("").trim();
-            let tagged_session_id = parts.next().unwrap_or("").trim();
-
-            if pane_id.is_empty() || window_target.is_empty() {
-                continue;
-            }
-
-            let matched_by_tags = match_terms
-                .iter()
-                .any(|term| tagged_task_id == term || tagged_session_id == term);
-            let matched_by_text = match_terms
-                .iter()
-                .any(|term| pane_title.contains(term) || start_command.contains(term));
-
-            if !matched_by_tags && !matched_by_text {
-                continue;
-            }
-
-            if let Some(desired_session_id) = focused_session_id.as_deref() {
-                let matched_desired = tagged_session_id == desired_session_id
-                    || pane_title.contains(desired_session_id)
-                    || start_command.contains(desired_session_id);
-                if matched_desired {
-                    preferred_target = Some((window_target.clone(), pane_id.clone()));
-                    break;
-                }
-            }
-
-            if fallback_target.is_none() {
-                fallback_target = Some((window_target, pane_id));
-            }
-        }
-
-        let is_preferred = preferred_target.is_some();
-        let pane_target = preferred_target.or(fallback_target);
-        let Some((window_target, pane_id)) = pane_target else {
-            warn!(
-                task_id = %task_id,
-                ?match_terms,
-                "focus_task_window: Tier 2 — no pane found matching task in any tmux session"
-            );
-            // Check if this is a battle-complete card (non-interactive arena that
-            // finished). In that case the tmux panes are gone, so show a helpful
-            // message instead of a generic error.
-            let is_battle_complete = self.task_cards.iter().any(|card_arc| {
-                card_arc.lock().is_ok_and(|card| card.id == task_id && card.battle_complete)
-            });
-            self.status_bar.status_message = None;
-            if is_battle_complete {
-                self.status_bar.error_message = None;
-
-                // Extract the winner session ID (or fall back to any available side)
-                let session_id = self.task_cards.iter().find_map(|card_arc| {
-                    let card = card_arc.lock().ok()?;
-                    if card.id != task_id {
-                        return None;
-                    }
-                    card.collapsed_winner_session_id.clone().or_else(|| {
-                        card.arena.as_ref().and_then(|a| {
-                            a.left.session_id.clone().or_else(|| a.right.session_id.clone())
-                        })
-                    })
-                });
-
-                if let Some(sid) = session_id {
-                    match AgentExecutor::find_recording_for_session(&sid) {
-                        Ok(Some(ahr_path)) => {
-                            let ah_bin = ah_full_path().unwrap_or_else(|_| "ah".to_string());
-                            let path_str = ahr_path.to_string_lossy().to_string();
-                            let result = Self::tmux_command()
-                                .args([
-                                    "new-window",
-                                    "-n",
-                                    "replay",
-                                    &ah_bin,
-                                    "agent",
-                                    "replay",
-                                    "--viewer",
-                                    &path_str,
-                                ])
-                                .output();
-                            match result {
-                                Ok(output) if output.status.success() => {
-                                    self.status_bar.status_message =
-                                        Some("Opened session replay viewer".to_string());
-                                }
-                                _ => {
-                                    self.status_bar.error_message =
-                                        Some("Failed to open replay viewer".to_string());
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            self.status_bar.status_message =
-                                Some(format!("Recording not found for session {}", sid));
-                        }
-                        Err(e) => {
-                            self.status_bar.error_message =
-                                Some(format!("Failed to find recording: {}", e));
-                        }
+                        self.status_bar.status_message =
+                            Some("No session ID available for replay".to_string());
                     }
                 } else {
-                    self.status_bar.status_message =
-                        Some("No session ID available for replay".to_string());
+                    self.status_bar.error_message = Some(err);
                 }
-            } else {
-                self.status_bar.error_message = Some(
-                    "Task window/pane not found; if launched in split view, use tmux pane navigation"
-                        .to_string(),
-                );
             }
-            self.needs_redraw = true;
-            return true;
-        };
-
-        debug!(
-            task_id = %task_id,
-            window_target = %window_target,
-            pane_id = %pane_id,
-            is_preferred = %is_preferred,
-            "focus_task_window: Tier 2 — found pane via tag/text scan"
-        );
-
-        let target_session = window_target.split(':').next().unwrap_or("").trim().to_string();
-        if let Err(error) = switch_client_to_session(&target_session) {
-            self.status_bar.status_message = None;
-            self.status_bar.error_message = Some(format!(
-                "Failed to switch tmux client to session: {}",
-                error
-            ));
-            self.needs_redraw = true;
-            return true;
         }
 
-        // Use `switch-client` for consistency — it handles both cross-session
-        // and same-session navigation in a single call.
-        let switch_output =
-            Self::tmux_command().args(["switch-client", "-t", &window_target]).output();
-
-        match switch_output {
-            Ok(output) if output.status.success() => {
-                if let Err(error) = ensure_unzoomed() {
-                    self.status_bar.status_message = None;
-                    self.status_bar.error_message = Some(format!(
-                        "Failed to prepare task window for focusing: {}",
-                        error
-                    ));
-                    self.needs_redraw = true;
-                    return true;
-                }
-
-                let select_output =
-                    Self::tmux_command().args(["select-pane", "-t", &pane_id]).output();
-
-                match select_output {
-                    Ok(output) if output.status.success() => {
-                        self.status_bar.error_message = None;
-                        let mut msg = "Focused task pane".to_string();
-                        if dashboard_mouse_handoff {
-                            msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
-                        }
-                        self.status_bar.status_message = Some(msg);
-                        if should_zoom {
-                            if let Err(error) = ensure_zoomed_single_pane_view() {
-                                self.status_bar.error_message =
-                                    Some(format!("Failed to zoom focused task pane: {}", error));
-                            }
-                        } else if let Err(error) = ensure_unzoomed() {
-                            self.status_bar.error_message =
-                                Some(format!("Failed to unzoom focused task pane: {}", error));
-                        }
-                        self.needs_redraw = true;
-                        true
-                    }
-                    Ok(output) => {
-                        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                        self.status_bar.status_message = None;
-                        self.status_bar.error_message = Some(format!(
-                            "tmux select-pane failed: {}",
-                            if stderr.is_empty() {
-                                "unknown error"
-                            } else {
-                                &stderr
-                            }
-                        ));
-                        self.needs_redraw = true;
-                        true
-                    }
-                    Err(err) => {
-                        self.status_bar.status_message = None;
-                        self.status_bar.error_message =
-                            Some(format!("Failed to select tmux pane: {}", err));
-                        self.needs_redraw = true;
-                        true
-                    }
-                }
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                self.status_bar.status_message = None;
-                self.status_bar.error_message = Some(format!(
-                    "tmux switch-client failed: {}",
-                    if stderr.is_empty() {
-                        "unknown error"
-                    } else {
-                        &stderr
-                    }
-                ));
-                self.needs_redraw = true;
-                true
-            }
-            Err(err) => {
-                self.status_bar.status_message = None;
-                self.status_bar.error_message =
-                    Some(format!("Failed to select tmux window: {}", err));
-                self.needs_redraw = true;
-                true
-            }
-        }
+        self.needs_redraw = true;
+        true
     }
 
     fn suspend_dashboard_mouse_input_for_tmux_focus(&mut self) -> bool {
@@ -3182,275 +2690,6 @@ impl ViewModel {
         } else {
             false
         }
-    }
-
-    /// Focus a task's Zellij tab by name.
-    ///
-    /// Zellij agent tabs are named `ah-task-<task_id>`. We switch to the
-    /// matching tab using `zellij action go-to-tab-name`. If the task has
-    /// multiple sessions (arena mode), we cycle through them on repeated
-    /// Enter presses using the same cursor as tmux focus.
-    fn focus_task_window_zellij(&mut self, task_id: &str) -> bool {
-        let session_ids = self
-            .task_session_ids
-            .get(task_id)
-            .cloned()
-            .filter(|ids| !ids.is_empty())
-            .unwrap_or_else(|| vec![task_id.to_string()]);
-
-        let focused_session_id = if session_ids.len() <= 1 {
-            session_ids.first().cloned()
-        } else {
-            let cursor = self.task_focus_session_cursor.entry(task_id.to_string()).or_insert(0);
-            let idx = *cursor % session_ids.len();
-            *cursor = cursor.saturating_add(1);
-            session_ids.get(idx).cloned()
-        };
-
-        // Build the tab name to focus. Agent tabs are named `ah-task-<session_id>`.
-        let tab_name = if let Some(ref sid) = focused_session_id {
-            format!("ah-task-{}", sid)
-        } else {
-            format!("ah-task-{}", task_id)
-        };
-
-        debug!(
-            task_id = %task_id,
-            tab_name = %tab_name,
-            ?focused_session_id,
-            "focus_task_window_zellij: switching to tab"
-        );
-
-        let result = std::process::Command::new("zellij")
-            .args(["action", "go-to-tab-name", &tab_name])
-            .output();
-
-        match result {
-            Ok(output) if output.status.success() => {
-                let mut msg = "Focused task tab".to_string();
-                if session_ids.len() > 1 {
-                    if let Some(sid) = focused_session_id.as_deref() {
-                        msg.push_str(&format!(" ({})", sid));
-                    }
-                }
-                self.status_bar.error_message = None;
-                self.status_bar.status_message = Some(msg);
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                tracing::warn!(
-                    tab_name = %tab_name,
-                    %stderr,
-                    "go-to-tab-name failed"
-                );
-                self.status_bar.status_message = None;
-                self.status_bar.error_message = Some(format!(
-                    "Failed to focus Zellij tab '{}': {}",
-                    tab_name,
-                    if stderr.is_empty() {
-                        "unknown error"
-                    } else {
-                        &stderr
-                    }
-                ));
-            }
-            Err(err) => {
-                self.status_bar.status_message = None;
-                self.status_bar.error_message = Some(format!("Failed to run zellij: {}", err));
-            }
-        }
-
-        self.needs_redraw = true;
-        true
-    }
-
-    /// Create a tmux `Command` that targets the correct server.
-    ///
-    /// When `TMUX_TEST_SOCKET` is set (dev/test isolation), adds `-L <socket>`
-    /// so cleanup and query operations only affect the isolated tmux server,
-    /// not the default one used by the release daily-driver dashboard.
-    ///
-    /// Safety net: when running inside `cargo nextest` (detected via the `NEXTEST`
-    /// env var) and `TMUX_TEST_SOCKET` is *not* set, we force an isolated socket
-    /// `ah-test-guard` to prevent test code from accidentally operating on the
-    /// production tmux server — e.g. killing `ah-task-*` sessions that host
-    /// live agent recorder processes.
-    pub(crate) fn tmux_command() -> Command {
-        ah_mux::tmux::tmux_command()
-    }
-
-    fn list_tmux_windows() -> Vec<(String, String)> {
-        let output =
-            match Self::tmux_command().args(["list-windows", "-a", "-F", "#S:#I:#W"]).output() {
-                Ok(output) if output.status.success() => output,
-                Ok(_) | Err(_) => return Vec::new(),
-            };
-
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.splitn(3, ':');
-                let session = parts.next()?.trim();
-                let index = parts.next()?.trim();
-                let name = parts.next()?.trim();
-                if session.is_empty() || index.is_empty() || name.is_empty() {
-                    return None;
-                }
-                Some((format!("{session}:{index}"), name.to_string()))
-            })
-            .collect()
-    }
-
-    fn list_tmux_panes_with_metadata() -> Vec<(String, String, String, String)> {
-        let output = match Self::tmux_command()
-            .args([
-                "list-panes",
-                "-a",
-                "-F",
-                "#{session_name}:#{window_index}\t#{pane_title}\t#{@ah_task_id}\t#{@ah_session_id}",
-            ])
-            .output()
-        {
-            Ok(output) if output.status.success() => output,
-            Ok(_) | Err(_) => return Vec::new(),
-        };
-
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut parts = line.splitn(4, '\t');
-                let window_target = parts.next()?.trim();
-                let pane_title = parts.next().unwrap_or("").trim();
-                let tagged_task_id = parts.next().unwrap_or("").trim();
-                let tagged_session_id = parts.next().unwrap_or("").trim();
-                if window_target.is_empty() {
-                    return None;
-                }
-                Some((
-                    window_target.to_string(),
-                    pane_title.to_string(),
-                    tagged_task_id.to_string(),
-                    tagged_session_id.to_string(),
-                ))
-            })
-            .collect()
-    }
-
-    fn list_tmux_sessions() -> Vec<String> {
-        let output = match Self::tmux_command().args(["list-sessions", "-F", "#S"]).output() {
-            Ok(output) if output.status.success() => output,
-            Ok(_) | Err(_) => return Vec::new(),
-        };
-
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|session| !session.is_empty())
-            .map(ToString::to_string)
-            .collect()
-    }
-
-    fn dedupe_tmux_targets(mut targets: Vec<String>) -> Vec<String> {
-        targets.sort_unstable();
-        targets.dedup();
-        targets
-    }
-
-    fn best_effort_kill_tmux_window_targets(targets: &[String]) {
-        for target in targets {
-            let _ = Self::tmux_command().args(["kill-window", "-t", target.as_str()]).status();
-        }
-    }
-
-    fn best_effort_kill_tmux_windows_for_task(task_id: &str) {
-        let window_prefix = format!("{TMUX_TASK_WINDOW_PREFIX}{task_id}");
-        let mut targets: Vec<String> = Self::list_tmux_windows()
-            .into_iter()
-            .filter(|(_, name)| name.starts_with(&window_prefix))
-            .map(|(target, _)| target)
-            .collect();
-
-        targets.extend(
-            Self::list_tmux_panes_with_metadata()
-                .into_iter()
-                .filter(|(_window, pane_title, tagged_task_id, tagged_session_id)| {
-                    tagged_task_id == task_id
-                        || tagged_session_id == task_id
-                        || pane_title.starts_with(&window_prefix)
-                })
-                .map(|(window_target, _, _, _)| window_target),
-        );
-
-        let targets = Self::dedupe_tmux_targets(targets);
-        Self::best_effort_kill_tmux_window_targets(&targets);
-    }
-
-    pub(crate) fn best_effort_kill_all_ah_tmux_windows() {
-        let mut targets: Vec<String> = Self::list_tmux_windows()
-            .into_iter()
-            .filter(|(_, name)| {
-                name == TMUX_SHARED_TASKS_WINDOW_TITLE || name.starts_with(TMUX_TASK_WINDOW_PREFIX)
-            })
-            .map(|(target, _)| target)
-            .collect();
-
-        targets.extend(
-            Self::list_tmux_panes_with_metadata()
-                .into_iter()
-                .filter(|(_window, pane_title, tagged_task_id, tagged_session_id)| {
-                    pane_title.starts_with(TMUX_TASK_WINDOW_PREFIX)
-                        || !tagged_task_id.is_empty()
-                        || !tagged_session_id.is_empty()
-                })
-                .map(|(window_target, _, _, _)| window_target),
-        );
-
-        let targets = Self::dedupe_tmux_targets(targets);
-        Self::best_effort_kill_tmux_window_targets(&targets);
-    }
-
-    pub(crate) fn best_effort_kill_all_ah_tmux_sessions() {
-        // Kill task-specific sessions (named "ah-task-<id>").
-        // NOTE: This intentionally does NOT kill the dashboard session ("agent-harbor") because
-        // it is called on both startup (to clean orphans from previous crashes) and shutdown.
-        // Killing the dashboard session here would terminate the currently running dashboard
-        // on startup. The dashboard session is cleaned up separately in
-        // `dashboard_loop::run_dashboard` at shutdown time.
-        for session in Self::list_tmux_sessions() {
-            if session.starts_with(TMUX_TASK_WINDOW_PREFIX) {
-                let _ =
-                    Self::tmux_command().args(["kill-session", "-t", session.as_str()]).status();
-            }
-        }
-    }
-
-    /// Kill the current Zellij session and all its tabs.
-    ///
-    /// Called on dashboard exit to prevent orphaned Zellij sessions/tabs. When
-    /// the dashboard runs inside a Zellij session created by
-    /// `create_and_enter_multiplexer_session`, killing the session removes the
-    /// dashboard tab AND all agent tabs in one shot.
-    pub(crate) fn best_effort_kill_zellij_session() {
-        let session_name = match std::env::var("ZELLIJ_SESSION_NAME") {
-            Ok(name) if !name.is_empty() => name,
-            _ => return, // Not inside Zellij — nothing to clean up.
-        };
-
-        tracing::info!(
-            session = %session_name,
-            "Killing Zellij session on dashboard exit"
-        );
-
-        // `zellij kill-session <name>` terminates all panes and removes the
-        // session. If it fails (e.g. session already gone), we ignore the error.
-        let _ = std::process::Command::new("zellij")
-            .args(["kill-session", &session_name])
-            .output();
-
-        // Force-delete lingering state files.
-        let _ = std::process::Command::new("zellij")
-            .args(["delete-session", &session_name, "--force"])
-            .output();
     }
 
     fn delete_task_card(&mut self, task_index: usize) -> bool {
@@ -3492,18 +2731,18 @@ impl ViewModel {
         self.task_focus_session_cursor.remove(&task_id);
 
         if self.task_cards.is_empty() {
-            Self::best_effort_kill_all_ah_tmux_windows();
-            Self::best_effort_kill_all_ah_tmux_sessions();
+            self.task_manager.cleanup_all_windows();
+            self.task_manager.cleanup_all_sessions();
             if !self.draft_cards.is_empty() {
                 self.focus_element = DashboardFocusState::DraftTask(0);
             } else {
                 self.focus_element = DashboardFocusState::FilterBarLine;
             }
         } else if task_index >= self.task_cards.len() {
-            Self::best_effort_kill_tmux_windows_for_task(&task_id);
+            self.task_manager.cleanup_task_windows(&task_id);
             self.focus_element = DashboardFocusState::ExistingTask(self.task_cards.len() - 1);
         } else {
-            Self::best_effort_kill_tmux_windows_for_task(&task_id);
+            self.task_manager.cleanup_task_windows(&task_id);
         }
 
         // Full clear needed: removing a card changes the grid layout, and ratatui's
@@ -6975,9 +6214,9 @@ impl ViewModel {
     pub fn take_exit_request(&mut self) -> bool {
         if self.exit_requested {
             self.exit_requested = false;
-            Self::best_effort_kill_all_ah_tmux_windows();
-            Self::best_effort_kill_all_ah_tmux_sessions();
-            Self::best_effort_kill_zellij_session();
+            self.task_manager.cleanup_all_windows();
+            self.task_manager.cleanup_all_sessions();
+            self.task_manager.cleanup_dashboard_session();
             return true;
         }
         false
@@ -12705,7 +11944,7 @@ mod tests {
         std::env::remove_var("TMUX_TEST_SOCKET");
         std::env::set_var("NEXTEST", "1");
 
-        let cmd = ViewModel::tmux_command();
+        let cmd = ah_mux::tmux::tmux_command();
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
         assert!(
             args.contains(&std::ffi::OsStr::new("-L")),
@@ -12721,7 +11960,7 @@ mod tests {
         // Case 2: TMUX_TEST_SOCKET is explicitly set → should use that socket
         // and it takes priority over the NEXTEST fallback.
         std::env::set_var("TMUX_TEST_SOCKET", "my-custom-test-socket");
-        let cmd = ViewModel::tmux_command();
+        let cmd = ah_mux::tmux::tmux_command();
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
         assert!(
             args.contains(&std::ffi::OsStr::new("-L")),
@@ -12742,7 +11981,7 @@ mod tests {
         // See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to tests.
         std::env::remove_var("TMUX_TEST_SOCKET");
         std::env::set_var("AH_TMUX_SOCKET", "ah-dev");
-        let cmd = ViewModel::tmux_command();
+        let cmd = ah_mux::tmux::tmux_command();
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
         assert!(
             args.contains(&std::ffi::OsStr::new("-L")),
@@ -12763,7 +12002,7 @@ mod tests {
         std::env::remove_var("TMUX_TEST_SOCKET");
         std::env::remove_var("NEXTEST");
         std::env::set_var("AH_TMUX_SOCKET", "ah-dev");
-        let cmd = ViewModel::tmux_command();
+        let cmd = ah_mux::tmux::tmux_command();
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
         assert!(
             args.contains(&std::ffi::OsStr::new("ah-dev")),
@@ -12777,7 +12016,7 @@ mod tests {
         std::env::remove_var("TMUX_TEST_SOCKET");
         std::env::remove_var("AH_TMUX_SOCKET");
         std::env::remove_var("NEXTEST");
-        let cmd = ViewModel::tmux_command();
+        let cmd = ah_mux::tmux::tmux_command();
         let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
         assert!(
             args.contains(&std::ffi::OsStr::new("-L")),

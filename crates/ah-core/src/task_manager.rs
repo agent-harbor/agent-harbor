@@ -1275,4 +1275,43 @@ pub trait TaskManager: Send + Sync {
     fn launch_commands(&self, _params: &TaskLaunchParams) -> Vec<TaskLaunchCommand> {
         Vec::new()
     }
+
+    // ── Multiplexer focus / cleanup ─────────────────────────────────
+    //
+    // These methods delegate window/session management to the underlying
+    // multiplexer implementation.  Defaults are no-ops so that REST-backed
+    // and mock task managers compile without changes.
+
+    /// Focus the multiplexer window/pane for the given task.
+    fn focus_task_window(
+        &self,
+        _task_id: &str,
+        _session_ids: &[String],
+        _focused_session_id: Option<&str>,
+        _should_zoom: bool,
+    ) -> Result<String, String> {
+        Err("not supported".to_string())
+    }
+
+    /// Kill all agent-harbor managed windows (cleanup on startup/shutdown).
+    fn cleanup_all_windows(&self) {}
+
+    /// Kill windows for a specific task.
+    fn cleanup_task_windows(&self, _task_id: &str) {}
+
+    /// Kill all agent-harbor managed sessions (cleanup on startup/shutdown).
+    fn cleanup_all_sessions(&self) {}
+
+    /// Kill the multiplexer session itself (on dashboard exit).
+    fn cleanup_dashboard_session(&self) {}
+
+    /// Open a replay viewer for a completed arena session.
+    fn open_replay_viewer(&self, _recording_path: &str) -> Result<(), String> {
+        Err("not supported".to_string())
+    }
+
+    /// Return the multiplexer backend identifier (e.g. "tmux", "zellij", "unknown").
+    fn multiplexer_id(&self) -> &str {
+        "unknown"
+    }
 }

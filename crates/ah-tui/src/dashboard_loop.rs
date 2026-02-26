@@ -88,10 +88,10 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
         error!("Failed to apply initial mouse capture setting: {}", error);
     }
 
-    // Clean up any orphaned tmux windows/sessions from previously crashed dashboard processes.
-    // This is idempotent — if nothing is orphaned the calls are harmless no-ops.
-    ViewModel::best_effort_kill_all_ah_tmux_windows();
-    ViewModel::best_effort_kill_all_ah_tmux_sessions();
+    // Clean up any orphaned multiplexer windows/sessions from previously crashed dashboard
+    // processes.  This is idempotent — if nothing is orphaned the calls are harmless no-ops.
+    view_model.task_manager.cleanup_all_windows();
+    view_model.task_manager.cleanup_all_sessions();
 
     // Create channels for event handling
     let (tx_ev, rx_ev) = chan::unbounded::<Event>();
@@ -416,11 +416,11 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
         }
     }
 
-    // Kill any tmux windows/sessions created by this process. This covers all exit paths:
+    // Kill any multiplexer windows/sessions created by this process. This covers all exit paths:
     // ESC-twice (take_exit_request already does this but it's idempotent), Ctrl-C (running
     // flag), and channel close.
-    ViewModel::best_effort_kill_all_ah_tmux_windows();
-    ViewModel::best_effort_kill_all_ah_tmux_sessions();
+    view_model.task_manager.cleanup_all_windows();
+    view_model.task_manager.cleanup_all_sessions();
 
     // Restore terminal state (LeaveAlternateScreen, DisableRawMode, etc.) BEFORE killing
     // our own multiplexer session. Killing the session closes stdout/stderr, so any escape
@@ -428,30 +428,10 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // dumped as gibberish when the parent shell regains control.
     terminal::cleanup_terminal();
 
-    // If we're running inside a tmux session, kill our own session as a final cleanup step.
-    // This prevents orphaned tmux server processes when the dashboard was launched via
+    // Kill the multiplexer session itself (tmux or Zellij) as a final cleanup step.
+    // This prevents orphaned server processes when the dashboard was launched via
     // `create_and_enter_multiplexer_session` (the common path from `ah tui`).
-    if std::env::var_os("TMUX").is_some() {
-        // Query current session name and kill it. This is safe because we're already exiting.
-        // Uses tmux_command() to target the correct server (isolated dev or default).
-        if let Ok(output) = ViewModel::tmux_command()
-            .args(["display-message", "-p", "#{session_name}"])
-            .output()
-        {
-            if output.status.success() {
-                let session_name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !session_name.is_empty() {
-                    let _ = ViewModel::tmux_command()
-                        .args(["kill-session", "-t", &session_name])
-                        .status();
-                }
-            }
-        }
-    }
-
-    // Kill the Zellij session (including all agent tabs) if we're inside one.
-    // This mirrors the tmux session kill above and prevents orphaned Zellij sessions.
-    ViewModel::best_effort_kill_zellij_session();
+    view_model.task_manager.cleanup_dashboard_session();
 
     Ok(())
 }
