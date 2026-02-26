@@ -976,19 +976,30 @@ pub fn create_backstore(config: &BackstoreMode) -> FsResult<Box<dyn Backstore>> 
             *prefer_native_snapshots,
         )?)),
         BackstoreMode::RamDisk { size_mb } => {
-            // Ramdisk creation requires platform-specific code
+            // RamDisk backstore requires platform-specific provisioning that cannot
+            // be performed inside agentfs-core:
+            //   - Linux: tmpfs via `mount -t tmpfs` (requires root)
+            //   - macOS: APFS ramdisk via hdiutil/diskutil (see agentfs-backstore-macos)
+            //
+            // The daemon (ah-fs-snapshots-daemon) provisions the backing storage at a
+            // higher level, then passes a HostFs backstore pointing to the mount.
+            // If this code path is reached, it means the caller bypassed the daemon's
+            // provisioning layer.
             #[cfg(target_os = "macos")]
             {
-                // Use dynamic loading or runtime dispatch to avoid circular dependency
-                // For now, return Unsupported - the actual implementation should be
-                // handled at a higher level where platform-specific crates are available
                 let _ = size_mb;
-                Err(FsError::Unsupported)
+                Err(FsError::Io(std::io::Error::other(
+                    "RamDisk backstore requires agentfs-backstore-macos; \
+                     provision an APFS ramdisk at a higher level and use HostFs instead",
+                )))
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = size_mb; // Suppress unused variable warning
-                Err(FsError::Unsupported)
+                let _ = size_mb;
+                Err(FsError::Io(std::io::Error::other(
+                    "RamDisk backstore is not supported in agentfs-core directly; \
+                     provision tmpfs at a higher level and use HostFs instead",
+                )))
             }
         }
     }

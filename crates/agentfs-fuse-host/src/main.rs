@@ -116,7 +116,8 @@ fn main() -> Result<()> {
 
     #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
     {
-        let filesystem = AgentFsFuse::new(config.clone())?;
+        let filesystem = AgentFsFuse::new(config.clone())
+            .map_err(|e| anyhow!("failed to initialize AgentFS filesystem: {e}"))?;
         let notifier_reg = filesystem.notifier_registration();
 
         let mut mount_options = vec![
