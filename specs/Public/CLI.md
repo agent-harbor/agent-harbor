@@ -1143,6 +1143,7 @@ OPTIONS
                                Agent credential checking level: skip (don't check), check (standard, default), debug (shows secrets)
   --path <PATH>                Path to analyze for filesystem snapshot provider status (default: current working directory)
   --skip-fs                    Skip filesystem snapshot provider detection
+  --skip-db                    Skip database health check
 ```
 
 Behavior:
@@ -1165,9 +1166,19 @@ Behavior:
 
 - **FS Snapshot Provider Status**: Runs filesystem snapshot provider detection for the specified path (or current working directory) using the standard [FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md) algorithm. Reports the selected provider, capabilities, and mount point information. This is the same detection logic used by `ah agent fs status`, integrated into the unified health check output. Use `--skip-fs` to omit this section.
 
+- **Database Health Check**: Verifies the local database is accessible and properly configured:
+  - Database file existence (SQLite) or connection validity (PostgreSQL)
+  - Database file integrity (can be opened without errors)
+  - Schema version validation (matches expected version)
+  - Migration status (any pending migrations)
+  - Query execution test with latency measurement
+  - Connection pool statistics
+
+  Use `--skip-db` to omit this section.
+
 Output and exit codes:
 
-- Human‑readable table by default; `--json` emits `{ agent: { present, version, authenticated, details }, fs_snapshot: { provider, path, mount_point, capabilities, provider_data } }` per tool. Non‑zero exit if any requested agent tool is present but unauthenticated, unless `--check-agent-credentials=skip` or `--check-agent-credentials=debug` is specified.
+- Human‑readable table by default; `--json` emits `{ agent: { present, version, authenticated, details }, fs_snapshot: { provider, path, mount_point, capabilities, provider_data }, database: { healthy, backend, location, exists, valid, schema_version, expected_schema_version, has_pending_migrations, pending_migrations_count, latency_ms, pool_stats } }` per tool. Non‑zero exit if any requested agent tool is present but unauthenticated, unless `--check-agent-credentials=skip` or `--check-agent-credentials=debug` is specified.
 
 - When `--check-agent-credentials=debug` is used, JSON output includes an additional `token` field containing the actual credential value for authenticated agents.
 

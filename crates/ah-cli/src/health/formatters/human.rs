@@ -6,7 +6,8 @@
 use super::HealthFormatter;
 use super::guidance::{get_kitty_configuration_guidance, get_zellij_version_guidance};
 use crate::health::types::{
-    AgentHealthStatus, FsSnapshotHealthStatus, ShellInfo, TerminalEnvironmentInfo,
+    AgentHealthStatus, DatabaseHealthStatus, FsSnapshotHealthStatus, HealthStatusLevel, ShellInfo,
+    TerminalEnvironmentInfo,
 };
 use std::collections::HashMap;
 
@@ -15,6 +16,7 @@ pub struct HumanReadableFormatter;
 
 impl HumanReadableFormatter {
     /// Format the complete health check report with header
+    #[allow(clippy::too_many_arguments)]
     pub fn format_full_report(
         &self,
         shell: Option<&ShellInfo>,
@@ -22,6 +24,7 @@ impl HumanReadableFormatter {
         multiplexers: &HashMap<String, String>,
         agents: &[AgentHealthStatus],
         fs_snapshot: Option<&FsSnapshotHealthStatus>,
+        database: Option<&DatabaseHealthStatus>,
         with_credentials: bool,
     ) -> String {
         let mut output = String::new();
@@ -35,6 +38,11 @@ impl HumanReadableFormatter {
         // Add FS snapshot status if available
         if let Some(fs_status) = fs_snapshot {
             output.push_str(&self.format_fs_snapshot_status(fs_status));
+        }
+
+        // Add database status if available
+        if let Some(db_status) = database {
+            output.push_str(&self.format_database_status(db_status));
         }
 
         output
@@ -288,6 +296,93 @@ impl HealthFormatter for HumanReadableFormatter {
                     output.push_str(&format!("    {}: {}\n", label, value));
                 }
             }
+        }
+
+        output.push('\n');
+        output
+    }
+
+    fn format_database_status(&self, status: &DatabaseHealthStatus) -> String {
+        let mut output = String::new();
+
+        output.push_str(&format!("{:-<40}\n", ""));
+        output.push_str("📦 Database\n");
+        output.push_str(&format!("{:-<40}\n", ""));
+
+        // Location
+        output.push_str(&format!("Path: {}\n", status.location));
+
+        // Check for errors first
+        if let Some(error) = &status.error {
+            output.push_str(&format!("❌ Error: {}\n", error));
+            // Show notes even on error (e.g., "new installation" note)
+            for note in &status.notes {
+                output.push_str(&format!("  💡 {}\n", note));
+            }
+            output.push('\n');
+            return output;
+        }
+
+        // Backend type
+        output.push_str(&format!("✅ Backend: {}\n", status.backend));
+
+        // Database existence and validity
+        if status.exists {
+            output.push_str("✅ Database exists\n");
+        } else {
+            output.push_str("❌ Database file does not exist\n");
+            // Show notes for not existing database
+            for note in &status.notes {
+                output.push_str(&format!("  💡 {}\n", note));
+            }
+            output.push('\n');
+            return output;
+        }
+
+        if status.valid {
+            output.push_str("✅ Database is valid\n");
+        } else {
+            output.push_str("❌ Database is invalid or corrupted\n");
+        }
+
+        // Schema version with status indicator
+        if let Some(version) = status.schema_version {
+            let schema_emoji = match status.status_level() {
+                HealthStatusLevel::Ok => "✅",
+                HealthStatusLevel::Warning => "⚠️",
+                HealthStatusLevel::Error => "❌",
+            };
+
+            let version_suffix = if version == status.expected_schema_version {
+                "(current)".to_string()
+            } else if version < status.expected_schema_version {
+                format!("(expected: {})", status.expected_schema_version)
+            } else {
+                format!("(newer than expected: {})", status.expected_schema_version)
+            };
+
+            output.push_str(&format!(
+                "{} Schema version: {} {}\n",
+                schema_emoji, version, version_suffix
+            ));
+        }
+
+        // Latency
+        if let Some(latency) = status.latency_ms {
+            output.push_str(&format!("  Query latency: {}ms\n", latency));
+        }
+
+        // Pool statistics
+        if let Some(pool) = &status.pool_stats {
+            output.push_str(&format!(
+                "  Pool: {} connections ({} idle)\n",
+                pool.pool_size, pool.idle_connections
+            ));
+        }
+
+        // Notes
+        for note in &status.notes {
+            output.push_str(&format!("  💡 {}\n", note));
         }
 
         output.push('\n');
