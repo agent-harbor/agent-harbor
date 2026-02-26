@@ -8047,7 +8047,8 @@ impl ViewModel {
                                         // Replace the entire line
                                         let mut all_lines: Vec<String> = lines.to_vec();
                                         all_lines[cursor_row] = new_line;
-                                        card.description = tui_textarea::TextArea::new(all_lines);
+                                        card.description =
+                                            create_draft_card_textarea(&all_lines.join("\n"));
 
                                         // Restore cursor position (after the uppercased word)
                                         let new_cursor_col =
@@ -8116,7 +8117,8 @@ impl ViewModel {
                                         // Replace the entire line
                                         let mut all_lines: Vec<String> = lines.to_vec();
                                         all_lines[cursor_row] = new_line;
-                                        card.description = tui_textarea::TextArea::new(all_lines);
+                                        card.description =
+                                            create_draft_card_textarea(&all_lines.join("\n"));
 
                                         // Restore cursor position (after the lowercased word)
                                         let new_cursor_col =
@@ -11196,6 +11198,7 @@ impl ViewModel {
             card.description = tui_textarea::TextArea::new(
                 text.lines().map(|s| s.to_string()).collect::<Vec<String>>(),
             );
+            card.description.set_word_wrap(true);
             card.description.set_cursor_line_style(ratatui::style::Style::default());
             card.description.disable_cursor_rendering();
         }
@@ -11553,6 +11556,7 @@ impl ViewModel {
 fn create_draft_card_textarea(text: &str) -> tui_textarea::TextArea<'static> {
     let mut textarea =
         tui_textarea::TextArea::new(text.lines().map(|s| s.to_string()).collect::<Vec<String>>());
+    textarea.set_word_wrap(true);
     // Remove underline styling from textarea
     textarea.set_style(Style::default().remove_modifier(Modifier::UNDERLINED));
     textarea.set_cursor_line_style(Style::default());
@@ -13246,6 +13250,17 @@ mod tests {
         assert!(
             ViewModel::mouse_action_allowed_when_suspended(&MouseAction::SelectCard(1)),
             "SelectCard(>0) must be allowed when suspended"
+        );
+    }
+
+    #[test]
+    fn draft_card_textarea_enables_word_wrap() {
+        let textarea = create_draft_card_textarea(
+            "This is a long line that should wrap inside the new task textarea widget.",
+        );
+        assert!(
+            textarea.word_wrap(),
+            "Draft card textarea should enable word wrap"
         );
     }
 }

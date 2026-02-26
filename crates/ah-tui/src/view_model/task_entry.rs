@@ -1179,7 +1179,9 @@ impl TaskEntryViewModel {
                             // Replace the entire line
                             let mut all_lines: Vec<String> = lines.to_vec();
                             all_lines[cursor_row] = new_line;
+                            let had_word_wrap = self.description.word_wrap();
                             self.description = tui_textarea::TextArea::new(all_lines);
+                            self.description.set_word_wrap(had_word_wrap);
                             self.description.disable_cursor_rendering();
 
                             // Restore cursor position (after the uppercased word)
@@ -1234,7 +1236,9 @@ impl TaskEntryViewModel {
                             // Replace the entire line
                             let mut all_lines: Vec<String> = lines.to_vec();
                             all_lines[cursor_row] = new_line;
+                            let had_word_wrap = self.description.word_wrap();
                             self.description = tui_textarea::TextArea::new(all_lines);
+                            self.description.set_word_wrap(had_word_wrap);
                             self.description.disable_cursor_rendering();
 
                             // Restore cursor position (after the lowercased word)
