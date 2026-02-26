@@ -21,6 +21,7 @@ use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
 use ah_local_db::models::DraftRecord;
+use ah_local_db::{CreateTaskParams, SessionRecord, TaskId, UpdateTaskParams};
 use ah_mux_core::Multiplexer;
 use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig};
 use async_trait::async_trait;
@@ -132,6 +133,7 @@ where
         let event_senders = Arc::clone(&self.event_senders);
         let recorder_senders = Arc::clone(&self.recorder_senders);
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
+        let db_manager = self.db_manager.clone();
 
         // Start the accept loop
         let handle = tokio::spawn(async move {
@@ -140,6 +142,7 @@ where
                 event_senders,
                 recorder_senders,
                 accept_loop_running,
+                db_manager,
             )
             .await;
         });
@@ -159,35 +162,46 @@ where
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         accept_loop_running: Arc<Mutex<bool>>,
+        db_manager: DatabaseManager,
     ) {
+        // Take ownership of the listener to avoid holding mutex across await.
+        // This is safe because only this task needs to accept connections.
+        let listener = {
+            let mut guard = shared_listener.lock().await;
+            guard.take()
+        };
+
+        let Some(mut listener) = listener else {
+            tracing::error!("Shared listener is None at accept loop start");
+            return;
+        };
+
         // Accept connections and spawn handlers concurrently to support multiple
         // simultaneous connections (e.g., one for recording, one for control)
-
         while *accept_loop_running.lock().unwrap() {
-            let listener_opt = {
-                let mut guard = shared_listener.lock().await;
-                match guard.as_mut() {
-                    Some(listener) => Some(listener.accept().await),
-                    None => None,
-                }
-            };
+            // Use select with a timeout to allow periodic checking of accept_loop_running
+            let accept_result =
+                tokio::time::timeout(std::time::Duration::from_millis(500), listener.accept())
+                    .await;
 
-            match listener_opt {
-                Some(Ok(stream)) => {
+            match accept_result {
+                Ok(Ok(stream)) => {
                     tracing::debug!("Accepted recorder connection");
 
                     // Clone the event_senders for the connection handler
                     let event_senders = Arc::clone(&event_senders);
                     let recorder_senders = Arc::clone(&recorder_senders);
+                    let db_manager = db_manager.clone();
 
                     // Handle this connection concurrently by spawning a new task
                     tokio::spawn(Self::handle_recorder_connection(
                         stream,
                         event_senders,
                         recorder_senders,
+                        db_manager,
                     ));
                 }
-                Some(Err(e)) => {
+                Ok(Err(e)) => {
                     tracing::warn!("Failed to accept connection: {}", e);
                     // Continue the loop unless it's a permanent error
                     if e.kind() == std::io::ErrorKind::NotConnected {
@@ -196,9 +210,9 @@ where
                     // Add a small delay to prevent busy looping on errors
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                None => {
-                    tracing::error!("Shared listener is None");
-                    break;
+                Err(_timeout) => {
+                    // Timeout elapsed, loop back to check accept_loop_running
+                    continue;
                 }
             }
 
@@ -235,6 +249,7 @@ where
         mut stream: BoxedIpcStream,
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        db_manager: DatabaseManager,
     ) {
         // First, read the session ID (length-prefixed)
         let session_id = match Self::read_session_id(&mut stream).await {
@@ -352,6 +367,68 @@ where
                         session_id,
                         event_description
                     );
+
+                    // Check if this is a terminal status event and update the database
+                    if let ah_rest_api_contract::types::SessionEvent::Status(status_event) =
+                        &session_event
+                    {
+                        use ah_rest_api_contract::types::SessionStatus;
+
+                        // Map SessionStatus to database status string
+                        let status_str = match &status_event.status {
+                            SessionStatus::Queued => "queued",
+                            SessionStatus::Provisioning => "provisioning",
+                            SessionStatus::Running => "running",
+                            SessionStatus::Pausing => "pausing",
+                            SessionStatus::Paused => "paused",
+                            SessionStatus::Resuming => "resuming",
+                            SessionStatus::Stopping => "stopping",
+                            SessionStatus::Stopped => "stopped",
+                            SessionStatus::Completed => "completed",
+                            SessionStatus::Failed => "failed",
+                            SessionStatus::Cancelled => "cancelled",
+                        };
+
+                        // Determine if this is a terminal status
+                        let is_terminal = matches!(
+                            &status_event.status,
+                            SessionStatus::Completed
+                                | SessionStatus::Failed
+                                | SessionStatus::Cancelled
+                                | SessionStatus::Stopped
+                        );
+
+                        let ended_at = if is_terminal {
+                            Some(chrono::Utc::now().to_rfc3339())
+                        } else {
+                            None
+                        };
+
+                        // Update session status in database
+                        if let Err(e) = db_manager
+                            .update_session_status(&session_id, status_str, ended_at.as_deref())
+                            .await
+                        {
+                            tracing::warn!(
+                                "Failed to update session {} status to {}: {}",
+                                session_id,
+                                status_str,
+                                e
+                            );
+                        } else {
+                            tracing::debug!(
+                                "Updated session {} status to {} in database",
+                                session_id,
+                                status_str
+                            );
+                        }
+
+                        // If terminal, check if all sibling sessions are done and update parent task
+                        if is_terminal {
+                            Self::maybe_finalize_parent_task(&db_manager, &session_id).await;
+                        }
+                    }
+
                     if let Some(task_event) = convert_api_session_event(session_event) {
                         let _ = sender.send(task_event);
                     }
@@ -423,6 +500,108 @@ where
         stream.read_exact(&mut id_buf).await?;
 
         String::from_utf8(id_buf).map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+    }
+
+    /// Check if all sibling sessions of a task are terminal and update the parent task status.
+    ///
+    /// This implements the "worst status wins" heuristic:
+    /// Failed > Cancelled > Stopped > Completed
+    async fn maybe_finalize_parent_task(db_manager: &DatabaseManager, session_id: &str) {
+        // First, we need to get the session to find its task_id
+        // Since we don't have a direct get_session method, we'll look up by listing sessions
+        // with the task_id we derive from the session_id pattern
+
+        // Session IDs follow patterns like:
+        // - "task-uuid" (single session)
+        // - "task-uuid-0", "task-uuid-1" (multiple sessions)
+        // The parent task_id is the base (before any "-<digit>" suffix added by launch_task)
+
+        // Try to extract the parent task_id by removing numeric suffixes
+        let parent_task_id = if let Some(last_dash_idx) = session_id.rfind('-') {
+            let suffix = &session_id[last_dash_idx + 1..];
+            if suffix.chars().all(|c| c.is_ascii_digit()) {
+                // This looks like a session suffix (e.g., "-0", "-1")
+                // The parent task_id is the part before this suffix
+                session_id[..last_dash_idx].to_string()
+            } else {
+                // No numeric suffix, session_id is the task_id
+                session_id.to_string()
+            }
+        } else {
+            session_id.to_string()
+        };
+
+        // Get all sessions for this task
+        let sessions = match db_manager.get_task_sessions(&TaskId(parent_task_id.clone())).await {
+            Ok(sessions) => sessions,
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to get sessions for task {} to check finalization: {}",
+                    parent_task_id,
+                    e
+                );
+                return;
+            }
+        };
+
+        // If no sessions found, the task might not be in the database yet
+        if sessions.is_empty() {
+            tracing::debug!(
+                "No sessions found for task {} in database, skipping finalization check",
+                parent_task_id
+            );
+            return;
+        }
+
+        // Check if all sessions are in terminal states
+        let terminal_statuses = ["completed", "failed", "cancelled", "stopped"];
+        let all_terminal = sessions.iter().all(|s| terminal_statuses.contains(&s.status.as_str()));
+
+        if !all_terminal {
+            tracing::debug!(
+                "Task {} has non-terminal sessions, skipping finalization",
+                parent_task_id
+            );
+            return;
+        }
+
+        // All sessions are terminal - determine the final task status using "worst wins" heuristic
+        let final_status = if sessions.iter().any(|s| s.status == "failed") {
+            "failed"
+        } else if sessions.iter().any(|s| s.status == "cancelled") {
+            "cancelled"
+        } else if sessions.iter().any(|s| s.status == "stopped") {
+            "stopped"
+        } else {
+            "completed"
+        };
+
+        // Update the parent task status
+        let update_params = UpdateTaskParams {
+            status: Some(final_status.to_string()),
+            workspace_path: None,
+            repository_id: None,
+            branch: None,
+            models: None,
+        };
+
+        if let Err(e) =
+            db_manager.update_task(&TaskId(parent_task_id.clone()), &update_params).await
+        {
+            tracing::warn!(
+                "Failed to update task {} final status to {}: {}",
+                parent_task_id,
+                final_status,
+                e
+            );
+        } else {
+            tracing::info!(
+                "Task {} finalized with status '{}' (all {} sessions terminal)",
+                parent_task_id,
+                final_status,
+                sessions.len()
+            );
+        }
     }
 }
 
@@ -630,6 +809,68 @@ where
                 ("in_place".to_string(), "none".to_string())
             };
 
+        // Persist the task to the database for recovery across TUI restarts.
+        // Look up the repository_id from repository_catalog using the repository path.
+        // DB errors are warnings, not launch-blocking - in-memory state is the runtime authority.
+        let repository_id = {
+            let repo_path = params.repository();
+            if repo_path.is_empty() {
+                None
+            } else {
+                match self.db_manager.get_repository_catalog_by_path(repo_path).await {
+                    Ok(Some(repo)) => Some(repo.id),
+                    Ok(None) => {
+                        tracing::debug!(
+                            "Repository not found in catalog for path: {}, task will have no repository_id",
+                            repo_path
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!("Failed to lookup repository in catalog: {}", e);
+                        None
+                    }
+                }
+            }
+        };
+
+        // Serialize models to JSON for persistence
+        let models_json = match serde_json::to_string(params.models()) {
+            Ok(json) => Some(json),
+            Err(e) => {
+                tracing::warn!("Failed to serialize models to JSON: {}", e);
+                None
+            }
+        };
+
+        // Create the task record in the database
+        let create_task_params = CreateTaskParams {
+            id: Some(TaskId(base_task_id.clone())),
+            prompt: params.description().to_string(),
+            workspace_path: Some(working_dir.to_string_lossy().to_string()),
+            repository_id,
+            branch: {
+                let branch = params.branch();
+                if branch.is_empty() {
+                    None
+                } else {
+                    Some(branch.to_string())
+                }
+            },
+            models: models_json,
+        };
+
+        if let Err(e) = self.db_manager.create_task(&create_task_params).await {
+            // Log warning but don't fail the launch - in-memory state is the runtime authority
+            tracing::warn!(
+                "Failed to persist task {} to database: {}. Task will still launch but won't survive TUI restart.",
+                base_task_id,
+                e
+            );
+        } else {
+            tracing::debug!("Persisted task {} to database", base_task_id);
+        }
+
         // Extract working copy mode and snapshot from starting point
         let (_working_copy_mode, snapshot_id) = match params.starting_point() {
             crate::task_manager::StartingPoint::RepositoryBranch { .. } => {
@@ -787,6 +1028,41 @@ where
                             }
                         }
 
+                        // Persist the session to the database for recovery across TUI restarts.
+                        // Link the session to the parent task via task_id.
+                        let session_record = SessionRecord {
+                            id: session_id.clone(),
+                            task_id: Some(base_task_id.clone()),
+                            repo_id: None,
+                            workspace_id: None,
+                            agent_id: None,
+                            runtime_id: None,
+                            multiplexer_kind: Some(self.multiplexer.inner().id().to_string()),
+                            mux_session: None,
+                            mux_window: None,
+                            pane_left: None,
+                            pane_right: None,
+                            pid_agent: None,
+                            status: "running".to_string(),
+                            log_path: None,
+                            workspace_path: Some(working_dir.to_string_lossy().to_string()),
+                            started_at: chrono::Utc::now().to_rfc3339(),
+                            ended_at: None,
+                            agent_config: serde_json::to_string(model).ok(),
+                            runtime_config: None,
+                        };
+
+                        if let Err(e) = self.db_manager.create_session(&session_record).await {
+                            // Log warning but don't fail the launch
+                            tracing::warn!(
+                                "Failed to persist session {} to database: {}",
+                                session_id,
+                                e
+                            );
+                        } else {
+                            tracing::debug!("Persisted session {} to database", session_id);
+                        }
+
                         launched_task_ids.push(session_id);
                         launched_working_dirs.push(working_dir_for_task.clone());
                     }
@@ -812,6 +1088,24 @@ where
                 error: format!("All task launches failed: {}", errors.join("; ")),
             }
         } else {
+            // Update the task status to "running" now that at least one session has launched
+            let update_params = UpdateTaskParams {
+                status: Some("running".to_string()),
+                workspace_path: None,
+                repository_id: None,
+                branch: None,
+                models: None,
+            };
+            if let Err(e) =
+                self.db_manager.update_task(&TaskId(base_task_id.clone()), &update_params).await
+            {
+                tracing::warn!(
+                    "Failed to update task {} status to running: {}",
+                    base_task_id,
+                    e
+                );
+            }
+
             if !errors.is_empty() {
                 tracing::warn!("Some tasks failed to launch: {}", errors.join("; "));
             }
@@ -845,9 +1139,9 @@ where
 
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
         // Get draft tasks from the database
-        match self.db_manager.list_drafts().await {
+        let draft_tasks = match self.db_manager.list_drafts().await {
             Ok(draft_records) => {
-                let draft_tasks: Vec<TaskInfo> = draft_records
+                draft_records
                     .into_iter()
                     .map(|draft| {
                         // Parse models JSON
@@ -867,16 +1161,80 @@ where
                             repository_id: draft.repository_id,
                         }
                     })
-                    .collect();
-
-                // For completed tasks, return empty for now (could be extended to get from database)
-                (draft_tasks, Vec::<TaskExecution>::new())
+                    .collect()
             }
             Err(e) => {
                 tracing::warn!("Failed to list drafts: {}", e);
-                (Vec::new(), Vec::new())
+                Vec::new()
             }
-        }
+        };
+
+        // Get previously launched tasks from the database for recovery across TUI restarts.
+        // This converts TaskRecord (database model) to TaskExecution (domain model).
+        let running_tasks =
+            match self.db_manager.list_tasks(&ah_local_db::TaskFilter::default()).await {
+                Ok(task_records) => {
+                    task_records
+                    .into_iter()
+                    .map(|task| {
+                        // Parse models JSON if present
+                        let agents: Vec<AgentChoice> = task
+                            .models
+                            .as_ref()
+                            .and_then(|m| serde_json::from_str(m).ok())
+                            .unwrap_or_default();
+
+                        // Map status string to TaskState enum
+                        let state = match task.status.as_str() {
+                            "draft" => TaskState::Draft,
+                            "queued" => TaskState::Queued,
+                            "provisioning" => TaskState::Provisioning,
+                            "running" => TaskState::Running,
+                            "pausing" => TaskState::Pausing,
+                            "paused" => TaskState::Paused,
+                            "resuming" => TaskState::Resuming,
+                            "stopping" => TaskState::Stopping,
+                            "stopped" => TaskState::Stopped,
+                            "completed" => TaskState::Completed,
+                            "failed" => TaskState::Failed,
+                            "cancelled" => TaskState::Cancelled,
+                            "merged" => TaskState::Merged,
+                            "pending" => TaskState::Queued, // Map pending to queued for display
+                            _ => {
+                                tracing::warn!(
+                                    "Unknown task status '{}' for task {}, defaulting to Queued",
+                                    task.status,
+                                    task.id
+                                );
+                                TaskState::Queued
+                            }
+                        };
+
+                        // Look up repository path from repository_id if available
+                        // For now, use empty string if repository_id is set but path lookup not implemented
+                        let repository = String::new(); // TODO: Look up repository path from repository_catalog
+
+                        TaskExecution {
+                            id: task.id.0,
+                            repository,
+                            branch: task.branch.unwrap_or_default(),
+                            agents,
+                            state,
+                            timestamp: task.created_at,
+                            activity: vec![task.prompt], // Use prompt as first activity entry
+                            delivery_status: Vec::new(),
+                            working_dir: task.workspace_path.map(std::path::PathBuf::from),
+                        }
+                    })
+                    .collect()
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to list tasks from database: {}", e);
+                    Vec::new()
+                }
+            };
+
+        (draft_tasks, running_tasks)
     }
 
     async fn save_draft_task(

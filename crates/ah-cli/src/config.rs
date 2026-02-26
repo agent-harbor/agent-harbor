@@ -1229,6 +1229,7 @@ editor = "vim"
             check_agent_credentials: crate::health::AgentCredentialCheck::Check,
             path: None,
             skip_fs: false,
+            skip_db: false,
         };
 
         let cli = Cli {

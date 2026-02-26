@@ -5,6 +5,7 @@
 //! Health check commands
 
 pub(crate) mod agents;
+mod database;
 mod formatters;
 mod fs_snapshot;
 mod self_test;
@@ -75,6 +76,10 @@ pub struct HealthArgs {
     /// Skip filesystem snapshot provider detection
     #[arg(long, help = "Skip filesystem snapshot provider detection")]
     pub(crate) skip_fs: bool,
+
+    /// Skip database health check
+    #[arg(long, help = "Skip database health check")]
+    pub(crate) skip_db: bool,
 }
 
 impl HealthArgs {
@@ -115,6 +120,13 @@ impl HealthArgs {
             ))
         };
 
+        // Collect database health status unless skipped
+        let database_status = if self.skip_db {
+            None
+        } else {
+            Some(database::collect_database_health().await)
+        };
+
         // Determine credential display and exit behavior based on check level
         let (show_credentials, exit_on_auth_failures) = match self.check_agent_credentials {
             AgentCredentialCheck::Skip => (false, false),
@@ -138,6 +150,7 @@ impl HealthArgs {
                 &multiplexers,
                 &agent_statuses,
                 fs_snapshot_status.as_ref(),
+                database_status.as_ref(),
                 show_credentials,
             );
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -151,6 +164,7 @@ impl HealthArgs {
                     &multiplexers,
                     &agent_statuses,
                     fs_snapshot_status.as_ref(),
+                    database_status.as_ref(),
                     show_credentials
                 )
             );

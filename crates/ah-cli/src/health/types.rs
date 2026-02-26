@@ -323,3 +323,148 @@ impl HealthStatusLevel {
         }
     }
 }
+
+/// Database connection pool statistics
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabasePoolStats {
+    /// Total number of connections in the pool
+    pub pool_size: u32,
+    /// Number of idle (available) connections
+    pub idle_connections: u32,
+}
+
+/// Database health status information
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatabaseHealthStatus {
+    /// Whether the database is healthy and accessible
+    pub healthy: bool,
+    /// Database backend type (e.g., "SQLite", "PostgreSQL")
+    pub backend: String,
+    /// Database location (path for SQLite, sanitized connection string for PostgreSQL)
+    pub location: String,
+    /// Whether the database file exists (SQLite) or connection is valid (PostgreSQL)
+    pub exists: bool,
+    /// Whether the database schema is valid and accessible
+    pub valid: bool,
+    /// Current schema version (number of applied migrations)
+    pub schema_version: Option<u32>,
+    /// Expected schema version from SCHEMA_VERSION constant
+    pub expected_schema_version: u32,
+    /// Whether there are pending migrations to be applied
+    pub has_pending_migrations: bool,
+    /// Number of pending migrations (if any)
+    pub pending_migrations_count: Option<usize>,
+    /// Query execution latency in milliseconds
+    pub latency_ms: Option<u64>,
+    /// Connection pool statistics
+    pub pool_stats: Option<DatabasePoolStats>,
+    /// Error message if the health check failed
+    pub error: Option<String>,
+    /// Additional notes or warnings
+    pub notes: Vec<String>,
+}
+
+impl DatabaseHealthStatus {
+    /// Create a new healthy database status
+    pub fn new(backend: String, location: String, expected_schema_version: u32) -> Self {
+        Self {
+            healthy: true,
+            backend,
+            location,
+            exists: true,
+            valid: true,
+            schema_version: None,
+            expected_schema_version,
+            has_pending_migrations: false,
+            pending_migrations_count: None,
+            latency_ms: None,
+            pool_stats: None,
+            error: None,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Create an error status for when the database file doesn't exist
+    pub fn not_found(backend: String, location: String, expected_schema_version: u32) -> Self {
+        Self {
+            healthy: false,
+            backend,
+            location,
+            exists: false,
+            valid: false,
+            schema_version: None,
+            expected_schema_version,
+            has_pending_migrations: false,
+            pending_migrations_count: None,
+            latency_ms: None,
+            pool_stats: None,
+            error: None,
+            notes: vec![
+                "This appears to be a new installation. The database will be created on first use."
+                    .to_string(),
+            ],
+        }
+    }
+
+    /// Create an error status
+    pub fn with_error(backend: String, location: String, error: String) -> Self {
+        Self {
+            healthy: false,
+            backend,
+            location,
+            exists: false,
+            valid: false,
+            schema_version: None,
+            expected_schema_version: 0,
+            has_pending_migrations: false,
+            pending_migrations_count: None,
+            latency_ms: None,
+            pool_stats: None,
+            error: Some(error),
+            notes: Vec::new(),
+        }
+    }
+
+    /// Set the schema version
+    pub fn with_schema_version(mut self, version: u32) -> Self {
+        self.schema_version = Some(version);
+        // Check for pending migrations
+        if version < self.expected_schema_version {
+            self.has_pending_migrations = true;
+            self.pending_migrations_count = Some((self.expected_schema_version - version) as usize);
+        }
+        self
+    }
+
+    /// Set the query latency
+    pub fn with_latency(mut self, latency_ms: u64) -> Self {
+        self.latency_ms = Some(latency_ms);
+        self
+    }
+
+    /// Set the pool statistics
+    pub fn with_pool_stats(mut self, pool_size: u32, idle_connections: u32) -> Self {
+        self.pool_stats = Some(DatabasePoolStats {
+            pool_size,
+            idle_connections,
+        });
+        self
+    }
+
+    /// Add a note
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
+    }
+
+    /// Get health status level
+    pub fn status_level(&self) -> HealthStatusLevel {
+        if !self.healthy || self.error.is_some() {
+            HealthStatusLevel::Error
+        } else if self.has_pending_migrations || !self.notes.is_empty() {
+            HealthStatusLevel::Warning
+        } else {
+            HealthStatusLevel::Ok
+        }
+    }
+}

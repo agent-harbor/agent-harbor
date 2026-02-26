@@ -134,6 +134,9 @@ mod integration_tests {
             id: Some(TaskId("test-task-1".to_string())),
             prompt: "Test task prompt".to_string(),
             workspace_path: Some("/tmp/test".to_string()),
+            repository_id: None,
+            branch: None,
+            models: None,
         };
         let created_task = task_store.create(&create_params).await.unwrap();
         assert_eq!(created_task.id.0, "test-task-1");
@@ -153,6 +156,9 @@ mod integration_tests {
         let update_params = UpdateTaskParams {
             status: Some("running".to_string()),
             workspace_path: None,
+            repository_id: None,
+            branch: None,
+            models: None,
         };
         let updated_task = task_store
             .update(&TaskId("test-task-1".to_string()), &update_params)
@@ -215,6 +221,9 @@ mod integration_tests {
             id: Some(TaskId("test-task-1".to_string())),
             prompt: "Test task".to_string(),
             workspace_path: None,
+            repository_id: None,
+            branch: None,
+            models: None,
         };
         task_store.create(&task_params).await.unwrap();
 

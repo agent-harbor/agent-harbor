@@ -386,6 +386,7 @@ The production server core infrastructure has been implemented in `crates/ah-res
 The production server task lifecycle has been fully implemented with comprehensive database integration, snapshot caching, and agent orchestration:
 
 - **Database Session Store**: Complete SQLite persistence using `DatabaseSessionStore` with foreign key constraints and proper migration support
+- **First-Class TaskStore Integration** (February 16, 2026): REST server now creates `TaskRecord` entries via `TaskStore` before creating sessions, properly linking sessions to their parent task via `task_id`. This enables task-level status tracking and recovery across server restarts.
 - **Task Executor Service**: Background service managing task state transitions, process lifecycle, and resource limits
 - **Snapshot Caching**: Global LRU cache for repository snapshots with disk capacity limits and eviction policies
 - **Workspace Provisioning**: Intelligent provisioning logic using cached snapshots or fresh checkout with global mutex locking
@@ -393,8 +394,8 @@ The production server task lifecycle has been fully implemented with comprehensi
 - **State Machine**: Tasks progress through queued → provisioning → running → completed/failed states with proper error handling
 - **Resource Limits**: Configurable max concurrent tasks with enforcement and queue management
 - **Task Cancellation**: DELETE endpoint for graceful task termination and cleanup
-- **Database Migrations**: Versioned schema migrations including drafts table, task metadata, and repository tracking
-- **Local Task Manager**: Complete implementation with database-backed draft storage and repository/branch enumeration
+- **Database Migrations**: Versioned schema migrations including drafts table, task metadata, repository tracking, and task launch context (repository_id, branch, models)
+- **Local Task Manager**: Complete implementation with database-backed draft storage, repository/branch enumeration, and task/session persistence with status tracking
 - **Configuration System**: Layered configuration support with `--config` parameter forwarding to agent processes
 - **Dependency injection hooks**: `state.rs` now stores trait objects supplied by `dependencies.rs`, enabling alternative backends such as `mock_dependencies.rs` which reuses `ah-rest-mock-client` behind the HTTP surface.
 - **Rust mock server binary**: `src/bin/mock_server.rs` exposes the injected mock backend for local workflows; `just manual-test-tui-remote-rust-mock` boots this binary while `just manual-test-tui-remote-typescript-mock` continues to exercise the Express-based server.

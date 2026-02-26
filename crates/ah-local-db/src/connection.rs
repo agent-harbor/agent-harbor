@@ -821,6 +821,49 @@ impl Database {
             backend: self.backend,
         }
     }
+
+    /// Get the number of applied database migrations.
+    ///
+    /// This queries the `_sqlx_migrations` table to count how many migrations
+    /// have been applied. The count corresponds to the current schema version.
+    ///
+    /// # Returns
+    ///
+    /// Returns the number of applied migrations, or an error if the query fails.
+    /// If the migrations table doesn't exist, returns 0.
+    pub async fn migration_count(&self) -> crate::Result<u32> {
+        // First check if the migrations table exists
+        let table_exists: bool = match self.backend {
+            DatabaseBackend::Sqlite => {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations')"
+                )
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(false)
+            }
+            DatabaseBackend::Postgres => {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM information_schema.tables WHERE table_name = '_sqlx_migrations')"
+                )
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(false)
+            }
+        };
+
+        if !table_exists {
+            return Ok(0);
+        }
+
+        // Count the number of applied migrations
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(crate::Error::Database)?;
+
+        Ok(count as u32)
+    }
 }
 
 /// Result of a database health check.

@@ -5,7 +5,8 @@
 
 use super::HealthFormatter;
 use crate::health::types::{
-    AgentHealthStatus, FsSnapshotHealthStatus, ShellInfo, TerminalEnvironmentInfo,
+    AgentHealthStatus, DatabaseHealthStatus, FsSnapshotHealthStatus, ShellInfo,
+    TerminalEnvironmentInfo,
 };
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ pub struct JsonFormatter;
 
 impl JsonFormatter {
     /// Format full health report as JSON
+    #[allow(clippy::too_many_arguments)]
     pub fn format_full_report(
         &self,
         shell: Option<&ShellInfo>,
@@ -22,6 +24,7 @@ impl JsonFormatter {
         multiplexers: &HashMap<String, String>,
         agents: &[AgentHealthStatus],
         fs_snapshot: Option<&FsSnapshotHealthStatus>,
+        database: Option<&DatabaseHealthStatus>,
         with_credentials: bool,
     ) -> JsonValue {
         let mut report = serde_json::Map::new();
@@ -38,6 +41,11 @@ impl JsonFormatter {
                 "fs_snapshot".to_string(),
                 self.format_fs_snapshot_json(fs_status),
             );
+        }
+
+        // Add database status if available
+        if let Some(db_status) = database {
+            report.insert("database".to_string(), self.format_database_json(db_status));
         }
 
         // Also include terminal environment info (not specified in spec but useful)
@@ -220,6 +228,59 @@ impl JsonFormatter {
 
         fs_json
     }
+
+    /// Format database status as JSON
+    fn format_database_json(&self, status: &DatabaseHealthStatus) -> JsonValue {
+        let mut db_json = serde_json::json!({
+            "healthy": status.healthy,
+            "backend": status.backend,
+            "location": status.location,
+            "exists": status.exists,
+            "valid": status.valid,
+            "expected_schema_version": status.expected_schema_version,
+            "has_pending_migrations": status.has_pending_migrations,
+        });
+
+        // Add schema version if available
+        if let Some(version) = status.schema_version {
+            db_json["schema_version"] = JsonValue::Number(version.into());
+        }
+
+        // Add pending migrations count if there are pending migrations
+        if let Some(count) = status.pending_migrations_count {
+            db_json["pending_migrations_count"] = JsonValue::Number(count.into());
+        }
+
+        // Add latency if available
+        if let Some(latency) = status.latency_ms {
+            db_json["latency_ms"] = JsonValue::Number(latency.into());
+        }
+
+        // Add pool stats if available
+        if let Some(pool) = &status.pool_stats {
+            db_json["pool_stats"] = serde_json::json!({
+                "pool_size": pool.pool_size,
+                "idle_connections": pool.idle_connections,
+            });
+        }
+
+        // Add error if present
+        if let Some(error) = &status.error {
+            db_json["error"] = JsonValue::String(error.clone());
+        }
+
+        // Add notes if any
+        if !status.notes.is_empty() {
+            db_json["notes"] = JsonValue::Array(
+                status.notes.iter().map(|note| JsonValue::String(note.clone())).collect(),
+            );
+        }
+
+        // Add status level for programmatic use
+        db_json["status_level"] = JsonValue::String(status.status_level().as_str().to_string());
+
+        db_json
+    }
 }
 
 impl HealthFormatter for JsonFormatter {
@@ -258,6 +319,11 @@ impl HealthFormatter for JsonFormatter {
 
     fn format_fs_snapshot_status(&self, status: &FsSnapshotHealthStatus) -> String {
         serde_json::to_string_pretty(&self.format_fs_snapshot_json(status))
+            .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn format_database_status(&self, status: &DatabaseHealthStatus) -> String {
+        serde_json::to_string_pretty(&self.format_database_json(status))
             .unwrap_or_else(|_| "{}".to_string())
     }
 }
