@@ -1887,6 +1887,11 @@ impl ViewModel {
                     || is_non_interactive_arena,
             };
 
+            tracing::debug!(
+                "TUI launch_task: fs_snapshots value being passed = {:?}",
+                options.fs_snapshots
+            );
+
             builder = builder
                 .sandbox_profile(options.sandbox_profile.clone())
                 .fs_snapshots(options.fs_snapshots.clone())
