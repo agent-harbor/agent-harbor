@@ -618,6 +618,7 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
 /// This mode uses Btrfs subvolumes and snapshots for workspace isolation.
 ///
 /// # Requirements
+/// - Linux operating system (Btrfs is Linux-only)
 /// - Btrfs filesystem configured via `just create-test-filesystems`
 /// - ah-fs-snapshots-daemon running for unprivileged operations
 ///
@@ -633,17 +634,29 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
     // Skip in CI - requires Btrfs test filesystem and daemon which are not set up in CI
     skip_in_ci_result!("Btrfs test filesystem and daemon not available in CI");
 
-    // Use shared test filesystem infrastructure - fail fast if not available
-    let btrfs_base = ah_cli::test_config::get_btrfs_test_mount_point()
-        .expect("Btrfs test filesystem not available. Run 'just create-test-filesystems' to set up test infrastructure");
+    // Skip on non-Linux platforms - Btrfs is a Linux-only filesystem
+    if cfg!(not(target_os = "linux")) {
+        skip!("Btrfs is only available on Linux");
+    }
+
+    // Use shared test filesystem infrastructure - skip if not available
+    let btrfs_base = match ah_cli::test_config::get_btrfs_test_mount_point() {
+        Ok(path) => path,
+        Err(e) => {
+            skip!(&format!(
+                "Btrfs test filesystem not available: {}. Run 'just create-test-filesystems'",
+                e
+            ));
+        }
+    };
 
     info!("Using Btrfs path: {:?}", btrfs_base);
 
     // Connect to daemon for privileged operations
     let daemon_client = DaemonClient::new();
     if !daemon_client.socket_exists() {
-        panic!(
-            "ah-fs-snapshots-daemon not running. Run 'just start-ah-fs-snapshots-daemon' to start it"
+        skip!(
+            "ah-fs-snapshots-daemon not running - run 'just start-ah-fs-snapshots-daemon' to start it"
         );
     }
 
