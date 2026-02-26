@@ -477,6 +477,14 @@ prompt_install_method() {
   printf "\n"
 
   # ------------------------------------------------------------------
+  # Check if this is a per-commit (PR) build
+  # ------------------------------------------------------------------
+  local is_pr_build="no"
+  if [[ -n "${BUILD_COMMIT_SHA:-}" ]]; then
+    is_pr_build="yes"
+  fi
+
+  # ------------------------------------------------------------------
   # Show option details
   # ------------------------------------------------------------------
 
@@ -501,7 +509,9 @@ prompt_install_method() {
   printf "\n"
 
   printf "%b2) Native Installation%b" "${BOLD}" "${NC}"
-  if [[ "$native_available" == "yes" ]]; then
+  if [[ "$is_pr_build" == "yes" ]]; then
+    printf "  %b⚠ native packages are not available from arbitrary commits%b" "${RED}" "${NC}"
+  elif [[ "$native_available" == "yes" ]]; then
     printf "  %b(via %s)%b" "${GREEN}" "$pkg_manager" "${NC}"
   else
     printf "  %b⚠ not available for %s%b" "${RED}" "$distro" "${NC}"
@@ -522,7 +532,10 @@ prompt_install_method() {
   # ------------------------------------------------------------------
   local default_choice="1"
 
-  if [[ "$nix_installed" == "yes" ]]; then
+  if [[ "$is_pr_build" == "yes" ]]; then
+    # Per-commit builds only have Nix packages available
+    default_choice="1"
+  elif [[ "$nix_installed" == "yes" ]]; then
     # Nix is already there — it's the obvious fast path
     default_choice="1"
   elif [[ "$native_available" == "no" ]]; then
@@ -555,7 +568,12 @@ prompt_install_method() {
     info "Selected: Nix installation"
     ;;
   2 | native | Native | NATIVE)
-    if [[ "$native_available" != "yes" ]]; then
+    if [[ "$is_pr_build" == "yes" ]]; then
+      warn "Native installation is not available for per-commit builds"
+      info "Native packages are only published for tagged releases"
+      info "Falling back to Nix installation"
+      INSTALL_MODE="nix"
+    elif [[ "$native_available" != "yes" ]]; then
       warn "Native installation is not available for $distro"
       info "Falling back to Nix installation"
       INSTALL_MODE="nix"
