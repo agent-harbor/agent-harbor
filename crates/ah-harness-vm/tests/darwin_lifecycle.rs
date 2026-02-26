@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#![cfg(target_os = "macos")]
+
 //! Integration test for Darwin (macOS) VM lifecycle management.
 //!
 //! This test verifies that we can:
