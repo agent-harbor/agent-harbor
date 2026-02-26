@@ -706,8 +706,19 @@ impl FsSnapshotProvider for GitProvider {
                 let session_id = ah_fs_snapshots_traits::generate_unique_id();
                 let worktree_path = self.worktree_path(&session_id, "main");
 
-                // Create worktree
-                let status = Command::new("git")
+                // Ensure parent directory exists
+                if let Some(parent) = worktree_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        ah_fs_snapshots_traits::Error::provider(format!(
+                            "Failed to create worktree parent directory {}: {}",
+                            parent.display(),
+                            e
+                        ))
+                    })?;
+                }
+
+                // Create worktree - capture stderr for debugging
+                let output = Command::new("git")
                     .args([
                         "worktree",
                         "add",
@@ -716,20 +727,31 @@ impl FsSnapshotProvider for GitProvider {
                         "HEAD",
                     ])
                     .current_dir(repo)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
                     .map_err(|e| {
                         ah_fs_snapshots_traits::Error::provider(format!(
-                            "Failed to create worktree: {}",
+                            "Failed to execute git worktree command: {}",
                             e
                         ))
                     })?;
 
-                if !status.success() {
-                    return Err(ah_fs_snapshots_traits::Error::provider(
-                        "Failed to create git worktree",
-                    ));
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    tracing::error!(
+                        stderr = %stderr,
+                        stdout = %stdout,
+                        worktree_path = %worktree_path.display(),
+                        repo = %repo.display(),
+                        "Git worktree creation failed"
+                    );
+                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                        "Failed to create git worktree at {}: {}",
+                        worktree_path.display(),
+                        stderr.trim()
+                    )));
                 }
 
                 // The cleanup token must match the directory naming scheme.
@@ -777,7 +799,18 @@ impl FsSnapshotProvider for GitProvider {
         let session_id = ah_fs_snapshots_traits::generate_unique_id();
         let worktree_path = self.worktree_path(&session_id, "readonly");
 
-        let status = Command::new("git")
+        // Ensure parent directory exists
+        if let Some(parent) = worktree_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Failed to create worktree parent directory {}: {}",
+                    parent.display(),
+                    e
+                ))
+            })?;
+        }
+
+        let output = Command::new("git")
             .args([
                 "worktree",
                 "add",
@@ -786,20 +819,29 @@ impl FsSnapshotProvider for GitProvider {
                 &snap.id,
             ])
             .current_dir(&shadow_repo)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
             .map_err(|e| {
                 ah_fs_snapshots_traits::Error::provider(format!(
-                    "Failed to create readonly worktree: {}",
+                    "Failed to execute git worktree command: {}",
                     e
                 ))
             })?;
 
-        if !status.success() {
-            return Err(ah_fs_snapshots_traits::Error::provider(
-                "Failed to create readonly worktree for snapshot",
-            ));
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            tracing::error!(
+                stderr = %stderr,
+                worktree_path = %worktree_path.display(),
+                shadow_repo = %shadow_repo.display(),
+                "Git readonly worktree creation failed"
+            );
+            return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                "Failed to create readonly worktree for snapshot at {}: {}",
+                worktree_path.display(),
+                stderr.trim()
+            )));
         }
 
         self.readonly_mounts.lock().unwrap().push(ReadonlyMount {
@@ -828,8 +870,19 @@ impl FsSnapshotProvider for GitProvider {
                 let branch_name = format!("ah-branch-{}", session_id);
                 let worktree_path = self.worktree_path(&session_id, &branch_name);
 
+                // Ensure parent directory exists
+                if let Some(parent) = worktree_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        ah_fs_snapshots_traits::Error::provider(format!(
+                            "Failed to create worktree parent directory {}: {}",
+                            parent.display(),
+                            e
+                        ))
+                    })?;
+                }
+
                 // Create worktree from snapshot commit
-                let status = Command::new("git")
+                let output = Command::new("git")
                     .args([
                         "worktree",
                         "add",
@@ -838,20 +891,29 @@ impl FsSnapshotProvider for GitProvider {
                         &snap.id,
                     ])
                     .current_dir(&shadow_repo)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .output()
                     .map_err(|e| {
                         ah_fs_snapshots_traits::Error::provider(format!(
-                            "Failed to create branch worktree: {}",
+                            "Failed to execute git worktree command: {}",
                             e
                         ))
                     })?;
 
-                if !status.success() {
-                    return Err(ah_fs_snapshots_traits::Error::provider(
-                        "Failed to create worktree for branch",
-                    ));
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    tracing::error!(
+                        stderr = %stderr,
+                        worktree_path = %worktree_path.display(),
+                        shadow_repo = %shadow_repo.display(),
+                        "Git branch worktree creation failed"
+                    );
+                    return Err(ah_fs_snapshots_traits::Error::provider(format!(
+                        "Failed to create worktree for branch at {}: {}",
+                        worktree_path.display(),
+                        stderr.trim()
+                    )));
                 }
 
                 Ok(PreparedWorkspace {
