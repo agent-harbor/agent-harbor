@@ -24,18 +24,17 @@ fn scenarios_dir() -> PathBuf {
 /// Test simple text scenario across available working copy modes.
 ///
 /// This test verifies that a basic text-only scenario produces consistent
-/// results across all available working copy modes (in_place, git_worktree,
-/// overlay, snapshot).
-///
-/// Uses MockAgent for fast, reliable testing. Real agent tests with all
-/// available agents are in dedicated test files (matrix_native_tui.rs).
-#[tokio::test(flavor = "multi_thread")]
+/// results across all available working copy modes.
+#[tokio::test]
 async fn test_simple_text_across_working_copy_modes() {
     if cfg!(windows) {
         ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
     }
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
+
+    // Skip if no advanced capabilities available
+    // (basic modes always available)
 
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
     if !scenario_path.exists() {
@@ -46,13 +45,6 @@ async fn test_simple_text_across_working_copy_modes() {
         return;
     }
 
-    // Use MockAgent for this test - the focus is on verifying working copy modes,
-    // not testing all agents. Real agent tests are in dedicated test files.
-    info!("Testing working copy modes with MockAgent");
-
-    // Use REST API execution mode to test full integration including
-    // workspace provisioning via TaskExecutor. This is important for
-    // overlay and snapshot modes which require proper workspace setup.
     let config = SandboxedMatrixConfig {
         agents: vec![AgentType::MockAgent],
         working_copy_modes: caps
@@ -61,13 +53,7 @@ async fn test_simple_text_across_working_copy_modes() {
             .map(String::from)
             .collect(),
         sandbox_profiles: vec![SandboxProfile::Disabled],
-        timeout: Duration::from_secs(60), // Longer timeout for real agents
-        // Use RestApi mode for regular matrix tests (tests full server integration)
-        // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
-        execution_modes: vec![
-            acp_client_runs_scenario::sandboxed_matrix_runner::ExecutionMode::RestApi,
-        ],
-        ..Default::default()
+        timeout: Duration::from_secs(30),
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -79,14 +65,12 @@ async fn test_simple_text_across_working_copy_modes() {
         }
     };
 
-    // Print detailed results for debugging
     info!("{}", results.detailed_report());
 
     // At least one mode should pass
     assert!(
         results.has_passes() || results.skipped_count() == results.cells.len(),
-        "At least one mode should pass or all should be skipped: {}",
-        results.detailed_report()
+        "At least one mode should pass or all should be skipped"
     );
 
     // No hard failures (skips are OK)
@@ -100,7 +84,7 @@ async fn test_simple_text_across_working_copy_modes() {
 /// Test simple scenario with different sandbox profiles.
 ///
 /// This test verifies that scenarios work with and without sandbox enabled.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_simple_with_sandbox_profiles() {
     if cfg!(windows) {
         ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
@@ -127,7 +111,6 @@ async fn test_simple_with_sandbox_profiles() {
         working_copy_modes: vec!["in_place".to_string()],
         sandbox_profiles: profiles,
         timeout: Duration::from_secs(30),
-        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {
@@ -151,7 +134,7 @@ async fn test_simple_with_sandbox_profiles() {
 ///
 /// This test verifies that different working copy modes produce similar
 /// event sequences for the same scenario.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn test_event_parity_across_modes() {
     if cfg!(windows) {
         ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
@@ -179,7 +162,6 @@ async fn test_event_parity_across_modes() {
         working_copy_modes: modes.into_iter().map(String::from).collect(),
         sandbox_profiles: vec![SandboxProfile::Disabled],
         timeout: Duration::from_secs(30),
-        ..Default::default()
     };
 
     let results = match run_sandboxed_matrix_test(&scenario_path, &config).await {

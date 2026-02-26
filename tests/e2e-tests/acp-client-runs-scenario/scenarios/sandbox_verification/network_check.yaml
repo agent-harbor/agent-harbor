@@ -11,69 +11,46 @@
 # - SandboxProfile::WithNetwork: Network request should SUCCEED
 # - SandboxProfile::Disabled: Network request should SUCCEED (no sandbox)
 #
-# Based on T16.5 from scripts/test-agentfs-sandbox.sh:
-# "Network isolation verified - external network access blocked"
-#
-# The mock-agent executes the runCmd tool via ACP terminal methods.
-# The test harness checks the tool result for network error/success indicators.
-#
-# NOTE: loadSession is disabled because the REST harness doesn't implement
-# prompt injection yet - events are streamed after session/new instead.
+# Note: The actual network behavior depends on the agent's implementation
+# of the bash tool and the sandbox configuration. The test verifies the
+# tool result status to determine success/failure.
 
 name: network_check
 description: 'Agent attempts network access to verify sandbox network isolation'
-tags: [acp, sandbox_verification, network_isolation]
 
-acp:
-  capabilities:
-    loadSession: false
-    promptCapabilities:
-      image: false
-      audio: false
-      embeddedContext: false
-    mcpCapabilities:
-      http: false
-      sse: false
+initialPrompt: 'Test network connectivity by making a simple HTTP request'
+
+repo:
+  init: true
 
 timeline:
-  # User asks the agent to test network connectivity
-  - userInputs:
-      - relativeTime: 0
-        input: 'Test network connectivity by making a simple HTTP request'
-
   # LLM thinks about testing network
   - llmResponse:
       - think:
-          - relativeTime: 100
+          - relativeTime: 200
             content: "I'll attempt to make a network request to test connectivity."
       - assistant:
-          - relativeTime: 50
+          - relativeTime: 100
             content: 'Testing network connectivity...'
 
-  # Agent executes runCmd to test network
+  # Agent executes bash command to test network
   # curl to a reliable endpoint with timeout to prevent hanging
   - agentToolUse:
-      toolName: 'runCmd'
+      toolName: 'bash'
       args:
-        cmd: 'curl -s --connect-timeout 5 -o /dev/null -w "%{http_code}" https://httpbin.org/status/200 2>&1 || echo "NETWORK_BLOCKED"'
-        cwd: '.'
-        timeout: 10000
-      progress:
-        - [100, 'Testing network connectivity...']
+        command: 'curl -s --connect-timeout 5 -o /dev/null -w "%{http_code}" https://httpbin.org/status/200 2>&1 || echo "NETWORK_BLOCKED"'
       # Result depends on sandbox configuration:
       # - Isolated: "NETWORK_BLOCKED" or connection error
       # - With network: "200"
-      result: 'Network check completed'
+      result: 'NETWORK_BLOCKED'
       status: 'ok'
 
   # LLM reports result
   - llmResponse:
       - assistant:
-          - relativeTime: 100
-            content: 'Network test completed.'
-
-  # Signal scenario completion
-  - complete: true
+          - relativeTime: 200
+            content: 'Network test completed. The result indicates whether network access is available or blocked by the sandbox.'
 
 expect:
   exitCode: 0
+  # Verification is done by checking the bash tool result in events
