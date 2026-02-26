@@ -130,13 +130,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM
 
-RUST_TEST_EXCLUDES_WINDOWS := \
-  "--exclude ah-cli " + \
-  "--exclude agentfs --exclude agentfs-backstore-macos --exclude agentfs-concurrency-stress-tests " + \
-  "--exclude agentfs-client --exclude agentfs-core --exclude agentfs-daemon --exclude agentfs-e2e-tests --exclude agentfs-ffi " + \
-  "--exclude agentfs-fskit-bridge --exclude agentfs-fskit-host --exclude agentfs-fuse-host " + \
-  "--exclude agentfs-fuse-stress --exclude agentfs-interpose-shim --exclude agentfs-winfsp-host " + \
-  "--exclude ah-fs-snapshots-daemon --exclude fs-snapshots-test-harness --exclude tests-agentfs-daemon-backstore-integration"
+RUST_TEST_EXCLUDES_WINDOWS := ""
 
 # macOS FUSE package exclusions
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
@@ -149,7 +143,7 @@ RUST_TEST_EXCLUDES_MACOS := \
 
 CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
 RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { "" } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { "" }
-RUST_TEST_SELECTOR_WINDOWS := "-p ah-command-trace-e2e-tests -p ah-command-trace-server -p ah-command-trace-client -p ah-command-trace-proto -p stackable-hooks -p ah-fs-snapshots"
+RUST_TEST_SELECTOR_WINDOWS := "--workspace"
 RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 
 # IMPORTANT: Never use long scripts in Justfile recipes!
