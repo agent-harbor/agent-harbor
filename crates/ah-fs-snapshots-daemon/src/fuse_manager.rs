@@ -42,6 +42,95 @@ const DEFAULT_MOUNT_TIMEOUT_MS: u32 = 15_000;
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
+/// RAII wrapper for a Linux tmpfs mount.
+///
+/// When `RamDisk` backstore is requested on Linux, the daemon provisions a tmpfs
+/// mount (which requires root privileges) and then hands the resulting directory
+/// to `agentfs-fuse-host` as a `HostFs` backstore. This mirrors the macOS pattern
+/// where `ApfsRamDisk` (in `agentfs-backstore-macos`) provisions an APFS ramdisk.
+///
+/// On drop, the tmpfs is unmounted and the mount directory is removed.
+#[cfg(target_os = "linux")]
+struct TmpfsMount {
+    path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl TmpfsMount {
+    /// Create and mount a tmpfs at `path` with the given size limit.
+    ///
+    /// The size is specified in MiB and translates to the `size=` mount option
+    /// (see `mount(8)` — tmpfs section). Requires `CAP_SYS_ADMIN` / root.
+    fn create(path: &Path, size_mb: u32) -> Result<Self, FuseError> {
+        fs::create_dir_all(path)?;
+
+        let size_opt = format!("size={}m", size_mb);
+        let output = std::process::Command::new("mount")
+            .args(["-t", "tmpfs", "-o", &size_opt, "tmpfs"])
+            .arg(path)
+            .output()
+            .map_err(|e| FuseError::runtime(format!("failed to run mount for tmpfs: {e}")))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(FuseError::runtime(format!(
+                "mount -t tmpfs failed at {}: {stderr}",
+                path.display()
+            )));
+        }
+
+        info!(
+            path = %path.display(),
+            size_mb,
+            "provisioned tmpfs backstore"
+        );
+
+        Ok(Self {
+            path: path.to_path_buf(),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TmpfsMount {
+    fn drop(&mut self) {
+        // Best-effort unmount. If it fails, log a warning but don't panic —
+        // the tmpfs will be reclaimed when the mount namespace is cleaned up.
+        let result = std::process::Command::new("umount").arg(&self.path).output();
+
+        match result {
+            Ok(output) if output.status.success() => {
+                info!(path = %self.path.display(), "unmounted tmpfs backstore");
+                // Clean up the mount directory
+                if let Err(e) = fs::remove_dir(&self.path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn!(
+                            error = %e,
+                            path = %self.path.display(),
+                            "failed to remove tmpfs mount directory after unmount"
+                        );
+                    }
+                }
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!(
+                    path = %self.path.display(),
+                    stderr = %stderr,
+                    "failed to unmount tmpfs backstore"
+                );
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    path = %self.path.display(),
+                    "failed to run umount for tmpfs backstore"
+                );
+            }
+        }
+    }
+}
+
 /// Errors emitted by the AgentFS FUSE manager.
 #[derive(Debug, thiserror::Error)]
 pub enum FuseError {
@@ -67,6 +156,8 @@ impl FuseError {
 
 pub struct AgentfsFuseManager {
     state: Mutex<FuseState>,
+    /// Log level string (e.g. "debug", "info") propagated to child processes via RUST_LOG.
+    log_level: String,
 }
 
 struct FuseState {
@@ -75,12 +166,19 @@ struct FuseState {
 
 impl AgentfsFuseManager {
     pub fn new() -> Self {
+        Self::with_log_level("info".to_string())
+    }
+
+    /// Create a new manager that propagates the given log level to sub-processes.
+    pub fn with_log_level(log_level: String) -> Self {
         debug!(
             operation = "fuse_manager_new",
+            log_level = %log_level,
             "Creating new AgentfsFuseManager"
         );
         let manager = Self {
             state: Mutex::new(FuseState { mount: None }),
+            log_level,
         };
         debug!(
             operation = "fuse_manager_created",
@@ -128,8 +226,32 @@ impl AgentfsFuseManager {
         let runtime = Arc::new(FuseRuntimePaths::prepare(&request)?);
         debug!(operation = "fuse_mount_runtime_prepared", mount_point = ?String::from_utf8_lossy(&request.mount_point), "FUSE runtime paths prepared");
 
+        // On Linux, provision a tmpfs mount when a RamDisk backstore is requested.
+        // The tmpfs directory is then used as a HostFs backstore root, so
+        // agentfs-core never encounters BackstoreMode::RamDisk.
+        #[cfg(target_os = "linux")]
+        let tmpfs_mount = if let AgentfsFuseBackstore::RamDisk(opts) = &request.backstore {
+            let tmpfs_path = runtime.root.join("tmpfs-backstore");
+            let mount = TmpfsMount::create(&tmpfs_path, opts.size_mb)?;
+
+            // Chown the tmpfs to the requesting user so the FUSE host (which
+            // drops privileges) can read/write the backstore directory.
+            if request.uid != 0 {
+                chown_path(&tmpfs_path, request.uid, request.gid);
+            }
+            Some(mount)
+        } else {
+            None
+        };
+
+        // Derive the tmpfs root path (if any) for config building.
+        #[cfg(target_os = "linux")]
+        let tmpfs_root = tmpfs_mount.as_ref().map(|m| m.path.as_path());
+        #[cfg(not(target_os = "linux"))]
+        let tmpfs_root: Option<&Path> = None;
+
         debug!(operation = "fuse_mount_build_config", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Building filesystem configuration");
-        let fs_config = Arc::new(build_fs_config(&request)?);
+        let fs_config = Arc::new(build_fs_config(&request, tmpfs_root)?);
         debug!(operation = "fuse_mount_config_built", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Filesystem configuration built");
 
         debug!(operation = "fuse_mount_persist_config", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Persisting configuration to runtime directory");
@@ -138,9 +260,16 @@ impl AgentfsFuseManager {
 
         debug!(operation = "fuse_mount_start_process", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Starting managed FUSE mount process");
         let mount = Arc::new(
-            ManagedFuseMount::start(request.clone(), runtime.clone(), fs_config.clone())
-                .await
-                .map_err(FuseError::runtime)?,
+            ManagedFuseMount::start(
+                request.clone(),
+                runtime.clone(),
+                fs_config.clone(),
+                self.log_level.clone(),
+                #[cfg(target_os = "linux")]
+                tmpfs_mount,
+            )
+            .await
+            .map_err(FuseError::runtime)?,
         );
         debug!(operation = "fuse_mount_process_started", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Managed FUSE mount process started successfully");
 
@@ -218,6 +347,11 @@ struct ManagedFuseMount {
     status: Arc<Mutex<FuseSupervisorSnapshot>>,
     shutdown: CancellationToken,
     supervisor: Mutex<Option<JoinHandle<()>>>,
+    /// Holds the tmpfs mount for RamDisk backstores on Linux.
+    /// Dropping this struct unmounts the tmpfs. On non-Linux platforms
+    /// (where ramdisk provisioning is handled differently) this is always `None`.
+    #[cfg(target_os = "linux")]
+    _tmpfs_mount: Option<TmpfsMount>,
 }
 
 impl ManagedFuseMount {
@@ -225,6 +359,8 @@ impl ManagedFuseMount {
         spec: AgentfsFuseMountRequest,
         runtime: Arc<FuseRuntimePaths>,
         fs_config: Arc<FsConfig>,
+        log_level: String,
+        #[cfg(target_os = "linux")] tmpfs_mount: Option<TmpfsMount>,
     ) -> Result<Self, String> {
         let mount_point = path_from_bytes(&spec.mount_point)?;
         let status = Arc::new(Mutex::new(FuseSupervisorSnapshot::new()));
@@ -235,6 +371,7 @@ impl ManagedFuseMount {
             fs_config.clone(),
             status.clone(),
             shutdown.clone(),
+            log_level,
         ));
 
         Ok(Self {
@@ -244,6 +381,8 @@ impl ManagedFuseMount {
             status,
             shutdown,
             supervisor: Mutex::new(Some(supervisor)),
+            #[cfg(target_os = "linux")]
+            _tmpfs_mount: tmpfs_mount,
         })
     }
 
@@ -490,17 +629,28 @@ fn describe_backstore(backstore: &AgentfsFuseBackstore) -> String {
     }
 }
 
-fn build_fs_config(request: &AgentfsFuseMountRequest) -> Result<FsConfig, FuseError> {
+/// Build the `FsConfig` that will be serialized and passed to `agentfs-fuse-host`.
+///
+/// `tmpfs_root` is set on Linux when a `RamDisk` backstore was requested: the daemon
+/// provisions a tmpfs mount and translates the request into a `HostFs` backstore
+/// pointing at that mount, so `agentfs-core` never sees `BackstoreMode::RamDisk`.
+fn build_fs_config(
+    request: &AgentfsFuseMountRequest,
+    tmpfs_root: Option<&Path>,
+) -> Result<FsConfig, FuseError> {
     let mut config = FsConfig::default();
     config.cache.writeback_cache = request.writeback_cache;
-    config.backstore = backstore_from_request(&request.backstore)?;
+    config.backstore = backstore_from_request(&request.backstore, tmpfs_root)?;
     // Set default ownership to the requesting user so files are accessible
     config.security.default_uid = request.uid;
     config.security.default_gid = request.gid;
     Ok(config)
 }
 
-fn backstore_from_request(backstore: &AgentfsFuseBackstore) -> Result<BackstoreMode, FuseError> {
+fn backstore_from_request(
+    backstore: &AgentfsFuseBackstore,
+    tmpfs_root: Option<&Path>,
+) -> Result<BackstoreMode, FuseError> {
     match backstore {
         AgentfsFuseBackstore::InMemory(_) => Ok(BackstoreMode::InMemory),
         AgentfsFuseBackstore::HostFs(opts) => {
@@ -512,9 +662,21 @@ fn backstore_from_request(backstore: &AgentfsFuseBackstore) -> Result<BackstoreM
                 prefer_native_snapshots: opts.prefer_native_snapshots,
             })
         }
-        AgentfsFuseBackstore::RamDisk(opts) => Ok(BackstoreMode::RamDisk {
-            size_mb: opts.size_mb,
-        }),
+        AgentfsFuseBackstore::RamDisk(_opts) => {
+            // On Linux, the daemon provisions a tmpfs mount and translates RamDisk
+            // into a HostFs backstore. On other platforms, the RamDisk mode is
+            // passed through for platform-specific handling (e.g. macOS APFS ramdisk).
+            if let Some(root) = tmpfs_root {
+                Ok(BackstoreMode::HostFs {
+                    root: root.to_path_buf(),
+                    prefer_native_snapshots: false,
+                })
+            } else {
+                Ok(BackstoreMode::RamDisk {
+                    size_mb: _opts.size_mb,
+                })
+            }
+        }
     }
 }
 
@@ -524,6 +686,7 @@ async fn supervisor_loop(
     fs_config: Arc<FsConfig>,
     status: Arc<Mutex<FuseSupervisorSnapshot>>,
     shutdown: CancellationToken,
+    log_level: String,
 ) {
     let host_bin = host_bin_from_env();
     let mount_point = match path_from_bytes(&request.mount_point) {
@@ -572,7 +735,7 @@ async fn supervisor_loop(
             .persist_config(&fs_config)
             .unwrap_or_else(|e| warn!(error = %e, "failed to rewrite FsConfig before mount"));
 
-        match spawn_agentfs_host(&host_bin, &request, &mount_point, &runtime).await {
+        match spawn_agentfs_host(&host_bin, &request, &mount_point, &runtime, &log_level).await {
             Ok(mut child) => {
                 let pid = child.id().unwrap_or_default();
                 runtime.persist_pid(pid);
@@ -719,8 +882,12 @@ async fn spawn_agentfs_host(
     request: &AgentfsFuseMountRequest,
     mount_point: &Path,
     runtime: &FuseRuntimePaths,
+    log_level: &str,
 ) -> Result<Child, FuseError> {
     let mut cmd = Command::new(binary);
+    // Propagate the daemon's log level so the FUSE host emits debug-level tracing
+    // entries into its log file (agentfs-fuse-host.log in the runtime directory).
+    cmd.env("RUST_LOG", log_level);
     cmd.arg("--config").arg(&runtime.config_path);
     if request.allow_other {
         cmd.arg("--allow-other");
@@ -899,6 +1066,24 @@ fn lookup_username(uid: u32) -> Option<CString> {
     // SAFETY: pw_name is a valid null-terminated C string from the passwd database.
     let name_cstr = unsafe { CStr::from_ptr(name_ptr) };
     Some(name_cstr.to_owned())
+}
+
+/// Best-effort chown of `path` to `uid:gid`. Logs a warning on failure.
+#[cfg(unix)]
+fn chown_path(path: &Path, uid: u32, gid: u32) {
+    let path_cstr = match CString::new(path.as_os_str().as_bytes()) {
+        Ok(c) => c,
+        Err(_) => {
+            warn!(path = %path.display(), "path contains interior null bytes; skipping chown");
+            return;
+        }
+    };
+    unsafe {
+        if libc::chown(path_cstr.as_ptr(), uid, gid) != 0 {
+            let err = std::io::Error::last_os_error();
+            warn!(error = %err, path = %path.display(), uid, gid, "failed to chown path");
+        }
+    }
 }
 
 fn ensure_mountpoint(path: &Path, uid: u32, gid: u32) -> Result<(), std::io::Error> {
