@@ -561,8 +561,9 @@ impl TuiArgs {
                     experimental_features,
                     repositories_config.clone(),
                     tui_config,
-                )?;
-                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+                )
+                .await?;
+                Self::run_dashboard_with_runtime_bindings(deps).await
             }
             Some(TuiSubcommands::AcpClient {
                 acp_agent_cmd,
@@ -722,8 +723,9 @@ impl TuiArgs {
                     Some(experimental_features),
                     repositories_config.clone(),
                     tui_config,
-                )?;
-                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+                )
+                .await?;
+                Self::run_dashboard_with_runtime_bindings(deps).await
             }
             (true, MultiplexerChoice::InSupportedTerminal) => {
                 tracing::info!(
@@ -739,8 +741,9 @@ impl TuiArgs {
                     Some(experimental_features),
                     repositories_config.clone(),
                     tui_config,
-                )?;
-                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+                )
+                .await?;
+                Self::run_dashboard_with_runtime_bindings(deps).await
             }
             (true, MultiplexerChoice::UnsupportedEnvironment) => {
                 // Not in a supported environment, create a multiplexer session
@@ -942,11 +945,7 @@ impl TuiArgs {
             title: Some("ah-dashboard"),
             cwd: Some(&cwd),
             profile: None,
-            init_command: if is_tmux {
-                Some(dashboard_cmd.as_str())
-            } else {
-                None
-            },
+            init_command: Some(dashboard_cmd.as_str()),
             focus: true,
             env: if env_refs.is_empty() {
                 None
@@ -980,6 +979,38 @@ impl TuiArgs {
             Self::install_tmux_truecolor_pre_attach();
         }
 
+        let is_zellij = multiplexer.id() == "zellij";
+
+        // Generate a Zellij KDL config with F1 bound to switch to the dashboard
+        // tab. The config is written to a temp file and passed via the
+        // `AH_ZELLIJ_CONFIG` env var so that `start_session()` can pick it up
+        // without changing the `Multiplexer` trait signature.
+        let _zellij_config_guard: Option<tempfile::NamedTempFile> = if is_zellij {
+            match Self::generate_zellij_session_config() {
+                Ok(config_file) => {
+                    let config_path = config_file.path().to_string_lossy().to_string();
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        std::env::set_var("AH_ZELLIJ_CONFIG", &config_path);
+                    }
+                    tracing::info!(
+                        config_path = %config_path,
+                        "Generated Zellij session config with F1 dashboard shortcut"
+                    );
+                    Some(config_file)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to generate Zellij session config; F1 shortcut will not be available"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         // Start (or attach to) the multiplexer session with the dashboard
         // command.  For session-based multiplexers this blocks until the
         // user detaches; for terminal emulators it returns immediately.
@@ -987,10 +1018,18 @@ impl TuiArgs {
             .start_session(&session_name, Some(&dashboard_cmd), &window_opts)
             .map_err(|e| anyhow::anyhow!("Failed to start multiplexer session: {}", e))?;
 
-        // Run the dashboard command in the new window (non-tmux)
-        if !is_tmux {
-            multiplexer.run_command(&window_id, &dashboard_cmd, &Default::default())?;
+        // Clean up the Zellij config env var after session ends.
+        if _zellij_config_guard.is_some() {
+            #[allow(clippy::disallowed_methods)]
+            {
+                std::env::remove_var("AH_ZELLIJ_CONFIG");
+            }
         }
+
+        tracing::info!(
+            multiplexer_id = %multiplexer.id(),
+            "Multiplexer session ended"
+        );
 
         // For tmux, auto-attach/switch to the session so the user immediately lands inside the
         // multiplexer environment. This is required for split-view workflows to work since
@@ -1348,9 +1387,12 @@ controlling TTY is available for tmux.",
         cmd
     }
 
-    async fn run_dashboard_with_tmux_runtime_bindings(deps: TuiDependencies) -> Result<()> {
+    async fn run_dashboard_with_runtime_bindings(deps: TuiDependencies) -> Result<()> {
         if let Err(err) = Self::install_tmux_runtime_bindings_for_current_window() {
             tracing::warn!(error = %err, "Failed to install tmux runtime dashboard bindings");
+        }
+        if let Err(err) = Self::install_zellij_runtime_bindings() {
+            tracing::warn!(error = %err, "Failed to install Zellij runtime bindings");
         }
         run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
     }
@@ -1395,6 +1437,69 @@ controlling TTY is available for tmux.",
         Self::install_tmux_dashboard_shortcut(session_name, &dashboard_target)?;
         Self::install_tmux_mouse_pane_navigation_bindings(session_name)?;
         Ok(())
+    }
+
+    /// Install Zellij runtime bindings when running inside a Zellij session.
+    ///
+    /// Currently renames the dashboard tab to "ah-dashboard" so that the F1
+    /// `GoToTabName` keybinding (injected via session config) can locate it.
+    fn install_zellij_runtime_bindings() -> Result<()> {
+        if std::env::var_os("ZELLIJ_SESSION_NAME").is_none() {
+            return Ok(());
+        }
+
+        // Rename the current tab to "ah-dashboard" so F1 GoToTabName can find it.
+        let status = std::process::Command::new("zellij")
+            .args(["action", "rename-tab", "ah-dashboard"])
+            .status()
+            .context("Failed to run `zellij action rename-tab`")?;
+
+        if !status.success() {
+            anyhow::bail!(
+                "zellij action rename-tab failed with exit code {:?}",
+                status.code()
+            );
+        }
+
+        tracing::info!("Installed Zellij runtime bindings (renamed tab to ah-dashboard)");
+        Ok(())
+    }
+
+    /// Generate a Zellij KDL config file that binds F1 to switch to the
+    /// dashboard tab (tab index 1).
+    ///
+    /// Returns a `NamedTempFile` whose path can be passed to `zellij --config`.
+    /// The file is automatically cleaned up when the returned guard is dropped.
+    ///
+    /// We use `GoToTab 1` because the dashboard is always created as the first
+    /// tab when we start the Zellij session. `GoToTabName` is NOT available as
+    /// a KDL keybinding action — only as a CLI action.
+    /// See: <https://github.com/zellij-org/zellij/issues/3669>
+    /// See: <https://zellij.dev/documentation/keybindings-possible-actions.html>
+    fn generate_zellij_session_config() -> Result<tempfile::NamedTempFile> {
+        use std::io::Write;
+        let kdl_config = r#"keybinds {
+    shared {
+        bind "F1" {
+            GoToTab 1;
+        }
+    }
+}
+"#;
+
+        let mut config_file = tempfile::Builder::new()
+            .prefix("ah-zellij-config-")
+            .suffix(".kdl")
+            .tempfile()
+            .context("Failed to create temp file for Zellij config")?;
+
+        config_file
+            .write_all(kdl_config.as_bytes())
+            .context("Failed to write Zellij KDL config")?;
+
+        config_file.flush().context("Failed to flush Zellij KDL config")?;
+
+        Ok(config_file)
     }
 
     fn install_tmux_dashboard_shortcut(session_name: &str, window_id: &str) -> Result<()> {

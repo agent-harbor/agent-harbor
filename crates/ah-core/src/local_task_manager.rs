@@ -2925,13 +2925,23 @@ where
         for (session_id, agent_cmd_inner, session_cwd) in session_plans {
             // Use per-session cwd when COW isolation is active, otherwise current_dir.
             let effective_cwd = &session_cwd;
+
+            // When each agent gets its own dedicated tab (no shared window),
+            // reset `window_id` so every iteration enters the "create new
+            // window" branch below instead of falling through to `split_pane`.
+            if !use_shared_tasks_window {
+                window_id = None;
+                split_source = None;
+            }
+
             if window_id.is_none() {
                 let mut layout_split_mode = *params.split_mode();
 
-                if is_tmux && !use_shared_tasks_window {
-                    // For multi-session launches in tmux, always use a dedicated window to avoid
-                    // splitting the dashboard pane. Additional sessions will still be split within
-                    // the dedicated task window below.
+                if !use_shared_tasks_window {
+                    // For multi-session launches, always use a dedicated window (tab) to
+                    // avoid splitting the dashboard pane. This applies to all session-based
+                    // multiplexers (tmux, zellij, screen). Additional sessions will still
+                    // be split within the dedicated task window below.
                     layout_split_mode = SplitMode::None;
                 }
 
@@ -4377,10 +4387,17 @@ mod tests {
             }
         }
 
+        // Each agent should get its own dedicated window (no splits).
+        let window_titles: Vec<_> =
+            calls.open_window_titles.iter().filter_map(|t| t.as_deref()).collect();
         assert_eq!(
-            calls.open_window_titles.iter().filter_map(|t| t.as_deref()).collect::<Vec<_>>(),
-            vec!["ah-task-arena-test"],
-            "multi-session tmux launch should use a dedicated task window"
+            window_titles.len(),
+            2,
+            "multi-session launch should open 2 dedicated windows, got: {window_titles:?}"
+        );
+        assert!(
+            window_titles.iter().all(|t| t.starts_with("ah-task-")),
+            "all windows should use the ah-task-<id> naming prefix, got: {window_titles:?}"
         );
         assert!(
             !calls
@@ -4388,12 +4405,12 @@ mod tests {
                 .iter()
                 .flatten()
                 .any(|t| t == super::TMUX_TASKS_WINDOW_TITLE),
-            "multi-session tmux launch should not use the shared tasks window"
+            "multi-session launch should not use the shared tasks window"
         );
-        assert_eq!(
-            calls.split_dirs,
-            vec![SplitDirection::Vertical],
-            "second session should split using the requested direction"
+        assert!(
+            calls.split_dirs.is_empty(),
+            "per-agent windows should not require split_pane calls, got: {:?}",
+            calls.split_dirs
         );
 
         #[cfg(unix)]
@@ -5248,10 +5265,16 @@ mod tests {
     async fn arena_like_launch_fails_when_second_session_does_not_start() {
         let mut log = TestLog::new("arena_like_launch_fails_when_second_session_does_not_start");
 
+        // With per-window mode (use_shared_tasks_window = false), each agent
+        // gets its own window via `open_window()`. This mock simulates a
+        // failure on the second `open_window()` call to verify that the
+        // arena launch reports an error when one agent can't start.
         #[derive(Clone, Default)]
-        struct FailingSplitMux;
+        struct FailingSecondWindowMux {
+            open_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
 
-        impl Multiplexer for FailingSplitMux {
+        impl Multiplexer for FailingSecondWindowMux {
             fn id(&self) -> &'static str {
                 "tmux"
             }
@@ -5265,6 +5288,12 @@ mod tests {
             }
 
             fn open_window(&self, _opts: &WindowOptions) -> Result<WindowId, MuxError> {
+                let count = self.open_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if count >= 1 {
+                    return Err(MuxError::CommandFailed(
+                        "open window failed on second call".to_string(),
+                    ));
+                }
                 Ok("window-1".to_string())
             }
 
@@ -5312,7 +5341,7 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            FailingSplitMux,
+            FailingSecondWindowMux::default(),
             None,
         )
         .expect("create local task manager");
@@ -5392,21 +5421,20 @@ mod tests {
         );
         let _display = EnvVarGuard::new("DISPLAY", Some(":77"));
 
-        type CapturedEnvCell = std::sync::Arc<std::sync::Mutex<Option<Vec<(String, String)>>>>;
+        type CapturedEnvCell = std::sync::Arc<std::sync::Mutex<Vec<Vec<(String, String)>>>>;
 
         #[derive(Clone, Default)]
-        struct CapturedEnv {
-            window_env: CapturedEnvCell,
-            split_env: CapturedEnvCell,
+        struct CapturedEnvs {
+            window_envs: CapturedEnvCell,
         }
 
         #[derive(Clone, Default)]
         struct EnvCaptureMux {
-            captured: CapturedEnv,
+            captured: CapturedEnvs,
         }
 
         impl EnvCaptureMux {
-            fn captured(&self) -> CapturedEnv {
+            fn captured(&self) -> CapturedEnvs {
                 self.captured.clone()
             }
         }
@@ -5425,11 +5453,13 @@ mod tests {
             }
 
             fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                let snapshot = opts.env.map(|env| {
-                    env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
-                });
-                *self.captured.window_env.lock().expect("window_env lock") = snapshot;
-                Ok("window-1".to_string())
+                if let Some(env) = opts.env {
+                    let snapshot: Vec<(String, String)> =
+                        env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+                    self.captured.window_envs.lock().expect("window_envs lock").push(snapshot);
+                }
+                let idx = self.captured.window_envs.lock().expect("lock").len();
+                Ok(format!("window-{idx}"))
             }
 
             fn split_pane(
@@ -5438,13 +5468,9 @@ mod tests {
                 _target: Option<&PaneId>,
                 _dir: SplitDirection,
                 _percent: Option<u8>,
-                opts: &CommandOptions,
+                _opts: &CommandOptions,
                 _initial_cmd: Option<&str>,
             ) -> Result<PaneId, MuxError> {
-                let snapshot = opts.env.map(|env| {
-                    env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
-                });
-                *self.captured.split_env.lock().expect("split_env lock") = snapshot;
                 Ok("pane-2".to_string())
             }
 
@@ -5530,71 +5556,48 @@ mod tests {
             .expect("build params");
 
         let result = manager.launch_task(params).await;
-        let window_env = captured.window_env.lock().expect("window_env lock").clone();
-        let split_env = captured.split_env.lock().expect("split_env lock").clone();
+        let window_envs = captured.window_envs.lock().expect("window_envs lock").clone();
         let _ = writeln!(log.file, "result: {result:?}");
-        let _ = writeln!(log.file, "window_env: {window_env:?}");
-        let _ = writeln!(log.file, "split_env: {split_env:?}");
+        let _ = writeln!(log.file, "window_envs: {window_envs:?}");
+
+        // With per-window mode, both agents get their own window (no splits).
+        // We should see 2 captured open_window env snapshots.
+        assert_eq!(
+            window_envs.len(),
+            2,
+            "expected 2 open_window calls with env, got {}",
+            window_envs.len()
+        );
 
         let contains = |env: &[(String, String)], key: &str| env.iter().any(|(k, _)| k == key);
 
-        let window_env = window_env.expect("window env should be set");
-        let split_env = split_env.expect("split env should be set");
-        assert!(
-            contains(&window_env, "OPENAI_API_KEY"),
-            "window env missing OPENAI_API_KEY"
-        );
-        assert!(
-            contains(&split_env, "OPENAI_API_KEY"),
-            "split env missing OPENAI_API_KEY"
-        );
-        assert!(
-            contains(&window_env, "SSH_AUTH_SOCK"),
-            "window env missing SSH_AUTH_SOCK"
-        );
-        assert!(
-            contains(&split_env, "SSH_AUTH_SOCK"),
-            "split env missing SSH_AUTH_SOCK"
-        );
-        assert!(
-            contains(&window_env, "AH_TEST_ENV"),
-            "window env missing AH_TEST_ENV"
-        );
-        assert!(
-            contains(&split_env, "AH_TEST_ENV"),
-            "split env missing AH_TEST_ENV"
-        );
-        assert!(contains(&window_env, "HOME"), "window env missing HOME");
-        assert!(contains(&split_env, "HOME"), "split env missing HOME");
-        assert!(
-            contains(&window_env, "XDG_CONFIG_HOME"),
-            "window env missing XDG_CONFIG_HOME"
-        );
-        assert!(
-            contains(&split_env, "XDG_CONFIG_HOME"),
-            "split env missing XDG_CONFIG_HOME"
-        );
-        assert!(
-            contains(&window_env, "CLAUDE_TEST_ENV"),
-            "window env missing CLAUDE_TEST_ENV"
-        );
-        assert!(
-            contains(&split_env, "CLAUDE_TEST_ENV"),
-            "split env missing CLAUDE_TEST_ENV"
-        );
-        assert!(
-            contains(&window_env, "DBUS_SESSION_BUS_ADDRESS"),
-            "window env missing DBUS_SESSION_BUS_ADDRESS"
-        );
-        assert!(
-            contains(&split_env, "DBUS_SESSION_BUS_ADDRESS"),
-            "split env missing DBUS_SESSION_BUS_ADDRESS"
-        );
-        assert!(
-            contains(&window_env, "DISPLAY"),
-            "window env missing DISPLAY"
-        );
-        assert!(contains(&split_env, "DISPLAY"), "split env missing DISPLAY");
+        // Verify that BOTH windows receive the required env vars.
+        for (i, env) in window_envs.iter().enumerate() {
+            let label = format!("window {i}");
+            assert!(
+                contains(env, "OPENAI_API_KEY"),
+                "{label} missing OPENAI_API_KEY"
+            );
+            assert!(
+                contains(env, "SSH_AUTH_SOCK"),
+                "{label} missing SSH_AUTH_SOCK"
+            );
+            assert!(contains(env, "AH_TEST_ENV"), "{label} missing AH_TEST_ENV");
+            assert!(contains(env, "HOME"), "{label} missing HOME");
+            assert!(
+                contains(env, "XDG_CONFIG_HOME"),
+                "{label} missing XDG_CONFIG_HOME"
+            );
+            assert!(
+                contains(env, "CLAUDE_TEST_ENV"),
+                "{label} missing CLAUDE_TEST_ENV"
+            );
+            assert!(
+                contains(env, "DBUS_SESSION_BUS_ADDRESS"),
+                "{label} missing DBUS_SESSION_BUS_ADDRESS"
+            );
+            assert!(contains(env, "DISPLAY"), "{label} missing DISPLAY");
+        }
     }
 
     /// Verifies that prefer_user_bin_dirs_in_path() promotes the user's

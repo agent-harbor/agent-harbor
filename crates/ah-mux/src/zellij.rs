@@ -120,6 +120,184 @@ impl ZellijMultiplexer {
             }
         }
     }
+
+    /// Generate a Zellij KDL layout file that runs `command` in a single
+    /// full-screen pane, optionally with environment variable exports.
+    ///
+    /// The layout is written to a temporary file and the caller receives a
+    /// `NamedTempFile` guard — the file is cleaned up when the guard drops.
+    ///
+    /// Using a layout file to specify the command is deterministic: Zellij
+    /// starts the command as the pane process directly, avoiding the race
+    /// conditions inherent in `write-chars` (where the shell may not yet be
+    /// ready to accept input).
+    fn generate_command_layout(
+        command: &str,
+        tab_name: Option<&str>,
+        env: Option<&[(&str, &str)]>,
+        cwd: Option<&std::path::Path>,
+    ) -> Result<tempfile::NamedTempFile, MuxError> {
+        use std::io::Write;
+
+        let mut layout = String::from("layout {\n");
+
+        // Open the tab node with optional name.
+        if let Some(name) = tab_name {
+            layout.push_str(&format!("    tab name=\"{}\" {{\n", name));
+        } else {
+            layout.push_str("    tab {\n");
+        }
+
+        // Build a shell invocation that exports env vars then execs the
+        // command. We wrap in `bash -c` so that the env exports and exec
+        // happen in a single process tree.
+        let mut shell_cmd = String::new();
+
+        if let Some(env_pairs) = env {
+            if !env_pairs.is_empty() {
+                shell_cmd.push_str("export");
+                for (key, value) in env_pairs {
+                    let escaped = value.replace('\'', "'\\''");
+                    shell_cmd.push_str(&format!(" {}='{}'", key, escaped));
+                }
+                shell_cmd.push_str("; ");
+            }
+        }
+
+        shell_cmd.push_str(&format!("exec {}", command));
+
+        // The pane runs bash -c "<shell_cmd>" so that env exports and exec
+        // are handled within a shell. The command string is escaped for KDL
+        // by replacing backslashes and double quotes.
+        let escaped_shell_cmd = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+
+        layout.push_str("        pane command=\"bash\" {\n");
+        layout.push_str(&format!(
+            "            args \"-c\" \"{}\"\n",
+            escaped_shell_cmd
+        ));
+        if let Some(cwd_path) = cwd {
+            layout.push_str(&format!("            cwd \"{}\"\n", cwd_path.display()));
+        }
+        layout.push_str("        }\n");
+        layout.push_str("    }\n");
+        layout.push_str("}\n");
+
+        let mut file = tempfile::Builder::new()
+            .prefix("ah-zellij-layout-")
+            .suffix(".kdl")
+            .tempfile()
+            .map_err(|e| MuxError::Other(format!("Failed to create layout temp file: {}", e)))?;
+
+        file.write_all(layout.as_bytes())
+            .map_err(|e| MuxError::Other(format!("Failed to write layout file: {}", e)))?;
+        file.flush()
+            .map_err(|e| MuxError::Other(format!("Failed to flush layout file: {}", e)))?;
+
+        debug!(
+            component = "ah-mux",
+            operation = "zellij_generate_layout",
+            layout_path = %file.path().display(),
+            "Generated Zellij layout file for command"
+        );
+
+        Ok(file)
+    }
+
+    /// Inject a command into a Zellij session pane via `write-chars` + Enter.
+    ///
+    /// Builds a shell command line that:
+    /// 1. Exports the given environment variables (if any).
+    /// 2. Uses `exec` to replace the shell with the target command so it
+    ///    becomes the main process of the pane.
+    ///
+    /// The `session` parameter is `None` when running from inside the target
+    /// session (i.e. `ZELLIJ_SESSION_NAME` is set).
+    fn inject_command_into_session(
+        session: Option<&str>,
+        command: &str,
+        env: Option<&[(&str, &str)]>,
+    ) -> Result<(), MuxError> {
+        // Build the full command line with env exports and exec wrapper.
+        let mut full_cmd = String::new();
+
+        if let Some(env_pairs) = env {
+            if !env_pairs.is_empty() {
+                full_cmd.push_str("export");
+                for (key, value) in env_pairs {
+                    // Shell-quote the value with single quotes, escaping any
+                    // embedded single quotes.
+                    let escaped = value.replace('\'', "'\\''");
+                    full_cmd.push_str(&format!(" {}='{}'", key, escaped));
+                }
+                full_cmd.push_str("; ");
+            }
+        }
+
+        // Use `exec` so the command replaces the shell and becomes the main
+        // process of the pane. This means the pane closes when the command
+        // exits, matching tmux's `new-window <cmd>` semantics.
+        full_cmd.push_str(&format!("exec {}", command));
+
+        // Send the command text via write-chars.
+        let mut write_cmd = Command::new("zellij");
+        if let Some(sess) = session {
+            write_cmd.arg("--session").arg(sess);
+        }
+        write_cmd.arg("action").arg("write-chars").arg(&full_cmd);
+
+        let output = write_cmd.output().map_err(|e| {
+            error!(
+                component = "ah-mux",
+                operation = "zellij_inject_command",
+                error = %e,
+                "Failed to run zellij action write-chars for command injection"
+            );
+            MuxError::Other(format!("Failed to inject command via write-chars: {}", e))
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(MuxError::CommandFailed(format!(
+                "zellij action write-chars (inject) failed: {}",
+                stderr
+            )));
+        }
+
+        // Send Enter (ASCII 13) to execute the command.
+        let mut enter_cmd = Command::new("zellij");
+        if let Some(sess) = session {
+            enter_cmd.arg("--session").arg(sess);
+        }
+        enter_cmd.arg("action").arg("write").arg("13");
+
+        let output = enter_cmd.output().map_err(|e| {
+            error!(
+                component = "ah-mux",
+                operation = "zellij_inject_command",
+                error = %e,
+                "Failed to send Enter after command injection"
+            );
+            MuxError::Other(format!("Failed to send Enter via write: {}", e))
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(MuxError::CommandFailed(format!(
+                "zellij action write 13 (inject) failed: {}",
+                stderr
+            )));
+        }
+
+        debug!(
+            component = "ah-mux",
+            operation = "zellij_inject_command",
+            command = %command,
+            "Successfully injected command into session"
+        );
+
+        Ok(())
+    }
 }
 
 impl Multiplexer for ZellijMultiplexer {
@@ -197,47 +375,93 @@ impl Multiplexer for ZellijMultiplexer {
         };
 
         if session_exists {
-            // Session exists. Create a new tab in it.
-            let mut cmd = Command::new("zellij");
+            // Session exists. Create a new tab in it, optionally running
+            // init_command via a layout file for deterministic startup.
+            if let Some(init_cmd) = opts.init_command {
+                // Use a layout file so the command runs as the pane process
+                // directly — no race with shell initialization.
+                let layout_guard =
+                    Self::generate_command_layout(init_cmd, opts.title, opts.env, opts.cwd)?;
+                let layout_path = layout_guard.path().to_string_lossy().to_string();
 
-            // If running from outside, target the session explicitly.
-            if env_session.is_none() {
-                cmd.arg("--session").arg(session_name);
-            }
+                let mut cmd = Command::new("zellij");
+                if env_session.is_none() {
+                    cmd.arg("--session").arg(session_name);
+                }
+                cmd.arg("action").arg("new-tab").arg("--layout").arg(&layout_path);
 
-            cmd.arg("action").arg("new-tab");
+                // --name is set inside the layout's `tab name=...` node,
+                // but also pass it explicitly for Zellij versions that
+                // prefer the CLI flag.
+                if let Some(title) = opts.title {
+                    cmd.arg("--name").arg(title);
+                }
 
-            if let Some(cwd) = opts.cwd {
-                cmd.arg("--layout").arg("default");
-                cmd.arg("--cwd").arg(cwd);
-            }
+                let output = cmd.output().map_err(|e| {
+                    error!(
+                        component = "ah-mux",
+                        operation = "zellij_open_window",
+                        error = %e,
+                        "Failed to run zellij action new-tab with layout"
+                    );
+                    MuxError::Other(format!(
+                        "Failed to run zellij action new-tab --layout: {}",
+                        e
+                    ))
+                })?;
 
-            if let Some(title) = opts.title {
-                cmd.arg("--name").arg(title);
-            }
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    error!(
+                        component = "ah-mux",
+                        operation = "zellij_open_window",
+                        %stderr,
+                        "zellij action new-tab --layout failed"
+                    );
+                    return Err(MuxError::CommandFailed(format!(
+                        "zellij action new-tab --layout failed: {}",
+                        stderr
+                    )));
+                }
+            } else {
+                // No init_command — create a plain shell tab.
+                let mut cmd = Command::new("zellij");
+                if env_session.is_none() {
+                    cmd.arg("--session").arg(session_name);
+                }
+                cmd.arg("action").arg("new-tab");
 
-            let output = cmd.output().map_err(|e| {
-                error!(
-                    component = "ah-mux",
-                    operation = "zellij_open_window",
-                    error = %e,
-                    "Failed to run zellij action new-tab"
-                );
-                MuxError::Other(format!("Failed to run zellij action new-tab: {}", e))
-            })?;
+                if let Some(cwd) = opts.cwd {
+                    cmd.arg("--layout").arg("default");
+                    cmd.arg("--cwd").arg(cwd);
+                }
+                if let Some(title) = opts.title {
+                    cmd.arg("--name").arg(title);
+                }
 
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                error!(
-                    component = "ah-mux",
-                    operation = "zellij_open_window",
-                    %stderr,
-                    "zellij action new-tab failed"
-                );
-                return Err(MuxError::CommandFailed(format!(
-                    "zellij action new-tab failed: {}",
-                    stderr
-                )));
+                let output = cmd.output().map_err(|e| {
+                    error!(
+                        component = "ah-mux",
+                        operation = "zellij_open_window",
+                        error = %e,
+                        "Failed to run zellij action new-tab"
+                    );
+                    MuxError::Other(format!("Failed to run zellij action new-tab: {}", e))
+                })?;
+
+                if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    error!(
+                        component = "ah-mux",
+                        operation = "zellij_open_window",
+                        %stderr,
+                        "zellij action new-tab failed"
+                    );
+                    return Err(MuxError::CommandFailed(format!(
+                        "zellij action new-tab failed: {}",
+                        stderr
+                    )));
+                }
             }
 
             debug!(
@@ -682,32 +906,32 @@ impl Multiplexer for ZellijMultiplexer {
         // ── Case 1: already inside a Zellij session ─────────────────
         // $ZELLIJ_SESSION_NAME is set by Zellij for every process spawned
         // within a session. If it's set, run the command in the current
-        // session and return immediately.
+        // tab and return immediately (no new session needed).
         if std::env::var("ZELLIJ_SESSION_NAME").is_ok() {
             info!("Already inside a Zellij session – running command directly");
 
             if let Some(cmd) = command {
-                debug!(command = %cmd, "Sending command to current session");
-                let full_cmd = format!("{}\n", cmd);
-                let send_result = Command::new("zellij")
-                    .args(["action", "write-chars", &full_cmd])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+                debug!(command = %cmd, "Injecting command into current session via layout");
+                // Use a layout file to replace the current tab content with
+                // the dashboard command. This is deterministic — no shell
+                // readiness race.
+                let layout_guard =
+                    Self::generate_command_layout(cmd, opts.title, opts.env, opts.cwd)?;
+                let layout_path = layout_guard.path().to_string_lossy().to_string();
 
-                match send_result {
-                    Ok(status) if status.success() => {
-                        debug!("Command sent successfully to current session");
-                    }
-                    Ok(status) => {
-                        warn!(
-                            exit_code = ?status.code(),
-                            "write-chars returned non-zero, command may not have been sent"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Failed to send command to current session");
-                    }
+                let status = Command::new("zellij")
+                    .args(["action", "new-tab", "--layout", &layout_path])
+                    .status()
+                    .map_err(|e| {
+                        MuxError::Other(format!(
+                            "Failed to run `zellij action new-tab` with layout: {}",
+                            e
+                        ))
+                    })?;
+
+                if !status.success() {
+                    warn!("zellij action new-tab --layout failed; falling back to write-chars");
+                    Self::inject_command_into_session(None, cmd, opts.env)?;
                 }
             }
 
@@ -717,56 +941,38 @@ impl Multiplexer for ZellijMultiplexer {
         // ── Check whether the target session already exists ─────────
         let already_exists = self.session_exists(session_name);
 
+        // Read optional AH_ZELLIJ_CONFIG for --config flag (set by tui.rs
+        // when it generates the F1 dashboard-shortcut KDL config).
+        let zellij_config = std::env::var("AH_ZELLIJ_CONFIG").ok();
+
         if !already_exists {
             // ── Case 3: session does not exist – create it ──────────
             if let Some(cmd) = command {
-                // We need to create the session in the background first so we
-                // can send the initial command before attaching.
-                info!("Session does not exist – creating detached and sending command");
-                self.ensure_session(session_name)?;
+                // Generate a layout file that runs the command directly as the
+                // pane process. This is deterministic — no race with shell init.
+                info!("Session does not exist – creating with layout-based command");
+                let layout_guard =
+                    Self::generate_command_layout(cmd, opts.title, opts.env, opts.cwd)?;
+                let layout_path = layout_guard.path().to_string_lossy().to_string();
 
-                // Send the initial command to the session's first pane.
-                let full_cmd = format!("{}\n", cmd);
-                let send_result = Command::new("zellij")
-                    .args([
-                        "--session",
-                        session_name,
-                        "action",
-                        "write-chars",
-                        &full_cmd,
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-
-                match send_result {
-                    Ok(status) if status.success() => {
-                        debug!("Initial command sent successfully");
-                    }
-                    Ok(status) => {
-                        warn!(
-                            exit_code = ?status.code(),
-                            "write-chars returned non-zero, command may not have been sent"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Failed to send initial command to session");
-                    }
+                // `zellij --session <name> --layout <file>` creates a new
+                // session with the given layout and attaches (blocking until
+                // the user detaches).
+                let mut start_cmd = Command::new("zellij");
+                if let Some(ref config_path) = zellij_config {
+                    start_cmd.arg("--config").arg(config_path);
                 }
-
-                // Now attach to the session (blocking).
-                let mut attach_cmd = Command::new("zellij");
-                attach_cmd.arg("attach").arg(session_name);
+                start_cmd.arg("--session").arg(session_name).arg("--layout").arg(&layout_path);
                 if let Some(cwd) = opts.cwd {
-                    attach_cmd.current_dir(cwd);
+                    start_cmd.current_dir(cwd);
                 }
 
-                info!("Attaching to Zellij session (blocking until detach)");
-                let status = attach_cmd.status().map_err(MuxError::Io)?;
+                info!("Starting Zellij session with layout (blocking until detach)");
+                let status = start_cmd.status().map_err(MuxError::Io)?;
 
                 if !status.success() {
                     return Err(MuxError::CommandFailed(format!(
-                        "zellij attach '{}' failed",
+                        "zellij --session '{}' --layout failed",
                         session_name
                     )));
                 }
@@ -775,7 +981,11 @@ impl Multiplexer for ZellijMultiplexer {
                 // creates-or-attaches in a single step.
                 info!("No initial command – using attach --create");
 
+                // --config is a global option and must precede the subcommand.
                 let mut cmd = Command::new("zellij");
+                if let Some(ref config_path) = zellij_config {
+                    cmd.arg("--config").arg(config_path);
+                }
                 cmd.arg("attach").arg(session_name).arg("--create");
                 if let Some(cwd) = opts.cwd {
                     cmd.current_dir(cwd);
@@ -793,7 +1003,11 @@ impl Multiplexer for ZellijMultiplexer {
             // ── Case 2: session exists – just attach ────────────────
             info!("Session already exists – attaching");
 
+            // --config is a global option and must precede the subcommand.
             let mut cmd = Command::new("zellij");
+            if let Some(ref config_path) = zellij_config {
+                cmd.arg("--config").arg(config_path);
+            }
             cmd.arg("attach").arg(session_name);
             if let Some(cwd) = opts.cwd {
                 cmd.current_dir(cwd);
