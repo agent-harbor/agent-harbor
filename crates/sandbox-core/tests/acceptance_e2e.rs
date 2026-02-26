@@ -1518,6 +1518,7 @@ fn test_concurrent_sandboxes() {
     if !failures.is_empty() {
         let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
         // Print each failure to stderr so nextest captures it.
+        #[allow(clippy::disallowed_methods)] // Test intentionally prints to stderr for nextest
         for f in &failures {
             eprintln!("[test_concurrent_sandboxes] {}", f);
         }

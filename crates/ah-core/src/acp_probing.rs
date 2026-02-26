@@ -25,6 +25,28 @@ pub async fn probe_agent_models(
     cmd: &AcpLaunchCommand,
     prefix: &str,
 ) -> Result<(Vec<ModelInfo>, Option<String>)> {
+    // Master timeout to ensure the entire probe operation completes in a bounded time.
+    // This is a safety net in case any internal operation hangs unexpectedly.
+    const MASTER_TIMEOUT: Duration = Duration::from_secs(30);
+
+    match timeout(MASTER_TIMEOUT, probe_agent_models_inner(cmd, prefix)).await {
+        Ok(result) => result,
+        Err(_) => {
+            warn!(
+                %prefix,
+                "probe_agent_models timed out after {:?}",
+                MASTER_TIMEOUT
+            );
+            Ok((Vec::new(), None))
+        }
+    }
+}
+
+/// Inner implementation of probe_agent_models with individual operation timeouts.
+async fn probe_agent_models_inner(
+    cmd: &AcpLaunchCommand,
+    prefix: &str,
+) -> Result<(Vec<ModelInfo>, Option<String>)> {
     const INIT_TIMEOUT: Duration = Duration::from_secs(5);
     const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -220,7 +242,14 @@ pub async fn probe_agent_models(
 }
 
 /// Ensure the probe child process is terminated before returning.
+/// Uses a timeout to prevent hanging if the process doesn't respond to SIGKILL.
 async fn shutdown_probe_child(child: &mut tokio::process::Child) {
+    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
     let _ = child.kill().await;
-    let _ = child.wait().await;
+
+    // Wait with timeout to prevent hanging on zombie processes or slow cleanup
+    if timeout(SHUTDOWN_TIMEOUT, child.wait()).await.is_err() {
+        tracing::warn!("Timed out waiting for probe child to exit after kill");
+    }
 }
