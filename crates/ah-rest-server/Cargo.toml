@@ -136,6 +136,7 @@ validator = { workspace = true }
 
 [dev-dependencies]
 ah-access-pointd = { workspace = true }
+ah-cli = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-followerd = { workspace = true }
