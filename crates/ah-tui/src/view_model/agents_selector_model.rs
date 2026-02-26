@@ -1893,6 +1893,11 @@ impl ViewModel {
                     || is_non_interactive_arena,
             };
 
+            tracing::debug!(
+                "TUI launch_task: fs_snapshots value being passed = {:?}",
+                options.fs_snapshots
+            );
+
             builder = builder
                 .sandbox_profile(options.sandbox_profile.clone())
                 .fs_snapshots(options.fs_snapshots.clone())
@@ -4107,6 +4112,14 @@ impl AdvancedLaunchOptions {
             allow_egress: settings.allow_network(),
             record_output: settings.record_output(),
             arena_non_interactive: settings.arena_non_interactive(),
+            working_copy_mode: settings
+                .agent_working_copy_mode
+                .clone()
+                .unwrap_or_else(|| "in-place".to_string()),
+            fs_snapshots: settings
+                .agent_fs_snapshots_provider
+                .clone()
+                .unwrap_or_else(|| "disable".to_string()),
             ..Self::default()
         }
     }

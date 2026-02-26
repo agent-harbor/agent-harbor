@@ -221,6 +221,7 @@ impl AgentExecutor {
         model: &str,
         prompt: &str,
         working_copy_mode: WorkingCopyMode,
+        fs_snapshots: Option<&str>,
         cwd: Option<&Path>,
         snapshot_id: Option<String>,
         with_recording: bool,
@@ -259,6 +260,15 @@ impl AgentExecutor {
             WorkingCopyMode::InPlace => {
                 agent_args.push("--working-copy".to_string());
                 agent_args.push("in-place".to_string());
+            }
+        }
+
+        // Add fs-snapshots parameter if specified and not "disable"
+        if let Some(provider) = fs_snapshots {
+            let trimmed = provider.trim();
+            if !trimmed.is_empty() && trimmed != "disable" {
+                agent_args.push("--fs-snapshots".to_string());
+                agent_args.push(trimmed.to_string());
             }
         }
 
@@ -400,6 +410,7 @@ impl AgentExecutor {
             model,
             prompt,
             working_copy_mode,
+            None, // fs_snapshots: default None for backwards compatibility
             cwd,
             snapshot_id,
             with_recording,
@@ -452,6 +463,7 @@ impl AgentExecutor {
             &model.model,
             params.description(),
             *params.working_copy_mode(),
+            params.fs_snapshots(),
             cwd,
             snapshot_id,
             params.record(),
@@ -703,6 +715,7 @@ impl AgentExecutor {
                     &model,
                     &prompt,
                     working_copy_mode,
+                    None, // fs_snapshots: default None for backwards compatibility
                     cwd.as_deref(),
                     snapshot_id,
                     true, // spawn_agent_process always uses recording
@@ -809,6 +822,7 @@ mod tests {
                 "openai/gpt-5.2-codex/xhigh",
                 "prompt",
                 WorkingCopyMode::InPlace,
+                None, // fs_snapshots
                 None,
                 None,
                 false,

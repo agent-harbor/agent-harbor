@@ -2220,9 +2220,19 @@ where
             ];
 
             // Add fs-snapshots parameter if specified
+            // Skip if value is "disable" or empty, as these mean no explicit provider selection
             if let Some(fs_snapshots) = params.fs_snapshots() {
-                cmd_args.push("--fs-snapshots".to_string());
-                cmd_args.push(fs_snapshots.to_string());
+                let trimmed = fs_snapshots.trim();
+                if !trimmed.is_empty() && trimmed != "disable" {
+                    tracing::debug!("Adding --fs-snapshots flag with value: {}", trimmed);
+                    cmd_args.push("--fs-snapshots".to_string());
+                    cmd_args.push(trimmed.to_string());
+                } else {
+                    tracing::debug!(
+                        "Skipping --fs-snapshots flag (value is '{}', which means auto-detect)",
+                        fs_snapshots
+                    );
+                }
             }
 
             // Add task-id parameter for branch creation
