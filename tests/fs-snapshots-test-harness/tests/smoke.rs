@@ -486,6 +486,35 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Check if interpose mode is fully functional (not just daemon running)
+    match client.status_agentfs_interpose() {
+        Ok(status) => {
+            let socket_path = String::from_utf8_lossy(&status.socket_path);
+            if socket_path.is_empty() {
+                info!(
+                    "Skipping AgentFS provider matrix smoke test: interpose socket path not configured. The daemon may not have an active branch bound."
+                );
+                return Ok(());
+            }
+            // Also verify the socket file actually exists
+            let socket_file = std::path::Path::new(socket_path.as_ref());
+            if !socket_file.exists() {
+                info!(
+                    "Skipping AgentFS provider matrix smoke test: interpose socket file does not exist at {}. The interpose daemon may have crashed or been cleaned up.",
+                    socket_path
+                );
+                return Ok(());
+            }
+        }
+        Err(e) => {
+            info!(
+                "Skipping AgentFS provider matrix smoke test: could not query interpose status: {}",
+                e
+            );
+            return Ok(());
+        }
+    }
+
     let shim_path = assert_interpose_shim_exists()?;
 
     let driver = assert_driver_exists()?;

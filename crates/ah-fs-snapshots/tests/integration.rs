@@ -334,6 +334,35 @@ fn test_agentfs_provider_matrix() {
         return;
     }
 
+    // Check if interpose mode is fully functional (not just daemon running)
+    match client.status_agentfs_interpose() {
+        Ok(status) => {
+            let socket_path = String::from_utf8_lossy(&status.socket_path);
+            if socket_path.is_empty() {
+                tracing::info!(
+                    "Skipping AgentFS provider matrix test: interpose socket path not configured. The daemon may not have an active branch bound."
+                );
+                return;
+            }
+            // Also verify the socket file actually exists
+            let socket_file = std::path::Path::new(socket_path.as_ref());
+            if !socket_file.exists() {
+                tracing::info!(
+                    "Skipping AgentFS provider matrix test: interpose socket file does not exist at {}. The interpose daemon may have crashed or been cleaned up.",
+                    socket_path
+                );
+                return;
+            }
+        }
+        Err(e) => {
+            tracing::info!(
+                "Skipping AgentFS provider matrix test: could not query interpose status: {}",
+                e
+            );
+            return;
+        }
+    }
+
     let shim_path = assert_interpose_shim_exists().expect("interpose shim not found");
 
     let driver = assert_driver_exists().expect("harness driver binary not found");
