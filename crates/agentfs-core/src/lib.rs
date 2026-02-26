@@ -31,7 +31,7 @@ pub use vfs::{DirfdMapping, FsCore, PID};
 #[cfg(test)]
 pub mod testing;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};

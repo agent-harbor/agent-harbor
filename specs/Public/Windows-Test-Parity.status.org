@@ -46,8 +46,9 @@
     - Gated ACP live integration tests (`acp-client-runs-scenario`) to Unix because they use Tokio UDS
       types and IPC stream splitting not available on Windows.
     - Gated the `ah-harness-vm` Darwin lifecycle test to macOS because it depends on the darwin VM module.
-    - Full workspace build now fails in the `ah-harness-vm` Darwin lifecycle test on Windows; test gating
-      is in progress, and another full build is pending to find the next blocker.
+    - Gated `agentfs-core` unit tests to Unix because they rely on libc file-descriptor APIs.
+    - Full workspace build now fails in `agentfs-core` tests due to missing libc on Windows; gating is in
+      progress, and another full build is pending to find the next blocker.
 
 *** Key Source Files
     - Justfile - Defines `test-rust` and platform selectors.
