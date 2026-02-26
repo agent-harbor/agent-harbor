@@ -48,7 +48,14 @@ extern "C" {
         out_h: *mut u64,
     ) -> i32;
     fn af_read(fs: u64, h: u64, off: u64, buf: *mut u8, len: u32, out_read: *mut u32) -> i32;
-    fn af_write(fs: u64, h: u64, off: u64, buf: *const u8, len: u32, out_written: *mut u32) -> i32;
+    fn af_write(
+        fs: u64,
+        h: u64,
+        off: u64,
+        buf: *const u8,
+        len: u32,
+        out_written: *mut u32,
+    ) -> i32;
     fn af_close(fs: u64, h: u64) -> i32;
     fn af_control_request(
         fs: u64,
@@ -59,7 +66,7 @@ extern "C" {
         response_actual_len: *mut usize,
     ) -> i32;
     fn af_getattr(fs: u64, path: *const libc::c_char, out_attrs: *mut u8, attrs_size: usize)
-    -> i32;
+        -> i32;
     fn af_rmdir(fs: u64, path: *const libc::c_char) -> i32;
     fn af_unlink(fs: u64, path: *const libc::c_char) -> i32;
     fn af_symlink(fs: u64, target: *const libc::c_char, linkpath: *const libc::c_char) -> i32;
