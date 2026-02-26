@@ -13,7 +13,7 @@ use ah_config_types::repositories::{LocalProviderConfig, RepositoriesConfig};
 use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_core::{RepositoryInfo, RepositoryProvider, RepositoryState};
 use ah_local_db::connection::Database;
-use ah_repo::VcsRepo;
+use ah_repo::{VcsRepo, WorktreeInfo};
 use ah_repo_providers::LocalProvider;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
@@ -57,8 +57,11 @@ pub enum RepoCommands {
     /// Add a repository to the catalog
     Add(AddArgs),
 
-    /// Remove a repository from the catalog
-    Remove(RemoveArgs),
+    /// Forget a repository (remove from catalog without deleting files)
+    Forget(ForgetArgs),
+
+    /// Refresh the catalog by removing deleted repositories
+    Refresh(RefreshArgs),
 
     /// Branch management commands
     Branch(BranchArgs),
@@ -82,6 +85,10 @@ pub struct ListArgs {
     /// Sort by field (name, path, last-accessed)
     #[arg(long, default_value = "last-accessed")]
     pub sort: String,
+
+    /// Show worktrees grouped under each repository
+    #[arg(long)]
+    pub show_worktrees: bool,
 }
 
 /// Arguments for `ah repo scan`
@@ -95,9 +102,9 @@ pub struct ScanArgs {
     #[arg(long)]
     pub refresh: bool,
 
-    /// Maximum directory depth to scan
-    #[arg(long)]
-    pub max_depth: Option<usize>,
+    /// Directory depth to scan (default: 1)
+    #[arg(long, default_value = "1")]
+    pub depth: usize,
 
     /// Exclude patterns (glob syntax)
     #[arg(long)]
@@ -107,16 +114,21 @@ pub struct ScanArgs {
 /// Arguments for `ah repo show`
 #[derive(Debug, Clone, Args)]
 pub struct ShowArgs {
-    /// Repository path or ID
-    pub repository: String,
+    /// Repository name to look up
+    #[arg(long = "repo-name")]
+    pub repo_name: Option<String>,
 
-    /// Show branches
+    /// Repository ID to look up
+    #[arg(long = "repo-id")]
+    pub repo_id: Option<String>,
+
+    /// Repository path to look up
+    #[arg(long = "repo-path")]
+    pub repo_path: Option<PathBuf>,
+
+    /// Show all branches
     #[arg(long)]
     pub branches: bool,
-
-    /// Show commit history (last N commits)
-    #[arg(long)]
-    pub commits: Option<usize>,
 }
 
 /// Arguments for `ah repo add`
@@ -130,14 +142,26 @@ pub struct AddArgs {
     pub name: Option<String>,
 }
 
-/// Arguments for `ah repo remove`
+/// Arguments for `ah repo refresh`
 #[derive(Debug, Clone, Args)]
-pub struct RemoveArgs {
+pub struct RefreshArgs {
+    /// Perform a dry run (show what would be removed without removing)
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Skip confirmation prompt
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+/// Arguments for `ah repo forget`
+#[derive(Debug, Clone, Args)]
+pub struct ForgetArgs {
     /// Repository path or ID (not required if --all is used)
     #[arg(required_unless_present = "all")]
     pub repository: Option<String>,
 
-    /// Remove all repositories from the catalog
+    /// Forget all repositories from the catalog
     #[arg(long, conflicts_with = "repository")]
     pub all: bool,
 
@@ -168,9 +192,11 @@ impl RepoArgs {
             RepoCommands::List(args) => {
                 let repos = list_repositories(&registry, &args).await?;
                 if self.json {
-                    print_repositories_json(&repos)?;
+                    print_repositories_json(&repos, &registry, args.show_worktrees)?;
+                } else if args.show_worktrees {
+                    print_repositories_with_worktrees(&repos, &registry, self.compact)?;
                 } else {
-                    print_repositories_table(&repos, self.compact)?;
+                    print_repositories_table(&repos, &registry, self.compact)?;
                 }
             }
             RepoCommands::Scan(args) => {
@@ -182,8 +208,11 @@ impl RepoArgs {
             RepoCommands::Add(args) => {
                 add_repository(&registry, &args, self.json).await?;
             }
-            RepoCommands::Remove(args) => {
-                remove_repository(&registry, &args, self.json).await?;
+            RepoCommands::Forget(args) => {
+                forget_repository(&registry, &args, self.json).await?;
+            }
+            RepoCommands::Refresh(args) => {
+                refresh_catalog(&registry, &args, self.json).await?;
             }
             RepoCommands::Branch(mut args) => {
                 // Propagate global --json flag to branch subcommand
@@ -250,6 +279,16 @@ async fn list_repositories(
         registry.list_all().await?
     };
 
+    // Filter out worktrees - only show main repositories
+    // Worktrees will be displayed under their parent repo with --show-worktrees
+    repos.retain(|repo| {
+        registry
+            .get_vcs_repo(&repo.path)
+            .ok()
+            .map(|vcs| !vcs.is_worktree())
+            .unwrap_or(true) // Keep non-Git repos or if detection fails
+    });
+
     // Filter by provider if specified
     if let Some(_provider_name) = &args.provider {
         repos.retain(|_repo| {
@@ -276,10 +315,70 @@ async fn list_repositories(
     Ok(repos)
 }
 
+/// Get worktree count for a repository.
+fn get_worktree_count(registry: &RepositoryRegistry, repo: &RepositoryInfo) -> usize {
+    registry
+        .get_vcs_repo(&repo.path)
+        .ok()
+        .and_then(|vcs| vcs.list_worktrees().ok())
+        .map(|wts| wts.len())
+        .unwrap_or(0)
+}
+
+/// Get worktrees for a repository.
+fn get_worktrees(registry: &RepositoryRegistry, repo: &RepositoryInfo) -> Vec<WorktreeInfo> {
+    registry
+        .get_vcs_repo(&repo.path)
+        .ok()
+        .and_then(|vcs| vcs.list_worktrees().ok())
+        .unwrap_or_default()
+}
+
 /// Print repositories in JSON format.
-fn print_repositories_json(repos: &[RepositoryInfo]) -> Result<()> {
+fn print_repositories_json(
+    repos: &[RepositoryInfo],
+    registry: &RepositoryRegistry,
+    include_worktrees: bool,
+) -> Result<()> {
+    let repos_with_worktrees: Vec<_> = repos
+        .iter()
+        .map(|repo| {
+            let worktrees = get_worktrees(registry, repo);
+            let ah_managed = worktrees.iter().filter(|w| w.is_ah_managed).count();
+            let unmanaged = worktrees.iter().filter(|w| !w.is_ah_managed).count();
+
+            let mut repo_json = json!({
+                "id": repo.id,
+                "name": repo.name,
+                "path": repo.path,
+                "remote_url": repo.remote_url,
+                "current_branch": repo.current_branch,
+                "vcs_type": format!("{:?}", repo.vcs_type),
+                "state": format!("{}", repo.state),
+                "worktree_count": worktrees.len(),
+                "worktrees_ah_managed": ah_managed,
+                "worktrees_unmanaged": unmanaged,
+            });
+
+            if include_worktrees {
+                repo_json["worktrees"] = json!(
+                    worktrees
+                        .iter()
+                        .map(|w| json!({
+                            "path": w.path,
+                            "branch": w.branch,
+                            "is_ah_managed": w.is_ah_managed,
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
+
+            repo_json
+        })
+        .collect();
+
     let json = json!({
-        "repositories": repos,
+        "repositories": repos_with_worktrees,
         "count": repos.len()
     });
     println!("{}", serde_json::to_string_pretty(&json)?);
@@ -292,7 +391,11 @@ fn print_repositories_json(repos: &[RepositoryInfo]) -> Result<()> {
 /// that adapts to the current terminal width, ensuring columns are never truncated
 /// in the middle of content. The table uses percentage-based column widths to
 /// distribute space appropriately.
-fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<()> {
+fn print_repositories_table(
+    repos: &[RepositoryInfo],
+    registry: &RepositoryRegistry,
+    compact: bool,
+) -> Result<()> {
     if repos.is_empty() {
         println!("No repositories found.");
         return Ok(());
@@ -300,11 +403,16 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
 
     // Build the grid table with headers
     let mut table = if compact {
-        GridTable::new().compact(true).headers(vec!["Name", "Path", "Branch"])
+        GridTable::new().compact(true).headers(vec!["Name", "Path", "Branch", "WT"])
     } else {
-        GridTable::new()
-            .title("Repositories")
-            .headers(vec!["Name", "Path", "Branch", "State", "VCS"])
+        GridTable::new().title("Repositories").headers(vec![
+            "Name",
+            "Path",
+            "Branch",
+            "State",
+            "VCS",
+            "Worktrees",
+        ])
     };
 
     // Build data rows
@@ -312,12 +420,15 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
         let icon = get_repo_icon(repo);
         let branch = repo.current_branch.as_deref().unwrap_or("-");
         let path_str = abbreviate_home_dir(&repo.path);
+        let worktree_count = get_worktree_count(registry, repo);
+        let wt_str = worktree_count.to_string();
 
         if compact {
             table = table.row(vec![
                 StyledCell::new(&repo.name),
                 StyledCell::new(&path_str),
                 StyledCell::new(branch),
+                StyledCell::new(&wt_str),
             ]);
         } else {
             let state_style = get_state_style(&repo.state);
@@ -331,12 +442,102 @@ fn print_repositories_table(repos: &[RepositoryInfo], compact: bool) -> Result<(
                 StyledCell::new(branch),
                 StyledCell::styled(state_with_icon, state_style),
                 StyledCell::new(format!("{:?}", repo.vcs_type)),
+                StyledCell::new(&wt_str),
             ]);
         }
     }
 
     print!("{}", table.render());
     println!("Total: {} repositories", repos.len());
+
+    Ok(())
+}
+
+/// Print repositories with their worktrees grouped together.
+///
+/// Each repository is displayed in its own table section with its worktrees
+/// listed underneath, allowing users to see the relationship between
+/// main repositories and their associated worktrees.
+fn print_repositories_with_worktrees(
+    repos: &[RepositoryInfo],
+    registry: &RepositoryRegistry,
+    compact: bool,
+) -> Result<()> {
+    if repos.is_empty() {
+        println!("No repositories found.");
+        return Ok(());
+    }
+
+    let mut total_worktrees = 0;
+
+    for repo in repos {
+        let worktrees = get_worktrees(registry, repo);
+        total_worktrees += worktrees.len();
+
+        // Print repository header
+        let icon = get_repo_icon(repo);
+        println!(
+            "\n{} {} ({})",
+            icon,
+            repo.name.clone().bold(),
+            abbreviate_home_dir(&repo.path)
+        );
+
+        if worktrees.is_empty() {
+            println!("  No worktrees");
+            continue;
+        }
+
+        // Build worktree table
+        let mut table = if compact {
+            GridTable::new().compact(true).headers(vec!["Path", "Branch", "Type"])
+        } else {
+            GridTable::new().headers(vec!["Path", "Branch", "Type"])
+        };
+
+        for wt in &worktrees {
+            let wt_path = abbreviate_home_dir(&wt.path);
+            let branch = if wt.branch.is_empty() {
+                "(no branch)".to_string()
+            } else {
+                wt.branch.clone()
+            };
+            let wt_type = if wt.is_ah_managed {
+                "AH-managed"
+            } else {
+                "Manual"
+            };
+
+            // Highlight main worktree (same path as repo)
+            let is_main = wt.path == repo.path;
+            if is_main {
+                table = table.row(vec![
+                    StyledCell::styled(&wt_path, Style::default().add_modifier(Modifier::BOLD)),
+                    StyledCell::styled(&branch, Style::default().add_modifier(Modifier::BOLD)),
+                    StyledCell::styled("Main", Style::default().fg(Color::Cyan)),
+                ]);
+            } else {
+                let type_style = if wt.is_ah_managed {
+                    Style::default().fg(Color::Green)
+                } else {
+                    Style::default().fg(Color::Yellow)
+                };
+                table = table.row(vec![
+                    StyledCell::new(&wt_path),
+                    StyledCell::new(&branch),
+                    StyledCell::styled(wt_type, type_style),
+                ]);
+            }
+        }
+
+        print!("{}", table.render());
+    }
+
+    println!(
+        "\nTotal: {} repositories, {} worktrees",
+        repos.len(),
+        total_worktrees
+    );
 
     Ok(())
 }
@@ -417,8 +618,7 @@ async fn scan_repositories(
 
     let mut provider = LocalProvider::new(scan_paths.clone());
 
-    let max_depth = args.max_depth.unwrap_or(local_config.max_depth);
-    provider = provider.with_max_depth(max_depth);
+    provider = provider.with_max_depth(args.depth);
 
     let mut exclude_patterns = local_config.exclude_patterns.clone();
     exclude_patterns.extend(args.exclude.clone());
@@ -501,14 +701,51 @@ async fn show_repository(
     args: &ShowArgs,
     json_output: bool,
 ) -> Result<()> {
-    // Try to find repository by ID or path
-    let repo = match registry.get_by_id(&args.repository).await? {
-        Some(r) => r,
-        None => {
-            let path = PathBuf::from(&args.repository);
-            registry.get_by_path(&path).await?.context("Repository not found")?
-        }
+    // Require at least one identifier
+    if args.repo_id.is_none() && args.repo_name.is_none() && args.repo_path.is_none() {
+        anyhow::bail!(
+            "At least one of --repo-id, --repo-name, or --repo-path must be specified.\n\
+             Use 'ah repo list' to see available repositories."
+        );
+    }
+
+    // Try to find repository by the provided identifier(s)
+    let repo = if let Some(id) = &args.repo_id {
+        registry
+            .get_by_id(id)
+            .await?
+            .context("Repository not found with the specified ID")?
+    } else if let Some(path) = &args.repo_path {
+        registry
+            .get_by_path(path)
+            .await?
+            .context("Repository not found at the specified path")?
+    } else if let Some(name) = &args.repo_name {
+        // Search by name
+        let results = registry.search(name).await?;
+        results
+            .into_iter()
+            .find(|r| r.name.eq_ignore_ascii_case(name))
+            .context("Repository not found with the specified name")?
+    } else {
+        unreachable!("Already checked that at least one identifier is provided")
     };
+
+    // Get VCS repo for additional info
+    let vcs_repo = registry.get_vcs_repo(&repo.path).ok();
+
+    // Get branch count
+    let branch_count = vcs_repo
+        .as_ref()
+        .and_then(|vcs| vcs.branches().ok())
+        .map(|b| b.len())
+        .unwrap_or(0);
+
+    // Get worktree info
+    let worktrees = vcs_repo.as_ref().and_then(|vcs| vcs.list_worktrees().ok()).unwrap_or_default();
+
+    let (ah_managed_worktrees, unmanaged_worktrees): (Vec<_>, Vec<_>) =
+        worktrees.iter().partition(|w| w.is_ah_managed);
 
     if json_output {
         let mut data = json!({
@@ -520,12 +757,23 @@ async fn show_repository(
             "vcs_type": format!("{:?}", repo.vcs_type),
             "state": format!("{}", repo.state),
             "metadata": repo.metadata,
+            "branch_count": branch_count,
+            "worktrees": {
+                "total": worktrees.len(),
+                "ah_managed": ah_managed_worktrees.len(),
+                "unmanaged": unmanaged_worktrees.len(),
+                "list": worktrees.iter().map(|w| json!({
+                    "path": w.path,
+                    "branch": w.branch,
+                    "is_ah_managed": w.is_ah_managed,
+                })).collect::<Vec<_>>(),
+            },
         });
 
         // Add branches if requested
         if args.branches {
-            if let Ok(vcs_repo) = registry.get_vcs_repo(&repo.path) {
-                if let Ok(branches) = vcs_repo.branches() {
+            if let Some(vcs) = &vcs_repo {
+                if let Ok(branches) = vcs.branches() {
                     data["branches"] = json!(branches);
                 }
             }
@@ -548,6 +796,15 @@ async fn show_repository(
             println!("  Branch:       {}", branch);
         }
 
+        // Show branch and worktree counts
+        println!("  Branches:     {}", branch_count);
+        println!(
+            "  Worktrees:    {} total ({} AH-managed, {} unmanaged)",
+            worktrees.len(),
+            ah_managed_worktrees.len(),
+            unmanaged_worktrees.len()
+        );
+
         // Show metadata if any
         if !repo.metadata.is_empty() {
             println!("\n  Metadata:");
@@ -558,8 +815,8 @@ async fn show_repository(
 
         // Show branches if requested
         if args.branches {
-            if let Ok(vcs_repo) = registry.get_vcs_repo(&repo.path) {
-                if let Ok(branches) = vcs_repo.branches() {
+            if let Some(vcs) = &vcs_repo {
+                if let Ok(branches) = vcs.branches() {
                     println!("\n  Branches:");
                     for branch in branches {
                         println!("    {}", branch);
@@ -568,10 +825,22 @@ async fn show_repository(
             }
         }
 
-        // Show commits if requested
-        if let Some(count) = args.commits {
-            println!("\n  Recent commits:");
-            println!("    (Not yet implemented - showing last {} commits)", count);
+        // Show worktree details if there are any non-main worktrees
+        if worktrees.len() > 1 {
+            println!("\n  Worktree details:");
+            for wt in &worktrees {
+                let managed_indicator = if wt.is_ah_managed { " (AH)" } else { "" };
+                println!(
+                    "    {} [{}]{}",
+                    wt.path.display(),
+                    if wt.branch.is_empty() {
+                        "(no branch)"
+                    } else {
+                        &wt.branch
+                    },
+                    managed_indicator
+                );
+            }
         }
     }
 
@@ -643,14 +912,14 @@ async fn add_repository(
     Ok(())
 }
 
-/// Remove a repository from the catalog.
-async fn remove_repository(
+/// Forget a repository (remove from catalog without deleting files).
+async fn forget_repository(
     registry: &RepositoryRegistry,
-    args: &RemoveArgs,
+    args: &ForgetArgs,
     json_output: bool,
 ) -> Result<()> {
     if args.all {
-        // Remove all repositories
+        // Forget all repositories
         let repos = registry.list_all().await?;
 
         if repos.is_empty() {
@@ -762,6 +1031,142 @@ async fn remove_repository(
             );
         } else {
             println!("✓ Removed repository: {}", repo.name);
+        }
+    }
+
+    Ok(())
+}
+
+/// Refresh the repository catalog by removing entries for deleted repositories.
+///
+/// This function checks all repositories in the catalog and removes those
+/// whose filesystem paths no longer exist.
+async fn refresh_catalog(
+    registry: &RepositoryRegistry,
+    args: &RefreshArgs,
+    json_output: bool,
+) -> Result<()> {
+    let repos = registry.list_all().await?;
+
+    // Find repositories that no longer exist on the filesystem
+    let missing_repos: Vec<_> = repos.iter().filter(|repo| !repo.path.exists()).cloned().collect();
+
+    if missing_repos.is_empty() {
+        if json_output {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "removed": 0,
+                    "checked": repos.len(),
+                    "message": "All repositories are accessible"
+                }))?
+            );
+        } else {
+            println!(
+                "✔ All {} repositories are accessible. Nothing to remove.",
+                repos.len()
+            );
+        }
+        return Ok(());
+    }
+
+    // Show what will be removed
+    if !json_output {
+        println!(
+            "Found {} repositories that no longer exist:",
+            missing_repos.len()
+        );
+        for repo in &missing_repos {
+            println!("  {} {}", "✗".red(), repo.path.display());
+        }
+        println!();
+    }
+
+    // Dry run - just show what would be removed
+    if args.dry_run {
+        if json_output {
+            let paths: Vec<_> = missing_repos
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": r.id,
+                        "name": r.name,
+                        "path": r.path.display().to_string()
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "dry_run": true,
+                    "would_remove": paths.len(),
+                    "checked": repos.len(),
+                    "repositories": paths
+                }))?
+            );
+        } else {
+            println!(
+                "Dry run: would remove {} repositories. Use without --dry-run to apply.",
+                missing_repos.len()
+            );
+        }
+        return Ok(());
+    }
+
+    // Confirm deletion unless --yes flag is set
+    if !args.yes && !json_output {
+        print!(
+            "Remove {} missing repositories from catalog? [y/N] ",
+            missing_repos.len()
+        );
+        io::stdout().flush()?;
+
+        let mut response = String::new();
+        io::stdin().read_line(&mut response)?;
+
+        if !response.trim().eq_ignore_ascii_case("y") {
+            println!("Cancelled.");
+            return Ok(());
+        }
+    }
+
+    // Remove missing repositories
+    let mut removed_count = 0;
+    let mut errors = Vec::new();
+
+    for repo in &missing_repos {
+        match registry.remove(&repo.id).await {
+            Ok(()) => {
+                removed_count += 1;
+                if !json_output {
+                    println!("  ✓ Removed: {} ({})", repo.name, repo.path.display());
+                }
+            }
+            Err(e) => {
+                errors.push((repo.name.clone(), e.to_string()));
+                if !json_output {
+                    eprintln!("  ✗ Failed to remove {}: {}", repo.name, e);
+                }
+            }
+        }
+    }
+
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "removed": removed_count,
+                "checked": repos.len(),
+                "errors": errors
+            }))?
+        );
+    } else {
+        println!(
+            "\n✓ Removed {} missing repositories from catalog",
+            removed_count
+        );
+        if !errors.is_empty() {
+            println!("  Errors: {}", errors.len());
         }
     }
 

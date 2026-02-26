@@ -38,13 +38,13 @@ ah repo list
 Output example:
 
 ```
-┌──────┬─────────────────────┬──────────────────────────────┬────────┬─────────┬──────┐
-│ Icon │ Name                │ Path                         │ Branch │ State   │ VCS  │
-├──────┼─────────────────────┼──────────────────────────────┼────────┼─────────┼──────┤
-│ 📁   │ agent-harbor        │ /home/user/code/ah-tmp       │ main   │ healthy │ Git  │
-│ 📁   │ my-project          │ /home/user/projects/app      │ dev    │ healthy │ Git  │
-│ 🌐   │ remote-repo         │ /home/user/code/remote       │ main   │ healthy │ Git  │
-└──────┴─────────────────────┴──────────────────────────────┴────────┴─────────┴──────┘
+┌──────┬─────────────────────┬──────────────────────────────┬────────┬─────────┬──────┬───────────┐
+│ Icon │ Name                │ Path                         │ Branch │ State   │ VCS  │ Worktrees │
+├──────┼─────────────────────┼──────────────────────────────┼────────┼─────────┼──────┼───────────┤
+│ 📁   │ agent-harbor        │ /home/user/code/ah-tmp       │ main   │ healthy │ Git  │ 5         │
+│ 📁   │ my-project          │ /home/user/projects/app      │ dev    │ healthy │ Git  │ 1         │
+│ 🌐   │ remote-repo         │ /home/user/code/remote       │ main   │ healthy │ Git  │ 2         │
+└──────┴─────────────────────┴──────────────────────────────┴────────┴─────────┴──────┴───────────┘
 
 Total: 3 repositories
 ```
@@ -56,13 +56,27 @@ Icons indicate:
 - ⚠️ = Inaccessible repository
 - 🔄 = Repository with uncommitted changes
 
+### Viewing Worktrees
+
+To see all repositories grouped with their worktrees:
+
+```bash
+ah repo list --show-worktrees
+```
+
+This displays each repository with its worktrees in separate tables, showing:
+
+- Path to the worktree
+- Current branch
+- Type: Main, AH-managed, or Manual
+
 ## Common Use Cases
 
 ### Scanning Specific Directories
 
 ```bash
 # Scan your entire home directory (with depth limit)
-ah repo scan --path ~ --max-depth 3
+ah repo scan --path ~ --depth 3
 
 # Scan multiple directories (run multiple times)
 ah repo scan --path ~/work
@@ -83,19 +97,28 @@ ah repo list --local
 
 # Compact output
 ah repo list --compact
+
+# Show worktrees grouped by repository
+ah repo list --show-worktrees
 ```
 
 ### Working with Specific Repositories
 
 ```bash
-# Get detailed info
-ah repo show ~/code/my-project
+# Get detailed info by path
+ah repo show --repo-path ~/code/my-project
+
+# Get detailed info by name
+ah repo show --repo-name my-project
+
+# Get detailed info by ID
+ah repo show --repo-id abc123
 
 # See all branches
-ah repo show ~/code/my-project --branches
+ah repo show --repo-path ~/code/my-project --branches
 
 # Machine-readable output
-ah repo show ~/code/my-project --json
+ah repo show --repo-name my-project --json
 ```
 
 ### Managing Your Catalog
@@ -104,11 +127,20 @@ ah repo show ~/code/my-project --json
 # Add a repository manually
 ah repo add ~/new-project --name "New Project"
 
-# Remove a repository from catalog (doesn't delete files)
-ah repo remove ~/old-project
+# Forget a repository from catalog (doesn't delete files)
+ah repo forget ~/old-project
 
-# Force remove without confirmation
-ah repo remove ~/old-project --yes
+# Force forget without confirmation
+ah repo forget ~/old-project --yes
+
+# Refresh catalog - remove entries for deleted repos
+ah repo refresh
+
+# Dry run - see what would be removed
+ah repo refresh --dry-run
+
+# Auto-confirm removal of stale entries
+ah repo refresh --yes
 ```
 
 ## Advanced Usage
@@ -150,7 +182,7 @@ max-cached-repos = 10000
 [repositories.local]
 enabled = true
 scan-paths = ["~/code", "~/work", "~/projects"]
-max-depth = 3
+depth = 3
 exclude-patterns = ["node_modules", "target", "build", ".git"]
 follow-symlinks = false
 scan-on-startup = true
@@ -204,14 +236,14 @@ ah repo list --search backend
 ah repo show ~/code/backend-service --branches
 
 # End of day: clean up old projects
-ah repo remove ~/code/old-prototype --yes
+ah repo forget ~/code/old-prototype --yes
 ```
 
 ### Team Setup
 
 ```bash
 # Initial setup on new machine
-ah repo scan --path ~/workspace --max-depth 2
+ah repo scan --path ~/workspace --depth 2
 
 # Verify all team repositories found
 ah repo list --json | jq -r '.repositories[].name'

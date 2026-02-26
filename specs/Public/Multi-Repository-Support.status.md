@@ -308,14 +308,14 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] Support remote URLs (validation via VcsRepo)
   - [x] Add `--name` flag for custom naming
   - [x] Validate repository before adding
-- [x] Implement `ah repo remove` command
+- [x] Implement `ah repo forget` command (renamed from `ah repo remove`)
   - [x] Support by path or ID
   - [x] Add confirmation prompt (--yes to skip)
   - [x] Clean up metadata (CASCADE DELETE)
 - [x] Implement `ah repo scan` command
   - [x] Add `--path` flag for custom scan root
   - [x] Add `--refresh` flag to clear cache
-  - [x] Add `--max-depth` and `--exclude` flags
+  - [x] Add `--depth` and `--exclude` flags
   - [x] Show progress and summary
   - [x] Display summary of found repositories
 - [x] Implement `ah repo show` command
@@ -769,16 +769,8 @@ This status document tracks the implementation of multi-repository support in Ag
   - [x] Display detailed branch info
   - [ ] Show recent commits (deferred - requires additional VcsRepo method)
   - [x] Support `--json` output
-- [x] Implement `ah repo branch create` command
-  - [x] Add `--from` flag for base branch
-  - [x] Add `--checkout` flag
-  - [x] Validate branch name
-  - [x] Check for protected branch patterns
-- [x] Implement `ah repo branch delete` command
-  - [x] Add `--force` flag
-  - [x] Add `--remote` flag to delete remote branch (noted as TODO in code)
-  - [x] Prevent deletion of protected branches without force
-  - [x] Add confirmation prompt
+- [x] ~~Implement `ah repo branch create` command~~ (removed - use native VCS commands: `git branch`, `git checkout -b`)
+- [x] ~~Implement `ah repo branch delete` command~~ (removed - use native VCS commands: `git branch -d`)
 - [x] ~~Implement `ah repo branch switch` command~~ (removed - use native VCS commands)
 - [x] ~~Implement `ah repo branch rename` command~~ (removed - use native VCS commands)
 - [x] ~~Implement `ah repo branch cleanup` command~~ (removed - use native VCS commands)
@@ -793,8 +785,8 @@ This status document tracks the implementation of multi-repository support in Ag
 
 **Notes**:
 
-- Implemented in `crates/ah-cli/src/branch.rs` (~700 lines after removing switch/rename/cleanup)
-- Added VcsRepo methods in `crates/ah-repo/src/repo.rs`: `create_branch_from()`, `delete_branch()`, `has_uncommitted_changes()`
+- Implemented in `crates/ah-cli/src/branch.rs` (~500 lines after removing create/delete/switch/rename/cleanup)
+- VcsRepo methods for branch operations remain available in `crates/ah-repo/src/repo.rs` for programmatic use
 - 8 unit tests for CLI helpers (relative time formatting, branch icons)
 - All commands support `--json` flag for machine-readable output
 - Table formatting uses GridTable with branch state icons (`*`, `○`, `✓`, `!`)

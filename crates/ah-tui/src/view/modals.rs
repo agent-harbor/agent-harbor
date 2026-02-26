@@ -87,18 +87,7 @@ pub fn render_modals(
                 );
             }
         }
-        ModalState::BranchCreation => {
-            // Render branch creation dialog
-            if let Some(branch_creation) = &view_model.branch_creation {
-                super::branch_creation::render_branch_creation_dialog(
-                    frame,
-                    branch_creation,
-                    area,
-                    theme,
-                    hit_registry,
-                );
-            }
-        }
+        // NOTE: ModalState::BranchCreation removed - feature was buggy
         ModalState::ModelSearch => {
             // Use the actual modal data from view_model
             if let Some(modal) = &view_model.active_modal {

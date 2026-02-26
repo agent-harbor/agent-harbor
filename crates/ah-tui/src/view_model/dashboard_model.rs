@@ -6986,9 +6986,7 @@ fn create_modal_view_model(
             })
         }
         ModalState::TaskInfo => None,
-        // BranchCreation uses its own dedicated BranchCreationViewModel, not the generic
-        // ModalViewModel pattern, so we return None here.
-        ModalState::BranchCreation => None,
+        // NOTE: ModalState::BranchCreation removed - feature was buggy
     }
 }
 

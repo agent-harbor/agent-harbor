@@ -98,36 +98,14 @@ pub fn render_branch_selector(
         .border_style(Style::default().fg(theme.border));
     frame.render_widget(input_block, layout[0]);
 
-    // Calculate button width for "+ New" button
-    let button_text = " + New ";
-    let button_width = button_text.len() as u16;
-
-    // Input area (leave space for the button on the right)
+    // NOTE: "+ New" button removed - branch creation feature was buggy
+    // Input area uses full width now
     let input_area = Rect {
         x: layout[0].x,
         y: layout[0].y + 1,
-        width: layout[0].width.saturating_sub(button_width + 3),
+        width: layout[0].width,
         height: 1,
     };
-
-    // Button area (positioned to the right of the input)
-    let button_area = Rect {
-        x: layout[0].x + layout[0].width.saturating_sub(button_width + 1),
-        y: layout[0].y + 1,
-        width: button_width,
-        height: 1,
-    };
-
-    // Render the "+ New" button
-    let button_style = Style::default()
-        .fg(theme.surface)
-        .bg(theme.primary)
-        .add_modifier(Modifier::BOLD);
-    let button = Paragraph::new(button_text).style(button_style);
-    frame.render_widget(button, button_area);
-
-    // Register hit area for the button
-    hit_registry.register(button_area, MouseAction::CreateNewBranch);
 
     // Render input with placeholder text when empty (same style as repository selection)
     let input_text = if view_model.search_query.is_empty() {
@@ -190,6 +168,7 @@ pub fn render_branch_selector(
     }
 
     // Render keyboard shortcuts footer (same style as repository selection)
+    // NOTE: Ctrl+N hint removed - branch creation feature was buggy
     let footer_area = layout[2];
     let footer_text = Line::from(vec![
         Span::styled(
@@ -202,11 +181,6 @@ pub fn render_branch_selector(
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
         ),
         Span::styled(" Select  ", Style::default().fg(theme.text)),
-        Span::styled(
-            "Ctrl+N",
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" New  ", Style::default().fg(theme.text)),
         Span::styled(
             "Esc",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),

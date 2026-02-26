@@ -718,19 +718,22 @@ ah repo list [OPTIONS]
 
 DESCRIPTION
   List repositories from the local catalog. Shows repository name, path, current branch,
-  state (dirty/clean), and VCS type in a formatted table.
+  state (dirty/clean), VCS type, and worktree count in a formatted table. Worktrees
+  managed by Agent Harbor are not shown as separate rows.
 
 OPTIONS
   --local               Only show repositories discovered via local filesystem scanning
   --provider <NAME>     Filter by provider name (e.g., 'local')
   --search <QUERY>      Filter by repository name or path (case-insensitive substring match)
   --sort <FIELD>        Sort by: name, path, or last-accessed (default: name)
+  --show-worktrees      Display repositories grouped with their worktrees in separate tables
   --compact             Compact output format (no borders, minimal columns)
   --json                Output as JSON for automation
 
 EXAMPLES
   ah repo list
   ah repo list --search harbor --sort last-accessed
+  ah repo list --show-worktrees
   ah repo list --json | jq '.repositories[].name'
 ```
 
@@ -753,13 +756,13 @@ DESCRIPTION
 OPTIONS
   --path <PATH>         Directory path to scan (required)
   --refresh             Re-scan even if repositories are already in catalog
-  --max-depth <N>       Maximum directory depth to scan (default: no limit)
+  --depth <N>           Directory depth to scan (default: 1)
   --exclude <PATTERN>   Glob pattern to exclude (can be specified multiple times)
   --json                Output as JSON for automation
 
 EXAMPLES
   ah repo scan --path ~/code
-  ah repo scan --path ~/projects --max-depth 3
+  ah repo scan --path ~/projects --depth 3
   ah repo scan --path ~/work --exclude '**/archive/*' --refresh
 ```
 
@@ -768,25 +771,29 @@ Default exclusions: `node_modules`, `.git`, `target`, `build`, `dist`, `vendor`,
 #### ah repo show
 
 ```text
-ah repo show <PATH> [OPTIONS]
+ah repo show [OPTIONS]
 
 DESCRIPTION
-  Display detailed information about a specific repository.
+  Display detailed information about a specific repository including branch count
+  and worktree information.
 
 OPTIONS
+  --repo-name <NAME>    Repository name to look up
+  --repo-id <ID>        Repository ID to look up
+  --repo-path <PATH>    Repository path to look up
   --branches            Include list of all branches
   --json                Output as JSON for automation
 
-ARGUMENTS
-  PATH                  Repository path (absolute or relative)
+At least one of --repo-name, --repo-id, or --repo-path must be specified.
 
 EXAMPLES
-  ah repo show .
-  ah repo show ~/code/myproject --branches
-  ah repo show /home/user/repo --json
+  ah repo show --repo-path .
+  ah repo show --repo-name myproject --branches
+  ah repo show --repo-id abc123 --json
 ```
 
-Shows: ID, path, VCS type, state, remote URL, current branch, and optionally all branches.
+Shows: ID, name, path, VCS type, state, remote URL, current branch, branch count,
+worktree count (split by AH-managed and unmanaged), and optionally all branches.
 
 #### ah repo add
 
@@ -810,16 +817,17 @@ EXAMPLES
 
 Generates a unique ID from the repository's path hash and adds metadata to the catalog.
 
-#### ah repo remove
+#### ah repo forget
 
 ```text
-ah repo remove [PATH] [OPTIONS]
+ah repo forget [PATH] [OPTIONS]
 
 DESCRIPTION
-  Remove one or all repositories from the catalog. Requires confirmation unless --yes is specified.
+  Forget one or all repositories from the catalog. This removes the catalog entry
+  but does not delete the repository from disk. Requires confirmation unless --yes is specified.
 
 OPTIONS
-  --all                 Remove all repositories from the catalog
+  --all                 Forget all repositories from the catalog
   --yes                 Skip confirmation prompt
   --json                Output as JSON for automation
 
@@ -827,17 +835,47 @@ ARGUMENTS
   PATH                  Repository path (absolute or relative, not required if --all is used)
 
 EXAMPLES
-  ah repo remove ~/code/oldproject
-  ah repo remove /path/to/repo --yes
-  ah repo remove --all
-  ah repo remove --all --yes
+  ah repo forget ~/code/oldproject
+  ah repo forget /path/to/repo --yes
+  ah repo forget --all
+  ah repo forget --all --yes
 ```
 
 Only removes the catalog entry; does not delete the repository from disk.
 
+#### ah repo refresh
+
+```text
+ah repo refresh [OPTIONS]
+
+DESCRIPTION
+  Refresh the repository catalog by checking all registered repositories and removing
+  entries for those that no longer exist on the filesystem. This is useful for cleaning
+  up stale entries after repositories have been moved or deleted.
+
+OPTIONS
+  --dry-run             Show what would be removed without actually removing
+  --yes                 Skip confirmation prompt
+  --json                Output as JSON for automation
+
+EXAMPLES
+  ah repo refresh
+  ah repo refresh --dry-run
+  ah repo refresh --yes
+  ah repo refresh --json
+```
+
+Checks all repositories in the catalog and removes entries for paths that no longer exist.
+Does not discover new repositories (use `ah repo scan` for that).
+
 #### ah repo branch
 
-The `ah repo branch` command group provides comprehensive branch management capabilities for repositories in the catalog. All subcommands support the `-C/--directory` option to specify a repository by path, name, or ID from the catalog.
+The `ah repo branch` command group provides branch viewing capabilities for repositories in the catalog. All subcommands support the `-C/--directory` option to specify a repository by path, name, or ID from the catalog.
+
+> **Note**: For branch creation and deletion, use native VCS commands:
+>
+> - Create: `git branch <name>` or `git checkout -b <name>`
+> - Delete: `git branch -d <name>` or `git branch -D <name>` (force)
 
 ##### ah repo branch list
 
@@ -894,55 +932,6 @@ EXAMPLES
   ah repo branch show
   ah repo branch show main
   ah repo branch show feature/auth --json
-```
-
-##### ah repo branch create
-
-```text
-ah repo branch create <NAME> [OPTIONS]
-
-DESCRIPTION
-  Create a new branch. Validates the branch name against VCS rules and checks
-  for protected branch patterns.
-
-OPTIONS
-  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
-  --from <REF>                    Base branch or commit to create from (default: current branch)
-  -c, --checkout                  Checkout the new branch after creation
-  --json                          Output as JSON for automation
-
-ARGUMENTS
-  NAME                            Name of the new branch
-
-EXAMPLES
-  ah repo branch create feature/new-ui
-  ah repo branch create hotfix/bug-123 --from main --checkout
-  ah repo branch create experiment --from v1.2.0
-```
-
-##### ah repo branch delete
-
-```text
-ah repo branch delete <BRANCH>... [OPTIONS]
-
-DESCRIPTION
-  Delete one or more branches. Prompts for confirmation unless --yes is specified.
-  Protected branches require --force to delete.
-
-OPTIONS
-  -C, --directory <PATH|NAME|ID>  Repository path, catalog name, or ID (default: current directory)
-  -f, --force                     Force deletion even if the branch has unmerged changes
-  --remote                        Also delete the remote branch (requires push access)
-  -y, --yes                       Skip confirmation prompt
-  --json                          Output as JSON for automation
-
-ARGUMENTS
-  BRANCH                          Branch name(s) to delete (can specify multiple)
-
-EXAMPLES
-  ah repo branch delete old-feature
-  ah repo branch delete feature/done bugfix/fixed --yes
-  ah repo branch delete main --force  # Delete protected branch
 ```
 
 #### ah workspace list
