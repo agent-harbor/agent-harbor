@@ -3,51 +3,80 @@
 
 # Scenario: write_marker
 #
-# Purpose: Verify filesystem write isolation by having the agent create a
-# marker file. After execution, tests can verify:
-# - In "overlay" mode: marker exists in overlay, NOT in source
-# - In "git_worktree" mode: marker exists in worktree, NOT in original branch
-# - In "snapshot" mode: marker exists in working copy, original snapshot clean
-# - In "in_place" mode: marker exists directly (no isolation expected)
+# Purpose: Verify the REST API → TaskExecutor → ACP client flow for workspace
+# isolation with proper working_copy_mode propagation.
 #
-# The marker file has a unique name to avoid conflicts with existing files.
+# ARCHITECTURE NOTE:
 #
-# NOTE: Uses agentEdits which triggers write_text_file in ACP mode,
-# enabling real file operations for isolation verification.
+# Mock-agent operates as an ACP SERVER - it sends requests to the ACP CLIENT.
+# When mock-agent sends "agentEdits" with file content, the REST server's ACP
+# client (our production code) actually writes that file to the filesystem.
+#
+#   Mock-Agent (ACP Server)              REST Server (ACP Client)
+#   =====================               ========================
+#   Reads this scenario file            Receives ACP requests
+#   Sends agentEdits request:           Executes the request:
+#     "write .fs_test_marker"    →        Actually writes the file
+#
+# The `verifyWrite: true` flag tells the test harness to verify the file
+# was actually created by the ACP client.
+#
+# TEST VERIFICATION:
+#
+# After scenario execution, the test should verify:
+# - in_place mode: Marker file exists in the working directory
+# - git_worktree mode: Marker file exists in worktree, NOT in source
+# - overlay mode: Marker file exists in overlay, NOT in lower layer
+# - snapshot mode: Marker file exists in snapshot, NOT in original
 
 name: write_marker
-description: 'Agent creates a .fs_test_marker file for filesystem isolation verification'
+description: 'Agent writes marker file for FS isolation verification'
+tags: [acp, fs_verification]
 
-initialPrompt: 'Create a marker file named .fs_test_marker to verify filesystem isolation'
-
-repo:
-  init: true
+acp:
+  capabilities:
+    loadSession: false
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+    mcpCapabilities:
+      http: false
+      sse: false
 
 timeline:
+  # User asks the agent to create a marker file
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file named .fs_test_marker with content written_by_agent'
+
   # LLM thinks about the task
   - llmResponse:
       - think:
-          - relativeTime: 200
-            content: 'I need to create a marker file named .fs_test_marker with specific content.'
-      - assistant:
           - relativeTime: 100
-            content: "I'll create the marker file now."
+            content: "I'll create a marker file to verify filesystem isolation."
+      - assistant:
+          - relativeTime: 50
+            content: 'Creating marker file for filesystem verification...'
 
-  # Agent writes the marker file via ACP write_text_file
-  # This is the key event that triggers actual file operations in ACP mode
+  # Agent writes the marker file
   - agentEdits:
-      path: '.fs_test_marker'
-      linesAdded: 6
-      linesRemoved: 0
+      files:
+        - path: '.fs_test_marker'
+          content: 'written_by_agent'
+          mode: create
+      progress:
+        - [50, 'Creating marker file...']
+      verifyWrite: true
 
-  # LLM confirms completion
+  # LLM reports completion
   - llmResponse:
       - assistant:
-          - relativeTime: 150
-            content: "I've created the marker file .fs_test_marker with the verification content."
+          - relativeTime: 100
+            content: "I've created the marker file .fs_test_marker with the requested content."
+
+  # Signal scenario completion
+  - complete: true
 
 expect:
   exitCode: 0
-  artifacts:
-    - type: 'taskFile'
-      pattern: '.fs_test_marker'
