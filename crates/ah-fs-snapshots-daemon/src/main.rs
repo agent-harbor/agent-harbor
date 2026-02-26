@@ -69,20 +69,26 @@ async fn main() -> Result<()> {
     let socket_path =
         socket_path.unwrap_or_else(|| PathBuf::from(client::get_default_socket_path()));
 
-    // Initialize logging with ah_logging
-    // Initialize logging - fs-snapshots-daemon is not a TUI app
-    // It logs to console by default, or to file when --log-file/--log-dir is specified
+    // Initialize logging - fs-snapshots-daemon is not a TUI app.
+    // It logs to console by default, or to file when --log-file/--log-dir is specified.
     let log_level = logging.log_level.unwrap_or(CliLogLevel::Info);
     let log_level_str = log_level.to_string();
     let should_log_to_file = logging.log_file.is_some() || logging.log_dir.is_some();
 
-    // Determine the log directory for agentfs-daemon (reuse the same logic)
-    let log_dir_for_agentfs = get_log_directory();
+    // Use the --log-dir CLI argument when provided (e.g. from the start script which
+    // computes the worktree-isolated path as the unprivileged user), otherwise fall back
+    // to the platform default via get_log_directory().
+    let log_dir_for_agentfs = if let Some(ref dir) = logging.log_dir {
+        let path = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&path);
+        path
+    } else {
+        get_log_directory()
+    };
 
     if should_log_to_file {
         let level = log_level.into();
 
-        // Create component-specific log path in user's home directory (even when running as root)
         let mut log_path = log_dir_for_agentfs.clone();
         log_path.push("ah-fs-snapshots-daemon.log");
 

@@ -65,6 +65,18 @@ pub fn get_default_fuse_runtime_dir() -> String {
     ah_domain_types::get_default_fuse_runtime_dir().to_string_lossy().to_string()
 }
 
+/// Get the platform-specific default log directory for daemon logs.
+///
+/// This is a convenience function that delegates to `DaemonPaths::default().log_dir()`.
+///
+/// In production mode, returns a well-known system path shared across all workspaces.
+/// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
+///
+/// The path can be overridden via the `AH_FS_SNAPSHOTS_LOG_DIR` environment variable.
+pub fn get_default_log_dir() -> String {
+    ah_domain_types::get_default_log_dir().to_string_lossy().to_string()
+}
+
 /// Client for communicating with the filesystem snapshots daemon.
 #[derive(Clone, Debug)]
 pub struct DaemonClient {

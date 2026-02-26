@@ -278,7 +278,7 @@ pub struct DaemonState {
 impl DaemonState {
     pub fn new(log_level: String, log_to_file: bool, log_dir: std::path::PathBuf) -> Self {
         Self {
-            fuse_manager: Arc::new(AgentfsFuseManager::new()),
+            fuse_manager: Arc::new(AgentfsFuseManager::with_log_level(log_level.clone())),
             interpose_manager: Arc::new(AgentfsInterposeManager::new()),
             log_level,
             log_to_file,
@@ -1178,31 +1178,16 @@ impl Default for DaemonState {
     }
 }
 
-/// Get the standard log directory for the current user (handles sudo case)
+/// Get the standard log directory for the current user.
+///
+/// Delegates to `DaemonPaths::default().log_dir()`, which handles:
+/// - Platform-specific defaults (Linux vs macOS)
+/// - Worktree isolation in dev mode
+/// - `AH_FS_SNAPSHOTS_LOG_DIR` env var override
+///
+/// Ensures the directory exists before returning.
 pub fn get_log_directory() -> std::path::PathBuf {
-    // Allow callers/tests to override the log directory (useful in unprivileged runs).
-    if let Ok(dir) = std::env::var("AH_FS_SNAPSHOTS_LOG_DIR") {
-        let path = std::path::PathBuf::from(dir);
-        let _ = std::fs::create_dir_all(&path);
-        return path;
-    }
-
-    // Create component-specific log path in user's home directory (even when running as root)
-    let user_home = if let Ok(sudo_user) = std::env::var("SUDO_USER") {
-        // When run with sudo, try to get the original user's home directory
-        std::env::var(format!("HOME_{}", sudo_user)).unwrap_or_else(|_| {
-            // Fallback: construct path assuming standard macOS home directory location
-            format!("/Users/{}", sudo_user)
-        })
-    } else {
-        // Not run with sudo, use current user's home
-        std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())
-    };
-
-    let mut log_dir = std::path::PathBuf::from(user_home);
-    log_dir.push("Library");
-    log_dir.push("Logs");
-    log_dir.push("agent-harbor");
+    let log_dir = ah_domain_types::get_default_log_dir();
 
     // Ensure the directory exists
     std::fs::create_dir_all(&log_dir).ok();

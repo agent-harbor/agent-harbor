@@ -12,7 +12,7 @@ mod unix_only {
         AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
         AgentfsHostFsBackstore, AgentfsInterposeMountHints, AgentfsInterposeMountRequest,
         AgentfsInterposeStatusData, AgentfsMaterializationMode, AgentfsRamDiskBackstore,
-        DaemonClient, get_default_fuse_runtime_dir, get_default_mount_point,
+        DaemonClient, get_default_fuse_runtime_dir, get_default_log_dir, get_default_mount_point,
         get_default_socket_path,
     };
     use anyhow::Result;
@@ -46,6 +46,8 @@ mod unix_only {
         PrintMountPoint,
         /// Print the default FUSE runtime directory and exit (useful for scripts)
         PrintFuseRuntimeDir,
+        /// Print the default log directory and exit (useful for scripts)
+        PrintLogDir,
         /// Manage the AgentFS FUSE mount lifecycle
         #[command(subcommand)]
         Fuse(FuseCommand),
@@ -279,6 +281,11 @@ mod unix_only {
                 // Print the computed FUSE runtime directory and exit (useful for scripts
                 // that need to pass the path to sudo, where git worktree detection won't work)
                 writeln!(io::stdout(), "{}", get_default_fuse_runtime_dir())?;
+            }
+            Command::PrintLogDir => {
+                // Print the computed log directory and exit (useful for scripts
+                // that need the worktree-specific log directory)
+                writeln!(io::stdout(), "{}", get_default_log_dir())?;
             }
             Command::Fuse(cmd) => match cmd {
                 FuseCommand::Mount(args) => do_mount(&client, args)?,
