@@ -431,6 +431,17 @@ pub fn discover_yaml_tests_from_file(
     let parse_result = parse_yaml_file(path)?;
 
     let mut tests = parse_result.file.tests;
+
+    // Merge default_env into each test's env.
+    // Per-test env values take precedence over default_env values.
+    if !parse_result.file.default_env.is_empty() {
+        for test in &mut tests {
+            for (key, value) in &parse_result.file.default_env {
+                test.env.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+    }
+
     tests.sort_by(|a, b| a.id.cmp(&b.id));
 
     Ok(tests)
@@ -546,5 +557,104 @@ mod tests {
         assert_eq!(result.files_found, 0);
         assert_eq!(result.tests_parsed, 0);
         assert!(result.tests.is_empty());
+    }
+
+    // =========================================================================
+    // default_env merging tests
+    // =========================================================================
+
+    /// Verifies that default_env is merged into each test's env.
+    #[test]
+    fn test_default_env_merged_into_tests() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let yaml_path = temp.path().join("test.yml");
+
+        let yaml_content = r#"
+schema_version: 1
+default_env:
+  GLOBAL_VAR: "global_value"
+  OVERRIDE_VAR: "default"
+tests:
+  - id: test_no_env
+    description: Test without env
+    command: echo
+  - id: test_with_env
+    description: Test with env
+    command: echo
+    env:
+      LOCAL_VAR: "local_value"
+      OVERRIDE_VAR: "overridden"
+"#;
+
+        std::fs::File::create(&yaml_path)
+            .unwrap()
+            .write_all(yaml_content.as_bytes())
+            .unwrap();
+
+        let tests = discover_yaml_tests_from_file(&yaml_path).unwrap();
+
+        assert_eq!(tests.len(), 2);
+
+        // Test without env should have default_env values
+        let test_no_env = tests.iter().find(|t| t.id == "test_no_env").unwrap();
+        assert_eq!(
+            test_no_env.env.get("GLOBAL_VAR"),
+            Some(&"global_value".to_string())
+        );
+        assert_eq!(
+            test_no_env.env.get("OVERRIDE_VAR"),
+            Some(&"default".to_string())
+        );
+
+        // Test with env should have both default_env and local env, with local taking precedence
+        let test_with_env = tests.iter().find(|t| t.id == "test_with_env").unwrap();
+        assert_eq!(
+            test_with_env.env.get("GLOBAL_VAR"),
+            Some(&"global_value".to_string())
+        );
+        assert_eq!(
+            test_with_env.env.get("LOCAL_VAR"),
+            Some(&"local_value".to_string())
+        );
+        // Per-test env should override default_env
+        assert_eq!(
+            test_with_env.env.get("OVERRIDE_VAR"),
+            Some(&"overridden".to_string())
+        );
+    }
+
+    /// Verifies that empty default_env does not affect tests.
+    #[test]
+    fn test_empty_default_env_no_effect() {
+        use std::io::Write;
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().unwrap();
+        let yaml_path = temp.path().join("test.yml");
+
+        let yaml_content = r#"
+schema_version: 1
+tests:
+  - id: test_only
+    description: Test without default_env
+    command: echo
+    env:
+      MY_VAR: "value"
+"#;
+
+        std::fs::File::create(&yaml_path)
+            .unwrap()
+            .write_all(yaml_content.as_bytes())
+            .unwrap();
+
+        let tests = discover_yaml_tests_from_file(&yaml_path).unwrap();
+
+        assert_eq!(tests.len(), 1);
+        let test = &tests[0];
+        assert_eq!(test.env.len(), 1);
+        assert_eq!(test.env.get("MY_VAR"), Some(&"value".to_string()));
     }
 }

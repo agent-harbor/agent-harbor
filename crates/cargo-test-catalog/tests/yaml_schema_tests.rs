@@ -629,6 +629,7 @@ tests:
 fn test_yaml_serde_roundtrip() {
     let original = ExternalTestFile {
         schema_version: 1,
+        default_env: HashMap::new(),
         tests: vec![ExternalTestDefinition {
             id: "test_one".to_string(),
             description: "First test".to_string(),

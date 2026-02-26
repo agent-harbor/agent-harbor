@@ -145,6 +145,15 @@ pub struct ExternalTestFile {
     /// will fail validation during parsing.
     pub schema_version: u32,
 
+    /// Default environment variables for all tests in this file.
+    ///
+    /// These variables are merged with each test's individual `env` settings.
+    /// Per-test `env` values take precedence over `default_env` values.
+    ///
+    /// Example: `{"AH_ENABLE_AGENTFS_PROVIDER": "1"}`
+    #[serde(default)]
+    pub default_env: HashMap<String, String>,
+
     /// List of test definitions in this file.
     ///
     /// Each test definition specifies a command to run and its metadata.
