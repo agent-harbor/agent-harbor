@@ -464,14 +464,30 @@ impl Multiplexer for ZellijMultiplexer {
                 }
             }
 
+            // Return a unique window ID that encodes both session and tab name.
+            // The `<session>.<tab>` convention lets `pane_to_session_name()` extract
+            // the session part for CLI targeting, while the full string is unique per
+            // tab (used by task manager as a window ID key).
+            let window_id = if let Some(title) = opts.title {
+                format!("{}.{}", session_name, title)
+            } else {
+                // No explicit title — use a monotonic counter suffix to ensure
+                // uniqueness across concurrent tab creations.
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static TAB_COUNTER: AtomicU64 = AtomicU64::new(0);
+                let n = TAB_COUNTER.fetch_add(1, Ordering::Relaxed);
+                format!("{}.tab-{}", session_name, n)
+            };
+
             debug!(
                 component = "ah-mux",
                 operation = "zellij_open_window",
                 session_name,
+                %window_id,
                 "Created new tab in existing Zellij session"
             );
 
-            return Ok(session_name.to_string());
+            return Ok(window_id);
         }
 
         // Fallback: not currently inside a Zellij session and session doesn't exist.
@@ -528,9 +544,12 @@ impl Multiplexer for ZellijMultiplexer {
         initial_cmd: Option<&str>,
     ) -> Result<PaneId, MuxError> {
         // Use `zellij run` to create a new pane within the appropriate session.
+        // Window IDs may use the `<session>.<tab>` convention — extract the
+        // session name (before the dot) for the `--session` flag.
         let session_name_env = std::env::var("ZELLIJ_SESSION_NAME").ok();
         let mut cmd = Command::new("zellij");
-        if let Some(session) = window {
+        if let Some(win) = window {
+            let session = pane_to_session_name(win);
             cmd.arg("--session").arg(session);
         } else if let Some(name) = session_name_env.as_deref() {
             cmd.arg("--session").arg(name);
@@ -742,27 +761,71 @@ impl Multiplexer for ZellijMultiplexer {
         fields(component = "ah-mux", operation = "zellij_focus_window", window = %window)
     )]
     fn focus_window(&self, window: &WindowId) -> Result<(), MuxError> {
-        // Attach to the given session and bring it to the foreground.
-        let output = Command::new("zellij").arg("attach").arg(window).output().map_err(|e| {
-            error!(
-                component = "ah-mux",
-                operation = "zellij_focus_window",
-                error = %e,
-                "Failed to run zellij attach"
-            );
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MuxError::NotAvailable("zellij")
-            } else {
-                MuxError::Io(e)
-            }
-        })?;
+        // When we are already inside the target Zellij session, switch to the
+        // tab by name using `zellij action go-to-tab-name`. This is
+        // non-blocking and works from any tab.
+        //
+        // Window IDs from `open_window()` use the `<session>.<tab>` convention.
+        // Extract the tab name (part after the first dot) for the CLI command.
+        let tab_name = window.find('.').map(|dot| &window[dot + 1..]).unwrap_or(window);
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(MuxError::CommandFailed(format!(
-                "zellij attach failed: {}",
-                stderr
-            )));
+        if std::env::var("ZELLIJ_SESSION_NAME").is_ok() {
+            // Inside Zellij — use the non-blocking tab-switch action.
+            let output = Command::new("zellij")
+                .args(["action", "go-to-tab-name", tab_name])
+                .output()
+                .map_err(|e| {
+                    error!(
+                        component = "ah-mux",
+                        operation = "zellij_focus_window",
+                        error = %e,
+                        "Failed to run zellij action go-to-tab-name"
+                    );
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        MuxError::NotAvailable("zellij")
+                    } else {
+                        MuxError::Io(e)
+                    }
+                })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!(
+                    component = "ah-mux",
+                    operation = "zellij_focus_window",
+                    %stderr,
+                    tab_name,
+                    "go-to-tab-name failed, trying go-to-tab-name with session prefix stripped"
+                );
+                // Fallback: try with the full window ID in case it was stored
+                // without the `<session>.` prefix convention.
+                let _ = Command::new("zellij").args(["action", "go-to-tab-name", window]).output();
+            }
+        } else {
+            // Outside Zellij — we need to attach. Extract session name.
+            let session_name = pane_to_session_name(window);
+            let output =
+                Command::new("zellij").arg("attach").arg(session_name).output().map_err(|e| {
+                    error!(
+                        component = "ah-mux",
+                        operation = "zellij_focus_window",
+                        error = %e,
+                        "Failed to run zellij attach"
+                    );
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        MuxError::NotAvailable("zellij")
+                    } else {
+                        MuxError::Io(e)
+                    }
+                })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(MuxError::CommandFailed(format!(
+                    "zellij attach failed: {}",
+                    stderr
+                )));
+            }
         }
 
         Ok(())
@@ -770,12 +833,12 @@ impl Multiplexer for ZellijMultiplexer {
 
     #[instrument(
         skip(self),
-        fields(component = "ah-mux", operation = "zellij_focus_pane", pane = %_pane)
+        fields(component = "ah-mux", operation = "zellij_focus_pane", pane = %pane)
     )]
-    fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-        // Zellij doesn't expose direct pane focusing via CLI; rely on user or
-        // layout-driven focus instead.
-        Err(MuxError::NotAvailable("zellij"))
+    fn focus_pane(&self, pane: &PaneId) -> Result<(), MuxError> {
+        // In our Zellij model each pane ID is also a window ID (one-pane-per-tab).
+        // Delegate to `focus_window` which handles tab switching correctly.
+        self.focus_window(pane)
     }
 
     #[instrument(
@@ -845,10 +908,14 @@ impl Multiplexer for ZellijMultiplexer {
         fields(component = "ah-mux", operation = "zellij_list_panes", window = %window)
     )]
     fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-        // Zellij does not currently expose a stable pane-listing interface in
-        // its CLI suitable for programmatic use. AH integrations are expected
-        // to rely on known layouts instead of dynamically discovering panes.
-        Err(MuxError::NotAvailable("zellij"))
+        // Zellij does not expose a stable pane-listing interface in its CLI
+        // suitable for programmatic use. However, callers (notably
+        // `create_agent_only_layout` in ah-tui-multiplexer) need this to
+        // succeed and return at least one pane ID. Since each "window" in the
+        // Zellij integration maps to a tab created via `open_window()`, and
+        // that tab has exactly one pane, we return the window ID itself as the
+        // pane identifier.
+        Ok(vec![window.clone()])
     }
 
     #[instrument(
@@ -955,14 +1022,20 @@ impl Multiplexer for ZellijMultiplexer {
                     Self::generate_command_layout(cmd, opts.title, opts.env, opts.cwd)?;
                 let layout_path = layout_guard.path().to_string_lossy().to_string();
 
-                // `zellij --session <name> --layout <file>` creates a new
-                // session with the given layout and attaches (blocking until
-                // the user detaches).
+                // `--new-session-with-layout` always creates a fresh session
+                // (even from inside another Zellij session).  `--layout`
+                // alone tries to *attach* to the named session and fails
+                // with "Session not found" when it doesn't exist yet.
+                // See: `zellij --help`
                 let mut start_cmd = Command::new("zellij");
                 if let Some(ref config_path) = zellij_config {
                     start_cmd.arg("--config").arg(config_path);
                 }
-                start_cmd.arg("--session").arg(session_name).arg("--layout").arg(&layout_path);
+                start_cmd
+                    .arg("--session")
+                    .arg(session_name)
+                    .arg("--new-session-with-layout")
+                    .arg(&layout_path);
                 if let Some(cwd) = opts.cwd {
                     start_cmd.current_dir(cwd);
                 }
@@ -972,7 +1045,7 @@ impl Multiplexer for ZellijMultiplexer {
 
                 if !status.success() {
                     return Err(MuxError::CommandFailed(format!(
-                        "zellij --session '{}' --layout failed",
+                        "zellij --session '{}' --new-session-with-layout failed",
                         session_name
                     )));
                 }
@@ -1000,8 +1073,27 @@ impl Multiplexer for ZellijMultiplexer {
                 }
             }
         } else {
-            // ── Case 2: session exists – just attach ────────────────
-            info!("Session already exists – attaching");
+            // ── Case 2: session exists ─────────────────────────────
+            //
+            // A leftover session from a previously exited dashboard may
+            // still linger (cleanup is best-effort). Kill it and recreate
+            // from scratch so the dashboard command runs reliably.
+            if command.is_some() {
+                info!(
+                    "Session already exists with a command requested – killing stale session and recreating"
+                );
+                let _ = Command::new("zellij").args(["kill-session", session_name]).output();
+                let _ = Command::new("zellij")
+                    .args(["delete-session", session_name, "--force"])
+                    .output();
+                // Small delay for the server to fully remove the session.
+                std::thread::sleep(Duration::from_millis(500));
+
+                // Recurse into the "session doesn't exist" path (Case 3).
+                return self.start_session(session_name, command, opts);
+            }
+
+            info!("Session already exists – attaching (no command)");
 
             // --config is a global option and must precede the subcommand.
             let mut cmd = Command::new("zellij");
@@ -1317,21 +1409,38 @@ mod tests {
         }
     }
 
-    /// Verifies focus_pane returns NotAvailable (not implemented for zellij).
+    /// Verifies focus_pane delegates to focus_window (non-blocking tab switch).
+    ///
+    /// When not inside a Zellij session, focus_pane falls through to the
+    /// `zellij attach` path, which will fail for a non-existent session. We
+    /// verify the call doesn't return NotAvailable (the old behavior) and
+    /// instead attempts a real operation.
     #[test]
-    fn test_zellij_focus_pane_not_available() {
+    fn test_zellij_focus_pane_delegates_to_focus_window() {
         if let Ok(mux) = ZellijMultiplexer::new() {
-            let result = mux.focus_pane(&"dummy".to_string());
-            assert!(matches!(result, Err(MuxError::NotAvailable("zellij"))));
+            let result = mux.focus_pane(&"nonexistent-session.tab".to_string());
+            // Should attempt a real operation (and fail for nonexistent session),
+            // NOT return NotAvailable.
+            assert!(
+                !matches!(result, Err(MuxError::NotAvailable(_))),
+                "focus_pane should delegate to focus_window, not return NotAvailable"
+            );
         }
     }
 
-    /// Verifies list_panes returns NotAvailable (not implemented for zellij).
+    /// Verifies list_panes returns the window ID as the sole pane (one-pane-per-tab model).
     #[test]
-    fn test_zellij_list_panes_not_available() {
+    fn test_zellij_list_panes_returns_window_id() {
         if let Ok(mux) = ZellijMultiplexer::new() {
-            let result = mux.list_panes(&"dummy-window".to_string());
-            assert!(matches!(result, Err(MuxError::NotAvailable("zellij"))));
+            let window_id = "my-session.ah-task-123".to_string();
+            let result = mux.list_panes(&window_id);
+            assert!(result.is_ok(), "list_panes should succeed");
+            let panes = result.unwrap();
+            assert_eq!(
+                panes,
+                vec![window_id],
+                "should return window ID as the pane"
+            );
         }
     }
 
@@ -1436,7 +1545,19 @@ mod tests {
 
         let result = mux.open_window(&window_opts);
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), session);
+        let window_id = result.unwrap();
+        // open_window now returns `<session>.<tab_name>` for unique ID tracking.
+        assert!(
+            window_id.starts_with(&session),
+            "window ID '{}' should start with session name '{}'",
+            window_id,
+            session
+        );
+        assert_eq!(
+            window_id,
+            format!("{}.test-window", session),
+            "window ID should encode session and tab name"
+        );
 
         // Verify the session is in the list
         let sessions = mux.list_windows(None).expect("Failed to list sessions");
@@ -2329,7 +2450,8 @@ mod tests {
             init_command: None,
         };
         let window_id1 = mux.open_window(&window_opts1).expect("Failed to open first window");
-        assert_eq!(window_id1, session);
+        // open_window now returns unique `<session>.<tab>` IDs per tab.
+        assert_eq!(window_id1, format!("{}.lifecycle-window-1", session));
 
         let window_opts2 = WindowOptions {
             env: None,
@@ -2340,7 +2462,13 @@ mod tests {
             init_command: None,
         };
         let window_id2 = mux.open_window(&window_opts2).expect("Failed to open second window");
-        assert_eq!(window_id2, session);
+        assert_eq!(window_id2, format!("{}.lifecycle-window-2", session));
+
+        // Verify that the two window IDs are distinct (unique per tab).
+        assert_ne!(
+            window_id1, window_id2,
+            "each tab should get a unique window ID"
+        );
 
         // 5. List sessions
         let windows = mux.list_windows(None).expect("Failed to list windows");
@@ -2558,8 +2686,9 @@ mod tests {
         let _ = handle.join().expect("start_session thread must not panic");
     }
 
-    /// Verifies that `start_session` does NOT create a duplicate when the
-    /// session already exists.
+    /// Verifies that `start_session` with an existing session kills and
+    /// recreates it (to avoid attaching to a stale/dead session), and that
+    /// there is never more than one session with the same name.
     #[test]
     fn test_start_session_no_duplicate_for_existing_session() {
         init_tracing();
@@ -2577,23 +2706,23 @@ mod tests {
         let session_name = format!("test-ss-zjdup-{}", ts);
 
         // Pre-create the session via the test helper.
-        let session = match start_zellij_session(&session_name) {
+        let _session = match start_zellij_session(&session_name) {
             Some(s) => s,
             None => return, // zellij not usable, skip
         };
 
         // Count how many sessions match our name.
-        let count_sessions = || -> usize {
-            let name = session_name.clone();
+        let count_sessions = |name: &str| -> usize {
             Command::new("zellij")
                 .arg("list-sessions")
                 .output()
                 .map(|o| {
-                    String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(&name)).count()
+                    String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(name)).count()
                 })
                 .unwrap_or(0)
         };
-        let before = count_sessions();
+        let before = count_sessions(&session_name);
+        assert_eq!(before, 1, "pre-created session should exist");
 
         let name_for_thread = session_name.clone();
         let handle = thread::spawn(move || {
@@ -2602,16 +2731,23 @@ mod tests {
             mux.start_session(&name_for_thread, Some("echo should-not-run"), &opts)
         });
 
-        thread::sleep(Duration::from_millis(500));
-        let after = count_sessions();
+        // Wait for the kill+recreate cycle to complete. The implementation
+        // has a 500ms sleep between kill and create, and the session creation
+        // takes time, so give it 3s total.
+        thread::sleep(Duration::from_secs(3));
+        let after = count_sessions(&session_name);
 
-        assert_eq!(
-            before, after,
-            "start_session must not create a duplicate Zellij session"
+        // There should be at most 1 session (never a duplicate). It may be 0
+        // if `start_session` is blocking and hasn't returned yet (the thread
+        // is still running the attach which blocks until detach).
+        assert!(
+            after <= 1,
+            "start_session must never create more than one session with the same name, got {}",
+            after
         );
 
         // Clean up.
-        kill_zellij_session(&session);
+        kill_zellij_session(&session_name);
         let _ = handle.join();
     }
 

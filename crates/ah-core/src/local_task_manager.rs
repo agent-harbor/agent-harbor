@@ -2926,10 +2926,12 @@ where
             // Use per-session cwd when COW isolation is active, otherwise current_dir.
             let effective_cwd = &session_cwd;
 
-            // When each agent gets its own dedicated tab (no shared window),
-            // reset `window_id` so every iteration enters the "create new
-            // window" branch below instead of falling through to `split_pane`.
-            if !use_shared_tasks_window {
+            // When agents should each get their own dedicated tab (no shared
+            // window AND no split mode), reset `window_id` so every iteration
+            // enters the "create new window" branch. But when a split mode is
+            // requested (arena mode), only the FIRST iteration should create a
+            // window — subsequent agents split within that window.
+            if !use_shared_tasks_window && *params.split_mode() == SplitMode::None {
                 window_id = None;
                 split_source = None;
             }
@@ -4387,13 +4389,14 @@ mod tests {
             }
         }
 
-        // Each agent should get its own dedicated window (no splits).
+        // Arena mode (SplitMode::Vertical): first agent opens a dedicated window,
+        // second agent splits within that window.
         let window_titles: Vec<_> =
             calls.open_window_titles.iter().filter_map(|t| t.as_deref()).collect();
         assert_eq!(
             window_titles.len(),
-            2,
-            "multi-session launch should open 2 dedicated windows, got: {window_titles:?}"
+            1,
+            "arena mode should open 1 dedicated window (second agent splits into it), got: {window_titles:?}"
         );
         assert!(
             window_titles.iter().all(|t| t.starts_with("ah-task-")),
@@ -4407,10 +4410,15 @@ mod tests {
                 .any(|t| t == super::TMUX_TASKS_WINDOW_TITLE),
             "multi-session launch should not use the shared tasks window"
         );
-        assert!(
-            calls.split_dirs.is_empty(),
-            "per-agent windows should not require split_pane calls, got: {:?}",
-            calls.split_dirs
+        assert_eq!(
+            calls.split_dirs.len(),
+            1,
+            "arena mode should split the second agent into the first agent's window"
+        );
+        assert_eq!(
+            calls.split_dirs[0],
+            SplitDirection::Vertical,
+            "arena mode should use vertical split direction"
         );
 
         #[cfg(unix)]
@@ -5265,10 +5273,10 @@ mod tests {
     async fn arena_like_launch_fails_when_second_session_does_not_start() {
         let mut log = TestLog::new("arena_like_launch_fails_when_second_session_does_not_start");
 
-        // With per-window mode (use_shared_tasks_window = false), each agent
-        // gets its own window via `open_window()`. This mock simulates a
-        // failure on the second `open_window()` call to verify that the
-        // arena launch reports an error when one agent can't start.
+        // Arena mode with SplitMode::Vertical: the first agent opens a window
+        // via `open_window()`, and the second agent splits into it via
+        // `split_pane()`. This mock has split_pane always fail, verifying
+        // that the arena launch reports an error when one agent can't start.
         #[derive(Clone, Default)]
         struct FailingSecondWindowMux {
             open_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -5426,6 +5434,7 @@ mod tests {
         #[derive(Clone, Default)]
         struct CapturedEnvs {
             window_envs: CapturedEnvCell,
+            split_envs: CapturedEnvCell,
         }
 
         #[derive(Clone, Default)]
@@ -5468,9 +5477,14 @@ mod tests {
                 _target: Option<&PaneId>,
                 _dir: SplitDirection,
                 _percent: Option<u8>,
-                _opts: &CommandOptions,
+                opts: &CommandOptions,
                 _initial_cmd: Option<&str>,
             ) -> Result<PaneId, MuxError> {
+                if let Some(env) = opts.env {
+                    let snapshot: Vec<(String, String)> =
+                        env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+                    self.captured.split_envs.lock().expect("split_envs lock").push(snapshot);
+                }
                 Ok("pane-2".to_string())
             }
 
@@ -5557,23 +5571,33 @@ mod tests {
 
         let result = manager.launch_task(params).await;
         let window_envs = captured.window_envs.lock().expect("window_envs lock").clone();
+        let split_envs = captured.split_envs.lock().expect("split_envs lock").clone();
         let _ = writeln!(log.file, "result: {result:?}");
         let _ = writeln!(log.file, "window_envs: {window_envs:?}");
+        let _ = writeln!(log.file, "split_envs: {split_envs:?}");
 
-        // With per-window mode, both agents get their own window (no splits).
-        // We should see 2 captured open_window env snapshots.
+        // Arena mode (SplitMode::Vertical): first agent opens a window,
+        // second agent splits into it. Both should receive env vars.
         assert_eq!(
             window_envs.len(),
-            2,
-            "expected 2 open_window calls with env, got {}",
+            1,
+            "expected 1 open_window call with env (first agent), got {}",
             window_envs.len()
+        );
+        assert_eq!(
+            split_envs.len(),
+            1,
+            "expected 1 split_pane call with env (second agent), got {}",
+            split_envs.len()
         );
 
         let contains = |env: &[(String, String)], key: &str| env.iter().any(|(k, _)| k == key);
 
-        // Verify that BOTH windows receive the required env vars.
-        for (i, env) in window_envs.iter().enumerate() {
-            let label = format!("window {i}");
+        // Collect all env snapshots (window + split) and verify both agents get the required vars.
+        let all_envs: Vec<&Vec<(String, String)>> =
+            window_envs.iter().chain(split_envs.iter()).collect();
+        for (i, env) in all_envs.iter().enumerate() {
+            let label = format!("agent {i}");
             assert!(
                 contains(env, "OPENAI_API_KEY"),
                 "{label} missing OPENAI_API_KEY"

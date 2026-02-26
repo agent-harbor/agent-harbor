@@ -1822,7 +1822,7 @@ impl ViewModel {
 
             let effective_split_mode =
                 if card_arena_mode_enabled && matches!(split_mode, ah_core::SplitMode::None) {
-                    ah_core::SplitMode::Vertical
+                    ah_core::SplitMode::Horizontal
                 } else {
                     split_mode
                 };
@@ -2558,11 +2558,15 @@ impl ViewModel {
             "focus_task_window: starting focus resolution"
         );
 
+        // Zellij: use `go-to-tab-name` to switch to the agent's tab.
+        if std::env::var("ZELLIJ_SESSION_NAME").is_ok() {
+            return self.focus_task_window_zellij(task_id);
+        }
+
         if std::env::var_os("TMUX").is_none() {
             self.status_bar.status_message = None;
-            self.status_bar.error_message = Some(
-                "Task focus requires tmux; use tmux attach-session to view task panes".to_string(),
-            );
+            self.status_bar.error_message =
+                Some("Task focus requires a multiplexer (tmux or zellij)".to_string());
             self.needs_redraw = true;
             return true;
         }
@@ -3180,6 +3184,86 @@ impl ViewModel {
         }
     }
 
+    /// Focus a task's Zellij tab by name.
+    ///
+    /// Zellij agent tabs are named `ah-task-<task_id>`. We switch to the
+    /// matching tab using `zellij action go-to-tab-name`. If the task has
+    /// multiple sessions (arena mode), we cycle through them on repeated
+    /// Enter presses using the same cursor as tmux focus.
+    fn focus_task_window_zellij(&mut self, task_id: &str) -> bool {
+        let session_ids = self
+            .task_session_ids
+            .get(task_id)
+            .cloned()
+            .filter(|ids| !ids.is_empty())
+            .unwrap_or_else(|| vec![task_id.to_string()]);
+
+        let focused_session_id = if session_ids.len() <= 1 {
+            session_ids.first().cloned()
+        } else {
+            let cursor = self.task_focus_session_cursor.entry(task_id.to_string()).or_insert(0);
+            let idx = *cursor % session_ids.len();
+            *cursor = cursor.saturating_add(1);
+            session_ids.get(idx).cloned()
+        };
+
+        // Build the tab name to focus. Agent tabs are named `ah-task-<session_id>`.
+        let tab_name = if let Some(ref sid) = focused_session_id {
+            format!("ah-task-{}", sid)
+        } else {
+            format!("ah-task-{}", task_id)
+        };
+
+        debug!(
+            task_id = %task_id,
+            tab_name = %tab_name,
+            ?focused_session_id,
+            "focus_task_window_zellij: switching to tab"
+        );
+
+        let result = std::process::Command::new("zellij")
+            .args(["action", "go-to-tab-name", &tab_name])
+            .output();
+
+        match result {
+            Ok(output) if output.status.success() => {
+                let mut msg = "Focused task tab".to_string();
+                if session_ids.len() > 1 {
+                    if let Some(sid) = focused_session_id.as_deref() {
+                        msg.push_str(&format!(" ({})", sid));
+                    }
+                }
+                self.status_bar.error_message = None;
+                self.status_bar.status_message = Some(msg);
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                tracing::warn!(
+                    tab_name = %tab_name,
+                    %stderr,
+                    "go-to-tab-name failed"
+                );
+                self.status_bar.status_message = None;
+                self.status_bar.error_message = Some(format!(
+                    "Failed to focus Zellij tab '{}': {}",
+                    tab_name,
+                    if stderr.is_empty() {
+                        "unknown error"
+                    } else {
+                        &stderr
+                    }
+                ));
+            }
+            Err(err) => {
+                self.status_bar.status_message = None;
+                self.status_bar.error_message = Some(format!("Failed to run zellij: {}", err));
+            }
+        }
+
+        self.needs_redraw = true;
+        true
+    }
+
     /// Create a tmux `Command` that targets the correct server.
     ///
     /// When `TMUX_TEST_SOCKET` is set (dev/test isolation), adds `-L <socket>`
@@ -3338,6 +3422,35 @@ impl ViewModel {
                     Self::tmux_command().args(["kill-session", "-t", session.as_str()]).status();
             }
         }
+    }
+
+    /// Kill the current Zellij session and all its tabs.
+    ///
+    /// Called on dashboard exit to prevent orphaned Zellij sessions/tabs. When
+    /// the dashboard runs inside a Zellij session created by
+    /// `create_and_enter_multiplexer_session`, killing the session removes the
+    /// dashboard tab AND all agent tabs in one shot.
+    pub(crate) fn best_effort_kill_zellij_session() {
+        let session_name = match std::env::var("ZELLIJ_SESSION_NAME") {
+            Ok(name) if !name.is_empty() => name,
+            _ => return, // Not inside Zellij — nothing to clean up.
+        };
+
+        tracing::info!(
+            session = %session_name,
+            "Killing Zellij session on dashboard exit"
+        );
+
+        // `zellij kill-session <name>` terminates all panes and removes the
+        // session. If it fails (e.g. session already gone), we ignore the error.
+        let _ = std::process::Command::new("zellij")
+            .args(["kill-session", &session_name])
+            .output();
+
+        // Force-delete lingering state files.
+        let _ = std::process::Command::new("zellij")
+            .args(["delete-session", &session_name, "--force"])
+            .output();
     }
 
     fn delete_task_card(&mut self, task_index: usize) -> bool {
@@ -6864,6 +6977,7 @@ impl ViewModel {
             self.exit_requested = false;
             Self::best_effort_kill_all_ah_tmux_windows();
             Self::best_effort_kill_all_ah_tmux_sessions();
+            Self::best_effort_kill_zellij_session();
             return true;
         }
         false

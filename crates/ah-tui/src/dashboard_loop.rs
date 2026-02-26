@@ -423,7 +423,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     ViewModel::best_effort_kill_all_ah_tmux_sessions();
 
     // Restore terminal state (LeaveAlternateScreen, DisableRawMode, etc.) BEFORE killing
-    // our own tmux session. Killing the session closes stdout/stderr, so any escape
+    // our own multiplexer session. Killing the session closes stdout/stderr, so any escape
     // sequences written afterwards can't reach the terminal — they get buffered and
     // dumped as gibberish when the parent shell regains control.
     terminal::cleanup_terminal();
@@ -448,6 +448,10 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
             }
         }
     }
+
+    // Kill the Zellij session (including all agent tabs) if we're inside one.
+    // This mirrors the tmux session kill above and prevents orphaned Zellij sessions.
+    ViewModel::best_effort_kill_zellij_session();
 
     Ok(())
 }
