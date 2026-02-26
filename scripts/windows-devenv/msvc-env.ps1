@@ -1,0 +1,170 @@
+param(
+  [string]$TargetArch = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+function Get-HostArch {
+  $systemType = (Get-CimInstance Win32_ComputerSystem).SystemType.ToLower()
+  switch -Regex ($systemType) {
+    "arm64" { return "arm64" }
+    "x64|x86_64" { return "x64" }
+    default { throw "Unsupported OS architecture: $systemType" }
+  }
+}
+
+function Get-VswherePath {
+  $vswhereFromPath = Get-Command "vswhere.exe" -ErrorAction SilentlyContinue
+  if ($vswhereFromPath) {
+    return $vswhereFromPath.Source
+  }
+  $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+  $candidate = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+  if (Test-Path $candidate) {
+    return $candidate
+  }
+  return $null
+}
+
+function Get-VsInstallCandidates {
+  param([string[]]$RequiresComponents)
+  $vswherePath = Get-VswherePath
+  if (-not $vswherePath) {
+    throw "vswhere.exe not found."
+  }
+  $json = & $vswherePath -products * -requires @($RequiresComponents) -format json
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) {
+    throw "vswhere failed to enumerate Visual Studio Build Tools installations."
+  }
+  try {
+    return $json | ConvertFrom-Json
+  } catch {
+    throw "Failed to parse vswhere output as JSON."
+  }
+}
+
+function Resolve-VsInstallPath {
+  param(
+    [string]$MsvcToolsVersion,
+    [string]$WindowsSdkVersion,
+    [string[]]$RequiresComponents
+  )
+  $candidates = Get-VsInstallCandidates -RequiresComponents $RequiresComponents
+  if (-not $candidates) {
+    throw "No Visual Studio Build Tools installations with required components were found."
+  }
+
+  $availableVctools = @()
+  foreach ($candidate in $candidates) {
+    $vsInstallPath = $candidate.installationPath
+    if ([string]::IsNullOrWhiteSpace($vsInstallPath)) {
+      continue
+    }
+    $vctoolsVersionFile = Join-Path $vsInstallPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+    if (Test-Path $vctoolsVersionFile) {
+      $availableVctools += (Get-Content $vctoolsVersionFile | Select-Object -First 1).Trim()
+    }
+  }
+  $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
+  $sdkIncludeRoot = Join-Path $sdkRoot "Include"
+  $availableSdks = @()
+  if (Test-Path $sdkIncludeRoot) {
+    $availableSdks = Get-ChildItem -Path $sdkIncludeRoot -Directory | Select-Object -ExpandProperty Name
+  }
+
+  foreach ($candidate in $candidates) {
+    $vsInstallPath = $candidate.installationPath
+    if ([string]::IsNullOrWhiteSpace($vsInstallPath)) {
+      continue
+    }
+    $vctoolsVersionFile = Join-Path $vsInstallPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+    if (-not (Test-Path $vctoolsVersionFile)) {
+      continue
+    }
+    $vctoolsVersion = (Get-Content $vctoolsVersionFile | Select-Object -First 1).Trim()
+    if ($vctoolsVersion -ne $MsvcToolsVersion) {
+      continue
+    }
+    $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
+    $sdkIncludeRoot = Join-Path $sdkRoot "Include"
+    $sdkLibRoot = Join-Path $sdkRoot "Lib"
+    $sdkIncludeDir = Join-Path $sdkIncludeRoot $WindowsSdkVersion
+    $sdkLibDir = Join-Path $sdkLibRoot $WindowsSdkVersion
+    if ((Test-Path $sdkIncludeDir) -and (Test-Path $sdkLibDir)) {
+      return $vsInstallPath
+    }
+  }
+
+  $availableVctools = ($availableVctools | Where-Object { $_ } | Sort-Object -Unique)
+  $availableSdks = ($availableSdks | Where-Object { $_ } | Sort-Object -Unique)
+  $vctoolsList = if ($availableVctools.Count -gt 0) { $availableVctools -join ", " } else { "<none>" }
+  $sdkList = if ($availableSdks.Count -gt 0) { $availableSdks -join ", " } else { "<none>" }
+  throw "No Visual Studio Build Tools installation matched MSVC tools $MsvcToolsVersion and Windows SDK $WindowsSdkVersion. Installed MSVC tools: $vctoolsList. Installed Windows SDKs: $sdkList."
+}
+
+if ([string]::IsNullOrWhiteSpace($TargetArch)) {
+  $TargetArch = Get-HostArch
+}
+
+function Get-Versions {
+  param([string]$Path)
+  $versions = @{}
+  foreach ($line in Get-Content $Path) {
+    if ($line -match "^\s*#" -or $line.Trim() -eq "") {
+      continue
+    }
+    $parts = $line.Split("=", 2)
+    if ($parts.Count -eq 2) {
+      $versions[$parts[0].Trim()] = $parts[1].Trim()
+    }
+  }
+  return $versions
+}
+
+$versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env")
+$msvcToolsVersion = $versions["WINDOWS_VCTOOLS_VERSION"]
+$windowsSdkVersion = $versions["WINDOWS_SDK_VERSION"]
+if ([string]::IsNullOrWhiteSpace($msvcToolsVersion)) {
+  throw "WINDOWS_VCTOOLS_VERSION is missing from toolchain-versions.env."
+}
+if ([string]::IsNullOrWhiteSpace($windowsSdkVersion)) {
+  throw "WINDOWS_SDK_VERSION is missing from toolchain-versions.env."
+}
+
+$requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
+if ($TargetArch -eq "arm64") {
+  $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+} else {
+  $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+}
+
+$vsInstallPath = Resolve-VsInstallPath `
+  -MsvcToolsVersion $msvcToolsVersion `
+  -WindowsSdkVersion $windowsSdkVersion `
+  -RequiresComponents $requiresComponents
+
+$vcRoot = Join-Path $vsInstallPath "VC\Tools\MSVC\$msvcToolsVersion"
+$vcBin = Join-Path $vcRoot "bin\Host$TargetArch\$TargetArch"
+$vcInclude = Join-Path $vcRoot "include"
+$vcLib = Join-Path $vcRoot "lib\$TargetArch"
+
+$sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
+$sdkIncludeRoot = Join-Path $sdkRoot "Include"
+$sdkLibRoot = Join-Path $sdkRoot "Lib"
+$sdkVersion = $windowsSdkVersion
+
+$sdkIncludeDirs = @(
+  (Join-Path $sdkIncludeRoot "$sdkVersion\ucrt"),
+  (Join-Path $sdkIncludeRoot "$sdkVersion\um"),
+  (Join-Path $sdkIncludeRoot "$sdkVersion\shared"),
+  (Join-Path $sdkIncludeRoot "$sdkVersion\winrt"),
+  (Join-Path $sdkIncludeRoot "$sdkVersion\cppwinrt")
+)
+$sdkLibDirs = @(
+  (Join-Path $sdkLibRoot "$sdkVersion\ucrt\$TargetArch"),
+  (Join-Path $sdkLibRoot "$sdkVersion\um\$TargetArch")
+)
+
+Write-Output ("VC_BIN=" + $vcBin)
+Write-Output ("VC_INCLUDE=" + ($vcInclude + ";" + ($sdkIncludeDirs -join ";")))
+Write-Output ("VC_LIB=" + ($vcLib + ";" + ($sdkLibDirs -join ";")))

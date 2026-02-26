@@ -2014,8 +2014,7 @@ mod fuse {
                 (control_endpoint.to_path_buf(), mount_root)
             } else {
                 // It's a daemon socket path - use DaemonPaths to get mount point
-                let mount_root =
-                    PathBuf::from(ah_fs_snapshots_daemon::client::get_default_mount_point());
+                let mount_root = ah_domain_types::get_default_mount_point();
                 let control_path = mount_root.join(".agentfs").join("control");
                 (control_path, mount_root)
             };

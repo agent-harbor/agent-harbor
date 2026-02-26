@@ -30,10 +30,12 @@
 //! ```
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use crate::{Result, TestError};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 /// Known agent binaries that may need wrappers.
 pub const KNOWN_AGENTS: &[&str] = &[
@@ -207,8 +209,7 @@ pub fn would_shadow_binary(agent_name: &str, wrapper_dir: &Path) -> bool {
     // Check if agent is in PATH (excluding wrapper directory)
     let current_path = std::env::var("PATH").unwrap_or_default();
 
-    for path_component in current_path.split(':') {
-        let path = Path::new(path_component);
+    for path in std::env::split_paths(&current_path) {
         if path == wrapper_dir {
             continue;
         }

@@ -372,6 +372,9 @@ winfsp-sys = { git = "https://github.com/SnowflakePowered/winfsp-rs", branch = "
 # [patch."https://github.com/darfink/detour-rs"]
 # detour-rs = { path = "third_party/detour-rs" }
 
+[patch.crates-io]
+detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev = "d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014" }
+
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in
 # cdylib shim crates that use stackable-hooks. These crates define multiple

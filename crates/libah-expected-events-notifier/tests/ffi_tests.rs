@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#![cfg(unix)]
+
 //! Integration tests for the expected events notifier FFI library.
 //!
 //! These tests verify that:

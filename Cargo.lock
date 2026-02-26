@@ -1052,6 +1052,7 @@ dependencies = [
  "agentfs-e2e-tests",
  "agentfs-proto",
  "ah-core",
+ "ah-domain-types",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-logging",
@@ -4129,8 +4130,6 @@ dependencies = [
 [[package]]
 name = "detours-rs"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f51d9a39530f2479954b14a6b5bacc75c16ff7950a9e3ee3fb1ee4ef01f401f"
 dependencies = [
  "windows 0.48.0",
 ]

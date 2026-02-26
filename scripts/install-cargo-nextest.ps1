@@ -31,9 +31,16 @@ function Get-HostTarget {
   }
 }
 
-$versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env")
+$versionsPath = Join-Path $PSScriptRoot "windows-devenv\\toolchain-versions.env"
+if (-not (Test-Path $versionsPath)) {
+  $versionsPath = Join-Path $PSScriptRoot "toolchain-versions.env"
+}
+$versions = Get-Versions -Path $versionsPath
 if (-not $Version) {
   $Version = $versions["CARGO_NEXTEST_VERSION"]
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+  throw "CARGO_NEXTEST_VERSION is missing from $versionsPath"
 }
 if (-not $Target) {
   $Target = Get-HostTarget
@@ -53,9 +60,9 @@ $url = "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$V
 $zip = Join-Path $env:TEMP $file
 
 Invoke-WebRequest -Uri $url -OutFile $zip
-$sha256 = [System.Security.Cryptography.SHA256]::Create()
+$sha256Hasher = [System.Security.Cryptography.SHA256]::Create()
 $bytes = [System.IO.File]::ReadAllBytes($zip)
-$hash = [System.BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace("-", "").ToLower()
+$hash = [System.BitConverter]::ToString($sha256Hasher.ComputeHash($bytes)).Replace("-", "").ToLower()
 if ($Sha256 -ne "" -and $hash -ne $Sha256) {
   throw "cargo-nextest hash mismatch: $hash"
 }

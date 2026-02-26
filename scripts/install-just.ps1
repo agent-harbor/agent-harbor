@@ -21,8 +21,15 @@ function Get-Versions {
   return $versions
 }
 
-$versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env")
+$versionsPath = Join-Path $PSScriptRoot "windows-devenv\\toolchain-versions.env"
+if (-not (Test-Path $versionsPath)) {
+  $versionsPath = Join-Path $PSScriptRoot "toolchain-versions.env"
+}
+$versions = Get-Versions -Path $versionsPath
 $justVersion = $versions["JUST_VERSION"]
+if ([string]::IsNullOrWhiteSpace($justVersion)) {
+  throw "JUST_VERSION is missing from $versionsPath"
+}
 
 if ($CargoHome) {
   $env:CARGO_HOME = $CargoHome

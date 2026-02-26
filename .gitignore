@@ -127,6 +127,7 @@ coverage/
 # Local Windows DIY toolchain caches
 .tools/
 cargo/
+.windows-diy/
 
 # Local Spack environment state
 spack/.spack-env/
@@ -187,6 +188,7 @@ tests/tools/mock-cloud-agent-service/dist/
 node_modules/
 package-lock.json
 webui/package-lock.json
+!scripts/windows-devenv/node-tools/package-lock.json
 
 # Type coverage reports
 .type-coverage/
