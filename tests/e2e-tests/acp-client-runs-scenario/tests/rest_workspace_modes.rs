@@ -490,22 +490,29 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
 
     init_tracing();
 
-    // Use shared test filesystem infrastructure - fail fast if not available
-    let zfs_mount = ah_cli::test_config::get_zfs_test_mount_point()
-        .expect("ZFS test filesystem not available. Run 'just create-test-filesystems' to set up test infrastructure");
+    // Use shared test filesystem infrastructure - skip if not available
+    let zfs_mount = match ah_cli::test_config::get_zfs_test_mount_point() {
+        Ok(mount) => mount,
+        Err(e) => {
+            skip!(&format!(
+                "ZFS test filesystem not available. Run 'just create-test-filesystems' to set up test infrastructure: {}",
+                e
+            ));
+        }
+    };
 
     let pool = zfs_test_pool();
     let source_dataset = ah_cli::test_config::zfs::dataset_path();
     info!("Using ZFS pool: {} (mount: {:?})", pool, zfs_mount);
 
-    // Verify test dataset exists (fail-fast, not skip)
+    // Verify test dataset exists - skip if not available
     let dataset_check = Command::new("zfs").args(["list", "-H", &source_dataset]).output()?;
 
     if !dataset_check.status.success() {
-        panic!(
+        skip!(&format!(
             "ZFS test dataset '{}' not found. Run 'just create-test-filesystems' to create it",
             source_dataset
-        );
+        ));
     }
 
     // Create a unique test identifier

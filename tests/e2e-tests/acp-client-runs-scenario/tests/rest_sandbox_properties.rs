@@ -797,8 +797,8 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
     init_tracing();
 
     if !is_zfs_available() {
-        panic!(
-            "FAIL: ZFS not available. Run `just create-test-filesystems` and \
+        skip!(
+            "ZFS not available. Run `just create-test-filesystems` and \
              `just start-ah-fs-snapshots-daemon` to set up the test environment."
         );
     }
@@ -810,10 +810,10 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
     let pool_check = Command::new("zfs").args(["list", "-H", &pool]).output()?;
 
     if !pool_check.status.success() {
-        panic!(
-            "FAIL: ZFS test pool '{}' not found. Run `just create-test-filesystems`.",
+        skip!(&format!(
+            "ZFS test pool '{}' not found. Run `just create-test-filesystems`.",
             pool
-        );
+        ));
     }
 
     // Create test dataset
