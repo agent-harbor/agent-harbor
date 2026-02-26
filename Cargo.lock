@@ -1728,6 +1728,7 @@ dependencies = [
  "ah-access-pointd",
  "ah-acp-bridge",
  "ah-agents",
+ "ah-cli",
  "ah-command-trace-proto",
  "ah-config-types",
  "ah-core",
