@@ -1480,6 +1480,17 @@ generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
         else
             echo "  Warning: Could not get store path for $platform"
         fi
+
+        # Also evaluate the agent bundle store path
+        echo "Evaluating agent bundle store path for $platform..."
+        AGENTS_PATH=$(nix eval --raw ".#packages.${platform}.ah-agents.outPath" 2>/dev/null || echo "")
+        if [[ -n "$AGENTS_PATH" ]]; then
+            echo "  $platform agents: $AGENTS_PATH"
+            AGENTS_VAR="STORE_PATH_AGENTS_${platform//-/_}"
+            export "$AGENTS_VAR=$AGENTS_PATH"
+        else
+            echo "  Warning: Could not get agent bundle store path for $platform"
+        fi
     done
 
     # Bundle the install script with store paths injected

@@ -13,6 +13,7 @@
       pkgs,
       inputs',
       self',
+      config,
       ...
     }:
     let
@@ -1056,6 +1057,17 @@
         # M16: AI coding agents package for bundling (codex, codex-acp, claude-code-acp)
         # Cross-platform: all inputs provide both Linux and macOS builds.
         ai-coding-agents = ai-coding-agents;
+        # AI coding agents link farm for standalone installation via `nix profile add`.
+        # Bundles all agents from legacyPackages.aiCodingAgents into a single installable
+        # unit so that `nix profile add .#ah-agents` puts every agent binary on PATH.
+        ah-agents = pkgs.symlinkJoin {
+          name = "ah-agents";
+          paths = config.legacyPackages.aiCodingAgents;
+          meta = with pkgs.lib; {
+            description = "AI coding agents bundle for Agent Harbor (link farm)";
+            license = licenses.mit;
+          };
+        };
         default = ah-binary;
       }
       # M13: Linux-only split packages for modular installation

@@ -343,6 +343,10 @@ ensure_privileges() {
 STORE_PATH_x86_64_linux="${STORE_PATH_x86_64_linux:-}"
 STORE_PATH_aarch64_darwin="${STORE_PATH_aarch64_darwin:-}"
 
+# Agent bundle store paths (populated by `just generate-install-script`)
+STORE_PATH_AGENTS_x86_64_linux="${STORE_PATH_AGENTS_x86_64_linux:-}"
+STORE_PATH_AGENTS_aarch64_darwin="${STORE_PATH_AGENTS_aarch64_darwin:-}"
+
 # Get the embedded store path for the current platform
 # Returns the store path on stdout, or returns 1 if not available
 get_store_path() {
@@ -365,6 +369,131 @@ get_store_path() {
 
   info "Store path for $platform: $store_path"
   echo "$store_path"
+}
+
+# Get the embedded agent bundle store path for the current platform.
+# Returns the store path on stdout, or returns 1 if not available.
+get_agents_store_path() {
+  local platform
+  platform=$(detect_platform)
+
+  local store_path=""
+  case "$platform" in
+  x86_64-linux) store_path="$STORE_PATH_AGENTS_x86_64_linux" ;;
+  aarch64-darwin) store_path="$STORE_PATH_AGENTS_aarch64_darwin" ;;
+  *) return 1 ;;
+  esac
+
+  if [[ -z "$store_path" ]]; then
+    return 1
+  fi
+
+  debug "Agent bundle store path for $platform: $store_path"
+  echo "$store_path"
+}
+
+# ============================================================================
+# AI coding agent installation
+# ============================================================================
+
+# Agent installation mode: "yes", "no", or empty (prompt interactively)
+INSTALL_AGENTS="${INSTALL_AGENTS:-}"
+
+# Prompt user to install AI coding agents after the main CLI install.
+# Only called for Nix-based installations. Skipped in non-interactive mode
+# unless --with-agents is explicitly passed.
+prompt_agent_install() {
+  if [[ "$INSTALL_AGENTS" == "no" ]]; then
+    info "Skipping agent installation (--without-agents)"
+    return 0
+  fi
+
+  if [[ "$INSTALL_AGENTS" == "yes" ]]; then
+    install_agents
+    return $?
+  fi
+
+  # In non-interactive mode without explicit flag, skip
+  if is_non_interactive; then
+    info "Non-interactive mode: skipping agent installation"
+    info "Use --with-agents to include AI coding agents"
+    return 0
+  fi
+
+  printf "\n"
+  step "AI Coding Agents"
+  printf "\n"
+  printf "Agent Harbor can install AI coding agents into your PATH.\n"
+  printf "The following agents are included in the bundle:\n"
+  printf "\n"
+  printf "  • Claude Code           (Anthropic)\n"
+  printf "  • Gemini CLI            (Google)\n"
+  printf "  • OpenCode              (open source)\n"
+  printf "  • Codex                 (OpenAI)\n"
+  printf "  • Goose                 (Block)\n"
+  printf "  • Amp                   (Sourcegraph)\n"
+  printf "  • Qwen Code             (Alibaba)\n"
+  printf "  • Cursor CLI            (Cursor)\n"
+  printf "  • Windsurf              (Codeium)      [Linux x86_64 only]\n"
+  printf "  • Copilot CLI, ccusage, crush, and more\n"
+  printf "\n"
+  printf "Install all AI coding agents? [Y/n]: "
+
+  local response
+  if ! read -r response </dev/tty 2>/dev/null; then
+    debug "Could not read from terminal, skipping agent installation"
+    return 0
+  fi
+
+  response=$(echo "$response" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')
+
+  case "$response" in
+  "" | y | yes)
+    install_agents
+    ;;
+  n | no)
+    info "Skipping AI agent installation"
+    info "You can install agents later with:"
+    info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+    ;;
+  *)
+    warn "Invalid choice, skipping agent installation"
+    info "You can install agents later with:"
+    info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+    ;;
+  esac
+}
+
+# Install AI coding agents via the best available method:
+# 1. Embedded store path (fast, from binary cache)
+# 2. Flake reference (requires network, builds from cache or source)
+install_agents() {
+  info "Installing AI coding agents..."
+
+  # Try embedded store path first (fast binary-cache path)
+  local agents_store_path=""
+  agents_store_path=$(get_agents_store_path 2>/dev/null) || true
+
+  if [[ -n "$agents_store_path" ]]; then
+    if install_from_store_path "$agents_store_path"; then
+      info "AI coding agents installed successfully! 🤖"
+      return 0
+    fi
+    warn "Store path installation failed, trying flake reference..."
+  fi
+
+  # Fall back to flake reference (hits cachix if packages are cached)
+  if nix_profile_install "github:blocksense-network/agent-harbor#ah-agents" \
+    --option extra-substituters "$CACHIX_URL" \
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
+    info "AI coding agents installed successfully! 🤖"
+    return 0
+  fi
+
+  warn "Could not install AI coding agents automatically"
+  info "You can try manually with:"
+  info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+  return 1
 }
 
 # ============================================================================
@@ -498,8 +627,7 @@ prompt_install_method() {
   printf "\n"
   printf "   ${PRO} %b\n" \
     "Fast binary cache install (seconds, not minutes)" \
-    "ALL AI agents included (Claude Code, Goose, Gemini, OpenCode, Codex, etc.)" \
-    "All multiplexers included (\`tmux\`, \`zellij\`, \`screen\`, \`kitty\`, \`wezterm\`)" \
+    "Option to install AI coding agents (Claude Code, Goose, Gemini, OpenCode, Codex, Amp, etc.)" \
     "Node.js, npm, and all needed runtimes included" \
     "Can install/update/delete packages atomically and securely" \
     "Isolated in \`/nix\` — doesn't interfere with system"
