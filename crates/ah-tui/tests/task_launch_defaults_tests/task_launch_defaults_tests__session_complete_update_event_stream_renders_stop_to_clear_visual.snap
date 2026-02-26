@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/task_launch_defaults_tests.rs
+assertion_line: 1492
 expression: after
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -26,5 +27,5 @@ expression: after
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search •║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search tasks • Ctrl║
 ╚════════════════════════════════════════════════════════════════════════════════╝
