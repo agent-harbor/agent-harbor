@@ -432,19 +432,25 @@ pub fn ensure_task_branch(
     }
 
     // Check for uncommitted changes before attempting to switch branches
+    // Note: We only check for modified/staged files, not untracked files
     let status_check = Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(working_dir)
         .output()
         .context("Failed to check git status")?;
 
-    if !status_check.stdout.is_empty() {
-        let uncommitted_files = String::from_utf8_lossy(&status_check.stdout);
+    // Filter out untracked files (lines starting with "??")
+    // Only fail if there are actual uncommitted changes (modified, staged, etc.)
+    let status_output = String::from_utf8_lossy(&status_check.stdout);
+    let uncommitted_changes: Vec<&str> =
+        status_output.lines().filter(|line| !line.starts_with("??")).collect();
+
+    if !uncommitted_changes.is_empty() {
         anyhow::bail!(
             "Cannot switch branches: working directory has uncommitted changes.\n\
              Please commit or stash your changes before creating/switching to a task branch.\n\
              Uncommitted files:\n{}",
-            uncommitted_files
+            uncommitted_changes.join("\n")
         );
     }
 
