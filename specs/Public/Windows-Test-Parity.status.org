@@ -43,9 +43,10 @@
     - Added non-macOS stubs in `crates/agentfs-fskit-bridge/src/lib.rs` to avoid missing FSKit/agentfs-ffi symbols.
     - Fixed Windows DIY sync to treat multi-line `cargo-nextest --version` output correctly (preventing
       unnecessary re-installs), and gated ZFS/Btrfs snapshot integration tests by platform.
-    - Full workspace build initially failed because Windows DIY sync reinstalled `cargo-nextest` on each
-      command (multi-line `--version` output) and because `ah-fs-snapshots` tests pulled ZFS/Btrfs symbols
-      on Windows. Fixes applied; a fresh full-workspace build is pending.
+    - Gated ACP live integration tests (`acp-client-runs-scenario`) to Unix because they use Tokio UDS
+      types and IPC stream splitting not available on Windows.
+    - Full workspace build also failed in `acp-client-runs-scenario` live tests due to Tokio UDS-only APIs;
+      the tests are now Unix-only. A fresh full-workspace build is pending to find the next blocker.
 
 *** Key Source Files
     - Justfile - Defines `test-rust` and platform selectors.
