@@ -27,6 +27,7 @@ agentfs = [
 agentfs-daemon = { workspace = true, optional = true }
 agentfs-e2e-tests = { workspace = true, optional = true }
 agentfs-proto = { workspace = true, optional = true }
+ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = { workspace = true, features = ["serde"] }

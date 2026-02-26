@@ -1,0 +1,93 @@
+#+TITLE: Windows Test Parity Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Re-run `cargo nextest run --workspace --no-run` with sufficient time to surface the next Windows-only build failure; catalog any remaining unix-only tests or macOS-specific crates that still need Windows stubs or cfg gating.
+  :last_updated: 2026-02-26
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make `just test-rust` execute the full workspace test suite on Windows and reach parity with macOS/Linux.
+  :related_specs: [[file:Status-Files.md][Status-Files]], [[file:../../docs/contributors/getting-started-on-windows.md][Getting Started on Windows]], [[file:../../.config/nextest.toml][Nextest Config]]
+  :END:
+
+  Windows currently runs a reduced test selection. This initiative expands coverage to full workspace tests and fixes Windows-specific build and test failures until parity is achieved.
+
+* Milestones
+
+** M0: Discover Windows Build Blockers
+   :PROPERTIES:
+   :status: in_progress
+   :END:
+
+*** Deliverables
+    - [x] Attempt workspace build via `cargo nextest run --workspace --no-run` on Windows
+    - [x] Record first build blockers and owning crates
+    - [ ] Decide scope changes needed for Windows toolchain/config to build full workspace
+
+*** Verification
+    - test_name: verify_windows_workspace_build
+      description: Full workspace test build (nextest --no-run) succeeds on Windows.
+      status: pending
+
+*** Implementation Details
+    - Resolved the initial `aws-lc-sys v0.36.0` ARM64 build failure by ensuring Windows ARM64 uses `clang-cl`
+      instead of `cl.exe` in the deterministic env. Updated `scripts/env.ps1` and `scripts/windows-devenv/env.sh`.
+    - Gated Unix-only integration tests that were failing to compile on Windows:
+      `crates/libah-expected-events-notifier/tests/ffi_tests.rs`,
+      `crates/ah-cli/tests/show_sandbox_execution.rs`,
+      `crates/ah-cli/tests/sandbox_workspace_agentfs.rs`.
+    - Fixed Windows PATH handling in `tests/e2e-tests/task-executor-integration/src/wrapper.rs`.
+    - Added non-macOS stubs in `crates/agentfs-fskit-bridge/src/lib.rs` to avoid missing FSKit/agentfs-ffi symbols.
+    - Subsequent full workspace build (`cargo nextest run --workspace --no-run`) is still running beyond 200s;
+      next blocking error has not yet been captured.
+
+*** Key Source Files
+    - Justfile - Defines `test-rust` and platform selectors.
+    - .config/nextest.toml - Nextest profiles and test groups.
+    - scripts/env.ps1 - Windows deterministic environment setup (clang-cl selection).
+    - scripts/windows-devenv/env.sh - Bash env wrapper (clang-cl selection).
+    - crates/agentfs-fskit-bridge/src/lib.rs - Non-macOS FFI stubs for FSKit bridge.
+    - crates/libah-expected-events-notifier/tests/ffi_tests.rs - Unix-only FFI socket tests.
+    - crates/ah-cli/tests/show_sandbox_execution.rs - Unix-only sandbox replay test.
+    - crates/ah-cli/tests/sandbox_workspace_agentfs.rs - macOS/AgentFS sandbox integration tests.
+    - tests/e2e-tests/task-executor-integration/src/wrapper.rs - PATH handling fix for Windows.
+
+*** Outstanding Tasks
+    - [ ] Re-run the workspace build long enough to capture the next Windows-only build error.
+    - [ ] Audit remaining unix-only tests/crates that still compile on Windows and decide stub vs. platform implementation.
+    - [ ] Decide whether to keep FSKit/AgentFS macOS crates as stubs on Windows or exclude them from Windows CI.
+
+** M1: Enable Full Workspace Test Execution on Windows
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Remove Windows-only test selector and run `cargo nextest run --workspace` via `just test-rust`.
+    - [ ] Ensure all crates compile and link on Windows.
+
+*** Verification
+    - test_name: just test-rust
+      file: Justfile
+      description: Runs full workspace tests on Windows (no platform-specific package filters).
+      status: pending
+
+** M2: Fix Windows Test Failures
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Triage failing tests with logs and categorize by subsystem.
+    - [ ] Fix or gate platform-specific behavior with correct Windows implementations.
+
+*** Verification
+    - test_name: verify_windows_full_nextest
+      description: `cargo nextest run --workspace` passes on Windows.
+      status: pending
+
+* References
+  - [[file:Status-Files.md][Status Files Specification]]

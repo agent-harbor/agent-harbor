@@ -5,22 +5,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-function Get-DefaultInstallRoot {
-  $envInstallRoot = [Environment]::GetEnvironmentVariable("WINDOWS_DIY_INSTALL_ROOT")
-  if (-not [string]::IsNullOrWhiteSpace($envInstallRoot)) {
-    return $envInstallRoot.Trim()
-  }
-
+if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
+  $InstallRoot = [Environment]::GetEnvironmentVariable("WINDOWS_DIY_INSTALL_ROOT")
+}
+if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
   $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
   if ([string]::IsNullOrWhiteSpace($localAppData)) {
     throw "Could not resolve LocalApplicationData for default WINDOWS_DIY_INSTALL_ROOT."
   }
-
-  return (Join-Path (Join-Path $localAppData "agent-harbor") "windows-diy")
-}
-
-if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
-  $InstallRoot = Get-DefaultInstallRoot
+  $InstallRoot = (Join-Path (Join-Path $localAppData "agent-harbor") "windows-diy")
 }
 
 function Get-Versions {
@@ -41,8 +34,8 @@ function Get-Versions {
 function Get-HostArchTarget {
   $systemType = (Get-CimInstance Win32_ComputerSystem).SystemType.ToLower()
   switch -Regex ($systemType) {
-    "arm64" { return @{ Rust = "aarch64-pc-windows-msvc"; Node = "win-arm64"; Uv = "aarch64-pc-windows-msvc"; UvPythonPrimary = "windows-aarch64-none"; UvPythonFallback = "windows-x86_64-none"; Llvm = "aarch64-pc-windows-msvc"; Prek = "aarch64-pc-windows-msvc" } }
-    "x64|x86_64" { return @{ Rust = "x86_64-pc-windows-msvc"; Node = "win-x64"; Uv = "x86_64-pc-windows-msvc"; UvPythonPrimary = "windows-x86_64-none"; UvPythonFallback = ""; Llvm = "x86_64-pc-windows-msvc"; Prek = "x86_64-pc-windows-msvc" } }
+    "arm64" { return @{ Rust = "aarch64-pc-windows-msvc"; Node = "win-arm64"; Uv = "aarch64-pc-windows-msvc"; Llvm = "aarch64-pc-windows-msvc"; Prek = "aarch64-pc-windows-msvc" } }
+    "x64|x86_64" { return @{ Rust = "x86_64-pc-windows-msvc"; Node = "win-x64"; Uv = "x86_64-pc-windows-msvc"; Llvm = "x86_64-pc-windows-msvc"; Prek = "x86_64-pc-windows-msvc" } }
     default { throw "Unsupported OS architecture: $systemType" }
   }
 }
@@ -59,6 +52,36 @@ function Download-File {
   )
   Write-Host "Downloading $Url"
   Invoke-WebRequest -Uri $Url -OutFile $OutFile
+}
+
+function Get-RequiredSha256 {
+  param(
+    [hashtable]$Versions,
+    [string]$Key
+  )
+  if (-not $Versions.ContainsKey($Key)) {
+    throw "Missing required SHA256 entry '$Key' in toolchain-versions.env"
+  }
+  $value = $Versions[$Key]
+  if ([string]::IsNullOrWhiteSpace($value)) {
+    throw "SHA256 entry '$Key' in toolchain-versions.env is empty"
+  }
+  return $value.Trim().ToLower()
+}
+
+function Assert-FileSha256 {
+  param(
+    [string]$Path,
+    [string]$Expected,
+    [string]$Label
+  )
+  if (-not (Test-Path $Path)) {
+    throw "File not found for SHA256 verification: $Path"
+  }
+  $actual = (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLower()
+  if ($actual -ne $Expected.ToLower()) {
+    throw "SHA256 mismatch for $Label. Expected $Expected, got $actual."
+  }
 }
 
 function Get-WindowsArchFromRustTarget {
@@ -81,101 +104,104 @@ function Get-VswherePath {
   return $null
 }
 
-function Get-LatestDirectoryName {
-  param([string]$Path)
-  $dir = Get-ChildItem -Path $Path -Directory -ErrorAction SilentlyContinue |
-    Sort-Object Name -Descending |
-    Select-Object -First 1
-  if (-not $dir) { return $null }
-  return $dir.Name
-}
-
-function Ensure-VsBuildToolsInstalled {
-  param([string]$TargetArch)
-  $vswherePath = Get-VswherePath
-  $requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
-  if ($TargetArch -eq "arm64") {
-    $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
-  } else {
-    $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
-  }
-
-  $hasRequiredInstall = $false
-  if ($vswherePath) {
-    $installPath = & $vswherePath -latest -products * -requires @($requiresComponents) -property installationPath
-    if ($installPath) {
-      $hasRequiredInstall = $true
-    }
-  }
-  if ($hasRequiredInstall) {
-    return $vswherePath
-  }
-
-  $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
-  if (-not $winget) {
-    throw "Missing Visual Studio Build Tools and winget.exe is unavailable to install them automatically."
-  }
-
-  Write-Host "Visual Studio Build Tools not detected. Installing via winget..."
-  $overrideArgs = @(
-    "--wait",
-    "--quiet",
-    "--norestart",
-    "--add Microsoft.VisualStudio.Workload.VCTools",
-    "--add Microsoft.VisualStudio.Component.Windows11SDK.26100"
-  )
-  if ($TargetArch -eq "arm64") {
-    $overrideArgs += "--add Microsoft.VisualStudio.Component.VC.Tools.ARM64"
-  } else {
-    $overrideArgs += "--add Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
-  }
-
-  $overrideJoined = ($overrideArgs -join " ")
-  & $winget.Source install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget --accept-source-agreements --accept-package-agreements --override $overrideJoined
-  if ($LASTEXITCODE -ne 0) {
-    throw "Automatic installation of Visual Studio Build Tools failed (exit $LASTEXITCODE)."
-  }
-
+function Get-VsInstallCandidates {
+  param([string[]]$RequiresComponents)
   $vswherePath = Get-VswherePath
   if (-not $vswherePath) {
-    throw "Visual Studio Build Tools installation completed, but vswhere.exe was not found."
+    throw "vswhere.exe not found. Install Visual Studio Build Tools first."
   }
-  return $vswherePath
+  $json = & $vswherePath -products * -requires @($RequiresComponents) -format json
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) {
+    throw "vswhere failed to enumerate Visual Studio Build Tools installations."
+  }
+  try {
+    return $json | ConvertFrom-Json
+  } catch {
+    throw "Failed to parse vswhere output as JSON."
+  }
+}
+
+function Resolve-VsInstallPath {
+  param(
+    [string]$MsvcToolsVersion,
+    [string]$WindowsSdkVersion,
+    [string[]]$RequiresComponents
+  )
+  $candidates = Get-VsInstallCandidates -RequiresComponents $RequiresComponents
+  if (-not $candidates) {
+    throw "No Visual Studio Build Tools installations with required components were found."
+  }
+
+  $availableVctools = @()
+  foreach ($candidate in $candidates) {
+    $vsInstallPath = $candidate.installationPath
+    if ([string]::IsNullOrWhiteSpace($vsInstallPath)) {
+      continue
+    }
+    $vctoolsVersionFile = Join-Path $vsInstallPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+    if (Test-Path $vctoolsVersionFile) {
+      $availableVctools += (Get-Content $vctoolsVersionFile | Select-Object -First 1).Trim()
+    }
+  }
+  $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
+  $sdkIncludeRoot = Join-Path $sdkRoot "Include"
+  $availableSdks = @()
+  if (Test-Path $sdkIncludeRoot) {
+    $availableSdks = Get-ChildItem -Path $sdkIncludeRoot -Directory | Select-Object -ExpandProperty Name
+  }
+
+  foreach ($candidate in $candidates) {
+    $vsInstallPath = $candidate.installationPath
+    if ([string]::IsNullOrWhiteSpace($vsInstallPath)) {
+      continue
+    }
+    $vctoolsVersionFile = Join-Path $vsInstallPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+    if (-not (Test-Path $vctoolsVersionFile)) {
+      continue
+    }
+    $vctoolsVersion = (Get-Content $vctoolsVersionFile | Select-Object -First 1).Trim()
+    if ($vctoolsVersion -ne $MsvcToolsVersion) {
+      continue
+    }
+    $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
+    $sdkIncludeRoot = Join-Path $sdkRoot "Include"
+    $sdkLibRoot = Join-Path $sdkRoot "Lib"
+    $sdkIncludeDir = Join-Path $sdkIncludeRoot $WindowsSdkVersion
+    $sdkLibDir = Join-Path $sdkLibRoot $WindowsSdkVersion
+    if ((Test-Path $sdkIncludeDir) -and (Test-Path $sdkLibDir)) {
+      return $vsInstallPath
+    }
+  }
+
+  $availableVctools = ($availableVctools | Where-Object { $_ } | Sort-Object -Unique)
+  $availableSdks = ($availableSdks | Where-Object { $_ } | Sort-Object -Unique)
+  $vctoolsList = if ($availableVctools.Count -gt 0) { $availableVctools -join ", " } else { "<none>" }
+  $sdkList = if ($availableSdks.Count -gt 0) { $availableSdks -join ", " } else { "<none>" }
+  throw "No Visual Studio Build Tools installation matched MSVC tools $MsvcToolsVersion and Windows SDK $WindowsSdkVersion. Installed MSVC tools: $vctoolsList. Installed Windows SDKs: $sdkList."
 }
 
 function Ensure-MsvcSdkEnvironment {
   param(
     [string]$RustTarget,
-    [string]$LlvmBinDir
+    [string]$LlvmBinDir,
+    [string]$MsvcToolsVersion,
+    [string]$WindowsSdkVersion
   )
 
   $targetArch = Get-WindowsArchFromRustTarget -RustTarget $RustTarget
   $hostArch = $targetArch
-  $vswherePath = Ensure-VsBuildToolsInstalled -TargetArch $targetArch
   $requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
   if ($targetArch -eq "arm64") {
     $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
   } else {
     $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
   }
-  $vsInstallPath = & $vswherePath -latest -products * -requires @($requiresComponents) -property installationPath
-  if (-not $vsInstallPath) {
-    throw "Visual Studio Build Tools installation is missing required VC/SDK components."
-  }
+  $vsInstallPath = Resolve-VsInstallPath `
+    -MsvcToolsVersion $MsvcToolsVersion `
+    -WindowsSdkVersion $WindowsSdkVersion `
+    -RequiresComponents $requiresComponents
 
-  $vctoolsVersionFile = Join-Path $vsInstallPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
-  $vctoolsVersion = ""
-  if (Test-Path $vctoolsVersionFile) {
-    $vctoolsVersion = (Get-Content $vctoolsVersionFile | Select-Object -First 1).Trim()
-  }
-  if ([string]::IsNullOrWhiteSpace($vctoolsVersion)) {
-    $vctoolsVersion = Get-LatestDirectoryName -Path (Join-Path $vsInstallPath "VC\Tools\MSVC")
-  }
-  if ([string]::IsNullOrWhiteSpace($vctoolsVersion)) {
-    throw "Could not resolve VC tools version under $vsInstallPath."
-  }
-
-  $vcRoot = Join-Path $vsInstallPath "VC\Tools\MSVC\$vctoolsVersion"
+  $vcRoot = Join-Path $vsInstallPath "VC\Tools\MSVC\$MsvcToolsVersion"
   $vcBin = Join-Path $vcRoot "bin\Host$hostArch\$targetArch"
   $vcInclude = Join-Path $vcRoot "include"
   $vcLib = Join-Path $vcRoot "lib\$targetArch"
@@ -186,10 +212,7 @@ function Ensure-MsvcSdkEnvironment {
   $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
   $sdkIncludeRoot = Join-Path $sdkRoot "Include"
   $sdkLibRoot = Join-Path $sdkRoot "Lib"
-  $sdkVersion = Get-LatestDirectoryName -Path $sdkIncludeRoot
-  if ([string]::IsNullOrWhiteSpace($sdkVersion)) {
-    throw "Windows SDK include directory not found under $sdkIncludeRoot."
-  }
+  $sdkVersion = $WindowsSdkVersion
 
   $sdkIncludeDirs = @(
     (Join-Path $sdkIncludeRoot "$sdkVersion\ucrt"),
@@ -217,15 +240,20 @@ function Ensure-MsvcSdkEnvironment {
 
 $versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env")
 $rustVersion = $versions["RUST_VERSION"]
+$rustupInitVersion = $versions["RUSTUP_INIT_VERSION"]
 $nodeVersion = $versions["DIY_NODE_VERSION"]
 $yarnVersion = $versions["DIY_YARN_VERSION"]
 $pythonVersion = $versions["PYTHON_VERSION"]
+$pythonRuntimeX64 = $versions["WINDOWS_PYTHON_RUNTIME_X64"]
+$pythonRuntimeArm64 = $versions["WINDOWS_PYTHON_RUNTIME_ARM64"]
 $uvVersion = $versions["UV_VERSION"]
 $llvmVersion = $versions["DIY_LLVM_VERSION"]
 $jqVersion = $versions["DIY_JQ_VERSION"]
 $prekVersion = $versions["PREK_VERSION"]
 $neovimVersion = $versions["DIY_NEOVIM_VERSION"]
 $windowsTerminalVersion = $versions["DIY_WINDOWS_TERMINAL_VERSION"]
+$msvcToolsVersion = $versions["WINDOWS_VCTOOLS_VERSION"]
+$windowsSdkVersion = $versions["WINDOWS_SDK_VERSION"]
 $cargoSortVersion = $versions["DIY_CARGO_SORT_VERSION"]
 $taploCliVersion = $versions["DIY_TAPLO_CLI_VERSION"]
 $nixpkgsFmtRnixVersion = $versions["DIY_NIXPKGS_FMT_RNIX_VERSION"]
@@ -234,12 +262,33 @@ $addlicenseVersion = $versions["DIY_ADDLICENSE_VERSION"]
 $cspellVersion = $versions["DIY_CSPELL_VERSION"]
 $markdownlintCli2Version = $versions["DIY_MARKDOWNLINT_CLI2_VERSION"]
 $prettierVersion = $versions["DIY_PRETTIER_VERSION"]
+$justVersion = $versions["JUST_VERSION"]
+$nextestVersion = $versions["CARGO_NEXTEST_VERSION"]
+if ([string]::IsNullOrWhiteSpace($rustupInitVersion)) {
+  throw "RUSTUP_INIT_VERSION is missing from toolchain-versions.env"
+}
+if ([string]::IsNullOrWhiteSpace($msvcToolsVersion)) {
+  throw "WINDOWS_VCTOOLS_VERSION is missing from toolchain-versions.env"
+}
+if ([string]::IsNullOrWhiteSpace($windowsSdkVersion)) {
+  throw "WINDOWS_SDK_VERSION is missing from toolchain-versions.env"
+}
+if ([string]::IsNullOrWhiteSpace($pythonRuntimeX64)) {
+  throw "WINDOWS_PYTHON_RUNTIME_X64 is missing from toolchain-versions.env"
+}
+if ([string]::IsNullOrWhiteSpace($pythonRuntimeArm64)) {
+  throw "WINDOWS_PYTHON_RUNTIME_ARM64 is missing from toolchain-versions.env"
+}
 
 $targets = Get-HostArchTarget
 $nodeDir = Join-Path $InstallRoot "node\$nodeVersion"
 $rustupHome = Join-Path $InstallRoot "rustup"
 $cargoHome = Join-Path $InstallRoot "cargo"
 $pythonRoot = Join-Path $InstallRoot "python"
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\\..")).Path
+$worktreeEnvDir = Join-Path $repoRoot ".windows-diy"
+$pythonToolsDir = Join-Path $worktreeEnvDir "python-tools"
+$pythonToolsSourceDir = Join-Path $PSScriptRoot "python-tools"
 $uvDir = Join-Path $InstallRoot "uv\$uvVersion"
 $llvmDir = Join-Path $InstallRoot "llvm\$llvmVersion"
 $jqDir = Join-Path $InstallRoot "jq\$jqVersion"
@@ -247,7 +296,8 @@ $prekDir = Join-Path $InstallRoot "prek\$prekVersion"
 $neovimDir = Join-Path $InstallRoot "neovim\$neovimVersion"
 $windowsTerminalDir = Join-Path $InstallRoot "windows-terminal\$windowsTerminalVersion"
 $corepackHome = Join-Path $InstallRoot "corepack"
-$nodeToolsDir = Join-Path $InstallRoot "node-tools"
+$nodeToolsDir = Join-Path $worktreeEnvDir "node-tools"
+$nodeToolsSourceDir = Join-Path $PSScriptRoot "node-tools"
 $customToolsBinDir = Join-Path $InstallRoot "bin"
 $tempDir = Join-Path $InstallRoot "tmp"
 
@@ -255,6 +305,7 @@ Ensure-Dir $nodeDir
 Ensure-Dir $rustupHome
 Ensure-Dir $cargoHome
 Ensure-Dir $pythonRoot
+Ensure-Dir $pythonToolsDir
 Ensure-Dir $uvDir
 Ensure-Dir $llvmDir
 Ensure-Dir $jqDir
@@ -262,6 +313,7 @@ Ensure-Dir $prekDir
 Ensure-Dir $neovimDir
 Ensure-Dir $windowsTerminalDir
 Ensure-Dir $corepackHome
+Ensure-Dir $worktreeEnvDir
 Ensure-Dir $nodeToolsDir
 Ensure-Dir $customToolsBinDir
 Ensure-Dir $tempDir
@@ -276,6 +328,9 @@ $nodeUrl = "https://nodejs.org/dist/v$nodeVersion/$nodeFile"
 $nodeExe = Join-Path $nodeDir "node-v$nodeVersion-$($targets.Node)\node.exe"
 if ($Force -or -not (Test-Path $nodeExe)) {
   Download-File -Url $nodeUrl -OutFile $nodeZip
+  $nodeShaKey = if ($targets.Node -eq "win-arm64") { "DIY_NODE_SHA256_WIN_ARM64" } else { "DIY_NODE_SHA256_WIN_X64" }
+  $nodeSha = Get-RequiredSha256 -Versions $versions -Key $nodeShaKey
+  Assert-FileSha256 -Path $nodeZip -Expected $nodeSha -Label $nodeFile
   Expand-Archive -Path $nodeZip -DestinationPath $nodeDir -Force
 }
 
@@ -318,11 +373,25 @@ $npmCmd = Join-Path $nodeInstallDir "npm.cmd"
 if (-not (Test-Path $npmCmd)) {
   throw "npm.cmd not found at $npmCmd after Node sync."
 }
-$cspellCmd = Join-Path $nodeToolsDir "cspell.cmd"
-$markdownlintCmd = Join-Path $nodeToolsDir "markdownlint-cli2.cmd"
-$prettierCmd = Join-Path $nodeToolsDir "prettier.cmd"
+$nodeToolsPackageJson = Join-Path $nodeToolsSourceDir "package.json"
+$nodeToolsPackageLock = Join-Path $nodeToolsSourceDir "package-lock.json"
+if (-not (Test-Path $nodeToolsPackageJson) -or -not (Test-Path $nodeToolsPackageLock)) {
+  throw "Node tools lock files are missing under $nodeToolsSourceDir."
+}
+$nodeToolsSpec = Get-Content -Raw -Path $nodeToolsPackageJson | ConvertFrom-Json
+if ($nodeToolsSpec.dependencies.cspell -ne $cspellVersion -or
+  $nodeToolsSpec.dependencies.'markdownlint-cli2' -ne $markdownlintCli2Version -or
+  $nodeToolsSpec.dependencies.prettier -ne $prettierVersion) {
+  throw "Node tools versions in $nodeToolsPackageJson do not match toolchain-versions.env."
+}
+$nodeToolsBinDir = Join-Path $nodeToolsDir "node_modules\\.bin"
+$cspellCmd = Join-Path $nodeToolsBinDir "cspell.cmd"
+$markdownlintCmd = Join-Path $nodeToolsBinDir "markdownlint-cli2.cmd"
+$prettierCmd = Join-Path $nodeToolsBinDir "prettier.cmd"
 if ($Force -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd)) {
-  & $npmCmd install --global --prefix $nodeToolsDir "cspell@$cspellVersion" "markdownlint-cli2@$markdownlintCli2Version" "prettier@$prettierVersion"
+  Copy-Item -Path $nodeToolsPackageJson -Destination (Join-Path $nodeToolsDir "package.json") -Force
+  Copy-Item -Path $nodeToolsPackageLock -Destination (Join-Path $nodeToolsDir "package-lock.json") -Force
+  & $npmCmd ci --prefix $nodeToolsDir --ignore-scripts --no-audit --no-fund
   if ($LASTEXITCODE -ne 0) {
     throw "Failed to install Node hook tools into $nodeToolsDir"
   }
@@ -343,8 +412,11 @@ if (-not $needsRust) {
 
 if ($needsRust) {
   $rustupInit = Join-Path $tempDir ("rustup-init-" + [Guid]::NewGuid().ToString("N") + ".exe")
-  $rustupUrl = "https://static.rust-lang.org/rustup/dist/$($targets.Rust)/rustup-init.exe"
+  $rustupUrl = "https://static.rust-lang.org/rustup/archive/$rustupInitVersion/$($targets.Rust)/rustup-init.exe"
   Download-File -Url $rustupUrl -OutFile $rustupInit
+  $rustupShaKey = "RUSTUP_INIT_SHA256_" + $targets.Rust.Replace("-", "_").ToUpperInvariant()
+  $rustupSha = Get-RequiredSha256 -Versions $versions -Key $rustupShaKey
+  Assert-FileSha256 -Path $rustupInit -Expected $rustupSha -Label "rustup-init.exe"
   $env:RUSTUP_HOME = $rustupHome
   $env:CARGO_HOME = $cargoHome
   & $rustupInit -y --default-toolchain $rustVersion --profile minimal --no-modify-path
@@ -370,31 +442,37 @@ if ($Force -or -not (Test-Path $uvExe)) {
   $uvZip = Join-Path $tempDir ("uv-" + [Guid]::NewGuid().ToString("N") + ".zip")
   $uvUrl = "https://github.com/astral-sh/uv/releases/download/$uvVersion/$uvZipName"
   Download-File -Url $uvUrl -OutFile $uvZip
+  $uvShaKey = "UV_SHA256_" + $targets.Uv.Replace("-", "_").ToUpperInvariant()
+  $uvSha = Get-RequiredSha256 -Versions $versions -Key $uvShaKey
+  Assert-FileSha256 -Path $uvZip -Expected $uvSha -Label $uvZipName
   Expand-Archive -Path $uvZip -DestinationPath $uvDir -Force
 }
 
-$pythonExePrimary = Join-Path $pythonRoot "cpython-$pythonVersion-$($targets.UvPythonPrimary)\python.exe"
-$pythonExeFallback = $null
-if ($targets.UvPythonFallback) {
-  $pythonExeFallback = Join-Path $pythonRoot "cpython-$pythonVersion-$($targets.UvPythonFallback)\python.exe"
-}
-$needsPython = $Force -or (-not (Test-Path $pythonExePrimary) -and (-not $pythonExeFallback -or -not (Test-Path $pythonExeFallback)))
+$pythonRuntimeTarget = if ($targets.Rust -like "aarch64-*") { $pythonRuntimeArm64 } else { $pythonRuntimeX64 }
+$pythonExePrimary = Join-Path $pythonRoot "cpython-$pythonVersion-$pythonRuntimeTarget\python.exe"
+$needsPython = $Force -or (-not (Test-Path $pythonExePrimary))
 if ($needsPython) {
-  & $uvExe python install "cpython-$pythonVersion-$($targets.UvPythonPrimary)" --install-dir $pythonRoot
+  & $uvExe python install "cpython-$pythonVersion-$pythonRuntimeTarget" --install-dir $pythonRoot
   $primaryOk = ($LASTEXITCODE -eq 0) -and (Test-Path $pythonExePrimary)
-
   if (-not $primaryOk) {
-    if (-not $targets.UvPythonFallback) {
-      throw "Failed to install Python runtime cpython-$pythonVersion-$($targets.UvPythonPrimary)"
-    }
-
-    Write-Host "Primary Python runtime unavailable, falling back to $($targets.UvPythonFallback)"
-    & $uvExe python install "cpython-$pythonVersion-$($targets.UvPythonFallback)" --install-dir $pythonRoot
-    $fallbackOk = ($LASTEXITCODE -eq 0) -and (Test-Path $pythonExeFallback)
-    if (-not $fallbackOk) {
-      throw "Failed to install Python runtime fallback cpython-$pythonVersion-$($targets.UvPythonFallback)"
-    }
+    throw "Failed to install Python runtime cpython-$pythonVersion-$pythonRuntimeTarget"
   }
+}
+$pythonToolsLock = Join-Path $pythonToolsSourceDir "requirements.lock"
+if (-not (Test-Path $pythonToolsLock)) {
+  throw "Python tools lockfile is missing at $pythonToolsLock."
+}
+$pythonToolsVenv = Join-Path $pythonToolsDir ".venv"
+$pythonToolsPython = Join-Path $pythonToolsVenv "Scripts\\python.exe"
+if ($Force -or -not (Test-Path $pythonToolsPython)) {
+  & $pythonExePrimary -m venv $pythonToolsVenv
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to create Python tools venv at $pythonToolsVenv"
+  }
+}
+& $pythonToolsPython -m pip install --require-hashes --no-input --disable-pip-version-check -r $pythonToolsLock
+if ($LASTEXITCODE -ne 0) {
+  throw "Failed to sync Python tools from $pythonToolsLock"
 }
 
 $llvmPackage = "clang+llvm-$llvmVersion-$($targets.Llvm)"
@@ -403,6 +481,9 @@ if ($Force -or -not (Test-Path $llvmExe)) {
   $llvmArchive = Join-Path $tempDir ("llvm-" + [Guid]::NewGuid().ToString("N") + ".tar.xz")
   $llvmUrl = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvmVersion/$llvmPackage.tar.xz"
   Download-File -Url $llvmUrl -OutFile $llvmArchive
+  $llvmShaKey = "LLVM_SHA256_" + $targets.Llvm.Replace("-", "_").ToUpperInvariant()
+  $llvmSha = Get-RequiredSha256 -Versions $versions -Key $llvmShaKey
+  Assert-FileSha256 -Path $llvmArchive -Expected $llvmSha -Label "$llvmPackage.tar.xz"
   $tarExe = Join-Path $env:WINDIR "System32\tar.exe"
   if (-not (Test-Path $tarExe)) {
     throw "Windows tar.exe not found at $tarExe"
@@ -414,13 +495,65 @@ if (-not (Test-Path $llvmExe)) {
   throw "clang.exe not found at $llvmExe after LLVM sync."
 }
 $llvmBinDir = Split-Path -Parent $llvmExe
-Ensure-MsvcSdkEnvironment -RustTarget $targets.Rust -LlvmBinDir $llvmBinDir
+Ensure-MsvcSdkEnvironment `
+  -RustTarget $targets.Rust `
+  -LlvmBinDir $llvmBinDir `
+  -MsvcToolsVersion $msvcToolsVersion `
+  -WindowsSdkVersion $windowsSdkVersion
 $rustLinkerEnv = "CARGO_TARGET_{0}_LINKER" -f (($targets.Rust -replace "-", "_").ToUpperInvariant())
 Set-Item -Path ("Env:" + $rustLinkerEnv) -Value "lld-link.exe"
 
 $cargoExe = Join-Path $cargoHome "bin\cargo.exe"
 if (-not (Test-Path $cargoExe)) {
   throw "cargo.exe not found at $cargoExe after Rust sync."
+}
+$nextestTarget = $targets.Rust
+$nextestHashKey = "CARGO_NEXTEST_SHA256_" + $nextestTarget.Replace("-", "_").ToUpper()
+$nextestSha = ""
+if ($versions.ContainsKey($nextestHashKey)) {
+  $nextestSha = $versions[$nextestHashKey]
+}
+$nextestExe = Join-Path $cargoHome "bin\cargo-nextest.exe"
+$needsNextest = $Force
+if (-not $needsNextest) {
+  if (-not (Test-Path $nextestExe)) {
+    $needsNextest = $true
+  } else {
+    $currentNextest = & $nextestExe --version 2>$null
+    $needsNextest = ($LASTEXITCODE -ne 0) -or [string]::IsNullOrWhiteSpace($currentNextest) -or ($currentNextest -notmatch [regex]::Escape("cargo-nextest $nextestVersion"))
+  }
+}
+if ($needsNextest) {
+  if ([string]::IsNullOrWhiteSpace($nextestVersion)) {
+    throw "CARGO_NEXTEST_VERSION is missing from toolchain-versions.env"
+  }
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "..\\install-cargo-nextest.ps1") `
+    -DestinationDir (Join-Path $cargoHome "bin") `
+    -Version $nextestVersion `
+    -Target $nextestTarget `
+    -Sha256 $nextestSha
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install cargo-nextest $nextestVersion"
+  }
+}
+$justExe = Join-Path $cargoHome "bin\just.exe"
+$needsJust = $Force
+if (-not $needsJust) {
+  if (-not (Test-Path $justExe)) {
+    $needsJust = $true
+  } else {
+    $currentJust = cmd /d /c "`"$justExe`" --version 2>nul"
+    $needsJust = ($LASTEXITCODE -ne 0) -or [string]::IsNullOrWhiteSpace($currentJust) -or ($currentJust -notmatch [regex]::Escape("just $justVersion"))
+  }
+}
+if ($needsJust) {
+  if ([string]::IsNullOrWhiteSpace($justVersion)) {
+    throw "JUST_VERSION is missing from toolchain-versions.env"
+  }
+  & $cargoExe install --locked just --version $justVersion
+  if ($LASTEXITCODE -ne 0) {
+    throw "Failed to install just $justVersion"
+  }
 }
 $cargoSortExe = Join-Path $cargoHome "bin\cargo-sort.exe"
 if ($Force -or -not (Test-Path $cargoSortExe)) {
@@ -443,7 +576,6 @@ if ($Force -or -not (Test-Path $nixpkgsFmtRnixExe)) {
     throw "Failed to install nixpkgs-fmt-rnix $nixpkgsFmtRnixVersion"
   }
 }
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $ahStatusLintDir = Join-Path $repoRoot "crates\ah-status-lint"
 $ahStatusLintExe = Join-Path $cargoHome "bin\ah-status-lint.exe"
 if ($Force -or -not (Test-Path $ahStatusLintExe)) {
@@ -460,6 +592,8 @@ if ($Force -or -not (Test-Path $jqExe)) {
   $jqUrl = "https://github.com/jqlang/jq/releases/download/$jqTag/$jqAsset"
   $jqDownload = Join-Path $tempDir ("jq-" + [Guid]::NewGuid().ToString("N") + ".exe")
   Download-File -Url $jqUrl -OutFile $jqDownload
+  $jqSha = Get-RequiredSha256 -Versions $versions -Key "JQ_SHA256_WIN64"
+  Assert-FileSha256 -Path $jqDownload -Expected $jqSha -Label $jqAsset
   Copy-Item $jqDownload $jqExe -Force
 }
 if (-not (Test-Path $jqExe)) {
@@ -474,6 +608,8 @@ if ($Force -or -not (Test-Path $shfmtExe)) {
   $shfmtUrl = "https://github.com/mvdan/sh/releases/download/$shfmtTag/$shfmtAsset"
   $shfmtDownload = Join-Path $tempDir ("shfmt-" + [Guid]::NewGuid().ToString("N") + ".exe")
   Download-File -Url $shfmtUrl -OutFile $shfmtDownload
+  $shfmtSha = Get-RequiredSha256 -Versions $versions -Key "SHFMT_SHA256_WINDOWS_AMD64"
+  Assert-FileSha256 -Path $shfmtDownload -Expected $shfmtSha -Label $shfmtAsset
   Copy-Item $shfmtDownload $shfmtExe -Force
 }
 if (-not (Test-Path $shfmtExe)) {
@@ -493,6 +629,10 @@ if ($Force -or -not (Test-Path $addlicenseExe)) {
   $addlicenseUrl = "https://github.com/google/addlicense/releases/download/$addlicenseTag/$addlicenseAsset"
   $addlicenseZip = Join-Path $tempDir ("addlicense-" + [Guid]::NewGuid().ToString("N") + ".zip")
   Download-File -Url $addlicenseUrl -OutFile $addlicenseZip
+  $addlicenseShaKey =
+    if ($targets.Rust -eq "aarch64-pc-windows-msvc") { "ADDLICENSE_SHA256_WINDOWS_ARM64" } else { "ADDLICENSE_SHA256_WINDOWS_X86_64" }
+  $addlicenseSha = Get-RequiredSha256 -Versions $versions -Key $addlicenseShaKey
+  Assert-FileSha256 -Path $addlicenseZip -Expected $addlicenseSha -Label $addlicenseAsset
   $extractDir = Join-Path $tempDir ("addlicense-extract-" + [Guid]::NewGuid().ToString("N"))
   Ensure-Dir $extractDir
   Expand-Archive -Path $addlicenseZip -DestinationPath $extractDir -Force
@@ -513,6 +653,9 @@ if ($Force -or -not (Test-Path $prekExe)) {
   $prekZip = Join-Path $tempDir ("prek-" + [Guid]::NewGuid().ToString("N") + ".zip")
   $prekUrl = "https://github.com/j178/prek/releases/download/$prekTag/$prekAsset"
   Download-File -Url $prekUrl -OutFile $prekZip
+  $prekShaKey = "PREK_SHA256_" + $targets.Prek.Replace("-", "_").ToUpperInvariant()
+  $prekSha = Get-RequiredSha256 -Versions $versions -Key $prekShaKey
+  Assert-FileSha256 -Path $prekZip -Expected $prekSha -Label $prekAsset
   Expand-Archive -Path $prekZip -DestinationPath $prekDir -Force
   $nestedPrekExe = Get-ChildItem -Path $prekDir -Filter "prek.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($nestedPrekExe -and $nestedPrekExe.FullName -ne $prekExe) {
@@ -531,6 +674,9 @@ if ($Force -or -not $neovimExe) {
   $neovimZip = Join-Path $tempDir ("neovim-" + [Guid]::NewGuid().ToString("N") + ".zip")
   $neovimUrl = "https://github.com/neovim/neovim/releases/download/$neovimTag/$neovimTarget"
   Download-File -Url $neovimUrl -OutFile $neovimZip
+  $neovimShaKey = if ($neovimTarget -eq "nvim-win-arm64.zip") { "NEOVIM_SHA256_WIN_ARM64" } else { "NEOVIM_SHA256_WIN64" }
+  $neovimSha = Get-RequiredSha256 -Versions $versions -Key $neovimShaKey
+  Assert-FileSha256 -Path $neovimZip -Expected $neovimSha -Label $neovimTarget
   Expand-Archive -Path $neovimZip -DestinationPath $neovimDir -Force
   $neovimExe = Get-ChildItem -Path $neovimDir -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
 }
@@ -546,6 +692,9 @@ if ($Force -or -not $wtExe) {
   $windowsTerminalZip = Join-Path $tempDir ("windows-terminal-" + [Guid]::NewGuid().ToString("N") + ".zip")
   $windowsTerminalUrl = "https://github.com/microsoft/terminal/releases/download/$windowsTerminalTag/$windowsTerminalAsset"
   Download-File -Url $windowsTerminalUrl -OutFile $windowsTerminalZip
+  $wtShaKey = if ($windowsTerminalArch -eq "arm64") { "WINDOWS_TERMINAL_SHA256_ARM64" } else { "WINDOWS_TERMINAL_SHA256_X64" }
+  $wtSha = Get-RequiredSha256 -Versions $versions -Key $wtShaKey
+  Assert-FileSha256 -Path $windowsTerminalZip -Expected $wtSha -Label $windowsTerminalAsset
   Expand-Archive -Path $windowsTerminalZip -DestinationPath $windowsTerminalDir -Force
   $wtExe = Get-ChildItem -Path $windowsTerminalDir -Filter "wt.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
 }
@@ -584,6 +733,8 @@ Write-Host "jq: $jqVersion"
 Write-Host "Prek: $prekVersion"
 Write-Host "Neovim: $neovimVersion"
 Write-Host "Windows Terminal: $windowsTerminalVersion"
+Write-Host "MSVC Tools: $msvcToolsVersion"
+Write-Host "Windows SDK: $windowsSdkVersion"
 Write-Host "Node hooks: cspell=$cspellVersion markdownlint-cli2=$markdownlintCli2Version prettier=$prettierVersion"
 Write-Host "Rust hooks: cargo-sort=$cargoSortVersion taplo-cli=$taploCliVersion nixpkgs-fmt-rnix=$nixpkgsFmtRnixVersion"
 Write-Host "Standalone hooks: shfmt=$shfmtVersion addlicense=$addlicenseVersion"
