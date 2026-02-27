@@ -424,6 +424,9 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 async fn test_workspace_overlay() -> Result<()> {
     init_tracing();
 
+    // Skip in CI - requires AgentFS daemon which is not started in CI environment
+    skip_in_ci_result!("AgentFS daemon not available in CI");
+
     // Fail fast if AgentFS is not available
     if !is_agentfs_available() {
         panic!(
