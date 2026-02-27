@@ -367,28 +367,22 @@ fn test_collapse_button_segment() {
 fn test_theme_dim_colors() {
     let theme = Theme::default();
 
-    // Verify dim_text exists and has expected PRD value
-    // PRD specifies dim_text as Color::Rgb(90, 95, 110) for Catppuccin Mocha
-    let expected_dim_text = Color::Rgb(90, 95, 110);
+    let expected_dim_text = Color::Rgb(102, 102, 102);
     assert_eq!(
         theme.dim_text, expected_dim_text,
-        "Theme::default() dim_text should be RGB(90, 95, 110) per PRD specification"
+        "Theme::default() dim_text should be RGB(102, 102, 102)"
     );
 
-    // Verify dim_border exists and has expected PRD value
-    // PRD specifies dim_border as Color::Rgb(45, 47, 60) for Catppuccin Mocha
-    let expected_dim_border = Color::Rgb(45, 47, 60);
+    let expected_dim_border = Color::Rgb(37, 36, 56);
     assert_eq!(
         theme.dim_border, expected_dim_border,
-        "Theme::default() dim_border should be RGB(45, 47, 60) per PRD specification"
+        "Theme::default() dim_border should be RGB(37, 36, 56)"
     );
 
-    // Verify dim_error exists and has expected PRD value
-    // PRD specifies dim_error as Color::Rgb(110, 60, 75) for Catppuccin Mocha
-    let expected_dim_error = Color::Rgb(110, 60, 75);
+    let expected_dim_error = Color::Rgb(120, 50, 60);
     assert_eq!(
         theme.dim_error, expected_dim_error,
-        "Theme::default() dim_error should be RGB(110, 60, 75) per PRD specification"
+        "Theme::default() dim_error should be RGB(120, 50, 60)"
     );
 }
 
@@ -421,42 +415,43 @@ fn test_dim_colors_distinct_from_normal() {
 fn test_dim_colors_have_lower_brightness() {
     let theme = Theme::default();
 
-    // Helper to calculate approximate brightness (simple RGB sum)
-    fn brightness(color: Color) -> u32 {
+    // Perceptual luminance using Rec. 709 coefficients (0.2126 R + 0.7152 G + 0.0722 B).
+    // Multiplied by 10000 to stay in integer arithmetic.
+    fn luminance(color: Color) -> u32 {
         match color {
-            Color::Rgb(r, g, b) => (r as u32) + (g as u32) + (b as u32),
+            Color::Rgb(r, g, b) => 2126 * (r as u32) + 7152 * (g as u32) + 722 * (b as u32),
             _ => 0,
         }
     }
 
-    // dim_text should be dimmer (lower brightness) than text
-    let text_brightness = brightness(theme.text);
-    let dim_text_brightness = brightness(theme.dim_text);
+    // dim_text should be perceptually dimmer than text
+    let text_lum = luminance(theme.text);
+    let dim_text_lum = luminance(theme.dim_text);
     assert!(
-        dim_text_brightness < text_brightness,
-        "dim_text (brightness={}) should be dimmer than text (brightness={})",
-        dim_text_brightness,
-        text_brightness
+        dim_text_lum < text_lum,
+        "dim_text (luminance={}) should be dimmer than text (luminance={})",
+        dim_text_lum,
+        text_lum
     );
 
-    // dim_border should be dimmer than border
-    let border_brightness = brightness(theme.border);
-    let dim_border_brightness = brightness(theme.dim_border);
+    // dim_border should be perceptually dimmer than border
+    let border_lum = luminance(theme.border);
+    let dim_border_lum = luminance(theme.dim_border);
     assert!(
-        dim_border_brightness < border_brightness,
-        "dim_border (brightness={}) should be dimmer than border (brightness={})",
-        dim_border_brightness,
-        border_brightness
+        dim_border_lum < border_lum,
+        "dim_border (luminance={}) should be dimmer than border (luminance={})",
+        dim_border_lum,
+        border_lum
     );
 
-    // dim_error should be dimmer than error
-    let error_brightness = brightness(theme.error);
-    let dim_error_brightness = brightness(theme.dim_error);
+    // dim_error should be perceptually dimmer than error
+    let error_lum = luminance(theme.error);
+    let dim_error_lum = luminance(theme.dim_error);
     assert!(
-        dim_error_brightness < error_brightness,
-        "dim_error (brightness={}) should be dimmer than error (brightness={})",
-        dim_error_brightness,
-        error_brightness
+        dim_error_lum < error_lum,
+        "dim_error (luminance={}) should be dimmer than error (luminance={})",
+        dim_error_lum,
+        error_lum
     );
 }
 

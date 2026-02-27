@@ -16,6 +16,12 @@ expression: snapshot
 ║  ╰─────────┴──────────┴────────────┴───────────╯                             ╰──────┴───────────╯  ║
 ║─────────────────────────────TASKS──────────────────────────────repo: all  status: all  creator: all║
 ║                                                                                                    ║
+║ ╭Implement JWT auth─────────────────────────────╮                                                  ║
+║ │ ╭────────────────────╮ ╭────────────────────╮ │                                                  ║
+║ │ │● Claude Sonnet Keep│ │● GPT-5.2 Codex Keep│ │                                                  ║
+║ │ │— | 42.0Kout        │ │— | 38.0Kout        │ │                                                  ║
+║ │ ╰────────────────────╯ ╰────────────────────╯ │                                                  ║
+║ ╰───────────────────────Info Logs Open Interrupt╯                                                  ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
@@ -24,11 +30,5 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search •   ↓ 80.0K total out║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search tasks • Ctrl+  ↓ 80.0K total out║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

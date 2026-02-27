@@ -14,12 +14,12 @@ expression: after
 ║│ ╭─────────┬──────────┬────────────┬───────────╮         ╭──────┬───────────╮ │║
 ║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
 ║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌⏸ [IDLE] Task 0──────────────────────┐                                         ║
-║│agent-harbor • branch-0              │                                         ║
-║│⏸ Idle • 12:00    Info Logs Open Kill│                                         ║
-║└─────────────────────────────────────┘                                         ║
+║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
 ║                                                                                ║
+║ ╭Task 0───────────────────────────────╮                                        ║
+║ │                                     │                                        ║
+║ │                                     │                                        ║
+║ ╰─⏸ Idle • 12:00───Info Logs Open Kill╯                                        ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║

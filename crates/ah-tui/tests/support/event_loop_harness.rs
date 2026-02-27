@@ -281,6 +281,7 @@ impl DashboardTestHarness {
     /// Add pre-built task cards to the ViewModel.
     pub fn inject_task_cards(&mut self, cards: Vec<Arc<Mutex<TaskExecutionViewModel>>>) {
         self.vm.task_cards.extend(cards);
+        self.vm.refresh_task_cards();
     }
 
     /// Set the visual theme (and clear the terminal for a full redraw).

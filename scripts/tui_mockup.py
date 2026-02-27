@@ -11,22 +11,22 @@ import re
 
 # Catppuccin Mocha Colors (Modified for Desaturation)
 COLORS = {
-    "bg": (20, 20, 30), # Controlled App Background
-    "surface": (30, 30, 45), # Slightly lighter for contrast if needed
-    "text": (205, 214, 244),
-    "muted": (127, 132, 156), # Overlay0/Subtext
-    "dim_text": (90, 95, 110), # Dimmer than muted
-    "primary": (137, 180, 250), # Blue
-    "accent": (150, 190, 150), # Desaturated Green
-    "warning": (250, 179, 135), # Peach
-    "error": (225, 105, 110), # Redder (less orange), desaturated
-    "dim_error": (110, 60, 75), # Even Dimmer Red for idle stop button
-    "border": (69, 71, 90), # Surface1
-    "dim_border": (45, 47, 60), # Even dimmer border for discarded cards
-    "command_bg": (30, 30, 46), # Surface2
-    "output_bg": (20, 20, 30), # Same as bg
-    "code_bg": (25, 25, 35), # Slightly lighter than bg for code blocks
-    "code_header_bg": (35, 35, 50), # Header for code blocks
+    "bg": (19, 18, 27),            # Controlled App Background
+    "surface": (30, 29, 46),       # Slightly lighter for contrast
+    "text": (232, 232, 232),
+    "muted": (153, 153, 153),      # Overlay/Subtext
+    "dim_text": (102, 102, 102),   # Dimmer than muted
+    "primary": (121, 151, 220),    # Blue
+    "accent": (136, 192, 208),     # Desaturated teal
+    "warning": (255, 165, 0),      # Orange
+    "error": (255, 77, 77),        # Red
+    "dim_error": (120, 50, 60),    # Dimmer red for idle stop button
+    "border": (42, 42, 42),        # Neutral border
+    "dim_border": (37, 36, 56),    # Dimmer border for discarded cards
+    "command_bg": (25, 24, 41),    # Command area background
+    "output_bg": (19, 18, 27),     # Same as bg
+    "code_bg": (15, 14, 22),       # Darker than bg for code blocks
+    "code_header_bg": (30, 29, 46),# Header for code blocks
 }
 
 # Semantic Color Constants

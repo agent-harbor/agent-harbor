@@ -149,12 +149,18 @@ static DRAFT_TEXTAREA_TO_BUTTONS_MODE: InputMinorMode = InputMinorMode::new(&[
 ]);
 
 // Minor mode for navigating draft card buttons (Repository, Branch, Model, Go)
+// OpenRepositorySwitcher and OpenBranchSwitcher are listed before the
+// IncrementalSearch* operations so that Ctrl+R / Ctrl+B resolve to the
+// global switcher rather than the readline-style incremental search
+// (both share the same default keybinding).
 static DRAFT_BUTTON_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::MoveToNextField,
     KeyboardOperation::MoveToPreviousField,
     KeyboardOperation::MoveForwardOneCharacter,
     KeyboardOperation::MoveBackwardOneCharacter,
     KeyboardOperation::ActivateCurrentItem,
+    KeyboardOperation::OpenRepositorySwitcher,
+    KeyboardOperation::OpenBranchSwitcher,
     KeyboardOperation::IncrementalSearchForward,
     KeyboardOperation::IncrementalSearchBackward,
 ]);
@@ -3705,19 +3711,34 @@ impl ViewModel {
             }
         }
 
-        // Try draft button operations
+        // Try draft button operations.  Operations that the card cannot handle
+        // locally (e.g. OpenRepositorySwitcher) bubble up to the dashboard level.
         if let DashboardFocusState::DraftTask(idx) = self.focus_element {
             if let Some(operation) =
                 DRAFT_BUTTON_NAVIGATION_MODE.resolve_key_to_operation(&key, &self.settings)
             {
-                let handled = matches!(
-                    self.handle_task_entry_operation(idx, operation, &key),
-                    KeyboardOperationResult::Handled
-                );
-                if handled && operation != KeyboardOperation::DismissOverlay {
-                    self.clear_exit_confirmation();
+                match self.handle_task_entry_operation(idx, operation, &key) {
+                    KeyboardOperationResult::Handled => {
+                        if operation != KeyboardOperation::DismissOverlay {
+                            self.clear_exit_confirmation();
+                        }
+                        return true;
+                    }
+                    KeyboardOperationResult::Bubble { operation: bubbled } => {
+                        let bubbled_handled = self.handle_bubbled_operation(bubbled, &key);
+                        if bubbled_handled && bubbled != KeyboardOperation::DismissOverlay {
+                            self.clear_exit_confirmation();
+                        }
+                        return bubbled_handled;
+                    }
+                    KeyboardOperationResult::TaskLaunched { .. } => {
+                        if operation != KeyboardOperation::DismissOverlay {
+                            self.clear_exit_confirmation();
+                        }
+                        return true;
+                    }
+                    KeyboardOperationResult::NotHandled => {}
                 }
-                return handled;
             }
         }
 

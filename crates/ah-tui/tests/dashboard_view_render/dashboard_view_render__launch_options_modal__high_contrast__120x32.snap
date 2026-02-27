@@ -14,7 +14,7 @@ expression: snapshot
 ║│ ╭───────│   FS Snapshots              : disable                    │ h Launch in horizontal split          │ ──────╮ │║
 ║╰─┤ ⚔ AREN│   Devcontainer Path/Tag     :                            │ v Launch in vertical split            │ TIONS ├─╯║
 ║  ╰───────│   Allow Egress              : no                         │ ─ Focus variants                      │ ──────╯  ║
-║──────────│   Allow Containers          : no                         │ T Launch in new tab and focus         │ tor:all │║
+║──────────│   Allow Containers          : no                         │ T Launch in new tab and focus         │ ator: all║
 ║          │   Allow VMs                 : no                         │ S Launch in split view and focus      │          ║
 ║          │   Allow Web Search          : no                         │ H Launch in horizontal split and focu │          ║
 ║          │                                                          │ V Launch in vertical split and focus  │          ║

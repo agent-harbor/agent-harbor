@@ -133,6 +133,7 @@ fn test_dashboard_grid_renders_as_2x2() {
         vm.task_cards = (0..9)
             .map(|i| Arc::new(Mutex::new(make_task_vm(i, TaskState::Running))))
             .collect();
+        vm.refresh_task_cards();
 
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
@@ -160,6 +161,7 @@ fn dashboard_grid_scrolls_down_by_one_row_on_80x24() {
         vm.task_cards = (0..20)
             .map(|i| Arc::new(Mutex::new(make_task_vm(i, TaskState::Running))))
             .collect();
+        vm.refresh_task_cards();
 
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
@@ -198,6 +200,7 @@ fn dashboard_keyboard_scroll_navigates_overflow_rows() {
     vm.task_cards = (0..10)
         .map(|i| Arc::new(Mutex::new(make_task_vm(i, TaskState::Running))))
         .collect();
+    vm.refresh_task_cards();
 
     vm.change_focus(DashboardFocusState::ExistingTask(0));
     let initial = render_dashboard(&mut vm, 80, 24, &theme);
@@ -256,6 +259,7 @@ fn dashboard_grid_uses_two_columns_when_width_allows() {
     vm.task_cards = (0..12)
         .map(|i| Arc::new(Mutex::new(make_task_vm(i, TaskState::Running))))
         .collect();
+    vm.refresh_task_cards();
     vm.scroll_offset = 0;
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
@@ -280,6 +284,7 @@ fn dashboard_keeps_new_task_visible_until_task_grid_scrolls() {
     vm.task_cards = (0..24)
         .map(|i| Arc::new(Mutex::new(make_task_vm(i, TaskState::Running))))
         .collect();
+    vm.refresh_task_cards();
     vm.scroll_offset = 0;
 
     assert!(vm.navigate_down_hierarchy(), "expected Draft -> FilterBar");
@@ -327,6 +332,7 @@ fn test_dashboard_completed_task_has_done_visual_cue() {
             Arc::new(Mutex::new(make_task_vm(1, TaskState::Running))),
             Arc::new(Mutex::new(make_task_vm(2, TaskState::Completed))),
         ];
+        vm.refresh_task_cards();
 
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
@@ -350,6 +356,7 @@ fn completed_task_uses_success_color() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Completed)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
@@ -395,6 +402,7 @@ fn idle_task_uses_warning_color_and_kill_action() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Paused)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let rendered = render_dashboard(&mut vm, 80, 24, &theme);
@@ -453,6 +461,7 @@ fn completed_task_renders_clear_action() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Completed)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let rendered = render_dashboard(&mut vm, 80, 24, &theme);
@@ -480,6 +489,7 @@ fn test_dashboard_completed_task_renders_clear_action() {
         let mut vm = common::build_view_model();
 
         vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Completed)))];
+        vm.refresh_task_cards();
 
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
@@ -503,6 +513,7 @@ fn stop_action_transitions_to_clear_on_completion() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let before = render_dashboard(&mut vm, 80, 24, &theme);
@@ -548,6 +559,7 @@ fn answered_prompt_transitions_stop_to_clear_visual() {
         let mut vm = common::build_view_model();
 
         vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+        vm.refresh_task_cards();
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
         let before = render_dashboard(&mut vm, 80, 24, &theme);
@@ -630,6 +642,7 @@ fn codex_answer_then_idle_prompt_transitions_interrupt_to_clear_visual() {
         let mut vm = common::build_view_model();
 
         vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+        vm.refresh_task_cards();
         vm.change_focus(DashboardFocusState::ExistingTask(0));
 
         let before = render_dashboard(&mut vm, 80, 24, &theme);
@@ -701,6 +714,7 @@ fn codex_user_prompt_then_merged_working_shortcuts_transitions_interrupt_to_kill
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let before = render_dashboard(&mut vm, 80, 24, &theme);
@@ -765,6 +779,7 @@ fn stale_running_marker_after_codex_idle_prompt_keeps_kill_action_visual() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     vm.process_task_event(
@@ -836,6 +851,7 @@ fn spinner_only_running_marker_after_idle_prompt_shows_interrupt_visual() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     vm.process_task_event(
@@ -915,6 +931,7 @@ fn warning_prefixed_running_marker_after_idle_prompt_shows_interrupt_visual() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     vm.process_task_event(
@@ -996,6 +1013,7 @@ fn merged_running_prompt_with_new_signature_transitions_kill_to_interrupt_visual
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     vm.process_task_event(
@@ -1075,6 +1093,7 @@ fn codex_idle_reprompt_cycle_transitions_kill_interrupt_kill_visual() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let running_before = render_dashboard(&mut vm, 80, 24, &theme);
@@ -1204,6 +1223,7 @@ fn codex_idle_user_input_resume_transitions_kill_to_interrupt_visual() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     vm.process_task_event(
@@ -1351,6 +1371,7 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
         last_tool_use_event: None,
         token_usage: Default::default(),
     }))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
@@ -1388,6 +1409,7 @@ fn task_card_empty_space_has_explicit_background() {
 
     // Single short card on a large viewport — lots of empty space.
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm(0, TaskState::Running)))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let buffer = render_dashboard_buffer(&mut vm, 80, 24, &theme);
@@ -1513,6 +1535,7 @@ fn test_arena_gap_cleared_after_render() {
             token_usage: Default::default(),
         },
     ))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     // Render at multiple viewport sizes to catch width-dependent issues.

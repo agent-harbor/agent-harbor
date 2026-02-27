@@ -16,15 +16,15 @@ expression: snapshot
 ║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
 ║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
 ║                                                                                ║
+║ ╭⚔ Implement JWT auth─────────────────╮                                        ║
+║ │ agent-harbor • feature/auth         │                                        ║
+║ │ ⚔ Battle Complete • 14:30           │                                        ║
+║ │ ╭───────────────╮ ╭───────────────╮ │                                        ║
+║ │ │✓ Claude … Keep│ │✓ GPT-5.2… Keep│ │                                        ║
+║ │ │— | 3.2Kout    │ │— | 4.5Kout    │ │                                        ║
+║ │ │Found 12 relev…│ │Starting imple…│ │                                        ║
+║ │ ╰───────────────╯ ╰───────────────╯ │                                        ║
+║ ╰─────────────────Info Logs Open Clear╯                                        ║
 ║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Ta  ↓ 7.7K total out║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F S  ↓ 7.7K total out║
 ╚════════════════════════════════════════════════════════════════════════════════╝

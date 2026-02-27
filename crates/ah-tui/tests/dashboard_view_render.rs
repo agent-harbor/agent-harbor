@@ -838,6 +838,7 @@ fn renders_arena_card_running() {
     );
     let mut vm = common::build_view_model();
     vm.task_cards.push(Arc::new(Mutex::new(card)));
+    vm.refresh_task_cards();
     vm.selected_card = 1; // Focus the arena card (index 0 is draft)
     vm.focus_element = DashboardFocusState::ExistingTask(0);
     vm.update_footer();
@@ -862,6 +863,7 @@ fn renders_arena_card_battle_complete() {
     );
     let mut vm = common::build_view_model();
     vm.task_cards.push(Arc::new(Mutex::new(card)));
+    vm.refresh_task_cards();
     vm.selected_card = 1;
     vm.focus_element = DashboardFocusState::ExistingTask(0);
     vm.update_footer();
@@ -886,6 +888,7 @@ fn renders_arena_card_winner_selected() {
     );
     let mut vm = common::build_view_model();
     vm.task_cards.push(Arc::new(Mutex::new(card)));
+    vm.refresh_task_cards();
     vm.selected_card = 1;
     vm.focus_element = DashboardFocusState::ExistingTask(0);
     vm.update_footer();
@@ -919,6 +922,7 @@ fn renders_arena_card_with_metrics() {
     }
     let mut vm = common::build_view_model();
     vm.task_cards.push(Arc::new(Mutex::new(card)));
+    vm.refresh_task_cards();
     vm.selected_card = 1;
     vm.focus_element = DashboardFocusState::ExistingTask(0);
     vm.update_footer();

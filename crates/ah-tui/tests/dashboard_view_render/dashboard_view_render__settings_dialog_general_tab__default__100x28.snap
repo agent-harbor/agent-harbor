@@ -14,7 +14,7 @@ expression: snapshot
 ║│ ╭──│   Theme               catppuccin-mocha         Visual theme for the TUI                │ ─╮ │║
 ║╰─┤ ⚔│   Font Style          Unicode                  Font rendering style                    │  ├─╯║
 ║  ╰──│   High Contrast       Off                      Enhanced contrast for accessibility     │ ─╯  ║
-║─────│   Activity Lines      3                        Number of activity lines per card       │ ll │║
+║─────│   Activity Lines      3                        Number of activity lines per card       │  all║
 ║     │   Card Height         20                       Default height for task cards           │     ║
 ║     │   Dialog Style        Default                  Selection dialog display style          │     ║
 ║     │   Word Wrap           On                       Wrap long lines in text areas           │     ║

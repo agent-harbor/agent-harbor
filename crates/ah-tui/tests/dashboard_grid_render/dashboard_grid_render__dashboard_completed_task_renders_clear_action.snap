@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/dashboard_grid_render.rs
-assertion_line: 491
 expression: ascii
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -17,10 +16,10 @@ expression: ascii
 ║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
 ║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
 ║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
+║ ╭✓ [DONE] Task 0──────────────────────╮                                        ║
+║ │                                     │                                        ║
+║ │                                     │                                        ║
+║ ╰─✓ Completed • 12:00o Logs Open Clear╯                                        ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║

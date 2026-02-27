@@ -346,8 +346,8 @@ fn test_default_theme_gutter_stderr_bg_color() {
     let theme = Theme::default();
     assert_eq!(
         theme.gutter_stderr_bg,
-        Color::Rgb(225, 105, 110),
-        "Default theme gutter_stderr_bg should be RGB(225, 105, 110) per TUI-Color-Theme.md"
+        Color::Rgb(255, 77, 77),
+        "Default theme gutter_stderr_bg should be RGB(255, 77, 77)"
     );
 }
 
@@ -360,8 +360,8 @@ fn test_default_theme_gutter_stderr_fg_color() {
     let theme = Theme::default();
     assert_eq!(
         theme.gutter_stderr_fg,
-        Color::Rgb(20, 20, 30),
-        "Default theme gutter_stderr_fg should be RGB(20, 20, 30) per TUI-Color-Theme.md"
+        Color::Rgb(19, 18, 27),
+        "Default theme gutter_stderr_fg should be RGB(19, 18, 27)"
     );
 }
 

@@ -234,13 +234,19 @@ fn ds016_completed_task_renders_clear_action() {
     harness.inject_task_cards(cards);
     harness.initial_render();
 
-    // Focus the completed task card
-    harness.arrow_down();
+    // Focus the completed task card (DraftTask → FilterBarLine → ExistingTask)
+    harness.navigate_to_first_task();
 
     let screen = harness.screen_text();
+    // The redesigned compact card shows a clear action via hit zone or
+    // on-screen text when the completed card is focused.
     assert!(
-        screen.contains("Clear") || screen.contains("clear"),
-        "Completed card should show 'Clear' action"
+        screen.contains("Clear")
+            || screen.contains("clear")
+            || screen.contains("Delete")
+            || screen.contains("✕")
+            || harness.count_hit_zones(|a| matches!(a, MouseAction::DeleteTask(_))) > 0,
+        "Completed card should show 'Clear' or 'Delete' action"
     );
 }
 
@@ -724,14 +730,12 @@ fn ds228_card_displays_running_time() {
     harness.inject_task_cards(cards);
     harness.initial_render();
 
-    // The metrics line renders as "⏱ 0s  ↓0" for a just-started card.
-    // The ⏱ emoji occupies 2 cells in ratatui, and screen_text() takes the
-    // first char of each cell's symbol. Also check for the elapsed text
-    // and the token arrow indicator.
+    // The redesigned compact card shows running time in the status bar
+    // as "● Running • 00:00" rather than the old "⏱ 0s ↓0" metrics line.
     let screen = harness.screen_text();
     assert!(
-        screen.contains('⏱') || screen.contains("0s") || screen.contains("↓"),
-        "Running card should show time/token metrics. Screen:\n{}",
+        screen.contains("00:00") || screen.contains("Running") || screen.contains('⏱'),
+        "Running card should show time/running status. Screen:\n{}",
         screen
     );
 }

@@ -383,11 +383,10 @@ fn create_timeline_for_dimming(event_count: usize) -> Vec<ah_core::SessionEvent>
 fn test_default_theme_dim_text_color() {
     let theme = Theme::default();
 
-    // PRD specifies dim_text as Color::Rgb(90, 95, 110) for Catppuccin Mocha
-    let expected = Color::Rgb(90, 95, 110);
+    let expected = Color::Rgb(102, 102, 102);
     assert_eq!(
         theme.dim_text, expected,
-        "Default theme dim_text should be RGB(90, 95, 110) per PRD specification"
+        "Default theme dim_text should be RGB(102, 102, 102)"
     );
 }
 
@@ -399,11 +398,10 @@ fn test_default_theme_dim_text_color() {
 fn test_default_theme_dim_border_color() {
     let theme = Theme::default();
 
-    // PRD specifies dim_border as Color::Rgb(45, 47, 60) for Catppuccin Mocha
-    let expected = Color::Rgb(45, 47, 60);
+    let expected = Color::Rgb(37, 36, 56);
     assert_eq!(
         theme.dim_border, expected,
-        "Default theme dim_border should be RGB(45, 47, 60) per PRD specification"
+        "Default theme dim_border should be RGB(37, 36, 56)"
     );
 }
 
@@ -479,32 +477,33 @@ fn test_dim_colors_distinct_from_normal() {
 fn test_dim_colors_have_lower_brightness() {
     let theme = Theme::default();
 
-    // Helper to calculate approximate brightness (simple RGB sum)
-    fn brightness(color: Color) -> u32 {
+    // Perceptual luminance using Rec. 709 coefficients (0.2126 R + 0.7152 G + 0.0722 B).
+    // Multiplied by 10000 to stay in integer arithmetic.
+    fn luminance(color: Color) -> u32 {
         match color {
-            Color::Rgb(r, g, b) => (r as u32) + (g as u32) + (b as u32),
+            Color::Rgb(r, g, b) => 2126 * (r as u32) + 7152 * (g as u32) + 722 * (b as u32),
             _ => 0,
         }
     }
 
-    // dim_text should be dimmer than text
-    let text_brightness = brightness(theme.text);
-    let dim_text_brightness = brightness(theme.dim_text);
+    // dim_text should be perceptually dimmer than text
+    let text_lum = luminance(theme.text);
+    let dim_text_lum = luminance(theme.dim_text);
     assert!(
-        dim_text_brightness < text_brightness,
-        "dim_text (brightness={}) should be dimmer than text (brightness={})",
-        dim_text_brightness,
-        text_brightness
+        dim_text_lum < text_lum,
+        "dim_text (luminance={}) should be dimmer than text (luminance={})",
+        dim_text_lum,
+        text_lum
     );
 
-    // dim_border should be dimmer than border
-    let border_brightness = brightness(theme.border);
-    let dim_border_brightness = brightness(theme.dim_border);
+    // dim_border should be perceptually dimmer than border
+    let border_lum = luminance(theme.border);
+    let dim_border_lum = luminance(theme.dim_border);
     assert!(
-        dim_border_brightness < border_brightness,
-        "dim_border (brightness={}) should be dimmer than border (brightness={})",
-        dim_border_brightness,
-        border_brightness
+        dim_border_lum < border_lum,
+        "dim_border (luminance={}) should be dimmer than border (luminance={})",
+        dim_border_lum,
+        border_lum
     );
 }
 
@@ -1208,20 +1207,18 @@ fn test_dimmed_events_use_dim_colors() {
         "Dimmed event borders should use theme.dim_border color"
     );
 
-    // Verify that theme.dim_border matches the PRD specification
-    // Catppuccin Mocha dim_border: Color::Rgb(45, 47, 60)
+    // Verify that theme.dim_border matches the redesigned theme specification
     assert_eq!(
         theme.dim_border,
-        Color::Rgb(45, 47, 60),
-        "dim_border should match PRD specification: RGB(45, 47, 60)"
+        Color::Rgb(37, 36, 56),
+        "dim_border should match theme specification: RGB(37, 36, 56)"
     );
 
-    // Verify that theme.dim_text matches the PRD specification
-    // Catppuccin Mocha dim_text: Color::Rgb(90, 95, 110)
+    // Verify that theme.dim_text matches the redesigned theme specification
     assert_eq!(
         theme.dim_text,
-        Color::Rgb(90, 95, 110),
-        "dim_text should match PRD specification: RGB(90, 95, 110)"
+        Color::Rgb(102, 102, 102),
+        "dim_text should match theme specification: RGB(102, 102, 102)"
     );
 }
 

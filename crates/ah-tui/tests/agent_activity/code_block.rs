@@ -429,18 +429,16 @@ fn thought_with_long_code_block() -> SessionEvent {
 fn test_theme_code_block_colors_defined() {
     let default_theme = Theme::default();
 
-    // Verify code_bg color (Catppuccin Mocha: RGB(25, 25, 35))
     assert_eq!(
         default_theme.code_bg,
-        Color::Rgb(25, 25, 35),
-        "Default theme code_bg should be RGB(25, 25, 35)"
+        Color::Rgb(15, 14, 22),
+        "Default theme code_bg should be RGB(15, 14, 22)"
     );
 
-    // Verify code_header_bg color (Catppuccin Mocha: RGB(35, 35, 50))
     assert_eq!(
         default_theme.code_header_bg,
-        Color::Rgb(35, 35, 50),
-        "Default theme code_header_bg should be RGB(35, 35, 50)"
+        Color::Rgb(30, 29, 46),
+        "Default theme code_header_bg should be RGB(30, 29, 46)"
     );
 
     // Verify high contrast theme has different values

@@ -231,6 +231,7 @@ fn task_cards_register_select_card_actions() {
         Arc::new(Mutex::new(make_task_vm("task-001"))),
         Arc::new(Mutex::new(make_task_vm("task-002"))),
     ];
+    vm.refresh_task_cards();
 
     // Ensure drafts are hidden so the task grid is rendered in compact mode.
     vm.change_focus(DashboardFocusState::ExistingTask(0));
@@ -262,6 +263,7 @@ fn arena_task_cards_register_keep_actions() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_arena_task_vm("task-arena-001")))];
+    vm.refresh_task_cards();
     vm.draft_cards.clear();
 
     // Arena cards should surface keep-left/keep-right hit zones even at
@@ -290,6 +292,7 @@ fn task_cards_register_open_task_info_actions() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm("task-001")))];
+    vm.refresh_task_cards();
 
     // Ensure drafts are hidden so the task grid is rendered in compact mode.
     vm.change_focus(DashboardFocusState::ExistingTask(0));
@@ -326,6 +329,7 @@ fn task_cards_register_open_task_window_actions() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_task_vm("task-001")))];
+    vm.refresh_task_cards();
 
     // Ensure drafts are hidden so the task grid is rendered in compact mode.
     vm.change_focus(DashboardFocusState::ExistingTask(0));
@@ -364,6 +368,7 @@ fn running_task_cards_register_stop_actions() {
         "task-running-001",
         TaskState::Running,
     )))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let hits = render_dashboard(&mut vm, 80, 24, &theme);
@@ -397,6 +402,7 @@ fn idle_task_cards_register_kill_actions_via_stop_mouse_action() {
         "task-idle-001",
         TaskState::Paused,
     )))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let hits = render_dashboard(&mut vm, 80, 24, &theme);
@@ -430,6 +436,7 @@ fn completed_task_cards_register_clear_actions() {
         "task-completed-001",
         TaskState::Completed,
     )))];
+    vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
     let hits = render_dashboard(&mut vm, 80, 24, &theme);

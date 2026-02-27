@@ -14,7 +14,7 @@ expression: snapshot
 ║│ ╭─────────┬──│ * main ✓ +0 -0                                                     │ ───────────╮ │║
 ║╰─┤ ⚔ ARENA │ 📁  ○ feature/auth +5 -0                                               │  ≡ OPTIONS ├─╯║
 ║  ╰─────────┴──│ ○ feature/payments +3 -2                                           │ ───────────╯  ║
-║───────────────│ ○ bugfix/login +1 -0                                               │  creator:all │║
+║───────────────│ ○ bugfix/login +1 -0                                               │   creator: all║
 ║               │ ◈ release/v2.0 +12 -0                                              │               ║
 ║               │                                                                    │               ║
 ║               │                                                                    │               ║

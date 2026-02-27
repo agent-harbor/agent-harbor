@@ -179,13 +179,19 @@ static DRAFT_TEXTAREA_TO_BUTTONS_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::DeleteCurrentTask,
 ]);
 
-// Minor mode for navigating draft card buttons (Repository, Branch, Model, Go)
+// Minor mode for navigating draft card buttons (Repository, Branch, Model, Go).
+// OpenRepositorySwitcher and OpenBranchSwitcher are listed before the
+// IncrementalSearch* operations so that Ctrl+R / Ctrl+B resolve to the
+// global switcher rather than the readline-style incremental search
+// (both share the same default keybinding).
 static DRAFT_BUTTON_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::MoveToNextField,
     KeyboardOperation::MoveToPreviousField,
     KeyboardOperation::MoveForwardOneCharacter,
     KeyboardOperation::MoveBackwardOneCharacter,
     KeyboardOperation::ActivateCurrentItem,
+    KeyboardOperation::OpenRepositorySwitcher,
+    KeyboardOperation::OpenBranchSwitcher,
     KeyboardOperation::IncrementalSearchForward,
     KeyboardOperation::IncrementalSearchBackward,
 ]);
@@ -3484,6 +3490,10 @@ impl ViewModel {
         } else {
             Self::best_effort_kill_tmux_windows_for_task(&task_id);
         }
+
+        // Removing a card invalidates the filtered-index vector; rebuild it
+        // so the view layer does not index into stale positions.
+        self.rebuild_task_search_filter();
 
         // Full clear needed: removing a card changes the grid layout, and ratatui's
         // diff mechanism won't clear cells from the old layout (stale text artifacts).
@@ -7002,19 +7012,34 @@ impl ViewModel {
             }
         }
 
-        // Try draft button operations
+        // Try draft button operations.  Operations that the card cannot handle
+        // locally (e.g. OpenRepositorySwitcher) bubble up to the dashboard level.
         if let DashboardFocusState::DraftTask(idx) = self.focus_element {
             if let Some(operation) =
                 DRAFT_BUTTON_NAVIGATION_MODE.resolve_key_to_operation(&key, &self.settings)
             {
-                let handled = matches!(
-                    self.handle_task_entry_operation(idx, operation, &key),
-                    KeyboardOperationResult::Handled
-                );
-                if handled && operation != KeyboardOperation::DismissOverlay {
-                    self.clear_exit_confirmation();
+                match self.handle_task_entry_operation(idx, operation, &key) {
+                    KeyboardOperationResult::Handled => {
+                        if operation != KeyboardOperation::DismissOverlay {
+                            self.clear_exit_confirmation();
+                        }
+                        return true;
+                    }
+                    KeyboardOperationResult::Bubble { operation: bubbled } => {
+                        let bubbled_handled = self.handle_bubbled_operation(bubbled, &key);
+                        if bubbled_handled && bubbled != KeyboardOperation::DismissOverlay {
+                            self.clear_exit_confirmation();
+                        }
+                        return bubbled_handled;
+                    }
+                    KeyboardOperationResult::TaskLaunched { .. } => {
+                        if operation != KeyboardOperation::DismissOverlay {
+                            self.clear_exit_confirmation();
+                        }
+                        return true;
+                    }
+                    KeyboardOperationResult::NotHandled => {}
                 }
-                return handled;
             }
         }
 
