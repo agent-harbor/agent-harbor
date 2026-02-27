@@ -33,7 +33,7 @@
 //! - CWE-22: Improper Limitation of a Pathname: https://cwe.mitre.org/data/definitions/22.html
 
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_rest_server::{
@@ -62,6 +62,50 @@ fn config_allow_all() -> ExecutionConfig {
     ExecutionConfig {
         allowed_workspace_prefixes: None,
         ..Default::default()
+    }
+}
+
+/// Create a directory symlink in a cross-platform way.
+fn create_symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+}
+
+/// Create a file symlink in a cross-platform way.
+fn create_symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+}
+
+/// Detect Windows symlink privilege errors to skip tests when not permitted.
+fn is_windows_symlink_privilege_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use std::io::ErrorKind;
+
+        if err.kind() == ErrorKind::PermissionDenied {
+            return true;
+        }
+
+        // ERROR_PRIVILEGE_NOT_HELD (1314) is common when Developer Mode is off.
+        err.raw_os_error() == Some(1314)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
     }
 }
 
@@ -317,7 +361,12 @@ fn test_symlink_escape_detection() {
 
     // Create a symlink inside workspace pointing outside
     let symlink = workspace.join("escape_link");
-    std::os::unix::fs::symlink(&outside, &symlink).expect("create symlink");
+    if let Err(err) = create_symlink_dir(&outside, &symlink) {
+        if is_windows_symlink_privilege_error(&err) {
+            return;
+        }
+        panic!("create symlink: {}", err);
+    }
 
     // Configure allowed prefix
     let config = config_with_prefixes(vec![workspace.to_str().unwrap()]);
@@ -337,7 +386,12 @@ fn test_symlink_escape_detection() {
 
     // Test 2: Symlink to a file should also be rejected
     let file_symlink = workspace.join("secret_link");
-    std::os::unix::fs::symlink(&secret_file, &file_symlink).expect("create file symlink");
+    if let Err(err) = create_symlink_file(&secret_file, &file_symlink) {
+        if is_windows_symlink_privilege_error(&err) {
+            return;
+        }
+        panic!("create file symlink: {}", err);
+    }
     let file_symlink_path = file_symlink.to_str().unwrap();
     let result = validate_workspace_path(file_symlink_path, &config);
     assert!(
@@ -349,7 +403,12 @@ fn test_symlink_escape_detection() {
     let inner_dir = workspace.join("inner");
     fs::create_dir_all(&inner_dir).expect("create inner dir");
     let valid_symlink = workspace.join("valid_link");
-    std::os::unix::fs::symlink(&inner_dir, &valid_symlink).expect("create valid symlink");
+    if let Err(err) = create_symlink_dir(&inner_dir, &valid_symlink) {
+        if is_windows_symlink_privilege_error(&err) {
+            return;
+        }
+        panic!("create valid symlink: {}", err);
+    }
     let valid_symlink_path = valid_symlink.to_str().unwrap();
     let result = validate_workspace_path(valid_symlink_path, &config);
     assert!(

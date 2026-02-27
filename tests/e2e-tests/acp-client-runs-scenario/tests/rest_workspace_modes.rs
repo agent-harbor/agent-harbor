@@ -487,6 +487,7 @@ async fn test_workspace_overlay() -> Result<()> {
 ///
 /// The test uses the daemon to perform privileged ZFS operations (snapshot, clone,
 /// destroy) without requiring root access.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_workspace_zfs_snapshot() -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
@@ -589,6 +590,13 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+#[tokio::test]
+async fn test_workspace_zfs_snapshot() -> Result<()> {
+    skip!("ZFS workspace tests require a Unix platform");
+    Ok(())
+}
+
 // =============================================================================
 // Btrfs Snapshot Mode Tests
 // =============================================================================
@@ -603,6 +611,7 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
 ///
 /// The test uses the daemon to perform privileged Btrfs operations (snapshot, delete)
 /// without requiring root access.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_workspace_btrfs_snapshot() -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
@@ -674,6 +683,13 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
     let _ = std::fs::remove_file(&source_file);
 
     info!("Btrfs workspace test passed");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[tokio::test]
+async fn test_workspace_btrfs_snapshot() -> Result<()> {
+    skip!("Btrfs workspace tests require a Unix platform");
     Ok(())
 }
 
