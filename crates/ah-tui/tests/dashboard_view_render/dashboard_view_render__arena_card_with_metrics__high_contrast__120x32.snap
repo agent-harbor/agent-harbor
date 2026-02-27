@@ -14,11 +14,7 @@ expression: snapshot
 ║│ ╭─────────┬──────────┬────────────┬───────────╮                                                 ╭──────┬───────────╮ │║
 ║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
 ║  ╰─────────┴──────────┴────────────┴───────────╯                                                 ╰──────┴───────────╯  ║
-║──┤ Existing Tasks ├────────────────────────────────────────────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌Implement JWT auth───────────────────────────────────────┐                                                             ║
-║│agent-harbor • feature/auth                              │                                                             ║
-║│● Running • 14:30                Info Logs Open Interrupt│                                                             ║
-║└─────────────────────────────────────────────────────────┘                                                             ║
+║───────────────────────────────────────TASKS────────────────────────────────────────repo: all  status: all  creator: all║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
@@ -34,5 +30,9 @@ expression: snapshot
 ║                                                                                                                        ║
 ║                                                                                                                        ║
 ║                                                                                                                        ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field • Ctrl+N New task • Es  ↓ 80.0K total out║
+║                                                                                                                        ║
+║                                                                                                                        ║
+║                                                                                                                        ║
+║                                                                                                                        ║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search • Ctrl+N New task • Es  ↓ 80.0K total out║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝

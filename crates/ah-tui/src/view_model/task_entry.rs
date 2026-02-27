@@ -1190,7 +1190,9 @@ impl TaskEntryViewModel {
                             // Replace the entire line
                             let mut all_lines: Vec<String> = lines.to_vec();
                             all_lines[cursor_row] = new_line;
+                            let had_word_wrap = self.description.word_wrap();
                             self.description = tui_textarea::TextArea::new(all_lines);
+                            self.description.set_word_wrap(had_word_wrap);
                             self.description.disable_cursor_rendering();
 
                             // Restore cursor position (after the uppercased word)
@@ -1245,7 +1247,9 @@ impl TaskEntryViewModel {
                             // Replace the entire line
                             let mut all_lines: Vec<String> = lines.to_vec();
                             all_lines[cursor_row] = new_line;
+                            let had_word_wrap = self.description.word_wrap();
                             self.description = tui_textarea::TextArea::new(all_lines);
+                            self.description.set_word_wrap(had_word_wrap);
                             self.description.disable_cursor_rendering();
 
                             // Restore cursor position (after the lowercased word)
@@ -1392,20 +1396,16 @@ impl TaskEntryViewModel {
                 KeyboardOperationResult::Handled // Placeholder
             }
             KeyboardOperation::IncrementalSearchForward => {
-                // Incremental search forward (Ctrl+S) - start search mode
-                // Set search pattern (would need search dialog/input in real implementation)
-                let _ = self.description.set_search_pattern("search_term");
-                let _ = self.description.search_forward(false);
-                self.autocomplete.after_textarea_change(&self.description, needs_redraw);
-                KeyboardOperationResult::Handled
+                // Incremental search forward (Ctrl+F) is handled at the dashboard level.
+                KeyboardOperationResult::Bubble {
+                    operation: KeyboardOperation::IncrementalSearchForward,
+                }
             }
             KeyboardOperation::IncrementalSearchBackward => {
-                // Incremental search backward (Ctrl+R) - start reverse search mode
-                // Set search pattern and search backward
-                let _ = self.description.set_search_pattern("search_term");
-                let _ = self.description.search_back(false);
-                self.autocomplete.after_textarea_change(&self.description, needs_redraw);
-                KeyboardOperationResult::Handled
+                // Incremental search backward (Ctrl+R) is handled at the dashboard level.
+                KeyboardOperationResult::Bubble {
+                    operation: KeyboardOperation::IncrementalSearchBackward,
+                }
             }
             KeyboardOperation::FindNext => {
                 // Find next (F3) - jump to next search match

@@ -194,54 +194,63 @@ impl Default for Theme {
                     })
                     .collect(),
                 interval: 80,
-                color: Color::Rgb(127, 132, 156), // muted
+                color: Color::Rgb(153, 153, 153), // muted
+            },
+        );
+        spinners.insert(
+            "idle_pause".to_string(),
+            Spinner {
+                frames: vec![SpinnerFrame {
+                    text: "⏸".to_string(),
+                    duration: None,
+                }],
+                interval: 600,
+                color: Color::Rgb(255, 165, 0), // warning
             },
         );
 
         Self {
-            // Colors aligned with scripts/tui_mockup.py Catppuccin-derived palette
-            bg: Color::Rgb(20, 20, 30),                // bg
-            surface: Color::Rgb(30, 30, 45),           // surface
-            text: Color::Rgb(205, 214, 244),           // text
-            muted: Color::Rgb(127, 132, 156),          // muted
-            primary: Color::Rgb(137, 180, 250),        // primary
-            accent: Color::Rgb(150, 190, 150),         // accent (desaturated green)
-            success: Color::Rgb(150, 190, 150),        // match accent for success
-            warning: Color::Rgb(250, 179, 135),        // warning
-            error: Color::Rgb(225, 105, 110),          // error (redder, desat)
-            border: Color::Rgb(69, 71, 90),            // border
-            border_focused: Color::Rgb(137, 180, 250), // primary for focus
+            // Colors aligned with the Agent Harbor TUI dashboard mockup palette.
+            bg: Color::Rgb(19, 18, 27),                // #13121b
+            surface: Color::Rgb(30, 29, 46),           // #1e1d2e
+            text: Color::Rgb(232, 232, 232),           // #e8e8e8
+            muted: Color::Rgb(153, 153, 153),          // #999
+            primary: Color::Rgb(121, 151, 220),        // #7997dc
+            accent: Color::Rgb(136, 192, 208),         // #88c0d0
+            success: Color::Rgb(0, 172, 72),           // #00ac48
+            warning: Color::Rgb(255, 165, 0),          // #ffa500
+            error: Color::Rgb(255, 77, 77),            // #ff4d4d
+            border: Color::Rgb(42, 42, 42),            // #2a2a2a
+            border_focused: Color::Rgb(136, 192, 208), // accent for focus
 
-            dim_text: Color::Rgb(90, 95, 110),  // dim_text
-            dim_border: Color::Rgb(45, 47, 60), // dim_border
-            dim_error: Color::Rgb(110, 60, 75), // dim_error
+            dim_text: Color::Rgb(102, 102, 102), // #666
+            dim_border: Color::Rgb(37, 36, 56),  // #252438
+            dim_error: Color::Rgb(120, 50, 60),  // muted red
 
-            code_bg: Color::Rgb(25, 25, 35),        // code_bg
-            code_header_bg: Color::Rgb(35, 35, 50), // code_header_bg
-            command_bg: Color::Rgb(30, 30, 46),     // command_bg
-            output_bg: Color::Rgb(20, 20, 30),      // output_bg
+            code_bg: Color::Rgb(15, 14, 22),        // #0f0e16
+            code_header_bg: Color::Rgb(30, 29, 46), // #1e1d2e
+            command_bg: Color::Rgb(25, 24, 41),     // #191829
+            output_bg: Color::Rgb(19, 18, 27),      // #13121b
 
-            tooltip_bg: Color::Rgb(35, 35, 50), // keep close to header for readability
-            tooltip_text: Color::Rgb(205, 214, 244), // text
+            tooltip_bg: Color::Rgb(25, 24, 41),      // #191829
+            tooltip_text: Color::Rgb(232, 232, 232), // #e8e8e8
 
-            gutter_stderr_bg: Color::Rgb(225, 105, 110), // align stderr gutter to error
-            gutter_stderr_fg: Color::Rgb(20, 20, 30),    // same as bg for contrast
+            gutter_stderr_bg: Color::Rgb(255, 77, 77), // error
+            gutter_stderr_fg: Color::Rgb(19, 18, 27),  // bg
 
-            shadow: Color::Rgb(10, 10, 15), // shadow for modal overlays
+            shadow: Color::Rgb(10, 10, 18), // subtle shadow
 
-            // Diff visualization colors from tui_mockup.py lines 1100-1108
-            // Background colors for diff lines
-            diff_add_bg: Color::Rgb(25, 50, 35), // Dark green background for added lines
-            diff_remove_bg: Color::Rgb(60, 25, 35), // Dark red background for removed lines
-            // Highlight colors for intra-line changes (brighter versions)
-            diff_add_hl: Color::Rgb(40, 80, 55), // Brighter green for changed chars in added
-            diff_remove_hl: Color::Rgb(100, 40, 55), // Brighter red for changed chars in removed
+            // Diff visualization colors tuned for the darker palette.
+            diff_add_bg: Color::Rgb(20, 60, 40),
+            diff_remove_bg: Color::Rgb(70, 25, 35),
+            diff_add_hl: Color::Rgb(35, 95, 60),
+            diff_remove_hl: Color::Rgb(120, 40, 55),
 
-            // Search highlighting colors - using yellow/amber tones for visibility
-            search_match_bg: Color::Rgb(100, 80, 30), // Muted amber background for matches
-            search_match_fg: Color::Rgb(205, 214, 244), // Normal text color for readability
-            search_current_match_bg: Color::Rgb(180, 140, 50), // Brighter amber for current match
-            search_current_match_fg: Color::Rgb(20, 20, 30), // Dark text for contrast
+            // Search highlighting colors
+            search_match_bg: Color::Rgb(80, 70, 30),
+            search_match_fg: Color::Rgb(232, 232, 232),
+            search_current_match_bg: Color::Rgb(140, 110, 40),
+            search_current_match_fg: Color::Rgb(19, 18, 27),
 
             // Brand logo gradient — cyan-blue diamond pattern
             // See specs/Public/Brand-Style-Guide.md for position descriptions.

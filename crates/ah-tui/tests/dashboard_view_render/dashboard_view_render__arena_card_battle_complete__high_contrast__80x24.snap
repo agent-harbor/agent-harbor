@@ -14,11 +14,11 @@ expression: snapshot
 ║│ ╭─────────┬──────────┬────────────┬───────────╮         ╭──────┬───────────╮ │║
 ║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
 ║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌⚔ Implement JWT auth─────────────────┐                                         ║
-║│agent-harbor • feature/auth          │                                         ║
-║│⚔ Battle Comple… Info Logs Open Clear│                                         ║
-║└─────────────────────────────────────┘                                         ║
+║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║

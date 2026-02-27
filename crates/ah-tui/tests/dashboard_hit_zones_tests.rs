@@ -262,14 +262,13 @@ fn arena_task_cards_register_keep_actions() {
     let mut vm = common::build_view_model();
 
     vm.task_cards = vec![Arc::new(Mutex::new(make_arena_task_vm("task-arena-001")))];
+    vm.draft_cards.clear();
 
-    // Ensure drafts are hidden so the task grid is rendered in compact mode.
-    // Use a taller terminal (50 rows) so the arena card has enough height for
-    // keep-left/keep-right buttons after the draft section and filter bar
-    // (the 2×4 grid divides available height by 4).
+    // Arena cards should surface keep-left/keep-right hit zones even at
+    // standard terminal sizes (regression: panes collapsed to a single card).
     vm.change_focus(DashboardFocusState::ExistingTask(0));
 
-    let hits = render_dashboard(&mut vm, 80, 50, &theme);
+    let hits = render_dashboard(&mut vm, 80, 24, &theme);
 
     let zones = hits.zones();
     writeln!(log, "registered zones: {}", zones.len()).expect("write log");

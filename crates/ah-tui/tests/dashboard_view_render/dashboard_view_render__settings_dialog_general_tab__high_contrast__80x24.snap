@@ -3,18 +3,18 @@ source: crates/ah-tui/tests/dashboard_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌Tas╭┤ Settings ├──────────────────────────────────────────────────────────╮───┐║
-║│tes│                                                                      │   │║
-║│● R│      General     Keyboard Shortcut Agent Settings    Active Agents   │ pt│║
-║└───│                                                                      │ ──┘║
-║    │ ──────────────────────────────────────────────────────────────────── │    ║
-║    │ General Options                                                      │    ║
-║    │                                                                      │    ║
-║    │   Theme               catppuccin-mocha         Visual theme for the  │    ║
-║    │ TUI                                                                  │    ║
-║    │   Font Style          Unicode                  Font rendering style  │    ║
-║    │   High Contrast       Off                      Enhanced contrast for │    ║
+║  ╭──────────╮                                                                  ║
+║╭─┤ ╭┤ Settings ├──────────────────────────────────────────────────────────╮───╮║
+║│ ╰─│                                                                      │   │║
+║│  D│      General     Keyboard Shortcut Agent Settings    Active Agents   │   │║
+║│   │                                                                      │   │║
+║│   │ ──────────────────────────────────────────────────────────────────── │   │║
+║│   │ General Options                                                      │   │║
+║│   │                                                                      │   │║
+║│ ╭─│   Theme               catppuccin-mocha         Visual theme for the  │ ╮ │║
+║╰─┤ │ TUI                                                                  │ ├─╯║
+║  ╰─│   Font Style          Unicode                  Font rendering style  │ ╯  ║
+║────│   High Contrast       Off                      Enhanced contrast for │ l │║
 ║    │ accessibility                                                        │    ║
 ║    │   Activity Lines      3                        Number of activity    │    ║
 ║    │ lines per card                                                       │    ║

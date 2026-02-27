@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/dashboard_grid_render.rs
+assertion_line: 338
 expression: ascii
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -14,17 +15,17 @@ expression: ascii
 ║│ ╭─────────┬──────────┬────────────┬───────────╮         ╭──────┬───────────╮ │║
 ║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
 ║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌✓ [DONE] Task 0──────────────────────┐  ┌Task 1───────────────────────────────┐║
-║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
-║│✓ Completed • 1… Info Logs Open Clear│  │● Running •… Info Logs Open Interrupt│║
-║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
-║                                                                                ║
-║┌✓ [DONE] Task 2──────────────────────┐                                         ║
-║│agent-harbor • branch-2              │                                         ║
-║│✓ Completed • 1… Info Logs Open Clear│                                         ║
-║└─────────────────────────────────────┘                                         ║
+║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field •║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search tasks • Ctrl║
 ╚════════════════════════════════════════════════════════════════════════════════╝

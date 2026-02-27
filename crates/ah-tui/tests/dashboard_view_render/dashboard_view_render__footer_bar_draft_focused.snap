@@ -14,7 +14,7 @@ expression: snapshot
 ║│ ╭─────────┬──────────┬────────────┬───────────╮         ╭──────┬───────────╮ │║
 ║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
 ║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
+║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
@@ -26,5 +26,5 @@ expression: snapshot
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field •║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search tasks • Esc ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

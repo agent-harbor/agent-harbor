@@ -344,7 +344,7 @@ impl KeyboardOperation {
             KeyboardOperation::MoveLineDown => "Move line down",
             KeyboardOperation::IndentRegion => "Indent region",
             KeyboardOperation::DedentRegion => "Dedent region",
-            KeyboardOperation::IncrementalSearchForward => "Incremental search forward",
+            KeyboardOperation::IncrementalSearchForward => "Search tasks",
             KeyboardOperation::IncrementalSearchBackward => "Incremental search backward",
             KeyboardOperation::FindAndReplace => "Find and replace",
             KeyboardOperation::FindAndReplaceWithRegex => "Find and replace with regex",

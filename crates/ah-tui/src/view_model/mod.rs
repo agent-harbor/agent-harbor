@@ -116,6 +116,7 @@ pub enum ModalState {
     BranchSearch,
     BranchCreation,
     ModelSearch,
+    TaskSearch,
     Settings,
     LaunchOptions,
     /// Read-only task execution info modal

@@ -1,31 +1,31 @@
 ---
 source: crates/ah-tui/tests/dashboard_grid_render.rs
-assertion_line: 175
+assertion_line: 177
 expression: ascii
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌Task 2───────────────────────────────┐  ┌Task 3───────────────────────────────┐║
-║│agent-harbor • branch-2              │  │agent-harbor • branch-3              │║
-║│● Running •… Info Logs Open Interrupt│  │● Running •… Info Logs Open Interrupt│║
-║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
-║                                                                                ║
-║┌Task 4───────────────────────────────┐  ┌Task 5───────────────────────────────┐║
-║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
-║│● Running •… Info Logs Open Interrupt│  │● Running •… Info Logs Open Interrupt│║
-║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
-║                                                                                ║
-║┌Task 6───────────────────────────────┐  ┌Task 7───────────────────────────────┐║
-║│agent-harbor • branch-2              │  │agent-harbor • branch-3              │║
-║│● Running •… Info Logs Open Interrupt│  │● Running •… Info Logs Open Interrupt│║
-║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
-║                                                                                ║
-║┌Task 8───────────────────────────────┐  ┌Task 9───────────────────────────────┐║
-║│agent-harbor • branch-0              │  │agent-harbor • branch-1              │║
-║│● Running •… Info Logs Open Interrupt│  │● Running •… Info Logs Open Interrupt│║
-║└─────────────────────────────────────┘  └─────────────────────────────────────┘║
+║  ╭──────────╮                                                                  ║
+║╭─┤ New Task ├─────────────────────────────────────────────────────────────────╮║
+║│ ╰──────────╯                                                                 │║
+║│  Describe what you want the agent to do...                                   │║
+║│                                                                              │║
+║│                                                                              │║
+║│                                                                              │║
+║│                                                                              │║
+║│ ╭─────────┬──────────┬────────────┬───────────╮         ╭──────┬───────────╮ │║
+║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
+║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
+║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field •║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║  F1 Dashboard • Enter Launch task • Tab Next field • Ctrl+F Search tasks • Ctrl║
 ╚════════════════════════════════════════════════════════════════════════════════╝

@@ -9,6 +9,7 @@
 mod common;
 mod support;
 
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskState};
@@ -1023,6 +1024,44 @@ fn renders_launch_options_modal() {
 }
 
 // ===================================================================
+// Test 7.5: Task search modal — centered palette
+// ===================================================================
+
+/// Verifies the task search palette renders as an overlay with count + input.
+#[test]
+fn renders_task_search_modal() {
+    let (mut log, log_path) = common::create_test_log("task_search_modal");
+    let settings = make_settings();
+    settings.bind(move || {
+        let mut vm = common::build_view_model();
+        let background_cards = common::make_minimal_task_cards(3);
+        vm.task_cards.extend(background_cards);
+        vm.task_search_filtered_indices = (0..vm.task_cards.len()).collect();
+        vm.task_search_query = "task".to_string();
+        vm.open_modal(ModalState::TaskSearch);
+        vm.focus_element = DashboardFocusState::ModalElement;
+        vm.update_footer();
+
+        for &(theme_name, theme_fn) in STANDARD_THEMES {
+            let theme = theme_fn();
+            for &(w, h) in STANDARD_VIEWPORTS {
+                let name = format!("task_search_modal__{theme_name}__{w}x{h}");
+                let buffer = render_dashboard_with_modals(&mut vm, w, h, &theme);
+                let snapshot = create_dashboard_snapshot(&name, &buffer);
+                let _ = writeln!(log, "snapshot {name}:\n{snapshot}");
+                let log_hint = common::format_log_hint(&log_path, &mut log);
+                let result = std::panic::catch_unwind(|| {
+                    insta::assert_snapshot!(name, snapshot);
+                });
+                if result.is_err() {
+                    panic!("dashboard snapshot mismatch (log: {})", log_hint);
+                }
+            }
+        }
+    });
+}
+
+// ===================================================================
 // Test 8: Dashboard footer bar — context-sensitive variants
 // ===================================================================
 
@@ -1075,4 +1114,47 @@ fn renders_footer_bar_settings_modal() {
     let buffer = render_dashboard_with_modals(&mut vm, 80, 24, &theme);
     let snapshot = create_dashboard_snapshot(name, &buffer);
     insta::assert_snapshot!(name, snapshot);
+}
+
+// ===================================================================
+// Test 9: Task card actions — bottom-aligned row on selection
+// ===================================================================
+
+/// Verifies the task card action buttons appear on the bottom border when selected.
+#[test]
+fn renders_task_card_actions_bottom_aligned_when_selected() {
+    let (mut log, log_path) = common::create_test_log("task_card_actions_bottom");
+    let settings = make_settings();
+    settings.bind(move || {
+        let mut vm = common::build_view_model();
+        let cards = common::make_minimal_task_cards(1);
+        if let Some(card) = cards.first() {
+            if let Ok(mut card) = card.lock() {
+                card.title = "Action row sanity".to_string();
+                card.task.state = TaskState::Running;
+                card.metadata.state = TaskState::Running;
+            }
+        }
+        vm.task_cards.extend(cards);
+        vm.task_search_filtered_indices = (0..vm.task_cards.len()).collect();
+        vm.focus_element = DashboardFocusState::ExistingTask(0);
+        vm.update_footer();
+
+        for &(theme_name, theme_fn) in STANDARD_THEMES {
+            let theme = theme_fn();
+            for &(w, h) in STANDARD_VIEWPORTS {
+                let name = format!("task_card_actions_bottom__{theme_name}__{w}x{h}");
+                let buffer = render_dashboard_buffer(&mut vm, w, h, &theme);
+                let snapshot = create_dashboard_snapshot(&name, &buffer);
+                let _ = writeln!(log, "snapshot {name}:\n{snapshot}");
+                let log_hint = common::format_log_hint(&log_path, &mut log);
+                let result = std::panic::catch_unwind(|| {
+                    insta::assert_snapshot!(name, snapshot);
+                });
+                if result.is_err() {
+                    panic!("dashboard snapshot mismatch (log: {})", log_hint);
+                }
+            }
+        }
+    });
 }

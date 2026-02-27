@@ -439,7 +439,7 @@ pub mod minor_modes {
             &[
                 KeyboardOperation::ActivateCurrentItem,
                 KeyboardOperation::MoveToNextField,
-                KeyboardOperation::MoveToPreviousField,
+                KeyboardOperation::IncrementalSearchForward,
                 KeyboardOperation::DismissOverlay,
             ],
         );
@@ -452,7 +452,7 @@ pub mod minor_modes {
             &[
                 KeyboardOperation::ActivateCurrentItem,
                 KeyboardOperation::MoveToNextField,
-                KeyboardOperation::MoveToPreviousField,
+                KeyboardOperation::IncrementalSearchForward,
                 KeyboardOperation::DraftNewTask,
                 KeyboardOperation::DismissOverlay,
             ],

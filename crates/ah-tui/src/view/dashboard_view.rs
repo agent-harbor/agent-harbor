@@ -39,7 +39,6 @@
 //! - **Testable**: Rendering logic can be tested independently
 
 use crate::view::autocomplete::{render_autocomplete, render_autocomplete_ghost};
-use crate::view::colors::brighten_color;
 use crate::view::draft_card;
 use crate::view::header::render_agent_harbor_ascii_logo;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
@@ -64,12 +63,6 @@ use unicode_width::UnicodeWidthStr;
 
 /// Controls empty lines before/after filter bar
 const DRAW_FILTER_BAR_SPACING: bool = false;
-/// Controls whether to draw top/bottom caps on filter bar
-const DRAW_FILTER_CAPS: bool = false;
-/// Controls empty lines above/below caps (only effective when DRAW_FILTER_CAPS=true)
-const DRAW_CAP_PADDING: bool = false;
-/// Controls whether non-selected buttons use bold text
-const BOLD_UNSELECTED_BUTTONS: bool = false;
 
 // ============================================================================
 // HELPER FUNCTIONS
@@ -339,14 +332,19 @@ struct GridGeometry {
     v_gap: u16,
 }
 
-fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
-    // UX: full-screen 2×4 grid — up to eight agent cards fill the entire viewport.
-    // Scrolling/paging shows additional tasks beyond the visible page.
-    const MAX_COLUMNS: u16 = 2;
-    const MAX_ROWS: u16 = 4;
-    const MIN_CARD_WIDTH: u16 = 34;
-    const H_GAP: u16 = 2;
-    const V_GAP: u16 = 1;
+// UX: full-screen 2×4 grid — up to eight agent cards fill the entire viewport.
+// Scrolling/paging shows additional tasks beyond the visible page.
+const MAX_COLUMNS: u16 = 2;
+const DEFAULT_MAX_ROWS: u16 = 4;
+const MIN_CARD_WIDTH: u16 = 34;
+const MIN_CARD_HEIGHT: u16 = 4;
+const H_GAP: u16 = 1;
+const V_GAP: u16 = 0;
+// Arena cards need more vertical room to show both agent panes.
+const ARENA_MIN_CARD_HEIGHT: u16 = 5;
+
+fn compute_task_grid_geometry(area: Rect, max_rows: u16) -> GridGeometry {
+    let max_rows = max_rows.clamp(1, DEFAULT_MAX_ROWS);
 
     let mut columns = 1;
     for candidate in 2..=MAX_COLUMNS {
@@ -372,9 +370,8 @@ fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
     // Card height is computed dynamically so up to four rows plus gaps
     // fill the entire available height. A minimum of 4 ensures there is at
     // least room for the border + header + one content line.
-    const MIN_CARD_HEIGHT: u16 = 4;
-    let total_v_gaps = MAX_ROWS.saturating_sub(1).saturating_mul(V_GAP);
-    let card_height = (area.height.saturating_sub(total_v_gaps) / MAX_ROWS).max(MIN_CARD_HEIGHT);
+    let total_v_gaps = max_rows.saturating_sub(1).saturating_mul(V_GAP);
+    let card_height = (area.height.saturating_sub(total_v_gaps) / max_rows).max(MIN_CARD_HEIGHT);
 
     let rows = if card_height == 0 {
         0
@@ -382,7 +379,7 @@ fn compute_task_grid_geometry(area: Rect) -> GridGeometry {
         // Max rows such that rows*card_height + (rows-1)*V_GAP <= area.height.
         area.height.saturating_add(V_GAP) / (card_height.saturating_add(V_GAP))
     };
-    let rows = rows.min(MAX_ROWS);
+    let rows = rows.min(max_rows);
 
     GridGeometry {
         columns,
@@ -413,6 +410,23 @@ fn grid_cell_rect(area: Rect, geom: GridGeometry, row: u16, col: u16) -> Rect {
     }
 }
 
+fn pick_max_rows_for_area(area: Rect, has_arena_cards: bool) -> u16 {
+    if !has_arena_cards {
+        return DEFAULT_MAX_ROWS;
+    }
+
+    let mut chosen = DEFAULT_MAX_ROWS;
+    for rows in (1..=DEFAULT_MAX_ROWS).rev() {
+        let total_v_gaps = rows.saturating_sub(1).saturating_mul(V_GAP);
+        let card_height = (area.height.saturating_sub(total_v_gaps) / rows).max(MIN_CARD_HEIGHT);
+        if card_height >= ARENA_MIN_CARD_HEIGHT {
+            chosen = rows;
+            break;
+        }
+    }
+    chosen
+}
+
 fn render_tasks_grid(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -437,17 +451,27 @@ fn render_tasks_grid(
     // - Optional draft cards.
     // - Filter bar (always, if there is space).
     // - Grid of existing task cards.
-    let has_tasks = !view_model.task_cards.is_empty();
+    let filtered_task_indices: Vec<usize> = view_model.filtered_task_indices().to_vec();
+    let has_tasks = !filtered_task_indices.is_empty();
     let max_y = area.y.saturating_add(area.height);
     let focused_task_idx = match view_model.focus_element {
         DashboardFocusState::ExistingTask(idx) | DashboardFocusState::TaskCard(idx) => Some(idx),
         _ => None,
     };
+    let focused_task_pos = focused_task_idx.and_then(|idx| view_model.filtered_task_position(idx));
 
     // Keep the draft section visible while navigating "at the top" of the dashboard.
     // Once the focused task would require a grid row scroll, we collapse drafts so the
     // task list can take the full viewport.
-    let keep_drafts_for_task_focus = focused_task_idx.is_some_and(|task_idx| {
+    let has_arena_cards = filtered_task_indices.iter().any(|idx| {
+        view_model
+            .task_cards
+            .get(*idx)
+            .and_then(|card| card.lock().ok())
+            .is_some_and(|card| card.arena.is_some())
+    });
+
+    let keep_drafts_for_task_focus = focused_task_pos.is_some_and(|task_pos| {
         let mut preview_cursor_y = area.y;
         for card in &view_model.draft_cards {
             if preview_cursor_y >= max_y {
@@ -473,10 +497,11 @@ fn render_tasks_grid(
             width: area.width,
             height: max_y.saturating_sub(preview_cursor_y),
         };
-        let preview_geom = compute_task_grid_geometry(preview_grid);
+        let preview_max_rows = pick_max_rows_for_area(preview_grid, has_arena_cards);
+        let preview_geom = compute_task_grid_geometry(preview_grid, preview_max_rows);
         let preview_columns = preview_geom.columns.max(1) as usize;
         let preview_rows = preview_geom.rows as usize;
-        preview_rows > 0 && (task_idx / preview_columns) < preview_rows
+        preview_rows > 0 && (task_pos / preview_columns) < preview_rows
     });
 
     let keep_drafts_visible_at_top = has_tasks
@@ -589,14 +614,25 @@ fn render_tasks_grid(
         height: max_y.saturating_sub(cursor_y),
     };
 
-    let geom = compute_task_grid_geometry(grid_area);
+    let grid_pad_x = 1u16;
+    let grid_pad_y = 1u16;
+    let grid_area = Rect {
+        x: grid_area.x.saturating_add(grid_pad_x),
+        y: grid_area.y.saturating_add(grid_pad_y),
+        width: grid_area.width.saturating_sub(grid_pad_x.saturating_mul(2)),
+        height: grid_area.height.saturating_sub(grid_pad_y.saturating_mul(2)),
+    };
+
+    let max_rows = pick_max_rows_for_area(grid_area, has_arena_cards);
+
+    let geom = compute_task_grid_geometry(grid_area, max_rows);
     view_model.task_grid_columns = geom.columns.max(1);
     let capacity = (geom.columns as usize).saturating_mul(geom.rows as usize);
 
     // Update layout hints for the ViewModel (used for debugging and future scrollbars).
     view_model.visible_area_height = grid_area.height;
 
-    if capacity == 0 || view_model.task_cards.is_empty() {
+    if capacity == 0 || filtered_task_indices.is_empty() {
         view_model.total_content_height = 0;
         view_model.needs_scrollbar = false;
         view_model.scroll_offset = 0;
@@ -609,7 +645,8 @@ fn render_tasks_grid(
         _ => None,
     };
 
-    let total_tasks = view_model.task_cards.len();
+    let focused_task_pos = focused_task_idx.and_then(|idx| view_model.filtered_task_position(idx));
+    let total_tasks = filtered_task_indices.len();
     let columns = geom.columns.max(1) as usize;
     let rows = geom.rows as usize;
 
@@ -621,8 +658,8 @@ fn render_tasks_grid(
     let mut row_offset = (view_model.scroll_offset as usize).min(max_row_offset);
 
     if view_model.task_list_follow_focus {
-        if let Some(focused_task_idx) = focused_task_idx {
-            let focused_row = focused_task_idx / columns;
+        if let Some(focused_task_pos) = focused_task_pos {
+            let focused_row = focused_task_pos / columns;
             if focused_row < row_offset {
                 row_offset = focused_row;
             } else if focused_row >= row_offset.saturating_add(rows) && rows > 0 {
@@ -642,7 +679,7 @@ fn render_tasks_grid(
 
     let start = row_offset.saturating_mul(columns);
     let end = (start + capacity).min(total_tasks);
-    for (cell_index, task_idx) in (start..end).enumerate() {
+    for (cell_index, filtered_pos) in (start..end).enumerate() {
         let row = (cell_index / geom.columns as usize) as u16;
         let col = (cell_index % geom.columns as usize) as u16;
 
@@ -656,6 +693,7 @@ fn render_tasks_grid(
         }
         view_model.last_rendered_task_card_areas.push(rect);
 
+        let task_idx = filtered_task_indices[filtered_pos];
         let Ok(card_guard) = view_model.task_cards[task_idx].lock() else {
             continue;
         };
@@ -782,35 +820,11 @@ fn render_compact_task_card(
     let is_failed_state = state == TaskState::Failed;
     let is_cancelled_state = state == TaskState::Cancelled;
     let border_color = if is_selected {
-        theme.primary
-    } else if is_reprompt_state {
-        // Strong visual cue: idle == needs reprompt.
-        theme.warning
-    } else if is_battle_complete && is_failed_state {
-        // Arena battle finished with failure — red border.
-        theme.error
-    } else if is_battle_complete {
-        // Arena battle finished successfully — green border.
-        theme.success
-    } else if is_completion_state {
-        // Strong visual cue: completed/merged cards should be immediately noticeable.
-        theme.success
-    } else if is_failed_state || is_cancelled_state {
-        // Failed or cancelled cards get red border to signal error state.
-        theme.error
+        theme.border_focused
     } else {
-        theme.dim_border
+        theme.border
     };
-    let card_bg = if is_reprompt_state
-        || is_completion_state
-        || is_battle_complete
-        || is_failed_state
-        || is_cancelled_state
-    {
-        theme.surface
-    } else {
-        theme.bg
-    };
+    let card_bg = theme.bg;
 
     let title_prefix = match state {
         TaskState::Completed if is_battle_complete => "⚔ ",
@@ -819,86 +833,18 @@ fn render_compact_task_card(
         TaskState::Merged => "✓ [MERGED] ",
         TaskState::Failed => "✗ ",
         TaskState::Cancelled => "✗ ",
-        TaskState::Paused => "⏸ [IDLE] ",
+        TaskState::Paused => "",
         _ => "",
     };
     let title = format!("{}{}", title_prefix, card.title);
-    let title_style = if is_reprompt_state
-        || is_completion_state
-        || is_battle_complete
-        || is_failed_state
-        || is_cancelled_state
-    {
-        let color = if is_reprompt_state {
-            theme.warning
-        } else if is_battle_complete && is_failed_state {
-            theme.error
-        } else if is_battle_complete {
-            theme.success
-        } else if is_failed_state || is_cancelled_state {
-            theme.error
-        } else {
-            theme.success
-        };
-        Style::default().fg(color).add_modifier(Modifier::BOLD)
+    let title_style = if is_reprompt_state {
+        Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
+    } else if is_completion_state || is_battle_complete {
+        Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+    } else if is_failed_state || is_cancelled_state {
+        Style::default().fg(theme.error).add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(theme.text).add_modifier(Modifier::BOLD)
-    };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color))
-        .style(Style::default().bg(card_bg))
-        .title(Span::styled(
-            truncate_to_width(&title, area.width.saturating_sub(4) as usize),
-            title_style,
-        ));
-
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.height == 0 || inner.width == 0 {
-        return (hit_zones, state);
-    }
-
-    let repo_name = std::path::Path::new(&card.metadata.repository)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&card.metadata.repository);
-
-    let repo_branch = format!("{} • {}", repo_name, card.metadata.branch);
-    let repo_branch = truncate_to_width(&repo_branch, inner.width as usize);
-
-    let (state_icon, state_color, state_label) = match state {
-        TaskState::Queued | TaskState::Provisioning => ("◌", theme.warning, "Queued"),
-        TaskState::Paused => ("⏸", theme.warning, "Idle"),
-        TaskState::Running | TaskState::Pausing | TaskState::Resuming => {
-            ("●", theme.warning, "Running")
-        }
-        TaskState::Stopping => ("●", theme.warning, "Stopping"),
-        TaskState::Stopped => ("■", theme.muted, "Stopped"),
-        TaskState::Completed if is_battle_complete => ("⚔", theme.success, "Battle Complete"),
-        TaskState::Completed => ("✓", theme.success, "Completed"),
-        TaskState::Merged => ("✓", theme.success, "Merged"),
-        TaskState::Failed if is_battle_complete => ("⚔", theme.error, "Battle Failed"),
-        TaskState::Failed => ("✗", theme.error, "Failed"),
-        TaskState::Cancelled => ("✗", theme.error, "Cancelled"),
-        TaskState::Draft => ("◌", theme.muted, "Draft"),
-    };
-
-    let status_left = format!(
-        "{} {} • {}",
-        state_icon, state_label, card.metadata.timestamp
-    );
-
-    let status_style = if is_reprompt_state
-        || is_completion_state
-        || is_battle_complete
-        || is_failed_state
-        || is_cancelled_state
-    {
-        Style::default().fg(state_color).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(state_color).add_modifier(Modifier::DIM)
     };
 
     let action_label = if matches!(
@@ -939,280 +885,194 @@ fn render_compact_task_card(
         Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
     };
 
-    // Row 0: repo/branch
-    if inner.height >= 1 {
-        frame.render_widget(
-            Paragraph::new(repo_branch).style(Style::default().fg(theme.muted)),
-            Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            },
-        );
+    let (bottom_line, bottom_hit_zones) = if is_selected {
+        let info_label = "Info";
+        let logs_label = if card.arena_originated {
+            "Logs"
+        } else if card.show_logs {
+            "Logs*"
+        } else {
+            "Logs"
+        };
+        let open_label = "Open";
+
+        let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
+        let open_style = info_style;
+        let logs_style = if card.arena_originated {
+            Style::default().fg(theme.muted).add_modifier(Modifier::DIM)
+        } else if card.show_logs {
+            Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+        };
+
+        let mut segments: Vec<(&str, String, Style)> = vec![
+            ("info", info_label.to_string(), info_style),
+            ("logs", logs_label.to_string(), logs_style),
+            ("open", open_label.to_string(), open_style),
+        ];
+        if let Some(action) = action_label {
+            segments.push(("action", action.to_string(), action_style));
+        }
+
+        let mut spans: Vec<Span> = Vec::new();
+        for (idx, (_, label, style)) in segments.iter().enumerate() {
+            spans.push(Span::styled(label.clone(), *style));
+            if idx + 1 < segments.len() {
+                spans.push(Span::raw(" "));
+            }
+        }
+
+        let line = Line::from(spans).right_aligned();
+        let titles_area = Rect {
+            x: area.x.saturating_add(1),
+            y: area.y + area.height.saturating_sub(1),
+            width: area.width.saturating_sub(2),
+            height: 1,
+        };
+        let line_width = line.width() as u16;
+        let mut cursor_x =
+            titles_area.x.saturating_add(titles_area.width.saturating_sub(line_width));
+
+        let mut zones = TaskCardHitZones::default();
+        for (idx, (key, label, _)) in segments.iter().enumerate() {
+            let width = UnicodeWidthStr::width(label.as_str()) as u16;
+            let rect = Rect::new(cursor_x, titles_area.y, width, 1);
+            match *key {
+                "info" => zones.info_rect = Some(rect),
+                "logs" => zones.logs_rect = Some(rect),
+                "open" => zones.open_rect = Some(rect),
+                "action" => zones.stop_rect = Some(rect),
+                _ => {}
+            }
+            cursor_x = cursor_x.saturating_add(width);
+            if idx + 1 < segments.len() {
+                cursor_x = cursor_x.saturating_add(1);
+            }
+        }
+
+        (Some(line), zones)
+    } else {
+        (None, TaskCardHitZones::default())
+    };
+
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.bg))
+        .title(Span::styled(
+            truncate_to_width(&title, area.width.saturating_sub(4) as usize),
+            title_style,
+        ));
+    if let Some(line) = bottom_line {
+        block = block.title_bottom(line);
     }
 
-    // Row 1: status + action button (right aligned)
-    let status_row = Rect {
-        x: inner.x,
-        y: inner.y.saturating_add(1),
-        width: inner.width,
-        height: 1,
-    };
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height > 0 && inner.width > 0 {
+        frame.render_widget(Block::default().style(Style::default().bg(card_bg)), inner);
+    }
+    if inner.height == 0 || inner.width == 0 {
+        return (hit_zones, state);
+    }
 
-    let info_label = "Info";
-    let logs_label = if card.arena_originated {
-        "Logs" // Arena-originated cards always show metrics; Logs toggle is disabled.
-    } else if card.show_logs {
-        "Logs*"
+    let repo_name = std::path::Path::new(&card.metadata.repository)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&card.metadata.repository);
+
+    let repo_branch = format!("{} • {}", repo_name, card.metadata.branch);
+    let repo_branch = truncate_to_width(&repo_branch, inner.width as usize);
+
+    let idle_icon = if let Some(spinner) = theme.spinners.get("idle_pause") {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        spinner.current_frame(now).text.clone()
     } else {
-        "Logs"
+        "⏸".to_string()
     };
-    let open_label = "Open";
-    let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
-    let open_style = info_style;
-    // Highlight the Logs button when toggled on so the active state is visible.
-    // For arena-originated cards, dim the button to indicate the toggle is disabled.
-    let logs_style = if card.arena_originated {
-        Style::default().fg(theme.muted).add_modifier(Modifier::DIM)
-    } else if card.show_logs {
-        Style::default().fg(theme.bg).bg(theme.primary).add_modifier(Modifier::BOLD)
+
+    let (state_icon, state_color, state_label) = match state {
+        TaskState::Queued | TaskState::Provisioning => ("◌".to_string(), theme.warning, "Queued"),
+        TaskState::Paused => (idle_icon, theme.warning, "Idle"),
+        TaskState::Running | TaskState::Pausing | TaskState::Resuming => {
+            ("●".to_string(), theme.accent, "Running")
+        }
+        TaskState::Stopping => ("●".to_string(), theme.warning, "Stopping"),
+        TaskState::Stopped => ("■".to_string(), theme.muted, "Stopped"),
+        TaskState::Completed if is_battle_complete => {
+            ("⚔".to_string(), theme.success, "Battle Complete")
+        }
+        TaskState::Completed => ("✓".to_string(), theme.success, "Completed"),
+        TaskState::Merged => ("✓".to_string(), theme.success, "Merged"),
+        TaskState::Failed if is_battle_complete => ("⚔".to_string(), theme.error, "Battle Failed"),
+        TaskState::Failed => ("✗".to_string(), theme.error, "Failed"),
+        TaskState::Cancelled => ("✗".to_string(), theme.error, "Cancelled"),
+        TaskState::Draft => ("◌".to_string(), theme.muted, "Draft"),
+    };
+
+    let status_left = format!(
+        "{} {} • {}",
+        state_icon, state_label, card.metadata.timestamp
+    );
+
+    let is_active_state = matches!(
+        state,
+        TaskState::Queued
+            | TaskState::Provisioning
+            | TaskState::Running
+            | TaskState::Pausing
+            | TaskState::Resuming
+            | TaskState::Stopping
+    );
+    let status_style = if is_reprompt_state
+        || is_completion_state
+        || is_battle_complete
+        || is_failed_state
+        || is_cancelled_state
+    {
+        Style::default().fg(state_color).add_modifier(Modifier::BOLD)
+    } else if is_active_state {
+        Style::default().fg(state_color)
     } else {
-        Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+        Style::default().fg(state_color).add_modifier(Modifier::DIM)
     };
 
-    let mut info_rect = None;
-    let mut logs_rect: Option<Rect> = None;
-    let mut open_rect = None;
-    let mut stop_rect = None;
-    if inner.height >= 2 {
-        let info_width = UnicodeWidthStr::width(info_label) as u16;
-        let logs_width = UnicodeWidthStr::width(logs_label) as u16;
-        let open_width = UnicodeWidthStr::width(open_label) as u16;
+    let is_arena_card = card.arena.is_some();
+    let content_pad_x = 1u16;
+    let content_pad_y = if is_arena_card { 0u16 } else { 1u16 };
+    let content_x = inner.x.saturating_add(content_pad_x);
+    let content_y = inner.y.saturating_add(content_pad_y);
+    let content_width = inner.width.saturating_sub(content_pad_x.saturating_mul(2));
+    let content_height = inner.height.saturating_sub(content_pad_y.saturating_mul(2));
 
-        if let Some(action) = action_label {
-            let action_width = UnicodeWidthStr::width(action) as u16;
-            // Full layout: Info Logs Open Action
-            let full_buttons_width = info_width
-                .saturating_add(1)
-                .saturating_add(logs_width)
-                .saturating_add(1)
-                .saturating_add(open_width)
-                .saturating_add(1)
-                .saturating_add(action_width);
-            // Fallback 1: Logs Open Action
-            let logs_open_action_width = logs_width
-                .saturating_add(1)
-                .saturating_add(open_width)
-                .saturating_add(1)
-                .saturating_add(action_width);
-            // Fallback 2: Open Action
-            let open_action_width = open_width.saturating_add(1).saturating_add(action_width);
-
-            if action_width > 0
-                && status_row.width > action_width.saturating_add(1)
-                && status_row.width > full_buttons_width.saturating_add(1)
-            {
-                // Full layout: Info Logs Open Action
-                let left_width = status_row.width - full_buttons_width - 1;
-                let left_area = Rect {
-                    x: status_row.x,
-                    y: status_row.y,
-                    width: left_width,
-                    height: 1,
-                };
-                let buttons_x = status_row.x + status_row.width - full_buttons_width;
-                let info_area = Rect {
-                    x: buttons_x,
-                    y: status_row.y,
-                    width: info_width,
-                    height: 1,
-                };
-                let logs_area = Rect {
-                    x: buttons_x + info_width + 1,
-                    y: status_row.y,
-                    width: logs_width,
-                    height: 1,
-                };
-                let open_area = Rect {
-                    x: logs_area.x + logs_width + 1,
-                    y: status_row.y,
-                    width: open_width,
-                    height: 1,
-                };
-                let action_area = Rect {
-                    x: open_area.x + open_width + 1,
-                    y: status_row.y,
-                    width: action_width,
-                    height: 1,
-                };
-
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(info_label).style(info_style), info_area);
-                frame.render_widget(Paragraph::new(logs_label).style(logs_style), logs_area);
-                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
-                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
-
-                info_rect = Some(info_area);
-                logs_rect = Some(logs_area);
-                open_rect = Some(open_area);
-                stop_rect = Some(action_area);
-            } else if action_width > 0
-                && status_row.width > action_width.saturating_add(1)
-                && status_row.width > logs_open_action_width.saturating_add(1)
-            {
-                // Fallback 1: Logs Open Action (no Info)
-                let left_width = status_row.width - logs_open_action_width - 1;
-                let left_area = Rect {
-                    x: status_row.x,
-                    y: status_row.y,
-                    width: left_width,
-                    height: 1,
-                };
-                let buttons_x = status_row.x + status_row.width - logs_open_action_width;
-                let logs_area = Rect {
-                    x: buttons_x,
-                    y: status_row.y,
-                    width: logs_width,
-                    height: 1,
-                };
-                let open_area = Rect {
-                    x: buttons_x + logs_width + 1,
-                    y: status_row.y,
-                    width: open_width,
-                    height: 1,
-                };
-                let action_area = Rect {
-                    x: open_area.x + open_width + 1,
-                    y: status_row.y,
-                    width: action_width,
-                    height: 1,
-                };
-
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(logs_label).style(logs_style), logs_area);
-                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
-                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
-
-                logs_rect = Some(logs_area);
-                open_rect = Some(open_area);
-                stop_rect = Some(action_area);
-            } else if action_width > 0
-                && status_row.width > action_width.saturating_add(1)
-                && status_row.width > open_action_width.saturating_add(1)
-            {
-                // Fallback 2: Open Action (no Info or Logs)
-                let left_width = status_row.width - open_action_width - 1;
-                let left_area = Rect {
-                    x: status_row.x,
-                    y: status_row.y,
-                    width: left_width,
-                    height: 1,
-                };
-                let buttons_x = status_row.x + status_row.width - open_action_width;
-                let open_area = Rect {
-                    x: buttons_x,
-                    y: status_row.y,
-                    width: open_width,
-                    height: 1,
-                };
-                let action_area = Rect {
-                    x: open_area.x + open_width + 1,
-                    y: status_row.y,
-                    width: action_width,
-                    height: 1,
-                };
-
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(open_label).style(open_style), open_area);
-                frame.render_widget(Paragraph::new(action).style(action_style), action_area);
-
-                open_rect = Some(open_area);
-                stop_rect = Some(action_area);
-            } else if action_width > 0 && status_row.width > action_width.saturating_add(1) {
-                // Fallback 3: Action only
-                let left_width = status_row.width - action_width - 1;
-                let left_area = Rect {
-                    x: status_row.x,
-                    y: status_row.y,
-                    width: left_width,
-                    height: 1,
-                };
-                let right_area = Rect {
-                    x: status_row.x + status_row.width - action_width,
-                    y: status_row.y,
-                    width: action_width,
-                    height: 1,
-                };
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                        .style(status_style),
-                    left_area,
-                );
-                frame.render_widget(Paragraph::new(action).style(action_style), right_area);
-                stop_rect = Some(right_area);
-            } else {
-                frame.render_widget(
-                    Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
-                        .style(status_style),
-                    status_row,
-                );
-            }
-        } else if open_width > 0 && status_row.width > open_width.saturating_add(1) {
-            let left_width = status_row.width - open_width - 1;
-            let left_area = Rect {
-                x: status_row.x,
-                y: status_row.y,
-                width: left_width,
-                height: 1,
-            };
-            let right_area = Rect {
-                x: status_row.x + status_row.width - open_width,
-                y: status_row.y,
-                width: open_width,
-                height: 1,
-            };
+    let show_arena_metadata = !is_arena_card || content_height >= ARENA_MIN_CARD_HEIGHT;
+    if show_arena_metadata {
+        // Row 0: repo/branch
+        if content_height >= 1 && content_width > 0 {
             frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                    .style(status_style),
-                left_area,
+                Paragraph::new(repo_branch).style(Style::default().fg(theme.muted)),
+                Rect {
+                    x: content_x,
+                    y: content_y,
+                    width: content_width,
+                    height: 1,
+                },
             );
-            frame.render_widget(Paragraph::new(open_label).style(open_style), right_area);
-            open_rect = Some(right_area);
-        } else if info_width > 0 && status_row.width > info_width.saturating_add(1) {
-            let left_width = status_row.width - info_width - 1;
-            let left_area = Rect {
-                x: status_row.x,
-                y: status_row.y,
-                width: left_width,
-                height: 1,
-            };
-            let right_area = Rect {
-                x: status_row.x + status_row.width - info_width,
-                y: status_row.y,
-                width: info_width,
-                height: 1,
-            };
-            frame.render_widget(
-                Paragraph::new(truncate_to_width(&status_left, left_width as usize))
-                    .style(status_style),
-                left_area,
-            );
-            frame.render_widget(Paragraph::new(info_label).style(info_style), right_area);
-            info_rect = Some(right_area);
-        } else {
+        }
+
+        // Row 1: status + action button (right aligned)
+        let status_row = Rect {
+            x: content_x,
+            y: content_y.saturating_add(1),
+            width: content_width,
+            height: 1,
+        };
+
+        if inner.height >= 2 {
             frame.render_widget(
                 Paragraph::new(truncate_to_width(&status_left, status_row.width as usize))
                     .style(status_style),
@@ -1223,22 +1083,31 @@ fn render_compact_task_card(
 
     if let Some(arena) = &card.arena {
         // Row 2+: arena panes
-        if inner.height >= 3 {
-            let arena_area = Rect {
-                x: inner.x,
-                y: inner.y.saturating_add(2),
-                width: inner.width,
-                height: inner.height.saturating_sub(2),
-            };
+        let arena_area = if show_arena_metadata {
+            Rect {
+                x: content_x,
+                y: content_y.saturating_add(2),
+                width: content_width,
+                height: content_height.saturating_sub(2),
+            }
+        } else {
+            Rect {
+                x: content_x,
+                y: content_y,
+                width: content_width,
+                height: content_height,
+            }
+        };
+        if arena_area.height >= 3 {
             let arena_zones = render_arena_task_contents(frame, arena_area, arena, theme, card_bg);
             hit_zones.arena_keep_left = arena_zones.keep_left;
             hit_zones.arena_keep_right = arena_zones.keep_right;
             hit_zones.arena_output_left = arena_zones.output_left;
             hit_zones.arena_output_right = arena_zones.output_right;
         }
-    } else if inner.height >= 3 {
+    } else if content_height >= 3 {
         // Row 2+: default shows metrics summary; toggle to activity logs via show_logs.
-        let max_lines = inner.height.saturating_sub(2) as usize;
+        let max_lines = content_height.saturating_sub(2) as usize;
         if max_lines > 0 {
             let mut lines: Vec<(String, Style)> = Vec::new();
             match &card.card_type {
@@ -1349,11 +1218,11 @@ fn render_compact_task_card(
 
             for (idx, (line, style)) in lines.into_iter().take(max_lines).enumerate() {
                 frame.render_widget(
-                    Paragraph::new(truncate_to_width(&line, inner.width as usize)).style(style),
+                    Paragraph::new(truncate_to_width(&line, content_width as usize)).style(style),
                     Rect {
-                        x: inner.x,
-                        y: inner.y.saturating_add(2 + idx as u16),
-                        width: inner.width,
+                        x: content_x,
+                        y: content_y.saturating_add(2 + idx as u16),
+                        width: content_width,
                         height: 1,
                     },
                 );
@@ -1361,10 +1230,10 @@ fn render_compact_task_card(
         }
     }
 
-    hit_zones.info_rect = info_rect;
-    hit_zones.logs_rect = logs_rect;
-    hit_zones.open_rect = open_rect;
-    hit_zones.stop_rect = stop_rect;
+    hit_zones.info_rect = bottom_hit_zones.info_rect;
+    hit_zones.logs_rect = bottom_hit_zones.logs_rect;
+    hit_zones.open_rect = bottom_hit_zones.open_rect;
+    hit_zones.stop_rect = bottom_hit_zones.stop_rect;
     (hit_zones, state)
 }
 
@@ -1486,6 +1355,7 @@ fn render_arena_side(
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(background));
     let inner = block.inner(area);
@@ -1725,9 +1595,11 @@ fn render_filter_bar(
     _cache: &mut ViewCache,
     hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
-    let repo_label = "Repo: All".to_string(); // TODO: bind to view_model
-    let status_label = "Status: All".to_string(); // TODO: bind to view_model
-    let creator_label = "Creator: All".to_string(); // TODO: bind to view_model
+    use crate::view_model::FilterControl;
+
+    let repo_label = "repo: all".to_string(); // TODO: bind to view_model
+    let status_label = "status: all".to_string(); // TODO: bind to view_model
+    let creator_label = "creator: all".to_string(); // TODO: bind to view_model
 
     let is_separator_focused = matches!(
         view_model.focus_element,
@@ -1736,164 +1608,63 @@ fn render_filter_bar(
             | DashboardFocusState::Filter(_)
     );
     let border_color = if is_separator_focused {
-        theme.primary
+        theme.border_focused
     } else {
-        theme.border
+        theme.dim_border
     };
-    let border_style = Style::default().fg(border_color);
+    let line_style = Style::default().fg(border_color);
+    let label_style = Style::default().fg(theme.muted).add_modifier(Modifier::BOLD);
+    let filter_style = Style::default().fg(theme.muted);
 
-    // Build filter boxes with inner padding (1 char on each side)
-    // Returns: (width, label_span)
-    let build_box = |label: &str, is_active: bool| -> (usize, Span) {
-        let content_width = UnicodeWidthStr::width(label);
-        let padded_width = content_width + 2; // inner padding
+    let label_text = "TASKS";
+    let mut filters_text = format!("{}  {}  {}", repo_label, status_label, creator_label);
 
-        let label_style = if is_active {
-            // Use brightened version of the base color when active
-            Style::default().fg(brighten_color(theme.text)).add_modifier(Modifier::BOLD)
-        } else {
-            // Non-active state: optionally bold based on constant
-            let mut style = Style::default().fg(theme.text);
-            if BOLD_UNSELECTED_BUTTONS {
-                style = style.add_modifier(Modifier::BOLD);
-            }
-            style
-        };
+    let label_width = UnicodeWidthStr::width(label_text);
+    let mut filters_width = UnicodeWidthStr::width(filters_text.as_str());
 
-        let label_span = Span::styled(format!(" {} ", label), label_style);
-        (padded_width, label_span)
-    };
+    let separators_width = 0;
+    let total_fixed = label_width + filters_width + separators_width;
+    let available = area.width as usize;
 
-    // Determine which filter is active
-    use crate::view_model::FilterControl;
-    let active_filter = if let DashboardFocusState::Filter(filter) = view_model.focus_element {
-        Some(filter)
-    } else {
-        None
-    };
+    if total_fixed > available {
+        let budget = available.saturating_sub(label_width + separators_width);
+        filters_text = truncate_to_width(&filters_text, budget);
+        filters_width = UnicodeWidthStr::width(filters_text.as_str());
+    }
 
-    let (repo_w, repo_span) = build_box(
-        &repo_label,
-        active_filter == Some(FilterControl::Repository),
-    );
-    let (status_w, status_span) =
-        build_box(&status_label, active_filter == Some(FilterControl::Status));
-    let (creator_w, creator_span) = build_box(
-        &creator_label,
-        active_filter == Some(FilterControl::Creator),
-    );
+    let remaining = available.saturating_sub(label_width + filters_width + separators_width);
+    let left_line = remaining / 2;
+    let mid_line = remaining - left_line;
 
-    // Calculate positions - filters are right-aligned
-    // Total width includes the box contents plus the connectors (┤│││├)
-    let filters_width = repo_w + status_w + creator_w + 4; // +4 for ┤ │ │ ├
-    let left_space = (area.width as usize).saturating_sub(filters_width);
-
-    let label_text = " Existing Tasks ";
-    let sep_width = left_space.saturating_sub(label_text.len() + 2 + 2); // +2 for leading ──
-
-    // Line 0: top caps for "Existing Tasks" box and filter boxes
-    // "Existing Tasks" box starts at position 2, filter boxes align with line 1
-    let label_box_top = format!("╭{}╮", "─".repeat(label_text.len()));
-    // Filter boxes in line 1 start at: 2 + 1 + 17 + 1 + (sep_width - 2) + 1 = 20 + sep_width
-    let space_between = sep_width.saturating_sub(2);
-    let top_line = format!(
-        "  {}{}╭{}┬{}┬{}╮",
-        label_box_top,
-        " ".repeat(space_between),
-        "─".repeat(repo_w),
-        "─".repeat(status_w),
-        "─".repeat(creator_w)
-    );
-
-    // Line 1: separator with "Existing Tasks" label on left, filter boxes on right
-    // Left side: separator starts at edge, then "Existing Tasks" label (aligned with title box)
-    // With CARD_HORIZONTAL_PADDING = 0, cards start at position 0: ╭─┤ Title
-    // So we want: ──┤ Existing Tasks ├─ to align the ┤ at position 2 (after ──)
     let line1_spans = vec![
-        Span::styled("──", border_style), // Leading separator (2 chars)
-        Span::styled("┤", border_style),
-        Span::styled(
-            label_text,
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("├", border_style),
-        // Middle: separator to filters (shortened to make room for trailing separator)
-        Span::styled("─".repeat(sep_width.saturating_sub(2)), border_style), // -2 to make room for trailing separator
-        // Right side: filter boxes with proper separators
-        Span::styled("┤", border_style),
-        repo_span,
-        Span::styled("│", border_style),
-        status_span,
-        Span::styled("│", border_style),
-        creator_span,
-        Span::styled("├", border_style),
-        // Trailing separator (2 chars — must match the room left by saturating_sub(2) above)
-        Span::styled("──", border_style),
+        Span::styled("─".repeat(left_line), line_style),
+        Span::styled(label_text, label_style),
+        Span::styled("─".repeat(mid_line), line_style),
+        Span::styled(filters_text, filter_style),
     ];
 
-    // Line 2: bottom caps for "Existing Tasks" box and filter boxes
-    let label_box_bottom = format!("╰{}╯", "─".repeat(label_text.len()));
-    let bottom_line = format!(
-        "  {}{}╰{}┴{}┴{}╯",
-        label_box_bottom,
-        " ".repeat(space_between),
-        "─".repeat(repo_w),
-        "─".repeat(status_w),
-        "─".repeat(creator_w)
-    );
-
-    // Build the lines based on control variables
-    let mut lines = Vec::new();
-
-    if DRAW_CAP_PADDING && DRAW_FILTER_CAPS {
-        lines.push(Line::from("")); // Empty line above
-    }
-
-    if DRAW_FILTER_CAPS {
-        lines.push(Line::from(Span::styled(top_line, border_style)));
-    }
-
-    lines.push(Line::from(line1_spans));
-
-    if DRAW_FILTER_CAPS {
-        lines.push(Line::from(Span::styled(bottom_line, border_style)));
-    }
-
-    if DRAW_CAP_PADDING && DRAW_FILTER_CAPS {
-        lines.push(Line::from("")); // Empty line below
-    }
-
-    frame.render_widget(Paragraph::new(Text::from(lines)), area);
+    frame.render_widget(Paragraph::new(Line::from(line1_spans)), area);
 
     // Register individual hit zones for each filter button so they're clickable
-    // independently. The filter buttons sit on the main content line (line1_spans),
-    // which is the first rendered line when DRAW_FILTER_CAPS is false, or the second
-    // line (after the top cap) when true.
-    let filter_line_y = if DRAW_FILTER_CAPS {
-        area.y + if DRAW_CAP_PADDING { 2 } else { 1 }
-    } else {
-        area.y + if DRAW_CAP_PADDING { 1 } else { 0 }
-    };
+    // independently. The filter buttons sit on the single rendered line.
+    let filter_line_y = area.y;
 
-    // Filters are right-aligned. The layout ends with: ┤repo│status│creator├──
-    // Working backwards from the right edge:
-    //   "──" (2) + "├" (1) + creator_w + "│" (1) + status_w + "│" (1) + repo_w + "┤" (1)
-    // So repo starts at: area.right() - 2 - 1 - creator_w - 1 - status_w - 1 - repo_w
     let right_edge = area.x + area.width;
-    let creator_x = right_edge - 2 - 1 - creator_w as u16;
-    let status_x = creator_x - 1 - status_w as u16;
-    let repo_x = status_x - 1 - repo_w as u16;
+    let filters_start_x = right_edge.saturating_sub(1).saturating_sub(filters_width as u16);
+    let mut cursor_x = filters_start_x;
 
     hit_registry.register(
-        Rect::new(repo_x, filter_line_y, repo_w as u16, 1),
+        Rect::new(cursor_x, filter_line_y, repo_label.len() as u16 + 2, 1),
         MouseAction::EditFilter(FilterControl::Repository),
     );
+    cursor_x = cursor_x.saturating_add(repo_label.len() as u16 + 2 + 2);
     hit_registry.register(
-        Rect::new(status_x, filter_line_y, status_w as u16, 1),
+        Rect::new(cursor_x, filter_line_y, status_label.len() as u16 + 2, 1),
         MouseAction::EditFilter(FilterControl::Status),
     );
+    cursor_x = cursor_x.saturating_add(status_label.len() as u16 + 2 + 2);
     hit_registry.register(
-        Rect::new(creator_x, filter_line_y, creator_w as u16, 1),
+        Rect::new(cursor_x, filter_line_y, creator_label.len() as u16 + 2, 1),
         MouseAction::EditFilter(FilterControl::Creator),
     );
 
