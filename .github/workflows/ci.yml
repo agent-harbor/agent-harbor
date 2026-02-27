@@ -123,30 +123,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     continue-on-error: ${{ matrix.allowedToFail }}
 
+    # Enable worktree isolation to prevent cross-fire between concurrent CI runs.
+    # Each job gets isolated daemon sockets and mount points based on its checkout path.
+    env:
+      AH_DEV_MODE: '1'
+
     steps:
-      # Linux-specific diagnostics for debugging CI runner permissions
-      - name: Test user namespace availability (Linux)
-        if: matrix.name == 'x86_64-linux'
-        run: unshare -U true && echo "✅ userns OK" || echo "❌ userns blocked"
-
-      - name: Test passwordless `sudo` availability
-        run: sudo true && echo "✅ sudo OK" || echo "❌ sudo blocked"
-
-      - name: Investigate sudo (Linux)
-        if: matrix.name == 'x86_64-linux'
-        run: |
-          set -x
-          ls -l "$(command -v sudo)"
-          id
-          whoami
-          sudo whoami || true
-          grep -E 'NoNewPrivs|CapEff|CapBnd' /proc/self/status || true
-          mount | grep " on /run " || true
-          mount | grep " on /run/wrappers" || true
-          grep -E '^(NoNewPrivs|CapEff|CapBnd|Seccomp)' /proc/self/status
-          echo "-- uid/gid maps (user namespace check) --"
-          cat /proc/self/uid_map /proc/self/gid_map 2>/dev/null || true
-
       - uses: actions/checkout@v5
 
       - name: Setup Nix
@@ -158,10 +140,14 @@ jobs:
           substituters: ${{ vars.SUBSTITUTERS }}
           devshell: default
 
+      # Consolidated environment check - validates all prerequisites and reports
+      # which capabilities are available. Exit code 2 means some tests will skip.
+      - name: Check test environment
+        run: just check-test-environment || true
+
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
-        run: |
-          cargo test -p sandbox-fs
+        run: cargo test -p sandbox-fs
 
       - name: Check compilation
         if: matrix.shard == 1
@@ -175,9 +161,19 @@ jobs:
         if: matrix.name == 'x86_64-linux'
         run: just build-cgroup-tests
 
-      # - run: sudo just create-test-filesystems
+      # TODO: Enable test filesystems and daemon for full E2E coverage
+      # Currently disabled because:
+      # 1. CI runners may not have ZFS/Btrfs kernel modules loaded
+      # 2. Needs investigation into runner infrastructure setup
+      # See: https://github.com/blocksense-network/agent-harbor/pull/377
       #
-      # - run: sudo just start-ah-fs-snapshots-daemon
+      # - name: Create test filesystems (Linux)
+      #   if: matrix.name == 'x86_64-linux'
+      #   run: sudo just create-test-filesystems
+      #
+      # - name: Start FS snapshots daemon (Linux)
+      #   if: matrix.name == 'x86_64-linux'
+      #   run: just start-ah-fs-snapshots-daemon
 
       - name: Clean CI skipped tests directory
         run: just clean-ci-skipped-tests

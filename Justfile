@@ -892,6 +892,12 @@ sync-spell-dicts:
 test-spell-checking:
     ./scripts/test_spell_checking.py
 
+# Check that the test environment is properly configured
+# This consolidates all prerequisite checks for running the test suite
+# Use --ci flag in CI pipelines to fail on critical errors
+check-test-environment *args:
+    scripts/check-test-environment.sh {{args}}
+
 # Create reusable file-backed filesystems for testing ZFS and Btrfs providers
 # This sets up persistent test environments in ~/.cache/agent-harbor
 create-test-filesystems:
