@@ -2612,7 +2612,7 @@ where
                     model,
                     crate::agent_executor::AgentCommandContext {
                         session_id: &session_id,
-                        cwd: Some(&current_dir),
+                        cwd: Some(&working_dir),
                         snapshot_id: snapshot_id.clone(),
                         task_manager_socket_path: task_manager_socket_path.as_deref(),
                         session_socket_path: None,
