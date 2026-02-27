@@ -28,78 +28,60 @@ git = ["ah-fs-snapshots/git"]
 agentfs = ["ah-fs-snapshots/agentfs", "dep:agentfs-proto"]
 
 [dependencies]
-anyhow = { workspace = true }
-# Workspace dependencies
-clap = { workspace = true, features = ["derive"] }
-clap_complete = { workspace = true }
-ratatui = "0.29"
-serde = { workspace = true }
-serde_json = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-toml = { workspace = true }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 # AH core dependencies
 agent-browser-profiles = { workspace = true }
 agent-client-protocol = { workspace = true }
+
+# AgentFS dependencies
+agentfs-proto = { workspace = true, optional = true }
 ah-acp-bridge = { workspace = true }
 ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
-ah-local-db = { workspace = true }
-ah-logging = { workspace = true }
-ah-recorder = { workspace = true }
-ah-repo = { workspace = true }
-ah-repo-providers = { workspace = true }
-ah-rest-api-contract = { workspace = true }
-ah-snapshot-service = { workspace = true }
-async-trait = "0.1"
-atty = "0.2"
-config-core = { workspace = true }
-crossterm = { workspace = true }
-dirs = { workspace = true }
-futures-util = "0.3"
-schemars = "0.8"
-shell-words = "1.1"
-tempfile = { workspace = true }
-tokio-stream = "0.1"
-tokio-tungstenite = "0.24"
-tokio-util = { version = "0.7", features = ["compat"] }
-unicode-width = "0.2"
-ureq = "2.9"
-url = { workspace = true }
-vt100 = { workspace = true }
-which = "6.0"
-
-# SSZ serialization (matching agentfs-proto)
-ethereum_ssz = { workspace = true }
-ethereum_ssz_derive = { workspace = true }
-
-# HTTP client
-reqwest = { workspace = true }
-
-# Time handling
-chrono = { workspace = true }
-
-# UUID generation
-uuid = { workspace = true }
-
-# AgentFS dependencies
-agentfs-proto = { workspace = true, optional = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
+ah-local-db = { workspace = true }
+ah-logging = { workspace = true }
 
 # UI and TUI dependencies
 ah-mux = { workspace = true }
 ah-mux-core = { workspace = true }
+ah-recorder = { workspace = true }
+ah-repo = { workspace = true }
+ah-repo-providers = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
+
+# Mock REST client for testing
+ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
+ah-snapshot-service = { workspace = true }
 ah-tui = { workspace = true }
 ah-workflows = { workspace = true }
+anyhow = { workspace = true }
+async-trait = "0.1"
+atty = "0.2"
+
+# Time handling
+chrono = { workspace = true }
+# Workspace dependencies
+clap = { workspace = true, features = ["derive"] }
+clap_complete = { workspace = true }
+config-core = { workspace = true }
+crossterm = { workspace = true }
+dirs = { workspace = true }
+
+# SSZ serialization (matching agentfs-proto)
+ethereum_ssz = { workspace = true }
+ethereum_ssz_derive = { workspace = true }
+futures-util = "0.3"
+ratatui = "0.29"
+
+# HTTP client
+reqwest = { workspace = true }
 rusqlite = { workspace = true }
 sandbox-core = { workspace = true, features = [
   "cgroups",
@@ -108,10 +90,28 @@ sandbox-core = { workspace = true, features = [
   "devices",
 ] }
 sandbox-seccomp = { workspace = true }
-
-# Mock REST client for testing
-ah-rest-mock-client = { workspace = true }
+schemars = "0.8"
 scopeguard = "1.2.0"
+serde = { workspace = true }
+serde_json = { workspace = true }
+shell-words = "1.1"
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = "0.1"
+tokio-tungstenite = "0.24"
+tokio-util = { version = "0.7", features = ["compat"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+unicode-width = "0.2"
+ureq = "2.9"
+url = { workspace = true }
+
+# UUID generation
+uuid = { workspace = true }
+vt100 = { workspace = true }
+which = "6.0"
 
 [dev-dependencies]
 ah-credentials-tests = { path = "../ah-credentials-tests" }

@@ -125,39 +125,40 @@ trap cleanup_on_exit EXIT TERM
 # CI mode detection
 ci_mode=""
 
+# All logging functions output to stderr so they don't pollute function return values
 info() {
   if [ -n "$ci_mode" ]; then
-    echo "[INFO] $*"
+    echo "[INFO] $*" >&2
   else
-    echo -e "${BLUE}[INFO]${NC} $*"
+    echo -e "${BLUE}[INFO]${NC} $*" >&2
   fi
 }
 warn() {
   if [ -n "$ci_mode" ]; then
-    echo "[WARN] $*"
+    echo "[WARN] $*" >&2
   else
-    echo -e "${YELLOW}[WARN]${NC} $*"
+    echo -e "${YELLOW}[WARN]${NC} $*" >&2
   fi
 }
 error() {
   if [ -n "$ci_mode" ]; then
-    echo "[ERROR] $*"
+    echo "[ERROR] $*" >&2
   else
-    echo -e "${RED}[ERROR]${NC} $*"
+    echo -e "${RED}[ERROR]${NC} $*" >&2
   fi
 }
 success() {
   if [ -n "$ci_mode" ]; then
-    echo "[PASS] $*"
+    echo "[PASS] $*" >&2
   else
-    echo -e "${GREEN}[PASS]${NC} $*"
+    echo -e "${GREEN}[PASS]${NC} $*" >&2
   fi
 }
 fail() {
   if [ -n "$ci_mode" ]; then
-    echo "[FAIL] $*"
+    echo "[FAIL] $*" >&2
   else
-    echo -e "${RED}[FAIL]${NC} $*"
+    echo -e "${RED}[FAIL]${NC} $*" >&2
   fi
 }
 die() {
@@ -168,6 +169,15 @@ die() {
 # ============================================================================
 # Helper functions
 # ============================================================================
+
+# Copy install scripts to a temp directory for mounting in containers
+# Usage: copy_install_scripts <tmpdir>
+copy_install_scripts() {
+  local tmpdir="$1"
+  mkdir -p "$tmpdir/install/lib"
+  cp "$PROJECT_ROOT/install/install-nix.sh" "$tmpdir/install/"
+  cp "$PROJECT_ROOT/install/lib/common.sh" "$tmpdir/install/lib/"
+}
 
 # ============================================================================
 # CI mode helpers
@@ -226,10 +236,22 @@ run_ci_test() {
     if [ -n "$cached_img" ]; then
       image_to_use="$cached_img"
       info "Using cached base image: $cached_img"
+      # Verify the image actually exists
+      if ! docker image inspect "$cached_img" >/dev/null 2>&1; then
+        error "Cached image $cached_img does not exist in Docker!"
+        echo "Available images:"
+        docker images | grep ah-test-base || true
+        info "Falling back to original image: $distro"
+        image_to_use="$distro"
+      fi
     else
       info "No cached image found, using original: $distro"
     fi
   fi
+
+  # Copy install scripts to tmpdir so they're mounted in container
+  info "Copying install scripts..."
+  copy_install_scripts "$tmpdir"
 
   # Generate test script
   generate_test_script "/test/test.log" >"$tmpdir/test.sh"
@@ -249,6 +271,8 @@ run_ci_test() {
   if ! docker run --rm \
     --name "$container_name" \
     --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
+    --env "STORE_PATH_x86_64_linux=${STORE_PATH_x86_64_linux:-}" \
+    --env "STORE_PATH_aarch64_darwin=${STORE_PATH_aarch64_darwin:-}" \
     -v "$tmpdir:/test:rw" \
     "$image_to_use" \
     /test/test.sh 2>&1; then
@@ -298,7 +322,7 @@ echo "Date: \$(date -Iseconds)"
 echo ""
 
 # Detect package manager and install dependencies
-echo "[0/3] Installing native dependencies..."
+echo "[0/2] Installing native dependencies..."
 if command -v apt-get >/dev/null 2>&1; then
   echo "  -> Using apt-get (Debian/Ubuntu)"
   export DEBIAN_FRONTEND=noninteractive
@@ -325,7 +349,9 @@ elif command -v yum >/dev/null 2>&1; then
   yum install -y curl git xz ca-certificates
 elif command -v pacman >/dev/null 2>&1; then
   echo "  -> Using pacman (Arch)"
-  pacman -Sy --noconfirm curl git xz ca-certificates-utils
+  # Use -Syu for full system upgrade to avoid partial upgrade conflicts
+  # (e.g., libgcc/libstdc++ conflicting with existing gcc-libs)
+  pacman -Syu --noconfirm curl git xz ca-certificates-utils
 elif command -v apk >/dev/null 2>&1; then
   echo "  -> Using apk (Alpine)"
   apk add --no-cache curl git xz ca-certificates bash
@@ -359,69 +385,31 @@ fi
 echo "  -> Native dependencies installed"
 
 echo ""
-echo "[1/3] Installing Nix package manager..."
-echo "  -> Downloading Nix installer..."
-curl -sSfL https://artifacts.nixos.org/nix-installer | sh -s -- install linux --no-confirm --init none
-echo "  -> Nix installation complete"
+echo "[1/2] Installing Agent Harbor via Nix (using install-nix.sh)..."
+echo "  -> Running install-nix.sh with NO_CONFIRM=true..."
 
-if [ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]; then
-  echo "  -> Sourcing Nix environment..."
-  . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
-fi
+# Use our new modular install script
+NO_CONFIRM=true GITHUB_TOKEN="\${GITHUB_TOKEN:-}" /test/install/install-nix.sh 2>&1 || {
+  echo "ERROR: install-nix.sh failed"
+  exit 1
+}
 
-echo "  -> Configuring Nix..."
-mkdir -p ~/.config/nix
-if [ -n "\${GITHUB_TOKEN:-}" ]; then
-echo "access-tokens = github.com=\$GITHUB_TOKEN" >> ~/.config/nix/nix.conf
-  echo "  -> Added GitHub token to Nix config"
-fi
-cat >> ~/.config/nix/nix.conf << 'CONF'
-experimental-features = nix-command flakes
-extra-substituters = https://agent-harbor.cachix.org
-extra-trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA=
-CONF
-echo "  -> Nix config written to ~/.config/nix/nix.conf"
-cat ~/.config/nix/nix.conf | sed 's/^/     /'
-
-echo ""
-echo "[2/3] Installing Agent Harbor CLI..."
-
-flake_url="github:blocksense-network/agent-harbor"
-if [ -n "\${GITHUB_TOKEN:-}" ]; then
-  flake_url="git+https://oauth2:\$GITHUB_TOKEN@github.com/blocksense-network/agent-harbor"
-  echo "  -> Using authenticated flake URL"
-fi
-
-STORE_PATH="/nix/store/zvg8if66s3w9kybf7zds0iyvspccffws-agent-harbor-cli-0.1.0"
-CACHIX_URL="https://agent-harbor.cachix.org"
-CACHIX_KEY="agent-harbor.cachix.org-1:2x123W9OUoHUzXoSvPv2CRXPo7rjLKAOd6/MkaHFNRA="
-NIXPKGS_KEY="cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
-
-echo "  -> Attempting to fetch from binary cache..."
-echo "     Store path: \$STORE_PATH"
-echo "     Cache: \$CACHIX_URL"
-if nix-store -r "\$STORE_PATH" \
-    --option extra-substituters "\$CACHIX_URL" \
-    --option trusted-public-keys "\$NIXPKGS_KEY \$CACHIX_KEY" 2>&1; then
-  echo "  -> Store path fetched successfully, adding to profile..."
-  nix profile add "\$STORE_PATH" 2>&1 || nix-env -i "\$STORE_PATH" 2>&1 || {
-    echo "  -> Profile add failed, trying nix-env..."
-    nix-env -i "\$STORE_PATH" 2>&1
-  }
-else
-  echo "  -> Binary cache fetch failed, falling back to flake installation..."
-  echo "     Flake URL: \$flake_url"
-  nix profile install "\${flake_url}#ah" \
-    --accept-flake-config \
-    --max-jobs 0 2>&1 || {
-    echo "ERROR: Failed to install Agent Harbor (binary cache miss - store path not in cache)"
-    exit 1
-  }
-fi
 echo "  -> Agent Harbor installation complete"
 
 echo ""
-echo "[3/3] Running health check..."
+echo "[2/2] Running health check..."
+echo "  -> Ensuring Nix profile is in PATH..."
+
+# Add Nix profile directories to PATH (needed because install-nix.sh runs in subshell)
+if [ -d "$HOME/.nix-profile/bin" ]; then
+  export PATH="$HOME/.nix-profile/bin:$PATH"
+  echo "  -> Added \$HOME/.nix-profile/bin to PATH"
+fi
+if [ -d "/nix/var/nix/profiles/default/bin" ]; then
+  export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+  echo "  -> Added /nix/var/nix/profiles/default/bin to PATH"
+fi
+
 echo "  -> Checking 'ah' command availability..."
 
 if ! command -v ah >/dev/null 2>&1; then
@@ -482,8 +470,10 @@ generate_pkg_install_script() {
     echo "[cache] -> Using yum (RHEL/CentOS legacy)"
     yum install -y curl git xz ca-certificates
   elif command -v pacman >/dev/null 2>&1; then
-    echo "[cache] -> Using pacman (Arch)"
-    pacman -Sy --noconfirm curl git xz ca-certificates-utils
+      echo "[cache] -> Using pacman (Arch)"
+      # Use -Syu for full system upgrade to avoid partial upgrade conflicts
+      # (e.g., libgcc/libstdc++ conflicting with existing gcc-libs)
+      pacman -Syu --noconfirm curl git xz ca-certificates-utils
   elif command -v apk >/dev/null 2>&1; then
     echo "[cache] -> Using apk (Alpine)"
     apk add --no-cache curl git xz ca-certificates bash
@@ -671,10 +661,17 @@ get_cached_base_image() {
   local cache_tag
   cache_tag=$(get_cache_tag "$distro")
 
-  # Check if cached image exists
+  # Check if cached image exists and is valid (can run a basic command)
   if docker image inspect "$cache_tag" >/dev/null 2>&1; then
-    echo "$cache_tag"
-    return 0
+    # Verify the image is not corrupted by running a simple command
+    if docker run --rm "$cache_tag" /bin/sh -c "echo 'valid'" >/dev/null 2>&1; then
+      echo "$cache_tag"
+      return 0
+    else
+      warn "Cached image $cache_tag exists but is corrupted, rebuilding..." >&2
+      # Remove the corrupted image (redirect all output to stderr so it doesn't pollute return value)
+      docker rmi "$cache_tag" >&2 || true
+    fi
   fi
 
   # Build cached image
@@ -686,10 +683,19 @@ get_cached_base_image() {
 
   # Create container, install packages, commit as new image
   local container_name="${CONTAINER_PREFIX}cache-build-$(date +%s)"
-  if ! docker run -d --name "$container_name" "$distro" /bin/sh -c "while true; do sleep 1; done" 2>/dev/null; then
+  info "Creating container $container_name from $distro..."
+  # Redirect docker output to stderr so it appears in logs (not captured by caller)
+  if ! docker run -d --name "$container_name" "$distro" /bin/sh -c "while true; do sleep 1; done" >&2; then
+    warn "First run attempt failed, trying fallback..." >&2
     # Fallback: try with sleep
-    docker run -d --name "$container_name" "$distro" sleep 3600 >/dev/null 2>&1 || true
+    if ! docker run -d --name "$container_name" "$distro" sleep 3600 >&2; then
+      error "Failed to create container from $distro" >&2
+      rm -rf "$tmpdir"
+      echo "$distro"
+      return 1
+    fi
   fi
+  info "Container created, waiting for it to start..." >&2
 
   # Wait for container to be running (max 30 seconds)
   local wait_count=0
@@ -703,19 +709,48 @@ get_cached_base_image() {
     wait_count=$((wait_count + 1))
   done
 
+  # Verify container is actually running
+  local final_state
+  final_state=$(docker inspect -f '{{.State.Status}}' "$container_name" 2>/dev/null || echo "unknown")
+  if [ "$final_state" != "running" ]; then
+    error "Container $container_name is not running (state: $final_state)" >&2
+    docker logs "$container_name" | tail -10 >&2 || true
+    docker rm -f "$container_name" >&2 || true
+    rm -rf "$tmpdir"
+    echo "$distro"
+    return 1
+  fi
+
   # Copy and run setup script
   docker cp "$tmpdir/setup.sh" "$container_name:/setup.sh"
-  if docker exec "$container_name" /bin/sh /setup.sh; then
+  info "Running setup script in container..." >&2
+  if docker exec "$container_name" /bin/sh /setup.sh >&2; then
     docker commit "$container_name" "$cache_tag" >/dev/null
-    info "Cached base image created: $cache_tag"
-    echo "$cache_tag"
+    # Verify the image was actually created (with retry)
+    local image_ok=false
+    for _ in 1 2 3; do
+      if docker image inspect "$cache_tag" >/dev/null 2>&1; then
+        info "Cached base image created: $cache_tag" >&2
+        image_ok=true
+        break
+      fi
+      sleep 1
+    done
+    if [ "$image_ok" = "true" ]; then
+      echo "$cache_tag"
+    else
+      warn "docker commit succeeded but image $cache_tag not found!" >&2
+      echo "$distro"
+    fi
   else
-    warn "Failed to build cache, using original: $distro"
+    warn "Failed to build cache for $distro (exit code: $?)" >&2
+    # Show the last lines of container logs for debugging
+    docker logs "$container_name" | tail -20 >&2 || true
     echo "$distro"
   fi
 
-  # Cleanup
-  docker rm -f "$container_name" >/dev/null 2>&1 || true
+  # Cleanup (redirect to stderr so it doesn't pollute function return value)
+  docker rm -f "$container_name" >&2 || true
   rm -rf "$tmpdir"
 }
 
@@ -752,6 +787,8 @@ watch_mode_with_cache() {
     tmpdirs[$distro]=$tmpdir
     log_paths[$distro]="$tmpdir/test.log"
     touch "$tmpdir/test.log"
+    # Copy install scripts for this distro's tmpdir
+    copy_install_scripts "$tmpdir"
     echo "  $distro: $tmpdir/test.log"
   done
   echo ""
@@ -904,6 +941,8 @@ watch_mode_with_cache() {
         if ! docker run -d \
           --name "$container_name" \
           --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
+          --env "STORE_PATH_x86_64_linux=${STORE_PATH_x86_64_linux:-}" \
+          --env "STORE_PATH_aarch64_darwin=${STORE_PATH_aarch64_darwin:-}" \
           -v "$tmpdir:/test:rw" \
           "$image_to_use" \
           /test/test.sh >"$tmpdir/docker-run.log" 2>&1; then
@@ -1070,6 +1109,9 @@ watch_mode() {
     tmpdir=$(mktemp -d)
     tmpdirs[$distro]=$tmpdir
     log_paths[$distro]="$tmpdir/test.log"
+
+    # Copy install scripts for this distro's tmpdir
+    copy_install_scripts "$tmpdir"
 
     # Generate test script with mounted log path (/test is mounted to tmpdir)
     generate_test_script "/test/test.log" >"$tmpdir/test.sh"
@@ -1306,6 +1348,9 @@ batch_mode() {
     local tmpdir
     tmpdir=$(mktemp -d)
 
+    # Copy install scripts for this distro's tmpdir
+    copy_install_scripts "$tmpdir"
+
     # Generate test script with mounted log path (/test is mounted to tmpdir)
     generate_test_script "/test/test.log" >"$tmpdir/test.sh"
     chmod +x "$tmpdir/test.sh"
@@ -1316,6 +1361,8 @@ batch_mode() {
 
     if docker run --rm -i \
       --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
+      --env "STORE_PATH_x86_64_linux=${STORE_PATH_x86_64_linux:-}" \
+      --env "STORE_PATH_aarch64_darwin=${STORE_PATH_aarch64_darwin:-}" \
       -v "$tmpdir:/test:rw" \
       "$distro" \
       /test/test.sh 2>&1 | tee "$tmpdir/output.log"; then
@@ -1370,10 +1417,16 @@ main() {
     echo "  --ci              Run in CI mode (non-interactive, plain output, single distro)"
     echo "  --ci-matrix       Output distros as JSON matrix for GitHub Actions"
     echo "  --cache-packages  Cache system packages in base images (speeds up subsequent runs)"
+    echo "  --build-cache     Build cache images only, don't run tests (for CI)"
     echo "  --clean-all       Remove ALL cached base images (DANGER: loses Gentoo cache!)"
     echo "  --clean-tests     Remove test containers only (keeps cached base images)"
     echo "  --keep-logs       Preserve log directories after test completion"
     echo "  --help, -h        Show this help message"
+    echo ""
+    echo "Environment Variables:"
+    echo "  GITHUB_TOKEN      GitHub token for API access (optional)"
+    echo "  STORE_PATH_x86_64_linux    Override Nix store path for x86_64-linux"
+    echo "  STORE_PATH_aarch64_darwin  Override Nix store path for aarch64-darwin"
     echo ""
     echo "Commands:"
     echo "  all        Test all default distros (${#DEFAULT_TEST_DISTROS[@]} total)"
@@ -1389,6 +1442,9 @@ main() {
     echo "  $0 --ci ubuntu:24.04                 # Single distro, non-interactive"
     echo "  $0 --ci --cache-packages fedora:41 # CI mode with cache"
     echo "  $0 --ci-matrix all                   # Output JSON matrix for GHA"
+    echo ""
+    echo "  # Testing with custom store paths"
+    echo "  STORE_PATH_x86_64_linux=/nix/store/... $0 --ci ubuntu:24.04"
     echo ""
     echo "  # Maintenance"
     echo "  $0 --clean-tests --watch all         # Clean test containers, keep gentoo cache"
@@ -1416,6 +1472,10 @@ main() {
       ;;
     --cache-packages)
       cache_packages="1"
+      shift
+      ;;
+    --build-cache)
+      mode="build-cache"
       shift
       ;;
     --clean-all)
@@ -1518,7 +1578,52 @@ main() {
     fi
     batch_mode "${effective_distros[@]}"
     ;;
+  build-cache)
+    # Build cache images only (no test execution)
+    build_cache_only "${distros_to_test[@]}"
+    ;;
   esac
+}
+
+# Build cache images only (for CI pre-build step)
+# Usage: build_cache_only <distro1> [distro2 ...]
+build_cache_only() {
+  local distros=("$@")
+  local built=0 failed=0
+
+  info "Building package cache for ${#distros[@]} distribution(s)..."
+
+  for distro in "${distros[@]}"; do
+    info "Building cache for $distro..."
+    local cache_tag
+    cache_tag=$(get_cached_base_image "$distro")
+
+    if [ -n "$cache_tag" ]; then
+      # Retry inspect a few times in case of race condition
+      local inspect_ok=false
+      for _ in 1 2 3; do
+        if docker image inspect "$cache_tag" >/dev/null 2>&1; then
+          inspect_ok=true
+          break
+        fi
+        sleep 1
+      done
+      if [ "$inspect_ok" = "true" ]; then
+        success "Cache ready for $distro: $cache_tag"
+        ((built++)) || true
+      else
+        fail "Failed to verify cache for $distro (tag: $cache_tag)"
+        docker images | grep ah-test-base >&2 || true
+        ((failed++)) || true
+      fi
+    else
+      fail "Failed to get cache tag for $distro (empty result)"
+      ((failed++)) || true
+    fi
+  done
+
+  info "Cache build complete: $built succeeded, $failed failed"
+  [ "$failed" -eq 0 ] || return 1
 }
 
 # Run main if executed directly

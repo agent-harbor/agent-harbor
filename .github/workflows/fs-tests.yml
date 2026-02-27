@@ -34,11 +34,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Build AgentFS FUSE binaries
         run: |
@@ -99,11 +95,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Build FUSE test binaries
         run: just build-fuse-test-binaries

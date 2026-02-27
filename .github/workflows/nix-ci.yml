@@ -1,0 +1,345 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Nix CI Workflow
+# Consolidates Nix builds, dev shells, install script deployment, and distro tests.
+# All jobs use native GitHub Actions dependencies (no busy loops/polling).
+
+name: Nix CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      distros:
+        description: 'Distros to test (comma-separated, or "all")'
+        required: true
+        default: 'all'
+      cache_packages:
+        description: 'Enable package caching'
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  # ============================================================================
+  # Job 1: Build dev shells for supported platforms
+  # ============================================================================
+  build-devshell:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux (NixOS, self-hosted)
+            runner: [self-hosted, nixos, x86-64-v3]
+            system: x86_64-linux
+          - name: aarch64-darwin (macOS, self-hosted)
+            runner: [self-hosted, nix-darwin]
+            system: aarch64-darwin
+
+    name: Build devshell | ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
+          devshell: default
+
+      - name: Build and push devshell to Cachix
+        env:
+          CACHIX_CACHE: ${{ vars.CACHIX_CACHE }}
+        run: ./scripts/nix-pkg-build.sh build ".#devShells.${{ matrix.system }}.default"
+
+  # ============================================================================
+  # Job 2: Build Nix packages for supported platforms
+  # Builds, pushes to Cachix, and collects metadata (store path, stats) in one step
+  # ============================================================================
+  build-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux (NixOS, self-hosted)
+            runner: [self-hosted, nixos, x86-64-v3]
+            system: x86_64-linux
+          - name: aarch64-darwin (macOS, self-hosted)
+            runner: [self-hosted, nix-darwin]
+            system: aarch64-darwin
+
+    name: Build package | ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          push-to-cache: true
+          devshell: default
+
+      - name: Build, push to Cachix, and collect metadata
+        env:
+          CACHIX_CACHE: ${{ vars.CACHIX_CACHE }}
+          CACHIX_URL: https://${{ vars.CACHIX_CACHE }}.cachix.org
+        run: |
+          mkdir -p /tmp/build-metadata
+          ./scripts/nix-pkg-build.sh metadata \
+            --output /tmp/build-metadata/${{ matrix.system }}.json \
+            ".#packages.${{ matrix.system }}.default"
+
+      - name: Upload build metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-metadata-${{ matrix.system }}
+          path: /tmp/build-metadata/${{ matrix.system }}.json
+          retention-days: 1
+
+  # ============================================================================
+  # Job 3: Build Install Script
+  # Downloads metadata artifacts from build-package, bundles install script, deploys
+  # ============================================================================
+  build-install-script:
+    name: Build install script
+    needs:
+      - build-package
+    runs-on: [self-hosted, nixos, x86-64-v3]
+    timeout-minutes: 10
+    outputs:
+      deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
+      store-path-x86-64-linux: ${{ steps.metadata.outputs.x86_64_linux_path }}
+      store-path-aarch64-darwin: ${{ steps.metadata.outputs.aarch64_darwin_path }}
+      x86-64-linux-narinfo-url: ${{ steps.metadata.outputs.x86_64_linux_narinfo_url }}
+      x86-64-linux-nar-size: ${{ steps.metadata.outputs.x86_64_linux_nar_size }}
+      x86-64-linux-compressed: ${{ steps.metadata.outputs.x86_64_linux_file_size }}
+      x86-64-linux-closure: ${{ steps.metadata.outputs.x86_64_linux_closure_size }}
+      aarch64-darwin-narinfo-url: ${{ steps.metadata.outputs.aarch64_darwin_narinfo_url }}
+      aarch64-darwin-nar-size: ${{ steps.metadata.outputs.aarch64_darwin_nar_size }}
+      aarch64-darwin-compressed: ${{ steps.metadata.outputs.aarch64_darwin_file_size }}
+      aarch64-darwin-closure: ${{ steps.metadata.outputs.aarch64_darwin_closure_size }}
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Download all build metadata
+        uses: actions/download-artifact@v4
+        with:
+          pattern: build-metadata-*
+          path: ./build-metadata
+          merge-multiple: true
+
+      - name: Parse metadata from artifacts
+        id: metadata
+        run: |
+          # Parse x86_64-linux metadata
+          X86_JSON="./build-metadata/x86_64-linux.json"
+          if [[ -f "$X86_JSON" ]]; then
+            echo "x86_64_linux_path=$(jq -r '.store_path' "$X86_JSON")" >> "$GITHUB_OUTPUT"
+            echo "x86_64_linux_narinfo_url=$(jq -r '.narinfo_url' "$X86_JSON")" >> "$GITHUB_OUTPUT"
+            echo "x86_64_linux_nar_size=$(jq -r '.nar_size' "$X86_JSON")" >> "$GITHUB_OUTPUT"
+            echo "x86_64_linux_file_size=$(jq -r '.file_size' "$X86_JSON")" >> "$GITHUB_OUTPUT"
+            echo "x86_64_linux_closure_size=$(jq -r '.closure_size' "$X86_JSON")" >> "$GITHUB_OUTPUT"
+            echo "x86_64_linux_closure_count=$(jq -r '.closure_count' "$X86_JSON")" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Parse aarch64-darwin metadata
+          AARCH_JSON="./build-metadata/aarch64-darwin.json"
+          if [[ -f "$AARCH_JSON" ]]; then
+            echo "aarch64_darwin_path=$(jq -r '.store_path' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
+            echo "aarch64_darwin_narinfo_url=$(jq -r '.narinfo_url' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
+            echo "aarch64_darwin_nar_size=$(jq -r '.nar_size' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
+            echo "aarch64_darwin_file_size=$(jq -r '.file_size' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
+            echo "aarch64_darwin_closure_size=$(jq -r '.closure_size' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
+            echo "aarch64_darwin_closure_count=$(jq -r '.closure_count' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate install script
+        env:
+          STORE_PATH_x86_64_linux: ${{ steps.metadata.outputs.x86_64_linux_path }}
+          STORE_PATH_aarch64_darwin: ${{ steps.metadata.outputs.aarch64_darwin_path }}
+          GIT_COMMIT_SHA: ${{ github.sha }}
+          GIT_PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          mkdir -p apps/docs.agent-harbor.com/public
+          scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
+
+      - name: Deploy Install Script to Cloudflare Pages
+        id: deploy-site
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+
+      - name: Generate PR comment
+        id: pr-comment
+        run: |
+          ./scripts/nix-pkg-build.sh comment \
+            --format pr-comment \
+            --deployment-url "${{ steps.deploy-site.outputs.deployment-url }}" \
+            --github-output \
+            ./build-metadata/x86_64-linux.json \
+            ./build-metadata/aarch64-darwin.json
+
+      - name: Comment install script info on PR
+        if: github.event.pull_request.number
+        uses: marocchino/sticky-pull-request-comment@v2.9.4
+        with:
+          header: 'nix-install-script'
+          number: ${{ github.event.pull_request.number }}
+          message: ${{ steps.pr-comment.outputs.body }}
+
+  # ============================================================================
+  # Job 4: Generate the distro test matrix
+  # ============================================================================
+  generate-test-matrix:
+    needs:
+      - build-install-script
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.generate.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate test matrix
+        id: generate
+        run: |
+          MATRIX=$(./tests/nix-install-test/docker-test.sh --ci-matrix ${{ github.event.inputs.distros }})
+          # Output for debugging
+          echo "Generated matrix:"
+          echo "$MATRIX" | jq .
+          # Write to GITHUB_OUTPUT using delimiter syntax for multiline support
+          delimiter=$(openssl rand -hex 8)
+          echo "matrix<<${delimiter}" >> "$GITHUB_OUTPUT"
+          echo "$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "${delimiter}" >> "$GITHUB_OUTPUT"
+
+  # ============================================================================
+  # Job 5: Test each distro in parallel using the matrix
+  # ============================================================================
+  test-distro:
+    needs:
+      - generate-test-matrix
+      - build-install-script
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Cache the base images with native dependencies
+      - name: Cache Docker layers
+        uses: actions/cache@v4
+        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        with:
+          path: /tmp/.docker-cache
+          key: docker-cache-${{ matrix.safe_name }}-${{ github.sha }}
+          restore-keys: |
+            docker-cache-${{ matrix.safe_name }}-
+
+      - name: Load cached images
+        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        run: ./scripts/ci-docker-cache.sh load -n "${{ matrix.safe_name }}" -v || true
+
+      - name: Pre-build cached base image
+        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        run: |
+          # Build the cached base image for this distro
+          ./tests/nix-install-test/docker-test.sh --build-cache ${{ matrix.distro }}
+          echo "::group::After build-cache - Docker images"
+          docker images | grep ah-test-base || echo "No ah-test-base images found"
+          echo "::endgroup::"
+
+      - name: Save cached images
+        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        run: ./scripts/ci-docker-cache.sh save -n "${{ matrix.safe_name }}" -i "ah-test-base-${{ matrix.safe_name }}" -v
+
+      - name: Test Nix installation
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
+          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
+        run: |
+          CACHE_FLAG=""
+          if [[ "${{ github.event.inputs.cache_packages }}" != "false" ]]; then
+            CACHE_FLAG="--cache-packages"
+          fi
+          ./tests/nix-install-test/docker-test.sh --ci $CACHE_FLAG ${{ matrix.distro }}
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.safe_name }}
+          path: /tmp/tmp.*/test.log
+          retention-days: 7
+
+  # ============================================================================
+  # Job 6: Summary
+  # ============================================================================
+  summary:
+    needs:
+      - build-devshell
+      - build-package
+      - build-install-script
+      - test-distro
+    if: always()
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Download all build metadata
+        uses: actions/download-artifact@v4
+        with:
+          pattern: build-metadata-*
+          path: ./build-metadata
+          merge-multiple: true
+
+      - name: Generate Summary
+        run: |
+          ./scripts/nix-pkg-build.sh comment \
+            --format summary \
+            --deployment-url "${{ needs.build-install-script.outputs.deployment-url }}" \
+            --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }},Distro Tests=${{ needs.test-distro.result }}" \
+            ./build-metadata/x86_64-linux.json \
+            ./build-metadata/aarch64-darwin.json \
+            >> "$GITHUB_STEP_SUMMARY"

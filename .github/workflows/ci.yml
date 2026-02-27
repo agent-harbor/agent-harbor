@@ -53,17 +53,17 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       - name: Run Lint
-        run: nix develop -c sh -c 'yarn && prek run --all-files'
+        run: yarn && prek run --all-files
 
       # Binary size tracking - build release binaries and track sizes over time
       - name: Build release binaries
-        run: nix develop -c cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
+        run: cargo build --release -p ah-cli -p agentfs-fuse -p ah-fs-snapshots-daemon -p sbx-helper
 
       - name: Collect binary size metrics
-        # Use nix shell to provide only gawk, avoiding devshell hook output in the JSON
-        run: nix shell nixpkgs#gawk -c ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
+        run: ./scripts/collect-size-metrics.sh --binaries > binary-sizes.json
 
       - name: Store binary size benchmark
         # Only run on main where gh-pages branch exists for benchmark storage
@@ -81,65 +81,7 @@ jobs:
           auto-push: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-  build-and-cache-devshell:
-    strategy:
-      matrix:
-        include:
-          - name: x86_64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, x86-64-v3]
-            system: x86_64-linux
-          - name: aarch64-darwin (macOS, self-hosted)
-            runner: [self-hosted, nix-darwin]
-            system: aarch64-darwin
-
-    name: Build devshell | ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          push-to-cache: true
-
-      - name: Build and push devshell to Cachix
-        run: |
-          nix build .#devShells.${{ matrix.system }}.default -L --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
-
-  build-and-cache-ah-package:
-    strategy:
-      matrix:
-        include:
-          - name: x86_64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, x86-64-v3]
-            system: x86_64-linux
-          - name: aarch64-darwin (macOS, self-hosted)
-            runner: [self-hosted, nix-darwin]
-            system: aarch64-darwin
-
-    name: Build package | ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          push-to-cache: true
-
-      - name: Build and push the main AH Nix package to Cachix
-        run: |
-          nix build .#packages.${{ matrix.system }}.default --no-link --print-out-paths | cachix push ${{ vars.CACHIX_CACHE }}
+  # Note: Nix builds (devshells and packages) have been moved to nix-ci.yml
 
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
@@ -214,11 +156,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
@@ -311,11 +249,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Activate dev shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Install workspace dependencies (for Playwright/Electron)
         run: yarn install --immutable --immutable-cache
@@ -346,11 +280,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Install JS deps
         run: yarn install
@@ -372,11 +302,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Install JS deps
         run: yarn install
@@ -466,23 +392,19 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+      - name: Build all lightweight .deb packages
+        run: just bundle-deb-all
 
-      - name: Build lightweight .deb package
-        run: just bundle-deb
+      - name: Build all lightweight .rpm packages
+        run: just bundle-rpm-all
 
-      - name: Build lightweight .rpm package
-        run: just bundle-rpm
+      - name: Build all lightweight Arch Linux packages
+        run: just bundle-archlinux-all
 
-      - name: Build lightweight Arch Linux package
-        run: just bundle-archlinux
-
-      - name: Build lightweight Alpine package
-        run: just bundle-apk
+      - name: Build all lightweight Alpine packages
+        run: just bundle-apk-all
 
       - name: Upload packages as artifacts
         uses: actions/upload-artifact@v4
@@ -526,17 +448,16 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Verify .deb package (${{ matrix.distro }})
         run: |
-          DEB_FILE=$(find dist -name "agent-harbor_*.deb" -type f | head -1)
+          # Test the FS package which has no inter-package dependencies
+          # (only depends on fuse3 from apt). Other packages depend on
+          # agent-harbor-fs which isn't in apt repos.
+          DEB_FILE=$(find dist -name "agent-harbor-fs_*.deb" -type f | head -1)
           if [ -z "$DEB_FILE" ]; then
-            echo "Error: No .deb package found in dist/"
+            echo "Error: No agent-harbor-fs .deb package found in dist/"
             exit 1
           fi
           echo "Testing package: $DEB_FILE on ${{ matrix.distro }}"
@@ -573,17 +494,14 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Verify .rpm package (${{ matrix.distro }})
         run: |
-          RPM_FILE=$(find dist -name "agent-harbor-*.rpm" -type f | head -1)
+          # Test the FS package which has no inter-package dependencies
+          RPM_FILE=$(find dist -name "agent-harbor-fs-*.rpm" -type f | head -1)
           if [ -z "$RPM_FILE" ]; then
-            echo "Error: No .rpm package found in dist/"
+            echo "Error: No agent-harbor-fs .rpm package found in dist/"
             exit 1
           fi
           echo "Testing package: $RPM_FILE on ${{ matrix.distro }}"
@@ -611,17 +529,14 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Verify Arch Linux package
         run: |
-          PKG_FILE=$(find dist -name "agent-harbor-*.pkg.tar.zst" -type f | head -1)
+          # Test the FS package which has no inter-package dependencies
+          PKG_FILE=$(find dist -name "agent-harbor-fs-*.pkg.tar.zst" -type f | head -1)
           if [ -z "$PKG_FILE" ]; then
-            echo "Error: No .pkg.tar.zst package found in dist/"
+            echo "Error: No agent-harbor-fs .pkg.tar.zst package found in dist/"
             exit 1
           fi
           echo "Testing package: $PKG_FILE on archlinux:latest"
@@ -649,17 +564,14 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Verify Alpine Linux package
         run: |
-          APK_FILE=$(find dist -name "agent-harbor_*.apk" -type f | head -1)
+          # Test the FS package which has no inter-package dependencies
+          APK_FILE=$(find dist -name "agent-harbor-fs_*.apk" -type f | head -1)
           if [ -z "$APK_FILE" ]; then
-            echo "Error: No .apk package found in dist/"
+            echo "Error: No agent-harbor-fs .apk package found in dist/"
             exit 1
           fi
           echo "Testing package: $APK_FILE on alpine:latest"
@@ -701,11 +613,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
-
-      - name: Build & activate the Nix Dev Shell
-        run: |
-          direnv allow .
-          direnv export gha > "$GITHUB_ENV"
+          devshell: default
 
       - name: Build unsigned test repositories
         run: ./scripts/build-test-repos.sh -i dist -o dist/test-repos

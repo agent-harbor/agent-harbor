@@ -29,6 +29,19 @@ PRECOMMIT_CONFIG := if os_family() == "windows" { "-c scripts/windows-devenv/pre
 # No default — must be set per developer via `just user-setup` or manually.
 CODESIGN_IDENTITY := env('CODESIGN_IDENTITY', '')
 
+# CI-only: Path to the build keychain containing the signing certificate.
+# When set, the signing recipes unlock this keychain and add it to the
+# search list before calling codesign. This is necessary because the
+# keychain search list may not persist across shell invocations on
+# self-hosted nix-darwin CI runners.
+CODESIGN_KEYCHAIN := env('CODESIGN_KEYCHAIN', '')
+CODESIGN_KEYCHAIN_PASSWORD := env('CODESIGN_KEYCHAIN_PASSWORD', '')
+
+# CI-only: Set to "1" to skip code signing in build recipes. Used on CI
+# where signing is handled separately via rcodesign (which signs directly
+# from PKCS12 files without needing the macOS keychain).
+SKIP_CODESIGN := env('SKIP_CODESIGN', '')
+
 # Apple Developer Team ID (shared across team)
 APPLE_DEVELOPMENT_TEAM := env('APPLE_DEVELOPMENT_TEAM', '22N368X833')
 
@@ -69,6 +82,7 @@ CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM := "-p e2e-auto-propagation-shim"
 CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
+CARGO_BUILD_MOCK_TUI_DASHBOARD := "-p mock-tui-dashboard"
 CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
@@ -100,7 +114,8 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
-  CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS
+  CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
+  CARGO_BUILD_MOCK_TUI_DASHBOARD
 
 # Windows currently excludes AgentFS/FUSE-oriented packages until AgentFS core
 # platform abstraction is completed.
@@ -477,16 +492,10 @@ report-skipped-tests-github:
 
 # Run Rust tests
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; \
-    status=$?; \
-    "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
-    exit $status
+    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; \
-    status=$?; \
-    "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
-    exit $status
+    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run tests for a single package (avoids `--workspace` enumeration overhead).
 test-rust-package pkg *args: clean-ci-skipped-tests
@@ -498,22 +507,19 @@ test-tui-harness *args: build-rust-test-binaries
     cargo nextest run --test event_loop_harness_tests -p ah-tui {{args}}
 
 # Run TUI PTY-level integration tests (slow, spawns real processes)
-# Requires `just build-mock-tui-dashboard` to be run first.
-test-tui-integration *args: build-mock-tui-dashboard build-rust-test-binaries
-    cargo nextest run --test dashboard_integration_tests -p ah-tui -- --ignored {{args}}
+# The mock-tui-dashboard binary is built as part of build-rust-test-binaries.
+test-tui-integration *args: build-rust-test-binaries
+    cargo nextest run --test dashboard_integration_tests -p ah-tui {{args}}
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; \
-    status=$?; \
-    "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; \
-    exit $status
+    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
 # Example: just test-rust-shard 1 3  (runs shard 1 of 3)
 # NOTE: For sharded CI, don't clean skipped tests here - clean once at start of CI run
 test-rust-shard shard total *args: build-rust-test-binaries
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}
+    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
@@ -1424,76 +1430,43 @@ test-cgroups:
 # Install Script Generation
 # ==========================
 
-# Generate the install script for deployment
-# Copies install-agent-harbor.sh to the specified output directory (without SPDX line)
+# Generate a bundled install script for deployment with embedded store paths
+# Embeds lib/common.sh, install-nix.sh, and install-native.sh into a single
+# self-contained script suitable for curl|bash. Store paths are evaluated from
+# the Nix flake and embedded directly into the script, so no external JSON
+# file is needed at install time.
+#
+# Usage:
+#   just generate-install-script                    # Use default output dir
+#   just generate-install-script ./output           # Custom output dir
 generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
     #!/usr/bin/env bash
     set -euo pipefail
-    echo "Generating install script..."
+    echo "Generating bundled install script with embedded store paths..."
     mkdir -p "{{OUTPUT_DIR}}"
-    sed '/SPDX-License-Identifier/d' "{{root-dir}}/install/install-agent-harbor.sh" > "{{OUTPUT_DIR}}/install.sh"
-    chmod +x "{{OUTPUT_DIR}}/install.sh"
-    echo "Install script generated at: {{OUTPUT_DIR}}/install.sh"
 
-# Update install-agent-harbor.sh with store paths for all platforms
-# Uses nix eval to get derivation outPath (input-addressed, no build needed)
-update-install-script-paths:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    INSTALL_SH="{{root-dir}}/install/install-agent-harbor.sh"
-    
-    echo "Evaluating store paths for all platforms..."
-    
-    # Get store paths for each platform by evaluating the derivation
-    # Input-addressed derivations have deterministic paths based on inputs
-    PLATFORMS=("x86_64-linux" "aarch64-linux" "aarch64-darwin")
-    
+    # Evaluate store paths for each platform from the Nix flake
+    PLATFORMS=("x86_64-linux" "aarch64-darwin")
+
     for platform in "${PLATFORMS[@]}"; do
-        echo "Getting store path for $platform..."
-        
-        # Evaluate the outPath from the derivation without building
-        # Use --raw to get just the path without quotes
+        echo "Evaluating store path for $platform..."
         STORE_PATH=$(nix eval --raw ".#packages.${platform}.ah.outPath" 2>/dev/null || echo "")
-        
-        if [[ -z "$STORE_PATH" ]]; then
-            echo "Warning: Could not get store path for $platform"
-            continue
+        if [[ -n "$STORE_PATH" ]]; then
+            echo "  $platform: $STORE_PATH"
+            # Convert platform to env var name (e.g., x86_64-linux -> STORE_PATH_x86_64_linux)
+            VAR_NAME="STORE_PATH_${platform//-/_}"
+            export "$VAR_NAME=$STORE_PATH"
+        else
+            echo "  Warning: Could not get store path for $platform"
         fi
-        
-        echo "  $platform: $STORE_PATH"
-        
-        # Escape the store path for sed
-        ESCAPED_PATH=$(echo "$STORE_PATH" | sed 's/[\\/&]/\\&/g')
-        
-        # Update the specific platform's store path in the declare -A STORE_PATHS
-        sed -i -E "s|(\[\"${platform}\"\]=\")[^\"]*\"|\1${ESCAPED_PATH}\"|" "$INSTALL_SH"
-        
-        echo "  Updated [\"$platform\"]"
     done
-    
+
+    # Bundle the install script with store paths injected
+    "{{root-dir}}/scripts/bundle-install-script.sh" "{{OUTPUT_DIR}}"
+
     echo ""
-    echo "All store paths updated in $INSTALL_SH"
-    
-    # Show git diff
-    git diff --no-color "$INSTALL_SH" 2>/dev/null || true
-
-# Reset all store paths to empty strings in install-agent-harbor.sh
-# Useful when preparing for a new release with fresh builds
-reset-install-script-paths:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    INSTALL_SH="{{root-dir}}/install/install-agent-harbor.sh"
-    for key in x86_64-linux aarch64-linux aarch64-darwin; do
-        sed -i -E "s|(\[\"${key}\"\]=\")[^\"]*\"|\1\"|" "$INSTALL_SH"
-    done
-    echo "Reset all store paths to empty strings in $INSTALL_SH"
-    git diff --no-color "$INSTALL_SH" 2>/dev/null || true
-
-# Show current store paths from install-agent-harbor.sh
-show-install-script-paths:
-    #!/usr/bin/env bash
-    echo "Current store paths in install/install-agent-harbor.sh:"
-    grep -E '^\s*\[".*-.*"\]=' {{root-dir}}/install/install-agent-harbor.sh || echo "No store paths found"
+    echo "All files generated in {{OUTPUT_DIR}}:"
+    ls -la "{{OUTPUT_DIR}}/"*.sh 2>/dev/null || true
 
 # Agent Harbor Dev Site Development Targets
 # ==========================================
@@ -2079,26 +2052,29 @@ build-agent-harbor:
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Info.plist"
-    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+    @if [ "{{ SKIP_CODESIGN }}" = "1" ]; then \
+        echo "⏭️  Skipping code signing (SKIP_CODESIGN=1)"; \
+    elif [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
         echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the app bundle."; \
         echo "💡 Run 'just user-setup' to auto-detect your signing certificate,"; \
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
+    else \
+        echo "🔐 Signing extension bundle..."; \
+        codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+            --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+            --timestamp \
+            --options runtime \
+            --deep \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+        echo "🔐 Signing app bundle..."; \
+        codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+            --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+            --timestamp \
+            --options runtime \
+            --deep \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"; \
     fi
-    @echo "🔐 Signing extension bundle..."
-    codesign --force --sign {{ CODESIGN_IDENTITY }} \
-        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
-        --timestamp \
-        --options runtime \
-        --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
-    @echo "🔐 Signing app bundle..."
-    codesign --force --sign {{ CODESIGN_IDENTITY }} \
-        --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
-        --timestamp \
-        --options runtime \
-        --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
     @echo "✅ AgentHarbor (debug) built and signed successfully!"
     @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
 
@@ -2121,28 +2097,67 @@ build-agent-harbor-release:
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Info.plist"
-    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+    @if [ "{{ SKIP_CODESIGN }}" = "1" ]; then \
+        echo "⏭️  Skipping code signing (SKIP_CODESIGN=1, signing handled externally)"; \
+    elif [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
         echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the app bundle."; \
         echo "💡 Run 'just user-setup' to auto-detect your signing certificate,"; \
         echo "   or set CODESIGN_IDENTITY in ~/.config/agent-harbor-dev/env"; \
         exit 1; \
+    else \
+        echo "🔐 Signing extension bundle..."; \
+        codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+            --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+            --timestamp \
+            --options runtime \
+            --deep \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+        echo "🔐 Signing app bundle..."; \
+        codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+            --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+            --timestamp \
+            --options runtime \
+            --deep \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"; \
     fi
-    @echo "🔐 Signing extension bundle..."
-    codesign --force --sign {{ CODESIGN_IDENTITY }} \
-        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
-        --timestamp \
-        --options runtime \
-        --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
-    @echo "🔐 Signing app bundle..."
-    codesign --force --sign {{ CODESIGN_IDENTITY }} \
-        --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
-        --timestamp \
-        --options runtime \
-        --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
-    @echo "✅ AgentHarbor (release) built and signed successfully!"
+    @echo "✅ AgentHarbor (release) built successfully!"
     @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+
+# Sign a DMG file using the configured codesign identity.
+# Uses the same keychain unlock + codesign pattern as the app signing recipe,
+# ensuring identical behaviour on CI. Called from the release workflow's
+# "Create DMG" step.
+sign-dmg dmg_path:
+    @if [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
+        echo "❌ CODESIGN_IDENTITY is not set. Cannot sign the DMG."; \
+        exit 1; \
+    fi
+    @KEYCHAIN_FLAG=""; \
+    if [ -n "{{ CODESIGN_KEYCHAIN }}" ]; then \
+        /usr/bin/security unlock-keychain -p "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}"; \
+        /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "{{ CODESIGN_KEYCHAIN_PASSWORD }}" "{{ CODESIGN_KEYCHAIN }}" 2>&1 | tail -1; \
+        /usr/bin/security list-keychains -d user -s "{{ CODESIGN_KEYCHAIN }}" /Library/Keychains/System.keychain; \
+        KEYCHAIN_FLAG="--keychain {{ CODESIGN_KEYCHAIN }}"; \
+        echo "Build keychain unlocked: {{ CODESIGN_KEYCHAIN }}"; \
+    fi; \
+    echo "=== Diagnostic: which codesign ==="; \
+    which codesign; \
+    echo "=== Diagnostic: keychain search list ==="; \
+    /usr/bin/security list-keychains -d user; \
+    echo "=== Diagnostic: find-identity in specific keychain ==="; \
+    /usr/bin/security find-identity -v -p codesigning "{{ CODESIGN_KEYCHAIN }}"; \
+    echo "=== Diagnostic: find-identity in search list ==="; \
+    /usr/bin/security find-identity -v -p codesigning; \
+    echo "=== Diagnostic: try ad-hoc signing first ==="; \
+    /usr/bin/codesign --force --sign - "{{ dmg_path }}" && echo "Ad-hoc signing OK" || echo "Ad-hoc signing FAILED"; \
+    echo "=== Diagnostic: try real signing with /usr/bin/codesign ==="; \
+    echo "Identity: {{ CODESIGN_IDENTITY }}"; \
+    echo "Keychain flag: $KEYCHAIN_FLAG"; \
+    /usr/bin/codesign --force --sign "{{ CODESIGN_IDENTITY }}" $KEYCHAIN_FLAG \
+        --timestamp \
+        "{{ dmg_path }}"
+    @echo "✅ DMG signed successfully: {{ dmg_path }}"
 
 # Test the AgentHarbor macOS app (builds and validates extension)
 test-agent-harbor:
@@ -2233,9 +2248,11 @@ build-dmg app_path="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/Age
         echo "Error: build-dmg requires macOS"; \
         exit 1; \
     fi
-    ./scripts/build-dmg.sh \
-        --app "{{ app_path }}" \
-        $(if [ -n "${CODESIGN_IDENTITY:-}" ]; then echo "--sign $CODESIGN_IDENTITY"; fi)
+    @if [ -n "${CODESIGN_IDENTITY:-}" ]; then \
+        ./scripts/build-dmg.sh --app "{{ app_path }}" --sign "$CODESIGN_IDENTITY"; \
+    else \
+        ./scripts/build-dmg.sh --app "{{ app_path }}"; \
+    fi
 
 # Build macOS DMG from debug app bundle
 build-dmg-debug:
@@ -2286,6 +2303,37 @@ verify-macos-signing-local target:
         exit 1; \
     fi
     ./scripts/verify-macos-signing.sh --skip-notarization "{{ target }}"
+
+# Verify macOS bundle has no Nix store dependencies
+# Scans all Mach-O binaries in the bundle for /nix/store references in dylib paths.
+# These would cause runtime failures on end-user machines that don't have Nix installed.
+# Usage: just verify-macos-bundle-deps                        (auto-finds .app in electron-app/release/)
+#        just verify-macos-bundle-deps path/to/AgentHarbor.app
+verify-macos-bundle-deps app_path="":
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: verify-macos-bundle-deps requires macOS"; \
+        exit 1; \
+    fi
+    @if [ -n "{{app_path}}" ]; then \
+        ./scripts/verify-macos-bundle-deps.sh "{{app_path}}"; \
+    else \
+        APP=$$(find electron-app/release -name "*.app" -maxdepth 3 2>/dev/null | head -1) && \
+        if [ -z "$$APP" ]; then \
+            echo "No .app bundle found in electron-app/release/. Build first with: just build-electron-macos"; \
+            exit 1; \
+        fi && \
+        echo "Auto-detected: $$APP" && \
+        ./scripts/verify-macos-bundle-deps.sh "$$APP"; \
+    fi
+
+# Requires NOTARY_API_KEY, NOTARY_API_KEY_ID, NOTARY_API_ISSUER_ID env vars (same as CI).
+# Run the full local release pipeline: build → sign → DMG → notarize → staple → verify
+notarize-local *args:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: notarize-local requires macOS"; \
+        exit 1; \
+    fi
+    ./scripts/notarize-local.sh {{ args }}
 
 # Generate DMG background image (requires ImageMagick)
 # Creates a simple drag-to-Applications background image
@@ -3187,6 +3235,35 @@ bundle-apk-all:
     ./scripts/build-lightweight-packages.sh apk all
 
 # ============================================================================
+# M20: AI Tools Package Targets
+# ============================================================================
+# Build agent-harbor-ai-tools package (codex, codex-acp, claude-code-acp)
+# These binaries can be installed independently or as part of agent-harbor.
+
+# Build lightweight agent-harbor-ai-tools .deb package
+bundle-ai-tools-deb:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-ai-tools
+
+# Build lightweight agent-harbor-ai-tools .rpm package
+bundle-ai-tools-rpm:
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-ai-tools
+
+# Build lightweight agent-harbor-ai-tools Arch Linux package
+bundle-ai-tools-arch:
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-ai-tools
+
+# Build lightweight agent-harbor-ai-tools Alpine package
+bundle-ai-tools-apk:
+    ./scripts/build-lightweight-packages.sh apk agent-harbor-ai-tools
+
+# Build all lightweight agent-harbor-ai-tools packages
+bundle-ai-tools-all:
+    ./scripts/build-lightweight-packages.sh deb agent-harbor-ai-tools
+    ./scripts/build-lightweight-packages.sh rpm agent-harbor-ai-tools
+    ./scripts/build-lightweight-packages.sh archlinux agent-harbor-ai-tools
+    ./scripts/build-lightweight-packages.sh apk agent-harbor-ai-tools
+
+# ============================================================================
 # Nix Bundler Packages (self-contained, ~77MB)
 # ============================================================================
 # These targets produce fully self-contained packages using NixOS/bundlers.
@@ -3750,6 +3827,35 @@ verify-portable-all-distros:
     @echo "All portable binary verification complete."
 
 # ============================================================================
+# Package Dependency Verification (M25)
+# ============================================================================
+# Verify that all ELF binaries in Linux packages have no /nix/store references.
+# This ensures packages are truly portable and can run on systems without Nix.
+#
+# Supported package formats: .deb, .rpm, .pkg.tar.zst, .apk, .tar.gz
+#
+# Usage:
+#   just verify-package-deps dist/agent-harbor_1.0.0_amd64.deb
+#   just verify-package-deps-all dist/
+#   just verify-package-deps-static dist/agent-harbor-static-1.0.0-x86_64-linux.tar.gz
+
+# Verify a single package has no /nix/store dependencies
+verify-package-deps package_path:
+    ./scripts/verify-package-deps.sh "{{package_path}}"
+
+# Verify all packages in a directory have no /nix/store dependencies
+verify-package-deps-all package_dir="dist":
+    ./scripts/verify-package-deps.sh --all "{{package_dir}}"
+
+# Verify a static/musl package and ensure binaries are statically linked
+verify-package-deps-static package_path:
+    ./scripts/verify-package-deps.sh --check-static "{{package_path}}"
+
+# Verify package dependencies with verbose output
+verify-package-deps-verbose package_path:
+    ./scripts/verify-package-deps.sh --verbose "{{package_path}}"
+
+# ============================================================================
 # Musl Static Builds (Experimental)
 # ============================================================================
 # Fully static binaries built with musl libc. These have no runtime
@@ -3917,6 +4023,28 @@ verify-electron-appimage path="":
 
 # Build CLI binaries for macOS (both architectures for universal Electron app)
 # Output: target/{aarch64,x86_64}-apple-darwin/release/{ah,ah-fs-snapshots-daemon}
+# Build CLI binaries for the current macOS architecture
+build-cli-darwin-current-arch:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-cli-darwin-current-arch requires macOS"; \
+        exit 1; \
+    fi
+    @ARCH="$(uname -m)"; \
+    if [ "$ARCH" = "arm64" ]; then \
+        TRIPLE="aarch64-apple-darwin"; \
+    elif [ "$ARCH" = "x86_64" ]; then \
+        TRIPLE="x86_64-apple-darwin"; \
+    else \
+        echo "Error: unsupported architecture: $ARCH"; \
+        exit 1; \
+    fi; \
+    echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
+    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon; \
+    echo "CLI binaries built:"; \
+    echo "  target/$TRIPLE/release/ah"; \
+    echo "  target/$TRIPLE/release/ah-fs-snapshots-daemon"
+
+# Build CLI binaries for both macOS architectures (arm64 + x64)
 build-cli-darwin-universal:
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-cli-darwin-universal requires macOS"; \
@@ -3947,6 +4075,57 @@ build-cli-darwin-x64:
         exit 1; \
     fi
     cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+
+# Build AI agent binaries for macOS Electron packaging
+# These binaries (codex, codex-acp, claude-code-acp) come from external Nix flake
+# inputs, not from Cargo. Each `nix build` invocation produces binaries for the
+# host architecture only. To produce a true universal (fat) build you would need
+# to build on both arm64 and x64 hosts and combine the outputs.
+#
+# This target builds for the CURRENT architecture and copies the binaries into
+# the target/<triple>/release/ directory where electron-builder.yml expects them.
+#
+# For CI universal builds:
+#   Run this target once on an arm64 host and once on an x64 host, or use
+#   cross-compilation support if available in the upstream flake inputs.
+#
+# Output: target/<current-triple>/release/{codex,codex-acp,claude-code-acp}
+build-ai-agents-darwin:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-ai-agents-darwin requires macOS"; \
+        exit 1; \
+    fi
+    @# Determine the Rust target triple for the current architecture
+    @ARCH="$(uname -m)"; \
+    if [ "$ARCH" = "arm64" ]; then \
+        TRIPLE="aarch64-apple-darwin"; \
+    elif [ "$ARCH" = "x86_64" ]; then \
+        TRIPLE="x86_64-apple-darwin"; \
+    else \
+        echo "Error: unsupported architecture: $ARCH"; \
+        exit 1; \
+    fi; \
+    echo "Building AI agent binaries for macOS ($TRIPLE) via Nix..."; \
+    echo "Building ai-coding-agents package..."; \
+    NIX_OUT=$(nix build .#ai-coding-agents --print-out-paths --no-link 2>/dev/null); \
+    if [ -z "$NIX_OUT" ]; then \
+        echo "Error: nix build .#ai-coding-agents failed"; \
+        exit 1; \
+    fi; \
+    echo "Nix output: $NIX_OUT"; \
+    TARGET_DIR="target/$TRIPLE/release"; \
+    mkdir -p "$TARGET_DIR"; \
+    for BIN in codex codex-acp claude-code-acp; do \
+        if [ -f "$NIX_OUT/bin/$BIN" ]; then \
+            cp -f "$NIX_OUT/bin/$BIN" "$TARGET_DIR/$BIN"; \
+            chmod +x "$TARGET_DIR/$BIN"; \
+            echo "  Copied $BIN -> $TARGET_DIR/$BIN"; \
+        else \
+            echo "Warning: $NIX_OUT/bin/$BIN not found, skipping"; \
+        fi; \
+    done; \
+    echo "AI agent binaries for $TRIPLE:"; \
+    ls -lh "$TARGET_DIR/codex" "$TARGET_DIR/codex-acp" "$TARGET_DIR/claude-code-acp" 2>/dev/null || true
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
@@ -4009,6 +4188,24 @@ build-electron-windows-msi: electron-build-webui build-cli-windows-x64
     cd electron-app && yarn electron-builder --win msi --x64
     @echo "MSI installer built in electron-app/release/"
 
+# Build portable sandbox-tools for macOS Electron bundle.
+# Produces self-contained sandbox-tools binaries with no /nix/store references,
+# suitable for embedding in the .app bundle at Contents/Resources/sandbox-tools/.
+# Output: nix-out/sandbox-tools/{bin,lib}/
+build-sandbox-tools-darwin:
+    @if [ "$(uname -s)" != "Darwin" ]; then \
+        echo "Error: build-sandbox-tools-darwin requires macOS"; \
+        exit 1; \
+    fi
+    @echo "Building portable sandbox-tools for macOS..."
+    @mkdir -p nix-out/sandbox-tools
+    @SANDBOX_TOOLS_PATH=$(nix build .#sandbox-tools-portable --print-out-paths --no-link) && \
+        echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..." && \
+        rm -rf nix-out/sandbox-tools/* && \
+        cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \
+        cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/ 2>/dev/null || mkdir -p nix-out/sandbox-tools/lib
+    @echo "Portable sandbox-tools ready in nix-out/sandbox-tools/"
+
 # ============================================================================
 # Electron macOS Desktop Application
 # ============================================================================
@@ -4017,63 +4214,74 @@ build-electron-windows-msi: electron-build-webui build-cli-windows-x64
 #
 # The Electron app bundles:
 #   - The ah CLI binary (for spawning `ah webui` subprocess)
-#   - The ah-fs-snapshots-daemon binary
+#   - AI coding agent binaries (codex, codex-acp, claude-code-acp)
+#   - Portable sandbox-tools (non-SIP GNU binaries for interpose shims)
 #   - The AgentFSKitExtension.appex (FSKit extension for AgentFS)
 #
 # Prerequisites:
-#   - Build CLI binaries: just build-cli-darwin-universal
-#   - Build FSKit extension: just build-agentfs-extension-release
+#   - Build CLI binaries:      just build-cli-darwin-universal
+#   - Build AI agents:         just build-ai-agents-darwin
+#   - Build sandbox tools:     just build-sandbox-tools-darwin
+#   - Build FSKit extension:   just build-agentfs-extension-release
 
-# Build Electron app for macOS (universal binary - DMG and PKG)
-# This is the full build including all prerequisites
-build-electron-macos: electron-build-webui build-cli-darwin-universal
+# Build Electron app for macOS (arch-specific — DMG and PKG)
+# Builds for the current machine's architecture (arm64 or x64).
+# For cross-arch builds, use the arch-specific targets or pass --arm64/--x64
+# to electron-builder directly via build-electron-macos-skip-cli.
+build-electron-macos: electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos requires macOS"; \
         exit 1; \
     fi
-    @echo "Building FSKit extension (universal)..."
+    @echo "Building FSKit extension..."
     just build-agentfs-extension-universal
-    @echo "Building Electron app for macOS (universal)..."
+    @echo "Building Electron app for macOS..."
     cd electron-app && yarn electron-builder --mac
     @echo "macOS packages built in electron-app/release/"
 
-# Build Electron DMG only for macOS
-build-electron-macos-dmg: electron-build-webui build-cli-darwin-universal
+# Build Electron DMG only for macOS (current architecture)
+build-electron-macos-dmg: electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-dmg requires macOS"; \
         exit 1; \
     fi
-    @echo "Building FSKit extension (universal)..."
+    @echo "Building FSKit extension..."
     just build-agentfs-extension-universal
     @echo "Building Electron DMG for macOS..."
     cd electron-app && yarn electron-builder --mac dmg
     @echo "DMG built in electron-app/release/"
 
-# Build Electron PKG only for macOS
-build-electron-macos-pkg: electron-build-webui build-cli-darwin-universal
+# Build Electron PKG only for macOS (current architecture)
+build-electron-macos-pkg: electron-build-webui build-cli-darwin-current-arch build-ai-agents-darwin build-sandbox-tools-darwin
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-pkg requires macOS"; \
         exit 1; \
     fi
-    @echo "Building FSKit extension (universal)..."
+    @echo "Building FSKit extension..."
     just build-agentfs-extension-universal
     @echo "Building Electron PKG for macOS..."
     cd electron-app && yarn electron-builder --mac pkg
     @echo "PKG built in electron-app/release/"
 
-# Build Electron for macOS without building CLI binaries
-# Use this if you've already built CLI binaries separately
+# Build Electron for macOS without building CLI or AI agent binaries
+# Use this if you've already built all binaries separately
 build-electron-macos-skip-cli: electron-build-webui
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-electron-macos-skip-cli requires macOS"; \
         exit 1; \
     fi
-    @echo "Checking for pre-built CLI binaries..."
-    @test -f target/aarch64-apple-darwin/release/ah || (echo "Missing: target/aarch64-apple-darwin/release/ah" && exit 1)
-    @test -f target/x86_64-apple-darwin/release/ah || (echo "Missing: target/x86_64-apple-darwin/release/ah" && exit 1)
+    @ARCH="$(uname -m)"; \
+    if [ "$ARCH" = "arm64" ]; then TRIPLE="aarch64-apple-darwin"; \
+    else TRIPLE="x86_64-apple-darwin"; fi; \
+    echo "Checking for pre-built CLI binaries ($TRIPLE)..."; \
+    test -f "target/$TRIPLE/release/ah" || (echo "Missing: target/$TRIPLE/release/ah" && exit 1); \
+    echo "Checking for AI agent binaries ($TRIPLE)..."; \
+    test -f "target/$TRIPLE/release/codex" || (echo "Missing: AI agent binaries - run 'just build-ai-agents-darwin'" && exit 1)
+    @echo "Checking for sandbox-tools..."
+    @test -d nix-out/sandbox-tools/bin || (echo "Missing: nix-out/sandbox-tools/bin - run 'just build-sandbox-tools-darwin'" && exit 1)
     @echo "Checking for FSKit extension..."
     @test -d adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex || (echo "Missing: AgentFSKitExtension.appex - run 'just build-agentfs-extension-release'" && exit 1)
-    @echo "Building Electron app for macOS (universal)..."
+    @echo "Building Electron app for macOS..."
     cd electron-app && yarn electron-builder --mac
     @echo "macOS packages built in electron-app/release/"
 

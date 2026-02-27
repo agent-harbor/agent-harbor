@@ -119,15 +119,11 @@ fn test_zfs_snapshot_integration() {
 
 /// Integration test for Git snapshot providers via the harness driver.
 #[test]
-#[ignore = "TODO: Add support for running this in GitHub Actions CI"]
 fn test_git_snapshot_integration() {
-    if !git_available() {
-        let _ = writeln!(
-            io::stdout(),
-            "Skipping Git integration test: git command not available"
-        );
-        return;
-    }
+    assert!(
+        git_available(),
+        "git command is required for this test but was not found in PATH"
+    );
 
     let driver = assert_driver_exists().expect("harness driver binary not found");
     let output = StdCommand::new(driver)
@@ -211,15 +207,11 @@ fn test_btrfs_snapshot_integration() {
 
 /// Tests Git provider matrix via harness driver.
 #[test]
-#[ignore = "TODO: Add support for running this in GitHub Actions CI"]
 fn test_git_provider_matrix() {
-    if !git_available() {
-        let _ = writeln!(
-            io::stdout(),
-            "Skipping Git provider matrix: git command not available"
-        );
-        return;
-    }
+    assert!(
+        git_available(),
+        "git command is required for this test but was not found in PATH"
+    );
 
     let driver = assert_driver_exists().expect("harness driver binary not found");
     let output = StdCommand::new(driver)

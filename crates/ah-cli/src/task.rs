@@ -3850,6 +3850,16 @@ exit {}
         // Set AH_HOME for database operations
         cmd.env("AH_HOME", ah_home_dir.path());
 
+        // Pass the daemon socket path explicitly so the checkpoint command
+        // (`ah agent fs snapshot`) connects to the daemon running for this
+        // workspace, not a non-existent daemon derived from the test repo's
+        // git directory name.
+        let daemon_socket = ah_domain_types::get_default_socket_path();
+        cmd.env(
+            "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+            daemon_socket.to_string_lossy().as_ref(),
+        );
+
         let output = cmd.output()?;
         let status = output.status;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -3866,8 +3876,9 @@ exit {}
         // The command should succeed
         assert!(
             status.success(),
-            "Agent start with FS snapshots should succeed, stderr: {}",
-            stderr
+            "Agent start with FS snapshots should succeed, stderr: {}\nstdout: {}",
+            stderr,
+            stdout
         );
 
         // Verify that the expected file from demo scenario was created

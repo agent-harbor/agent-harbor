@@ -14,16 +14,16 @@ repository.workspace = true
 # Core credentials crate
 ah-credentials = { path = "../ah-credentials" }
 
-# Testing utilities
-tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros"] }
+# Time handling
+chrono = { workspace = true }
+
+# Mockall for mocking
+mockall = { workspace = true }
 
 # Serialization for fixtures
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
-# Mockall for mocking
-mockall = { workspace = true }
-
-# Time handling
-chrono = { workspace = true }
+# Testing utilities
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros"] }

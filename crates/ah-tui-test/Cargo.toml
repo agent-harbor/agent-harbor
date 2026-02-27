@@ -10,13 +10,13 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-ah-tui = { workspace = true }
-ah-test-scenarios = { workspace = true }
 ah-rest-client-mock = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
+ah-test-scenarios = { workspace = true }
+ah-tui = { workspace = true }
 anyhow = { workspace = true }
-ratatui = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
 crossterm = { workspace = true }
+ratatui = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 
 [[bin]]

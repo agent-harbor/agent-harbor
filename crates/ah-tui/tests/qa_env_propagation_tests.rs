@@ -32,8 +32,8 @@ fn read_qa_script() -> String {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .ancestors()
-        .find(|p| p.join("Cargo.toml").exists() && p.join("scripts").exists())
-        .expect("could not find workspace root with scripts/ directory");
+        .find(|p| p.join("Cargo.toml").exists() && p.join(QA_SCRIPT_RELATIVE).exists())
+        .expect("could not find workspace root containing the QA script");
 
     let script_path = workspace_root.join(QA_SCRIPT_RELATIVE);
     std::fs::read_to_string(&script_path).unwrap_or_else(|e| {
@@ -49,8 +49,7 @@ fn read_qa_script() -> String {
 /// the critical auth variables that agents need to authenticate.
 #[test]
 fn qa_script_forwards_critical_auth_vars() {
-    let log_path = "/tmp/ah-test-qa-env-auth-vars.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("qa_env_auth_vars");
 
     let source = read_qa_script();
 
@@ -162,8 +161,7 @@ fn qa_script_does_not_exit_on_missing_agent_windows() {
 /// Agents need `$HOME` to find auth files like `~/.codex/auth.json`.
 #[test]
 fn qa_script_forwards_real_home() {
-    let log_path = "/tmp/ah-test-qa-env-home.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("qa_env_home");
 
     let source = read_qa_script();
 
@@ -193,8 +191,7 @@ fn qa_script_forwards_real_home() {
 /// configuration that may be needed inside the QA session.
 #[test]
 fn qa_script_forwards_prefixed_vars() {
-    let log_path = "/tmp/ah-test-qa-env-prefixed.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("qa_env_prefixed");
 
     let source = read_qa_script();
 
@@ -219,8 +216,7 @@ fn qa_script_forwards_prefixed_vars() {
 /// variables for multi-provider setups (Azure, GitHub tokens).
 #[test]
 fn qa_script_forwards_optional_provider_vars() {
-    let log_path = "/tmp/ah-test-qa-env-optional.log";
-    let mut log = std::fs::File::create(log_path).unwrap();
+    let (mut log, _log_path) = common::create_test_log("qa_env_optional");
 
     let source = read_qa_script();
 

@@ -15,6 +15,14 @@ name = "loop-driver-poc"
 path = "src/main.rs"
 
 [dependencies]
+
+# AH dependencies
+ah-agents = { workspace = true }
+ah-config-types = { workspace = true }
+ah-core = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-fs-snapshots = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 # Workspace dependencies
 anyhow = { workspace = true }
 chrono = { workspace = true }
@@ -25,14 +33,6 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
-
-# AH dependencies
-ah-agents = { workspace = true }
-ah-config-types = { workspace = true }
-ah-core = { workspace = true }
-ah-domain-types = { workspace = true }
-ah-fs-snapshots = { workspace = true }
-ah-fs-snapshots-traits = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

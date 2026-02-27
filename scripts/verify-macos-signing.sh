@@ -36,6 +36,12 @@
 
 set -euo pipefail
 
+# Use system paths for macOS tools. The Nix dev shell may not include
+# /usr/sbin on PATH (where spctl lives) and may set SDKROOT to an empty
+# string which breaks xcrun's SDK lookup ("unable to find sdk: 'macosx'").
+XCRUN=/usr/bin/xcrun
+SPCTL=/usr/sbin/spctl
+
 # Color output helpers
 red() { printf "\033[0;31m%s\033[0m\n" "$*"; }
 yellow() { printf "\033[1;33m%s\033[0m\n" "$*"; }
@@ -170,7 +176,11 @@ resolve_app_path() {
       exit 1
     fi
 
-    blue "Mounting DMG: $path"
+    # All informational output goes to stderr (&2) so that the only
+    # stdout from this function is the resolved app path.  The caller
+    # captures stdout via command substitution:
+    #   app_path=$(resolve_app_path "$TARGET_PATH")
+    blue "Mounting DMG: $path" >&2
 
     # Mount the DMG and capture the mount point
     local mount_output
@@ -181,18 +191,18 @@ resolve_app_path() {
 
     if [[ -z "$TEMP_MOUNT" ]] || [[ ! -d "$TEMP_MOUNT" ]]; then
       red "Error: Failed to mount DMG"
-      echo "$mount_output"
+      echo "$mount_output" >&2
       exit 1
     fi
 
-    echo "  Mounted at: $TEMP_MOUNT"
+    echo "  Mounted at: $TEMP_MOUNT" >&2
 
     # Find the .app inside the DMG
     local app_path
     app_path=$(find "$TEMP_MOUNT" -maxdepth 1 -name "*.app" -type d | head -1)
 
     if [[ -z "$app_path" ]]; then
-      red "Error: No .app bundle found in DMG"
+      red "Error: No .app bundle found in DMG" >&2
       hdiutil detach "$TEMP_MOUNT" -quiet || true
       exit 1
     fi
@@ -384,7 +394,7 @@ test_stapled_ticket() {
   # stapler validate works on both .app and .dmg
   local stapler_output
   local stapler_exit=0
-  stapler_output=$(xcrun stapler validate "$target" 2>&1) || stapler_exit=$?
+  stapler_output=$($XCRUN stapler validate "$target" 2>&1) || stapler_exit=$?
 
   if [[ $VERBOSE == true ]]; then
     echo "$stapler_output" | sed 's/^/        /'
@@ -417,7 +427,7 @@ test_gatekeeper_assessment() {
   # spctl --assess for applications
   local spctl_output
   local spctl_exit=0
-  spctl_output=$(spctl --assess --type execute --verbose "$app_path" 2>&1) || spctl_exit=$?
+  spctl_output=$($SPCTL --assess --type execute --verbose "$app_path" 2>&1) || spctl_exit=$?
 
   if [[ $VERBOSE == true ]]; then
     echo "$spctl_output" | sed 's/^/        /'
@@ -526,7 +536,7 @@ test_dmg_signature() {
   if [[ $SKIP_GATEKEEPER == false ]]; then
     local spctl_output
     local spctl_exit=0
-    spctl_output=$(spctl --assess --type open --context context:primary-signature --verbose "$dmg_path" 2>&1) || spctl_exit=$?
+    spctl_output=$($SPCTL --assess --type open --context context:primary-signature --verbose "$dmg_path" 2>&1) || spctl_exit=$?
 
     if [[ $spctl_exit -eq 0 ]]; then
       pass "DMG passes Gatekeeper assessment"

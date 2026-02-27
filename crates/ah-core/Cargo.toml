@@ -74,6 +74,8 @@ sqlx = { version = "0.8", default-features = false, features = [
   "tls-rustls",
   "postgres",
 ] }
+
+# Aliases for SSZ crates (matching recorder pattern)
 ssz = { package = "ethereum_ssz", version = "0.8" }
 ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
 tempfile = "3.0"

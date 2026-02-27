@@ -159,7 +159,9 @@ repos:
 
       - id: markdownlint-fix
         name: markdownlint-cli2 (fix)
-        entry: markdownlint-cli2 --fix
+        # Use --no-globs to disable the .markdownlint-cli2.yaml config's glob pattern,
+        # ensuring only the specific files passed by prek are linted (not all specs/**/*.md)
+        entry: markdownlint-cli2 --fix --no-globs
         language: system
         files: \.md$
         exclude: ^third_party/

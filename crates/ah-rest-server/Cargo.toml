@@ -18,6 +18,36 @@ git = ["ah-fs-snapshots/git"]
 agentfs = ["ah-fs-snapshots/agentfs"]
 
 [dependencies]
+
+# ACP runtime (vendored)
+agent-client-protocol = { workspace = true }
+
+# API contracts
+ah-acp-bridge = { workspace = true }
+
+# Core functionality
+ah-agents = { workspace = true }
+ah-command-trace-proto = { workspace = true }
+ah-core = { workspace = true }
+ah-domain-types = { workspace = true, features = ["clap"] }
+ah-fs-snapshots = { workspace = true, default-features = false, features = [
+  "git",
+] }
+
+# Database
+ah-local-db = { workspace = true }
+ah-logging = { workspace = true }
+ah-repo = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-rest-mock-client = { workspace = true }
+ah-scenario-format = { workspace = true }
+ah-snapshot-service = { workspace = true }
+
+# Error handling
+anyhow = { workspace = true }
+
+# Async traits
+async-trait = { workspace = true }
 # Axum web framework
 axum = { version = "0.7", features = [
   "macros",
@@ -27,7 +57,51 @@ axum = { version = "0.7", features = [
   "ws",
 ] }
 axum-extra = { version = "0.9", features = ["typed-header"] }
+
+# Authentication
+base64 = { workspace = true }
+
+# Time handling
+chrono = { workspace = true }
+
+# CLI parsing
+clap = { workspace = true }
+
+# Concurrent hash maps with fine-grained locking
+dashmap = { workspace = true }
+
+# SSE streaming
+futures = { workspace = true }
 hyper = "1.5"
+jsonwebtoken = { version = "10.0", default-features = false, features = [
+  "rust_crypto",
+] }
+
+# Embedded static assets for the WebUI
+mime_guess = "2"
+proptest = "1.4"
+
+# HTTP client for internal calls
+reqwest = { version = "0.12", default-features = false, features = [
+  "rustls-tls",
+  "json",
+] }
+rusqlite = { workspace = true }
+rust-embed = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+ssz = { package = "ethereum_ssz", version = "0.8" }
+thiserror = { workspace = true }
+
+# Async runtime
+tokio = { workspace = true }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = "0.23"
+tokio-util = { version = "0.7", features = ["codec"] }
+toml = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = [
   "cors",
@@ -38,101 +112,27 @@ tower-http = { version = "0.6", features = [
   "util",
 ] }
 
-# Async runtime
-tokio = { workspace = true }
-
-# Serialization
-serde = { workspace = true }
-serde_json = { workspace = true }
-toml = { workspace = true }
-
-# Error handling
-anyhow = { workspace = true }
-thiserror = { workspace = true }
+# Rate limiting
+tower_governor = "0.4"
 
 # Logging and tracing
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+tungstenite = "0.23"
 
-# Authentication
-base64 = { workspace = true }
-jsonwebtoken = { version = "10.0", default-features = false, features = [
-  "rust_crypto",
-] }
-
-# Database
-ah-local-db = { workspace = true }
-rusqlite = { workspace = true }
-
-# API contracts
-ah-acp-bridge = { workspace = true }
-ah-domain-types = { workspace = true, features = ["clap"] }
-ah-rest-api-contract = { workspace = true }
-ah-rest-mock-client = { workspace = true }
-ah-scenario-format = { workspace = true }
-ah-snapshot-service = { workspace = true }
-
-# Embedded static assets for the WebUI
-mime_guess = "2"
-rust-embed = { workspace = true }
-
-# Core functionality
-ah-agents = { workspace = true }
-ah-command-trace-proto = { workspace = true }
-ah-core = { workspace = true }
-ah-fs-snapshots = { workspace = true, default-features = false, features = [
-  "git",
-] }
-ah-logging = { workspace = true }
-ah-repo = { workspace = true }
+# URL handling
+url = { workspace = true }
 # Platform-specific dependencies
 
 # OpenAPI
 utoipa = { version = "4.2", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "7.1", features = ["axum", "vendored"] }
 
-# Rate limiting
-tower_governor = "0.4"
-
-# SSE streaming
-futures = { workspace = true }
-ssz = { package = "ethereum_ssz", version = "0.8" }
-tokio-stream = { version = "0.1", features = ["sync"] }
-tokio-util = { version = "0.7", features = ["codec"] }
-
-# URL handling
-url = { workspace = true }
-
 # UUID generation
 uuid = { workspace = true }
 
-# Time handling
-chrono = { workspace = true }
-
 # Validation
 validator = { workspace = true }
-
-# Async traits
-async-trait = { workspace = true }
-
-# Concurrent hash maps with fine-grained locking
-dashmap = { workspace = true }
-
-# CLI parsing
-clap = { workspace = true }
-
-# HTTP client for internal calls
-reqwest = { version = "0.12", default-features = false, features = [
-  "rustls-tls",
-  "json",
-] }
-serde_yaml = { workspace = true }
-
-# ACP runtime (vendored)
-agent-client-protocol = { workspace = true }
-proptest = "1.4"
-tokio-tungstenite = "0.23"
-tungstenite = "0.23"
 
 [dev-dependencies]
 ah-access-pointd = { workspace = true }

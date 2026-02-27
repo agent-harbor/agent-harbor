@@ -20,6 +20,8 @@
 #   --cli-only          Install CLI tools only (agent-harbor-cli)
 #   --fs-only           Install FUSE filesystem only (agent-harbor-fs)
 #   --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
+#   --with-ai-tools     Explicitly install AI tools package (M24)
+#   --no-ai-tools       Skip AI tools even with --full (M24)
 #   --nix               Install Nix bundler packages (~77MB, self-contained)
 #                       instead of lightweight packages (~15-20MB, default)
 #   --dry-run           Show what would be done without making changes
@@ -28,10 +30,11 @@
 #   -h, --help          Show this help message
 #
 # Package Variants:
-#   agent-harbor-fs     FUSE filesystem (agentfs-fuse binary)
-#   agent-harbor-cli    CLI tools (ah, ah-fs-snapshots-daemon)
-#   agent-harbor        Full suite (includes both fs and cli)
-#   agent-harbor-gui    Desktop application (Electron)
+#   agent-harbor-fs      FUSE filesystem (agentfs-fuse binary)
+#   agent-harbor-cli     CLI tools (ah, ah-fs-snapshots-daemon)
+#   agent-harbor         Full suite (includes fs, cli, and ai-tools)
+#   agent-harbor-gui     Desktop application (Electron)
+#   agent-harbor-ai-tools AI coding assistants (codex, codex-acp, claude-code-acp)
 #
 # Supported Platforms:
 #   Linux:
@@ -80,6 +83,15 @@ SKIP_VERIFY="${SKIP_VERIFY:-false}"
 WITH_GUI="${WITH_GUI:-false}"
 USE_NIX="${USE_NIX:-false}" # M18: Use Nix bundler packages instead of lightweight
 
+# M24: AI tools package selection
+# - WITH_AI_TOOLS: Explicitly install agent-harbor-ai-tools package
+# - NO_AI_TOOLS: Skip AI tools even when using --full (installs agent-harbor-cli instead)
+# Default behavior:
+# - --full: Installs AI tools (via agent-harbor dependency or explicit)
+# - --cli-only: Does NOT install AI tools by default
+WITH_AI_TOOLS="${WITH_AI_TOOLS:-false}"
+NO_AI_TOOLS="${NO_AI_TOOLS:-false}"
+
 # Package variant selection (mutually exclusive: full, cli-only, fs-only)
 # Possible values: "agent-harbor" (full), "agent-harbor-cli", "agent-harbor-fs"
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
@@ -114,6 +126,12 @@ get_package_name() {
 # Get the GUI package name (no -nix variant exists for GUI)
 get_gui_package_name() {
   echo "agent-harbor-gui"
+}
+
+# Get the AI tools package name (M24)
+# Note: AI tools package does not have a -nix variant
+get_ai_tools_package_name() {
+  echo "agent-harbor-ai-tools"
 }
 
 # Get package type description for log messages
@@ -491,16 +509,33 @@ install_apt() {
   # Get the actual package name (with -nix suffix if --nix flag is used)
   INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
   PKG_TYPE_DESC=$(get_package_type_description)
+  AI_TOOLS_PKG=$(get_ai_tools_package_name)
 
-  # Determine which packages to install based on variant and GUI option
-  if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
-    log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
-    run_sudo apt-get install -y "${INSTALL_PKG_NAME}" agent-harbor-gui
-  else
-    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
-    run_sudo apt-get install -y "${INSTALL_PKG_NAME}"
+  # Build the list of packages to install
+  PACKAGES_TO_INSTALL="${INSTALL_PKG_NAME}"
+
+  # M24: Add AI tools package if needed (for --cli-only --with-ai-tools or --fs-only --with-ai-tools)
+  # Note: For --full (agent-harbor), AI tools come via package dependency, not explicit install
+  if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} ${AI_TOOLS_PKG}"
   fi
+
+  # Add GUI package if requested
+  if [ "${WITH_GUI}" = "true" ]; then
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} agent-harbor-gui"
+  fi
+
+  # Log what we're installing
+  log_info "Installing packages (${PKG_TYPE_DESC}):"
+  for pkg in ${PACKAGES_TO_INSTALL}; do
+    log_info "  - ${pkg}"
+  done
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
+  fi
+
+  # shellcheck disable=SC2086
+  run_sudo apt-get install -y ${PACKAGES_TO_INSTALL}
 
   return 0
 }
@@ -547,16 +582,32 @@ EOF
   # Get the actual package name (with -nix suffix if --nix flag is used)
   INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
   PKG_TYPE_DESC=$(get_package_type_description)
+  AI_TOOLS_PKG=$(get_ai_tools_package_name)
 
-  # Determine which packages to install based on variant and GUI option
-  if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
-    log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
-    run_sudo dnf install -y "${INSTALL_PKG_NAME}" agent-harbor-gui
-  else
-    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
-    run_sudo dnf install -y "${INSTALL_PKG_NAME}"
+  # Build the list of packages to install
+  PACKAGES_TO_INSTALL="${INSTALL_PKG_NAME}"
+
+  # M24: Add AI tools package if needed (for --cli-only --with-ai-tools or --fs-only --with-ai-tools)
+  if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} ${AI_TOOLS_PKG}"
   fi
+
+  # Add GUI package if requested
+  if [ "${WITH_GUI}" = "true" ]; then
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} agent-harbor-gui"
+  fi
+
+  # Log what we're installing
+  log_info "Installing packages (${PKG_TYPE_DESC}):"
+  for pkg in ${PACKAGES_TO_INSTALL}; do
+    log_info "  - ${pkg}"
+  done
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
+  fi
+
+  # shellcheck disable=SC2086
+  run_sudo dnf install -y ${PACKAGES_TO_INSTALL}
 
   return 0
 }
@@ -603,24 +654,36 @@ EOF
   # Get the actual package name (with -nix suffix if --nix flag is used)
   INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
   PKG_TYPE_DESC=$(get_package_type_description)
+  AI_TOOLS_PKG=$(get_ai_tools_package_name)
 
-  # Determine which packages to install based on variant and GUI option
-  # Use dnf if available (RHEL 8+), otherwise yum
+  # Build the list of packages to install
+  PACKAGES_TO_INSTALL="${INSTALL_PKG_NAME}"
+
+  # M24: Add AI tools package if needed (for --cli-only --with-ai-tools or --fs-only --with-ai-tools)
+  if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} ${AI_TOOLS_PKG}"
+  fi
+
+  # Add GUI package if requested
   if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} agent-harbor-gui"
+  fi
+
+  # Log what we're installing
+  log_info "Installing packages (${PKG_TYPE_DESC}):"
+  for pkg in ${PACKAGES_TO_INSTALL}; do
+    log_info "  - ${pkg}"
+  done
+  if [ "${WITH_GUI}" = "true" ]; then
     log_info "Note: GUI dependencies (GTK3, libnotify, etc.) will be installed automatically."
-    if command -v dnf >/dev/null 2>&1; then
-      run_sudo dnf install -y "${INSTALL_PKG_NAME}" agent-harbor-gui
-    else
-      run_sudo yum install -y "${INSTALL_PKG_NAME}" agent-harbor-gui
-    fi
+  fi
+
+  # Use dnf if available (RHEL 8+), otherwise yum
+  # shellcheck disable=SC2086
+  if command -v dnf >/dev/null 2>&1; then
+    run_sudo dnf install -y ${PACKAGES_TO_INSTALL}
   else
-    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
-    if command -v dnf >/dev/null 2>&1; then
-      run_sudo dnf install -y "${INSTALL_PKG_NAME}"
-    else
-      run_sudo yum install -y "${INSTALL_PKG_NAME}"
-    fi
+    run_sudo yum install -y ${PACKAGES_TO_INSTALL}
   fi
 
   return 0
@@ -666,16 +729,32 @@ install_alpine() {
   # Get the actual package name (with -nix suffix if --nix flag is used)
   INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
   PKG_TYPE_DESC=$(get_package_type_description)
+  AI_TOOLS_PKG=$(get_ai_tools_package_name)
 
-  # Determine which packages to install based on variant and GUI option
-  if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
-    log_warn "Note: GUI packages may have limited support on Alpine Linux."
-    run_sudo apk add ${APK_INSTALL_OPTS} "${INSTALL_PKG_NAME}" agent-harbor-gui
-  else
-    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
-    run_sudo apk add ${APK_INSTALL_OPTS} "${INSTALL_PKG_NAME}"
+  # Build the list of packages to install
+  PACKAGES_TO_INSTALL="${INSTALL_PKG_NAME}"
+
+  # M24: Add AI tools package if needed (for --cli-only --with-ai-tools or --fs-only --with-ai-tools)
+  if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} ${AI_TOOLS_PKG}"
   fi
+
+  # Add GUI package if requested
+  if [ "${WITH_GUI}" = "true" ]; then
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} agent-harbor-gui"
+  fi
+
+  # Log what we're installing
+  log_info "Installing packages (${PKG_TYPE_DESC}):"
+  for pkg in ${PACKAGES_TO_INSTALL}; do
+    log_info "  - ${pkg}"
+  done
+  if [ "${WITH_GUI}" = "true" ]; then
+    log_warn "Note: GUI packages may have limited support on Alpine Linux."
+  fi
+
+  # shellcheck disable=SC2086
+  run_sudo apk add ${APK_INSTALL_OPTS} ${PACKAGES_TO_INSTALL}
 
   return 0
 }
@@ -722,15 +801,29 @@ Server = ${ARCH_REPO_URL}/\$arch"
   # Get the actual package name (with -nix suffix if --nix flag is used)
   INSTALL_PKG_NAME=$(get_package_name "${PACKAGE_VARIANT}")
   PKG_TYPE_DESC=$(get_package_type_description)
+  AI_TOOLS_PKG=$(get_ai_tools_package_name)
 
-  # Determine which packages to install based on variant and GUI option
-  if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing ${INSTALL_PKG_NAME} (${PKG_TYPE_DESC}) and agent-harbor-gui packages..."
-    run_sudo pacman -S --noconfirm "${INSTALL_PKG_NAME}" agent-harbor-gui
-  else
-    log_info "Installing ${INSTALL_PKG_NAME} package (${PKG_TYPE_DESC})..."
-    run_sudo pacman -S --noconfirm "${INSTALL_PKG_NAME}"
+  # Build the list of packages to install
+  PACKAGES_TO_INSTALL="${INSTALL_PKG_NAME}"
+
+  # M24: Add AI tools package if needed (for --cli-only --with-ai-tools or --fs-only --with-ai-tools)
+  if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} ${AI_TOOLS_PKG}"
   fi
+
+  # Add GUI package if requested
+  if [ "${WITH_GUI}" = "true" ]; then
+    PACKAGES_TO_INSTALL="${PACKAGES_TO_INSTALL} agent-harbor-gui"
+  fi
+
+  # Log what we're installing
+  log_info "Installing packages (${PKG_TYPE_DESC}):"
+  for pkg in ${PACKAGES_TO_INSTALL}; do
+    log_info "  - ${pkg}"
+  done
+
+  # shellcheck disable=SC2086
+  run_sudo pacman -S --noconfirm ${PACKAGES_TO_INSTALL}
 
   return 0
 }
@@ -761,15 +854,32 @@ install_macos() {
     return 1
   fi
 
-  # Determine which packages to install based on variant and GUI option
+  # Build the list of packages to install
   BREW_PACKAGE="blocksense-network/tap/${PACKAGE_VARIANT}"
+
+  log_info "Installing packages via Homebrew:"
+  log_info "  - ${PACKAGE_VARIANT}"
+
+  # M24: Add AI tools package if needed (for --cli-only --with-ai-tools or --fs-only --with-ai-tools)
+  if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
+    log_info "  - agent-harbor-ai-tools"
+  fi
+
   if [ "${WITH_GUI}" = "true" ]; then
-    log_info "Installing ${PACKAGE_VARIANT} and GUI via Homebrew..."
-    run_cmd brew install "${BREW_PACKAGE}"
+    log_info "  - agent-harbor-gui (cask)"
+  fi
+
+  # Install main package
+  run_cmd brew install "${BREW_PACKAGE}"
+
+  # Install AI tools if needed
+  if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
+    run_cmd brew install blocksense-network/tap/agent-harbor-ai-tools
+  fi
+
+  # Install GUI cask if requested
+  if [ "${WITH_GUI}" = "true" ]; then
     run_cmd brew install --cask blocksense-network/tap/agent-harbor-gui
-  else
-    log_info "Installing ${PACKAGE_VARIANT} via Homebrew..."
-    run_cmd brew install "${BREW_PACKAGE}"
   fi
 
   return 0
@@ -802,6 +912,12 @@ verify_installation() {
 
   if [ "${DRY_RUN}" = "true" ]; then
     log_dry_run "${VERIFY_CMD} ${VERIFY_FLAG}"
+    # M24: Also show AI tools verification in dry-run
+    if [ "${INSTALL_AI_TOOLS}" = "true" ]; then
+      log_dry_run "codex --version"
+      log_dry_run "codex-acp --version"
+      log_dry_run "claude-code-acp --version"
+    fi
     return 0
   fi
 
@@ -821,6 +937,38 @@ verify_installation() {
   else
     log_info "Installation verified: ${VERSION_OUTPUT}"
   fi
+
+  # M24: Verify AI tools binaries when installed
+  if [ "${INSTALL_AI_TOOLS}" = "true" ]; then
+    log_info "Verifying AI tools installation..."
+
+    # Check codex binary
+    if ! command -v codex >/dev/null 2>&1; then
+      log_warn "AI tools: 'codex' command not found in PATH"
+    else
+      log_info "AI tools: codex is available"
+    fi
+
+    # Check codex-acp binary
+    if ! command -v codex-acp >/dev/null 2>&1; then
+      log_warn "AI tools: 'codex-acp' command not found in PATH"
+    else
+      log_info "AI tools: codex-acp is available"
+    fi
+
+    # Check claude-code-acp binary (requires Node.js)
+    if ! command -v claude-code-acp >/dev/null 2>&1; then
+      log_warn "AI tools: 'claude-code-acp' command not found in PATH"
+    else
+      # Try to verify it works (may fail if Node.js is not installed)
+      if claude-code-acp --version >/dev/null 2>&1; then
+        log_info "AI tools: claude-code-acp is available"
+      else
+        log_warn "AI tools: 'claude-code-acp' found but may require Node.js to run"
+      fi
+    fi
+  fi
+
   return 0
 }
 
@@ -829,7 +977,7 @@ print_success() {
   printf "\n"
   printf "%b==============================================================================%b\n" "${GREEN}" "${NC}"
 
-  # Build success message based on package variant and GUI option
+  # Build success message based on package variant, GUI option, and AI tools
   SUCCESS_MSG=""
   case "${PACKAGE_VARIANT}" in
   agent-harbor)
@@ -843,11 +991,16 @@ print_success() {
     ;;
   esac
 
-  if [ "${WITH_GUI}" = "true" ]; then
-    printf "%b  %s + GUI has been installed successfully!%b\n" "${GREEN}" "${SUCCESS_MSG}" "${NC}"
-  else
-    printf "%b  %s has been installed successfully!%b\n" "${GREEN}" "${SUCCESS_MSG}" "${NC}"
+  # M24: Add AI tools and GUI suffixes to success message
+  SUCCESS_EXTRAS=""
+  if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
+    SUCCESS_EXTRAS=" + AI Tools"
   fi
+  if [ "${WITH_GUI}" = "true" ]; then
+    SUCCESS_EXTRAS="${SUCCESS_EXTRAS} + GUI"
+  fi
+
+  printf "%b  %s%s has been installed successfully!%b\n" "${GREEN}" "${SUCCESS_MSG}" "${SUCCESS_EXTRAS}" "${NC}"
   printf "%b==============================================================================%b\n" "${GREEN}" "${NC}"
   printf "\n"
 
@@ -856,6 +1009,7 @@ print_success() {
   case "${PACKAGE_VARIANT}" in
   agent-harbor)
     printf "  Contents: Full suite (ah CLI, ah-fs-snapshots-daemon, agentfs-fuse)\n"
+    printf "  + AI tools: codex, codex-acp, claude-code-acp (via dependency)\n"
     ;;
   agent-harbor-cli)
     printf "  Contents: CLI tools (ah, ah-fs-snapshots-daemon)\n"
@@ -864,6 +1018,10 @@ print_success() {
     printf "  Contents: FUSE filesystem (agentfs-fuse)\n"
     ;;
   esac
+  # M24: Show AI tools when installed separately
+  if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
+    printf "  + AI tools: codex, codex-acp, claude-code-acp\n"
+  fi
   if [ "${WITH_GUI}" = "true" ]; then
     printf "  + GUI:    Desktop application (agent-harbor-gui)\n"
   fi
@@ -881,6 +1039,14 @@ print_success() {
     printf "  agentfs-fuse --help    Show FUSE filesystem options\n"
     ;;
   esac
+  # M24: Show AI tools commands when installed
+  if [ "${INSTALL_AI_TOOLS}" = "true" ]; then
+    printf "\n"
+    printf "AI coding assistants:\n"
+    printf "  codex --help           OpenAI Codex CLI\n"
+    printf "  codex-acp --help       Codex with ACP support\n"
+    printf "  claude-code-acp --help Claude Code with ACP support\n"
+  fi
   if [ "${WITH_GUI}" = "true" ]; then
     printf "  agent-harbor-gui       Launch the desktop GUI application\n"
   fi
@@ -972,6 +1138,8 @@ Package Selection (mutually exclusive):
 
 Additional Options:
   --with-gui, --gui   Also install the GUI package (agent-harbor-gui)
+  --with-ai-tools     Explicitly install AI tools package (codex, codex-acp, claude-code-acp)
+  --no-ai-tools       Skip AI tools even with --full (installs agent-harbor-cli instead)
   --nix               Install Nix bundler packages (~77MB, self-contained) instead
                       of lightweight packages (~15-20MB). Use for offline/air-gapped
                       environments or systems without fuse3 available.
@@ -980,6 +1148,14 @@ Additional Options:
   --skip-verify       Skip verification after installation
   -h, --help          Show this help message
 
+AI Tools Selection (M24):
+  By default:
+    - --full:     Includes AI tools (via agent-harbor package dependency)
+    - --cli-only: Does NOT include AI tools (add --with-ai-tools to include)
+    - --fs-only:  Does NOT include AI tools (add --with-ai-tools to include)
+
+  The --with-ai-tools and --no-ai-tools flags are mutually exclusive.
+
 Package Variants:
   Lightweight (default): Small packages (~15-20MB) that use system dynamic linker
                          and declare proper dependencies (e.g., fuse3).
@@ -987,10 +1163,11 @@ Package Variants:
                          closure. No external dependencies required.
 
 Package Contents:
-  agent-harbor-fs     FUSE filesystem (agentfs-fuse binary)
-  agent-harbor-cli    CLI tools (ah, ah-fs-snapshots-daemon)
-  agent-harbor        Full suite (includes both fs and cli)
-  agent-harbor-gui    Desktop application (Electron)
+  agent-harbor-fs       FUSE filesystem (agentfs-fuse binary)
+  agent-harbor-cli      CLI tools (ah, ah-fs-snapshots-daemon)
+  agent-harbor          Full suite (includes fs, cli, and ai-tools)
+  agent-harbor-gui      Desktop application (Electron)
+  agent-harbor-ai-tools AI coding assistants (codex, codex-acp, claude-code-acp)
 
 Environment Variables:
   PACKAGE_VARIANT     Package to install (agent-harbor, agent-harbor-cli, agent-harbor-fs)
@@ -998,6 +1175,8 @@ Environment Variables:
   NO_COLOR=true       Same as --no-color
   SKIP_VERIFY=true    Same as --skip-verify
   WITH_GUI=true       Same as --with-gui
+  WITH_AI_TOOLS=true  Same as --with-ai-tools
+  NO_AI_TOOLS=true    Same as --no-ai-tools
   USE_NIX=true        Same as --nix (install Nix bundler packages)
 
   Repository URL Overrides (for CI testing):
@@ -1019,11 +1198,17 @@ Manual Installation:
   See https://agent-harbor.com/docs/install for manual instructions.
 
 Examples:
-  # Install full suite (default)
+  # Install full suite (default, includes AI tools)
   curl -fsSL https://install.agent-harbor.com | sh
 
-  # Install CLI tools only (smaller footprint)
+  # Install CLI tools only (smaller footprint, no AI tools)
   curl -fsSL https://install.agent-harbor.com | sh -s -- --cli-only
+
+  # Install CLI tools with AI tools
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --cli-only --with-ai-tools
+
+  # Install full suite without AI tools
+  curl -fsSL https://install.agent-harbor.com | sh -s -- --no-ai-tools
 
   # Install FUSE filesystem only (minimal)
   curl -fsSL https://install.agent-harbor.com | sh -s -- --fs-only
@@ -1106,6 +1291,14 @@ parse_args() {
       USE_NIX="true"
       shift
       ;;
+    --with-ai-tools)
+      WITH_AI_TOOLS="true"
+      shift
+      ;;
+    --no-ai-tools)
+      NO_AI_TOOLS="true"
+      shift
+      ;;
     -h | --help)
       usage
       exit 0
@@ -1128,6 +1321,35 @@ main() {
   # Set up colors based on terminal support and options
   setup_colors
 
+  # Validate AI tools flags (mutual exclusivity)
+  if [ "${WITH_AI_TOOLS}" = "true" ] && [ "${NO_AI_TOOLS}" = "true" ]; then
+    log_error "Options --with-ai-tools and --no-ai-tools are mutually exclusive"
+    exit 1
+  fi
+
+  # M24: Determine effective AI tools installation based on flags and package variant
+  # Logic:
+  # - --full (default): Installs AI tools by default (unless --no-ai-tools)
+  # - --full --no-ai-tools: Use agent-harbor-cli instead of combined package, no AI tools
+  # - --cli-only: No AI tools by default
+  # - --cli-only --with-ai-tools: Install CLI + AI tools package
+  # - --fs-only: No AI tools (fs-only doesn't include CLI functionality)
+  # - --fs-only --with-ai-tools: Install FS + AI tools package
+  INSTALL_AI_TOOLS="false"
+  if [ "${WITH_AI_TOOLS}" = "true" ]; then
+    INSTALL_AI_TOOLS="true"
+  elif [ "${NO_AI_TOOLS}" = "true" ]; then
+    INSTALL_AI_TOOLS="false"
+    # If --full --no-ai-tools, switch to agent-harbor-cli to avoid the combined package
+    # which depends on ai-tools
+    if [ "${PACKAGE_VARIANT}" = "agent-harbor" ]; then
+      PACKAGE_VARIANT="agent-harbor-cli"
+    fi
+  elif [ "${PACKAGE_VARIANT}" = "agent-harbor" ]; then
+    # Default: --full includes AI tools (via the combined package dependency)
+    INSTALL_AI_TOOLS="true"
+  fi
+
   # Print banner
   print_banner
 
@@ -1143,6 +1365,17 @@ main() {
     log_info "Package type: Nix bundler (~77MB, self-contained)"
   else
     log_info "Package type: lightweight (~15-20MB)"
+  fi
+
+  # Show AI tools installation notice (M24)
+  if [ "${INSTALL_AI_TOOLS}" = "true" ]; then
+    if [ "${PACKAGE_VARIANT}" = "agent-harbor" ]; then
+      log_info "AI tools: included (via agent-harbor package dependency)"
+    else
+      log_info "AI tools: Will also install agent-harbor-ai-tools package"
+    fi
+  else
+    log_info "AI tools: not included"
   fi
 
   # Show GUI installation notice if enabled

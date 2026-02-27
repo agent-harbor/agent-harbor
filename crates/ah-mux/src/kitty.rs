@@ -2387,17 +2387,14 @@ mod tests {
 
     /// GUI tests that require a running Kitty instance with a display server.
     ///
-    /// These tests are marked `#[ignore]` so they don't run during normal CI (`just test-rust`).
-    /// Run them with: `just test-mux-kitty` (inside Xvfb) or:
-    /// ```sh
-    /// cargo nextest run -p ah-mux --run-ignored=only -E 'test(/::gui::/)'
-    /// ```
+    /// These tests run under Xvfb automatically via `just test-rust`. On Linux,
+    /// they hard-fail if DISPLAY is not set. On other platforms, they are skipped
+    /// gracefully if a display server is unavailable.
     mod gui {
         use super::*;
 
         /// Verifies is_available() reports kitty availability based on config.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_kitty_availability() {
             {
@@ -2422,10 +2419,11 @@ mod tests {
 
         /// Verifies window creation with custom title and working directory.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_open_window_with_title_and_cwd() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
 
             let opts = WindowOptions {
@@ -2460,10 +2458,11 @@ mod tests {
 
         /// Verifies that a window can be opened with focus enabled.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_open_window_focus() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
 
             let opts = WindowOptions {
@@ -2499,10 +2498,11 @@ mod tests {
 
         /// Verifies horizontal and vertical pane splitting functionality.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_split_pane() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
 
             // Get initial window count
@@ -2582,10 +2582,11 @@ mod tests {
 
         /// Verifies pane splitting with an initial command execution.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_split_pane_with_initial_command() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
 
             let window_opts = WindowOptions {
@@ -2617,10 +2618,11 @@ mod tests {
 
         /// Verifies command execution and text sending to windows.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_run_command_and_send_text() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
 
             let window_opts = WindowOptions {
@@ -2688,10 +2690,11 @@ mod tests {
 
         /// Verifies window and pane focus switching operations.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_focus_window_and_pane() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
 
             let window_opts1 = WindowOptions {
@@ -2784,10 +2787,11 @@ mod tests {
 
         /// Verifies window listing with optional title filtering.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_list_windows_filtering() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
 
             // Create test windows
@@ -2903,10 +2907,11 @@ mod tests {
 
         /// Verifies graceful error handling for operations on invalid windows.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_error_handling_invalid_window() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
             // Try to focus a non-existent window
             let invalid_window = "99999".to_string();
@@ -2926,10 +2931,11 @@ mod tests {
 
         /// Verifies graceful error handling for operations on invalid panes.
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_error_handling_invalid_pane() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
 
             // Try to focus a non-existent pane
@@ -2961,10 +2967,11 @@ mod tests {
 
         /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
         #[test]
-        #[ignore] // Requires GUI display - run with: just test-mux-kitty
         #[serial_test::file_serial]
         fn test_complex_layout_creation() {
-            let _ = start_test_kitty();
+            start_test_kitty().expect(
+                "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
+            );
             let kitty = KittyMultiplexer::with_socket_path("/tmp/kitty-ah.sock".to_string());
 
             // Get initial window count

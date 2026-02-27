@@ -67,7 +67,6 @@ fn scenarios_dir() -> PathBuf {
 /// the components following the established pattern.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
-#[ignore = "flaky in CI - port allocation/process timing issues"]
 async fn test_acp_harness_simple_text() -> Result<()> {
     init_logging();
     info!("Test: test_acp_harness_simple_text");

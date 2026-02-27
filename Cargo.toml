@@ -140,10 +140,6 @@ default-members = ["crates/ah-cli"]
 exclude = ["PoC", "tests/agentfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
-[patch.crates-io]
-detours-rs = { path = "third_party/detours-rs" }
-winfsp-sys = { path = "third_party/winfsp-sys" }
-
 [workspace.package]
 version = "0.2.0"
 # TODO: upgrade to "2024"
@@ -156,6 +152,13 @@ repository = "https://github.com/agent-harbor/agent-harbor"
 
 # Own packages, re-imported for easier cross-use throughout the workspace
 agent-browser-profiles = { path = "./crates/agent-browser-profiles" }
+
+# Git dependencies
+agent-client-protocol = { git = "https://github.com/blocksense-network/acp-rust-sdk", branch = "agent-harbor", features = [
+  "unstable",
+] }
+
+agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
 agentfs = { path = "./crates/agentfs" }
 agentfs-backstore-macos = { path = "./crates/agentfs-backstore-macos" }
 agentfs-client = { path = "./crates/agentfs-client" }
@@ -230,69 +233,70 @@ ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
 ah-workflows = { path = "./crates/ah-workflows" }
+anyhow = "1.0"
 ask-expert-integration = { path = "./tests/e2e-tests/ask-expert-integration" }
+assert_cmd = "2.0"
+async-trait = "0.1"
+base64 = "0.22"
+
+# Testing tools
+cargo-test-catalog = { path = "./crates/cargo-test-catalog" }
+cargo_metadata = "0.19"
 cgroup-enforcement = { path = "./tests/cgroup-enforcement" }
+chrono = { version = "0.4", features = ["serde"] }
+ci-skip-tracker = { path = "./crates/ci-skip-tracker" }
+clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4"
 cloud-automation-core = { path = "./crates/cloud-automation-core" }
 cloud-providers = { path = "./crates/cloud-providers" }
 config-core = { path = "./crates/config-core" }
 container-enforcement = { path = "./tests/container-enforcement" }
+
+# macOS-specific dependencies (used by agentfs-* crates)
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+crossterm = "0.28"
+ctor = "0.2"
+
+# Concurrent hash maps with fine-grained locking
+dashmap = "6.1"
 debugging-enforcement = { path = "./tests/debugging-enforcement" }
+detour-rs = { git = "https://github.com/darfink/detour-rs", branch = "master" }
+dirs = "5.0"
 e2e-auto-propagation-shim = { path = "./tests/e2e-auto-propagation-shim" }
 e2e-call-real-shim = { path = "./tests/e2e-call-real-shim" }
 e2e-shim-a = { path = "./tests/e2e-shim-a" }
 e2e-shim-b = { path = "./tests/e2e-shim-b" }
 e2e-stackable-hooks = { path = "./tests/e2e-stackable-hooks" }
 e2e-stackable-hooks-b = { path = "./tests/e2e-stackable-hooks-b" }
-fs-snapshots-test-harness = { path = "./tests/fs-snapshots-test-harness" }
-libah-expected-events-notifier = { path = "./crates/libah-expected-events-notifier" }
-llm-api-proxy = { path = "./crates/llm-api-proxy" }
-loop-driver-poc = { path = "./crates/loop-driver-poc" }
-mock-agent = { path = "./crates/mock-agent" }
-network-enforcement = { path = "./tests/network-enforcement" }
-overlay-enforcement = { path = "./tests/overlay-enforcement" }
-sandbox-cgroups = { path = "./crates/sandbox-cgroups" }
-sandbox-core = { path = "./crates/sandbox-core" }
-sandbox-devices = { path = "./crates/sandbox-devices" }
-sandbox-fs = { path = "./crates/sandbox-fs" }
-sandbox-integration = { path = "./tests/sandbox-integration" }
-sandbox-net = { path = "./crates/sandbox-net" }
-sandbox-proto = { path = "./crates/sandbox-proto" }
-sandbox-seccomp = { path = "./crates/sandbox-seccomp" }
-sbx-helper = { path = "./crates/sbx-helper" }
-stackable-hooks = { path = "./crates/stackable-hooks", features = [
-  "propagation-hooks",
-] }
-task-executor-integration = { path = "./tests/e2e-tests/task-executor-integration" }
-tools = { path = "./tests/tools/mock-tui-dashboard" }
-tui-testing = { path = "./crates/tui-testing" }
-vm-enforcement = { path = "./tests/vm-enforcement" }
-
-# Testing tools
-cargo-test-catalog = { path = "./crates/cargo-test-catalog" }
-ci-skip-tracker = { path = "./crates/ci-skip-tracker" }
-
-agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
-anyhow = "1.0"
-assert_cmd = "2.0"
-async-trait = "0.1"
-base64 = "0.22"
-cargo_metadata = "0.19"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.5", features = ["derive", "env"] }
-clap_complete = "4"
-crossterm = "0.28"
-ctor = "0.2"
-dirs = "5.0"
 ethereum_ssz = "0.8"
 ethereum_ssz_derive = "0.8"
 eventsource-client = "0.13"
+fs-snapshots-test-harness = { path = "./tests/fs-snapshots-test-harness" }
+
+# Cross-platform file locking (for cargo-test-catalog concurrency control)
+fs2 = "0.4"
+fsevent-sys = "5.1"
+fuser = { git = "https://github.com/blocksense-network/fuser", branch = "agent-harbor" }
 futures = "0.3"
+
+# File path pattern matching (for cargo-test-catalog YAML discovery)
+glob = "0.3"
 hex = "0.4"
+libah-expected-events-notifier = { path = "./crates/libah-expected-events-notifier" }
 libc = "0.2"
+
+# Custom test harness support (for cargo-test-catalog external harness)
+libtest-mimic = "0.8"
+llm-api-proxy = { path = "./crates/llm-api-proxy" }
 log = "0.4"
+loop-driver-poc = { path = "./crates/loop-driver-poc" }
+mock-agent = { path = "./crates/mock-agent" }
 mockall = "0.13"
+network-enforcement = { path = "./tests/network-enforcement" }
 nix = "0.30"
 once_cell = "1.19"
+overlay-enforcement = { path = "./tests/overlay-enforcement" }
 predicates = "3.1"
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = [
@@ -305,60 +309,54 @@ rstest = "0.23"
 # This is temporary until full migration to sqlx is complete (M1 milestone)
 rusqlite = { version = "0.31", features = ["bundled"] }
 rust-embed = "8"
+sandbox-cgroups = { path = "./crates/sandbox-cgroups" }
+sandbox-core = { path = "./crates/sandbox-core" }
+sandbox-devices = { path = "./crates/sandbox-devices" }
+sandbox-fs = { path = "./crates/sandbox-fs" }
+sandbox-integration = { path = "./tests/sandbox-integration" }
+sandbox-net = { path = "./crates/sandbox-net" }
+sandbox-proto = { path = "./crates/sandbox-proto" }
+sandbox-seccomp = { path = "./crates/sandbox-seccomp" }
+sbx-helper = { path = "./crates/sbx-helper" }
 scopeguard = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 serial_test = "3.2"
+stackable-hooks = { path = "./crates/stackable-hooks", features = [
+  "propagation-hooks",
+] }
+
+# Rust source code parsing (for cargo-test-catalog test discovery)
+syn = { version = "2", features = ["full", "parsing"] }
+task-executor-integration = { path = "./tests/e2e-tests/task-executor-integration" }
 tempfile = "3.0"
 thiserror = "1.0"
 tokio = { version = "1.47", features = ["full"] }
 toml = "0.8"
+tools = { path = "./tests/tools/mock-tui-dashboard" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ureq = { version = "2.0", features = ["json"] }
-url = { version = "2.5", features = ["serde"] }
-uuid = { version = "1.18", features = ["v4", "serde"] }
-validator = { version = "0.20", features = ["derive"] }
-which = "7.0"
-
-# Concurrent hash maps with fine-grained locking
-dashmap = "6.1"
-
-# File path pattern matching (for cargo-test-catalog YAML discovery)
-glob = "0.3"
-
-# Rust source code parsing (for cargo-test-catalog test discovery)
-syn = { version = "2", features = ["full", "parsing"] }
-
-# Custom test harness support (for cargo-test-catalog external harness)
-libtest-mimic = "0.8"
-
-# Cross-platform process timeout support (for cargo-test-catalog execution)
-wait-timeout = "0.2"
-
-# Cross-platform file locking (for cargo-test-catalog concurrency control)
-fs2 = "0.4"
-
-# macOS-specific dependencies (used by agentfs-* crates)
-core-foundation = "0.10"
-core-foundation-sys = "0.8"
-fsevent-sys = "5.1"
+tui-testing = { path = "./crates/tui-testing" }
+tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", branch = "agent-harbor", features = [
+  "search",
+] }
 unicode-normalization = "0.1"
 
 # WARN: needs to be synced between `ratatui` and `vt100`,
 #       the latter of which we maintain a fork of, to align with the former
 unicode-width = "=0.2.0"
-
-# Git dependencies
-agent-client-protocol = { git = "https://github.com/blocksense-network/acp-rust-sdk", branch = "agent-harbor", features = [
-  "unstable",
-] }
-fuser = { git = "https://github.com/blocksense-network/fuser", branch = "agent-harbor" }
-tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", branch = "agent-harbor", features = [
-  "search",
-] }
+ureq = { version = "2.0", features = ["json"] }
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.18", features = ["v4", "serde"] }
+validator = { version = "0.20", features = ["derive"] }
+vm-enforcement = { path = "./tests/vm-enforcement" }
 vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "agent-harbor" }
+
+# Cross-platform process timeout support (for cargo-test-catalog execution)
+wait-timeout = "0.2"
+which = "7.0"
+winfsp-sys = { git = "https://github.com/SnowflakePowered/winfsp-rs", branch = "master" }
 
 # NOTE: Use vendored copies of dependencies to keep versions in sync and enable offline builds
 # [patch."https://github.com/blocksense-network/tui-textarea"]
@@ -369,6 +367,10 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 # agent-client-protocol = { path = "./vendor/acp-rust-sdk" }
 # [patch."https://github.com/blocksense-network/fuser"]
 # fuser = { path = "./vendor/fuser" }
+# [patch."https://github.com/SnowflakePowered/winfsp-rs"]
+# winfsp-sys = { path = "third_party/winfsp-sys" }
+# [patch."https://github.com/darfink/detour-rs"]
+# detour-rs = { path = "third_party/detour-rs" }
 
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in

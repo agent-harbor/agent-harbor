@@ -87,7 +87,6 @@ async fn wait_for_health(base_url: &str) {
 /// list_sessions must include the tenant filter matching the task request,
 /// since the mock store indexes sessions by tenant key.
 #[tokio::test]
-#[ignore = "Requires mock server infrastructure"]
 async fn rest_client_lists_mock_sessions() {
     let (base_url, handle) = spawn_mock_server().await;
     let client = RestClient::from_url(&base_url, AuthConfig::default()).expect("client");

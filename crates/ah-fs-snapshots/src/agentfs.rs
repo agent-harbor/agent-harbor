@@ -1896,12 +1896,16 @@ mod fuse {
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
     // IOCTL command for AgentFS control operations.
-    //
-    // Keep this as a raw u32 and cast at the callsite (`as _`) so libc's
-    // per-platform ioctl request type (c_ulong on some targets, c_int on
-    // others) is selected by the compiler.
-    #[cfg(unix)]
-    const AGENTFS_IOCTL_CMD: u32 = 0xD000_4146u32;
+    // On Linux glibc, ioctl request is c_ulong (u64 on x86_64).
+    // On Linux musl, ioctl request is c_int (i32).
+    // We use libc::Ioctl on Linux to ensure cross-libc compatibility.
+    // The double cast (u32 -> i32 -> Ioctl) handles the value being > i32::MAX
+    // by reinterpreting the bit pattern, which is correct for ioctl commands.
+    // On macOS, libc::ioctl takes c_ulong directly (no Ioctl type alias).
+    #[cfg(target_os = "linux")]
+    const AGENTFS_IOCTL_CMD: libc::Ioctl = 0xD000_4146u32 as i32 as libc::Ioctl;
+    #[cfg(target_os = "macos")]
+    const AGENTFS_IOCTL_CMD: libc::c_ulong = 0xD000_4146 as libc::c_ulong;
     #[cfg(target_os = "windows")]
     // WinFSP requires a control code with custom DeviceType bit 0x8000 set and METHOD_BUFFERED.
     // Equivalent to CTL_CODE(0x8000, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS).
@@ -1925,7 +1929,10 @@ mod fuse {
         pub label: Option<String>,
     }
 
+    // Scaffolding for FUSE-based snapshot export (mirrors the working interpose path
+    // in AgentFsSession). Will be wired up when FUSE transport supports exports.
     #[derive(Clone)]
+    #[allow(dead_code)]
     pub struct SnapshotExportRecord {
         pub path: PathBuf,
         pub cleanup_token: String,
@@ -2254,6 +2261,9 @@ mod fuse {
             }
         }
 
+        // Scaffolding for FUSE-based snapshot export (mirrors AgentFsClient::snapshot_export).
+        // Will be called when FuseSession implements export support.
+        #[allow(dead_code)]
         pub fn snapshot_export(
             &self,
             snapshot: &str,
@@ -2273,6 +2283,7 @@ mod fuse {
             }
         }
 
+        #[allow(dead_code)]
         pub fn snapshot_export_release(&self, cleanup_token: &str) -> Result<()> {
             let request = Request::snapshot_export_release(cleanup_token.to_string());
             match self.send_request(request)? {
@@ -2308,6 +2319,9 @@ struct FuseSession {
     branch_id: String,
     current_snapshot: Mutex<Option<String>>,
     mode: WorkingCopyMode,
+    // Scaffolding for FUSE-based snapshot export cleanup on session teardown
+    // (mirrors AgentFsSession::readonly_exports in the interpose path).
+    #[allow(dead_code)]
     readonly_exports: Vec<ReadonlyExport>,
 }
 

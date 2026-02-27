@@ -328,7 +328,6 @@ async fn test_workspace_in_place() -> Result<()> {
 /// # Requirements
 /// - Working directory must be a git repository
 #[tokio::test]
-#[ignore = "Requires git worktree support - run with --ignored"]
 async fn test_workspace_git_worktree() -> Result<()> {
     init_tracing();
 
@@ -375,7 +374,6 @@ async fn test_workspace_git_worktree() -> Result<()> {
 
 /// Test git worktree isolation - changes in worktree don't affect source.
 #[tokio::test]
-#[ignore = "Requires git worktree support - run with --ignored"]
 async fn test_workspace_git_worktree_isolation() -> Result<()> {
     init_tracing();
 
@@ -468,7 +466,7 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 /// # Requirements
 /// - Linux with overlayfs module or fuse-overlayfs
 #[tokio::test]
-#[ignore = "Requires OverlayFS support - run with --ignored"]
+#[ignore = "Requires fuse-overlayfs which is not available in the Nix dev shell"]
 async fn test_workspace_overlay() -> Result<()> {
     init_tracing();
 
@@ -787,11 +785,13 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
 /// # Requirements
 /// - firejail binary in PATH
 #[tokio::test]
-#[ignore = "Requires firejail - run with --ignored"]
 async fn test_workspace_sandbox_firejail() -> Result<()> {
     init_tracing();
 
     if !is_firejail_available() {
+        #[cfg(target_os = "linux")]
+        panic!("firejail not found on Linux — ensure it is in the Nix dev shell");
+        #[cfg(not(target_os = "linux"))]
         skip!("firejail not installed");
     }
 
@@ -864,11 +864,13 @@ echo "Modified" > modified.txt
 /// # Requirements
 /// - bwrap binary in PATH
 #[tokio::test]
-#[ignore = "Requires bubblewrap - run with --ignored"]
 async fn test_workspace_sandbox_bubblewrap() -> Result<()> {
     init_tracing();
 
     if !is_bubblewrap_available() {
+        #[cfg(target_os = "linux")]
+        panic!("bubblewrap (bwrap) not found on Linux — ensure it is in the Nix dev shell");
+        #[cfg(not(target_os = "linux"))]
         skip!("bubblewrap (bwrap) not installed");
     }
 
@@ -938,11 +940,16 @@ async fn test_workspace_sandbox_bubblewrap() -> Result<()> {
 /// - Docker or Podman available
 /// - Container runtime functional
 #[tokio::test]
-#[ignore = "Requires container runtime - run with --ignored"]
 async fn test_workspace_devcontainer() -> Result<()> {
     init_tracing();
 
     if !is_container_runtime_available() {
+        #[cfg(target_os = "linux")]
+        panic!(
+            "No container runtime (Docker/Podman) found on Linux — \
+             ensure docker or podman is in the Nix dev shell"
+        );
+        #[cfg(not(target_os = "linux"))]
         skip!("No container runtime (Docker/Podman) available");
     }
 
