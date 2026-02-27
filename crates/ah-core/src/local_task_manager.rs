@@ -2219,6 +2219,10 @@ where
             // Add task-id parameter for branch creation
             // This ensures the agent works on an isolated branch from the start
             let task_id = params.task_id();
+            let _ = std::fs::write(
+                "/tmp/debug-task-id.txt",
+                format!("task_id='{}', is_empty={}\n", task_id, task_id.is_empty()),
+            );
             tracing::error!(
                 "DEBUG TASK_ID: value='{}', is_empty={}",
                 task_id,
@@ -2291,6 +2295,14 @@ where
                 }
             };
 
+            let _ = std::fs::write(
+                "/tmp/debug-workspace-output.txt",
+                format!(
+                    "exec_path={}, task_branch={:?}\n",
+                    workspace_output.exec_path.display(),
+                    workspace_output.task_branch
+                ),
+            );
             tracing::error!(
                 "DEBUG WORKSPACE: exec_path={}, task_branch={:?}",
                 workspace_output.exec_path.display(),
