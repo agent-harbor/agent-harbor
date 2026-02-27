@@ -321,7 +321,10 @@ impl AgentStartArgs {
         let is_already_isolated = repo_path_str.contains("/.cache/ah/git-worktrees/")
             || repo_path_str.contains("/.cache/ah/agentfs/")
             || repo_path_str.contains("/.cache/ah/zfs/")
-            || repo_path_str.contains("/.cache/ah/btrfs/");
+            || repo_path_str.contains("/.cache/ah/btrfs/")
+            || repo_path_str.contains("/ah-zfs-clones/")
+            || repo_path_str.contains("/ah-btrfs-clones/")
+            || repo_path_str.contains("/ah-git-worktrees/");
 
         if is_already_isolated {
             tracing::info!(

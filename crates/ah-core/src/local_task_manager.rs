@@ -1375,6 +1375,126 @@ where
         self.agent_executor.set_mcp_config_path(mcp_config_path);
     }
 
+    /// Create or switch to a git branch in the given workspace directory.
+    ///
+    /// This is a helper for arena mode workspace isolation to ensure each session
+    /// gets its own git branch even when branching from a snapshot.
+    ///
+    /// # Arguments
+    /// * `workspace_path` - Path to the workspace directory (must contain a git repo)
+    /// * `branch_name` - Name for the git branch (typically a session ID)
+    /// * `base_branch` - Optional base branch name to branch from
+    ///
+    /// # Returns
+    /// * `Ok(())` if the branch was created/checked out successfully
+    /// * `Err` if git operations failed
+    fn create_git_branch_in_workspace(
+        workspace_path: &Path,
+        branch_name: &str,
+        base_branch: &str,
+    ) -> anyhow::Result<()> {
+        use std::process::Command;
+
+        // Check if we're in a git repository
+        let git_check = Command::new("git")
+            .args(["rev-parse", "--git-dir"])
+            .current_dir(workspace_path)
+            .output()
+            .map_err(|e| anyhow::anyhow!("Failed to check git repository: {}", e))?;
+
+        if !git_check.status.success() {
+            anyhow::bail!(
+                "Directory {} is not a git repository",
+                workspace_path.display()
+            );
+        }
+
+        // Check for uncommitted changes (excluding untracked files)
+        let status_check = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(workspace_path)
+            .output()
+            .map_err(|e| anyhow::anyhow!("Failed to check git status: {}", e))?;
+
+        let status_output = String::from_utf8_lossy(&status_check.stdout);
+        let uncommitted_changes: Vec<&str> =
+            status_output.lines().filter(|line| !line.starts_with("??")).collect();
+
+        if !uncommitted_changes.is_empty() {
+            anyhow::bail!(
+                "Cannot switch branches: working directory has uncommitted changes.\n\
+                 Uncommitted files:\n{}",
+                uncommitted_changes.join("\n")
+            );
+        }
+
+        // Check if the branch already exists
+        let branch_exists = Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", branch_name),
+            ])
+            .current_dir(workspace_path)
+            .output()
+            .map_err(|e| anyhow::anyhow!("Failed to check if branch exists: {}", e))?;
+
+        if branch_exists.status.success() {
+            // Branch exists, check it out
+            let checkout = Command::new("git")
+                .args(["checkout", branch_name])
+                .current_dir(workspace_path)
+                .output()
+                .map_err(|e| anyhow::anyhow!("Failed to checkout existing branch: {}", e))?;
+
+            if !checkout.status.success() {
+                let stderr = String::from_utf8_lossy(&checkout.stderr);
+                anyhow::bail!("Failed to checkout branch '{}': {}", branch_name, stderr);
+            }
+
+            tracing::info!(
+                branch = %branch_name,
+                workspace = %workspace_path.display(),
+                "Checked out existing git branch in arena workspace"
+            );
+        } else {
+            // Branch doesn't exist, create and checkout from base branch
+            let mut create_args = vec!["checkout", "-b", branch_name];
+            if !base_branch.is_empty() {
+                create_args.push(base_branch);
+            }
+
+            let create = Command::new("git")
+                .args(&create_args)
+                .current_dir(workspace_path)
+                .output()
+                .map_err(|e| anyhow::anyhow!("Failed to create new branch: {}", e))?;
+
+            if !create.status.success() {
+                let stderr = String::from_utf8_lossy(&create.stderr);
+                anyhow::bail!(
+                    "Failed to create branch '{}' from '{}': {}",
+                    branch_name,
+                    if base_branch.is_empty() {
+                        "HEAD"
+                    } else {
+                        base_branch
+                    },
+                    stderr
+                );
+            }
+
+            tracing::info!(
+                branch = %branch_name,
+                base_branch = if base_branch.is_empty() { "HEAD" } else { base_branch },
+                workspace = %workspace_path.display(),
+                "Created and checked out new git branch in arena workspace"
+            );
+        }
+
+        Ok(())
+    }
+
     /// Create a new generic local task manager with the specified multiplexer.
     ///
     /// If `snapshot_provider` is `Some`, arena-mode launches will use COW workspace
@@ -2487,7 +2607,7 @@ where
                     model,
                     crate::agent_executor::AgentCommandContext {
                         session_id: &session_id,
-                        cwd: Some(&current_dir),
+                        cwd: Some(&working_dir),
                         snapshot_id: snapshot_id.clone(),
                         task_manager_socket_path: task_manager_socket_path.as_deref(),
                         session_socket_path: None,
@@ -2543,6 +2663,23 @@ where
                                 exec_path = %exec_path.display(),
                                 "Created COW branch for arena session"
                             );
+
+                            // Create git branch for this session using the session_id
+                            // This ensures each arena session has its own isolated git branch
+                            if let Err(e) = Self::create_git_branch_in_workspace(
+                                &exec_path,
+                                &session_id,
+                                params.branch(),
+                            ) {
+                                tracing::error!(
+                                    error = %e,
+                                    session_id = %session_id,
+                                    exec_path = %exec_path.display(),
+                                    "Failed to create git branch in arena session workspace"
+                                );
+                                // Continue anyway - workspace is still usable without branch isolation
+                            }
+
                             let mut workspaces = self.arena_workspaces.lock().unwrap();
                             workspaces.insert(session_id.clone(), workspace);
                             exec_path
