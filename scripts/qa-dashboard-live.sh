@@ -1517,7 +1517,7 @@ run_section_q() {
     sleep_ms 500
 
     local test_win_idx
-    test_win_idx=$(list_windows | grep "paste-test" | head -1 | cut -d: -f1)
+    test_win_idx=$(list_windows | grep "paste-test" | head -1 | cut -d: -f1 || true)
     if [[ -z "$test_win_idx" ]]; then
       record_result "DS-132" "FAIL" "Could not create paste-test window (iter $iter)"
       stop_dashboard

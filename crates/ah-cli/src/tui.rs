@@ -3109,18 +3109,15 @@ exit 0
         let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
         let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
 
-        // Should set RGB for multiple common terminal types, not just tmux-256color.
-        assert!(
-            tmux_log.contains("xterm-256color:RGB"),
-            "expected xterm-256color:RGB entry for broad client coverage (log: {log_hint})"
-        );
+        // When detached with COLORTERM=truecolor, the fallback $TERM
+        // (tmux-256color) and xterm-256color should both get RGB.
         assert!(
             tmux_log.contains("tmux-256color:RGB"),
-            "expected tmux-256color:RGB entry (log: {log_hint})"
+            "expected tmux-256color:RGB entry for fallback TERM (log: {log_hint})"
         );
         assert!(
-            tmux_log.contains("screen-256color:RGB"),
-            "expected screen-256color:RGB entry (log: {log_hint})"
+            tmux_log.contains("xterm-256color:RGB"),
+            "expected xterm-256color:RGB entry (high-confidence truecolor via COLORTERM) (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);

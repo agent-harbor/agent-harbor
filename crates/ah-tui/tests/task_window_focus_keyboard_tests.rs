@@ -159,6 +159,10 @@ case "${1:-}" in
   display-message)
     echo "0"
     ;;
+  switch-client)
+    # Accept and succeed — the implementation uses switch-client instead of select-window.
+    exit 0
+    ;;
   list-panes)
     if [[ "${2:-}" == "-t" ]]; then
       printf '%%7\tpane-title\tstart-cmd\ttask-1\ttask-1\n'
@@ -198,7 +202,7 @@ esac
         log_hint
     );
     assert!(
-        tmux_log.contains("select-window -t sess:0"),
+        tmux_log.contains("switch-client -t sess:0"),
         "expected Enter handoff to switch to task window (log: {})",
         log_hint
     );

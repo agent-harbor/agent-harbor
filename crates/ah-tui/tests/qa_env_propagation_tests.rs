@@ -105,8 +105,10 @@ fn qa_script_does_not_exit_on_missing_agent_windows() {
     // when no matches exist. Under `set -euo pipefail`, that can abort the entire
     // QA run unless the pipeline is guarded with `|| true` when used in command
     // substitutions.
+    // These markers track grep pipelines in the QA script that can return
+    // exit=1 under `set -euo pipefail`. The `list_agent_windows` helper was
+    // removed; window lookups now use `list_windows | grep ...` directly.
     let brittle_markers = [
-        "list_agent_windows | head -1 | cut -d: -f1 || true",
         "grep \"paste-test\" | head -1 | cut -d: -f1",
         "grep -F \"F1\" || true",
     ];

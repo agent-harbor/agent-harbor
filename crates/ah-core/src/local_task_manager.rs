@@ -599,6 +599,12 @@ impl PtyStatusClassifier {
 /// Returns `true` if the log line indicates the agent is waiting for user input
 /// (login prompt, authentication required, or explicit "waiting for reprompt" messages).
 fn log_indicates_waiting_for_user_input(message: &str) -> bool {
+    // Claude Code's persistent status bar contains "bypass permissions" and
+    // "shift+tab to cycle" as UI chrome, not as a genuine waiting-for-input
+    // signal. Filter it out to avoid false Paused transitions.
+    if log_is_claude_code_status_bar(message) {
+        return false;
+    }
     let normalized = message.to_ascii_lowercase();
     let hints = [
         "waiting for user input",
@@ -662,12 +668,17 @@ fn log_is_claude_code_status_bar(message: &str) -> bool {
 /// (e.g. "? for shortcuts ... context left").
 fn log_contains_codex_prompt_hint(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    let has_shortcuts = lower.contains("for shortcuts") || lower.contains("? for shortcuts");
+    let has_for_shortcuts = lower.contains("for shortcuts");
+    let has_question_mark_shortcuts = lower.contains("? for shortcuts");
     let has_context =
         lower.contains("context left") || lower.contains("% context") || lower.contains("% contex");
     let has_codex_prompt_marker = message.contains('›');
 
-    (has_shortcuts || has_codex_prompt_marker) && has_context
+    // Original behavior: "? for shortcuts" alone is sufficient (it uniquely
+    // identifies the Codex prompt footer). "for shortcuts" without "?" needs
+    // a context indicator to disambiguate. The › marker also needs context.
+    (has_for_shortcuts && (has_context || has_question_mark_shortcuts))
+        || (has_codex_prompt_marker && has_context)
 }
 
 /// Returns `true` if the line starts with a user prompt marker.
@@ -1114,7 +1125,9 @@ fn log_indicates_codex_turn_complete(previous_message: Option<&str>, message: &s
     // Wrapped answer continuations can absorb the idle prompt/footer into a
     // non-bullet line (prompt marker appears mid-line). As long as no active
     // marker is present, this still indicates turn completion.
-    if has_prompt_hint && message.contains('›') {
+    // Exclude standalone prompt lines (starting with ›) — those need preceding
+    // answer context to confirm turn completion.
+    if has_prompt_hint && message.contains('›') && !log_is_user_prompt_line(message) {
         return true;
     }
 
@@ -6773,17 +6786,19 @@ mod tests {
     }
 
     #[test]
-    fn pty_classifier_claude_permissions_prompt_marks_paused() {
-        let mut log = TestLog::new("pty_classifier_claude_permissions_prompt_marks_paused");
+    fn pty_classifier_claude_status_bar_does_not_trigger_paused() {
+        let mut log = TestLog::new("pty_classifier_claude_status_bar_does_not_trigger_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
 
+        // The persistent status bar (starting with ⏵⏵) is UI chrome — it should
+        // NOT trigger a Paused transition even though it contains "bypass permissions"
+        // and "shift+tab to cycle".
         let line = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
         let result = classifier.classify_line(line);
-        let _ = writeln!(log.file, "permissions_prompt: {result:?}");
+        let _ = writeln!(log.file, "status_bar: {result:?}");
         assert_eq!(
-            result,
-            Some(TaskState::Paused),
-            "Claude permission prompt should transition to Paused"
+            result, None,
+            "Claude Code status bar is UI chrome, should not trigger Paused"
         );
     }
 

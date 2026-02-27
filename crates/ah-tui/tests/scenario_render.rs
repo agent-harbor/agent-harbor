@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 /// Verifies basic scenario renders test content correctly.
 #[test]
 fn test_initial_render_from_minimal_scenario() -> anyhow::Result<()> {
-    // Minimal scenario JSON (could be moved to a fixture file later)
+    // Minimal scenario JSON with at least one step (required by validation)
     let json = r#"{
         "name": "minimal_initial",
         "terminal": { "width": 80, "height": 24 },
-        "steps": []
+        "steps": [{"type": "comment", "text": "Initial render test"}]
     }"#;
 
     let scenario = Scenario::from_json_str(json)?;
