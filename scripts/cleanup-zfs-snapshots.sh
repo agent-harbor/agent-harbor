@@ -5,8 +5,8 @@
 # Cleanup ZFS snapshots and clones created by agent-harbor sessions.
 #
 # These snapshots (prefixed with ah_session_ or ah_snapshot_) and their
-# clones (prefixed with ah_clone_) can accumulate and prevent disk space
-# from being freed even after files are deleted.
+# clones (prefixed with ah_clone_ or ah_branch_) can accumulate and prevent
+# disk space from being freed even after files are deleted.
 #
 # Usage:
 #   cleanup-zfs-snapshots.sh [--dry-run] [--all] [PATTERN]
@@ -53,14 +53,22 @@ done
 SNAPSHOTS=$(zfs list -t snapshot -o name,used -H | grep "$PATTERN" || true)
 
 # Get list of clones for matching snapshots.
-# Clone names use the pattern: dataset-ah_clone_<session_id>
-# We derive the clone pattern from the snapshot pattern.
-CLONE_PATTERN="${PATTERN/ah_session_/ah_clone_}"
-CLONE_PATTERN="${CLONE_PATTERN/ah_snapshot_/ah_clone_}"
-if [[ "$CLONE_PATTERN" == "ah_" ]]; then
-  CLONE_PATTERN="ah_clone_"
+# Clone names use the pattern: dataset-ah_clone_<id> or dataset-ah_branch_<id>
+# We search for both patterns since both are used in the codebase.
+if [[ "$PATTERN" == "ah_session_" || "$PATTERN" == "ah_snapshot_" ]]; then
+  # Default patterns: search for both ah_clone_ and ah_branch_
+  CLONES=$(zfs list -t filesystem -o name,used -H | grep -E "ah_clone_|ah_branch_" || true)
+elif [[ "$PATTERN" == "ah_" ]]; then
+  # --all flag: search for both ah_clone_ and ah_branch_
+  CLONES=$(zfs list -t filesystem -o name,used -H | grep -E "ah_clone_|ah_branch_" || true)
+else
+  # Custom pattern: derive clone patterns from snapshot pattern
+  CLONE_PATTERN1="${PATTERN/ah_session_/ah_clone_}"
+  CLONE_PATTERN1="${CLONE_PATTERN1/ah_snapshot_/ah_clone_}"
+  CLONE_PATTERN2="${PATTERN/ah_session_/ah_branch_}"
+  CLONE_PATTERN2="${CLONE_PATTERN2/ah_snapshot_/ah_branch_}"
+  CLONES=$(zfs list -t filesystem -o name,used -H | grep -E "$CLONE_PATTERN1|$CLONE_PATTERN2" || true)
 fi
-CLONES=$(zfs list -t filesystem -o name,used -H | grep "$CLONE_PATTERN" || true)
 
 if [[ -z "$SNAPSHOTS" && -z "$CLONES" ]]; then
   echo "No snapshots or clones matching pattern '$PATTERN' found."
