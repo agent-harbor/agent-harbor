@@ -464,35 +464,29 @@ prompt_agent_install() {
   esac
 }
 
-# Install AI coding agents via the best available method:
-# 1. Embedded store path (fast, from binary cache)
-# 2. Flake reference (requires network, builds from cache or source)
+# Install AI coding agents from the embedded store path.
+# Unlike the main CLI, there is no github flake fallback because the repo
+# may be private. Agents are only available in bundled install scripts that
+# have the store path pre-embedded.
 install_agents() {
   info "Installing AI coding agents..."
 
-  # Try embedded store path first (fast binary-cache path)
   local agents_store_path=""
   agents_store_path=$(get_agents_store_path 2>/dev/null) || true
 
-  if [[ -n "$agents_store_path" ]]; then
-    if install_from_store_path "$agents_store_path"; then
-      info "AI coding agents installed successfully! 🤖"
-      return 0
-    fi
-    warn "Store path installation failed, trying flake reference..."
+  if [[ -z "$agents_store_path" ]]; then
+    warn "Agent bundle not available in this install script"
+    info "You can install agents manually after the repo is public:"
+    info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+    return 1
   fi
 
-  # Fall back to flake reference (hits cachix if packages are cached)
-  if nix_profile_install "github:blocksense-network/agent-harbor#ah-agents" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
+  if install_from_store_path "$agents_store_path"; then
     info "AI coding agents installed successfully! 🤖"
     return 0
   fi
 
-  warn "Could not install AI coding agents automatically"
-  info "You can try manually with:"
-  info "  nix profile add github:blocksense-network/agent-harbor#ah-agents"
+  warn "Failed to install AI coding agents from binary cache"
   return 1
 }
 
@@ -903,38 +897,22 @@ nix_profile_install() {
   local extra_args=("${@:2}")
 
   # Try nix profile add first (preferred, non-deprecated)
-  if [[ "$VERBOSE" == "true" ]]; then
-    debug "Checking if 'nix profile add' is available..."
-    if nix profile add --help >/dev/null 2>&1; then
-      info "Using 'nix profile add'"
-      nix profile add "$target" "${extra_args[@]}"
-      return 0
-    fi
-  else
-    if nix profile add --help >/dev/null 2>&1; then
-      info "Using 'nix profile add'"
-      nix profile add "$target" "${extra_args[@]}"
-      return 0
-    fi
+  if nix profile add --help >/dev/null 2>&1; then
+    debug "Using 'nix profile add'"
+    nix profile add "$target" "${extra_args[@]}"
+    return $?
   fi
 
   # Fall back to nix profile install (deprecated alias)
-  if [[ "$VERBOSE" == "true" ]]; then
-    debug "Falling back to 'nix profile install'..."
-  fi
   if nix profile install --help >/dev/null 2>&1; then
-    warn "Using 'nix profile install' (deprecated alias)"
+    debug "Using 'nix profile install' (deprecated)"
     nix profile install "$target" "${extra_args[@]}"
-    return 0
+    return $?
   fi
 
   # Fall back to nix-env (legacy)
-  if [[ "$VERBOSE" == "true" ]]; then
-    debug "Falling back to 'nix-env -i'..."
-  fi
-  warn "Using 'nix-env -i' (legacy nix-env)"
+  debug "Using 'nix-env -i' (legacy)"
   nix-env -i "$target"
-  return 0
 }
 
 # Install from a store path using nix-store -r + nix profile add
