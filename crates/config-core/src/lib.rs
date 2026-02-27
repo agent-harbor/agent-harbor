@@ -344,6 +344,142 @@ mod tests {
         assert_eq!(repo_config.init.task_runner, Some("just".to_string()));
     }
 
+    // -- flatten_general_section tests -----------------------------------------
+
+    /// Keys inside `[general]` are hoisted to the root level so the config
+    /// system can see them (it expects flat root-level keys).
+    #[test]
+    fn test_flatten_general_section_hoists_keys() {
+        let mut json = serde_json::json!({
+            "general": {
+                "multiplexer": "zellij",
+                "agents": ["codex"]
+            }
+        });
+
+        loader::flatten_general_section(&mut json);
+
+        assert_eq!(json["multiplexer"], "zellij");
+        assert_eq!(json["agents"], serde_json::json!(["codex"]));
+        // `general` key itself must be removed.
+        assert!(
+            json.get("general").is_none(),
+            "general section should be removed"
+        );
+    }
+
+    /// Root-level keys take precedence when the same key also exists
+    /// under `[general]`.
+    #[test]
+    fn test_flatten_general_section_root_takes_precedence() {
+        let mut json = serde_json::json!({
+            "multiplexer": "tmux",
+            "general": {
+                "multiplexer": "zellij",
+                "editor": "vim"
+            }
+        });
+
+        loader::flatten_general_section(&mut json);
+
+        // Root-level "tmux" must win over [general] "zellij".
+        assert_eq!(json["multiplexer"], "tmux");
+        // "editor" only existed in [general] → hoisted.
+        assert_eq!(json["editor"], "vim");
+        assert!(json.get("general").is_none());
+    }
+
+    /// No-op when `[general]` is absent.
+    #[test]
+    fn test_flatten_general_section_noop_without_general() {
+        let mut json = serde_json::json!({
+            "multiplexer": "tmux",
+            "ui": "tui"
+        });
+
+        let before = json.clone();
+        loader::flatten_general_section(&mut json);
+        assert_eq!(
+            json, before,
+            "should not modify JSON when [general] is absent"
+        );
+    }
+
+    /// If `general` is not a table (e.g. a string), it is left in place so
+    /// the schema validator can report the problem.
+    #[test]
+    fn test_flatten_general_section_non_table_preserved() {
+        let mut json = serde_json::json!({
+            "general": "not-a-table"
+        });
+
+        loader::flatten_general_section(&mut json);
+
+        // Non-table value should be put back for schema validation to reject.
+        assert_eq!(json["general"], "not-a-table");
+    }
+
+    /// Integration: a TOML config written by the onboarding wizard (with
+    /// `[general]`) is loaded and its keys become root-level after flattening.
+    #[test]
+    fn test_flatten_general_section_with_real_toml() {
+        let toml = r#"
+            ui = "tui"
+
+            [general]
+            multiplexer = "zellij"
+            agents = ["codex", "claude-code"]
+        "#;
+
+        let mut json = loader::parse_toml_to_json(toml).unwrap();
+        loader::flatten_general_section(&mut json);
+
+        assert_eq!(json["ui"], "tui");
+        assert_eq!(json["multiplexer"], "zellij");
+        assert_eq!(json["agents"], serde_json::json!(["codex", "claude-code"]));
+        assert!(json.get("general").is_none());
+    }
+
+    /// Integration: a config with `[general].multiplexer` is correctly loaded
+    /// through the full `load_all` pipeline.
+    #[test]
+    fn test_load_all_with_general_section() {
+        let temp_dir = TempDir::new().unwrap();
+
+        // User config written by `ah onboard` style.
+        let user_config_path = temp_dir.path().join("user_config.toml");
+        std::fs::write(
+            &user_config_path,
+            r#"
+ui = "tui"
+
+[general]
+multiplexer = "zellij"
+"#,
+        )
+        .unwrap();
+
+        let paths = paths::Paths {
+            system: temp_dir.path().join("system_config.toml"),
+            user: user_config_path,
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let resolved = load_all(&paths, None).unwrap();
+
+        assert_eq!(resolved.json["ui"], "tui");
+        assert_eq!(
+            resolved.json["multiplexer"], "zellij",
+            "[general].multiplexer should be hoisted to root"
+        );
+        assert!(
+            resolved.json.get("general").is_none(),
+            "general section should have been flattened away"
+        );
+    }
+
     /// Verifies the complete configuration loading pipeline: merging multiple layers
     /// (user, repo) with correct precedence and tracking provenance for each value.
     #[test]

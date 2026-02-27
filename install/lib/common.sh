@@ -398,6 +398,202 @@ $cmd"
 }
 
 # ============================================================================
+# Interactive installation method selection
+# ============================================================================
+
+# Display installation method comparison and prompt user for choice.
+# Runs system checks first (OS detection, Nix availability, native package
+# manager detection) and presents results alongside the options so the user
+# can make an informed decision.
+# Sets INSTALL_MODE to "nix" or "native" based on user input.
+# Returns 0 on success, 1 if cannot prompt (non-interactive) or user cancels.
+prompt_install_method() {
+  # If we're in non-interactive mode without explicit choice, we can't prompt
+  if is_non_interactive; then
+    error "Cannot prompt for installation method in non-interactive mode."
+    error "Please specify --nix or --native explicitly."
+    error ""
+    error "Example: curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix"
+    return 1
+  fi
+
+  # ------------------------------------------------------------------
+  # Run system checks upfront
+  # ------------------------------------------------------------------
+  local distro
+  distro=$(detect_os)
+
+  local nix_installed="no"
+  ensure_nix_profile_in_path
+  if check_nix_installed 2>/dev/null; then
+    nix_installed="yes"
+  fi
+
+  local native_available="no"
+  local pkg_manager="unknown"
+  case "$distro" in
+  debian | ubuntu | fedora | rhel | centos | rocky | almalinux | amzn | alpine | arch | manjaro | opensuse | darwin)
+    native_available="yes"
+    # detect_package_manager is defined in install-native.sh; guard in case
+    # we're running inside the bundled script where it may not exist yet.
+    if type -t detect_package_manager &>/dev/null; then
+      pkg_manager=$(detect_package_manager "$distro")
+    else
+      # Inline fallback matching install-native.sh logic
+      case "$distro" in
+      debian | ubuntu) pkg_manager="apt" ;;
+      fedora) pkg_manager="dnf" ;;
+      rhel | centos | rocky | almalinux | amzn) pkg_manager="yum" ;;
+      alpine) pkg_manager="apk" ;;
+      arch | manjaro) pkg_manager="pacman" ;;
+      opensuse) pkg_manager="zypper" ;;
+      darwin) pkg_manager="brew" ;;
+      esac
+    fi
+    ;;
+  esac
+
+  # ------------------------------------------------------------------
+  # Display detected system information
+  # ------------------------------------------------------------------
+  printf "\n"
+  step "Choose Installation Method"
+  printf "\n"
+
+  printf "%bSystem check results:%b\n" "${BOLD}" "${NC}"
+  printf "  OS/distro detected: %b%s%b\n" "${BOLD}" "$distro" "${NC}"
+
+  if [[ "$nix_installed" == "yes" ]]; then
+    printf "  Nix package manager: %b✓ installed%b\n" "${GREEN}" "${NC}"
+  else
+    printf "  Nix package manager: %b✗ not installed%b (can be set up automatically)\n" "${YELLOW}" "${NC}"
+  fi
+
+  if [[ "$native_available" == "yes" ]]; then
+    printf "  Native package manager: %b✓ %s%b\n" "${GREEN}" "$pkg_manager" "${NC}"
+  else
+    printf "  Native package manager: %b✗ unsupported distro%b\n" "${RED}" "${NC}"
+  fi
+  printf "\n"
+
+  # ------------------------------------------------------------------
+  # Check if this is a per-commit (PR) build
+  # ------------------------------------------------------------------
+  local is_pr_build="no"
+  if [[ -n "${BUILD_COMMIT_SHA:-}" ]]; then
+    is_pr_build="yes"
+  fi
+
+  # ------------------------------------------------------------------
+  # Show option details
+  # ------------------------------------------------------------------
+
+  PRO="${GREEN}+${NC}"
+  CON="${RED}-${NC}"
+
+  printf "%b1) Nix Installation%b" "${BOLD}" "${NC}"
+  if [[ "$nix_installed" == "yes" ]]; then
+    printf "  %b★ Nix already installed — fast path!%b" "${GREEN}" "${NC}"
+  fi
+  printf "\n"
+  printf "   ${PRO} %b\n" \
+    "Fast binary cache install (seconds, not minutes)" \
+    "ALL AI agents included (Claude Code, Goose, Gemini, OpenCode, Codex, etc.)" \
+    "All multiplexers included (\`tmux\`, \`zellij\`, \`screen\`, \`kitty\`, \`wezterm\`)" \
+    "Node.js, npm, and all needed runtimes included" \
+    "Can install/update/delete packages atomically and securely" \
+    "Isolated in \`/nix\` — doesn't interfere with system"
+  printf "   ${CON} %b\n" \
+    "One-time Nix setup required (<1GB storage)" \
+    "Newer ecosystem, may be unfamiliar"
+  printf "\n"
+
+  printf "%b2) Native Installation%b" "${BOLD}" "${NC}"
+  if [[ "$is_pr_build" == "yes" ]]; then
+    printf "  %b⚠ native packages are not available from arbitrary commits%b" "${RED}" "${NC}"
+  elif [[ "$native_available" == "yes" ]]; then
+    printf "  %b(via %s)%b" "${GREEN}" "$pkg_manager" "${NC}"
+  else
+    printf "  %b⚠ not available for %s%b" "${RED}" "$distro" "${NC}"
+  fi
+  printf "\n"
+  printf "   ${PRO} %b\n" \
+    "Uses system package manager (${pkg_manager})" \
+    "No extra package manager needed" \
+    "Familiar workflow for sysadmins" \
+    "Integrates with system updates"
+  printf "   ${CON} %b\n" \
+    "AI agents NOT in distro repos — must install separately" \
+    "Platform-specific, \`root\`/\`sudo\` often required"
+  printf "\n"
+
+  # ------------------------------------------------------------------
+  # Determine default choice
+  # ------------------------------------------------------------------
+  local default_choice="1"
+
+  if [[ "$is_pr_build" == "yes" ]]; then
+    # Per-commit builds only have Nix packages available
+    default_choice="1"
+  elif [[ "$nix_installed" == "yes" ]]; then
+    # Nix is already there — it's the obvious fast path
+    default_choice="1"
+  elif [[ "$native_available" == "no" ]]; then
+    # Can't do native anyway
+    default_choice="1"
+  else
+    # Both available, no Nix yet — default to native (no extra tooling)
+    default_choice="2"
+  fi
+
+  local prompt_text="[1/2, default: ${default_choice}]"
+
+  printf "Enter your choice %s: " "$prompt_text"
+
+  local response
+  if ! read -r response </dev/tty 2>/dev/null; then
+    warn "Could not read from terminal, using default: $default_choice"
+    response="$default_choice"
+  fi
+
+  # Normalize and validate response
+  response=$(echo "$response" | tr -d '[:space:]')
+  if [[ -z "$response" ]]; then
+    response="$default_choice"
+  fi
+
+  case "$response" in
+  1 | nix | Nix | NIX)
+    INSTALL_MODE="nix"
+    info "Selected: Nix installation"
+    ;;
+  2 | native | Native | NATIVE)
+    if [[ "$is_pr_build" == "yes" ]]; then
+      warn "Native installation is not available for per-commit builds"
+      info "Native packages are only published for tagged releases"
+      info "Falling back to Nix installation"
+      INSTALL_MODE="nix"
+    elif [[ "$native_available" != "yes" ]]; then
+      warn "Native installation is not available for $distro"
+      info "Falling back to Nix installation"
+      INSTALL_MODE="nix"
+    else
+      INSTALL_MODE="native"
+      info "Selected: Native installation"
+    fi
+    ;;
+  *)
+    warn "Invalid choice: $response"
+    info "Please enter '1' for Nix or '2' for Native"
+    return 1
+    ;;
+  esac
+
+  printf "\n"
+  return 0
+}
+
+# ============================================================================
 # Nix installation helpers
 # ============================================================================
 

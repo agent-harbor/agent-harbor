@@ -13,6 +13,10 @@
 # Examples:
 #   ./scripts/bundle-install-script.sh
 #   STORE_PATH_x86_64_linux=/nix/store/... ./scripts/bundle-install-script.sh apps/docs/public
+#
+# Environment variables for build provenance (set by CI):
+#   GIT_COMMIT_SHA      Git commit SHA (short or full)
+#   GIT_PR_URL          URL to the pull request (if applicable)
 
 set -euo pipefail
 
@@ -67,6 +71,12 @@ cat >"$OUTPUT_DIR/install.sh" <<HEADER_EOF
 # Usage: curl -fsSL https://install.agent-harbor.com/install.sh | bash
 
 set -euo pipefail
+
+# ============================================================================
+# Build provenance (embedded at bundle time)
+# ============================================================================
+BUILD_COMMIT_SHA="${GIT_COMMIT_SHA:-}"
+BUILD_PR_URL="${GIT_PR_URL:-}"
 
 # ============================================================================
 # PART 1: Embedded lib/common.sh
@@ -125,7 +135,7 @@ cat >>"$OUTPUT_DIR/install.sh" <<'BASH'
 
 VERSION="${VERSION:-latest}"
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
-INSTALL_MODE="${INSTALL_MODE:-auto}"
+INSTALL_MODE="${INSTALL_MODE:-}"
 VERBOSE="${VERBOSE:-false}"
 
 # Export NO_CONFIRM so it's picked up by confirm_danger()
@@ -148,13 +158,21 @@ print_banner() {
   printf "/_/   \\_\\__, |\\___|_| |_|\\__| |_| |_|\\__,_|_|  |_.__/ \\___/|_|   \n"
   printf "        |___/                                                    \n"
   printf "%b" "${NC}"
-  printf "\n"
-  printf "Agent Harbor Installation Script\n"
-  printf "https://agent-harbor.com\n"
-  printf "\n"
-  printf "For installation options and troubleshooting, visit:\n"
-  printf "https://docs.agent-harbor.com/getting-started/installation\n"
-  printf "\n"
+  echo ""
+  echo "Agent Harbor Installation Script"
+  echo "https://agent-harbor.com"
+  echo ""
+
+  # Print build provenance if available
+  if [[ -n "$BUILD_COMMIT_SHA" ]] || [[ -n "$BUILD_PR_URL" ]]; then
+    [[ -n "$BUILD_PR_URL" ]] && echo "* PR: $BUILD_PR_URL"
+    [[ -n "$BUILD_COMMIT_SHA" ]] && echo "* Commit: $BUILD_COMMIT_SHA"
+    echo ""
+  fi
+
+  echo "For installation options and troubleshooting, visit:"
+  echo "https://docs.agent-harbor.com/getting-started/installation"
+  echo ""
 }
 
 usage() {
@@ -262,6 +280,20 @@ main() {
   check_existing_installation || return 0
 
   print_banner
+
+  # If no install mode specified, prompt interactively or fall back to auto
+  if [[ -z "$INSTALL_MODE" ]]; then
+    if ! is_non_interactive; then
+      # Interactive terminal: show system checks and let user choose
+      if ! prompt_install_method; then
+        die "Installation method selection failed"
+      fi
+    else
+      # Non-interactive (CI, piped): silently auto-detect
+      INSTALL_MODE="auto"
+    fi
+  fi
+
   local confirm_status="yes"
   [[ "$NO_CONFIRM" == "true" ]] && confirm_status="no"
   info "Mode: $INSTALL_MODE | Version: $VERSION | Variant: $PACKAGE_VARIANT | Confirm: $confirm_status"
