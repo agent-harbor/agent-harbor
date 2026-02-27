@@ -184,16 +184,7 @@ check_test_filesystems() {
 }
 
 check_daemon() {
-  # Check if daemonctl binary exists first
-  local daemonctl_bin="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
-
-  if [[ ! -x "$daemonctl_bin" ]]; then
-    log_check "FS snapshots daemon" "warning" "daemonctl not built"
-    echo "   Fix: Run 'cargo build --release -p ah-fs-snapshots-daemon'"
-    return
-  fi
-
-  # Delegate to the existing check script
+  # Delegate to the existing check script (which handles daemonctl binary check)
   local check_script="$SCRIPT_DIR/check-ah-fs-snapshots-daemon.sh"
   if [[ ! -x "$check_script" ]]; then
     log_check "FS snapshots daemon" "warning" "check-ah-fs-snapshots-daemon.sh not found"
@@ -221,19 +212,6 @@ check_daemon() {
   fi
 }
 
-check_sbx_helper() {
-  local sbx_helper="$REPO_ROOT/target/release/sbx-helper"
-
-  if [[ -x "$sbx_helper" ]]; then
-    log_check "sbx-helper" "ok" "Built at $sbx_helper"
-  else
-    log_check "sbx-helper" "warning" "Not built (some sandbox tests may fail)"
-    if ! $QUIET; then
-      echo "   Fix: Run 'just build-sbx-helper-release'"
-    fi
-  fi
-}
-
 # =============================================================================
 # Main execution
 # =============================================================================
@@ -251,7 +229,6 @@ main() {
 
   log_section "Optional Capabilities:"
   check_sudo
-  check_sbx_helper
   check_test_filesystems
   check_daemon
 
