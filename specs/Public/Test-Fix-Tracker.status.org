@@ -1,0 +1,3256 @@
+#+TITLE: Test Fix Tracker Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Triage the next failing test in milestone order, fix it, and update its milestone with notes and date.
+  :last_updated: 2026-02-27
+  :current_milestone: M001
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Track and resolve failing tests across the repository, starting from leaf components and moving to higher-level integrations, while preserving behavior across operating systems.
+  :related_specs: [[file:Status-Files.md][Status-Files.md]], [[file:Repository-Layout.md][Repository-Layout.md]], [[file:../../docs/Component-Architecture.md][Component-Architecture.md]]
+  :END:
+
+  This status file replaces the markdown test fix tracker and follows the status file specification.
+  The milestone order is leaf components/sub-systems first, then higher-level components and integration tests.
+  All tests currently pass on Linux and macOS; the goal is to make them pass on Windows while preserving behavior on the other operating systems.
+  The list below reflects the failing test snapshot captured on 2026-02-26.
+
+* Milestones
+** Milestone Verification Policy
+   - During milestone-by-milestone triage, run only targeted tests relevant to the active milestone.
+   - Defer full test suite execution until the end of the initiative after milestone fixes are complete.
+   - After the final full-suite run, update this status file to reflect pass/fail outcomes and any follow-up work.
+
+** M001: agentfs-concurrency-stress-tests::generators::tests::test_arb_path_validity
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `agentfs-concurrency-stress-tests::generators::tests::test_arb_path_validity`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: agentfs-concurrency-stress-tests::generators::tests::test_arb_path_validity
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:AgentFS/AgentFS-Core-Testing.md][AgentFS-Core-Testing.md]], [[file:AgentFS/AgentFS.md][AgentFS.md]]
+
+** M002: agentfs-concurrency-stress-tests::smoke::test_arb_path_generator
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `agentfs-concurrency-stress-tests::smoke::test_arb_path_generator`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: agentfs-concurrency-stress-tests::smoke::test_arb_path_generator
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:AgentFS/AgentFS-Core-Testing.md][AgentFS-Core-Testing.md]], [[file:AgentFS/AgentFS.md][AgentFS.md]]
+
+** M003: cargo-test-catalog::concurrency_tests::test_exclusive_blocks_all_others
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::concurrency_tests::test_exclusive_blocks_all_others`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::concurrency_tests::test_exclusive_blocks_all_others
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M004: cargo-test-catalog::concurrency_tests::test_lock_acquisition_timeout
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::concurrency_tests::test_lock_acquisition_timeout`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::concurrency_tests::test_lock_acquisition_timeout
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M005: cargo-test-catalog::concurrency_tests::test_max_parallel_limits_concurrency
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::concurrency_tests::test_max_parallel_limits_concurrency`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::concurrency_tests::test_max_parallel_limits_concurrency
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M006: cargo-test-catalog::concurrency_tests::test_max_parallel_one_is_serial
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::concurrency_tests::test_max_parallel_one_is_serial`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::concurrency_tests::test_max_parallel_one_is_serial
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M007: cargo-test-catalog::concurrency_tests::test_serial_group_runs_sequentially
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::concurrency_tests::test_serial_group_runs_sequentially`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::concurrency_tests::test_serial_group_runs_sequentially
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M008: cargo-test-catalog::execution::concurrency::tests::test_lock_timeout
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::execution::concurrency::tests::test_lock_timeout`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::execution::concurrency::tests::test_lock_timeout
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M009: cargo-test-catalog::execution::concurrency::tests::test_parallel_lock_basic
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::execution::concurrency::tests::test_parallel_lock_basic`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::execution::concurrency::tests::test_parallel_lock_basic
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M010: cargo-test-catalog::execution::concurrency::tests::test_parallel_lock_limits_concurrency
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::execution::concurrency::tests::test_parallel_lock_limits_concurrency`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::execution::concurrency::tests::test_parallel_lock_limits_concurrency
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M011: cargo-test-catalog::execution::concurrency::tests::test_serial_lock_blocks_concurrent_access
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::execution::concurrency::tests::test_serial_lock_blocks_concurrent_access`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::execution::concurrency::tests::test_serial_lock_blocks_concurrent_access
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M012: cargo-test-catalog::execution_tests::test_execute_with_special_chars_in_args
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::execution_tests::test_execute_with_special_chars_in_args`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::execution_tests::test_execute_with_special_chars_in_args
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M013: cargo-test-catalog::external_harness::ext::agentfs_basic_execution
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_basic_execution`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_basic_execution
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M014: cargo-test-catalog::external_harness::ext::agentfs_branch_binding
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_branch_binding`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_branch_binding
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M015: cargo-test-catalog::external_harness::ext::agentfs_child_process_fork
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_child_process_fork`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_child_process_fork
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M016: cargo-test-catalog::external_harness::ext::agentfs_child_process_pipeline
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_child_process_pipeline`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_child_process_pipeline
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M017: cargo-test-catalog::external_harness::ext::agentfs_child_process_subshell
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_child_process_subshell`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_child_process_subshell
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M018: cargo-test-catalog::external_harness::ext::agentfs_cleanup_on_exit
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_cleanup_on_exit`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_cleanup_on_exit
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M019: cargo-test-catalog::external_harness::ext::agentfs_crash_cleanup
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_crash_cleanup`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_crash_cleanup
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M020: cargo-test-catalog::external_harness::ext::agentfs_filesystem_isolation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_filesystem_isolation`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_filesystem_isolation
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M021: cargo-test-catalog::external_harness::ext::agentfs_interpose_handshake
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_interpose_handshake`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_interpose_handshake
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M022: cargo-test-catalog::external_harness::ext::agentfs_interrupt_cleanup
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_interrupt_cleanup`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_interrupt_cleanup
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M023: cargo-test-catalog::external_harness::ext::agentfs_isolation_from_outside
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_isolation_from_outside`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_isolation_from_outside
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M024: cargo-test-catalog::external_harness::ext::agentfs_isolation_git_provider
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_isolation_git_provider`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_isolation_git_provider
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M025: cargo-test-catalog::external_harness::ext::agentfs_isolation_zfs_provider
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_isolation_zfs_provider`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_isolation_zfs_provider
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M026: cargo-test-catalog::external_harness::ext::agentfs_modify_isolation_via_bind
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_modify_isolation_via_bind`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_modify_isolation_via_bind
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M027: cargo-test-catalog::external_harness::ext::agentfs_network_egress_enabled
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_network_egress_enabled`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_network_egress_enabled
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M028: cargo-test-catalog::external_harness::ext::agentfs_network_isolation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_network_isolation`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_network_isolation
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M029: cargo-test-catalog::external_harness::ext::agentfs_orphan_cleanup_on_restart
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_orphan_cleanup_on_restart`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_orphan_cleanup_on_restart
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M030: cargo-test-catalog::external_harness::ext::agentfs_overlay_persistence
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_overlay_persistence`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_overlay_persistence
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M031: cargo-test-catalog::external_harness::ext::agentfs_process_isolation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_process_isolation`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_process_isolation
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M032: cargo-test-catalog::external_harness::ext::agentfs_provider_telemetry
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_provider_telemetry`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_provider_telemetry
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M033: cargo-test-catalog::external_harness::ext::agentfs_read_through_bind
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_read_through_bind`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_read_through_bind
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M034: cargo-test-catalog::external_harness::ext::agentfs_readonly_baseline
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_readonly_baseline`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_readonly_baseline
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M035: cargo-test-catalog::external_harness::ext::agentfs_sandbox_tools_resolution
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_sandbox_tools_resolution`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_sandbox_tools_resolution
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M036: cargo-test-catalog::external_harness::ext::agentfs_secrets_protection
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_secrets_protection`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_secrets_protection
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M037: cargo-test-catalog::external_harness::ext::agentfs_single_test_flag
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_single_test_flag`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_single_test_flag
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M038: cargo-test-catalog::external_harness::ext::agentfs_transport_no_seatbelt
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_transport_no_seatbelt`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_transport_no_seatbelt
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M039: cargo-test-catalog::external_harness::ext::agentfs_writable_carveouts
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cargo-test-catalog::external_harness::ext::agentfs_writable_carveouts`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cargo-test-catalog::external_harness::ext::agentfs_writable_carveouts
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Testing-Architecture.md][Testing-Architecture.md]]
+
+** M040: llm-api-proxy::notification_socket::tests::test_notification_socket_server_bind
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `llm-api-proxy::notification_socket::tests::test_notification_socket_server_bind`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: llm-api-proxy::notification_socket::tests::test_notification_socket_server_bind
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:LLM-API-Proxy-Integration-Tests.status.org][LLM-API-Proxy-Integration-Tests.status.org]]
+
+** M041: cloud-automation-core::tests::driver_events_are_parsed_from_ndjson
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cloud-automation-core::tests::driver_events_are_parsed_from_ndjson`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cloud-automation-core::tests::driver_events_are_parsed_from_ndjson
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]]
+
+** M042: cloud-automation-core::tests::driver_mock_provider_streams_events
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cloud-automation-core::tests::driver_mock_provider_streams_events`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cloud-automation-core::tests::driver_mock_provider_streams_events
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]]
+
+** M043: cloud-automation-core::tests::playwright_streams_console_output
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cloud-automation-core::tests::playwright_streams_console_output`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cloud-automation-core::tests::playwright_streams_console_output
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]]
+
+** M044: cloud-worker::tests::worker_emits_provider_events_in_mock_mode
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `cloud-worker::tests::worker_emits_provider_events_in_mock_mode`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: cloud-worker::tests::worker_emits_provider_events_in_mock_mode
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Cloud-Automation.status.md][Cloud-Automation.status.md]]
+
+** M045: ah-repo-providers::local::tests::test_search_repositories_by_path
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-repo-providers::local::tests::test_search_repositories_by_path`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-repo-providers::local::tests::test_search_repositories_by_path
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI-Repository-Selection.md][CLI-Repository-Selection.md]]
+
+** M046: ah-logging::exec_logging_test::test_exec_logging_both_processes_log_to_same_file
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-logging::exec_logging_test::test_exec_logging_both_processes_log_to_same_file`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-logging::exec_logging_test::test_exec_logging_both_processes_log_to_same_file
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Logging-Guidelines.md][Logging-Guidelines.md]]
+
+** M047: ah-logging::exec_logging_test::test_exec_logging_with_changed_home_env
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-logging::exec_logging_test::test_exec_logging_with_changed_home_env`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-logging::exec_logging_test::test_exec_logging_with_changed_home_env
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Logging-Guidelines.md][Logging-Guidelines.md]]
+
+** M048: ah-core::server_lifecycle::tests::test_is_process_running_self
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-core::server_lifecycle::tests::test_is_process_running_self`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-core::server_lifecycle::tests::test_is_process_running_self
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Local-Mode.md][Local-Mode.md]]
+
+** M049: ah-rest-server::executor::tests::command_trace_bridge_starts_when_enabled
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::executor::tests::command_trace_bridge_starts_when_enabled`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::executor::tests::command_trace_bridge_starts_when_enabled
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M050: ah-rest-server::workspace_path_validation_tests::test_absolute_path_outside_allowed_dirs_blocked
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::workspace_path_validation_tests::test_absolute_path_outside_allowed_dirs_blocked`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::workspace_path_validation_tests::test_absolute_path_outside_allowed_dirs_blocked
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M051: ah-rest-server::workspace_path_validation_tests::test_api_valid_workspace_path_accepted
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::workspace_path_validation_tests::test_api_valid_workspace_path_accepted`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::workspace_path_validation_tests::test_api_valid_workspace_path_accepted
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M052: ah-rest-server::workspace_path_validation_tests::test_no_prefix_config_allows_all
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::workspace_path_validation_tests::test_no_prefix_config_allows_all`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::workspace_path_validation_tests::test_no_prefix_config_allows_all
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M053: ah-rest-server::workspace_path_validation_tests::test_null_byte_injection_blocked
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::workspace_path_validation_tests::test_null_byte_injection_blocked`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::workspace_path_validation_tests::test_null_byte_injection_blocked
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M054: ah-rest-server::workspace_path_validation_tests::test_root_path_handling
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::workspace_path_validation_tests::test_root_path_handling`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::workspace_path_validation_tests::test_root_path_handling
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M055: ah-rest-server::workspace_path_validation_tests::test_symlink_escape_detection
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::workspace_path_validation_tests::test_symlink_escape_detection`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::workspace_path_validation_tests::test_symlink_escape_detection
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M056: ah-rest-server::workspace_path_validation_tests::test_trailing_slash_handling
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::workspace_path_validation_tests::test_trailing_slash_handling`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::workspace_path_validation_tests::test_trailing_slash_handling
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M057: ah-rest-server::workspace_path_validation_tests::test_unicode_normalization_attacks_blocked
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::workspace_path_validation_tests::test_unicode_normalization_attacks_blocked`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::workspace_path_validation_tests::test_unicode_normalization_attacks_blocked
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M058: ah-rest-server::workspace_path_validation_tests::test_valid_workspace_path_accepted
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-rest-server::workspace_path_validation_tests::test_valid_workspace_path_accepted`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-rest-server::workspace_path_validation_tests::test_valid_workspace_path_accepted
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:REST-Service/API.md][REST-Service/API.md]]
+
+** M059: ah-cli::sandbox::tests::test_sandbox_filesystem_isolation_cli_integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::sandbox::tests::test_sandbox_filesystem_isolation_cli_integration`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::sandbox::tests::test_sandbox_filesystem_isolation_cli_integration
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M060: ah-cli::task::tests::integration_task_records_workspace_metadata
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_task_records_workspace_metadata`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_task_records_workspace_metadata
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M061: ah-cli::task::tests::integration_test_devshell_option
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_devshell_option`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_devshell_option
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M062: ah-cli::task::tests::integration_test_devshell_option_invalid
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_devshell_option_invalid`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_devshell_option_invalid
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M063: ah-cli::task::tests::integration_test_devshell_without_flake
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_devshell_without_flake`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_devshell_without_flake
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M064: ah-cli::task::tests::integration_test_dirty_repo_rejected
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_dirty_repo_rejected`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_dirty_repo_rejected
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M065: ah-cli::task::tests::integration_test_dirty_repo_staged
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_dirty_repo_staged`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_dirty_repo_staged
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M066: ah-cli::task::tests::integration_test_dirty_repo_unstaged
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_dirty_repo_unstaged`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_dirty_repo_unstaged
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M067: ah-cli::task::tests::integration_test_editor_failure
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_editor_failure`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_editor_failure
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M068: ah-cli::task::tests::integration_test_empty_file
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_empty_file`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_empty_file
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M069: ah-cli::task::tests::integration_test_follow_up_appends_task_file
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_follow_up_appends_task_file`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_follow_up_appends_task_file
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M070: ah-cli::task::tests::integration_test_invalid_branch
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_invalid_branch`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_invalid_branch
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M071: ah-cli::task::tests::integration_test_prompt_file_empty
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_prompt_file_empty`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_prompt_file_empty
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M072: ah-cli::task::tests::integration_test_prompt_file_option
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_prompt_file_option`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_prompt_file_option
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M073: ah-cli::task::tests::integration_test_prompt_option
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_prompt_option`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_prompt_option
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M074: ah-cli::task::tests::integration_test_prompt_option_empty
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_prompt_option_empty`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_prompt_option_empty
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M075: ah-cli::task::tests::integration_test_sandbox_basic
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_sandbox_basic`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_sandbox_basic
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M076: ah-cli::task::tests::integration_test_sandbox_invalid_type
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_sandbox_invalid_type`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_sandbox_invalid_type
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M077: ah-cli::task::tests::integration_test_sandbox_with_network
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_sandbox_with_network`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_sandbox_with_network
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M078: ah-cli::task::tests::integration_test_sandbox_with_seccomp
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-cli::task::tests::integration_test_sandbox_with_seccomp`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-cli::task::tests::integration_test_sandbox_with_seccomp
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:CLI.md][CLI.md]]
+
+** M079: ah-agents::acp::tests::acp_client_initialization
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::acp::tests::acp_client_initialization`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::acp::tests::acp_client_initialization
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]]
+
+** M080: ah-agents::acp::tests::acp_version_honors_launch_config_command
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::acp::tests::acp_version_honors_launch_config_command`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::acp::tests::acp_version_honors_launch_config_command
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]]
+
+** M081: ah-agents::acp::tests::acp_version_parses_noisy_output_with_args
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::acp::tests::acp_version_parses_noisy_output_with_args`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::acp::tests::acp_version_parses_noisy_output_with_args
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]]
+
+** M082: ah-agents::claude::tests::test_detect_auth_source_claude_oauth_linux
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::claude::tests::test_detect_auth_source_claude_oauth_linux`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::claude::tests::test_detect_auth_source_claude_oauth_linux
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]]
+
+** M083: ah-agents::claude_code::session_writer::tests::test_storage_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::claude_code::session_writer::tests::test_storage_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::claude_code::session_writer::tests::test_storage_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]]
+
+** M084: ah-agents::codex::tests::test_detect_auth_source_oauth_credentials
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::codex::tests::test_detect_auth_source_oauth_credentials`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::codex::tests::test_detect_auth_source_oauth_credentials
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/Codex.md][Codex.md]]
+
+** M085: ah-agents::codex_session::session_writer::tests::test_storage_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::codex_session::session_writer::tests::test_storage_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::codex_session::session_writer::tests::test_storage_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/Codex.md][Codex.md]]
+
+** M086: ah-agents::copilot::tests::test_detect_auth_method_copilot_config
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::copilot::tests::test_detect_auth_method_copilot_config`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::copilot::tests::test_detect_auth_method_copilot_config
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/GitHub-Copilot-CLI.md][GitHub-Copilot-CLI.md]]
+
+** M087: ah-agents::copilot::tests::test_detect_auth_method_gh_hosts_yml
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::copilot::tests::test_detect_auth_method_gh_hosts_yml`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::copilot::tests::test_detect_auth_method_gh_hosts_yml
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/GitHub-Copilot-CLI.md][GitHub-Copilot-CLI.md]]
+
+** M088: ah-agents::copilot::tests::test_detect_auth_source_copilot_config
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::copilot::tests::test_detect_auth_source_copilot_config`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::copilot::tests::test_detect_auth_source_copilot_config
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/GitHub-Copilot-CLI.md][GitHub-Copilot-CLI.md]]
+
+** M089: ah-agents::copilot::tests::test_detect_auth_source_gh_hosts_yml
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::copilot::tests::test_detect_auth_source_gh_hosts_yml`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::copilot::tests::test_detect_auth_source_gh_hosts_yml
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/GitHub-Copilot-CLI.md][GitHub-Copilot-CLI.md]]
+
+** M090: ah-agents::copilot::tests::test_get_user_api_key_sources
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::copilot::tests::test_get_user_api_key_sources`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::copilot::tests::test_get_user_api_key_sources
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/GitHub-Copilot-CLI.md][GitHub-Copilot-CLI.md]]
+
+** M091: ah-agents::cursor::tests::test_detect_cursor_auth_details_no_home
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::cursor::tests::test_detect_cursor_auth_details_no_home`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::cursor::tests::test_detect_cursor_auth_details_no_home
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/Cursor-CLI.md][Cursor-CLI.md]]
+
+** M092: ah-agents::goose::session_writer::tests::test_storage_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::goose::session_writer::tests::test_storage_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::goose::session_writer::tests::test_storage_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/Goose.md][Goose.md]]
+
+** M093: ah-agents::opencode_session::session_writer::tests::test_storage_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::opencode_session::session_writer::tests::test_storage_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::opencode_session::session_writer::tests::test_storage_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]]
+
+** M094: ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::sandbox_integration_tests::test_backward_compatibility_no_sandbox
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]]
+
+** M095: ah-agents::session_watchers::opencode::tests::test_11x_watcher_detects_assistant_messages
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::session_watchers::opencode::tests::test_11x_watcher_detects_assistant_messages`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::session_watchers::opencode::tests::test_11x_watcher_detects_assistant_messages
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]]
+
+** M096: ah-agents::session_watchers::opencode::tests::test_11x_watcher_detects_messages
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::session_watchers::opencode::tests::test_11x_watcher_detects_messages`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::session_watchers::opencode::tests::test_11x_watcher_detects_messages
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]]
+
+** M097: ah-agents::session_watchers::opencode::tests::test_11x_watcher_detects_tool_calls
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::session_watchers::opencode::tests::test_11x_watcher_detects_tool_calls`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::session_watchers::opencode::tests::test_11x_watcher_detects_tool_calls
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]]
+
+** M098: ah-agents::session_watchers::opencode::tests::test_11x_watcher_multiple_messages
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::session_watchers::opencode::tests::test_11x_watcher_multiple_messages`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::session_watchers::opencode::tests::test_11x_watcher_multiple_messages
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]]
+
+** M099: ah-agents::session_watchers::opencode::tests::test_11x_watcher_start_from_end
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::session_watchers::opencode::tests::test_11x_watcher_start_from_end`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::session_watchers::opencode::tests::test_11x_watcher_start_from_end
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]], [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]]
+
+** M100: ah-agents::terminal_executor::tests::test_terminal_executor_exit_code_capture
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::terminal_executor::tests::test_terminal_executor_exit_code_capture`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::terminal_executor::tests::test_terminal_executor_exit_code_capture
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]]
+
+** M101: ah-agents::terminal_executor::tests::test_terminal_executor_get_exit_status
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::terminal_executor::tests::test_terminal_executor_get_exit_status`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::terminal_executor::tests::test_terminal_executor_get_exit_status
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]]
+
+** M102: ah-agents::terminal_executor::tests::test_terminal_executor_no_sandbox_when_none
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::terminal_executor::tests::test_terminal_executor_no_sandbox_when_none`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::terminal_executor::tests::test_terminal_executor_no_sandbox_when_none
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]]
+
+** M103: ah-agents::terminal_interceptor::tests::test_intercept_result_has_handler_data
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-agents::terminal_interceptor::tests::test_intercept_result_has_handler_data`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-agents::terminal_interceptor::tests::test_intercept_result_has_handler_data
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:3rd-Party-Agents/README.md][3rd-Party-Agents/README.md]]
+
+** M104: ah-tui::agent_activity::theme::test_theme_colors_match_mockup_reference
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::agent_activity::theme::test_theme_colors_match_mockup_reference`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::agent_activity::theme::test_theme_colors_match_mockup_reference
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M105: ah-tui::autocomplete_tests::absolute_path_completion_directory_accept_appends_slash_and_keeps_menu_open
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::absolute_path_completion_directory_accept_appends_slash_and_keeps_menu_open`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::absolute_path_completion_directory_accept_appends_slash_and_keeps_menu_open
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M106: ah-tui::autocomplete_tests::absolute_path_completion_excludes_hidden_until_dot_prefix
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::absolute_path_completion_excludes_hidden_until_dot_prefix`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::absolute_path_completion_excludes_hidden_until_dot_prefix
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M107: ah-tui::autocomplete_tests::absolute_path_completion_file_accept_does_not_append_slash
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::absolute_path_completion_file_accept_does_not_append_slash`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::absolute_path_completion_file_accept_does_not_append_slash
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M108: ah-tui::autocomplete_tests::absolute_path_file_accept_does_not_reopen_suggestions_on_space_then_backspace
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::absolute_path_file_accept_does_not_reopen_suggestions_on_space_then_backspace`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::absolute_path_file_accept_does_not_reopen_suggestions_on_space_then_backspace
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M109: ah-tui::autocomplete_tests::autocomplete_navigation_does_not_wrap_for_keyboard_operations
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::autocomplete_navigation_does_not_wrap_for_keyboard_operations`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::autocomplete_navigation_does_not_wrap_for_keyboard_operations
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M110: ah-tui::autocomplete_tests::autocomplete_triggers_after_single_character_slash
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::autocomplete_triggers_after_single_character_slash`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::autocomplete_triggers_after_single_character_slash
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M111: ah-tui::autocomplete_tests::caret_movement_closes_autocomplete_menu
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::caret_movement_closes_autocomplete_menu`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::caret_movement_closes_autocomplete_menu
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M112: ah-tui::autocomplete_tests::command_palette_stays_open_for_nested_subcommands_after_accept
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::command_palette_stays_open_for_nested_subcommands_after_accept`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::command_palette_stays_open_for_nested_subcommands_after_accept
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M113: ah-tui::autocomplete_tests::command_palette_stays_open_for_subcommands_after_accept
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::command_palette_stays_open_for_subcommands_after_accept`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::command_palette_stays_open_for_subcommands_after_accept
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M114: ah-tui::autocomplete_tests::esc_dismisses_dropdown_without_changing_text
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::esc_dismisses_dropdown_without_changing_text`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::esc_dismisses_dropdown_without_changing_text
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M115: ah-tui::autocomplete_tests::mouse_selection_commits_autocomplete_entry
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::mouse_selection_commits_autocomplete_entry`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::mouse_selection_commits_autocomplete_entry
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M116: ah-tui::autocomplete_tests::single_character_autocomplete_immediate_vs_debounced
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::single_character_autocomplete_immediate_vs_debounced`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::single_character_autocomplete_immediate_vs_debounced
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M117: ah-tui::autocomplete_tests::space_closes_dropdown_and_inserts_space_without_accepting
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::space_closes_dropdown_and_inserts_space_without_accepting`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::space_closes_dropdown_and_inserts_space_without_accepting
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M118: ah-tui::autocomplete_tests::workspace_terms_autocomplete_does_not_trigger_after_backtick
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::autocomplete_tests::workspace_terms_autocomplete_does_not_trigger_after_backtick`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::autocomplete_tests::workspace_terms_autocomplete_does_not_trigger_after_backtick
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M119: ah-tui::overlay_tests::dismiss_overlay_behaviour_follows_priority_and_exit_rules
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::overlay_tests::dismiss_overlay_behaviour_follows_priority_and_exit_rules`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::overlay_tests::dismiss_overlay_behaviour_follows_priority_and_exit_rules
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M120: ah-tui::remote_smoke_tests::manual_remote_smoke_rest
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::remote_smoke_tests::manual_remote_smoke_rest`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::remote_smoke_tests::manual_remote_smoke_rest
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M121: ah-tui::scenario_tests::scenarios::command_execution::test_command_failure
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::command_execution::test_command_failure`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::command_execution::test_command_failure
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M122: ah-tui::scenario_tests::scenarios::command_execution::test_command_start_chunk_end_flow
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::command_execution::test_command_start_chunk_end_flow`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::command_execution::test_command_start_chunk_end_flow
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M123: ah-tui::scenario_tests::scenarios::command_execution::test_command_with_thoughts
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::command_execution::test_command_with_thoughts`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::command_execution::test_command_with_thoughts
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M124: ah-tui::scenario_tests::scenarios::file_operations::test_file_edit
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::file_operations::test_file_edit`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::file_operations::test_file_edit
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M125: ah-tui::scenario_tests::scenarios::file_operations::test_file_edit_with_thoughts
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::file_operations::test_file_edit_with_thoughts`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::file_operations::test_file_edit_with_thoughts
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M126: ah-tui::scenario_tests::scenarios::file_operations::test_large_file_edit
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::file_operations::test_large_file_edit`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::file_operations::test_large_file_edit
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M127: ah-tui::scenario_tests::scenarios::file_operations::test_multiple_file_edits
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::file_operations::test_multiple_file_edits`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::file_operations::test_multiple_file_edits
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M128: ah-tui::scenario_tests::scenarios::thought_card::test_interleaved_thoughts_and_commands
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::thought_card::test_interleaved_thoughts_and_commands`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::thought_card::test_interleaved_thoughts_and_commands
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M129: ah-tui::scenario_tests::scenarios::thought_card::test_long_thought
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::thought_card::test_long_thought`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::thought_card::test_long_thought
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M130: ah-tui::scenario_tests::scenarios::thought_card::test_multiple_thoughts
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::thought_card::test_multiple_thoughts`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::thought_card::test_multiple_thoughts
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M131: ah-tui::scenario_tests::scenarios::thought_card::test_single_thought
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::thought_card::test_single_thought`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::thought_card::test_single_thought
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M132: ah-tui::scenario_tests::scenarios::thought_card::test_thought_with_reasoning
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::thought_card::test_thought_with_reasoning`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::thought_card::test_thought_with_reasoning
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M133: ah-tui::scenario_tests::scenarios::user_input::test_conversation_flow
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::user_input::test_conversation_flow`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::user_input::test_conversation_flow
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M134: ah-tui::scenario_tests::scenarios::user_input::test_long_user_input
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::user_input::test_long_user_input`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::user_input::test_long_user_input
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M135: ah-tui::scenario_tests::scenarios::user_input::test_mixed_authors
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::user_input::test_mixed_authors`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::user_input::test_mixed_authors
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M136: ah-tui::scenario_tests::scenarios::user_input::test_multiline_user_input
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::user_input::test_multiline_user_input`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::user_input::test_multiline_user_input
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M137: ah-tui::scenario_tests::scenarios::user_input::test_multiple_user_inputs
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::user_input::test_multiple_user_inputs`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::user_input::test_multiple_user_inputs
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M138: ah-tui::scenario_tests::scenarios::user_input::test_user_input
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::user_input::test_user_input`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::user_input::test_user_input
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M139: ah-tui::scenario_tests::scenarios::user_input::test_user_input_custom_author
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::scenario_tests::scenarios::user_input::test_user_input_custom_author`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::scenario_tests::scenarios::user_input::test_user_input_custom_author
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M140: ah-tui::settings_dialog_tests::test_config_path_resolution_user
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `ah-tui::settings_dialog_tests::test_config_path_resolution_user`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: ah-tui::settings_dialog_tests::test_config_path_resolution_user
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M141: native-tui-mode::tests::test_platform_detection
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `native-tui-mode::tests::test_platform_detection`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: native-tui-mode::tests::test_platform_detection
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:TUI-PRD.md][TUI-PRD.md]]
+
+** M142: agent-activity-integration::screenshot::tests::test_screenshot_path
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `agent-activity-integration::screenshot::tests::test_screenshot_path`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: agent-activity-integration::screenshot::tests::test_screenshot_path
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M143: agent-activity-integration::screenshot::tests::test_screenshot_path_named
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `agent-activity-integration::screenshot::tests::test_screenshot_path_named`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: agent-activity-integration::screenshot::tests::test_screenshot_path_named
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]]
+
+** M144: mock-agent::acp_integration::run_cmd_triggers_follower_terminal
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `mock-agent::acp_integration::run_cmd_triggers_follower_terminal`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: mock-agent::acp_integration::run_cmd_triggers_follower_terminal
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Scenario-Format.md][Scenario-Format.md]], [[file:ACP.md][ACP.md]]
+
+** M145: mock-agent::acp_protocol_verification::test_acp_comprehensive_scenario_execution
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `mock-agent::acp_protocol_verification::test_acp_comprehensive_scenario_execution`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: mock-agent::acp_protocol_verification::test_acp_comprehensive_scenario_execution
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Scenario-Format.md][Scenario-Format.md]], [[file:ACP.md][ACP.md]]
+
+** M146: mock-agent::acp_protocol_verification::test_content_block_diff_representation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `mock-agent::acp_protocol_verification::test_content_block_diff_representation`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: mock-agent::acp_protocol_verification::test_content_block_diff_representation
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Scenario-Format.md][Scenario-Format.md]], [[file:ACP.md][ACP.md]]
+
+** M147: mock-agent::acp_smoke_cli::run_smoke_via_just
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `mock-agent::acp_smoke_cli::run_smoke_via_just`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: mock-agent::acp_smoke_cli::run_smoke_via_just
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Scenario-Format.md][Scenario-Format.md]], [[file:ACP.md][ACP.md]]
+
+** M148: mock-agent::session_writer::tests::test_storage_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `mock-agent::session_writer::tests::test_storage_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: mock-agent::session_writer::tests::test_storage_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:Scenario-Format.md][Scenario-Format.md]], [[file:ACP.md][ACP.md]]
+
+** M149: acp-client-runs-scenario::codex_integration::e2e_codex_session_resume
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::codex_integration::e2e_codex_session_resume`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::codex_integration::e2e_codex_session_resume
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]], [[file:3rd-Party-Agents/Codex.md][Codex.md]]
+
+** M150: acp-client-runs-scenario::codex_session_writer::e2e_codex_full_path_format
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::codex_session_writer::e2e_codex_full_path_format`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::codex_session_writer::e2e_codex_full_path_format
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]], [[file:3rd-Party-Agents/Codex.md][Codex.md]]
+
+** M151: acp-client-runs-scenario::codex_session_writer::e2e_codex_storage_path_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::codex_session_writer::e2e_codex_storage_path_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::codex_session_writer::e2e_codex_storage_path_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]], [[file:3rd-Party-Agents/Codex.md][Codex.md]]
+
+** M152: acp-client-runs-scenario::expected_events::e2e_expected_events_taskmanager_integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::expected_events::e2e_expected_events_taskmanager_integration`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::expected_events::e2e_expected_events_taskmanager_integration
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M153: acp-client-runs-scenario::expected_events::e2e_proxy_chain_expected_events_cross_style
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::expected_events::e2e_proxy_chain_expected_events_cross_style`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::expected_events::e2e_proxy_chain_expected_events_cross_style
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M154: acp-client-runs-scenario::expected_events::e2e_proxy_chain_expected_events_multi_tool
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::expected_events::e2e_proxy_chain_expected_events_multi_tool`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::expected_events::e2e_proxy_chain_expected_events_multi_tool
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M155: acp-client-runs-scenario::expected_events::e2e_proxy_chain_expected_events_simple
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::expected_events::e2e_proxy_chain_expected_events_simple`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::expected_events::e2e_proxy_chain_expected_events_simple
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M156: acp-client-runs-scenario::goose_session_writer::e2e_goose_storage_path_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::goose_session_writer::e2e_goose_storage_path_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::goose_session_writer::e2e_goose_storage_path_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]], [[file:3rd-Party-Agents/Goose.md][Goose.md]]
+
+** M157: acp-client-runs-scenario::live_acp_client::e2e_acp_client_multi_concurrent
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::live_acp_client::e2e_acp_client_multi_concurrent`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::live_acp_client::e2e_acp_client_multi_concurrent
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M158: acp-client-runs-scenario::live_acp_client::e2e_acp_client_session_persistence
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::live_acp_client::e2e_acp_client_session_persistence`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::live_acp_client::e2e_acp_client_session_persistence
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M159: acp-client-runs-scenario::live_acp_client::e2e_acp_client_single
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::live_acp_client::e2e_acp_client_single`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::live_acp_client::e2e_acp_client_single
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M160: acp-client-runs-scenario::matrix_agent_actions::test_agent_combined_actions
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_agent_actions::test_agent_combined_actions`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_agent_actions::test_agent_combined_actions
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M161: acp-client-runs-scenario::matrix_agent_actions::test_agent_file_edit_via_local_harness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_agent_actions::test_agent_file_edit_via_local_harness`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_agent_actions::test_agent_file_edit_via_local_harness
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M162: acp-client-runs-scenario::matrix_agent_actions::test_agent_tool_use_via_local_harness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_agent_actions::test_agent_tool_use_via_local_harness`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_agent_actions::test_agent_tool_use_via_local_harness
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M163: acp-client-runs-scenario::matrix_harness_parity::matrix_harness_parity_tool_call
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_harness_parity::matrix_harness_parity_tool_call`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_harness_parity::matrix_harness_parity_tool_call
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M164: acp-client-runs-scenario::matrix_harness_parity::tests::test_filesystem_state_capture_with_files
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_harness_parity::tests::test_filesystem_state_capture_with_files`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_harness_parity::tests::test_filesystem_state_capture_with_files
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M165: acp-client-runs-scenario::matrix_llm_response::test_llm_response_combined_events
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_llm_response::test_llm_response_combined_events`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_llm_response::test_llm_response_combined_events
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M166: acp-client-runs-scenario::matrix_llm_response::test_llm_response_text_via_local_harness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_llm_response::test_llm_response_text_via_local_harness`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_llm_response::test_llm_response_text_via_local_harness
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M167: acp-client-runs-scenario::matrix_llm_response::test_llm_response_thinking_via_local_harness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_llm_response::test_llm_response_thinking_via_local_harness`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_llm_response::test_llm_response_thinking_via_local_harness
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M168: acp-client-runs-scenario::matrix_permission_file::test_file_reads_via_local_harness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_permission_file::test_file_reads_via_local_harness`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_permission_file::test_file_reads_via_local_harness
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M169: acp-client-runs-scenario::matrix_permission_file::test_permission_request_via_local_harness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_permission_file::test_permission_request_via_local_harness`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_permission_file::test_permission_request_via_local_harness
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M170: acp-client-runs-scenario::matrix_session::test_session_combined_events
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_session::test_session_combined_events`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_session::test_session_combined_events
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M171: acp-client-runs-scenario::matrix_session::test_session_status_events_via_local_harness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_session::test_session_status_events_via_local_harness`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_session::test_session_status_events_via_local_harness
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M172: acp-client-runs-scenario::matrix_user_actions::test_user_cancel_via_local_harness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_user_actions::test_user_cancel_via_local_harness`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_user_actions::test_user_cancel_via_local_harness
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M173: acp-client-runs-scenario::matrix_user_actions::test_user_inputs_via_local_harness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::matrix_user_actions::test_user_inputs_via_local_harness`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::matrix_user_actions::test_user_inputs_via_local_harness
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M174: acp-client-runs-scenario::opencode_integration::e2e_opencode_session_writer_integration
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::opencode_integration::e2e_opencode_session_writer_integration`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::opencode_integration::e2e_opencode_session_writer_integration
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]], [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]]
+
+** M175: acp-client-runs-scenario::opencode_session_writer::e2e_opencode_storage_path_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::opencode_session_writer::e2e_opencode_storage_path_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::opencode_session_writer::e2e_opencode_storage_path_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]], [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md]]
+
+** M176: acp-client-runs-scenario::rest_api_sandbox_matrix::test_rest_api_configuration_matrix
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::rest_api_sandbox_matrix::test_rest_api_configuration_matrix`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::rest_api_sandbox_matrix::test_rest_api_configuration_matrix
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M177: acp-client-runs-scenario::rest_api_sandbox_matrix::test_rest_api_working_copy_mode_in_place
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::rest_api_sandbox_matrix::test_rest_api_working_copy_mode_in_place`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::rest_api_sandbox_matrix::test_rest_api_working_copy_mode_in_place
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M178: acp-client-runs-scenario::rest_sandbox_properties::test_btrfs_snapshot_isolation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::rest_sandbox_properties::test_btrfs_snapshot_isolation`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::rest_sandbox_properties::test_btrfs_snapshot_isolation
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M179: acp-client-runs-scenario::rest_sandbox_properties::test_overlay_mode_cow
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::rest_sandbox_properties::test_overlay_mode_cow`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::rest_sandbox_properties::test_overlay_mode_cow
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M180: acp-client-runs-scenario::rest_sandbox_properties::test_zfs_snapshot_isolation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::rest_sandbox_properties::test_zfs_snapshot_isolation`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::rest_sandbox_properties::test_zfs_snapshot_isolation
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M181: acp-client-runs-scenario::rest_workspace_modes::test_workspace_overlay
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::rest_workspace_modes::test_workspace_overlay`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::rest_workspace_modes::test_workspace_overlay
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M182: acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_full_matrix_fs_and_sandbox_via_rest_api
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_full_matrix_fs_and_sandbox_via_rest_api`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_full_matrix_fs_and_sandbox_via_rest_api
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M183: acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_multi_file_operations_via_rest_api
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_multi_file_operations_via_rest_api`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_multi_file_operations_via_rest_api
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M184: acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_write_isolation_via_rest_api
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_write_isolation_via_rest_api`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_write_isolation_via_rest_api
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M185: acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_zfs_btrfs_cow_overlay_isolation_via_rest_api
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_zfs_btrfs_cow_overlay_isolation_via_rest_api`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::sandboxed_matrix_fs_isolation::test_zfs_btrfs_cow_overlay_isolation_via_rest_api
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M186: acp-client-runs-scenario::session_seeding::tests::test_session_seeder_path
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::session_seeding::tests::test_session_seeder_path`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::session_seeding::tests::test_session_seeder_path
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M187: acp-client-runs-scenario::session_writer::e2e_tests::e2e_mock_agent_session_file_generation
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::session_writer::e2e_tests::e2e_mock_agent_session_file_generation`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::session_writer::e2e_tests::e2e_mock_agent_session_file_generation
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M188: acp-client-runs-scenario::session_writer::test_writer_storage_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `acp-client-runs-scenario::session_writer::test_writer_storage_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: acp-client-runs-scenario::session_writer::test_writer_storage_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:ACP.md][ACP.md]], [[file:Scenario-Format.md][Scenario-Format.md]]
+
+** M189: claude-code-fork::e2e_claude_code_resume::e2e_claude_code_resume_session_file_structure
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `claude-code-fork::e2e_claude_code_resume::e2e_claude_code_resume_session_file_structure`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: claude-code-fork::e2e_claude_code_resume::e2e_claude_code_resume_session_file_structure
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]], [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]]
+
+** M190: claude-code-fork::e2e_session_writer_structural_match::e2e_claude_session_writer_storage_path_pattern
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Investigate and fix `claude-code-fork::e2e_session_writer_structural_match::e2e_claude_session_writer_storage_path_pattern`
+    - [ ] Record concise notes and update date after verification
+
+*** Verification
+    - test_name: claude-code-fork::e2e_session_writer_structural_match::e2e_claude_session_writer_storage_path_pattern
+      description: Fix failing test from 2026-02-26 snapshot. Run only the targeted test(s) for this milestone at this stage; do not run the full test suite yet.
+      status: pending
+
+*** Implementation Details
+    Related docs: [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]], [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]]
+

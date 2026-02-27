@@ -62,6 +62,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
@@ -290,6 +291,7 @@ impl RecorderHandle {
     }
 
     /// Wait for the IPC socket to become available.
+    #[cfg(unix)]
     async fn wait_for_ipc_socket(socket_path: &Path, timeout_duration: Duration) -> Result<()> {
         let start = tokio::time::Instant::now();
 
@@ -313,6 +315,11 @@ impl RecorderHandle {
 
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[cfg(not(unix))]
+    async fn wait_for_ipc_socket(_socket_path: &Path, _timeout_duration: Duration) -> Result<()> {
+        bail!("IPC sockets are not supported on this platform");
     }
 
     /// Get the IPC socket path.
@@ -347,6 +354,7 @@ impl RecorderHandle {
     ///
     /// * `Ok(())` if the input was sent successfully
     /// * `Err` if the IPC socket connection fails
+    #[cfg(unix)]
     pub async fn inject_input(&mut self, input: &str) -> Result<()> {
         debug!("Injecting input via IPC: {:?}", input);
 
@@ -369,6 +377,11 @@ impl RecorderHandle {
         Ok(())
     }
 
+    #[cfg(not(unix))]
+    pub async fn inject_input(&mut self, _input: &str) -> Result<()> {
+        bail!("IPC sockets are not supported on this platform");
+    }
+
     /// Request a snapshot via IPC.
     ///
     /// This triggers the recorder to capture the current terminal state
@@ -381,6 +394,7 @@ impl RecorderHandle {
     /// # Returns
     ///
     /// A `SnapshotResponse` with details about the captured state.
+    #[cfg(unix)]
     pub async fn request_snapshot(&mut self, label: &str) -> Result<SnapshotResponse> {
         debug!("Requesting snapshot via IPC: label={}", label);
 
@@ -416,6 +430,11 @@ impl RecorderHandle {
                 .map(String::from),
             timestamp: chrono::Utc::now(),
         })
+    }
+
+    #[cfg(not(unix))]
+    pub async fn request_snapshot(&mut self, _label: &str) -> Result<SnapshotResponse> {
+        bail!("IPC sockets are not supported on this platform");
     }
 
     /// Send input directly via stdin (fallback if IPC not available).
