@@ -2219,13 +2219,20 @@ where
             // Add task-id parameter for branch creation
             // This ensures the agent works on an isolated branch from the start
             let task_id = params.task_id();
+            tracing::info!(
+                "DEBUG: task_id from params = '{}', is_empty = {}",
+                task_id,
+                task_id.is_empty()
+            );
             if !task_id.is_empty() {
                 cmd_args.push("--task-id".to_string());
                 cmd_args.push(task_id.to_string());
-                tracing::debug!(
+                tracing::info!(
                     task_id = %task_id,
                     "Passing task ID for branch creation in prepared workspace"
                 );
+            } else {
+                tracing::warn!("Task ID is empty, skipping branch creation");
             }
 
             // Add base-branch parameter if a branch is specified in the starting point
@@ -2241,7 +2248,7 @@ where
                 );
             }
 
-            tracing::debug!("Executing workspace prepare command: {:?}", cmd_args);
+            tracing::info!("DEBUG: Executing workspace prepare command: {:?}", cmd_args);
 
             // Execute the workspace prepare command and capture output
             let output =
