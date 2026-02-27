@@ -923,18 +923,47 @@ impl TaskExecutor {
             format!("{:?}", internal_session.session.agent.agent.software)
         };
 
-        // Determine the working copy mode from session configuration.
-        // The workspace.snapshot_provider field stores the requested mode (e.g., "in_place",
-        // "git_worktree", "overlay", "snapshot"). Default to Auto if not specified.
-        let working_copy_mode =
-            parse_working_copy_mode(&internal_session.session.workspace.snapshot_provider);
+        // Determine the working copy mode for the agent process.
+        //
+        // If the executor already provisioned the workspace (provisioned_workspace is Some),
+        // the agent should use in-place mode to avoid double provisioning. The executor has
+        // already created the worktree/overlay/snapshot, and the agent should just run in
+        // the provisioned directory.
+        //
+        // If no provisioning was needed (in_place mode), use the original mode from config.
+        let working_copy_mode = if provisioned_workspace.is_some() {
+            debug!(
+                session_id = %session_id,
+                requested_mode = %internal_session.session.workspace.snapshot_provider,
+                "Workspace already provisioned by executor, using in-place mode for agent"
+            );
+            WorkingCopyMode::InPlace
+        } else {
+            let mode =
+                parse_working_copy_mode(&internal_session.session.workspace.snapshot_provider);
+            debug!(
+                session_id = %session_id,
+                requested_mode = %internal_session.session.workspace.snapshot_provider,
+                resolved_mode = ?mode,
+                "Using working copy mode from session configuration"
+            );
+            mode
+        };
 
-        debug!(
-            session_id = %session_id,
-            requested_mode = %internal_session.session.workspace.snapshot_provider,
-            resolved_mode = ?working_copy_mode,
-            "Using working copy mode from session configuration"
-        );
+        // When overlay mode is delegated to the agent (not provisioned by executor),
+        // explicitly select the AgentFS snapshot provider. Without this, auto-detection
+        // would pick ZFS (score 90) over AgentFS (score 80), even though the source
+        // resides inside the AgentFS FUSE mount.
+        if matches!(working_copy_mode, WorkingCopyMode::CowOverlay)
+            && provisioned_workspace.is_none()
+        {
+            extra_cli_args.push("--fs-snapshots".to_string());
+            extra_cli_args.push("agentfs".to_string());
+            debug!(
+                session_id = %session_id,
+                "Added --fs-snapshots agentfs for overlay mode delegated to agent"
+            );
+        }
 
         // Start the agent process with sandbox and ACP configuration.
         // REST API execution is always headless since there's no terminal attached.
@@ -1242,20 +1271,41 @@ impl TaskExecutor {
     /// This implements workspace provisioning for different working copy modes:
     /// - `in_place`: Use source directory directly (no provisioning needed)
     /// - `git_worktree`: Create git worktree via `ah agent workspace prepare`
-    /// - `overlay`: Create COW overlay via `ah agent workspace prepare`
+    /// - `overlay`: Delegated to the agent process (see below)
     /// - `snapshot`: Create filesystem snapshot via `ah agent workspace prepare`
+    ///
+    /// **Overlay mode** is intentionally NOT provisioned by the executor because AgentFS
+    /// cow-overlay isolation operates at the FUSE/mount-namespace level, not via a
+    /// separate directory path. The `exec_path` returned by `ah agent workspace prepare`
+    /// for AgentFS is the *same* as the source path — actual isolation requires the
+    /// agent's sandbox to bind the process to the FUSE branch. Provisioning here would
+    /// create the branch but the agent would then run in-place without binding, causing
+    /// writes to leak to the source.
     ///
     /// Returns the provisioned workspace path which should be stored in session.workspace.mount_path.
     async fn provision_workspace(&self, session: &Session) -> Result<Option<PathBuf>> {
         let working_copy_mode = &session.workspace.snapshot_provider;
         let source_path = &session.workspace.mount_path;
 
-        // For in_place mode, no provisioning needed - use source directory directly
+        // For in_place mode, no provisioning needed - use source directory directly.
+        // For overlay mode, provisioning is delegated to the agent process because
+        // AgentFS cow-overlay requires process-level FUSE branch binding that only the
+        // agent's sandbox can perform (see doc comment above).
         if working_copy_mode.is_empty()
             || working_copy_mode == "in_place"
             || working_copy_mode == "in-place"
+            || working_copy_mode == "overlay"
+            || working_copy_mode == "cow-overlay"
+            || working_copy_mode == "cow_overlay"
         {
-            info!("Using in_place mode, no workspace provisioning needed");
+            info!(
+                "Using {} mode, no executor-level workspace provisioning needed",
+                if working_copy_mode.is_empty() {
+                    "in_place"
+                } else {
+                    working_copy_mode
+                }
+            );
             return Ok(None);
         }
 
@@ -1292,6 +1342,22 @@ impl TaskExecutor {
             other => other,       // Pass through any other values
         };
 
+        // Select the appropriate filesystem snapshot provider for the working copy mode.
+        // Without an explicit provider, auto-detection picks the highest-scoring provider
+        // (e.g., ZFS=90) which may not support the requested mode (ZFS rejects worktree mode)
+        // or the source filesystem (ZFS can't operate on tmpfs).
+        //
+        // Mode-to-provider mapping:
+        //   git_worktree → git (Git provider handles worktrees on any filesystem)
+        //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
+        //
+        // Note: overlay mode is handled by the agent process (not the executor), see
+        // the early return above and the doc comment on this function.
+        let fs_snapshots = match working_copy_mode.as_str() {
+            "git_worktree" => Some("git"),
+            _ => None, // Use auto-detection for snapshot and other modes
+        };
+
         // Find the ah binary
         let ah_path = ah_core::agent_executor::ah_full_path().map_err(|e| {
             anyhow::anyhow!(
@@ -1310,6 +1376,10 @@ impl TaskExecutor {
             .arg(cli_mode)
             .arg("--cwd")
             .arg(&source);
+
+        if let Some(provider) = fs_snapshots {
+            cmd.arg("--fs-snapshots").arg(provider);
+        }
 
         debug!("Executing workspace prepare: {:?}", cmd);
 

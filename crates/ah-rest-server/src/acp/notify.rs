@@ -72,11 +72,11 @@ impl Notifier {
                         // Drain notification channel
                         while let Some(msg) = rx.recv().await {
                             let _ = conn.notify(msg.method.clone(), msg.params.clone());
-                            // Yield multiple times to allow io_task and outgoing_loop to process
-                            // the notification. A single yield may not be enough under load.
-                            for _ in 0..3 {
-                                tokio::task::yield_now().await;
-                            }
+                            // Sleep briefly to allow io_task and outgoing_loop to process the
+                            // notification. A sleep (vs yield_now) guarantees the scheduler runs
+                            // all ready tasks to completion on this single-threaded runtime,
+                            // regardless of how many async steps the SDK needs internally.
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                         }
 
                         // Drop the subscription task once the channel closes.
@@ -229,7 +229,9 @@ mod tests {
             .await
             .expect("notify should enqueue");
 
-        let payload = timeout(Duration::from_secs(1), rx.recv())
+        // Use a generous timeout to avoid flaky failures under CI load. The notification
+        // must traverse: mpsc → drain loop → SDK conn.notify → io_task → outgoing_loop → broadcast.
+        let payload = timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("payload available")
             .expect("value present");

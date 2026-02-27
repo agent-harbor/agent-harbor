@@ -727,13 +727,16 @@ async fn run_matrix_cell(
     // ZFS snapshots can only be created for datasets within the ZFS pool, and
     // Btrfs snapshots require the source to be on a Btrfs filesystem.
     //
-    // For other modes (in_place, git_worktree, overlay), we use the system's
-    // default temp directory which is faster and doesn't require special setup.
-    let use_test_filesystem = working_copy_mode == "snapshot";
-    let temp_base = if use_test_filesystem {
-        caps.test_root.clone()
-    } else {
-        None
+    // For overlay mode (AgentFS), the source MUST reside inside the AgentFS FUSE
+    // mount because the provider discovers its control endpoint by walking up the
+    // directory tree looking for `.agentfs/control`.
+    //
+    // For other modes (in_place, git_worktree), we use the system's default temp
+    // directory which is faster and doesn't require special setup.
+    let temp_base = match working_copy_mode {
+        "snapshot" => caps.test_root.clone(),
+        "overlay" => caps.agentfs_mount.clone(),
+        _ => None,
     };
 
     let source_dir = match create_temp_dir_in(temp_base.as_deref(), "source") {

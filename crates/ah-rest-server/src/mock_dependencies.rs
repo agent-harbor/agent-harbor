@@ -72,20 +72,47 @@ async fn provision_workspace(
     source_path: &std::path::Path,
     working_copy_mode: &str,
 ) -> Result<Option<ProvisionedWorkspace>> {
-    // In-place mode doesn't need provisioning
-    if working_copy_mode == "in_place" || working_copy_mode == "in-place" {
-        tracing::debug!("Using in_place mode, no workspace provisioning needed");
+    // In-place mode doesn't need provisioning.
+    // Overlay mode is delegated to the agent process because AgentFS cow-overlay
+    // requires process-level FUSE branch binding that only the agent's sandbox can
+    // perform. The exec_path returned by AgentFS is the same as the source path —
+    // provisioning here would create a branch but the agent would run in-place
+    // without binding, causing writes to leak.
+    if working_copy_mode == "in_place"
+        || working_copy_mode == "in-place"
+        || working_copy_mode == "overlay"
+        || working_copy_mode == "cow-overlay"
+        || working_copy_mode == "cow_overlay"
+    {
+        tracing::debug!(
+            "Using {} mode, no executor-level workspace provisioning needed",
+            working_copy_mode
+        );
         return Ok(None);
     }
 
     // Map working copy mode names from test format to CLI format
-    // Test uses: "git_worktree", "overlay", "in_place"
-    // CLI expects: "worktree", "cow-overlay", "in-place"
+    // Test uses: "git_worktree", "in_place"
+    // CLI expects: "worktree", "in-place"
     let cli_mode = match working_copy_mode {
         "git_worktree" => "worktree",
-        "overlay" => "cow-overlay",
         "snapshot" => "auto", // Let CLI auto-detect for snapshot mode
         other => other,       // Pass through any other values
+    };
+
+    // Select the appropriate filesystem snapshot provider for the working copy mode.
+    // Without an explicit provider, auto-detection picks the highest-scoring provider
+    // (e.g., ZFS=90) which may not support the requested mode (ZFS rejects worktree mode)
+    // or the source filesystem (ZFS can't operate on tmpfs).
+    //
+    // Mode-to-provider mapping:
+    //   git_worktree → git (Git provider handles worktrees on any filesystem)
+    //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
+    //
+    // Note: overlay mode is handled by the agent process, see early return above.
+    let fs_snapshots = match working_copy_mode {
+        "git_worktree" => Some("git"),
+        _ => None, // Use auto-detection for snapshot and other modes
     };
 
     // Find the ah binary using the same logic as agent_executor
@@ -106,6 +133,10 @@ async fn provision_workspace(
         .arg(cli_mode)
         .arg("--cwd")
         .arg(source_path);
+
+    if let Some(provider) = fs_snapshots {
+        cmd.arg("--fs-snapshots").arg(provider);
+    }
 
     tracing::debug!("Executing workspace prepare: {:?}", cmd);
 

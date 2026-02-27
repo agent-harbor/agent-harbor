@@ -68,6 +68,16 @@ pub struct TestFilesystemCapabilities {
     /// This indicates that AgentFS has been started for the test session.
     pub agentfs_ready: bool,
 
+    /// Path to the AgentFS FUSE mount point, if available and accessible.
+    ///
+    /// This is used as the temp directory base for overlay mode tests, because
+    /// the AgentFS provider requires the source path to reside inside the FUSE mount
+    /// (it probes upward for `.agentfs/control` to discover the mount root).
+    ///
+    /// Detected via `ah_domain_types::get_default_mount_point()` and validated
+    /// by checking for the `.agentfs/control` file.
+    pub agentfs_mount: Option<PathBuf>,
+
     /// Whether the sandbox provider is available.
     ///
     /// True when the sandbox runtime requirements are met:
@@ -190,6 +200,29 @@ impl TestFilesystemCapabilities {
             status_messages.push("AgentFS: daemon not running".to_string());
         }
 
+        // Detect AgentFS FUSE mount point (needed for overlay mode temp dir creation).
+        // The AgentFS provider requires source paths to be inside the FUSE mount, so
+        // overlay mode can only work when the mount is accessible and has a control file.
+        let agentfs_mount = if agentfs_ready {
+            let mount_point = ah_domain_types::get_default_mount_point();
+            let control = mount_point.join(".agentfs").join("control");
+            if control.exists() {
+                status_messages.push(format!(
+                    "AgentFS mount: {} (available)",
+                    mount_point.display()
+                ));
+                Some(mount_point)
+            } else {
+                status_messages.push(format!(
+                    "AgentFS mount: {} (control file missing)",
+                    mount_point.display()
+                ));
+                None
+            }
+        } else {
+            None
+        };
+
         // Detect sandbox availability by checking for user namespace support
         let sandbox_ready = Self::check_user_namespace_support();
         if sandbox_ready {
@@ -244,6 +277,7 @@ impl TestFilesystemCapabilities {
             btrfs_ready,
             git_ready,
             agentfs_ready,
+            agentfs_mount,
             sandbox_ready,
             test_root,
             opencode_available,
@@ -413,7 +447,10 @@ impl TestFilesystemCapabilities {
     pub fn available_working_copy_modes(&self) -> Vec<&'static str> {
         let mut modes = vec!["in_place", "git_worktree"];
 
-        if self.agentfs_ready {
+        // Overlay mode requires the AgentFS FUSE mount to be accessible (not just the
+        // daemon socket), because the provider probes upward for .agentfs/control and
+        // test sources must be created inside the mount.
+        if self.agentfs_mount.is_some() {
             modes.push("overlay");
         }
 
@@ -438,8 +475,10 @@ impl TestFilesystemCapabilities {
             "in_place" | "in-place" => true,
             "worktree" | "git_worktree" => self.git_ready,
             "cow_overlay" | "cow-overlay" | "overlay" => {
-                // COW overlay is available if any COW-capable provider is ready
-                self.agentfs_ready || self.zfs_ready || self.btrfs_ready
+                // COW overlay is available if the AgentFS FUSE mount is accessible
+                // (daemon running AND mount point has control file), or if a native
+                // CoW filesystem (ZFS/Btrfs) is ready.
+                self.agentfs_mount.is_some() || self.zfs_ready || self.btrfs_ready
             }
             "auto" => true, // Auto mode always available
             _ => false,
