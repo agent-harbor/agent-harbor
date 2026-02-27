@@ -2219,8 +2219,8 @@ where
             // Add task-id parameter for branch creation
             // This ensures the agent works on an isolated branch from the start
             let task_id = params.task_id();
-            tracing::info!(
-                "DEBUG: task_id from params = '{}', is_empty = {}",
+            tracing::error!(
+                "DEBUG TASK_ID: value='{}', is_empty={}",
                 task_id,
                 task_id.is_empty()
             );
@@ -2291,6 +2291,11 @@ where
                 }
             };
 
+            tracing::error!(
+                "DEBUG WORKSPACE: exec_path={}, task_branch={:?}",
+                workspace_output.exec_path.display(),
+                workspace_output.task_branch
+            );
             tracing::info!(
                 "Prepared isolated workspace at: {} (mode: {}, provider: {}{})",
                 workspace_output.exec_path.display(),
