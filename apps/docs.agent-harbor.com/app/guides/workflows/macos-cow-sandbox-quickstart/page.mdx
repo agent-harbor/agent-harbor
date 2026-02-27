@@ -1,0 +1,123 @@
+# macOS CoW Sandbox Quickstart
+
+Configure a safe, copy-on-write (CoW) sandbox for everyday macOS development using the TUI’s Advanced Launch Options.
+
+This guide assumes:
+
+- You are on **macOS**
+- Your code lives in a **local git repo**
+- You want **strong filesystem isolation** with per-task overlays
+- You prefer a **conservative security posture** (no network access by default)
+
+## macOS CoW sandbox model
+
+On macOS, Agent Harbor presents your repository through a **virtualized filesystem** with copy-on-write semantics:
+
+- Your real working tree stays untouched while the agent is running.
+- All writes go to an overlay that can be discarded when the task ends.
+- Optional filesystem snapshots integrate with time‑travel tooling so you can rewind to earlier states.
+
+## Step 1 – Open the Advanced Launch Options modal
+
+1. Run the TUI:
+
+   ```bash
+   ah tui
+   ```
+
+2. Create or focus a **draft task card**.
+3. Open **Advanced Launch Options** using either:
+   - The **footer shortcut** labeled “Advanced Options”, or
+   - The **gear icon** in the header (matching the advanced options screenshot from the TUI)
+
+You should see the **Advanced Launch Options** dialog with sections like **Sandbox & Environment**, **Agent Configuration**, and **Task Management**.
+
+## Step 2 – Sandbox & Environment for macOS CoW
+
+In the **Sandbox & Environment** section, configure:
+
+- **Sandbox Profile**: `local`
+  - Runs the agent in a **local macOS sandbox** using native process and filesystem isolation.
+- **Working Copy Mode**: `cow-overlay`
+  - Enables per-task **copy-on-write overlays** so the agent never edits your working copy directly.
+- **FS Snapshots**: `auto` (recommended for macOS)
+  - Uses the best available snapshot backend (e.g. AgentFS over APFS) when present.
+  - If you want to keep things simple at first, you can set this to `disable`; CoW still works, you just lose time‑travel snapshots.
+- **Devcontainer Path/Tag**: _leave empty_ for a host-based workflow
+  - If you later move to devcontainers, set this to your `devcontainer.json` path or image tag.
+- **Allow Egress**: `no`
+  - Keeps the agent **offline** by default for maximum safety.
+- **Allow Containers**: `no`
+  - macOS container tooling (Docker Desktop, Colima, etc.) stays inaccessible from inside the sandbox.
+- **Allow VMs**: `no`
+  - Blocks nested virtualization (e.g. qemu/UTM) from within the sandbox.
+- **Allow Web Search**: `no` unless you explicitly need web research
+
+This gives you a **local macOS CoW sandbox** that mirrors the defaults shown in the Advanced Launch Options screenshot, with working‑copy isolation front and center.
+
+## Step 3 – Agent Configuration (recommended defaults)
+
+In **Agent Configuration**, a typical macOS setup looks like:
+
+- **Interactive Mode**: `yes`
+  - Shows live progress and lets you interrupt long‑running commands.
+- **Output Format**: `text`
+  - Plain, readable logs that work well in the terminal.
+- **Record Session**: `yes`
+  - Records the session so you can inspect it later or use time‑travel tooling.
+- **Timeout**: set a sensible limit (e.g. `45m` or `60m`) for long test runs.
+- **LLM Provider**: your usual provider preset, or leave the default if already configured.
+
+These options don’t change CoW behavior, but they make the environment **predictable and debuggable**.
+
+## Step 4 – Task Management (PR-centric macOS flow)
+
+In **Task Management**, choose how you want macOS tasks to land in git:
+
+- **Delivery Method**: `pr`
+  - The agent delivers changes via a **pull request**, which you can review from your usual macOS tools (Xcode, VS Code, etc.).
+- **Target Branch**: e.g. `main` or `develop`
+  - The branch that PRs target.
+- **Create Task Files**: `yes`
+  - Stores per-task metadata files so follow‑up runs understand what happened previously.
+- **Create Metadata Commits**: `yes`
+  - Keeps metadata and code changes separated for easier review.
+
+For local macOS development, this gives you a simple loop: **open TUI → configure once → launch multiple CoW‑backed tasks → review PRs**.
+
+## Step 5 – Launch a CoW-backed macOS task
+
+After applying the settings:
+
+1. Close the Advanced Launch Options modal (Enter / Apply).
+2. In the draft card prompt, describe your task, for example:
+
+   ```text
+   Modernize the macOS build pipeline and clean up Xcode project settings.
+   Keep all changes backwards compatible with existing CI.
+   ```
+
+3. Launch the task using your preferred launch shortcut (new tab or split).
+
+The agent now runs in a **macOS CoW sandbox**:
+
+- Your real working tree remains untouched until you explicitly merge.
+- All writes are isolated in an overlay.
+- Results are surfaced as a **PR** against your chosen target branch.
+
+## Equivalent CLI configuration
+
+To reproduce the same macOS CoW sandbox profile from the CLI:
+
+```bash
+ah task create \
+  --agent claude \
+  --sandbox \
+  --sandbox-type local \
+  --working-copy cow-overlay \
+  --fs-snapshots auto \
+  --delivery pr \
+  --prompt "Modernize the macOS build pipeline and clean up Xcode project settings."
+```
+
+This keeps the behavior consistent whether you launch from the TUI or directly from the terminal.

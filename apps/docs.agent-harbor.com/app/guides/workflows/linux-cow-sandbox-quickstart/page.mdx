@@ -1,0 +1,126 @@
+# Linux CoW Sandbox Quickstart
+
+Configure a safe, copy-on-write (CoW) sandbox for everyday Linux development using the TUI’s Advanced Launch Options.
+
+This guide assumes:
+
+- You are on **Linux**
+- Your code lives in a **local git repo**
+- You want **strong filesystem isolation** (no in-place edits)
+- You are happy with **no network access** by default
+
+## What “CoW sandbox” means
+
+With `working-copy = "cow-overlay"`:
+
+- **Reads** come from your real working tree
+- **Writes** go to a throwaway copy-on-write overlay
+- Your git working copy stays clean unless you explicitly merge or cherry-pick changes
+
+Snapshots (if enabled) add time-travel on top of this, but CoW isolation works even if snapshots are disabled.
+
+## Step 1 – Open the Advanced Launch Options modal
+
+1. Run the TUI:
+
+   ```bash
+   ah tui
+   ```
+
+2. Create or focus a **draft task card**.
+3. Open **Advanced Launch Options**:
+   - Either use the **footer shortcut** labeled “Advanced Options”
+   - Or use the **gear icon** in the header (matches the screenshot you see in the TUI)
+
+You should now see the **two-column Advanced Launch Options dialog** with groups like **Sandbox & Environment**, **Agent Configuration**, and **Task Management**.
+
+## Step 2 – Sandbox & Environment for Linux CoW
+
+In the **Sandbox & Environment** group, configure:
+
+- **Sandbox Profile**: `local`
+  - Runs the agent in a **local process sandbox** using your host Linux kernel.
+- **Working Copy Mode**: `cow-overlay`
+  - Enables **copy-on-write overlays** so agent writes never touch your real working tree directly.
+- **FS Snapshots**: `auto` (recommended) or `disable`
+  - `auto`: Let Agent Harbor pick the best snapshot backend when available (AgentFS / ZFS / Btrfs / git).
+  - `disable`: Turn off snapshots if you only care about CoW isolation and not time-travel.
+- **Devcontainer Path/Tag**: _leave empty_
+  - You are running directly on the host for this quickstart. If you later adopt devcontainers, you can update this.
+- **Allow Egress**: `no`
+  - Keeps the agent **offline** (best default for new setups).
+- **Allow Containers**: `no`
+  - Blocks nested Docker/Podman usage from inside the sandbox.
+- **Allow VMs**: `no`
+  - Blocks nested virtualization from inside the sandbox.
+- **Allow Web Search**: `no` (or `yes` only when you explicitly need web research)
+
+This configuration matches a **locked-down, local CoW sandbox** suitable for most day‑to‑day work.
+
+## Step 3 – Agent Configuration (sane defaults)
+
+In **Agent Configuration**, you can usually keep defaults:
+
+- **Interactive Mode**: `yes`
+  - Lets you see live output and intervene when needed.
+- **Output Format**: `text`
+  - Human-friendly logs in your terminal.
+- **Record Session**: `yes`
+  - Keeps a session recording for later inspection and time-travel tooling.
+- **Timeout**: set a reasonable upper bound for your tasks (e.g. `30m` or `60m`).
+- **LLM Provider**: pick your usual provider preset (or leave the default).
+
+These options don’t change the CoW behavior, but they make the sandbox **pleasant to work with**.
+
+## Step 4 – Task Management (typical PR workflow)
+
+In **Task Management**, configure how results should be delivered back into git:
+
+- **Delivery Method**: `pr`
+  - Agent Harbor will create a **feature branch and PR** with the sandboxed changes.
+- **Target Branch**: e.g. `main` or your team’s integration branch
+  - The branch the PR should target.
+- **Create Task Files**: `yes`
+  - Stores small metadata files so future runs can understand prior context.
+- **Create Metadata Commits**: `yes`
+  - Keeps metadata changes grouped instead of mixing them with code changes.
+
+This pattern pairs nicely with CoW: the agent works in an **isolated overlay**, then you review the resulting PR like any other change.
+
+## Step 5 – Launch a CoW-backed Linux task
+
+Once the options above are set:
+
+1. Press **Enter** (or your preferred launch shortcut in the right column) to apply the configuration and close the modal.
+2. From the draft card, write a prompt such as:
+
+   ```text
+   Refactor the authentication module and add missing tests.
+   Keep changes minimal and clearly structured.
+   ```
+
+3. Launch the task.
+
+The agent will now:
+
+- Run in a **local sandbox**
+- Use a **copy-on-write overlay** for all writes
+- Keep your real working tree intact
+- Deliver its work via a **PR** once done
+
+## Equivalent CLI configuration
+
+If you prefer to keep the same profile when launching from the CLI instead of the TUI:
+
+```bash
+ah task create \
+  --agent claude \
+  --sandbox \
+  --sandbox-type local \
+  --working-copy cow-overlay \
+  --fs-snapshots auto \
+  --delivery pr \
+  --prompt "Refactor the authentication module and add missing tests."
+```
+
+This uses the same **Linux CoW sandbox** profile you configured in the TUI.

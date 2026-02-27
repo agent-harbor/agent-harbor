@@ -19,4 +19,10 @@ export default {
   'delegated-tasking': {
     title: 'Delegated Tasking',
   },
+  'linux-cow-sandbox-quickstart': {
+    title: 'Linux CoW Sandbox Quickstart',
+  },
+  'macos-cow-sandbox-quickstart': {
+    title: 'macOS CoW Sandbox Quickstart',
+  },
 };
