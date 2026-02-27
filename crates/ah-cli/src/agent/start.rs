@@ -43,6 +43,9 @@ const ISOLATION_PATH_PATTERNS: &[&str] = &[
     "/.cache/ah/agentfs/",
     "/.cache/ah/zfs/",
     "/.cache/ah/btrfs/",
+    "/ah-zfs-clones/",
+    "/ah-btrfs-clones/",
+    "/ah-git-worktrees/",
 ];
 
 /// Checks if a path is already within an Agent Harbor isolated workspace.
