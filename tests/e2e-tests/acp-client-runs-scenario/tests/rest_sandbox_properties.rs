@@ -56,7 +56,7 @@
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip;
+use ci_skip_tracker::{skip, skip_in_ci_result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -456,6 +456,9 @@ async fn test_read_through_visibility() -> Result<()> {
 #[tokio::test]
 async fn test_overlay_mode_cow() -> Result<()> {
     init_tracing();
+
+    // Skip in CI - requires AgentFS daemon which is not started in CI environment
+    skip_in_ci_result!("AgentFS daemon not available in CI");
 
     // Fail fast if AgentFS is not available
     if !is_agentfs_available() {
@@ -916,6 +919,9 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
 #[tokio::test]
 async fn test_btrfs_snapshot_isolation() -> Result<()> {
     init_tracing();
+
+    // Skip in CI - requires Btrfs test filesystem and daemon which are not set up in CI
+    skip_in_ci_result!("Btrfs test filesystem not available in CI");
 
     // Check for btrfs command
     if !Command::new("which")

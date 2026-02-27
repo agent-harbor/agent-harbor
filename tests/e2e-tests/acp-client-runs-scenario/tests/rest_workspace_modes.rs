@@ -54,7 +54,7 @@
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip;
+use ci_skip_tracker::{skip, skip_in_ci_result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -605,6 +605,9 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
 
     init_tracing();
+
+    // Skip in CI - requires Btrfs test filesystem and daemon which are not set up in CI
+    skip_in_ci_result!("Btrfs test filesystem and daemon not available in CI");
 
     // Use shared test filesystem infrastructure - fail fast if not available
     let btrfs_base = ah_cli::test_config::get_btrfs_test_mount_point()
