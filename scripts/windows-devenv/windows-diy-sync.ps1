@@ -531,11 +531,15 @@ if ($needsNextest) {
   if ([string]::IsNullOrWhiteSpace($nextestVersion)) {
     throw "CARGO_NEXTEST_VERSION is missing from toolchain-versions.env"
   }
-  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "..\\install-cargo-nextest.ps1") `
-    -DestinationDir (Join-Path $cargoHome "bin") `
-    -Version $nextestVersion `
-    -Target $nextestTarget `
-    -Sha256 $nextestSha
+  $nextestArgs = @(
+    "-DestinationDir", (Join-Path $cargoHome "bin"),
+    "-Version", $nextestVersion,
+    "-Target", $nextestTarget
+  )
+  if (-not [string]::IsNullOrWhiteSpace($nextestSha)) {
+    $nextestArgs += @("-Sha256", $nextestSha)
+  }
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "..\\install-cargo-nextest.ps1") @nextestArgs
   if ($LASTEXITCODE -ne 0) {
     throw "Failed to install cargo-nextest $nextestVersion"
   }

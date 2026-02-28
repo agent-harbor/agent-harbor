@@ -64,6 +64,185 @@ function Get-HostArch {
   }
 }
 
+function Test-IsAdmin {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+  return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Ensure-VisualStudioBuildTools {
+  param([string]$VswherePath)
+  if (-not [string]::IsNullOrWhiteSpace($VswherePath) -and (Test-Path $VswherePath)) {
+    return
+  }
+
+  $winget = Get-Command "winget.exe" -ErrorAction SilentlyContinue
+  if (-not $winget) {
+    Write-Host "Visual Studio Build Tools are missing (vswhere.exe not found) and winget.exe is unavailable."
+    Write-Host "Install Build Tools 2022 manually, or run in an elevated shell:"
+    Write-Host "  winget install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget"
+    throw "Missing Visual Studio Build Tools."
+  }
+
+  $wingetArgs = "install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget"
+  if (-not (Test-IsAdmin)) {
+    Write-Host "Visual Studio Build Tools are missing (vswhere.exe not found)."
+    Write-Host "Run in an elevated PowerShell:"
+    Write-Host "  winget install --id Microsoft.VisualStudio.2022.BuildTools -e --source winget"
+    throw "Missing Visual Studio Build Tools."
+  } else {
+    Write-Host "Installing Visual Studio Build Tools 2022 via winget (elevated)."
+    & $winget.Source $wingetArgs.Split(" ")
+    if ($LASTEXITCODE -ne 0) {
+      throw "winget failed to install Visual Studio Build Tools (exit code $LASTEXITCODE)."
+    }
+  }
+
+  $postInstall = Get-VswherePath
+  if ([string]::IsNullOrWhiteSpace($postInstall) -or -not (Test-Path $postInstall)) {
+    throw "Visual Studio Build Tools install did not produce vswhere.exe. Please open Visual Studio Installer and ensure Build Tools are installed."
+  }
+}
+
+function Get-VsRequiredComponents {
+  param([string]$HostArch)
+  $requires = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
+  if ($HostArch -eq "arm64") {
+    $requires += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+  } else {
+    $requires += "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+  }
+  return $requires
+}
+
+function Ensure-VisualStudioComponents {
+  param([string[]]$RequiresComponents)
+  $vswherePath = Get-VswherePath
+  if ([string]::IsNullOrWhiteSpace($vswherePath) -or -not (Test-Path $vswherePath)) {
+    throw "vswhere.exe not found while ensuring Visual Studio components."
+  }
+
+  $candidates = Get-VsInstallCandidates -RequiresComponents $RequiresComponents
+  if ($candidates) {
+    return
+  }
+
+  $allJson = & $vswherePath -products * -format json
+  if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($allJson)) {
+    throw "vswhere failed to enumerate Visual Studio installations."
+  }
+  try {
+    $allInstalls = $allJson | ConvertFrom-Json
+  } catch {
+    throw "Failed to parse vswhere output as JSON."
+  }
+  if (-not $allInstalls) {
+    throw "No Visual Studio installations found to modify."
+  }
+
+  $buildToolsInstall = $allInstalls | Where-Object { $_.productId -eq "Microsoft.VisualStudio.Product.BuildTools" } | Select-Object -First 1
+  if (-not $buildToolsInstall) {
+    Ensure-VisualStudioBuildTools -VswherePath $vswherePath
+    $allJson = & $vswherePath -products * -format json
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($allJson)) {
+      throw "vswhere failed to enumerate Visual Studio installations after Build Tools install."
+    }
+    $allInstalls = $allJson | ConvertFrom-Json
+    $buildToolsInstall = $allInstalls | Where-Object { $_.productId -eq "Microsoft.VisualStudio.Product.BuildTools" } | Select-Object -First 1
+  }
+
+  $installPath = $buildToolsInstall.installationPath
+  if ([string]::IsNullOrWhiteSpace($installPath)) {
+    $installPath = $allInstalls[0].installationPath
+  }
+  if ([string]::IsNullOrWhiteSpace($installPath)) {
+    throw "Visual Studio installation path not found for component modification."
+  }
+
+  $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+  $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
+  if (-not (Test-Path $vsInstaller)) {
+    throw "Visual Studio Installer not found at $vsInstaller. Please install required components manually."
+  }
+
+  $componentArgs = $RequiresComponents | ForEach-Object { "--add `"$($_)`"" }
+  $argList = @(
+    "modify",
+    "--installPath `"$installPath`"",
+    "--passive",
+    "--norestart",
+    "--includeRecommended"
+  ) + $componentArgs
+  $argString = $argList -join " "
+  if (-not (Test-IsAdmin)) {
+    Write-Host "Required Visual Studio components are missing."
+    Write-Host "Run this in an elevated PowerShell to add them:"
+    Write-Host ("  & `"{0}`" {1}" -f $vsInstaller, $argString)
+    Write-Host ("Required components: {0}" -f ($RequiresComponents -join ", "))
+    throw "Missing required Visual Studio components."
+  } else {
+    Write-Host "Adding required Visual Studio components via installer."
+    & $vsInstaller $argList
+    if ($LASTEXITCODE -ne 0) {
+      throw "Visual Studio Installer failed to add required components (exit code $LASTEXITCODE)). Check the Visual Studio Installer UI. Required components: $($RequiresComponents -join ', ')"
+    }
+  }
+}
+
+function Get-LlvmTargetTriple {
+  param([string]$HostArch)
+  if ($HostArch -eq "arm64") { return "aarch64-pc-windows-msvc" }
+  if ($HostArch -eq "x64") { return "x86_64-pc-windows-msvc" }
+  throw "Unsupported host architecture for LLVM target mapping: $HostArch"
+}
+
+function Resolve-LlvmDir {
+  param(
+    [string]$LlvmRoot,
+    [string]$LlvmVersion,
+    [string]$HostArch
+  )
+  $targetTriple = Get-LlvmTargetTriple -HostArch $HostArch
+  $expected = Join-Path $LlvmRoot "clang+llvm-$LlvmVersion-$targetTriple"
+  if (Test-Path $expected) {
+    return Get-Item $expected
+  }
+  $matches = Get-ChildItem -Directory -Path $LlvmRoot -Filter "clang+llvm-$LlvmVersion-*" -ErrorAction SilentlyContinue
+  if (-not $matches) {
+    return $null
+  }
+  if ($matches.Count -eq 1) {
+    return $matches[0]
+  }
+  $matchList = ($matches | Sort-Object Name | Select-Object -ExpandProperty Name) -join ", "
+  throw "Multiple LLVM directories found under ${LlvmRoot}: $matchList. Expected clang+llvm-$LlvmVersion-$targetTriple."
+}
+
+function Resolve-ToolExe {
+  param(
+    [string]$Root,
+    [string]$ExpectedSubdir,
+    [string]$ExeName,
+    [string]$Label
+  )
+  $expectedRoot = if ([string]::IsNullOrWhiteSpace($ExpectedSubdir)) { $Root } else { Join-Path $Root $ExpectedSubdir }
+  if (Test-Path $expectedRoot) {
+    $exe = Get-ChildItem -Path $expectedRoot -Filter $ExeName -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($exe) {
+      return $exe
+    }
+  }
+  $matches = Get-ChildItem -Path $Root -Filter $ExeName -Recurse -File -ErrorAction SilentlyContinue
+  if (-not $matches) {
+    return $null
+  }
+  if ($matches.Count -eq 1) {
+    return $matches[0]
+  }
+  $matchList = ($matches | Sort-Object FullName | Select-Object -ExpandProperty FullName) -join "; "
+  throw "Multiple $Label executables found under ${Root}: $matchList. Expected $ExeName under $expectedRoot."
+}
+
 function Get-VswherePath {
   $vswhereFromPath = Get-Command "vswhere.exe" -ErrorAction SilentlyContinue
   if ($vswhereFromPath) {
@@ -177,7 +356,16 @@ function Ensure-MsvcSdkEnvironment {
   $vcInclude = Join-Path $vcRoot "include"
   $vcLib = Join-Path $vcRoot "lib\$targetArch"
   if (-not (Test-Path (Join-Path $vcBin "link.exe"))) {
-    throw "MSVC linker not found at $vcBin\\link.exe."
+    if ($targetArch -eq "x64") {
+      $fallbackVcBin = Join-Path $vcRoot "bin\Hostx86\x64"
+      if (Test-Path (Join-Path $fallbackVcBin "link.exe")) {
+        $vcBin = $fallbackVcBin
+      } else {
+        throw "MSVC linker not found at $vcBin\\link.exe or $fallbackVcBin\\link.exe."
+      }
+    } else {
+      throw "MSVC linker not found at $vcBin\\link.exe."
+    }
   }
 
   $sdkRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10"
@@ -284,9 +472,11 @@ $hostArch = Get-HostArch
 $nodeTarget = if ($hostArch -eq "arm64") { "win-arm64" } else { "win-x64" }
 $nodeDir = Join-Path $nodeRoot "node-v$nodeVersion-$nodeTarget"
 $yarnCmd = Join-Path $nodeDir "yarn.cmd"
-$clangDir = Get-ChildItem -Directory $llvmRoot -Filter "clang+llvm-$llvmVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
-$neovimExe = Get-ChildItem -Path $neovimRoot -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-$wtExe = Get-ChildItem -Path $windowsTerminalRoot -Filter "wt.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+$clangDir = Resolve-LlvmDir -LlvmRoot $llvmRoot -LlvmVersion $llvmVersion -HostArch $hostArch
+$neovimDirName = if ($hostArch -eq "arm64") { "nvim-win-arm64" } else { "nvim-win64" }
+$neovimExe = Resolve-ToolExe -Root $neovimRoot -ExpectedSubdir $neovimDirName -ExeName "nvim.exe" -Label "Neovim"
+$windowsTerminalDirName = "Microsoft.WindowsTerminal_$windowsTerminalVersion" + ($(if ($hostArch -eq "arm64") { "_arm64" } else { "_x64" }))
+$wtExe = Resolve-ToolExe -Root $windowsTerminalRoot -ExpectedSubdir $windowsTerminalDirName -ExeName "wt.exe" -Label "Windows Terminal"
 $nodeToolsBinDir = Join-Path $nodeToolsDir "node_modules\\.bin"
 $cspellCmd = Join-Path $nodeToolsBinDir "cspell.cmd"
 $markdownlintCmd = Join-Path $nodeToolsBinDir "markdownlint-cli2.cmd"
@@ -303,14 +493,19 @@ $addlicenseExe = Join-Path $customToolsDir "addlicense.exe"
 $pythonRuntimeTarget = if ($hostArch -eq "arm64") { $pythonRuntimeArm64 } else { $pythonRuntimeX64 }
 $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$pythonRuntimeTarget\\python.exe"
 
-if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not $neovimExe -or -not $wtExe -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $ahStatusLintExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe)) {
+$vswherePath = Get-VswherePath
+Ensure-VisualStudioBuildTools -VswherePath $vswherePath
+$vsRequires = Get-VsRequiredComponents -HostArch $hostArch
+Ensure-VisualStudioComponents -RequiresComponents $vsRequires
+
+if ($Sync -or -not (Test-Path (Join-Path $cargoBin "rustc.exe")) -or -not (Test-Path $nodeExe) -or -not (Test-Path $yarnCmd) -or -not (Test-Path $pythonExe) -or -not (Test-Path $pythonToolsPython) -or -not $clangDir -or -not (Test-Path (Join-Path $jqDir "jq.exe")) -or -not (Test-Path (Join-Path $prekDir "prek.exe")) -or -not (Test-Path $neovimExe) -or -not (Test-Path $wtExe) -or -not (Test-Path $cspellCmd) -or -not (Test-Path $markdownlintCmd) -or -not (Test-Path $prettierCmd) -or -not (Test-Path $justExe) -or -not (Test-Path $nextestExe) -or -not (Test-Path $cargoSortExe) -or -not (Test-Path $taploExe) -or -not (Test-Path $nixpkgsFmtRnixExe) -or -not (Test-Path $ahStatusLintExe) -or -not (Test-Path $shfmtExe) -or -not (Test-Path $addlicenseExe)) {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $envScriptsDir "windows-diy-sync.ps1") -InstallRoot $InstallRoot
   $nodeDir = Join-Path $nodeRoot "node-v$nodeVersion-$nodeTarget"
   $yarnCmd = Join-Path $nodeDir "yarn.cmd"
   $nodeExe = Join-Path $nodeDir "node.exe"
-  $clangDir = Get-ChildItem -Directory $llvmRoot -Filter "clang+llvm-$llvmVersion-*" -ErrorAction SilentlyContinue | Select-Object -First 1
-  $neovimExe = Get-ChildItem -Path $neovimRoot -Filter "nvim.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
-  $wtExe = Get-ChildItem -Path $windowsTerminalRoot -Filter "wt.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+  $clangDir = Resolve-LlvmDir -LlvmRoot $llvmRoot -LlvmVersion $llvmVersion -HostArch $hostArch
+  $neovimExe = Resolve-ToolExe -Root $neovimRoot -ExpectedSubdir $neovimDirName -ExeName "nvim.exe" -Label "Neovim"
+  $wtExe = Resolve-ToolExe -Root $windowsTerminalRoot -ExpectedSubdir $windowsTerminalDirName -ExeName "wt.exe" -Label "Windows Terminal"
   $pythonRuntimeTarget = if ($hostArch -eq "arm64") { $pythonRuntimeArm64 } else { $pythonRuntimeX64 }
   $pythonExe = Join-Path $pythonRoot "cpython-$pythonVersion-$pythonRuntimeTarget\\python.exe"
   $pythonToolsPython = Join-Path $pythonToolsBin "python.exe"
