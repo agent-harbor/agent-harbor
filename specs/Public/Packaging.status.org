@@ -56,7 +56,7 @@
 
    | ID        | Requirement                                | Notes                                                    |
    |-----------+--------------------------------------------+----------------------------------------------------------|
-   | REQ-MAC1  | App bundle structure                       | System extensions go in Contents/Library/SystemExtensions |
+   | REQ-MAC1  | App bundle structure                       | FSKit extensions go in Contents/Extensions/ (.appex format) |
    | REQ-MAC2  | App must be in /Applications               | Required for system extension installation to work       |
    | REQ-MAC3  | Code signing (Developer ID)                | Required for distribution outside App Store              |
    | REQ-MAC4  | Notarization                               | Required for Gatekeeper approval                         |
@@ -78,7 +78,7 @@
    | REQ-LNX1  | GPG-signed packages           | Security requirement for apt/yum repos                   |
    | REQ-LNX2  | Repository metadata           | InRelease, Packages.gz (apt); repomd.xml (yum)           |
    | REQ-LNX3  | HTTPS hosting                 | Required for secure package downloads                    |
-   | REQ-LNX4  | Install script                | curl -fsSL https://get.agent-harbor.com | sh             |
+   | REQ-LNX4  | Install script                | curl -fsSL https://install.agent-harbor.com | sh         |
    | REQ-LNX5  | Distribution detection        | Ubuntu/Debian vs RHEL/Fedora vs Arch vs Alpine           |
    | REQ-LNX6  | Automatic updates             | Users should get updates via standard package manager    |
    | REQ-LNX7  | Alpine APK repository         | APKINDEX.tar.gz metadata for apk package manager         |
@@ -1194,7 +1194,7 @@
 
 ** M11: CI/CD Release Pipeline
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :END:
 
    Automate building and publishing all packages on release.
@@ -1330,7 +1330,7 @@
 
 ** M13: Linux Package Split
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :END:
 
    Restructure Linux packages into modular components for flexible installation.
@@ -1958,76 +1958,65 @@
     - docs/Linux-Binary-Portability.md - Complete portability documentation
     - Justfile - Build and verify targets
 
-* References
-
-  - [[https://developer.apple.com/system-extensions/][Apple System Extensions]]
-  - [[https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers][Installing System Extensions and Drivers]]
-  - [[https://tailscale.com/kb/1065/macos-variants][Tailscale macOS Variants]] - Reference for .app distribution with system extensions
-  - [[https://github.com/NixOS/bundlers][NixOS/bundlers]] - Nix-native package generation
-  - [[https://github.com/ralismark/nix-appimage][nix-appimage]] - Fast AppImage generation
-  - [[https://blog.packagecloud.io/how-to-create-debian-repository-with-reprepro/][Creating Debian repositories with reprepro]]
-  - [[https://gist.github.com/btm/6700524][Why curl | sudo bash can be acceptable]] - Install script security considerations
-  - [[https://www.electron.build/][electron-builder documentation]]
-  - [[https://github.com/NixOS/patchelf][patchelf]] - Tool for modifying ELF executables
-  - [[https://github.com/rustls/rustls][rustls]] - Pure Rust TLS implementation (OpenSSL alternative)
-  - [[https://musl.libc.org/][musl libc]] - Lightweight libc for static linking
-  - [[https://nfpm.goreleaser.com/][nfpm]] - Simple deb, rpm, apk, ipk, and Arch Linux packager
-  - [[https://wiki.archlinux.org/title/Pacman/Package_signing][Arch Linux Package Signing]] - GPG signing for pacman packages
-  - [[https://wiki.alpinelinux.org/wiki/Creating_an_Alpine_package][Creating Alpine Packages]] - APK package format documentation
-  - [[https://wiki.alpinelinux.org/wiki/Abuild_and_Helpers][abuild and Helpers]] - Alpine package building tools
-
 ** M16: Musl Static Build Support
    :PROPERTIES:
-   :status: COMPLETED
-   :last_updated: 2026-02-09
+   :status: completed
    :END:
 
-*** Objective
+   Implement fully static Linux binaries using musl libc that work on ANY Linux
+   distribution regardless of glibc version. This complements M15 (portable binaries)
+   by providing a more universal solution.
 
-    Implement fully static Linux binaries using musl libc that work on ANY Linux
-    distribution regardless of glibc version. This complements M15 (portable binaries)
-    by providing a more universal solution.
+   The M15 portable binaries use patchelf to redirect from Nix store paths to system
+   glibc. This requires the system to have a compatible glibc version. Analysis shows:
 
-*** Background
+   - Portable binaries require glibc 2.39+ (Ubuntu 24.04+, Fedora 40+)
+   - Ubuntu 20.04 (glibc 2.31), Debian 11 (glibc 2.31), CentOS 7 fail
+   - No solution for Alpine Linux (musl-based, no glibc)
 
-    The M15 portable binaries use patchelf to redirect from Nix store paths to system
-    glibc. This requires the system to have a compatible glibc version. Analysis shows:
+   Musl static builds solve this by linking everything statically, including the C
+   runtime, producing binaries with ZERO external dependencies.
 
-    - Portable binaries require glibc 2.39+ (Ubuntu 24.04+, Fedora 40+)
-    - Ubuntu 20.04 (glibc 2.31), Debian 11 (glibc 2.31), CentOS 7 fail
-    - No solution for Alpine Linux (musl-based, no glibc)
-
-    Musl static builds solve this by linking everything statically, including the C
-    runtime, producing binaries with ZERO external dependencies.
-
-*** Compatibility Matrix
-
-    | Approach              | Binary Size | Alpine | Ubuntu 20.04 | Ubuntu 24.04 | Fedora 40 |
-    |-----------------------+-------------+--------+--------------+--------------+-----------|
-    | Patchelf portable     | 16 MB       | No     | No           | Yes          | Yes       |
-    | Musl static           | 16 MB       | Yes    | Yes          | Yes          | Yes       |
-    | Nix bundler (full)    | ~77 MB      | No     | No           | No           | No        |
+   *Addresses:* REQ-IM3, REQ-IM11, REQ-CI1
 
 *** Deliverables
 
-    - [X] Fix musl compatibility issues in Rust code
+    - [x] Fix musl compatibility issues in Rust code
       - FICLONE ioctl type cast (agentfs-core/src/vfs.rs)
       - SECCOMP_IOCTL_NOTIF_ADDFD type cast (sandbox-seccomp/src/notify.rs)
       - AGENTFS_IOCTL_CMD type casts (multiple files)
       - TIOCSCTTY type cast (ah-recorder/src/pty_utils.rs)
       - msghdr struct initialization using mem::zeroed()
       - msg_controllen/cmsg_len type casts using ~as _~
-    - [X] Add pkgsStatic-based derivations to nix/packages.nix
+    - [x] Add pkgsStatic-based derivations to nix/packages.nix
       - ~ah-musl~ - Fully static ah CLI (16 MB)
       - ~agentfs-fuse-musl~ - Musl-based FUSE binary (partial static)
-    - [X] Add Justfile targets for musl builds
+    - [x] Add Justfile targets for musl builds
       - ~just build-musl-ah~
       - ~just build-musl-agentfs-fuse~
       - ~just build-musl-all~
       - ~just verify-musl-alpine~
-    - [X] Update comparison script (scripts/compare-portable-builds.sh)
+    - [x] Update comparison script (scripts/compare-portable-builds.sh)
 
-*** Implementation Notes
+*** Verification
+    - test_name: verify_musl_ah_runs_alpine
+      file: scripts/compare-portable-builds.sh
+      description: Musl-built ah binary runs on Alpine Linux (zero external dependencies)
+      status: passing
+
+    - test_name: verify_musl_ah_runs_ubuntu_2004
+      description: Musl-built ah binary runs on Ubuntu 20.04 (old glibc)
+      status: pending
+
+*** Implementation Details
+
+    *Compatibility matrix:*
+
+    | Approach              | Binary Size | Alpine | Ubuntu 20.04 | Ubuntu 24.04 | Fedora 40 |
+    |-----------------------+-------------+--------+--------------+--------------+-----------|
+    | Patchelf portable     | 16 MB       | No     | No           | Yes          | Yes       |
+    | Musl static           | 16 MB       | Yes    | Yes          | Yes          | Yes       |
+    | Nix bundler (full)    | ~77 MB      | No     | No           | No           | No        |
 
     The key insight is using ~pkgsStatic~ instead of ~pkgsCross.musl64~:
     - ~pkgsCross.musl64~ produces dynamically linked musl binaries
@@ -2047,7 +2036,7 @@
       };
     #+end_src
 
-*** Type Compatibility Between glibc and musl
+    *Type compatibility between glibc and musl:*
 
     The musl libc has different type definitions for some system structures:
 
@@ -2058,7 +2047,7 @@
     | cmsg_len              | size_t (usize)| u32            | Cast with ~as _~  |
     | msghdr struct         | Public fields | Private padding| Use mem::zeroed() |
 
-*** Usage
+    *Usage:*
 
     #+begin_src bash
     # Build musl static binaries
@@ -2072,8 +2061,7 @@
     docker run --rm -v "$(realpath result-ah-musl/bin/ah):/test/ah:ro" ubuntu:20.04 /test/ah --version
     #+end_src
 
-*** Key Files
-
+*** Key Source Files
     - nix/packages.nix - Musl derivations using pkgsStatic
     - crates/agentfs-core/src/vfs.rs - FICLONE ioctl fix
     - crates/sandbox-seccomp/src/notify.rs - SECCOMP ioctl fix
@@ -2110,10 +2098,12 @@
 
 *** Verification
     - test_name: verify_arch_package_builds
+      file: scripts/build-lightweight-packages.sh
       description: nfpm successfully produces .pkg.tar.zst package
       status: passing
 
     - test_name: verify_alpine_package_builds
+      file: scripts/build-lightweight-packages.sh
       description: nfpm successfully produces .apk package
       status: passing
 
@@ -2640,7 +2630,7 @@
 
 ** M22: Refine macOS Electron Bundle Contents
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :END:
 
    The Electron macOS app bundle already has the core structural setup (FSKit extension,
@@ -2687,15 +2677,15 @@
 *** Verification
     - test_name: verify_electron_bundle_ai_agents
       description: Electron .app contains codex, codex-acp, claude-code-acp in Resources/cli/ (arm64 and x64 variants)
-      status: implemented
+      status: pending
 
     - test_name: verify_electron_bundle_no_snapshots_daemon
       description: Electron .app does NOT contain ah-fs-snapshots-daemon in Resources/cli/
-      status: implemented
+      status: pending
 
     - test_name: verify_electron_cli_symlink
       description: Electron app offers to create /usr/local/bin/ah symlink on first launch from /Applications
-      status: implemented
+      status: pending
 
     - test_name: verify_electron_inside_out_signing
       description: FSKit extension and CLI binaries signed before host app; codesign -dvvv shows valid signatures
@@ -2703,7 +2693,7 @@
 
     - test_name: verify_electron_ai_agents_run
       description: AI agent binaries in Resources/cli/ execute successfully (--version)
-      status: implemented
+      status: pending
 
 *** Implementation Details
 
@@ -2769,7 +2759,7 @@
 
 ** M23: macOS Sandbox Tools Bundling
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :END:
 
    Bundle sandbox-tools (non-SIP GNU binaries) into the macOS Electron app bundle.
@@ -2809,17 +2799,18 @@
 *** Verification
     - test_name: verify_bundle_contains_sandbox_tools
       description: App bundle has Contents/Resources/sandbox-tools/ with bash, coreutils, grep, etc.
-      status: implemented
+      status: pending
 
     - test_name: verify_sandbox_tools_portable
       description: No sandbox-tools binary has /nix/store in otool -L output (M25 requirement)
-      status: implemented
+      status: pending
 
     - test_name: verify_sandbox_tools_signed
       description: All binaries in sandbox-tools/ have valid code signatures
       status: pending
 
     - test_name: verify_ah_discovers_sandbox_tools
+      file: crates/ah-cli/src/sandbox.rs
       description: ah binary within the bundle finds sandbox-tools via relative path discovery
       status: passing
 
@@ -3008,32 +2999,32 @@
     - test_name: verify_macos_ah_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on ah binary shows no /nix/store paths
-      status: implemented
+      status: passing
 
     - test_name: verify_macos_ai_agents_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on codex, codex-acp, claude-code-acp shows no /nix/store paths
-      status: implemented
+      status: passing
 
     - test_name: verify_macos_fskit_extension_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on AgentFSKitExtension binary shows no /nix/store paths
-      status: implemented
+      status: passing
 
     - test_name: verify_macos_sandbox_tools_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on every binary in sandbox-tools/ shows no /nix/store paths
-      status: implemented
+      status: passing
 
     - test_name: verify_macos_electron_no_nix_deps
       file: scripts/verify-macos-bundle-deps.sh
       description: otool -L on Electron framework binaries shows no /nix/store paths
-      status: implemented
+      status: passing
 
     - test_name: verify_macos_universal_slices
       file: scripts/verify-macos-bundle-deps.sh
       description: For universal binaries, both arm64 and x86_64 slices have no /nix/store paths
-      status: implemented
+      status: passing
 
 **** Linux Tests
 
@@ -3165,3 +3156,21 @@
     - scripts/verify-portable-ai-tools.sh - Existing AI tools portable check
     - scripts/verify-macos-bundle.sh - Integrate dependency check call
     - .github/workflows/release.yml - Add verification gates
+
+* References
+
+  - [[https://developer.apple.com/system-extensions/][Apple System Extensions]]
+  - [[https://developer.apple.com/documentation/systemextensions/installing-system-extensions-and-drivers][Installing System Extensions and Drivers]]
+  - [[https://tailscale.com/kb/1065/macos-variants][Tailscale macOS Variants]] - Reference for .app distribution with system extensions
+  - [[https://github.com/NixOS/bundlers][NixOS/bundlers]] - Nix-native package generation
+  - [[https://github.com/ralismark/nix-appimage][nix-appimage]] - Fast AppImage generation
+  - [[https://blog.packagecloud.io/how-to-create-debian-repository-with-reprepro/][Creating Debian repositories with reprepro]]
+  - [[https://gist.github.com/btm/6700524][Why curl | sudo bash can be acceptable]] - Install script security considerations
+  - [[https://www.electron.build/][electron-builder documentation]]
+  - [[https://github.com/NixOS/patchelf][patchelf]] - Tool for modifying ELF executables
+  - [[https://github.com/rustls/rustls][rustls]] - Pure Rust TLS implementation (OpenSSL alternative)
+  - [[https://musl.libc.org/][musl libc]] - Lightweight libc for static linking
+  - [[https://nfpm.goreleaser.com/][nfpm]] - Simple deb, rpm, apk, ipk, and Arch Linux packager
+  - [[https://wiki.archlinux.org/title/Pacman/Package_signing][Arch Linux Package Signing]] - GPG signing for pacman packages
+  - [[https://wiki.alpinelinux.org/wiki/Creating_an_Alpine_package][Creating Alpine Packages]] - APK package format documentation
+  - [[https://wiki.alpinelinux.org/wiki/Abuild_and_Helpers][abuild and Helpers]] - Alpine package building tools

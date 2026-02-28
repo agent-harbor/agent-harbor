@@ -26,7 +26,7 @@ Every distributable artifact is composed from these components:
 | `ah-fs-snapshots-daemon`    | ZFS/Btrfs snapshot management daemon      | All              | Standard on Linux (system service); optional on macOS                   |
 | `sandbox-tools`             | Non-SIP GNU tools for interpose shims     | macOS only       | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale) |
 | Agent Harbor Electron app   | Desktop GUI (electron-builder)            | Linux, macOS     | On macOS, serves as the host app bundle for the FSKit extension         |
-| `AgentFSKitExtension.appex` | FSKit filesystem extension                | macOS            | Requires macOS 15.4+; bundled as a resource in the Electron app         |
+| `AgentFSKitExtension.appex` | FSKit filesystem extension                | macOS            | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app |
 | SwiftUI AgentHarbor.app     | Native SwiftUI application                | macOS (dev only) | Development playground; **not** shipped to end users                    |
 | AI coding agents            | Bundled codex, codex-acp, claude-code-acp | Linux, macOS     | Linux: separate package; macOS: in app bundle Resources                 |
 | Shell completions           | bash/zsh/fish completions                 | All              | Generated via `clap_complete` at build time                             |
