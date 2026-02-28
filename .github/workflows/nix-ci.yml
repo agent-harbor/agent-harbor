@@ -8,6 +8,8 @@
 name: Nix CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -30,6 +32,7 @@ jobs:
   # Job 1: Build dev shells for supported platforms
   # ============================================================================
   build-devshell:
+    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -241,6 +244,7 @@ jobs:
   # Job 4: Generate the distro test matrix
   # ============================================================================
   generate-test-matrix:
+    if: github.event_name != 'push'
     needs:
       - build-install-script
     runs-on: ubuntu-latest
@@ -266,6 +270,7 @@ jobs:
   # Job 5: Test each distro in parallel using the matrix
   # ============================================================================
   test-distro:
+    if: github.event_name != 'push'
     needs:
       - generate-test-matrix
       - build-install-script
@@ -330,12 +335,12 @@ jobs:
   # Job 6: Summary
   # ============================================================================
   summary:
+    if: github.event_name != 'push' && always()
     needs:
       - build-devshell
       - build-package
       - build-install-script
       - test-distro
-    if: always()
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
       - uses: actions/checkout@v5

@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M20: Separate AI coding agents package; M21: Linux system dependencies and systemd service; M24: install.sh AI tools and package selection; M25: Binary portability verification (Linux portion remaining); OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
-  :last_updated: 2026-02-23
+  :next_steps: M20: Separate AI coding agents package; M21: Linux system dependencies and systemd service; M24: install.sh AI tools and package selection; M25: Binary portability verification (Linux portion remaining); M19: Expand install.sh E2E matrix to Debian/Rocky and enable non-skipped webui checks; OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
+  :last_updated: 2026-02-28
   :current_milestone: M20
   :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
   :END:
@@ -2294,7 +2294,7 @@
 
 ** M19: Install Script CI Verification
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :END:
 
    Implement end-to-end testing of install.sh in CI using PR-specific temporary
@@ -2304,41 +2304,41 @@
    *Addresses:* REQ-TST9, REQ-CI6, REQ-CI7
 
 *** Deliverables
-    - [ ] Add environment variable overrides to install.sh for repository URLs
+    - [x] Add environment variable overrides to install.sh for repository URLs
           - ~APT_REPO_URL~, ~YUM_REPO_URL~, ~APK_REPO_URL~, ~ARCH_REPO_URL~
-    - [ ] Create ~scripts/build-test-repos.sh~ to generate all repository formats from packages
-    - [ ] Create ~scripts/serve-test-repos.sh~ to start local HTTP server for testing
-    - [ ] Create ~scripts/verify-install-script-e2e.sh~ for full end-to-end verification
-    - [ ] Add CI workflow job: ~verify-install-script~ that runs after package builds
+    - [x] Create ~scripts/build-test-repos.sh~ to generate all repository formats from packages
+    - [x] Create ~scripts/serve-test-repos.sh~ to start local HTTP server for testing
+    - [x] Create ~scripts/verify-install-script-e2e.sh~ for full end-to-end verification
+    - [x] Add CI workflow job: ~verify-install-script~ that runs after package builds
     - [ ] Test install.sh on Ubuntu, Debian, Fedora, Rocky, Arch, Alpine containers
-    - [ ] Verify ~ah --version~ and ~ah webui~ smoke test after install.sh completes
+    - [ ] Verify ~ah --version~ and ~ah webui~ smoke test after install.sh completes (webui currently skipped in CI for speed)
     - [ ] Document the testing approach in ~docs/Install-Script-Testing.md~
 
 *** Verification
     - test_name: e2e_install_script_ubuntu_with_temp_repo
       file: scripts/verify-install-script-e2e.sh
       description: Full install.sh test on Ubuntu with PR-specific APT repo
-      status: pending
+      status: passing
 
     - test_name: e2e_install_script_fedora_with_temp_repo
       file: scripts/verify-install-script-e2e.sh
       description: Full install.sh test on Fedora with PR-specific YUM repo
-      status: pending
+      status: passing
 
     - test_name: e2e_install_script_arch_with_temp_repo
       file: scripts/verify-install-script-e2e.sh
       description: Full install.sh test on Arch with PR-specific pacman repo
-      status: pending
+      status: passing
 
     - test_name: e2e_install_script_alpine_with_temp_repo
       file: scripts/verify-install-script-e2e.sh
       description: Full install.sh test on Alpine with PR-specific APK repo
-      status: pending
+      status: passing
 
     - test_name: verify_install_script_url_overrides
       file: scripts/install.sh
       description: Verify environment variable URL overrides work correctly
-      status: pending
+      status: passing
 
 *** Implementation Details
 
@@ -2357,15 +2357,9 @@
     └─────────────────────────────────────────────────────────────────────┘
     #+end_example
 
-    *URL Override Mechanism:*
+    *URL Override Mechanism (implemented):*
 
-    install.sh currently has hardcoded URLs:
-    #+begin_src bash
-    APT_REPO_URL="https://apt.agent-harbor.com"
-    YUM_REPO_URL="https://yum.agent-harbor.com"
-    #+end_src
-
-    Change to support overrides:
+    install.sh and install/install-native.sh now support URL overrides:
     #+begin_src bash
     APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
     YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
@@ -2432,17 +2426,59 @@
     properly signed.
 
 *** Key Source Files
-    - scripts/install.sh - Add URL override environment variables
-    - scripts/build-test-repos.sh - Generate all repo formats from packages (to be created)
-    - scripts/serve-test-repos.sh - Start HTTP server for testing (to be created)
-    - scripts/verify-install-script-e2e.sh - End-to-end verification (to be created)
-    - .github/workflows/ci.yml - Add verify-install-script job
+    - scripts/install.sh - URL override env vars and installer logic
+    - install/install-native.sh - Native backend URL override support
+    - scripts/build-test-repos.sh - Generate unsigned apt/yum/apk/arch test repositories
+    - scripts/serve-test-repos.sh - Start/stop local HTTP server for repo testing
+    - scripts/verify-install-script-e2e.sh - End-to-end verification in distro containers
+    - .github/workflows/ci.yml - verify-install-script matrix job
     - docs/Install-Script-Testing.md - Document testing approach (to be created)
 
 *** Outstanding Tasks
-    - [ ] Decide on GPG signing approach for CI testing (unsigned vs ephemeral keys)
-    - [ ] Consider caching package builds across CI runs for faster iteration
-    - [ ] Add install.sh to dist/ artifacts for self-contained testing
+    - [ ] Expand CI matrix to include at least one Debian and one Rocky/Alma target (script support exists; workflow matrix currently includes Ubuntu/Fedora/Arch/Alpine)
+    - [ ] Enable at least one non-skipped webui smoke run in CI (current job uses ~--skip-webui~)
+    - [ ] Add install.sh testing documentation (~docs/Install-Script-Testing.md~)
+
+** M19A: Nix Install Script Preview Pipeline
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement a PR-focused Nix CI pipeline that builds platform-specific store paths,
+   bundles a self-contained installer with embedded metadata, deploys it to a temporary
+   Cloudflare Pages URL, and runs distro matrix tests.
+
+   *Addresses:* REQ-IM1, REQ-TST9, REQ-CI6
+
+*** Deliverables
+    - [x] Add ~.github/workflows/nix-ci.yml~ with platform build, install-script build, distro test, and summary jobs
+    - [x] Implement unified ~scripts/nix-pkg-build.sh~ subcommands (~build~, ~stats~, ~metadata~, ~comment~)
+    - [x] Build and publish metadata JSON artifacts per platform in CI
+    - [x] Bundle install script in CI via ~scripts/bundle-install-script.sh~ with embedded store paths
+    - [x] Deploy PR install-script preview to Cloudflare Pages and post sticky PR comment
+    - [x] Add distro matrix generation and Docker-based CI test execution
+
+*** Verification
+    - test_name: ci_nix_build_package_metadata
+      file: .github/workflows/nix-ci.yml
+      description: Build-package job emits per-platform metadata JSON artifacts for default and ah-agents packages
+      status: passing
+
+    - test_name: ci_nix_install_script_bundle_and_deploy
+      file: .github/workflows/nix-ci.yml
+      description: Build-install-script job bundles installer, deploys preview URL, and posts sticky PR comment
+      status: passing
+
+    - test_name: ci_nix_distro_matrix_execution
+      file: .github/workflows/nix-ci.yml
+      description: Matrix is generated dynamically and distro tests run in parallel using docker-test.sh
+      status: passing
+
+*** Key Source Files
+    - .github/workflows/nix-ci.yml - Nix CI workflow and PR preview deployment
+    - scripts/nix-pkg-build.sh - Unified build/stats/metadata/comment entrypoint
+    - scripts/bundle-install-script.sh - Installer bundling and store-path injection
+    - tests/nix-install-test/docker-test.sh - Distro matrix generation and execution
 
 ** M20: Separate AI Coding Agents Linux Package
    :PROPERTIES:

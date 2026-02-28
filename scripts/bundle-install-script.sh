@@ -68,7 +68,7 @@ cat >"$OUTPUT_DIR/install.sh" <<HEADER_EOF
 # --- BUNDLED INSTALL SCRIPT ---
 # This is an auto-generated bundled version. For development, see install/ directory.
 #
-# Usage: curl -fsSL https://install.agent-harbor.com/install.sh | bash
+# Usage: curl -fsSL https://install.agent-harbor.com | bash
 
 set -euo pipefail
 
@@ -191,8 +191,8 @@ usage() {
 Agent Harbor Installation Script
 
 Usage:
-  curl -fsSL https://install.agent-harbor.com/install.sh | bash
-  curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- [OPTIONS]
+  curl -fsSL https://install.agent-harbor.com | bash
+  curl -fsSL https://install.agent-harbor.com | bash -s -- [OPTIONS]
 
 Options:
   --nix               Force Nix-based installation
@@ -338,5 +338,13 @@ main "$@"
 BASH
 
 chmod +x "$OUTPUT_DIR/install.sh"
+
+# Ensure the domain root serves the installer content directly.
+# Cloudflare Pages applies this rewrite so `curl https://install.agent-harbor.com`
+# returns the bundled script without requiring `/install.sh`.
+cat >"$OUTPUT_DIR/_redirects" <<'REDIRECTS'
+/ /install.sh 200
+REDIRECTS
+
 echo "Bundled install script generated at: $OUTPUT_DIR/install.sh"
 echo "Script size: $(wc -c <"$OUTPUT_DIR/install.sh") bytes"
