@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M20: Separate AI coding agents package; M21: Linux system dependencies and systemd service; M24: install.sh AI tools and package selection; M25: Binary portability verification (Linux portion remaining); M19: Expand install.sh E2E matrix to Debian/Rocky and enable non-skipped webui checks; OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
+  :next_steps: M20: Separate AI coding agents package; M21: Linux system dependencies and systemd service; M24: install.sh AI tools and package selection; M25: Binary portability verification (Linux portion remaining); M19: Expand install.sh E2E matrix to Debian/Rocky and enable non-skipped webui checks; M19A: Keep production/preview installer path boundaries explicit (Nix in both, native in production only); OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
   :last_updated: 2026-02-28
   :current_milestone: M20
   :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
@@ -2444,18 +2444,26 @@
    :status: completed
    :END:
 
-   Implement a PR-focused Nix CI pipeline that builds platform-specific store paths,
-   bundles a self-contained installer with embedded metadata, deploys it to a temporary
-   Cloudflare Pages URL, and runs distro matrix tests.
+   Implement a Nix CI install-script pipeline that builds platform-specific store paths,
+   bundles a self-contained installer with embedded metadata, and publishes it to both:
+   - production (`install.agent-harbor.com`) on pushes to `main`
+   - preview (`agent-harbor-install.pages.dev` + preview subdomains) on pull requests
+
+   Installer path model under this milestone:
+   - Nix install path is supported in both production and preview.
+   - Native distro package-manager path is production-only by design because preview
+     deployments do not provide stable signed repository/trust semantics for APT/YUM/APK/pacman.
 
    *Addresses:* REQ-IM1, REQ-TST9, REQ-CI6
 
 *** Deliverables
     - [x] Add ~.github/workflows/nix-ci.yml~ with platform build, install-script build, distro test, and summary jobs
+    - [x] Scope `main` push execution to install-script publish path (build-package + build-install-script)
     - [x] Implement unified ~scripts/nix-pkg-build.sh~ subcommands (~build~, ~stats~, ~metadata~, ~comment~)
     - [x] Build and publish metadata JSON artifacts per platform in CI
     - [x] Bundle install script in CI via ~scripts/bundle-install-script.sh~ with embedded store paths
-    - [x] Deploy PR install-script preview to Cloudflare Pages and post sticky PR comment
+    - [x] Deploy production installer to ~install.agent-harbor.com~ and PR preview installer to ~agent-harbor-install.pages.dev~
+    - [x] Post sticky PR comment with preview install command
     - [x] Add distro matrix generation and Docker-based CI test execution
 
 *** Verification
@@ -2466,7 +2474,7 @@
 
     - test_name: ci_nix_install_script_bundle_and_deploy
       file: .github/workflows/nix-ci.yml
-      description: Build-install-script job bundles installer, deploys preview URL, and posts sticky PR comment
+      description: Build-install-script job bundles installer and deploys to production/main or preview/PR pages domain
       status: passing
 
     - test_name: ci_nix_distro_matrix_execution
@@ -2475,7 +2483,7 @@
       status: passing
 
 *** Key Source Files
-    - .github/workflows/nix-ci.yml - Nix CI workflow and PR preview deployment
+    - .github/workflows/nix-ci.yml - Nix CI workflow for production + preview installer deployment
     - scripts/nix-pkg-build.sh - Unified build/stats/metadata/comment entrypoint
     - scripts/bundle-install-script.sh - Installer bundling and store-path injection
     - tests/nix-install-test/docker-test.sh - Distro matrix generation and execution
