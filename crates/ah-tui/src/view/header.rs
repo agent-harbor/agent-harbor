@@ -188,8 +188,13 @@ pub(crate) fn render_agent_harbor_ascii_logo(
 ) {
     // Check if running in GNU Screen which may not support RGB colors
     let in_screen = std::env::var("TERM").is_ok_and(|term| term.contains("screen"));
-    // Check if running in kitty which has different font rendering
-    let in_kitty = std::env::var("TERM").is_ok_and(|term| term.contains("kitty"));
+    // Check if running in kitty which has different font rendering.
+    // We require both TERM=xterm-kitty AND KITTY_WINDOW_ID to be set, because
+    // subprocesses (tests, CI) may inherit TERM but not be in an actual kitty
+    // terminal. Without this check, tests would produce different snapshots
+    // depending on the developer's terminal emulator.
+    let in_kitty = std::env::var("TERM").is_ok_and(|term| term.contains("kitty"))
+        && std::env::var("KITTY_WINDOW_ID").is_ok();
 
     // Resolve the 12 gradient colors — use 256-color approximation for GNU Screen,
     // otherwise use the theme's RGB values directly.
