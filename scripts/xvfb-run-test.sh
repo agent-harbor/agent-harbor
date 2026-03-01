@@ -83,14 +83,54 @@ if [[ $# -eq 0 ]]; then
   exit 1
 fi
 
-# Verify required tools are available
-for tool in Xvfb; do
-  if ! command -v "$tool" &>/dev/null; then
-    echo "Error: $tool not found. Ensure xorg.xorgserver is in your nix dev shell." >&2
-    exit 1
-  fi
-done
+# Check if we're on Linux (Xvfb is Linux-only)
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "Warning: Xvfb is only available on Linux. Running command directly." >&2
+  export AH_XVFB_AVAILABLE=0
+  exec "$@"
+fi
 
+# Check if Xvfb binary is available
+if ! command -v Xvfb &>/dev/null; then
+  echo "Warning: Xvfb not found in PATH. Running command without X11 display." >&2
+  echo "   GUI tests will be skipped. To enable, ensure xorg.xorgserver is in your nix dev shell." >&2
+  export AH_XVFB_AVAILABLE=0
+  exec "$@"
+fi
+
+# Quick smoke test: verify Xvfb can actually start
+# This catches MicroVM/container environments where the binary exists but can't run
+_smoke_test_xvfb() {
+  local test_display=":$((200 + RANDOM % 50))"
+  local xvfb_pid
+
+  # Try to start Xvfb briefly
+  if Xvfb "$test_display" -screen 0 640x480x24 -nolisten tcp &>/dev/null & then
+    xvfb_pid=$!
+    sleep 0.3
+
+    # Check if it's still running
+    if kill -0 "$xvfb_pid" 2>/dev/null; then
+      kill "$xvfb_pid" 2>/dev/null || true
+      wait "$xvfb_pid" 2>/dev/null || true
+      return 0 # Xvfb works
+    fi
+  fi
+  return 1 # Xvfb failed
+}
+
+if ! _smoke_test_xvfb; then
+  echo "Warning: Xvfb binary found but failed to start. Running command without X11 display." >&2
+  echo "   This may be expected in MicroVM or containerized environments." >&2
+  echo "   GUI tests will be skipped." >&2
+  export AH_XVFB_AVAILABLE=0
+  exec "$@"
+fi
+
+# Xvfb is available and working
+export AH_XVFB_AVAILABLE=1
+
+# Verify recording/streaming tools if needed
 if [[ "$RECORD" == "1" ]] || [[ "$STREAM" == "1" ]]; then
   if ! command -v ffmpeg &>/dev/null; then
     echo "Error: ffmpeg not found. Required for video recording/streaming." >&2
