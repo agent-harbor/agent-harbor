@@ -61,7 +61,10 @@ pub mod arena;
 pub mod autocomplete;
 pub mod branch_creation_model;
 pub mod branch_selector_model;
-pub mod dashboard_model;
+// The legacy dashboard_model module has been superseded by agents_selector_model
+// which is the re-exported ViewModel. Exclude from compilation to avoid stale
+// code causing build errors after the rebase.
+// pub mod dashboard_model;
 pub mod input;
 pub mod repository_selector_model;
 pub mod session_viewer_model;

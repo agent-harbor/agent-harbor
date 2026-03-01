@@ -249,9 +249,12 @@ impl ViewModel {
             // For model selection modals, focus should return to the model picker button
             if let Some(modal) = &self.active_modal {
                 if matches!(modal.modal_type, ModalType::AgentSelection { .. }) {
-                    self.change_focus(DashboardFocusState::DraftTask(0));
-                    if let Some(card) = self.draft_cards.get_mut(0) {
-                        card.focus_element = CardFocusElement::ModelSelector;
+                    // Guard: only return focus to draft card if one exists.
+                    if !self.draft_cards.is_empty() {
+                        self.change_focus(DashboardFocusState::DraftTask(0));
+                        if let Some(card) = self.draft_cards.get_mut(0) {
+                            card.focus_element = CardFocusElement::ModelSelector;
+                        }
                     }
                 }
             }
@@ -760,37 +763,47 @@ impl ViewModel {
                     // For search modals, add character to input value and update filtering
                     modal.input_value.push(ch);
 
-                    // Inline filtering logic to avoid double borrow
-                    let all_options: &[String] = match self.modal_state {
-                        ModalState::RepositorySearch => &self.available_repositories,
-                        ModalState::BranchSearch => &self.available_branches,
-                        ModalState::ModelSearch => {
-                            // For model search, we need to convert ModelInfo to display names
-                            self.model_display_names_cache.get_or_insert_with(|| {
-                                self.available_models.iter().map(|m| m.display_name()).collect()
-                            });
-                            self.model_display_names_cache.as_ref().unwrap()
-                        }
-                        _ => &[],
-                    };
+                    let mut filtered: Vec<FilteredOption> =
+                        if matches!(self.modal_state, ModalState::RepositorySearch) {
+                            // Repository search uses directory-aware suggestions.
+                            build_repository_search_options(
+                                &self.available_repositories,
+                                &modal.input_value,
+                            )
+                        } else {
+                            // Inline filtering logic for branch/model search modals
+                            let all_options: &[String] = match self.modal_state {
+                                ModalState::BranchSearch => &self.available_branches,
+                                ModalState::ModelSearch => {
+                                    self.model_display_names_cache.get_or_insert_with(|| {
+                                        self.available_models
+                                            .iter()
+                                            .map(|m| m.display_name())
+                                            .collect()
+                                    });
+                                    self.model_display_names_cache.as_ref().unwrap()
+                                }
+                                _ => &[],
+                            };
 
-                    let query = modal.input_value.to_lowercase();
-                    let mut filtered: Vec<FilteredOption> = all_options
-                        .iter()
-                        .filter(|option| {
-                            if query.is_empty() {
-                                true // Show all options when no query
-                            } else {
-                                option.to_lowercase().contains(&query)
-                            }
-                        })
-                        .cloned()
-                        .map(|opt| FilteredOption::Option {
-                            text: opt,
-                            selected: false,
-                            original_index: None,
-                        })
-                        .collect();
+                            let query = modal.input_value.to_lowercase();
+                            all_options
+                                .iter()
+                                .filter(|option| {
+                                    if query.is_empty() {
+                                        true
+                                    } else {
+                                        option.to_lowercase().contains(&query)
+                                    }
+                                })
+                                .cloned()
+                                .map(|opt| FilteredOption::Option {
+                                    text: opt,
+                                    selected: false,
+                                    original_index: None,
+                                })
+                                .collect()
+                        };
 
                     // Reset selected index if it's out of bounds
                     if modal.selected_index >= filtered.len() && !filtered.is_empty() {
@@ -938,37 +951,45 @@ impl ViewModel {
                     if !modal.input_value.is_empty() {
                         modal.input_value.pop();
 
-                        // Inline filtering logic to avoid double borrow
-                        let all_options: &[String] = match self.modal_state {
-                            ModalState::RepositorySearch => &self.available_repositories,
-                            ModalState::BranchSearch => &self.available_branches,
-                            ModalState::ModelSearch => {
-                                // For model search, we need to convert ModelInfo to display names
-                                self.model_display_names_cache.get_or_insert_with(|| {
-                                    self.available_models.iter().map(|m| m.display_name()).collect()
-                                });
-                                self.model_display_names_cache.as_ref().unwrap()
-                            }
-                            _ => &[],
-                        };
+                        let mut filtered: Vec<FilteredOption> =
+                            if matches!(self.modal_state, ModalState::RepositorySearch) {
+                                build_repository_search_options(
+                                    &self.available_repositories,
+                                    &modal.input_value,
+                                )
+                            } else {
+                                let all_options: &[String] = match self.modal_state {
+                                    ModalState::BranchSearch => &self.available_branches,
+                                    ModalState::ModelSearch => {
+                                        self.model_display_names_cache.get_or_insert_with(|| {
+                                            self.available_models
+                                                .iter()
+                                                .map(|m| m.display_name())
+                                                .collect()
+                                        });
+                                        self.model_display_names_cache.as_ref().unwrap()
+                                    }
+                                    _ => &[],
+                                };
 
-                        let query = modal.input_value.to_lowercase();
-                        let mut filtered: Vec<FilteredOption> = all_options
-                            .iter()
-                            .filter(|option| {
-                                if query.is_empty() {
-                                    true // Show all options when no query
-                                } else {
-                                    option.to_lowercase().contains(&query)
-                                }
-                            })
-                            .cloned()
-                            .map(|opt| FilteredOption::Option {
-                                text: opt,
-                                selected: false,
-                                original_index: None,
-                            })
-                            .collect();
+                                let query = modal.input_value.to_lowercase();
+                                all_options
+                                    .iter()
+                                    .filter(|option| {
+                                        if query.is_empty() {
+                                            true
+                                        } else {
+                                            option.to_lowercase().contains(&query)
+                                        }
+                                    })
+                                    .cloned()
+                                    .map(|opt| FilteredOption::Option {
+                                        text: opt,
+                                        selected: false,
+                                        original_index: None,
+                                    })
+                                    .collect()
+                            };
 
                         // Reset selected index if it's out of bounds
                         if modal.selected_index >= filtered.len() && !filtered.is_empty() {
@@ -1208,8 +1229,9 @@ impl ViewModel {
                 return false; // Validation failed
             }
             if card.selected_agents.is_empty() {
-                self.status_bar.error_message =
-                    Some("At least one AI model must be selected".to_string());
+                self.status_bar.error_message = Some(
+                    "No agent model selected — click the AGENTS button to choose one".to_string(),
+                );
                 return false; // Validation failed
             }
 
@@ -1304,7 +1326,7 @@ impl ViewModel {
             if let Some(options) = &advanced_options {
                 // Convert string options to AgentOutputConfig
                 let is_non_interactive_arena =
-                    card_arena_mode_enabled && options.arena_non_interactive;
+                    card_arena_mode_enabled && options.non_interactive;
                 let output_config = ah_domain_types::AgentOutputConfig {
                     output_format: options.output_format.parse().unwrap_or_default(),
                     // Force native UI for non-interactive arena so agents produce visible
@@ -1673,10 +1695,10 @@ impl ViewModel {
                                     // Add failure message to recent output so it stays visible after completion
                                     task_card
                                         .recent_output
-                                        .push_back(format!("Launch failed: {}", error));
+                                        .push(format!("Launch failed: {}", error));
                                     let max_rows = settings_clone.activity_rows();
                                     while task_card.recent_output.len() > max_rows {
-                                        task_card.recent_output.pop_front();
+                                        task_card.recent_output.remove(0);
                                     }
                                 }
                             }
@@ -1767,6 +1789,7 @@ impl ViewModel {
                             // Clear the missing flag since user just selected a valid repo
                             card.repository_catalog_missing = false;
                             card.focus_element = CardFocusElement::TaskDescription;
+                            card.on_content_changed();
                         }
                     }
                 }
@@ -1978,6 +2001,7 @@ pub enum MouseAction {
     AutocompleteSelect(usize),
     ModelIncrementCount(usize),
     ModelDecrementCount(usize),
+    ModalSelectOption(usize),
 }
 
 /// Footer action types for keyboard shortcuts
@@ -2313,6 +2337,26 @@ impl ViewModel {
         normalized
     }
 
+    /// Pick the best agent from the available models for auto-selection.
+    /// Priority: Claude > Codex > OpenCode > first available agent.
+    fn pick_best_agent(available: &[AgentChoice]) -> Option<AgentChoice> {
+        use AgentSoftware::*;
+        let priority = [Claude, Codex, Opencode];
+        for software in &priority {
+            if let Some(agent) = available.iter().find(|a| a.agent.software == *software) {
+                let mut choice = agent.clone();
+                choice.count = 1;
+                return Some(choice);
+            }
+        }
+        // Fall back to the first available agent if none of the preferred ones are present.
+        available.first().map(|a| {
+            let mut choice = a.clone();
+            choice.count = 1;
+            choice
+        })
+    }
+
     fn sanitize_default_agents_for_draft(mut agents: Vec<AgentChoice>) -> Vec<AgentChoice> {
         let Some(primary) = agents.first() else {
             return agents;
@@ -2519,21 +2563,12 @@ impl ViewModel {
         let initial_global_focus = DashboardFocusState::DraftTask(0); // Focus on the single draft task
         let initial_card_focus = CardFocusElement::TaskDescription; // Initially focus the text area within the card
 
-        // Create initial draft card
+        // Create initial draft card.
+        // When `default_agents` is `None` (fresh user), the draft card starts
+        // with no pre-selected agents.  The best available agent will be
+        // auto-selected once the catalog loads in `check_background_loading`.
         let default_agents = Self::sanitize_default_agents_for_draft(
-            settings.default_agents.clone().unwrap_or_else(|| {
-                vec![AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.2-codex".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: Some("GPT-5.2 Codex".to_string()),
-                    acp_stdio_launch_command: None,
-                }]
-            }),
+            settings.default_agents.clone().unwrap_or_default(),
         );
         let draft_cards = vec![Self::create_draft_task_internal(
             Arc::clone(&workspace_files),
@@ -3093,10 +3128,12 @@ impl ViewModel {
                             // Apply all current selections and close modal
                             let modal_type = modal.modal_type.clone();
                             self.apply_modal_selection(modal_type, String::new());
-                            // Focus should return to the model picker button
-                            self.change_focus(DashboardFocusState::DraftTask(0));
-                            if let Some(card) = self.draft_cards.get_mut(0) {
-                                card.focus_element = CardFocusElement::ModelSelector;
+                            // Focus should return to the model picker button (if a draft card exists)
+                            if !self.draft_cards.is_empty() {
+                                self.change_focus(DashboardFocusState::DraftTask(0));
+                                if let Some(card) = self.draft_cards.get_mut(0) {
+                                    card.focus_element = CardFocusElement::ModelSelector;
+                                }
                             }
                             true
                         }
@@ -3116,8 +3153,17 @@ impl ViewModel {
                                     }
                                 });
 
+                            let input_value = modal.input_value.clone();
+                            let is_repo_search =
+                                matches!(self.modal_state, ModalState::RepositorySearch);
+
                             if let Some((modal_type, selected_option)) = selection {
                                 self.apply_modal_selection(modal_type, selected_option);
+                                true
+                            } else if is_repo_search && !input_value.is_empty() {
+                                // No matching suggestion is selected - try to accept
+                                // the raw typed input as a filesystem directory path.
+                                self.try_accept_repository_path(&input_value);
                                 true
                             } else {
                                 false
@@ -3656,8 +3702,16 @@ impl ViewModel {
                         }
                     });
 
+                let input_value = modal.input_value.clone();
+                let modal_type = modal.modal_type.clone();
+                let is_repo_search = matches!(self.modal_state, ModalState::RepositorySearch);
+
                 if let Some(selected_option) = selected_option {
-                    self.apply_modal_selection(modal.modal_type.clone(), selected_option);
+                    self.apply_modal_selection(modal_type, selected_option);
+                } else if is_repo_search && !input_value.is_empty() {
+                    // No matching suggestion selected - try to accept the raw
+                    // input as a filesystem directory path.
+                    self.try_accept_repository_path(&input_value);
                 }
                 return true;
             }
@@ -5201,6 +5255,12 @@ impl ViewModel {
                 self.repository_path_to_id = path_to_id;
                 self.loading_repositories = false;
                 self.repositories_receiver = None;
+
+                // Refresh modal if we are currently selecting repositories, to show the newly loaded ones
+                if self.modal_state == ModalState::RepositorySearch {
+                    self.open_modal(ModalState::RepositorySearch);
+                }
+
                 self.needs_redraw = true; // Trigger redraw to update UI
             }
         }
@@ -5211,54 +5271,120 @@ impl ViewModel {
                 self.available_branches = branches;
                 self.loading_branches = false;
                 self.branches_receiver = None;
+
+                // Refresh modal if we are currently selecting branches, to show the newly loaded ones
+                if self.modal_state == ModalState::BranchSearch {
+                    self.open_modal(ModalState::BranchSearch);
+                }
+
                 self.needs_redraw = true; // Trigger redraw to update UI
             }
         }
 
         // Check if agents have been loaded
         if let Some(receiver) = self.agents_receiver.as_mut() {
-            if let Ok(models) = receiver.try_recv() {
-                // If we got new models (e.g. from probe), update the list
-                // preserving the user's selection validity if possible is handled by UI
-                self.available_models = models;
-                tracing::info!(
-                    "Populated agent picker with {} models",
-                    self.available_models.len()
-                );
-                for card in &mut self.draft_cards {
-                    crate::view_model::arena::refresh_arena_state(card, &self.available_models);
-                }
+            match receiver.try_recv() {
+                Ok(models) => {
+                    // If we got new models (e.g. from probe), update the list
+                    // preserving the user's selection validity if possible is handled by UI
+                    self.available_models = models;
+                    tracing::info!(
+                        "Populated agent picker with {} models",
+                        self.available_models.len()
+                    );
+                    for card in &mut self.draft_cards {
+                        crate::view_model::arena::refresh_arena_state(
+                            card,
+                            &self.available_models,
+                        );
+                    }
 
-                // Resolve the software-level `agents` config into concrete
-                // `default_agents` now that we know which models are actually
-                // available.  All matching agents become *enabled* in the
-                // selector; only the first is preselected on the draft card.
-                self.settings.resolve_configured_agent_software(&self.available_models);
-                if self.settings.configured_agent_software.is_some() {
-                    if let Some(first_agent) = self
-                        .settings
-                        .default_agents
-                        .as_ref()
-                        .and_then(|agents| agents.first().cloned())
-                    {
-                        if let Some(draft) = self.draft_cards.first_mut() {
-                            if draft.selected_agents.len() <= 1 {
-                                let mut preselected = first_agent;
-                                preselected.count = 1;
-                                draft.selected_agents = vec![preselected];
+                    // Resolve the software-level `agents` config into concrete
+                    // `default_agents` now that we know which models are actually
+                    // available.  All matching agents become *enabled* in the
+                    // selector; only the first is preselected on the draft card.
+                    self.settings
+                        .resolve_configured_agent_software(&self.available_models);
+                    if self.settings.configured_agent_software.is_some() {
+                        if let Some(first_agent) = self
+                            .settings
+                            .default_agents
+                            .as_ref()
+                            .and_then(|agents| agents.first().cloned())
+                        {
+                            if let Some(draft) = self.draft_cards.first_mut() {
+                                if draft.selected_agents.len() <= 1 {
+                                    let mut preselected = first_agent;
+                                    preselected.count = 1;
+                                    draft.selected_agents = vec![preselected];
+                                }
                             }
                         }
                     }
-                }
 
-                // Refresh modal if we are currently selecting models, to show the newly discovered ones
-                if self.modal_state == ModalState::ModelSearch {
-                    self.open_modal(ModalState::ModelSearch);
-                }
+                    // Evict agents from draft cards whose software is no longer
+                    // available in the refreshed catalog.  Without this, a saved
+                    // default (e.g. Claude from a previous nix-devshell session)
+                    // stays in `selected_agents`, passes the launch_task
+                    // `!is_empty()` guard, and the spawn fails with
+                    // binary-not-found.
+                    let available_software: std::collections::HashSet<AgentSoftware> = self
+                        .available_models
+                        .iter()
+                        .map(|m| m.agent.software)
+                        .collect();
+                    for card in &mut self.draft_cards {
+                        card.selected_agents
+                            .retain(|a| available_software.contains(&a.agent.software));
+                    }
 
-                self.loading_models = false;
-                self.agents_receiver = None;
-                self.needs_redraw = true;
+                    // Auto-select the best available agent for fresh users when
+                    // `default_agents` is `None` (not explicitly configured).
+                    // Priority order: Claude > Codex > OpenCode > first available.
+                    if self.settings.default_agents.is_none() {
+                        if let Some(draft) = self.draft_cards.first_mut() {
+                            if draft.selected_agents.is_empty() && !self.available_models.is_empty()
+                            {
+                                let best = Self::pick_best_agent(&self.available_models);
+                                if let Some(agent) = best {
+                                    draft.selected_agents = vec![agent];
+                                }
+                            }
+                        }
+                    }
+
+                    // Warn the user if the catalog is empty so they understand
+                    // why no agents are available for selection.
+                    if self.available_models.is_empty() {
+                        self.status_bar.error_message = Some(
+                            "No agents found — install an agent binary or check your PATH"
+                                .to_string(),
+                        );
+                    }
+
+                    // Refresh modal if we are currently selecting models, to show the newly discovered ones
+                    if self.modal_state == ModalState::ModelSearch {
+                        self.open_modal(ModalState::ModelSearch);
+                    }
+
+                    self.loading_models = false;
+                    self.agents_receiver = None;
+                    self.needs_redraw = true;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    // Sender was dropped without sending (catalog refresh error:
+                    // network, auth, etc.).  Preserve the existing model list so
+                    // users don't lose a valid catalog on a transient failure.
+                    tracing::warn!(
+                        "Agent catalog sender was dropped — preserving {} existing models",
+                        self.available_models.len()
+                    );
+                    self.loading_models = false;
+                    self.agents_receiver = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    // Still waiting for results — nothing to do yet.
+                }
             }
         }
     }
@@ -5759,6 +5885,26 @@ impl ViewModel {
                 self.close_autocomplete_if_leaving_textarea(new_focus);
                 self.change_focus(new_focus);
             }
+            MouseAction::ModalSelectOption(index) => {
+                // Mouse click on a suggestion in a modal (e.g. repository search).
+                // Select the clicked option and apply the selection.
+                if let Some(modal) = self.active_modal.as_ref() {
+                    let option_text = modal
+                        .filtered_options
+                        .get(index)
+                        .and_then(|opt| {
+                            if let FilteredOption::Option { text, .. } = opt {
+                                Some(text.clone())
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(selected_text) = option_text {
+                        let modal_type = modal.modal_type.clone();
+                        self.apply_modal_selection(modal_type, selected_text);
+                    }
+                }
+            }
             _ => {
                 // TODO: Handle other mouse actions like ActivateGoButton, StopTask, Footer
             }
@@ -5855,25 +6001,63 @@ impl ViewModel {
             );
         }
 
+        let current_draft = self.get_focused_draft_card().map(|card| DraftTask {
+            id: card.id.clone(),
+            description: card.description.lines().join("\n"),
+            repository: card.repository.clone(),
+            branch: card.branch.clone(),
+            selected_agents: card.selected_agents.clone(),
+            created_at: card.created_at.clone(),
+            repository_id: card.repository_id.clone(),
+        });
+
         self.active_modal = create_modal_view_model(
             modal_state,
             &self.available_repositories,
             &self.available_branches,
             &self.available_models,
             &self.settings.default_agents,
-            &self.get_focused_draft_card().map(|card| DraftTask {
-                id: card.id.clone(),
-                description: card.description.lines().join("\n"),
-                repository: card.repository.clone(),
-                branch: card.branch.clone(),
-                selected_agents: card.selected_agents.clone(),
-                created_at: card.created_at.clone(),
-                repository_id: card.repository_id.clone(),
-            }),
+            &current_draft,
             self.settings.activity_rows(),
             self.word_wrap_enabled,
             self.show_autocomplete_border,
         );
+
+        // When opening the repository search modal with an empty repository list,
+        // show a hint that the user can type any directory path manually, and
+        // ensure the currently selected repository value stays selectable.
+        if matches!(modal_state, ModalState::RepositorySearch) {
+            if self.available_repositories.is_empty() {
+                self.status_bar.status_message =
+                    Some("No repositories found — type any directory path and press Enter".to_string());
+
+                if let Some(ref mut modal) = self.active_modal {
+                    modal.modal_type = ModalType::Search {
+                        placeholder: "Type a directory path and press Enter to select it"
+                            .to_string(),
+                    };
+
+                    // If there is a currently selected repository, add it as a
+                    // selectable option so the user can re-select it.
+                    if let Some(ref draft) = current_draft {
+                        if !draft.repository.is_empty() {
+                            let repo_text = draft.repository.clone();
+                            let already_present = modal.filtered_options.iter().any(|opt| {
+                                matches!(opt, FilteredOption::Option { text, .. } if text == &repo_text)
+                            });
+                            if !already_present {
+                                modal.filtered_options.push(FilteredOption::Option {
+                                    text: repo_text,
+                                    selected: false,
+                                    original_index: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         self.exit_confirmation_armed = false;
         self.update_footer();
         self.needs_redraw = true;
@@ -5985,6 +6169,54 @@ impl ViewModel {
         self.exit_confirmation_armed = false;
         self.needs_full_clear = true; // Force full terminal clear to remove modal artifacts
         self.update_footer();
+    }
+
+    /// Try to accept a raw input string as a repository directory path.
+    ///
+    /// Resolves relative paths to their canonical form, verifies the path
+    /// exists as a directory on disk, and either applies the selection
+    /// (closing the modal) or sets an error message and keeps the modal open.
+    fn try_accept_repository_path(&mut self, input: &str) {
+        let path = std::path::Path::new(input);
+
+        // Resolve relative paths to canonical absolute form.
+        let resolved = if path.is_relative() {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(path),
+                Err(_) => path.to_path_buf(),
+            }
+        } else {
+            path.to_path_buf()
+        };
+
+        if resolved.is_dir() {
+            // Canonicalize to get a clean absolute path.
+            let canonical = resolved
+                .canonicalize()
+                .unwrap_or(resolved)
+                .to_string_lossy()
+                .to_string();
+
+            // Apply the resolved path as the repository selection.
+            if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+                if let Some(card) = self.draft_cards.get_mut(idx) {
+                    card.repository_id = self.repository_path_to_id.get(&canonical).cloned();
+                    card.repository = canonical;
+                    card.repository_catalog_missing = false;
+                    card.focus_element = CardFocusElement::TaskDescription;
+                    card.on_content_changed();
+                }
+            }
+            self.close_modal();
+            if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+                self.change_focus(DashboardFocusState::DraftTask(idx));
+            }
+        } else {
+            // Directory does not exist - show error and keep modal open.
+            self.status_bar.error_message =
+                Some("Directory does not exist".to_string());
+            self.needs_redraw = true;
+        }
     }
 
     /// Select a repository from modal
@@ -6436,9 +6668,36 @@ impl ViewModel {
         had_changes
     }
 
-    /// Handle network messages (simplified since we don't use NetworkMsg anymore)
+    /// Handle network messages (simplified since we don't use NetworkMsg anymore).
+    ///
+    /// Filters the loaded repository list to remove:
+    /// - empty strings,
+    /// - paths under the OS temp directory,
+    /// - paths that do not exist as directories on disk,
+    /// - duplicate entries (first occurrence wins).
     pub fn handle_repositories_loaded(&mut self, repos: Vec<String>) {
-        self.available_repositories = repos;
+        let temp_root = std::env::temp_dir();
+        let mut seen = std::collections::HashSet::new();
+        self.available_repositories = repos
+            .into_iter()
+            .filter(|path| {
+                // Reject empty strings.
+                if path.is_empty() {
+                    return false;
+                }
+                // Reject paths under the OS temp directory.
+                let p = std::path::Path::new(path);
+                if p.starts_with(&temp_root) {
+                    return false;
+                }
+                // Reject paths that do not exist as directories.
+                if !p.is_dir() {
+                    return false;
+                }
+                // Reject duplicates (keep first occurrence).
+                seen.insert(path.clone())
+            })
+            .collect();
         self.loading_repositories = false;
     }
 
@@ -6836,7 +7095,7 @@ fn create_task_card_from_execution(
         .take(settings.activity_rows())
         .rev()
         .cloned()
-        .collect::<std::collections::VecDeque<_>>();
+        .collect::<Vec<_>>();
 
     let metadata = TaskMetadataViewModel {
         repository: task.repository.clone(),
@@ -6943,8 +7202,6 @@ fn create_task_card_from_execution(
         height: 1, // Will be calculated in the view layer
         card_type,
         recent_output,
-        arena_originated: arena.is_some(),
-        battle_complete: false,
         arena,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None, // Default focus for task cards (not used)
@@ -7136,7 +7393,7 @@ fn create_task_card_view_models(
                         .take(settings.activity_rows())
                         .rev()
                         .cloned()
-                        .collect::<std::collections::VecDeque<_>>();
+                        .collect::<Vec<_>>();
 
                     let arena =
                         crate::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
@@ -7153,8 +7410,6 @@ fn create_task_card_view_models(
                         height: calculate_card_height(&task_execution, settings),
                         card_type,
                         recent_output,
-                        arena_originated: arena.is_some(),
-                        battle_complete: false,
                         arena,
                         launch_command: None,
                         focus_element: TaskExecutionFocusState::None,
@@ -7389,6 +7644,148 @@ fn build_modal_options(
     }
 
     (filtered_options, selected_index)
+}
+
+/// Build filtered options for the repository search modal.
+///
+/// When the typed query looks like a filesystem path (starts with `/`, `./`, `~`,
+/// or ends with `/`), this function augments the standard repository list with
+/// directory suggestions obtained by scanning the filesystem.
+///
+/// - For a path ending with `/`, it lists the child directories of that directory
+///   and includes the directory itself as a selectable option.
+/// - For a partial name, it lists sibling directories whose names match the typed prefix.
+/// - Bare names without a path separator are resolved relative to the current
+///   working directory.
+///
+/// Returns a tuple of (filtered_options, selected_index) where selected_index
+/// is 0 (first item is auto-selected).
+fn build_repository_search_options(
+    available_repositories: &[String],
+    query: &str,
+) -> Vec<FilteredOption> {
+    let query_lower = query.to_lowercase();
+    let looks_like_path = query.starts_with('/')
+        || query.starts_with("./")
+        || query.starts_with("~/")
+        || query.ends_with('/');
+    // Bare names that don't contain a separator also get directory suggestions
+    // resolved relative to the current working directory.
+    let bare_name = !query.is_empty() && !query.contains('/');
+
+    // Start with standard filtered matches from the available repositories list.
+    let mut options: Vec<FilteredOption> = available_repositories
+        .iter()
+        .filter(|option| {
+            if query_lower.is_empty() {
+                true
+            } else {
+                option.to_lowercase().contains(&query_lower)
+            }
+        })
+        .cloned()
+        .map(|opt| FilteredOption::Option {
+            text: opt,
+            selected: false,
+            original_index: None,
+        })
+        .collect();
+
+    // Augment with directory suggestions when the input looks like a filesystem path
+    // or is a bare relative name.
+    if looks_like_path || bare_name {
+        let dir_suggestions = list_directory_suggestions(query);
+        // Collect existing option texts to avoid duplicates.
+        let existing: std::collections::HashSet<String> = options
+            .iter()
+            .filter_map(|opt| match opt {
+                FilteredOption::Option { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        for suggestion in dir_suggestions {
+            if !existing.contains(&suggestion) {
+                options.push(FilteredOption::Option {
+                    text: suggestion,
+                    selected: false,
+                    original_index: None,
+                });
+            }
+        }
+    }
+
+    options
+}
+
+/// List directory suggestions for a typed path prefix.
+///
+/// If the path ends with `/`, lists all child directories of that directory
+/// and includes the directory itself.
+/// Otherwise, treats the last path component as a prefix and lists sibling
+/// directories matching it.
+///
+/// Bare names (no path separator) are resolved relative to the current
+/// working directory. All returned paths are canonicalized to absolute form.
+fn list_directory_suggestions(typed: &str) -> Vec<String> {
+    if typed.is_empty() {
+        return Vec::new();
+    }
+
+    let path = std::path::Path::new(typed);
+
+    // Resolve the parent directory and optional filename prefix.
+    let (parent_dir, prefix) = if typed.ends_with('/') {
+        // User typed a complete directory path ending with `/`.
+        // List children of this directory and include the directory itself.
+        (std::path::PathBuf::from(typed), None)
+    } else if typed.contains('/') {
+        // User is in the middle of typing a child name.
+        let parent = path.parent().unwrap_or(std::path::Path::new("/"));
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        (parent.to_path_buf(), Some(file_name.to_lowercase()))
+    } else {
+        // Bare name without separator - resolve relative to current directory.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        (cwd, Some(typed.to_lowercase()))
+    };
+
+    let mut suggestions = Vec::new();
+
+    // If the parent directory itself is valid and we're listing children,
+    // include it as a selectable option.
+    if prefix.is_none() {
+        if let Ok(canonical) = parent_dir.canonicalize() {
+            suggestions.push(canonical.to_string_lossy().to_string());
+        }
+    }
+
+    // Read directory entries matching the prefix.
+    if let Ok(entries) = std::fs::read_dir(&parent_dir) {
+        for entry in entries.flatten() {
+            // Only include directories, not files.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+
+            let entry_name = entry.file_name().to_string_lossy().to_lowercase();
+            if let Some(ref pfx) = prefix {
+                if !entry_name.starts_with(pfx.as_str()) {
+                    continue;
+                }
+            }
+
+            // Canonicalize the entry path for a consistent absolute representation.
+            if let Ok(canonical) = entry.path().canonicalize() {
+                suggestions.push(canonical.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    suggestions.sort();
+    suggestions
 }
 
 fn create_footer_view_model(

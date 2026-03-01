@@ -713,38 +713,43 @@ impl ViewModel {
             return false;
         }
 
-        // Handle navigation for the specialized RepositorySelectorViewModel
+        // Handle navigation for the specialized RepositorySelectorViewModel.
+        // When the catalog selector has matching entries, navigate within it.
+        // When it has NO matches (e.g. the user typed a filesystem path that
+        // doesn't correspond to any catalog entry), fall through to navigate
+        // the directory suggestions in active_modal.filtered_options instead.
         if self.modal_state == ModalState::RepositorySearch {
             if let Some(repo_selector) = self.repository_selector.as_mut() {
                 let count = repo_selector.filtered_repositories.len();
-                if count == 0 {
-                    return false;
-                }
-                match direction {
-                    NavigationDirection::Next => {
-                        repo_selector.selected_index = (repo_selector.selected_index + 1) % count;
-                    }
-                    NavigationDirection::Previous => {
-                        if repo_selector.selected_index == 0 {
-                            repo_selector.selected_index = count - 1;
-                        } else {
-                            repo_selector.selected_index -= 1;
+                if count > 0 {
+                    match direction {
+                        NavigationDirection::Next => {
+                            repo_selector.selected_index =
+                                (repo_selector.selected_index + 1) % count;
+                        }
+                        NavigationDirection::Previous => {
+                            if repo_selector.selected_index == 0 {
+                                repo_selector.selected_index = count - 1;
+                            } else {
+                                repo_selector.selected_index -= 1;
+                            }
                         }
                     }
-                }
-                // Update is_selected flag on display items
-                for (idx, item) in repo_selector.filtered_repositories.iter_mut().enumerate() {
-                    item.is_selected = idx == repo_selector.selected_index;
-                }
+                    // Update is_selected flag on display items
+                    for (idx, item) in repo_selector.filtered_repositories.iter_mut().enumerate() {
+                        item.is_selected = idx == repo_selector.selected_index;
+                    }
 
-                // Sync the selected_index to active_modal for backwards compatibility
-                // with tests and other code that checks active_modal.selected_index
-                if let Some(modal) = self.active_modal.as_mut() {
-                    modal.selected_index = repo_selector.selected_index;
-                }
+                    // Sync the selected_index to active_modal for backwards compatibility
+                    // with tests and other code that checks active_modal.selected_index
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        modal.selected_index = repo_selector.selected_index;
+                    }
 
-                self.needs_redraw = true;
-                return true;
+                    self.needs_redraw = true;
+                    return true;
+                }
+                // count == 0 → fall through to active_modal.filtered_options navigation
             }
         }
 
@@ -1249,10 +1254,19 @@ impl ViewModel {
                 let new_query = format!("{}{}", repo_selector.search_query, ch);
                 repo_selector.set_search_query(&new_query);
 
-                // Sync the search query to active_modal.input_value for backwards compatibility
-                // with tests and other code that checks active_modal.input_value
+                // Sync the search query to active_modal.input_value and rebuild
+                // filtered_options with directory suggestions so that arrow-key
+                // navigation, Enter selection, and mouse clicks work on the
+                // directory suggestions visible in the modal.
                 if let Some(modal) = self.active_modal.as_mut() {
-                    modal.input_value = new_query;
+                    modal.input_value = new_query.clone();
+                    modal.filtered_options =
+                        Self::build_repository_search_filtered_options(
+                            &self.available_repositories,
+                            &new_query,
+                        );
+                    // Reset selected_index to 0 for the new filtered list.
+                    modal.selected_index = 0;
                 }
 
                 self.needs_redraw = true;
@@ -1474,10 +1488,16 @@ impl ViewModel {
                     new_query.pop();
                     repo_selector.set_search_query(&new_query);
 
-                    // Sync the search query to active_modal.input_value for backwards compatibility
-                    // with tests and other code that checks active_modal.input_value
+                    // Sync the search query to active_modal and rebuild filtered_options
+                    // with directory suggestions (mirrors the logic in handle_char_input).
                     if let Some(modal) = self.active_modal.as_mut() {
-                        modal.input_value = new_query;
+                        modal.input_value = new_query.clone();
+                        modal.filtered_options =
+                            Self::build_repository_search_filtered_options(
+                                &self.available_repositories,
+                                &new_query,
+                            );
+                        modal.selected_index = 0;
                     }
 
                     self.needs_redraw = true;
@@ -1839,8 +1859,9 @@ impl ViewModel {
                 return false; // Validation failed
             }
             if card.selected_agents.is_empty() {
-                self.status_bar.error_message =
-                    Some("At least one AI model must be selected".to_string());
+                self.status_bar.error_message = Some(
+                    "No agent model selected — click the AGENTS button to choose one".to_string(),
+                );
                 return false; // Validation failed
             }
 
@@ -2286,8 +2307,8 @@ impl ViewModel {
             return;
         };
 
-        let task_id = match task_card.lock() {
-            Ok(card) => card.id.clone(),
+        let (task_id, task_state) = match task_card.lock() {
+            Ok(card) => (card.id.clone(), card.metadata.state),
             Err(_) => {
                 tracing::warn!(task_index, "Interrupt requested for locked task card");
                 return;
@@ -2298,6 +2319,19 @@ impl ViewModel {
         if session_ids.is_empty() {
             session_ids.push(task_id.clone());
         }
+
+        // If the task is idle (Paused) or already in a terminal state, use
+        // `clear_task` (hard kill) instead of `stop_task` (graceful interrupt).
+        // A paused agent has no running prompt to interrupt, so clear is the
+        // only way to tear it down.
+        let use_clear = matches!(
+            task_state,
+            TaskState::Paused
+                | TaskState::Stopped
+                | TaskState::Completed
+                | TaskState::Failed
+                | TaskState::Cancelled
+        );
 
         self.change_focus(DashboardFocusState::ExistingTask(task_index));
         self.status_bar.status_message = Some(format!(
@@ -2313,11 +2347,17 @@ impl ViewModel {
         let ui_tx = self.ui_tx.clone();
         tokio::spawn(async move {
             for session_id in session_ids {
-                match task_manager.stop_task(&session_id).await {
+                let result = if use_clear {
+                    task_manager.clear_task(&session_id).await
+                } else {
+                    task_manager.stop_task(&session_id).await
+                };
+                match result {
                     TaskStopResult::Success => {
                         tracing::info!(
                             task_id = %task_id_for_logs,
                             session_id = %session_id,
+                            use_clear = %use_clear,
                             "Interrupt requested for task session"
                         );
                     }
@@ -2339,6 +2379,9 @@ impl ViewModel {
         });
     }
 
+    /// Mark the chosen arena side as the winner. Both sides persist -- no
+    /// stop or clear request is dispatched. The loser is simply marked with
+    /// `ArenaOutcome::Loser` so the UI can visually distinguish the two.
     fn keep_arena_side(
         &mut self,
         task_index: usize,
@@ -2349,9 +2392,7 @@ impl ViewModel {
             return;
         };
 
-        let (task_id, loser_session_id, message) = if let Ok(mut card) = task_card.lock() {
-            let task_id = card.id.clone();
-
+        let message = if let Ok(mut card) = task_card.lock() {
             let Some(arena) = card.arena.as_ref() else {
                 self.status_bar.status_message = None;
                 self.status_bar.error_message =
@@ -2367,75 +2408,34 @@ impl ViewModel {
                 return;
             }
 
-            let mapped_sessions = self.task_session_ids.get(&card.id).cloned().unwrap_or_default();
-
-            let left_session =
-                arena.left.session_id.clone().or_else(|| mapped_sessions.first().cloned());
-            let right_session =
-                arena.right.session_id.clone().or_else(|| mapped_sessions.get(1).cloned());
-
-            let (Some(left_session), Some(right_session)) = (left_session, right_session) else {
-                self.status_bar.status_message = None;
-                self.status_bar.error_message =
-                    Some("Arena sessions not ready yet; try again in a moment".to_string());
-                self.needs_redraw = true;
-                return;
-            };
-
-            let (winner_label, loser_label, loser_session_id) = match side {
+            let (winner_label, loser_label) = match side {
                 crate::view_model::task_execution::ArenaSide::Left => (
                     arena.left.agent.display_name(),
                     arena.right.agent.display_name(),
-                    right_session,
                 ),
                 crate::view_model::task_execution::ArenaSide::Right => (
                     arena.right.agent.display_name(),
                     arena.left.agent.display_name(),
-                    left_session,
                 ),
             };
 
-            let message = Some(format!("Kept {}; stopping {}", winner_label, loser_label));
+            let message = format!("Kept {}; {} marked as loser", winner_label, loser_label);
 
             card.mark_arena_winner(side);
 
-            (task_id, loser_session_id, message)
+            message
         } else {
             tracing::warn!(task_index, "Arena keep requested for locked task card");
             return;
         };
 
         self.change_focus(DashboardFocusState::ExistingTask(task_index));
-        self.status_bar.status_message = message;
+        self.status_bar.status_message = Some(message);
         self.status_bar.error_message = None;
         self.needs_redraw = true;
 
-        let task_manager = Arc::clone(&self.task_manager);
-        let ui_tx = self.ui_tx.clone();
-        tokio::spawn(async move {
-            match task_manager.stop_task(&loser_session_id).await {
-                TaskStopResult::Success => {
-                    tracing::info!(
-                        task_id = %task_id,
-                        session_id = %loser_session_id,
-                        "Arena keep: stop requested for losing session"
-                    );
-                }
-                TaskStopResult::Failure { error } => {
-                    tracing::warn!(
-                        task_id = %task_id,
-                        session_id = %loser_session_id,
-                        error = %error,
-                        "Arena keep: stop request failed"
-                    );
-                    let _ = ui_tx.send(Msg::TaskStopFailed {
-                        task_id,
-                        session_id: loser_session_id,
-                        error,
-                    });
-                }
-            }
-        });
+        // No stop/clear is dispatched. Both arena sessions persist so the user
+        // can continue reprompting either side even after a winner is chosen.
     }
 
     fn focus_task_window(&mut self, task_id: &str) -> bool {
@@ -2955,6 +2955,13 @@ impl ViewModel {
             return false;
         }
 
+        // Collect session IDs before removing the card so we can dispatch
+        // clear requests to the task manager for proper cleanup.
+        let mut session_ids = self.task_session_ids.get(&task_id).cloned().unwrap_or_default();
+        if session_ids.is_empty() {
+            session_ids.push(task_id.clone());
+        }
+
         self.task_cards.remove(task_index);
         self.task_session_ids.remove(&task_id);
         self.task_focus_session_cursor.remove(&task_id);
@@ -2973,6 +2980,37 @@ impl ViewModel {
         // diff mechanism won't clear cells from the old layout (stale text artifacts).
         self.needs_full_clear = true;
         self.needs_redraw = true;
+
+        // Dispatch clear_task for each session so the backend tears down the
+        // process and cleans up resources. This is fire-and-forget: the card
+        // is already removed from the UI.
+        // Guard: only spawn if inside a Tokio runtime (tests may not have one).
+        if let Ok(_handle) = tokio::runtime::Handle::try_current() {
+            let task_manager = Arc::clone(&self.task_manager);
+            let task_id_for_logs = task_id.clone();
+            tokio::spawn(async move {
+                for session_id in session_ids {
+                    match task_manager.clear_task(&session_id).await {
+                        TaskStopResult::Success => {
+                            tracing::info!(
+                                task_id = %task_id_for_logs,
+                                session_id = %session_id,
+                                "Delete: clear requested for task session"
+                            );
+                        }
+                        TaskStopResult::Failure { error } => {
+                            tracing::warn!(
+                                task_id = %task_id_for_logs,
+                                session_id = %session_id,
+                                error = %error,
+                                "Delete: clear request failed"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+
         true
     }
 
@@ -3063,6 +3101,7 @@ impl ViewModel {
                             card.branch_missing = false;
 
                             card.focus_element = CardFocusElement::TaskDescription;
+                            card.on_content_changed();
 
                             // Store the repo path for branch loading after we drop the card borrow
                             new_repo_for_branch_load = new_repo_path;
@@ -3501,6 +3540,8 @@ pub enum Msg {
     },
     /// Periodic timer tick for animations/updates
     Tick,
+    /// Bracketed paste event from the terminal
+    Paste(String),
     /// Application lifecycle events
     Quit,
 }
@@ -3891,6 +3932,11 @@ pub struct ViewModel {
 
     _pending_bubbled_operation: Option<KeyboardOperation>, // underscore: reserved for future bubbling chain handling
     _bubbled_operation_consumed: bool, // underscore: reserved for future bubbling chain handling
+
+    /// When true, mouse events are not forwarded to dashboard hit-test targets.
+    /// Set when the user focuses an agent tmux pane (e.g. via F1) and cleared
+    /// automatically on the next key event received by the dashboard.
+    dashboard_mouse_handoff_suspended: bool,
 }
 
 impl ViewModel {
@@ -3912,6 +3958,26 @@ impl ViewModel {
         }
 
         normalized
+    }
+
+    /// Pick the best agent from the available models for auto-selection.
+    /// Priority: Claude > Codex > OpenCode > first available agent.
+    fn pick_best_agent(available: &[AgentChoice]) -> Option<AgentChoice> {
+        use AgentSoftware::*;
+        let priority = [Claude, Codex, Opencode];
+        for software in &priority {
+            if let Some(agent) = available.iter().find(|a| a.agent.software == *software) {
+                let mut choice = agent.clone();
+                choice.count = 1;
+                return Some(choice);
+            }
+        }
+        // Fall back to the first available agent if none of the preferred ones are present.
+        available.first().map(|a| {
+            let mut choice = a.clone();
+            choice.count = 1;
+            choice
+        })
     }
 
     fn sanitize_default_agents_for_draft(mut agents: Vec<AgentChoice>) -> Vec<AgentChoice> {
@@ -4064,21 +4130,12 @@ impl ViewModel {
         let initial_global_focus = DashboardFocusState::DraftTask(0); // Focus on the single draft task
         let initial_card_focus = CardFocusElement::TaskDescription; // Initially focus the text area within the card
 
-        // Create initial draft card
+        // Create initial draft card.
+        // When `default_agents` is `None` (fresh user), the draft card starts
+        // with no pre-selected agents.  The best available agent will be
+        // auto-selected once the catalog loads in `check_background_loading`.
         let default_agents = Self::sanitize_default_agents_for_draft(
-            settings.default_agents.clone().unwrap_or_else(|| {
-            vec![AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5.2-codex".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: Some("GPT-5.2 Codex".to_string()),
-                acp_stdio_launch_command: None,
-            }]
-            }),
+            settings.default_agents.clone().unwrap_or_default(),
         );
         let draft_cards = vec![Self::create_draft_task_internal(
             Arc::clone(&workspace_files),
@@ -4257,6 +4314,7 @@ impl ViewModel {
             temp_launch_options: None,
             _pending_bubbled_operation: None,
             _bubbled_operation_consumed: false,
+            dashboard_mouse_handoff_suspended: false,
         };
 
         for card in &mut viewmodel.draft_cards {
@@ -4366,6 +4424,14 @@ impl ViewModel {
 
                 if had_activity_changes || autocomplete_changed {
                     self.needs_redraw = true;
+                }
+            }
+            Msg::Paste(text) => {
+                // Handle bracketed paste: insert the text into the focused textarea
+                // by synthesising individual character key events.
+                for ch in text.chars() {
+                    let key_event = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+                    let _ = self.update(Msg::Key(key_event));
                 }
             }
             Msg::Quit => {
@@ -4756,30 +4822,62 @@ impl ViewModel {
                 // because repository_selector uses its own filtered_repositories and selected_index
                 // while active_modal uses filtered_options which are NOT updated by navigation
                 if self.modal_state == ModalState::RepositorySearch {
-                    if let Some(repo_selector) = &self.repository_selector {
-                        if let Some(selected_item) =
-                            repo_selector.filtered_repositories.get(repo_selector.selected_index)
-                        {
-                            // Get the corresponding display string from repository_display_to_info
-                            // The display string is formatted with emoji, name, and branch
-                            let display_string = self
-                                .repository_display_to_info
+                    // First try: check if the repository_selector has a matched catalog item.
+                    let catalog_match = self.repository_selector.as_ref().and_then(|rs| {
+                        rs.filtered_repositories.get(rs.selected_index).map(|item| {
+                            self.repository_display_to_info
                                 .iter()
                                 .find(|(_, (path, id))| {
-                                    *id == selected_item.id || *path == selected_item.full_path
+                                    *id == item.id || *path == item.full_path
                                 })
                                 .map(|(display, _)| display.clone())
-                                .unwrap_or_else(|| selected_item.full_path.clone());
+                                .unwrap_or_else(|| item.full_path.clone())
+                        })
+                    });
 
-                            // Apply the selection and close the modal
-                            self.apply_modal_selection(
-                                ModalType::Search {
-                                    placeholder: String::new(),
-                                },
-                                display_string,
-                            );
+                    if let Some(display_string) = catalog_match {
+                        self.apply_modal_selection(
+                            ModalType::Search {
+                                placeholder: String::new(),
+                            },
+                            display_string,
+                        );
+                        return true;
+                    }
+
+                    // Second try: check if the active_modal has a selected suggestion
+                    // (e.g. a directory suggestion from build_repository_search_options).
+                    if let Some(modal) = self.active_modal.as_ref() {
+                        let modal_selection = modal
+                            .filtered_options
+                            .iter()
+                            .find(|opt| {
+                                matches!(opt, FilteredOption::Option { selected: true, .. })
+                            })
+                            .and_then(|opt| {
+                                if let FilteredOption::Option { text, .. } = opt {
+                                    Some(text.clone())
+                                } else {
+                                    None
+                                }
+                            });
+
+                        if let Some(selected_text) = modal_selection {
+                            let modal_type = modal.modal_type.clone();
+                            self.apply_modal_selection(modal_type, selected_text);
                             return true;
                         }
+                    }
+
+                    // Third try: accept the raw typed input as a filesystem path.
+                    let input_value = self
+                        .active_modal
+                        .as_ref()
+                        .map(|m| m.input_value.clone())
+                        .unwrap_or_default();
+                    if !input_value.is_empty() {
+                        self.try_accept_repository_path(&input_value);
+                        return true;
                     }
                 }
 
@@ -4788,6 +4886,7 @@ impl ViewModel {
                 // because branch_selector uses its own filtered_branches and selected_index
                 // while active_modal uses filtered_options which are NOT updated by navigation
                 if self.modal_state == ModalState::BranchSearch {
+                    // First try: check if the branch_selector has a matched item.
                     if let Some(branch_selector) = &self.branch_selector {
                         if let Some(selected_item) =
                             branch_selector.filtered_branches.get(branch_selector.selected_index)
@@ -4803,6 +4902,24 @@ impl ViewModel {
                             );
                             return true;
                         }
+                    }
+
+                    // Second try: accept the raw typed input as a free-text branch name.
+                    // This allows users to type a new branch name that doesn't exist
+                    // in the available branches list.
+                    let input_value = self
+                        .active_modal
+                        .as_ref()
+                        .map(|m| m.input_value.clone())
+                        .unwrap_or_default();
+                    if !input_value.is_empty() {
+                        self.apply_modal_selection(
+                            ModalType::Search {
+                                placeholder: String::new(),
+                            },
+                            input_value,
+                        );
+                        return true;
                     }
                 }
 
@@ -7661,6 +7778,12 @@ impl ViewModel {
     }
 
     /// Handle a mouse click that was resolved to a semantic action by the view layer.
+    ///
+    /// This method performs two important guards:
+    /// 1. When dashboard mouse handoff is suspended (user is in an agent tmux pane),
+    ///    only certain critical actions are allowed through.
+    /// 2. The actual action is delegated to `perform_mouse_action`, which may apply
+    ///    additional focus-based guards.
     pub fn handle_mouse_click(
         &mut self,
         action: MouseAction,
@@ -7668,6 +7791,18 @@ impl ViewModel {
         row: u16,
         bounds: &ratatui::layout::Rect,
     ) -> bool {
+        // When dashboard mouse handoff is suspended (e.g., user is in agent tmux pane),
+        // block draft-targeting actions. Only allow critical actions like task management.
+        if self.is_dashboard_mouse_handoff_suspended()
+            && !Self::mouse_action_allowed_when_suspended(&action)
+        {
+            debug!(
+                "Blocking mouse action {:?} while dashboard mouse handoff is suspended",
+                action
+            );
+            return false;
+        }
+
         self.clear_exit_confirmation();
 
         match action.clone() {
@@ -8262,62 +8397,149 @@ impl ViewModel {
                     let is_in_place_mode = working_copy_mode == "in-place";
 
                     if is_in_place_mode {
-                        let current_branch_ref = if current_branch.is_empty() {
-                            None
+                        // Only apply the restriction if we have a valid current branch
+                        // (not the placeholder "-" and not empty). If the current branch
+                        // is the placeholder, we look for a branch with is_current=true instead.
+                        let valid_current_branch = if current_branch.is_empty() || current_branch == "-" {
+                            // Fall back to finding the branch with is_current flag
+                            self.available_branches.iter().find(|b| b.is_current).map(|b| b.name.clone())
                         } else {
-                            Some(current_branch.as_str())
+                            // Use the explicitly selected branch
+                            Some(current_branch.clone())
                         };
-                        new_selector.set_in_place_restricted(current_branch_ref);
+
+                        // Only apply restriction if we found a valid current branch
+                        if let Some(ref branch_name) = valid_current_branch {
+                            new_selector.set_in_place_restricted(Some(branch_name.as_str()));
+                        }
                     }
 
                     // The is_current flag is already set in the branch data, so the ✓
                     // will appear on the correct branch (the one checked out in git)
                     self.branch_selector = Some(new_selector);
+
+                    // Sync filtered_branches to active_modal.filtered_options for backwards
+                    // compatibility with tests and other code that checks active_modal.filtered_options
+                    if let Some(ref branch_selector) = self.branch_selector {
+                        if let Some(ref mut modal) = self.active_modal {
+                            modal.filtered_options = branch_selector
+                                .filtered_branches
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, item)| FilteredOption::Option {
+                                    text: item.name.clone(),
+                                    selected: idx == branch_selector.selected_index,
+                                    original_index: Some(idx),
+                                })
+                                .collect();
+                        }
+                    }
                 }
             }
         }
 
         // Check if agents have been loaded
         if let Some(receiver) = self.agents_receiver.as_mut() {
-            if let Ok(agents) = receiver.try_recv() {
-                self.available_models = agents;
-                tracing::info!(
-                    "Populated agent picker with {} models",
-                    self.available_models.len()
-                );
-                for card in &mut self.draft_cards {
-                    crate::view_model::arena::refresh_arena_state(card, &self.available_models);
-                }
+            match receiver.try_recv() {
+                Ok(agents) => {
+                    self.available_models = agents;
+                    tracing::info!(
+                        "Populated agent picker with {} models",
+                        self.available_models.len()
+                    );
+                    for card in &mut self.draft_cards {
+                        crate::view_model::arena::refresh_arena_state(
+                            card,
+                            &self.available_models,
+                        );
+                    }
 
-                // Resolve the software-level `agents` config into concrete
-                // `default_agents` now that we know which models are actually
-                // available.  All matching agents become *enabled* in the
-                // selector; only the first is preselected on the draft card.
-                self.settings.resolve_configured_agent_software(&self.available_models);
-                if self.settings.configured_agent_software.is_some() {
-                    if let Some(first_agent) = self
-                        .settings
-                        .default_agents
-                        .as_ref()
-                        .and_then(|agents| agents.first().cloned())
-                    {
-                        if let Some(draft) = self.draft_cards.first_mut() {
-                            if draft.selected_agents.len() <= 1 {
-                                let mut preselected = first_agent;
-                                preselected.count = 1;
-                                draft.selected_agents = vec![preselected];
+                    // Resolve the software-level `agents` config into concrete
+                    // `default_agents` now that we know which models are actually
+                    // available.  All matching agents become *enabled* in the
+                    // selector; only the first is preselected on the draft card.
+                    self.settings
+                        .resolve_configured_agent_software(&self.available_models);
+                    if self.settings.configured_agent_software.is_some() {
+                        if let Some(first_agent) = self
+                            .settings
+                            .default_agents
+                            .as_ref()
+                            .and_then(|agents| agents.first().cloned())
+                        {
+                            if let Some(draft) = self.draft_cards.first_mut() {
+                                if draft.selected_agents.len() <= 1 {
+                                    let mut preselected = first_agent;
+                                    preselected.count = 1;
+                                    draft.selected_agents = vec![preselected];
+                                }
                             }
                         }
                     }
-                }
 
-                // Refresh modal if we are currently selecting models, to show the newly discovered ones
-                if self.modal_state == ModalState::ModelSearch {
-                    self.open_modal(ModalState::ModelSearch);
+                    // Evict agents from draft cards whose software is no longer
+                    // available in the refreshed catalog.  Without this, a saved
+                    // default (e.g. Claude from a previous nix-devshell session)
+                    // stays in `selected_agents`, passes the launch_task
+                    // `!is_empty()` guard, and the spawn fails with
+                    // binary-not-found.
+                    let available_software: std::collections::HashSet<AgentSoftware> = self
+                        .available_models
+                        .iter()
+                        .map(|m| m.agent.software)
+                        .collect();
+                    for card in &mut self.draft_cards {
+                        card.selected_agents
+                            .retain(|a| available_software.contains(&a.agent.software));
+                    }
+
+                    // Auto-select the best available agent for fresh users when
+                    // `default_agents` is `None` (not explicitly configured).
+                    // Priority order: Claude > Codex > OpenCode > first available.
+                    if self.settings.default_agents.is_none() {
+                        if let Some(draft) = self.draft_cards.first_mut() {
+                            if draft.selected_agents.is_empty()
+                                && !self.available_models.is_empty()
+                            {
+                                let best = Self::pick_best_agent(&self.available_models);
+                                if let Some(agent) = best {
+                                    draft.selected_agents = vec![agent];
+                                }
+                            }
+                        }
+                    }
+
+                    // Warn the user if the catalog is empty so they understand
+                    // why no agents are available for selection.
+                    if self.available_models.is_empty() {
+                        self.status_bar.error_message = Some(
+                            "No agents found — install an agent binary or check your PATH"
+                                .to_string(),
+                        );
+                    }
+
+                    // Refresh modal if we are currently selecting models, to show the newly discovered ones
+                    if self.modal_state == ModalState::ModelSearch {
+                        self.open_modal(ModalState::ModelSearch);
+                    }
+                    self.loading_models = false;
+                    self.agents_receiver = None;
+                    self.needs_redraw = true; // Trigger redraw to update UI
                 }
-                self.loading_models = false;
-                self.agents_receiver = None;
-                self.needs_redraw = true; // Trigger redraw to update UI
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    // Sender was dropped without sending (catalog refresh error:
+                    // network, auth, etc.).  Preserve the existing model list so
+                    // users don't lose a valid catalog on a transient failure.
+                    tracing::warn!(
+                        "Agent catalog sender was dropped — preserving {} existing models",
+                        self.available_models.len()
+                    );
+                    self.loading_models = false;
+                    self.agents_receiver = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    // Still waiting for results — nothing to do yet.
+                }
             }
         }
     }
@@ -8683,8 +8905,23 @@ impl ViewModel {
     }
 
     /// Perform mouse action (similar to main.rs perform_mouse_action)
+    ///
+    /// Draft-targeting actions (modals for repository, branch, model selection, and launch)
+    /// are blocked when focus is currently on an existing task. This prevents accidental
+    /// focus-stealing when the user intends to interact with task cards.
     pub fn perform_mouse_action(&mut self, action: MouseAction) {
         debug!("Processing mouse action: {:?}", action);
+
+        // Guard: Draft-only modal/focus actions must be blocked when focus is not on draft.
+        // This prevents accidentally stealing focus from existing task cards.
+        if Self::is_draft_only_action(&action) && !self.is_focus_on_draft() {
+            debug!(
+                "Blocking draft-only mouse action {:?} while focus is on {:?}",
+                action, self.focus_element
+            );
+            return;
+        }
+
         match action {
             MouseAction::SelectCard(idx) => {
                 self.selected_card = idx;
@@ -8719,6 +8956,12 @@ impl ViewModel {
                 if let Some(task_id) = task_id {
                     let _ = self.focus_task_window(&task_id);
                 }
+
+                // Suspend dashboard mouse capture so the agent tmux pane receives mouse events.
+                // This is done unconditionally: even if focus_task_window fails to locate the
+                // pane, the user likely wants to interact with tmux directly.
+                self.settings.mouse_enabled = Some(false);
+                self.suspend_dashboard_mouse_handoff();
             }
             MouseAction::StopTask(task_index) => {
                 self.request_stop_task(task_index);
@@ -9158,13 +9401,34 @@ impl ViewModel {
     /// Change the current focus state and update dependent UI elements
     /// This should be used instead of directly setting focus_element
     pub fn change_focus(&mut self, new_focus: DashboardFocusState) {
+        // Guard against setting focus on an out-of-bounds draft/existing card.
+        // This can happen when draft cards are deleted but callers still try
+        // to focus DraftTask(0).  Fall back to FilterBarLine which is always
+        // valid regardless of card count.
+        let validated_focus = match new_focus {
+            DashboardFocusState::DraftTask(idx) if idx >= self.draft_cards.len() => {
+                if !self.task_cards.is_empty() {
+                    DashboardFocusState::ExistingTask(0)
+                } else {
+                    DashboardFocusState::FilterBarLine
+                }
+            }
+            DashboardFocusState::ExistingTask(idx) if idx >= self.task_cards.len() => {
+                if !self.draft_cards.is_empty() {
+                    DashboardFocusState::DraftTask(0)
+                } else {
+                    DashboardFocusState::FilterBarLine
+                }
+            }
+            other => other,
+        };
         if matches!(
-            new_focus,
+            validated_focus,
             DashboardFocusState::ExistingTask(_) | DashboardFocusState::TaskCard(_)
         ) {
             self.task_list_follow_focus = true;
         }
-        self.focus_element = new_focus;
+        self.focus_element = validated_focus;
         self.update_footer();
         self.needs_redraw = true;
     }
@@ -9205,7 +9469,6 @@ impl ViewModel {
             }
         }
 
-<<<<<<< HEAD
         // Initialize repository selector if opening RepositorySearch modal
         if matches!(modal_state, ModalState::RepositorySearch) {
             // Get current repository ID from the focused draft card (if any)
@@ -9219,6 +9482,7 @@ impl ViewModel {
                     current_repo_id.as_deref(),
                 ),
             );
+
         } else {
             // Clear repository selector for other modals
             self.repository_selector = None;
@@ -9380,6 +9644,44 @@ impl ViewModel {
             self.word_wrap_enabled,
             self.show_autocomplete_border,
         );
+
+        // When opening the repository search modal with an empty repository list,
+        // show a hint that the user can type any directory path manually, update
+        // the placeholder, and ensure the currently selected repository value
+        // stays selectable.
+        if matches!(modal_state, ModalState::RepositorySearch)
+            && self.available_repositories.is_empty()
+        {
+            self.status_bar.status_message = Some(
+                "No repositories found \u{2014} type any directory path and press Enter"
+                    .to_string(),
+            );
+
+            if let Some(ref mut modal) = self.active_modal {
+                modal.modal_type = ModalType::Search {
+                    placeholder: "Type a directory path and press Enter to select it".to_string(),
+                };
+
+                // If there is a currently selected repository, add it as a
+                // selectable option so the user can re-select it.
+                if let Some(ref draft) = current_draft {
+                    if !draft.repository.is_empty() {
+                        let repo_text = draft.repository.clone();
+                        let already_present = modal.filtered_options.iter().any(|opt| {
+                            matches!(opt, FilteredOption::Option { text, .. } if text == &repo_text)
+                        });
+                        if !already_present {
+                            modal.filtered_options.push(FilteredOption::Option {
+                                text: repo_text,
+                                selected: false,
+                                original_index: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         self.exit_confirmation_armed = false;
     }
 
@@ -10204,9 +10506,79 @@ impl ViewModel {
     }
 
     /// Handle network messages (simplified since we don't use NetworkMsg anymore)
+    /// Handle loaded repository list.
+    ///
+    /// Filters the list to remove empty strings, paths under the OS temp
+    /// directory, paths that do not exist as directories, and duplicates
+    /// (first occurrence wins).
     pub fn handle_repositories_loaded(&mut self, repos: Vec<String>) {
-        self.available_repositories = repos;
+        let temp_root = std::env::temp_dir();
+        let mut seen = std::collections::HashSet::new();
+        self.available_repositories = repos
+            .into_iter()
+            .filter(|path| {
+                if path.is_empty() {
+                    return false;
+                }
+                let p = std::path::Path::new(path);
+                if p.starts_with(&temp_root) {
+                    return false;
+                }
+                if !p.is_dir() {
+                    return false;
+                }
+                seen.insert(path.clone())
+            })
+            .collect();
         self.loading_repositories = false;
+    }
+
+    /// Try to accept a raw input string as a repository directory path.
+    ///
+    /// Resolves relative paths to their canonical form, verifies the path
+    /// exists as a directory on disk, and either applies the selection
+    /// (closing the modal) or sets an error message and keeps the modal open.
+    fn try_accept_repository_path(&mut self, input: &str) {
+        let path = std::path::Path::new(input);
+        let resolved = if path.is_relative() {
+            match std::env::current_dir() {
+                Ok(cwd) => cwd.join(path),
+                Err(_) => path.to_path_buf(),
+            }
+        } else {
+            path.to_path_buf()
+        };
+
+        if resolved.is_dir() {
+            let canonical = resolved
+                .canonicalize()
+                .unwrap_or(resolved)
+                .to_string_lossy()
+                .to_string();
+
+            if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+                if let Some(card) = self.draft_cards.get_mut(idx) {
+                    // Look up repository ID from the display-to-info mapping.
+                    // The mapping stores (path, id) tuples; find the entry whose path matches.
+                    card.repository_id = self
+                        .repository_display_to_info
+                        .values()
+                        .find(|(path, _)| path == &canonical)
+                        .map(|(_, id)| id.clone());
+                    card.repository = canonical;
+                    card.repository_catalog_missing = false;
+                    card.focus_element = CardFocusElement::TaskDescription;
+                    card.on_content_changed();
+                }
+            }
+            self.close_modal(true);
+            if let DashboardFocusState::DraftTask(idx) = self.focus_element {
+                self.change_focus(DashboardFocusState::DraftTask(idx));
+            }
+        } else {
+            self.status_bar.error_message = Some("Directory does not exist".to_string());
+            self.needs_redraw = true;
+        }
     }
 
     pub fn handle_branches_loaded(&mut self, branches: Vec<ah_domain_types::Branch>) {
@@ -11538,6 +11910,9 @@ impl ViewModel {
             info,
             height: 10,
             card_type,
+            recent_output: Vec::new(),
+            arena: None,
+            launch_command: None,
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
             token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
@@ -11562,4 +11937,306 @@ fn create_status_bar_view_model(
         error_message: error_message.cloned(),
         status_message: status_message.cloned(),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tmux cleanup helpers
+//
+// These associated functions live on `ViewModel` so `dashboard_loop` can call
+// them during startup (to reap orphans from a previous crash) and during
+// shutdown (to clean up windows/sessions created by the current process).
+// They are intentionally best-effort: failures are logged and swallowed.
+// ---------------------------------------------------------------------------
+
+impl ViewModel {
+    /// Return a `Command` pre-configured to talk to the correct tmux server
+    /// socket (respecting `AH_TMUX_SOCKET` / test isolation).
+    pub fn tmux_command() -> Command {
+        let socket = ah_mux::tmux::resolve_tmux_socket();
+        let mut cmd = Command::new("tmux");
+        cmd.args(["-L", &socket]);
+        cmd
+    }
+
+    /// Kill all tmux windows whose name starts with the `ah-task` prefix.
+    ///
+    /// This is idempotent: if no such windows exist the call is a harmless
+    /// no-op. Errors are logged at `debug` level because they are expected
+    /// when tmux is not running or has no matching windows.
+    pub fn best_effort_kill_all_ah_tmux_windows() {
+        // List all windows in the format "session:window_index window_name"
+        let output = match Self::tmux_command()
+            .args(["list-windows", "-a", "-F", "#{session_name}:#{window_index} #{window_name}"])
+            .output()
+        {
+            Ok(o) if o.status.success() => o,
+            Ok(_) | Err(_) => return, // tmux not running or no server — nothing to do
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.splitn(2, ' ').collect();
+            if parts.len() == 2 && parts[1].starts_with("ah-task") {
+                let target = parts[0]; // "session:window_index"
+                debug!(target = %target, name = %parts[1], "Killing orphaned ah-task tmux window");
+                let _ = Self::tmux_command()
+                    .args(["kill-window", "-t", target])
+                    .output();
+            }
+        }
+    }
+
+    /// Kill all tmux sessions whose name starts with `ah-`.
+    ///
+    /// Best-effort cleanup for orphaned dashboard sessions. Like the window
+    /// variant above, errors are silently swallowed.
+    pub fn best_effort_kill_all_ah_tmux_sessions() {
+        let output = match Self::tmux_command()
+            .args(["list-sessions", "-F", "#{session_name}"])
+            .output()
+        {
+            Ok(o) if o.status.success() => o,
+            Ok(_) | Err(_) => return,
+        };
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for session_name in stdout.lines() {
+            let trimmed = session_name.trim();
+            if trimmed.starts_with("ah-") {
+                debug!(session = %trimmed, "Killing orphaned ah- tmux session");
+                let _ = Self::tmux_command()
+                    .args(["kill-session", "-t", trimmed])
+                    .output();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Mouse handoff suspension
+    //
+    // When the user focuses an agent tmux pane (e.g. via the FocusDashboard
+    // shortcut), mouse capture in the dashboard is suspended so the agent pane
+    // receives mouse events instead. The suspension is cleared automatically
+    // when the dashboard receives a keyboard event, indicating the user has
+    // returned.
+    // -----------------------------------------------------------------------
+
+    /// Returns `true` while mouse events should *not* be forwarded to
+    /// dashboard hit-test targets (i.e. the user is in an agent pane).
+    pub fn is_dashboard_mouse_handoff_suspended(&self) -> bool {
+        self.dashboard_mouse_handoff_suspended
+    }
+
+    /// Suspend mouse event forwarding to dashboard targets.
+    pub fn suspend_dashboard_mouse_handoff(&mut self) {
+        self.dashboard_mouse_handoff_suspended = true;
+    }
+
+    /// Resume normal mouse event forwarding to dashboard targets.
+    pub fn clear_dashboard_mouse_handoff_suspension(&mut self) {
+        self.dashboard_mouse_handoff_suspended = false;
+    }
+
+    /// Returns `true` when the given mouse action should still be processed
+    /// even while the dashboard mouse handoff is suspended.
+    ///
+    /// Certain critical actions (like stopping a task, viewing task info, or
+    /// switching between task cards) must remain clickable regardless of
+    /// suspension state so the user can always regain control.
+    ///
+    /// Draft-card interactions (index 0: editing, selectors, draft focus) are
+    /// blocked because those modify state that shouldn't change while an
+    /// operation is pending.
+    pub fn mouse_action_allowed_when_suspended(action: &MouseAction) -> bool {
+        match action {
+            // Task card selection is allowed; draft card (index 0) is blocked.
+            MouseAction::SelectCard(idx) => *idx != 0,
+            // Task management actions are always allowed.
+            MouseAction::OpenTaskWindow(_)
+            | MouseAction::StopTask(_)
+            | MouseAction::DeleteTask(_)
+            | MouseAction::OpenTaskInfo(_)
+            | MouseAction::ArenaKeepLeft(_)
+            | MouseAction::ArenaKeepRight(_)
+            | MouseAction::Footer(_) => true,
+            // All other actions (draft editing, modal activation, etc.) are blocked.
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if the action targets draft-card controls and should only
+    /// be executed when focus is already on the draft (DraftTask(0)).
+    ///
+    /// These actions force focus to draft and open draft-specific modals. If
+    /// executed while focus is on an existing task, they would steal focus
+    /// unexpectedly.
+    pub fn is_draft_only_action(action: &MouseAction) -> bool {
+        matches!(
+            action,
+            MouseAction::ActivateRepositoryModal
+                | MouseAction::ActivateBranchModal
+                | MouseAction::ActivateModelModal
+                | MouseAction::ActivateOpponentModelModal
+                | MouseAction::ActivateAdvancedOptionsModal
+                | MouseAction::LaunchTask
+                | MouseAction::ToggleArenaMode
+                | MouseAction::FocusDraftTextarea(_)
+        )
+    }
+
+    /// Returns `true` if current focus is on a draft card element.
+    ///
+    /// Draft-related focus states include the draft task area itself, as well
+    /// as the repository/branch/model buttons which are part of the draft card
+    /// configuration UI.
+    fn is_focus_on_draft(&self) -> bool {
+        matches!(
+            self.focus_element,
+            DashboardFocusState::DraftTask(_)
+                | DashboardFocusState::RepositoryButton
+                | DashboardFocusState::BranchButton
+                | DashboardFocusState::ModelButton
+        )
+    }
+
+    /// Build filtered options for the repository search modal.
+    ///
+    /// Combines the standard repository list (filtered by the query) with
+    /// filesystem directory suggestions when the input looks like a path.
+    /// After building, the first option is marked as selected so that
+    /// arrow-key navigation and Enter selection work immediately.
+    fn build_repository_search_filtered_options(
+        available_repositories: &[String],
+        query: &str,
+    ) -> Vec<FilteredOption> {
+        let query_lower = query.to_lowercase();
+        let looks_like_path = query.starts_with('/')
+            || query.starts_with("./")
+            || query.starts_with("~/")
+            || query.ends_with('/');
+        // Bare names that don't contain a separator also get directory suggestions
+        // resolved relative to the current working directory.
+        let bare_name = !query.is_empty() && !query.contains('/');
+
+        // Start with standard filtered matches from the available repositories list.
+        let mut options: Vec<FilteredOption> = available_repositories
+            .iter()
+            .filter(|option| {
+                if query_lower.is_empty() {
+                    true
+                } else {
+                    option.to_lowercase().contains(&query_lower)
+                }
+            })
+            .cloned()
+            .map(|opt| FilteredOption::Option {
+                text: opt,
+                selected: false,
+                original_index: None,
+            })
+            .collect();
+
+        // Augment with directory suggestions when the input looks like a filesystem
+        // path or is a bare relative name.
+        if looks_like_path || bare_name {
+            let dir_suggestions = list_directory_suggestions(query);
+            // Collect existing option texts to avoid duplicates.
+            let existing: std::collections::HashSet<String> = options
+                .iter()
+                .filter_map(|opt| match opt {
+                    FilteredOption::Option { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            for suggestion in dir_suggestions {
+                if !existing.contains(&suggestion) {
+                    options.push(FilteredOption::Option {
+                        text: suggestion,
+                        selected: false,
+                        original_index: None,
+                    });
+                }
+            }
+        }
+
+        // Auto-select the first option so arrow-key and Enter work immediately.
+        if !options.is_empty() {
+            if let FilteredOption::Option { selected, .. } = &mut options[0] {
+                *selected = true;
+            }
+        }
+
+        options
+    }
+}
+
+/// List directory suggestions for a typed path prefix.
+///
+/// If the path ends with `/`, lists all child directories of that directory
+/// and includes the directory itself.
+/// Otherwise, treats the last path component as a prefix and lists sibling
+/// directories matching it.
+///
+/// Bare names (no path separator) are resolved relative to the current
+/// working directory. All returned paths are canonicalized to absolute form.
+fn list_directory_suggestions(typed: &str) -> Vec<String> {
+    if typed.is_empty() {
+        return Vec::new();
+    }
+
+    let path = std::path::Path::new(typed);
+
+    // Resolve the parent directory and optional filename prefix.
+    let (parent_dir, prefix) = if typed.ends_with('/') {
+        // User typed a complete directory path ending with `/`.
+        // List children of this directory and include the directory itself.
+        (std::path::PathBuf::from(typed), None)
+    } else if typed.contains('/') {
+        // User is in the middle of typing a child name.
+        let parent = path.parent().unwrap_or(std::path::Path::new("/"));
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        (parent.to_path_buf(), Some(file_name.to_lowercase()))
+    } else {
+        // Bare name without separator - resolve relative to current directory.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        (cwd, Some(typed.to_lowercase()))
+    };
+
+    let mut suggestions = Vec::new();
+
+    // If the parent directory itself is valid and we're listing children,
+    // include it as a selectable option.
+    if prefix.is_none() {
+        if let Ok(canonical) = parent_dir.canonicalize() {
+            suggestions.push(canonical.to_string_lossy().to_string());
+        }
+    }
+
+    // Read directory entries matching the prefix.
+    if let Ok(entries) = std::fs::read_dir(&parent_dir) {
+        for entry in entries.flatten() {
+            // Only include directories, not files.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+
+            let entry_name = entry.file_name().to_string_lossy().to_lowercase();
+            if let Some(ref pfx) = prefix {
+                if !entry_name.starts_with(pfx.as_str()) {
+                    continue;
+                }
+            }
+
+            // Canonicalize the entry path for a consistent absolute representation.
+            if let Ok(canonical) = entry.path().canonicalize() {
+                suggestions.push(canonical.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    suggestions.sort();
+    suggestions
 }

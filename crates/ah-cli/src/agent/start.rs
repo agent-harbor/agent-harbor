@@ -33,11 +33,18 @@ use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 /// isolated workspace. When a path contains any of these patterns, workspace
 /// preparation should be skipped to prevent double-isolation.
 ///
-/// The patterns correspond to different snapshot providers:
-/// - `git-worktrees/` - Git worktree-based isolation
-/// - `agentfs/` - AgentFS FUSE-based isolation
-/// - `zfs/` - ZFS snapshot-based isolation
-/// - `btrfs/` - Btrfs snapshot-based isolation
+/// The patterns correspond to different snapshot providers and storage locations:
+///
+/// Cache-based patterns (under `~/.cache/ah/`):
+/// - `/.cache/ah/git-worktrees/` - Git worktree-based isolation
+/// - `/.cache/ah/agentfs/` - AgentFS FUSE-based isolation
+/// - `/.cache/ah/zfs/` - ZFS snapshot-based isolation
+/// - `/.cache/ah/btrfs/` - Btrfs snapshot-based isolation
+///
+/// Root-based clone patterns (for clones stored outside user home):
+/// - `/ah-zfs-clones/` - ZFS clones in a dedicated root directory
+/// - `/ah-btrfs-clones/` - Btrfs clones in a dedicated root directory
+/// - `/ah-git-worktrees/` - Git worktrees in a dedicated root directory
 const ISOLATION_PATH_PATTERNS: &[&str] = &[
     "/.cache/ah/git-worktrees/",
     "/.cache/ah/agentfs/",
@@ -760,19 +767,27 @@ impl AgentStartArgs {
                     }
                 }
 
-                // Propagate critical environment variables from parent process.
-                // These are set by `ah agent record` to enable event forwarding from
-                // sandboxed processes back to the task manager socket.
-                // Without these, the sandboxed agent cannot communicate events.
-                if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
+                // Propagate task manager socket configuration to sandboxed processes.
+                // These values come from CLI args (--task-manager-socket, --session-id) which
+                // fall back to env vars (AH_TASK_MANAGER_SOCKET, AH_SESSION_ID). The env vars
+                // were removed earlier in this function to prevent leakage to other child
+                // processes, but we captured the values in self.task_manager_socket and
+                // self.session_id via clap's env fallback before removal.
+                // Without these, the sandboxed agent cannot communicate events back to the
+                // task manager (e.g., REST server).
+                if let Some(ref socket_path) = self.task_manager_socket {
                     tracing::info!(
-                        socket_path = %socket_path,
+                        socket_path = %socket_path.display(),
                         "Linux sandbox: propagating AH_TASK_MANAGER_SOCKET to sandboxed process"
                     );
-                    env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_path));
+                    env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_path.to_string_lossy().to_string()));
                 }
-                if let Ok(session_id) = std::env::var("AH_SESSION_ID") {
-                    env_vars.push(("AH_SESSION_ID".to_string(), session_id));
+                if let Some(ref session_id) = self.session_id {
+                    tracing::info!(
+                        session_id = %session_id,
+                        "Linux sandbox: propagating AH_SESSION_ID to sandboxed process"
+                    );
+                    env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
                 }
 
                 let allow_network = self.allow_network.unwrap_or(false);
@@ -2498,36 +2513,54 @@ mod tests {
 
     /// Verifies the constant ISOLATION_PATH_PATTERNS contains all expected patterns.
     ///
-    /// This test serves as documentation and ensures all four snapshot providers
-    /// have corresponding detection patterns.
+    /// This test serves as documentation and ensures all snapshot providers
+    /// have corresponding detection patterns for both cache-based and root-based
+    /// isolation directories.
     ///
     /// @tag workspace
     /// @tag unit
     #[test]
     fn test_isolation_path_patterns_completeness() {
-        // Verify all expected patterns are present
+        // Verify all expected cache-based patterns are present (under ~/.cache/ah/)
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/git-worktrees/"),
-            "git-worktrees pattern should be defined"
+            "git-worktrees cache pattern should be defined"
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/agentfs/"),
-            "agentfs pattern should be defined"
+            "agentfs cache pattern should be defined"
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/zfs/"),
-            "zfs pattern should be defined"
+            "zfs cache pattern should be defined"
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/btrfs/"),
-            "btrfs pattern should be defined"
+            "btrfs cache pattern should be defined"
         );
 
-        // Verify we have exactly 4 patterns (one per snapshot provider)
+        // Verify root-based clone directories are also recognized
+        // These are used when clones are stored outside the user's home directory
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/ah-zfs-clones/"),
+            "zfs root clones pattern should be defined"
+        );
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/ah-btrfs-clones/"),
+            "btrfs root clones pattern should be defined"
+        );
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/ah-git-worktrees/"),
+            "git-worktrees root clones pattern should be defined"
+        );
+
+        // Verify we have exactly 7 patterns:
+        // - 4 cache-based patterns (one per snapshot provider)
+        // - 3 root-based clone patterns (for zfs, btrfs, and git-worktrees)
         assert_eq!(
             super::ISOLATION_PATH_PATTERNS.len(),
-            4,
-            "Should have exactly 4 isolation path patterns"
+            7,
+            "Should have exactly 7 isolation path patterns"
         );
     }
 }

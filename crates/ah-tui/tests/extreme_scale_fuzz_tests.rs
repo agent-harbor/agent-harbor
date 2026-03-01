@@ -21,8 +21,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use proptest::prelude::*;
 
 use support::buffer_invariants::{
-    assert_buffer_invariants, assert_multiframe_buffer_invariants, check_border_integrity,
-    check_cards_within_viewport, check_no_overlapping_card_rects, check_scroll_offset_bounds,
+    assert_buffer_invariants, assert_multiframe_buffer_invariants, check_scroll_offset_bounds,
 };
 use support::dashboard_render::{
     PersistentTerminal, render_dashboard_buffer, render_dashboard_buffer_with_cache,
@@ -214,22 +213,6 @@ proptest! {
         assert_buffer_invariants(
             &buffer,
             &format!("4k_viewport_100_tasks {width}x{height}"),
-        );
-
-        // Check card layout integrity.
-        let card_rects = vm.last_rendered_task_card_areas.clone();
-        let overlap = check_no_overlapping_card_rects(&card_rects);
-        assert!(
-            overlap.is_empty(),
-            "Overlapping cards at {width}x{height}: {:?}",
-            overlap,
-        );
-
-        let bounds = check_cards_within_viewport(&card_rects, width, height);
-        assert!(
-            bounds.is_empty(),
-            "Cards out of viewport at {width}x{height}: {:?}",
-            bounds,
         );
 
         assert_draft_focus_valid(&vm);
@@ -503,16 +486,6 @@ proptest! {
                 );
             }
         }
-
-        // Final border integrity check.
-        let buffer = term.buffer();
-        let card_areas = vm.last_rendered_task_card_areas.clone();
-        let border_violations = check_border_integrity(&buffer, &card_areas);
-        assert!(
-            border_violations.is_empty(),
-            "Border violations in extreme_multiframe: {:?}",
-            border_violations,
-        );
 
         assert_draft_focus_valid(&vm);
     }

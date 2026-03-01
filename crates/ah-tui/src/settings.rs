@@ -182,6 +182,9 @@ pub enum KeyboardOperation {
 
     /// Open the global branch switcher modal (Ctrl+B)
     OpenBranchSwitcher,
+
+    /// Switch focus back to the main dashboard window (F1)
+    FocusDashboard,
 }
 
 impl KeyboardOperation {
@@ -277,6 +280,7 @@ impl KeyboardOperation {
             KeyboardOperation::DeleteCurrentTask => "shortcut-delete-current-task",
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
+            KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
         }
     }
 
@@ -366,6 +370,7 @@ impl KeyboardOperation {
             KeyboardOperation::DeleteCurrentTask => "Delete current task",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
+            KeyboardOperation::FocusDashboard => "Focus dashboard window",
         }
     }
 }
@@ -1107,6 +1112,10 @@ impl KeymapConfig {
                 KeyboardOperation::OpenBranchSwitcher,
                 vec!["Ctrl+Shift+B".to_string(), "Cmd+Shift+B".to_string()],
             ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::FocusDashboard,
+                vec!["F1".to_string()],
+            ),
         ]
     }
 
@@ -1198,6 +1207,7 @@ impl KeymapConfig {
             KeyboardOperation::NavigateRight => &self.navigate_right,
             KeyboardOperation::OpenRepositorySwitcher => &self.open_repository_switcher,
             KeyboardOperation::OpenBranchSwitcher => &self.open_branch_switcher,
+            KeyboardOperation::FocusDashboard => &self.focus_dashboard,
         };
 
         if let Some(bindings) = bindings {
@@ -1389,6 +1399,9 @@ impl KeymapConfig {
             KeyboardOperation::OpenBranchSwitcher => {
                 self.open_branch_switcher.clone().unwrap_or_default()
             }
+            KeyboardOperation::FocusDashboard => {
+                self.focus_dashboard.clone().unwrap_or_default()
+            }
         }
     }
 }
@@ -1496,6 +1509,7 @@ impl Default for KeymapConfig {
             delete_current_task: None,
             open_repository_switcher: None,
             open_branch_switcher: None,
+            focus_dashboard: None,
         };
 
         // Populate the config with parsed default bindings
@@ -1686,6 +1700,9 @@ impl Default for KeymapConfig {
                     KeyboardOperation::OpenBranchSwitcher => {
                         config.open_branch_switcher = Some(matchers)
                     }
+                    KeyboardOperation::FocusDashboard => {
+                        config.focus_dashboard = Some(matchers)
+                    }
                 }
             }
         }
@@ -1803,6 +1820,9 @@ pub struct KeymapConfig {
     pub open_repository_switcher: Option<Vec<KeyMatcher>>,
     /// Open the global branch switcher modal (Ctrl+Shift+B)
     pub open_branch_switcher: Option<Vec<KeyMatcher>>,
+
+    /// Switch focus to the dashboard window (F1)
+    pub focus_dashboard: Option<Vec<KeyMatcher>>,
 }
 
 /// Main settings configuration structure
@@ -1893,6 +1913,9 @@ pub struct Settings {
 
     /// Record agent session output (default: false)
     pub record_output: Option<bool>,
+
+    /// Whether arena mode launches skip interactive confirmation (default: false)
+    pub agent_arena_non_interactive: Option<bool>,
 }
 
 impl Default for Settings {
@@ -1925,6 +1948,7 @@ impl Default for Settings {
             // Sandbox and recording settings default to false for safety
             allow_network: Some(DEFAULT_ALLOW_NETWORK),
             record_output: Some(DEFAULT_RECORD_OUTPUT),
+            agent_arena_non_interactive: None,
         }
     }
 }
@@ -2146,6 +2170,11 @@ impl Settings {
         self.record_output.unwrap_or(DEFAULT_RECORD_OUTPUT)
     }
 
+    /// Get the arena_non_interactive setting (defaults to false)
+    pub fn arena_non_interactive(&self) -> bool {
+        self.agent_arena_non_interactive.unwrap_or(false)
+    }
+
     /// Resolve the software-level `configured_agent_software` filter into
     /// concrete `default_agents` entries using the freshly-discovered
     /// `available_models` from the agent catalog.
@@ -2232,6 +2261,7 @@ impl std::fmt::Display for KeyMatcher {
             KeyCode::End => "End".to_string(),
             KeyCode::PageUp => "PageUp".to_string(),
             KeyCode::PageDown => "PageDown".to_string(),
+            KeyCode::F(n) => format!("F{}", n),
             _ => "Unknown".to_string(),
         };
 

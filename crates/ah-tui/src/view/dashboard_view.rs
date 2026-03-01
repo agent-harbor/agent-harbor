@@ -42,7 +42,7 @@ use crate::view::autocomplete::{render_autocomplete, render_autocomplete_ghost};
 use crate::view::colors::brighten_color;
 use crate::view::draft_card;
 use crate::view::header::render_agent_harbor_ascii_logo;
-use crate::view::text_utils::sanitize_single_line;
+use crate::view::text_utils::{sanitize_single_line, truncate_with_ellipsis};
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
 use crate::view_model::{DashboardFocusState, TaskCardType};
@@ -71,6 +71,29 @@ const DRAW_CAP_PADDING: bool = false;
 const BOLD_UNSELECTED_BUTTONS: bool = false;
 
 // ============================================================================
+// TASK CARD HIT ZONES
+// ============================================================================
+
+/// Hit zone rectangles returned from rendering a task card.
+///
+/// These rects are used to register interactive areas for mouse actions:
+/// - `title_rect`: The title box area - clicking opens the task window
+/// - `stop_rect`: The Stop/Interrupt/Kill/Clear button area
+/// - `arena_keep_left_rect`: The "Keep Left" button for arena cards
+/// - `arena_keep_right_rect`: The "Keep Right" button for arena cards
+#[derive(Debug, Default)]
+struct TaskCardHitZones {
+    /// The title box hit zone - triggers OpenTaskWindow
+    title_rect: Option<Rect>,
+    /// The stop/action button hit zone - triggers StopTask/DeleteTask
+    stop_rect: Option<Rect>,
+    /// Arena "Keep Left" button hit zone - triggers ArenaKeepLeft
+    arena_keep_left_rect: Option<Rect>,
+    /// Arena "Keep Right" button hit zone - triggers ArenaKeepRight
+    arena_keep_right_rect: Option<Rect>,
+}
+
+// ============================================================================
 // HELPER FUNCTIONS
 // ============================================================================
 
@@ -89,6 +112,31 @@ fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::st
             cell.set_char(ch);
             cell.set_fg(color);
         }
+    }
+}
+
+/// Returns the width (in chars) of the action label for a given task state.
+///
+/// The action label is state-dependent:
+/// - Running/active states: " Interrupt " (11 chars)
+/// - Paused/idle states:    " Kill "      (6 chars)
+/// - Terminal states:       " Clear "     (7 chars)
+/// - Other/None:            " Stop "      (6 chars, fallback)
+fn action_label_width_for_state(state: Option<TaskState>) -> usize {
+    match state {
+        Some(
+            TaskState::Queued
+            | TaskState::Provisioning
+            | TaskState::Running
+            | TaskState::Resuming,
+        ) => " Interrupt ".len(),
+        Some(
+            TaskState::Pausing | TaskState::Paused | TaskState::Stopping | TaskState::Stopped,
+        ) => " Kill ".len(),
+        Some(
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged,
+        ) => " Clear ".len(),
+        _ => " Stop ".len(), // Fallback for Draft or None
     }
 }
 
@@ -257,6 +305,20 @@ pub fn render(
         tasks_area_unpadded
     };
 
+    // Calculate task grid column count based on available width.
+    // Each column needs at least MIN_TASK_CARD_WIDTH characters (title box + action
+    // button + borders) plus a 1-column gap between columns. Multi-column rendering
+    // currently only affects navigation helpers (up/down arrow wrapping); the visual
+    // layout remains single-column for now.
+    const MIN_TASK_CARD_WIDTH: u16 = 50;
+    let task_grid_columns = if tasks_area.width > MIN_TASK_CARD_WIDTH * 2 {
+        // Room for 2 columns with a 1-column gap
+        2
+    } else {
+        1
+    };
+    view_model.task_grid_columns = task_grid_columns;
+
     // Calculate filter bar height based on control variables
     let filter_bar_height = {
         let mut height = 1; // Middle line always present
@@ -332,6 +394,25 @@ pub fn render(
     view_model.visible_area_height = tasks_area.height;
     view_model.needs_scrollbar = total_content_height > tasks_area.height;
 
+    // Compute maximum valid scroll offset (row-based scrolling).
+    // The max_row_offset is the largest index from which at least one full item
+    // is still visible on screen. If all content fits, max_row_offset = 0.
+    let max_row_offset = if items_with_height.is_empty() {
+        0
+    } else {
+        // Find the last valid scroll index: the highest index such that
+        // at least one item starting from that index fits in the viewport.
+        let mut max_offset = 0;
+        for (start_idx, (_, first_item_height)) in items_with_height.iter().enumerate() {
+            // Check if at least one full item fits when starting from start_idx
+            if *first_item_height <= tasks_area.height {
+                max_offset = start_idx;
+            }
+        }
+        max_offset as u16
+    };
+    view_model.task_list_max_row_offset = max_row_offset;
+
     let focused_item_index = match view_model.focus_element {
         DashboardFocusState::FilterBarSeparator
         | DashboardFocusState::FilterBarLine
@@ -368,8 +449,9 @@ pub fn render(
     };
 
     let mut scroll_index = view_model.scroll_offset as usize;
-    if scroll_index >= items_with_height.len() {
-        scroll_index = 0;
+    // Clamp scroll_index to valid range: at most max_row_offset and within items count
+    if scroll_index > max_row_offset as usize || scroll_index >= items_with_height.len() {
+        scroll_index = max_row_offset as usize;
     }
 
     if let Some(focused_index) = focused_item_index {
@@ -386,7 +468,31 @@ pub fn render(
                 last_visible = idx;
             }
             if focused_index > last_visible {
-                scroll_index = focused_index;
+                // The focused item is not visible from the current scroll position.
+                // Find the earliest scroll position that includes the focused item
+                // in the viewport, preserving as much preceding context as possible.
+                let mut best_scroll = focused_index;
+                for candidate in (0..=focused_index).rev() {
+                    let mut h: u16 = 0;
+                    let mut includes_focused = false;
+                    for (idx, (_, item_h)) in
+                        items_with_height.iter().enumerate().skip(candidate)
+                    {
+                        if h.saturating_add(*item_h) > tasks_area.height {
+                            break;
+                        }
+                        h = h.saturating_add(*item_h);
+                        if idx == focused_index {
+                            includes_focused = true;
+                        }
+                    }
+                    if includes_focused {
+                        best_scroll = candidate;
+                    } else {
+                        break;
+                    }
+                }
+                scroll_index = best_scroll;
             }
         }
     }
@@ -428,7 +534,7 @@ pub fn render(
             DisplayItem::Task(id) => {
                 // Find and render the card using fast lookup
                 if let Some(card_info) = view_model.find_task_card_info(id.as_str()) {
-                    let (card_index, draft_layout, stop_rect, task_state) = match card_info
+                    let (card_index, draft_layout, task_hit_zones, task_state) = match card_info
                         .card_type
                     {
                         TaskCardTypeEnum::Draft => {
@@ -449,24 +555,32 @@ pub fn render(
 
                             // Store textarea area for autocomplete positioning
                             view_model.last_textarea_area = Some(layout.textarea);
-                            (0, Some(layout), None, None) // Draft card is always at index 0
+                            (0, Some(layout), TaskCardHitZones::default(), None) // Draft card is always at index 0
                         }
                         TaskCardTypeEnum::Task => {
                             if let Ok(card_guard) = view_model.task_cards[card_info.index].lock() {
                                 let is_selected = matches!(view_model.focus_element, DashboardFocusState::ExistingTask(idx) if idx == card_info.index);
                                 let task_state = card_guard.task.state;
-                                let stop_rect =
+                                let hit_zones =
                                     render_task_card(frame, rect, &card_guard, &theme, is_selected);
-                                (card_info.index + 1, None, stop_rect, Some(task_state)) // Task cards start at index 1 (after draft)
+                                (card_info.index + 1, None, hit_zones, Some(task_state)) // Task cards start at index 1 (after draft)
                             } else {
-                                (card_info.index + 1, None, None, None)
+                                (card_info.index + 1, None, TaskCardHitZones::default(), None)
                             }
                         }
                     };
 
                     // Add interactive area for the card (registered first so textarea/buttons can override)
                     hit_registry.register(rect, MouseAction::SelectCard(card_index));
-                    if let Some(stop_rect) = stop_rect {
+
+                    // Register task card hit zones (for task cards)
+                    // Register the title box for OpenTaskWindow
+                    if let Some(title_rect) = task_hit_zones.title_rect {
+                        hit_registry.register(title_rect, MouseAction::OpenTaskWindow(card_info.index));
+                    }
+
+                    // Register stop/delete button
+                    if let Some(stop_rect) = task_hit_zones.stop_rect {
                         let action = match task_state {
                             Some(TaskState::Completed)
                             | Some(TaskState::Failed)
@@ -477,11 +591,20 @@ pub fn render(
                         hit_registry.register(stop_rect, action);
                     }
 
+                    // Register arena keep buttons
+                    if let Some(keep_left_rect) = task_hit_zones.arena_keep_left_rect {
+                        hit_registry.register(keep_left_rect, MouseAction::ArenaKeepLeft(card_info.index));
+                    }
+                    if let Some(keep_right_rect) = task_hit_zones.arena_keep_right_rect {
+                        hit_registry.register(keep_right_rect, MouseAction::ArenaKeepRight(card_info.index));
+                    }
+
                     // For regular task cards, also register a small info button
                     // region in the header that opens the read-only Task Info
                     // modal for that card when clicked.
                     if let TaskCardTypeEnum::Task = card_info.card_type {
-                        if let Some(info_rect) = task_info_button_rect(rect) {
+                        let action_label_width = action_label_width_for_state(task_state) as u16;
+                        if let Some(info_rect) = task_info_button_rect(rect, action_label_width) {
                             hit_registry
                                 .register(info_rect, MouseAction::OpenTaskInfo(card_info.index));
                         }
@@ -623,34 +746,36 @@ fn find_textarea_area_for_card(
 /// Render a task card using single-pass three-line title box rendering
 /// Compute the rectangular area for the task info button in the task card
 /// header. This is a clickable 3-line box positioned to the left of the
-/// Stop button in the three-line header area.
-fn task_info_button_rect(area: Rect) -> Option<Rect> {
+/// action button in the three-line header area.
+///
+/// `action_label_width` is the character count of the action label (e.g.
+/// `" Interrupt ".len()`) so the geometry adapts to variable-width labels.
+fn task_info_button_rect(area: Rect, action_label_width: u16) -> Option<Rect> {
     // Header is three lines tall starting at area.y. Info button is a
-    // 3-line box like the Stop button.
+    // 3-line box like the action button.
     let info_label = " Info ";
     let info_label_width: u16 = info_label.chars().count() as u16; // 6
     let info_box_width: u16 = info_label_width + 2; // box adds left/right caps
 
-    // Geometry constants must mirror the Stop button rendering below
-    let stop_label_width: u16 = " Stop ".chars().count() as u16; // 6
-    let stop_box_width: u16 = stop_label_width + 2; // box adds left/right caps
+    // Geometry constants must mirror the action button rendering below
+    let action_box_width: u16 = action_label_width + 2; // box adds left/right caps
 
-    if area.width <= stop_box_width + info_box_width + 4 {
+    if area.width <= action_box_width + info_box_width + 4 {
         // Not enough space to render a distinct info button
         return None;
     }
 
     // Rightmost visible character in the header (closing corner column)
     let right_x = area.x + area.width.saturating_sub(1);
-    // One column to the left is the connecting line; the stop box starts
+    // One column to the left is the connecting line; the action box starts
     // to the left of that.
-    let stop_box_x = right_x.saturating_sub(1 + stop_box_width);
-    if stop_box_x <= area.x + 2 {
+    let action_box_x = right_x.saturating_sub(1 + action_box_width);
+    if action_box_x <= area.x + 2 {
         return None;
     }
 
-    // Place the info box one space to the left of the stop box
-    let info_x = stop_box_x.saturating_sub(info_box_width + 1);
+    // Place the info box one space to the left of the action box
+    let info_x = action_box_x.saturating_sub(info_box_width + 1);
     Some(Rect {
         x: info_x,
         y: area.y, // all three header lines
@@ -665,28 +790,22 @@ fn render_task_card(
     card: &TaskExecutionViewModel,
     theme: &Theme,
     is_selected: bool,
-) -> Option<Rect> {
+) -> TaskCardHitZones {
     // Clear the area and set background
     frame.render_widget(Clear, area);
     frame.render_widget(Block::default().style(Style::default().bg(theme.bg)), area);
 
     let display_title = match card.card_type {
         TaskCardType::Active { .. } => {
-            // Active cards just show the title
-            if card.title.len() > 40 {
-                format!("{}...", &card.title[..37])
-            } else {
-                card.title.clone()
-            }
+            // Active cards just show the title, truncated to 40 display columns
+            // Use truncate_with_ellipsis for proper Unicode handling (multi-byte chars)
+            truncate_with_ellipsis(&card.title, 40)
         }
         TaskCardType::Completed { .. } | TaskCardType::Merged { .. } => {
             // Completed/merged cards show checkmark + title
-            let title = if card.title.len() > 35 {
-                // Leave space for checkmark
-                format!("{}...", &card.title[..32])
-            } else {
-                card.title.clone()
-            };
+            // Leave space for checkmark (2 columns for "✓ "), so truncate title to 35 columns
+            // Use truncate_with_ellipsis for proper Unicode handling (multi-byte chars)
+            let title = truncate_with_ellipsis(&card.title, 35);
             format!("✓ {}", title)
         }
     };
@@ -717,6 +836,7 @@ fn render_task_card(
     x += 2;
 
     // 2) Title box
+    let title_box_x = x;
     let title_width = crate::view::title_box::render_title_box_three_lines(
         frame,
         x,
@@ -725,22 +845,46 @@ fn render_task_card(
         border_fg,
         theme.text,
     );
+    // Create hit zone rect for the title box - clicking opens the task window
+    let title_rect = Rect {
+        x: title_box_x,
+        y: top_y,
+        width: title_width,
+        height: 3, // The title box spans 3 lines (top, mid, bottom)
+    };
     x += title_width;
 
-    // 3) Render action button (Stop for active, Clear for completed)
-    let is_stop_action = matches!(
+    // Apply success color to the checkmark icon for completed/merged cards.
+    // The title box renders the entire label in theme.text color, but the
+    // checkmark should use theme.success to provide a distinct visual cue.
+    if matches!(
+        card.card_type,
+        TaskCardType::Completed { .. } | TaskCardType::Merged { .. }
+    ) {
+        // The label starts at title_box_x + 2 (after "┤ " prefix)
+        let checkmark_x = title_box_x + 2;
+        if let Some(cell) = frame.buffer_mut().cell_mut((checkmark_x, main_y)) {
+            cell.set_fg(theme.success);
+        }
+    }
+
+    // 3) Render action button with state-dependent label:
+    //    - Running/active states: "Interrupt" (the agent is working, user can interrupt)
+    //    - Paused/idle states: "Kill" (the agent is idle/waiting, user can kill the session)
+    //    - Terminal states: "Clear" (remove the completed card from the dashboard)
+    let is_interrupt_action = matches!(
         card.task.state,
-        TaskState::Queued
-            | TaskState::Provisioning
-            | TaskState::Running
-            | TaskState::Pausing
-            | TaskState::Paused
-            | TaskState::Resuming
-            | TaskState::Stopping
-            | TaskState::Stopped
+        TaskState::Queued | TaskState::Provisioning | TaskState::Running | TaskState::Resuming
     );
-    let action_label = if is_stop_action {
-        Some(" Stop ")
+    let is_kill_action = matches!(
+        card.task.state,
+        TaskState::Pausing | TaskState::Paused | TaskState::Stopping | TaskState::Stopped
+    );
+    let is_destructive_action = is_interrupt_action || is_kill_action;
+    let action_label = if is_interrupt_action {
+        Some(" Interrupt ")
+    } else if is_kill_action {
+        Some(" Kill ")
     } else if matches!(
         card.task.state,
         TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged
@@ -770,7 +914,7 @@ fn render_task_card(
         let stop_x = x;
 
         // Render Info button box (3 lines) if there's enough space
-        if let Some(info_rect) = task_info_button_rect(area) {
+        if let Some(info_rect) = task_info_button_rect(area, stop_width as u16) {
             let info_label = " Info ";
             let info_width = info_label.chars().count();
             let info_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
@@ -803,8 +947,8 @@ fn render_task_card(
             draw_string_at(frame, info_rect.x, bottom_y, &bot_cap, border_fg);
         }
 
-        // Render Stop button box (3 lines)
-        let action_color = if is_stop_action {
+        // Render action button box (3 lines)
+        let action_color = if is_destructive_action {
             theme.error
         } else {
             theme.primary
@@ -921,7 +1065,88 @@ fn render_task_card(
     );
     draw_string_at(frame, area.x + area.width - 1, bottom_y, "╯", border_fg);
 
-    stop_rect
+    // Build and return the hit zones struct
+    // Arena keep buttons are rendered in the card body area when the task is
+    // an arena task with both sides still running.
+    let (arena_keep_left_rect, arena_keep_right_rect) = if let Some(arena) = &card.arena {
+        // Only show keep buttons if both arena sides are still running (not finalized)
+        if !arena.is_finalized() {
+            // Render arena keep buttons in the body area
+            // The buttons are rendered after the metadata/activity lines
+            // We compute their positions based on the body area
+            let body_start_y = area.y + 3; // After the 3-line header
+            let card_height = calculate_task_card_height(card);
+            let body_height = card_height.saturating_sub(4); // 3 for header, 1 for bottom border
+
+            // Place keep buttons in the last line of the body area, centered
+            // Format: "[ Keep Left ]   [ Keep Right ]"
+            let keep_left_label = " Keep Left ";
+            let keep_right_label = " Keep Right ";
+            let left_width = keep_left_label.len() as u16 + 2; // +2 for brackets
+            let right_width = keep_right_label.len() as u16 + 2;
+            let gap = 3u16; // Gap between buttons
+            let total_width = left_width + gap + right_width;
+
+            // Center the buttons horizontally in the body area
+            let inner_width = area.width.saturating_sub(4); // Account for borders and padding
+            if inner_width >= total_width && body_height >= 1 {
+                let start_x = area.x + 2 + (inner_width.saturating_sub(total_width)) / 2;
+                let button_y = body_start_y + body_height.saturating_sub(1);
+
+                // Render the keep buttons
+                let left_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
+                let right_style = Style::default().fg(theme.primary).add_modifier(Modifier::BOLD);
+
+                // Render "[ Keep Left ]"
+                draw_string_at(frame, start_x, button_y, "[", border_color);
+                for (i, ch) in keep_left_label.chars().enumerate() {
+                    if let Some(cell) = frame.buffer_mut().cell_mut((start_x + 1 + i as u16, button_y)) {
+                        cell.set_char(ch);
+                        cell.set_style(left_style);
+                    }
+                }
+                draw_string_at(frame, start_x + 1 + keep_left_label.len() as u16, button_y, "]", border_color);
+
+                // Render "[ Keep Right ]"
+                let right_x = start_x + left_width + gap;
+                draw_string_at(frame, right_x, button_y, "[", border_color);
+                for (i, ch) in keep_right_label.chars().enumerate() {
+                    if let Some(cell) = frame.buffer_mut().cell_mut((right_x + 1 + i as u16, button_y)) {
+                        cell.set_char(ch);
+                        cell.set_style(right_style);
+                    }
+                }
+                draw_string_at(frame, right_x + 1 + keep_right_label.len() as u16, button_y, "]", border_color);
+
+                let left_rect = Rect {
+                    x: start_x,
+                    y: button_y,
+                    width: left_width,
+                    height: 1,
+                };
+                let right_rect = Rect {
+                    x: right_x,
+                    y: button_y,
+                    width: right_width,
+                    height: 1,
+                };
+                (Some(left_rect), Some(right_rect))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    TaskCardHitZones {
+        title_rect: Some(title_rect),
+        stop_rect,
+        arena_keep_left_rect,
+        arena_keep_right_rect,
+    }
 }
 
 /// Render active task card content (metadata and activity)
@@ -949,11 +1174,30 @@ fn render_active_task_card(
         agent_strings.join(", ")
     };
 
-    let metadata_line = Line::from(vec![
+    // Status icon and label reflect the current task state:
+    // - Paused/Idle states show ⏸ (pause icon) with "Idle" label, warning color
+    // - Running/active states show ● (running dot), no extra label, warning color
+    let (status_icon, status_label, status_color) = match card.task.state {
+        TaskState::Paused | TaskState::Pausing | TaskState::Stopping | TaskState::Stopped => {
+            ("⏸ ", Some("Idle"), theme.warning)
+        }
+        _ => ("● ", None, theme.warning),
+    };
+
+    let mut metadata_spans = vec![
         Span::styled(
-            "● ",
-            Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
+            status_icon,
+            Style::default().fg(status_color).add_modifier(Modifier::BOLD),
         ),
+    ];
+    if let Some(label) = status_label {
+        metadata_spans.push(Span::styled(
+            label,
+            Style::default().fg(status_color).add_modifier(Modifier::BOLD),
+        ));
+        metadata_spans.push(Span::raw(" • "));
+    }
+    metadata_spans.extend([
         Span::styled(&card.metadata.repository, Style::default().fg(theme.muted)),
         Span::raw(" • "),
         Span::styled(&card.metadata.branch, Style::default().fg(theme.muted)),
@@ -962,6 +1206,7 @@ fn render_active_task_card(
         Span::raw(" • "),
         Span::styled(&card.metadata.timestamp, Style::default().fg(theme.muted)),
     ]);
+    let metadata_line = Line::from(metadata_spans);
 
     let id_line = Line::from(vec![
         Span::styled("ID: ", Style::default().fg(theme.muted)),

@@ -1903,8 +1903,21 @@ impl FsCore {
 
     pub fn snapshot_create_for_pid(&self, pid: &PID, name: Option<&str>) -> FsResult<SnapshotId> {
         let current_branch = self.branch_for_process(pid);
+        self.snapshot_create_for_branch(current_branch, name)
+    }
+
+    /// Create a snapshot of a specific branch.
+    ///
+    /// # Arguments
+    /// * `branch_id` - The branch to snapshot
+    /// * `name` - Optional label for the snapshot
+    pub fn snapshot_create_for_branch(
+        &self,
+        branch_id: BranchId,
+        name: Option<&str>,
+    ) -> FsResult<SnapshotId> {
         let branches = self.branches.lock().unwrap();
-        let branch = branches.get(&current_branch).ok_or(FsError::NotFound)?;
+        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
         let branch_root_id = branch.root_id;
         drop(branches);
 

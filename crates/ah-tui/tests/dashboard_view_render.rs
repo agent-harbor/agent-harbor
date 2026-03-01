@@ -184,9 +184,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
             activity_entries: activity,
             pause_delete_buttons: "".to_string(),
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: None,
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
@@ -240,12 +238,10 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         card_type: TaskCardType::Completed {
             delivery_indicators: "⎇ feature/payments".to_string(),
         },
-        recent_output: std::collections::VecDeque::from(vec![
+        recent_output: vec![
             "edit1".to_string(),
             "edit2".to_string(),
-        ]),
-        arena_originated: false,
-        battle_complete: false,
+        ],
         arena: None,
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
@@ -522,7 +518,7 @@ fn create_test_arena_card(
     right_state: TaskState,
     left_outcome: ArenaOutcome,
     right_outcome: ArenaOutcome,
-    battle_complete: bool,
+    _battle_complete: bool,
 ) -> TaskExecutionViewModel {
     let left_agent = AgentChoice {
         agent: AgentSoftwareBuild {
@@ -554,34 +550,34 @@ fn create_test_arena_card(
             session_id: Some("session-left-001".to_string()),
             state: left_state,
             outcome: left_outcome,
-            recent_output: std::collections::VecDeque::from(vec![
+            recent_output: vec![
                 "Analyzing codebase structure...".to_string(),
                 "Found 12 relevant files".to_string(),
-            ]),
+            ],
             started_at: None,
             stopped_at: None,
-            estimated_input_tokens: 1500,
-            estimated_output_tokens: 3200,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
         },
         right: ArenaSideViewModel {
             agent: right_agent.clone(),
             session_id: Some("session-right-001".to_string()),
             state: right_state,
             outcome: right_outcome,
-            recent_output: std::collections::VecDeque::from(vec![
+            recent_output: vec![
                 "Reading project structure...".to_string(),
                 "Identified 8 modules to modify".to_string(),
                 "Starting implementation...".to_string(),
-            ]),
+            ],
             started_at: None,
             stopped_at: None,
-            estimated_input_tokens: 2100,
-            estimated_output_tokens: 4500,
+            estimated_input_tokens: 0,
+            estimated_output_tokens: 0,
         },
     };
 
     // Use the dominant side state for the overall task state
-    let overall_state = if battle_complete {
+    let overall_state = if _battle_complete {
         TaskState::Completed
     } else {
         TaskState::Running
@@ -619,21 +615,12 @@ fn create_test_arena_card(
             activity_entries: vec![],
             pause_delete_buttons: String::new(),
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: true,
-        battle_complete,
+        recent_output: Vec::new(),
         arena: Some(arena),
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 3600,
-        estimated_output_tokens: 7700,
         token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
     }
 }
 
@@ -882,8 +869,6 @@ fn renders_arena_card_with_metrics() {
         false,
     );
     // Set substantial token counts to exercise metrics formatting
-    card.estimated_input_tokens = 15_000;
-    card.estimated_output_tokens = 42_000;
     if let Some(ref mut arena) = card.arena {
         arena.left.estimated_input_tokens = 15_000;
         arena.left.estimated_output_tokens = 42_000;

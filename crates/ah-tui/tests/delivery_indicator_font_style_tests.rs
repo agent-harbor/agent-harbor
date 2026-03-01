@@ -80,6 +80,9 @@ fn create_completed_task_with_indicators(delivery_indicators: &str) -> TaskExecu
         card_type: TaskCardType::Completed {
             delivery_indicators: delivery_indicators.to_string(),
         },
+        recent_output: Vec::new(),
+        arena: None,
+        launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
         token_usage: TokenUsageVM::default(),

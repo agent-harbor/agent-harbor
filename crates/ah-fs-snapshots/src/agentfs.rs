@@ -97,6 +97,50 @@ fn compute_vfs_relative_path(workspace_path: &std::path::Path) -> Option<String>
     Some(vfs_path.to_string_lossy().into_owned())
 }
 
+/// Compute the exec_path for a FUSE branch workspace.
+///
+/// In FUSE mode, writes are isolated by accessing the branch directory at
+/// `{mount_root}/branches/{branch_id}/{relative_path}`, where `relative_path`
+/// is the workspace path relative to the mount root.
+///
+/// # Arguments
+///
+/// * `mount_root` - The root of the AgentFS FUSE mount (e.g., `/run/user/1000/agentfs-webui-xxx`)
+/// * `workspace_path` - The original workspace path within the mount (e.g., `/run/user/1000/agentfs-webui-xxx/.tmpABC`)
+/// * `branch_id` - The branch ID to use for isolation
+///
+/// # Returns
+///
+/// The branch-based exec_path (e.g., `/run/user/1000/agentfs-webui-xxx/branches/{branch_id}/.tmpABC`)
+#[cfg(all(
+    feature = "agentfs",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn compute_branch_exec_path(
+    mount_root: &std::path::Path,
+    workspace_path: &std::path::Path,
+    branch_id: &str,
+) -> std::path::PathBuf {
+    // Compute the relative path from mount_root to workspace_path
+    let relative_path = workspace_path
+        .strip_prefix(mount_root)
+        .unwrap_or(std::path::Path::new(""));
+
+    // Build the branch-based exec_path: {mount_root}/branches/{branch_id}/{relative_path}
+    let branch_exec_path = mount_root.join("branches").join(branch_id).join(relative_path);
+
+    tracing::debug!(
+        mount_root = %mount_root.display(),
+        workspace_path = %workspace_path.display(),
+        branch_id = %branch_id,
+        relative_path = %relative_path.display(),
+        branch_exec_path = %branch_exec_path.display(),
+        "Computed branch exec_path for FUSE workspace isolation"
+    );
+
+    branch_exec_path
+}
+
 /// AgentFS operation mode.
 ///
 /// On macOS, AgentFS supports three modes:
@@ -297,8 +341,18 @@ impl AgentFsProvider {
                 .insert(cleanup_token.clone(), MacOsSession::Fuse(session));
         }
 
+        // Compute exec_path as the branch-based path.
+        // In FUSE mode, writes are isolated by accessing the branch directory at
+        // {mount_root}/branches/{branch_id}/{relative_path}.
+        // This ensures that writes go to the branch, not the source directory.
+        let exec_path = compute_branch_exec_path(
+            &workspace.mount_root,
+            &workspace.workspace_path,
+            &branch_id,
+        );
+
         Ok(PreparedWorkspace {
-            exec_path: workspace.workspace_path,
+            exec_path,
             working_copy: requested_mode,
             provider: SnapshotProviderKind::AgentFs,
             cleanup_token,
@@ -811,7 +865,10 @@ impl FsSnapshotProvider for AgentFsProvider {
                 (session.control.clone(), session.branch_id.clone())
             };
 
-            let snapshot = control.snapshot_create(label)?;
+            // Create snapshot of the specific branch associated with this workspace.
+            // This uses the branch ID from the session to ensure we snapshot the correct branch,
+            // not the default branch.
+            let snapshot = control.snapshot_create_in_branch(label, Some(&branch_id))?;
 
             if let Some(session) = self
                 ._state
@@ -1104,7 +1161,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                         control,
                         cleanup_token: cleanup_token.clone(),
                         workspace_path: workspace_path.clone(),
-                        mount_root,
+                        mount_root: mount_root.clone(),
                         branch_id: branch.id.clone(),
                         current_snapshot: Mutex::new(Some(snapshot_id.clone())),
                         mode: requested_mode,
@@ -1117,8 +1174,12 @@ impl FsSnapshotProvider for AgentFsProvider {
                         .sessions
                         .insert(cleanup_token.clone(), MacOsSession::Fuse(session));
 
+                    // Compute exec_path as the branch-based path for FUSE mode isolation.
+                    let exec_path =
+                        compute_branch_exec_path(&mount_root, &workspace_path, &branch.id);
+
                     Ok(PreparedWorkspace {
-                        exec_path: workspace_path,
+                        exec_path,
                         working_copy: requested_mode,
                         provider: SnapshotProviderKind::AgentFs,
                         cleanup_token,
@@ -1180,7 +1241,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                 control,
                 cleanup_token: cleanup_token.clone(),
                 workspace_path: workspace_path.clone(),
-                mount_root,
+                mount_root: mount_root.clone(),
                 branch_id: branch.id.clone(),
                 current_snapshot: Mutex::new(Some(snapshot_id.clone())),
                 mode: requested_mode,
@@ -1193,8 +1254,11 @@ impl FsSnapshotProvider for AgentFsProvider {
                 .sessions
                 .insert(cleanup_token.clone(), session);
 
+            // Compute exec_path as the branch-based path for FUSE mode isolation.
+            let exec_path = compute_branch_exec_path(&mount_root, &workspace_path, &branch.id);
+
             return Ok(PreparedWorkspace {
-                exec_path: workspace_path,
+                exec_path,
                 working_copy: requested_mode,
                 provider: SnapshotProviderKind::AgentFs,
                 cleanup_token,
@@ -2158,7 +2222,23 @@ mod fuse {
         }
 
         pub fn snapshot_create(&self, label: Option<&str>) -> Result<SnapshotRecord> {
-            let request = Request::snapshot_create(label.map(|s| s.to_string()));
+            self.snapshot_create_in_branch(label, None)
+        }
+
+        /// Create a snapshot of a specific branch.
+        ///
+        /// # Arguments
+        /// * `label` - Optional label for the snapshot
+        /// * `branch` - Optional branch ID to snapshot. If None, uses the default branch.
+        pub fn snapshot_create_in_branch(
+            &self,
+            label: Option<&str>,
+            branch: Option<&str>,
+        ) -> Result<SnapshotRecord> {
+            let request = Request::snapshot_create_in_branch(
+                label.map(|s| s.to_string()),
+                branch.map(|s| s.to_string()),
+            );
             match self.send_request(request)? {
                 Response::SnapshotCreate(resp) => Ok(SnapshotRecord {
                     id: utf8_from_vec(resp.snapshot.id)?,

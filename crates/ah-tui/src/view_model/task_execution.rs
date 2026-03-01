@@ -952,7 +952,38 @@ impl TaskExecutionViewModel {
                         ArenaSide::Left => &mut arena.left,
                         ArenaSide::Right => &mut arena.right,
                     };
-                    side_vm.state = clamp_status_update(side_vm.state, *status);
+
+                    let mut effective_status = *status;
+
+                    // Non-interactive arena mode: agents are one-shot (no reprompt).
+                    // When an agent finishes its turn (Paused), remap to Completed.
+                    // If the agent goes Paused without ever starting (no Running
+                    // event, no output), treat it as a silent failure and remap to
+                    // Failed with a diagnostic message.
+                    if settings.arena_non_interactive() && effective_status == TaskState::Paused {
+                        if side_vm.started_at.is_none() && side_vm.recent_output.is_empty() {
+                            // Silent failure: agent never started running and produced
+                            // no output. Likely an auth or config error.
+                            effective_status = TaskState::Failed;
+                            side_vm.recent_output.push(
+                                "Agent never responded — possible auth or config error".to_string(),
+                            );
+                            debug!(
+                                "Non-interactive arena: silent failure detected for session {}",
+                                session_id
+                            );
+                        } else {
+                            // Normal completion in non-interactive mode: one-shot
+                            // agents treat Paused as Completed.
+                            effective_status = TaskState::Completed;
+                            debug!(
+                                "Non-interactive arena: remapping Paused→Completed for session {}",
+                                session_id
+                            );
+                        }
+                    }
+
+                    side_vm.state = clamp_status_update(side_vm.state, effective_status);
 
                     // Track timing: record when the agent first starts running.
                     if *status == TaskState::Running && side_vm.started_at.is_none() {
@@ -960,7 +991,7 @@ impl TaskExecutionViewModel {
                     }
                     // Record when the agent reaches a terminal state.
                     let is_terminal = matches!(
-                        status,
+                        effective_status,
                         TaskState::Completed
                             | TaskState::Failed
                             | TaskState::Cancelled
@@ -979,10 +1010,10 @@ impl TaskExecutionViewModel {
                 self.apply_status_update(combined);
             }
 
-            // Attempt arena collapse when a side reaches a terminal state after
-            // a winner has been marked. The loser's session_id is returned for
-            // workspace cleanup by the caller.
-            let _ = self.try_collapse_arena_to_winner();
+            // Note: Arena collapse is no longer triggered automatically from event processing.
+            // Interactive arena mode persists both sides (Winner/Loser labels) after winner
+            // selection. The try_collapse_arena_to_winner() utility is retained for potential
+            // future use but is not called here.
 
             return;
         }
@@ -1745,6 +1776,7 @@ mod tests {
             timestamp: "2026-01-01T00:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         let mut arena =
@@ -1779,6 +1811,7 @@ mod tests {
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
+            token_usage: Default::default(),
         }
     }
 
@@ -2008,12 +2041,14 @@ mod tests {
             &settings,
         );
 
-        // If collapse already happened in process_task_event_arena, arena is None.
-        if card.arena.is_some() {
-            let result = card.try_collapse_arena_to_winner();
-            assert_eq!(result, Some("session-right".to_string()));
-        }
-        // Either way, arena should now be None.
+        // Arena collapse is no longer automatic — arena persists after event processing.
+        assert!(card.arena.is_some(), "arena should persist after event processing (interactive mode)");
+
+        // Explicitly trigger collapse.
+        let result = card.try_collapse_arena_to_winner();
+        assert_eq!(result, Some("session-right".to_string()));
+
+        // Arena should now be collapsed.
         assert!(card.arena.is_none(), "arena should be collapsed");
     }
 
@@ -2043,7 +2078,15 @@ mod tests {
             &settings,
         );
 
-        // Arena should be collapsed.
+        // Arena collapse is no longer automatic — must be explicitly triggered.
+        // Arena should still be present after event processing.
+        assert!(card.arena.is_some(), "arena should persist after event processing (interactive mode)");
+
+        // Explicitly trigger collapse.
+        let result = card.try_collapse_arena_to_winner();
+        assert_eq!(result, Some("session-right".to_string()));
+
+        // Arena should now be collapsed.
         assert!(card.arena.is_none());
         // Winner's recent output should be preserved on the main card.
         assert!(
@@ -2067,7 +2110,12 @@ mod tests {
             &settings,
         );
 
-        // First collapse happened in process_task_event_arena.
+        // Arena collapse is no longer automatic — arena persists after event processing.
+        assert!(card.arena.is_some(), "arena should persist after event processing (interactive mode)");
+
+        // First explicit collapse should succeed.
+        let result = card.try_collapse_arena_to_winner();
+        assert_eq!(result, Some("session-right".to_string()));
         assert!(card.arena.is_none());
 
         // Second call should return None (already collapsed).
@@ -2086,6 +2134,7 @@ mod tests {
     #[test]
     fn collapse_for_each_terminal_state() {
         // Verify collapse works when loser reaches any terminal state.
+        // Arena collapse is no longer automatic — must be explicitly triggered.
         for terminal in [
             TaskState::Completed,
             TaskState::Failed,
@@ -2105,9 +2154,25 @@ mod tests {
                 &settings,
             );
 
+            // Arena should persist after event processing (interactive mode).
+            assert!(
+                card.arena.is_some(),
+                "arena should persist after event processing for {:?}",
+                terminal,
+            );
+
+            // Explicitly trigger collapse.
+            let result = card.try_collapse_arena_to_winner();
+            assert_eq!(
+                result,
+                Some("session-left".to_string()),
+                "collapse should return loser session_id for {:?}",
+                terminal,
+            );
+
             assert!(
                 card.arena.is_none(),
-                "arena should collapse when loser reaches {:?}",
+                "arena should be collapsed after explicit try_collapse_arena_to_winner() for {:?}",
                 terminal,
             );
         }

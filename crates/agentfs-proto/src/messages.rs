@@ -222,6 +222,10 @@ pub struct ErrorResponse {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct SnapshotCreateRequest {
     pub name: Option<Vec<u8>>,
+    /// Optional branch ID to snapshot. If not specified, snapshots the default branch
+    /// (typically the branch the calling process is bound to).
+    /// Format: 16-character hex string (e.g., "a39fb5ac00000000").
+    pub branch: Option<Vec<u8>>,
 }
 
 /// Snapshot creation response payload
@@ -1510,11 +1514,26 @@ pub struct FsErrorResponse {
 
 // Constructors for SSZ union variants (convert String to Vec<u8>)
 impl Request {
+    /// Create a snapshot creation request.
+    ///
+    /// # Arguments
+    /// * `name` - Optional label/name for the snapshot
+    /// * `branch` - Optional branch ID to snapshot. If None, snapshots the process's current branch.
     pub fn snapshot_create(name: Option<String>) -> Self {
+        Self::snapshot_create_in_branch(name, None)
+    }
+
+    /// Create a snapshot creation request for a specific branch.
+    ///
+    /// # Arguments
+    /// * `name` - Optional label/name for the snapshot
+    /// * `branch` - Optional branch ID to snapshot. If None, snapshots the process's current branch.
+    pub fn snapshot_create_in_branch(name: Option<String>, branch: Option<String>) -> Self {
         Self::SnapshotCreate((
             b"1".to_vec(),
             SnapshotCreateRequest {
                 name: name.map(|s| s.into_bytes()),
+                branch: branch.map(|s| s.into_bytes()),
             },
         ))
     }

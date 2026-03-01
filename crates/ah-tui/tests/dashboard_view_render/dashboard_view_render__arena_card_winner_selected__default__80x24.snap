@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/dashboard_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║  ╭──────────╮                                                                  ║
-║╭─┤ New Task ├─────────────────────────────────────────────────────────────────╮║
-║│ ╰──────────╯                                                                 │║
-║│  Describe what you want the agent to do...                                   │║
-║│                                                                              │║
-║│                                                                              │║
-║│                                                                              │║
-║│                                                                              │║
-║│ ╭─────────┬──────────┬────────────┬───────────╮         ╭──────┬───────────╮ │║
-║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
-║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌⚔ Implement JWT auth─────────────────┐                                         ║
-║│agent-harbor • feature/auth          │                                         ║
-║│⚔ Battle Comple… Info Logs Open Clear│                                         ║
-║└─────────────────────────────────────┘                                         ║
 ║                                                                                ║
 ║                                                                                ║
+║      ⬤                                                                         ║
+║    ⬤ ⬤ ⬤    agent                                                              ║
+║  ⬤ ⬤   ⬤ ⬤  harbor                                                             ║
+║    ⬤ ⬤ ⬤                                                                       ║
+║      ⬤                                                                         ║
 ║                                                                                ║
 ║                                                                                ║
+║  ──┤ Existing Tasks ├────────────┤ Repo: All │ Status: All │ Creator: All ├──  ║
 ║                                                                                ║
+║    ╭────────────────────╮                                ╭──────╮ ╭───────╮    ║
+║  ╭─┤ Implement JWT auth ├────────────────────────────────┤ Info ├─┤ Clear ├─╮  ║
+║  │ ╰────────────────────╯                                ╰──────╯ ╰───────╯ │  ║
+║  │ agent-harbor • feature/auth • Claude (x1), Codex (x1) • 14:30 •  • ⎇ br  │  ║
+║  │ ID: arena-001                                                            │  ║
+║  │ Launch: unavailable                                                      │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  ╰──────────────────────────────────────────────────────────────────────────╯  ║
+║  F1 Focus dashboard window • Enter Launch task • Tab Next field • Shift+Tab Pre║
 ║                                                                                ║
-║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Ta  ↓ 7.7K total out║
 ╚════════════════════════════════════════════════════════════════════════════════╝

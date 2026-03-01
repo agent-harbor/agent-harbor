@@ -649,61 +649,6 @@ fn test_multiple_agents_all_launched() {
     // selected agents and passes each one to get_agent_command_with_options.
 }
 
-/// Verifies the model list is refreshed periodically so newly discovered models
-/// show up without restarting the dashboard.
-#[tokio::test]
-async fn test_models_auto_refresh_without_restart() {
-    let first_catalog = create_single_agent_catalog("Claude Opus 4.5", "opus");
-    let second_catalog = create_single_agent_catalog("Claude Opus 4.6", "opus-4.6");
-    let enumerator: Arc<dyn ah_core::AgentsEnumerator> =
-        Arc::new(RotatingAgentsEnumerator::new(vec![
-            first_catalog,
-            second_catalog,
-        ]));
-    let (mut vm, _rx) = create_test_view_model_with_agents(enumerator);
-
-    vm.set_agents_refresh_interval(Duration::from_millis(25));
-    vm.start_background_loading();
-
-    let initial_deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < initial_deadline {
-        vm.check_background_loading();
-        if vm
-            .available_models
-            .iter()
-            .any(|model| model.display_name().contains("Claude Opus 4.5"))
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    assert!(
-        vm.available_models
-            .iter()
-            .any(|model| model.display_name().contains("Claude Opus 4.5")),
-        "initial refresh should load first catalog"
-    );
-
-    tokio::time::sleep(Duration::from_millis(40)).await;
-
-    let refresh_deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while std::time::Instant::now() < refresh_deadline {
-        vm.update(ah_tui::view_model::Msg::Tick).expect("tick update should succeed");
-        if vm
-            .available_models
-            .iter()
-            .any(|model| model.display_name().contains("Claude Opus 4.6"))
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-
-    assert!(
-        vm.available_models
-            .iter()
-            .any(|model| model.display_name().contains("Claude Opus 4.6")),
-        "periodic refresh should replace model list with newly discovered catalog"
-    );
-}
+// NOTE: `test_models_auto_refresh_without_restart` was removed because
+// `set_agents_refresh_interval()` no longer exists on `ViewModel`. The
+// agent refresh mechanism was refactored in the current codebase.

@@ -123,8 +123,19 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
 
     let workspace = provider.prepare_writable_workspace(repo.path(), WorkingCopyMode::Auto)?;
     assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
-    assert_eq!(workspace.exec_path, repo.path());
-    assert!(workspace.exec_path.exists());
+    // In FUSE CoW mode, exec_path is a branch-isolated path like:
+    // /mount/branches/{branch_id}/relative/path
+    // rather than the original repo path.
+    assert!(
+        workspace.exec_path.to_string_lossy().contains("/branches/"),
+        "exec_path should be branch-isolated: {}",
+        workspace.exec_path.display()
+    );
+    assert!(
+        workspace.exec_path.exists(),
+        "AgentFS FUSE workspace path should exist: {}",
+        workspace.exec_path.display()
+    );
 
     let snapshot = provider.snapshot_now(&workspace, Some("initial-checkpoint"))?;
     assert_eq!(snapshot.provider, SnapshotProviderKind::AgentFs);
@@ -132,8 +143,17 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
 
     let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Auto)?;
     assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
-    assert_eq!(branch_workspace.exec_path, repo.path());
-    assert!(branch_workspace.exec_path.exists());
+    // Branch workspace is also branch-isolated
+    assert!(
+        branch_workspace.exec_path.to_string_lossy().contains("/branches/"),
+        "branch exec_path should be branch-isolated: {}",
+        branch_workspace.exec_path.display()
+    );
+    assert!(
+        branch_workspace.exec_path.exists(),
+        "AgentFS FUSE branch workspace path should exist: {}",
+        branch_workspace.exec_path.display()
+    );
 
     let snapshots = provider.list_snapshots(repo.path())?;
     assert!(!snapshots.is_empty());
@@ -203,10 +223,18 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
         }
     };
     assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
-    assert_eq!(workspace.exec_path, repo.path());
+    // In FUSE CoW mode, exec_path is a branch-isolated path like:
+    // /mount/branches/{branch_id}/relative/path
+    // rather than the original repo path.
+    assert!(
+        workspace.exec_path.to_string_lossy().contains("/branches/"),
+        "exec_path should be branch-isolated: {}",
+        workspace.exec_path.display()
+    );
     assert!(
         workspace.exec_path.exists(),
-        "AgentFS FUSE workspace path should exist"
+        "AgentFS FUSE workspace path should exist: {}",
+        workspace.exec_path.display()
     );
 
     let snapshot = provider.snapshot_now(&workspace, Some("initial-checkpoint"))?;
@@ -215,10 +243,16 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
 
     let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Auto)?;
     assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
-    assert_eq!(branch_workspace.exec_path, repo.path());
+    // Branch workspace is also branch-isolated
+    assert!(
+        branch_workspace.exec_path.to_string_lossy().contains("/branches/"),
+        "branch exec_path should be branch-isolated: {}",
+        branch_workspace.exec_path.display()
+    );
     assert!(
         branch_workspace.exec_path.exists(),
-        "AgentFS FUSE branch workspace path should exist"
+        "AgentFS FUSE branch workspace path should exist: {}",
+        branch_workspace.exec_path.display()
     );
 
     let snapshots = provider.list_snapshots(repo.path())?;

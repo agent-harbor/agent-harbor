@@ -1292,12 +1292,20 @@ mod viewmodel_tests {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {
                     // Should have all available agents from the catalog.
-                    // Note: Claude and Codex are single entries (not separate ACP variants).
-                    // The count depends on the default catalog which includes:
-                    // Claude, Codex, Copilot, Gemini, OpenCode, Cursor CLI, Goose, Amp = 8 agents
-                    assert_eq!(options.len(), 8);
-                    // Find the "Claude Code" that was selected
-                    let test_model = options.iter().find(|opt| opt.name == "Claude Code").unwrap();
+                    // The default catalog has per-model entries for Claude (Opus 4.6,
+                    // Sonnet 4.5, Haiku 4.5, Sonnet 3.5, Haiku 3.5) and Codex
+                    // (5.3, 5.2, 5.2 high/medium/low, 5.1, 5.1 Mini, 5.1 base)
+                    // plus Copilot, Gemini, OpenCode, Cursor CLI, Goose, Amp.
+                    assert_eq!(
+                        options.len(),
+                        vm.available_models.len(),
+                        "Modal options must match available_models count"
+                    );
+                    // Find the "Claude Opus 4.6" that matches the draft card's opus model
+                    let test_model = options
+                        .iter()
+                        .find(|opt| opt.name == "Claude Opus 4.6")
+                        .expect("Claude Opus 4.6 must be present in modal options");
                     assert_eq!(test_model.count, 1);
                     assert!(test_model.is_selected);
                 }

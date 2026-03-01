@@ -12,8 +12,8 @@
 
 use crate::db::DatabaseManager;
 use crate::task_manager::{
-    PlanEntry, PlanEntryStatus, SaveDraftResult, SessionEvent, TaskLaunchCommand,
-    TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
+    PlanEntry, PlanEntryStatus, SaveDraftResult, SessionEvent, TaskLaunchCommand, TaskLaunchParams,
+    TaskLaunchResult, TaskManager, TaskStopResult,
 };
 use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
 use crate::task_manager_wire::{TaskManagerMessage, task_manager_socket_path};
@@ -1209,9 +1209,7 @@ fn sanitize_tmux_window_name(name: &str) -> String {
 /// Rename a tmux window to a human-readable task title.
 fn best_effort_rename_tmux_window(window_id: &str, name: &str) {
     let safe_name = sanitize_tmux_window_name(name);
-    let _ = tmux_command()
-        .args(["rename-window", "-t", window_id, &safe_name])
-        .status();
+    let _ = tmux_command().args(["rename-window", "-t", window_id, &safe_name]).status();
 }
 
 fn best_effort_set_tmux_window_background(window_id: &str) {
@@ -1363,6 +1361,7 @@ where
     ///
     /// This is a helper for arena mode workspace isolation to ensure each session
     /// gets its own git branch even when branching from a snapshot.
+    #[allow(dead_code)]
     ///
     /// # Arguments
     /// * `workspace_path` - Path to the workspace directory (must contain a git repo)
@@ -2569,50 +2568,10 @@ where
                     agent_cmd_inner
                 );
 
-                // For arena launches with workspace isolation, branch from the base
-                // snapshot to give this session its own writable workspace.
-                let session_cwd = if let Some((ref snap, ref provider)) = arena_base_snapshot {
-                    match provider.branch_from_snapshot(snap, arena_ws_mode) {
-                        Ok(workspace) => {
-                            let exec_path = workspace.exec_path.clone();
-                            tracing::info!(
-                                session_id = %session_id,
-                                exec_path = %exec_path.display(),
-                                "Created COW branch for arena session"
-                            );
-
-                            // Create git branch for this session using the session_id
-                            // This ensures each arena session has its own isolated git branch
-                            if let Err(e) = Self::create_git_branch_in_workspace(
-                                &exec_path,
-                                &session_id,
-                                params.branch(),
-                            ) {
-                                tracing::error!(
-                                    error = %e,
-                                    session_id = %session_id,
-                                    exec_path = %exec_path.display(),
-                                    "Failed to create git branch in arena session workspace"
-                                );
-                                // Continue anyway - workspace is still usable without branch isolation
-                            }
-
-                            let mut workspaces = self.arena_workspaces.lock().unwrap();
-                            workspaces.insert(session_id.clone(), workspace);
-                            exec_path
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                session_id = %session_id,
-                                error = %e,
-                                "Failed to create COW branch; using shared directory"
-                            );
-                            current_dir.clone()
-                        }
-                    }
-                } else {
-                    current_dir.clone()
-                };
+                // Use the prepared workspace directory as session cwd.
+                // Workspace isolation (COW overlay, worktree, etc.) is handled
+                // upfront via the `ah agent workspace prepare` subprocess above.
+                let session_cwd = working_dir.clone();
 
                 session_plans.push((session_id, agent_cmd_inner, session_cwd));
             }
@@ -3058,13 +3017,8 @@ where
                                     let suffix = &session_id[session_id.len().saturating_sub(4)..];
                                     format!("{} [{}]", t, suffix)
                                 })
-                                .unwrap_or_else(|| {
-                                    format!("ah-task-{}", session_id)
-                                });
-                            best_effort_rename_tmux_window(
-                                &layout_handle.window_id,
-                                &window_title,
-                            );
+                                .unwrap_or_else(|| format!("ah-task-{}", session_id));
+                            best_effort_rename_tmux_window(&layout_handle.window_id, &window_title);
                             // Keep blank rows visually consistent with rendered rows in agent TUIs.
                             best_effort_set_tmux_window_background(&layout_handle.window_id);
                             best_effort_enable_tmux_window_mouse(&layout_handle.window_id);
@@ -3243,12 +3197,12 @@ where
                 (crate::WorkingCopyMode::InPlace, None)
             }
             crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
-                (crate::WorkingCopyMode::Snapshots, Some(snapshot_id.clone()))
+                (crate::WorkingCopyMode::Auto, Some(snapshot_id.clone()))
             }
         };
 
         let task_manager_socket_path = if params.record() {
-            Some(self.task_manager_socket_path.to_string_lossy().to_string())
+            Some(task_manager_socket_path().to_string_lossy().to_string())
         } else {
             None
         };
@@ -3985,8 +3939,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn launch_commands_render_per_model_agent_and_model() {
+    #[tokio::test]
+    async fn launch_commands_render_per_model_agent_and_model() {
         let mut log = TestLog::new("launch_commands_render_per_model_agent_and_model");
 
         #[derive(Clone)]
@@ -4056,6 +4010,7 @@ mod tests {
             DummyMultiplexer,
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4255,6 +4210,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4305,7 +4261,7 @@ mod tests {
         let _ = writeln!(log.file, "result: {result:?}");
 
         match result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                 assert_eq!(session_ids.len(), 2);
             }
             crate::task_manager::TaskLaunchResult::Failure { error } => {
@@ -4445,6 +4401,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4480,7 +4437,7 @@ mod tests {
             let result = manager.launch_task(params).await;
             let _ = writeln!(log.file, "task {} result: {result:?}", task_id);
             match result {
-                crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+                crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                     assert_eq!(
                         session_ids.len(),
                         1,
@@ -4608,6 +4565,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4643,7 +4601,7 @@ mod tests {
             let result = manager.launch_task(params).await;
             let _ = writeln!(log.file, "task {} result: {result:?}", task_id);
             match result {
-                crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+                crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                     assert_eq!(
                         session_ids.len(),
                         1,
@@ -4815,6 +4773,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -4863,7 +4822,7 @@ mod tests {
         let arena_result = manager.launch_task(arena_params).await;
         let _ = writeln!(log.file, "arena_result: {arena_result:?}");
         match arena_result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                 assert_eq!(
                     session_ids.len(),
                     2,
@@ -4902,7 +4861,7 @@ mod tests {
         let single_result = manager.launch_task(single_params).await;
         let _ = writeln!(log.file, "single_result: {single_result:?}");
         match single_result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                 assert_eq!(
                     session_ids.len(),
                     1,
@@ -5096,6 +5055,7 @@ mod tests {
             mux.clone(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -5131,7 +5091,7 @@ mod tests {
             let result = manager.launch_task(params).await;
             let _ = writeln!(log.file, "launch[{index}] -> {result:?}");
             match result {
-                crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+                crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                     assert_eq!(
                         session_ids.len(),
                         1,
@@ -5251,6 +5211,7 @@ mod tests {
             FailingSplitMux,
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -5299,7 +5260,7 @@ mod tests {
         let _ = writeln!(log.file, "result: {result:?}");
 
         match result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids } => {
+            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
                 panic!("expected failure, got success: {session_ids:?}");
             }
             crate::task_manager::TaskLaunchResult::Failure { error } => {
@@ -5421,6 +5382,7 @@ mod tests {
             mux,
             None,
         )
+        .await
         .expect("create local task manager");
 
         let cwd = std::env::current_dir().expect("current_dir");
@@ -5663,7 +5625,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
@@ -5720,7 +5682,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
@@ -5784,7 +5746,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
@@ -5862,7 +5824,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
@@ -5930,6 +5892,7 @@ mod tests {
             NoopMux::default(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let session_id = "interrupt-only-session".to_string();
@@ -5978,6 +5941,7 @@ mod tests {
             NoopMux::default(),
             None,
         )
+        .await
         .expect("create local task manager");
 
         let session_id = "clear-session".to_string();
@@ -6096,7 +6060,7 @@ mod tests {
 
         let handler = tokio::spawn(
             super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                server,
+                Box::new(server),
                 std::sync::Arc::clone(&event_senders),
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),

@@ -47,6 +47,7 @@ fn make_task_vm_with_state(id: &str, state: TaskState) -> TaskExecutionViewModel
         timestamp: "2026-01-07T12:00:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -76,22 +77,12 @@ fn make_task_vm_with_state(id: &str, state: TaskState) -> TaskExecutionViewModel
                 pause_delete_buttons: String::new(),
             },
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: None,
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
+        token_usage: Default::default(),
     }
 }
 
@@ -122,6 +113,7 @@ fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
         timestamp: "2026-01-07T12:00:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let arena = ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state);
@@ -146,22 +138,12 @@ fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
             activity_entries: vec![],
             pause_delete_buttons: String::new(),
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena,
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
+        token_usage: Default::default(),
     }
 }
 

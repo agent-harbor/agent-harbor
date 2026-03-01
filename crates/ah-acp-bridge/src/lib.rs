@@ -1062,9 +1062,20 @@ mod tests {
         }
 
         // Verify translation to SessionEvent
+        // ToolCallUpdate translates to two events: a Status event and a ToolResult event
         let events = acp_message_to_session_events(&acp_msg);
-        assert_eq!(events.len(), 1, "Expected exactly one event");
+        assert_eq!(events.len(), 2, "Expected Status + ToolResult events");
+
+        // First event should be a Status event with Running state
         match &events[0] {
+            CoreSessionEvent::Status { status, .. } => {
+                assert_eq!(*status, TaskState::Running);
+            }
+            other => panic!("Expected Status event, got {:?}", other),
+        }
+
+        // Second event should be the ToolResult
+        match &events[1] {
             CoreSessionEvent::ToolResult {
                 tool_name,
                 tool_output,

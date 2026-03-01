@@ -374,6 +374,7 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                 timestamp: "2026-01-01T00:00:00Z".to_string(),
                 activity: vec![],
                 delivery_status: vec![],
+                working_dir: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -396,22 +397,12 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                     activity_entries: vec![],
                     pause_delete_buttons: String::new(),
                 },
-                recent_output: std::collections::VecDeque::new(),
-                arena_originated: false,
-                battle_complete: false,
+                recent_output: Vec::new(),
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
-                show_logs: false,
-                started_at: None,
-                stopped_at: None,
-                estimated_input_tokens: 0,
-                estimated_output_tokens: 0,
-                cumulative_running: chrono::Duration::zero(),
-                last_running_start: None,
-                collapsed_winner_session_id: None,
-                last_tool_use_event: None,
+                token_usage: Default::default(),
             }))
         })
         .collect()
@@ -462,6 +453,12 @@ pub fn make_task_cards_with_activity(
                             ToolStatus::Started
                         },
                         pipeline: None,
+                        start_time: std::time::Instant::now(),
+                        end_time: if j % 2 == 0 {
+                            Some(std::time::Instant::now())
+                        } else {
+                            None
+                        },
                     },
                     2 => AgentActivityRow::AgentEdit {
                         file_path: format!("src/module_{j}.rs"),
@@ -483,6 +480,7 @@ pub fn make_task_cards_with_activity(
                 timestamp: "2026-01-01T00:00:00Z".to_string(),
                 activity: vec![],
                 delivery_status: vec![],
+                working_dir: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -508,22 +506,12 @@ pub fn make_task_cards_with_activity(
                     activity_entries,
                     pause_delete_buttons: "Pause | Delete".to_string(),
                 },
-                recent_output: std::collections::VecDeque::new(),
-                arena_originated: false,
-                battle_complete: false,
+                recent_output: Vec::new(),
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
-                show_logs: false,
-                started_at: None,
-                stopped_at: None,
-                estimated_input_tokens: 0,
-                estimated_output_tokens: 0,
-                cumulative_running: chrono::Duration::zero(),
-                last_running_start: None,
-                collapsed_winner_session_id: None,
-                last_tool_use_event: None,
+                token_usage: Default::default(),
             }))
         })
         .collect()
@@ -665,22 +653,11 @@ pub fn make_task_cards_with_diverse_agents(
                     activity_entries: vec![],
                     pause_delete_buttons: "Pause | Delete".to_string(),
                 },
-                recent_output: std::collections::VecDeque::new(),
-                arena_originated: false,
-                battle_complete: false,
+                recent_output: Vec::new(),
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
-                show_logs: false,
-                started_at: None,
-                stopped_at: None,
-                estimated_input_tokens: 0,
-                estimated_output_tokens: 0,
-                cumulative_running: chrono::Duration::zero(),
-                last_running_start: None,
-                collapsed_winner_session_id: None,
-                last_tool_use_event: None,
                 token_usage: Default::default(),
             }))
         })
@@ -781,22 +758,11 @@ pub fn make_task_cards_with_extreme_activity(
                     activity_entries,
                     pause_delete_buttons: "Pause | Delete".to_string(),
                 },
-                recent_output: std::collections::VecDeque::new(),
-                arena_originated: false,
-                battle_complete: false,
+                recent_output: Vec::new(),
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
-                show_logs: false,
-                started_at: None,
-                stopped_at: None,
-                estimated_input_tokens: 0,
-                estimated_output_tokens: 0,
-                cumulative_running: chrono::Duration::zero(),
-                last_running_start: None,
-                collapsed_winner_session_id: None,
-                last_tool_use_event: None,
                 token_usage: Default::default(),
             }))
         })
@@ -863,22 +829,11 @@ pub fn make_task_cards_with_token_boundaries(
                     activity_entries: vec![],
                     pause_delete_buttons: "Pause | Delete".to_string(),
                 },
-                recent_output: std::collections::VecDeque::new(),
-                arena_originated: false,
-                battle_complete: false,
+                recent_output: Vec::new(),
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
-                show_logs: false,
-                started_at: None,
-                stopped_at: None,
-                estimated_input_tokens: input_tokens,
-                estimated_output_tokens: output_tokens,
-                cumulative_running: chrono::Duration::zero(),
-                last_running_start: None,
-                collapsed_winner_session_id: None,
-                last_tool_use_event: None,
                 token_usage: Default::default(),
             }))
         })
@@ -955,36 +910,26 @@ pub fn make_task_cards_with_state(
                 info: Default::default(),
                 height: 5,
                 card_type,
-                recent_output: std::collections::VecDeque::new(),
-                arena_originated: false,
-                battle_complete: false,
+                recent_output: Vec::new(),
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
-                show_logs: false,
-                started_at: None,
-                stopped_at: None,
-                estimated_input_tokens: 0,
-                estimated_output_tokens: 0,
-                cumulative_running: chrono::Duration::zero(),
-                last_running_start: None,
-                collapsed_winner_session_id: None,
-                last_tool_use_event: None,
                 token_usage: Default::default(),
             }))
         })
         .collect()
 }
 
-/// Create a single running task card with timing data for metrics rendering.
+/// Create a single running task card for metrics rendering tests.
 ///
-/// Sets `started_at` and `last_running_start` to the given `started_at` time,
-/// and uses a taller height (10) to ensure the metrics line renders.
+/// Uses a taller height (10) to ensure the metrics line renders.
+/// The `started_at` parameter is retained for API compatibility but timing
+/// data is now tracked elsewhere in the view model.
 #[allow(dead_code)]
 pub fn make_task_card_running_with_time(
     id: &str,
-    started_at: chrono::DateTime<chrono::Utc>,
+    _started_at: chrono::DateTime<chrono::Utc>,
 ) -> Arc<Mutex<TaskExecutionViewModel>> {
     let agent_choice = AgentChoice {
         agent: AgentSoftwareBuild {
@@ -1030,22 +975,11 @@ pub fn make_task_card_running_with_time(
             activity_entries: vec![],
             pause_delete_buttons: String::new(),
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: None,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: Some(started_at),
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: Some(started_at),
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
         token_usage: Default::default(),
     }))
 }
@@ -1054,8 +988,8 @@ pub fn make_task_card_running_with_time(
 #[allow(dead_code)]
 pub fn make_task_card_with_tokens(
     id: &str,
-    input_tokens: u64,
-    output_tokens: u64,
+    _input_tokens: u64,
+    _output_tokens: u64,
 ) -> Arc<Mutex<TaskExecutionViewModel>> {
     let agent_choice = AgentChoice {
         agent: AgentSoftwareBuild {
@@ -1101,22 +1035,11 @@ pub fn make_task_card_with_tokens(
             activity_entries: vec![],
             pause_delete_buttons: String::new(),
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: None,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: input_tokens,
-        estimated_output_tokens: output_tokens,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
         token_usage: Default::default(),
     }))
 }
@@ -1135,7 +1058,6 @@ pub fn make_arena_card_battle_complete(
     let card = make_arena_task_card_with_agents(id, left_software, right_software);
     {
         let mut c = card.lock().unwrap();
-        c.battle_complete = true;
         c.metadata.state = TaskState::Completed;
         c.task.state = TaskState::Completed;
         c.card_type = TaskCardType::Completed {
@@ -1213,22 +1135,11 @@ pub fn make_task_card_with_title(
         info: Default::default(),
         height: 5,
         card_type,
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: None,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
         token_usage: Default::default(),
     }))
 }
@@ -1305,22 +1216,11 @@ pub fn make_arena_task_card_with_agents(
             activity_entries: vec![],
             pause_delete_buttons: "Pause | Delete".to_string(),
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: Some(arena),
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
         token_usage: Default::default(),
     }))
 }

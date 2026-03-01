@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/dashboard_grid_render.rs
 expression: after_answer
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║  ╭──────────╮                                                                  ║
-║╭─┤ New Task ├─────────────────────────────────────────────────────────────────╮║
-║│ ╰──────────╯                                                                 │║
-║│  Describe what you want the agent to do...                                   │║
-║│                                                                              │║
-║│                                                                              │║
-║│                                                                              │║
-║│                                                                              │║
-║│ ╭─────────┬──────────┬────────────┬───────────╮         ╭──────┬───────────╮ │║
-║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
-║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌⏸ [IDLE] Task 0──────────────────────┐                                         ║
-║│agent-harbor • branch-0              │                                         ║
-║│⏸ Idle • 12:00    Info Logs Open Kill│                                         ║
-║└─────────────────────────────────────┘                                         ║
 ║                                                                                ║
 ║                                                                                ║
+║      ⬤                                                                         ║
+║    ⬤ ⬤ ⬤    agent                                                              ║
+║  ⬤ ⬤   ⬤ ⬤  harbor                                                             ║
+║    ⬤ ⬤ ⬤                                                                       ║
+║      ⬤                                                                         ║
 ║                                                                                ║
 ║                                                                                ║
+║  ──┤ Existing Tasks ├────────────┤ Repo: All │ Status: All │ Creator: All ├──  ║
 ║                                                                                ║
+║    ╭────────╮                                             ╭──────╮ ╭──────╮    ║
+║  ╭─┤ Task 0 ├─────────────────────────────────────────────┤ Info ├─┤ Kill ├─╮  ║
+║  │ ╰────────╯                                             ╰──────╯ ╰──────╯ │  ║
+║  │ ⏸ Idle • agent-harbor • branch-0 • Codex (x1) • 12:00                    │  ║
+║  │ ID: task-000                                                             │  ║
+║  │ Launch: unavailable                                                      │  ║
+║  │ 💭  thinking 0                                                            │  ║
+║  │ 🔧  Tool usage: rg                                                        │  ║
+║  │   Found matches                                                          │  ║
+║  │                                                                          │  ║
+║  ╰──────────────────────────────────────────────────────────────────────────╯  ║
+║  F1 Focus dashboard window • Enter Launch task • Tab Next field • Shift+Tab Pre║
 ║                                                                                ║
-║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field •║
 ╚════════════════════════════════════════════════════════════════════════════════╝

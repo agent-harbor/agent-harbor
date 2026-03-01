@@ -594,14 +594,26 @@ async fn run_with_rest_harness(
     scenario_path: &Path,
     temp_dir: TempDir,
 ) -> Result<HarnessRunResult> {
+    use acp_client_runs_scenario::local_task_harness::ensure_minimal_git_repo;
+
     info!(
         "Running scenario through RestTaskHarness: {}",
         scenario_path.display()
     );
 
-    // Build and run the harness
+    // Initialize a minimal git repository in the temp directory.
+    // This is required because the REST server needs a valid git repository
+    // for workspace provisioning (even in "in_place" mode).
+    // This also creates a README.md file, matching LocalTaskHarness behavior.
+    ensure_minimal_git_repo(temp_dir.path())?;
+
+    // Build and run the harness.
+    // IMPORTANT: Use working_copy_mode("in_place") to avoid AgentFS provisioning,
+    // which would fail because the temp directory is not mounted in AgentFS.
+    // This matches the behavior of LocalTaskHarness which uses WorkingCopyMode::InPlace.
     let mut harness = RestTaskHarnessBuilder::new(scenario_path.to_path_buf())
         .working_dir(temp_dir.path().to_path_buf())
+        .working_copy_mode("in_place")
         .timeout(Duration::from_secs(30))
         .build()
         .await?;

@@ -631,6 +631,7 @@ impl TuiArgs {
             profile: None,
             init_command: None,
             focus: true,
+            env: None,
         };
 
         // Start (or attach to) the multiplexer session with the dashboard
@@ -910,7 +911,6 @@ impl TuiArgs {
                     config_file: None, // Use default configuration
                     mcp_config_path,
                     tui_user_shell: tui_config.editor.clone(),
-                    snapshot_provider: None,
                 },
                 multiplexer_preference,
             )
@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn test_build_dashboard_command_omits_multiplexer_flag() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Tmux));
-        let cmd = args.build_dashboard_command();
+        let cmd = args.build_dashboard_command(&FsSnapshotsType::Auto);
 
         assert!(
             cmd.contains("tui dashboard"),
@@ -1168,7 +1168,7 @@ mod tests {
     fn test_build_dashboard_command_omits_multiplexer_none() {
         // None represents auto-detection (no --multiplexer flag)
         let args = make_tui_args(None, None, None, None);
-        let cmd = args.build_dashboard_command();
+        let cmd = args.build_dashboard_command(&FsSnapshotsType::Auto);
 
         assert!(!cmd.contains("--multiplexer"));
     }
@@ -1177,7 +1177,7 @@ mod tests {
     #[test]
     fn test_build_dashboard_command_omits_multiplexer_auto() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
-        let cmd = args.build_dashboard_command();
+        let cmd = args.build_dashboard_command(&FsSnapshotsType::Auto);
 
         assert!(!cmd.contains("--multiplexer"));
     }
@@ -1186,7 +1186,7 @@ mod tests {
     #[test]
     fn test_build_dashboard_command_no_multiplexer_set() {
         let args = make_tui_args(None, None, None, None);
-        let cmd = args.build_dashboard_command();
+        let cmd = args.build_dashboard_command(&FsSnapshotsType::Auto);
 
         assert!(cmd.contains("tui dashboard"));
         assert!(!cmd.contains("--multiplexer"));
@@ -1196,7 +1196,7 @@ mod tests {
     #[test]
     fn test_build_dashboard_command_includes_remote_server() {
         let args = make_tui_args(Some("https://example.com"), None, None, None);
-        let cmd = args.build_dashboard_command();
+        let cmd = args.build_dashboard_command(&FsSnapshotsType::Auto);
 
         assert!(
             cmd.contains("--remote-server https://example.com"),
@@ -1208,7 +1208,7 @@ mod tests {
     #[test]
     fn test_build_dashboard_command_includes_api_key() {
         let args = make_tui_args(None, Some("secret-key-123"), None, None);
-        let cmd = args.build_dashboard_command();
+        let cmd = args.build_dashboard_command(&FsSnapshotsType::Auto);
 
         assert!(
             cmd.contains("--api-key secret-key-123"),
@@ -1220,7 +1220,7 @@ mod tests {
     #[test]
     fn test_build_dashboard_command_includes_bearer_token() {
         let args = make_tui_args(None, None, Some("tok_abc"), None);
-        let cmd = args.build_dashboard_command();
+        let cmd = args.build_dashboard_command(&FsSnapshotsType::Auto);
 
         assert!(
             cmd.contains("--bearer-token tok_abc"),
@@ -1238,7 +1238,7 @@ mod tests {
             None,
             Some(TerminalMultiplexer::Zellij),
         );
-        let cmd = args.build_dashboard_command();
+        let cmd = args.build_dashboard_command(&FsSnapshotsType::Auto);
 
         assert!(cmd.contains("tui dashboard"));
         assert!(cmd.contains("--remote-server https://srv.io"));

@@ -77,6 +77,7 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                 timestamp: "2026-01-01T00:00:00Z".to_string(),
                 activity: vec![],
                 delivery_status: vec![],
+                working_dir: None,
             };
 
             let metadata = TaskMetadataViewModel {
@@ -99,22 +100,12 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                     activity_entries: vec![],
                     pause_delete_buttons: "Pause | Delete".to_string(),
                 },
-                recent_output: std::collections::VecDeque::new(),
-                arena_originated: false,
-                battle_complete: false,
+                recent_output: Vec::new(),
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
-                show_logs: false,
-                started_at: None,
-                stopped_at: None,
-                estimated_input_tokens: 0,
-                estimated_output_tokens: 0,
-                cumulative_running: chrono::Duration::zero(),
-                last_running_start: None,
-                collapsed_winner_session_id: None,
-                last_tool_use_event: None,
+                token_usage: Default::default(),
             }))
         })
         .collect()
@@ -158,6 +149,7 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
         timestamp: "2026-01-01T00:00:00Z".to_string(),
         activity: vec![],
         delivery_status: vec![],
+        working_dir: None,
     };
 
     let mut arena = ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");
@@ -187,22 +179,12 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
             activity_entries: vec![],
             pause_delete_buttons: "Pause | Delete".to_string(),
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: Some(arena),
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
+        token_usage: Default::default(),
     }))
 }
 
@@ -936,10 +918,6 @@ proptest! {
             );
             let _ = card.try_collapse_arena_to_winner();
             assert!(card.arena.is_none(), "arena should be collapsed before fuzz phase");
-            assert_eq!(
-                card.collapsed_winner_session_id.as_deref(),
-                Some("session-left-001"),
-            );
         }
 
         let mut render_count = 0u32;
@@ -1100,7 +1078,7 @@ proptest! {
                     let card_arc = &vm.task_cards[idx];
                     let mut card = card_arc.lock().unwrap();
 
-                    if card.arena.is_some() || card.collapsed_winner_session_id.is_some() {
+                    if card.arena.is_some() {
                         // Arena or post-collapse card: route via session_id.
                         let session_id = arena_session_ids[(*side as usize) % 2];
                         card.process_task_event_for_session(

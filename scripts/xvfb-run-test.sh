@@ -113,6 +113,10 @@ fi
 # This ensures GUI applications use X11 instead of attempting Wayland.
 export XDG_SESSION_TYPE=x11
 export KITTY_DISABLE_WAYLAND=1
+# GTK applications (like Tilix) respect GDK_BACKEND to select display server.
+# Without this, GTK apps may attempt Wayland and fail under Xvfb.
+# See: https://docs.gtk.org/gtk3/running.html#environment-variables
+export GDK_BACKEND=x11
 unset WAYLAND_DISPLAY
 
 # Enable software OpenGL rendering for Xvfb (no hardware GPU).

@@ -56,7 +56,19 @@ fn is_git_repo(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
+/// Ensure the given path contains a minimal git repository.
+///
+/// If the directory is not already a git repository, this function:
+/// 1. Initializes a new git repository with `git init`
+/// 2. Configures local user email and name for commits
+/// 3. Disables GPG signing (for test environments)
+/// 4. Creates a README.md file with minimal content
+/// 5. Commits the initial file with a "Initial commit" message
+/// 6. Renames the default branch to "main"
+///
+/// This is useful for test harnesses that need a valid git repository
+/// for workspace provisioning (e.g., RestTaskHarness, LocalTaskHarness).
+pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     if is_git_repo(path) {
         return Ok(());
     }

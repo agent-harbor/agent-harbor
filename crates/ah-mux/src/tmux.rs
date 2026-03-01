@@ -877,9 +877,7 @@ impl Multiplexer for TmuxMultiplexer {
         // ── Check whether the target session already exists ─────────
         let has_session = {
             let mut cmd = Command::new("tmux");
-            if let Some(ref socket) = self.test_socket {
-                cmd.args(["-L", socket.as_str()]);
-            }
+            cmd.args(["-L", self.socket.as_str()]);
             cmd.args(["has-session", "-t", session_name])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -912,9 +910,7 @@ impl Multiplexer for TmuxMultiplexer {
         // the current process's stdin/stdout/stderr, giving the user full
         // interactive control of the tmux session.
         let mut attach_cmd = Command::new("tmux");
-        if let Some(ref socket) = self.test_socket {
-            attach_cmd.args(["-L", socket.as_str()]);
-        }
+        attach_cmd.args(["-L", self.socket.as_str()]);
         attach_cmd.args(["attach-session", "-t", session_name]);
 
         info!("Attaching to tmux session (blocking until detach)");

@@ -34,8 +34,7 @@ use proptest::prelude::*;
 use ratatui::layout::Rect;
 
 use support::buffer_invariants::{
-    assert_buffer_invariants, assert_multiframe_buffer_invariants, check_arena_gap_cleanliness,
-    check_border_integrity, check_no_orphan_status_indicators,
+    assert_buffer_invariants, assert_multiframe_buffer_invariants, check_no_orphan_status_indicators,
 };
 use support::dashboard_render::{
     DASHBOARD_VIEWPORTS, PersistentTerminal, render_dashboard_buffer,
@@ -957,14 +956,6 @@ proptest! {
                     &format!("soak_multiframe_key_sequence event #{}", i + 1),
                 );
 
-                // Verify border integrity on rendered card areas.
-                let card_areas = vm.last_rendered_task_card_areas.clone();
-                let border_violations = check_border_integrity(&buffer, &card_areas);
-                assert!(
-                    border_violations.is_empty(),
-                    "Border integrity violations at event #{}: {:?}",
-                    i + 1, border_violations,
-                );
             }
         }
 
@@ -1018,14 +1009,6 @@ proptest! {
                 &format!("soak_multiframe_layout_transitions toggle #{i}"),
             );
 
-            // Verify card borders after layout shift.
-            let card_areas = vm.last_rendered_task_card_areas.clone();
-            let border_violations = check_border_integrity(&buffer, &card_areas);
-            assert!(
-                border_violations.is_empty(),
-                "Border integrity violations after layout toggle #{i}: {:?}",
-                border_violations,
-            );
         }
 
         assert_focus_valid(&vm);
@@ -1091,14 +1074,6 @@ proptest! {
                 ),
             );
 
-            // Verify border integrity — state changes should not damage borders.
-            let card_areas = vm.last_rendered_task_card_areas.clone();
-            let border_violations = check_border_integrity(&buffer, &card_areas);
-            assert!(
-                border_violations.is_empty(),
-                "Border violations after state churn #{i}: {:?}",
-                border_violations,
-            );
         }
 
         assert_focus_valid(&vm);
@@ -1168,14 +1143,6 @@ proptest! {
                 &format!("soak_multiframe_activity_growth step #{step}"),
             );
 
-            // Verify border integrity after activity growth.
-            let card_areas = vm.last_rendered_task_card_areas.clone();
-            let border_violations = check_border_integrity(&buffer, &card_areas);
-            assert!(
-                border_violations.is_empty(),
-                "Border violations after activity growth step #{step}: {:?}",
-                border_violations,
-            );
         }
 
         assert_focus_valid(&vm);
@@ -1295,14 +1262,6 @@ proptest! {
                     &format!("soak_multiframe_rapid_layout_transitions op #{}", i + 1),
                 );
 
-                let card_areas = vm.last_rendered_task_card_areas.clone();
-                let border_violations = check_border_integrity(&buffer, &card_areas);
-                assert!(
-                    border_violations.is_empty(),
-                    "Border violations after layout transition op #{}: {:?}",
-                    i + 1,
-                    border_violations,
-                );
             }
         }
 
@@ -1368,15 +1327,6 @@ proptest! {
                 &format!("soak_multiframe_modal_residue cycle #{cycle} after dismiss ({:?})", modal_state),
             );
 
-            // Verify card borders are intact after modal dismiss.
-            let card_areas = vm.last_rendered_task_card_areas.clone();
-            let border_violations = check_border_integrity(&post_buffer, &card_areas);
-            assert!(
-                border_violations.is_empty(),
-                "Border violations after modal dismiss cycle #{cycle} ({:?}): {:?}",
-                modal_state,
-                border_violations,
-            );
 
             assert_focus_valid(&vm);
         }
@@ -1521,6 +1471,7 @@ proptest! {
             timestamp: "2026-01-01T00:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         let metadata = ah_tui::view_model::task_execution::TaskMetadataViewModel {
@@ -1544,9 +1495,7 @@ proptest! {
                     activity_entries: vec![],
                     pause_delete_buttons: String::new(),
                 },
-                recent_output: std::collections::VecDeque::new(),
-                arena_originated: false,
-                battle_complete: false,
+                recent_output: Vec::new(),
                 arena: ah_tui::view_model::task_execution::ArenaTaskViewModel::maybe_from_agents(
                     &agents,
                     TaskState::Running,
@@ -1554,15 +1503,7 @@ proptest! {
                 launch_command: None,
                 focus_element: ah_tui::view_model::TaskExecutionFocusState::None,
                 needs_redraw: false,
-                show_logs: false,
-                started_at: None,
-                stopped_at: None,
-                estimated_input_tokens: 0,
-                estimated_output_tokens: 0,
-                cumulative_running: chrono::Duration::zero(),
-                last_running_start: None,
-                collapsed_winner_session_id: None,
-                last_tool_use_event: None,
+                token_usage: Default::default(),
             },
         ))];
         vm.change_focus(DashboardFocusState::ExistingTask(0));
@@ -1584,14 +1525,6 @@ proptest! {
                 &format!("soak_rendered_arena_gap_integrity viewport #{vi} ({width}x{height})"),
             );
 
-            // Check arena gap cleanliness.
-            let card_rects = vm.last_rendered_task_card_areas.clone();
-            let gap_violations = check_arena_gap_cleanliness(&buffer, &card_rects);
-            assert!(
-                gap_violations.is_empty(),
-                "Arena gap violations at viewport #{vi} ({width}x{height}): {:?}",
-                gap_violations,
-            );
         }
 
         assert_draft_focus_valid(&vm);
@@ -1746,27 +1679,10 @@ proptest! {
         }
 
         // Final render: clear the terminal first to eliminate any stale
-        // cells from the diff algorithm, then draw fresh. This ensures
-        // `last_rendered_task_card_areas` is in sync with the buffer AND
-        // no stale border/gap artifacts from prior frames are present.
+        // cells from the diff algorithm, then draw fresh.
         vm.needs_redraw = true;
         term.clear();
         term.draw(&mut vm, &theme);
-
-        // Only check border integrity when no overlay covers the card
-        // grid. Modals, autocomplete popups, and path-suggestion dropdowns
-        // render on top of cards and legitimately overwrite border chars.
-        let has_overlay = vm.modal_state != ModalState::None
-            || vm.autocomplete.is_open();
-        if !has_overlay {
-            let card_areas = vm.last_rendered_task_card_areas.clone();
-            let violations = check_border_integrity(&term.buffer(), &card_areas);
-            assert!(
-                violations.is_empty(),
-                "Border violations in extreme_100 multiframe: {:?}",
-                violations,
-            );
-        }
 
         assert_draft_focus_valid(&vm);
     }

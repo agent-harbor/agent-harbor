@@ -80,22 +80,11 @@ fn make_arena_card(
             activity_entries: Vec::new(),
             pause_delete_buttons: "Pause | Delete".to_string(),
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: true,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: ArenaTaskViewModel::maybe_from_agents(&task.agents, state),
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
         token_usage: Default::default(),
     };
 
@@ -535,11 +524,6 @@ fn arena_multiple_reprompt_cycles_no_stuck_states() {
         card.task.state,
         TaskState::Paused,
         "combined clean after 3 cycles; log={log_hint}"
-    );
-    // No Completed leakage
-    assert!(
-        !card.battle_complete,
-        "no battle_complete in interactive mode; log={log_hint}"
     );
 }
 
@@ -1012,7 +996,6 @@ fn arena_fuzz_alternating_reprompt_order_no_stuck_states() {
         TaskState::Paused,
         "final right; log={log_hint}"
     );
-    assert!(!card.battle_complete, "no battle_complete; log={log_hint}");
     assert!(!arena.is_finalized(), "no winner selected; log={log_hint}");
 }
 
@@ -1071,21 +1054,31 @@ fn arena_full_lifecycle_cycle_three_times() {
         let arena = card.arena.as_ref().unwrap();
         assert!(arena.is_finalized(), "iter {iteration}: finalized");
 
-        // Phase 4: Both sides reach terminal (simulating cleanup)
+        // Phase 4: Both sides reach terminal (simulating cleanup).
+        // Once both sides are terminal and a winner has been marked,
+        // `try_collapse_arena_to_winner` collapses the arena to a normal
+        // single-agent card. After collapse, `card.arena` is `None`.
         send_status(&mut card, &left_sid, TaskState::Cancelled, &settings);
         send_status(&mut card, &right_sid, TaskState::Cancelled, &settings);
 
-        let arena = card.arena.as_ref().unwrap();
-        let _ = writeln!(
-            log,
-            "iter {}: left={:?}/{:?}, right={:?}/{:?}, card={:?}",
-            iteration,
-            arena.left.state,
-            arena.left.outcome,
-            arena.right.state,
-            arena.right.outcome,
-            card.task.state,
-        );
+        if let Some(arena) = card.arena.as_ref() {
+            let _ = writeln!(
+                log,
+                "iter {}: left={:?}/{:?}, right={:?}/{:?}, card={:?}",
+                iteration,
+                arena.left.state,
+                arena.left.outcome,
+                arena.right.state,
+                arena.right.outcome,
+                card.task.state,
+            );
+        } else {
+            let _ = writeln!(
+                log,
+                "iter {}: arena collapsed to winner, card={:?}",
+                iteration, card.task.state,
+            );
+        }
 
         // Verify terminal state
         assert!(
@@ -1188,99 +1181,6 @@ fn non_interactive_arena_paused_remapped_to_completed() {
         card.task.state,
         TaskState::Completed,
         "combined state Completed; log={log_hint}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Non-interactive: battle_complete flag set when both sides finish
-// ---------------------------------------------------------------------------
-
-/// Non-interactive arena: when both sides reach terminal state, the
-/// `battle_complete` flag must be set. This drives the distinct "⚔ Battle
-/// Complete" visual (primary color border, ⚔ emoji) instead of normal
-/// "✓ Completed".
-#[test]
-fn non_interactive_arena_battle_complete_flag_set() {
-    let (mut log, log_path) =
-        common::create_test_log("non_interactive_arena_battle_complete_flag_set");
-
-    let claude = make_agent(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
-    let codex = make_agent(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
-    let settings = Settings {
-        agent_arena_non_interactive: Some(true),
-        ..Default::default()
-    };
-
-    let mut card = make_arena_card("ni-battle", claude, codex, TaskState::Running);
-
-    send_status(&mut card, "ni-battle-left", TaskState::Running, &settings);
-    send_status(&mut card, "ni-battle-right", TaskState::Running, &settings);
-
-    // One side done — battle NOT complete yet
-    send_status(&mut card, "ni-battle-left", TaskState::Paused, &settings);
-
-    let _ = writeln!(
-        log,
-        "after left done: battle_complete={}",
-        card.battle_complete
-    );
-    assert!(
-        !card.battle_complete,
-        "battle_complete should NOT be set with only one side done"
-    );
-
-    // Both sides done → battle complete
-    send_status(&mut card, "ni-battle-right", TaskState::Paused, &settings);
-
-    let _ = writeln!(
-        log,
-        "after both done: battle_complete={}",
-        card.battle_complete
-    );
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert!(
-        card.battle_complete,
-        "battle_complete must be set when both sides terminal; log={log_hint}"
-    );
-    assert!(
-        card.arena.is_some(),
-        "arena must persist (no collapse); log={log_hint}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Non-interactive: battle_complete NOT set in interactive mode
-// ---------------------------------------------------------------------------
-
-/// Interactive arena: `battle_complete` must NEVER be set, even when both
-/// sides reach terminal state. Interactive cards use the normal Completed
-/// visual.
-#[test]
-fn interactive_arena_battle_complete_never_set() {
-    let (mut log, log_path) =
-        common::create_test_log("interactive_arena_battle_complete_never_set");
-
-    let claude = make_agent(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
-    let codex = make_agent(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
-    let settings = Settings {
-        agent_arena_non_interactive: Some(false),
-        ..Default::default()
-    };
-
-    let mut card = make_arena_card("int-bc", claude, codex, TaskState::Running);
-
-    send_status(&mut card, "int-bc-left", TaskState::Running, &settings);
-    send_status(&mut card, "int-bc-right", TaskState::Running, &settings);
-    send_status(&mut card, "int-bc-left", TaskState::Completed, &settings);
-    send_status(&mut card, "int-bc-right", TaskState::Completed, &settings);
-
-    let _ = writeln!(log, "battle_complete={}", card.battle_complete);
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert!(
-        !card.battle_complete,
-        "battle_complete must NOT be set in interactive mode; log={log_hint}"
     );
 }
 
@@ -1401,57 +1301,6 @@ fn non_interactive_arena_per_side_output_captured() {
 }
 
 // ---------------------------------------------------------------------------
-// Non-interactive: mixed terminal states (Completed + Failed) → battle_complete
-// ---------------------------------------------------------------------------
-
-/// Non-interactive arena: one side completes, the other fails. Both are
-/// terminal, so `battle_complete` is set and the combined card state is Failed
-/// (strongest-final-state rule).
-#[test]
-fn non_interactive_arena_mixed_terminal_states_battle_complete() {
-    let (mut log, log_path) =
-        common::create_test_log("non_interactive_arena_mixed_terminal_states_battle_complete");
-
-    let claude = make_agent(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
-    let codex = make_agent(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
-    let settings = Settings {
-        agent_arena_non_interactive: Some(true),
-        ..Default::default()
-    };
-
-    let mut card = make_arena_card("ni-mixed", claude, codex, TaskState::Running);
-
-    send_status(&mut card, "ni-mixed-left", TaskState::Running, &settings);
-    send_status(&mut card, "ni-mixed-right", TaskState::Running, &settings);
-
-    // Left completes normally (Paused→Completed)
-    send_status(&mut card, "ni-mixed-left", TaskState::Paused, &settings);
-    // Right fails
-    send_status(&mut card, "ni-mixed-right", TaskState::Failed, &settings);
-
-    let arena = card.arena.as_ref().unwrap();
-    let _ = writeln!(
-        log,
-        "left={:?}, right={:?}, card={:?}, battle_complete={}",
-        arena.left.state, arena.right.state, card.task.state, card.battle_complete
-    );
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert_eq!(arena.left.state, TaskState::Completed, "log={log_hint}");
-    assert_eq!(arena.right.state, TaskState::Failed, "log={log_hint}");
-    assert!(
-        card.battle_complete,
-        "battle_complete with mixed terminals; log={log_hint}"
-    );
-    // Failed takes precedence over Completed
-    assert_eq!(
-        card.task.state,
-        TaskState::Failed,
-        "combined state=Failed (strongest terminal); log={log_hint}"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Non-interactive: silent failure detection
 // ---------------------------------------------------------------------------
 
@@ -1492,34 +1341,6 @@ fn non_interactive_arena_silent_failure_detection() {
     assert!(
         arena.left.recent_output.iter().any(|l| l.contains("never responded")),
         "should have diagnostic message about never responding; log={log_hint}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Non-interactive: arena_originated blocks show_logs toggle
-// ---------------------------------------------------------------------------
-
-/// Arena-originated cards always show metrics. The `toggle_show_logs()` call
-/// must be a no-op. This ensures dead arena panes keep their metrics visible.
-#[test]
-fn arena_originated_blocks_show_logs_toggle() {
-    let (mut log, log_path) = common::create_test_log("arena_originated_blocks_show_logs_toggle");
-
-    let claude = make_agent(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
-    let codex = make_agent(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
-
-    let mut card = make_arena_card("arena-logs", claude, codex, TaskState::Running);
-    assert!(card.arena_originated, "arena card must be arena_originated");
-    assert!(!card.show_logs, "default show_logs=false");
-
-    card.toggle_show_logs();
-
-    let _ = writeln!(log, "show_logs after toggle={}", card.show_logs);
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert!(
-        !card.show_logs,
-        "toggle_show_logs must be no-op for arena_originated cards; log={log_hint}"
     );
 }
 
@@ -1919,76 +1740,6 @@ fn interactive_arena_per_side_output_isolation() {
 }
 
 // ---------------------------------------------------------------------------
-// Non-interactive: card highlighting and state progression
-// ---------------------------------------------------------------------------
-
-/// Non-interactive arena: the full state progression from launch to
-/// battle_complete. Card state goes Queued → Running → Completed, with
-/// battle_complete flag driving distinct visual treatment (⚔ emoji, primary
-/// border, "Battle Complete" label — verified at ViewModel level).
-#[test]
-fn non_interactive_arena_full_state_progression() {
-    let (mut log, log_path) =
-        common::create_test_log("non_interactive_arena_full_state_progression");
-
-    let claude = make_agent(AgentSoftware::Claude, "opus", "Claude Opus 4.6");
-    let codex = make_agent(AgentSoftware::Codex, "gpt-5.2-codex", "GPT-5.2 Codex");
-    let settings = Settings {
-        agent_arena_non_interactive: Some(true),
-        ..Default::default()
-    };
-
-    let mut card = make_arena_card("ni-prog", claude, codex, TaskState::Queued);
-
-    // Phase 1: Queued
-    assert_eq!(card.task.state, TaskState::Queued);
-    assert!(!card.battle_complete);
-
-    // Phase 2: Both Running
-    send_status(&mut card, "ni-prog-left", TaskState::Running, &settings);
-    send_status(&mut card, "ni-prog-right", TaskState::Running, &settings);
-
-    let _ = writeln!(log, "running: card.state={:?}", card.task.state);
-    assert_eq!(card.task.state, TaskState::Running);
-    assert!(!card.battle_complete);
-
-    // Phase 3: Left finishes (Paused→Completed remap), right still Running
-    send_status(&mut card, "ni-prog-left", TaskState::Paused, &settings);
-
-    let arena = card.arena.as_ref().unwrap();
-    let _ = writeln!(
-        log,
-        "left done: left={:?}, card={:?}",
-        arena.left.state, card.task.state
-    );
-    assert_eq!(arena.left.state, TaskState::Completed);
-    // Card still Running because right is active
-    assert_eq!(card.task.state, TaskState::Running);
-    assert!(!card.battle_complete);
-
-    // Phase 4: Right finishes → both Completed → battle_complete
-    send_status(&mut card, "ni-prog-right", TaskState::Paused, &settings);
-
-    let arena = card.arena.as_ref().unwrap();
-    let _ = writeln!(
-        log,
-        "both done: left={:?}, right={:?}, card={:?}, battle_complete={}",
-        arena.left.state, arena.right.state, card.task.state, card.battle_complete
-    );
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert_eq!(arena.left.state, TaskState::Completed, "log={log_hint}");
-    assert_eq!(arena.right.state, TaskState::Completed, "log={log_hint}");
-    assert_eq!(card.task.state, TaskState::Completed, "log={log_hint}");
-    assert!(card.battle_complete, "battle_complete set; log={log_hint}");
-    assert!(card.arena.is_some(), "arena preserved; log={log_hint}");
-    assert!(
-        card.arena_originated,
-        "arena_originated preserved; log={log_hint}"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Default settings are non-interactive
 // ---------------------------------------------------------------------------
 
@@ -2012,254 +1763,6 @@ fn default_settings_are_interactive_arena() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Arena output pane scrolling (DS-234 through DS-239)
-// ---------------------------------------------------------------------------
-
-/// Helper: create an arena card with N output lines on the left side.
-fn make_arena_card_with_output(n_lines: usize) -> TaskExecutionViewModel {
-    let claude = make_agent(
-        AgentSoftware::Claude,
-        "claude-sonnet-4-5-20250929",
-        "Claude",
-    );
-    let codex = make_agent(AgentSoftware::Codex, "codex-1", "Codex");
-    let settings = default_settings();
-    let mut card = make_arena_card("scroll-test", claude, codex, TaskState::Running);
-    send_status(&mut card, "scroll-test-left", TaskState::Running, &settings);
-    send_status(
-        &mut card,
-        "scroll-test-right",
-        TaskState::Running,
-        &settings,
-    );
-
-    // Pump N log events into the left side so recent_output fills up.
-    for i in 0..n_lines {
-        card.process_task_event_for_session(
-            "scroll-test-left",
-            SessionEvent::Log {
-                level: ah_core::LogLevel::Info,
-                message: format!("line {i}"),
-                tool_execution_id: None,
-                ts: Utc::now(),
-            },
-            &settings,
-        );
-    }
-    card
-}
-
-/// DS-234: scroll_arena_output scrolls back from the tail.
-#[test]
-fn arena_scroll_output_scrolls_back_from_tail() {
-    let (mut log, log_path) = common::create_test_log("arena_scroll_output_scrolls_back_from_tail");
-
-    let mut card = make_arena_card_with_output(50);
-
-    let arena = card.arena.as_ref().unwrap();
-    let _ = writeln!(log, "initial scroll_offset={}", arena.left.scroll_offset);
-    assert_eq!(arena.left.scroll_offset, 0, "initial offset must be 0");
-
-    // Scroll up by 5 lines (positive = back in history).
-    card.scroll_arena_output(ArenaSide::Left, 5);
-    let arena = card.arena.as_ref().unwrap();
-    let _ = writeln!(
-        log,
-        "after scroll up 5: offset={}",
-        arena.left.scroll_offset
-    );
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert_eq!(
-        arena.left.scroll_offset, 5,
-        "scroll up 5 lines must set offset=5; log={log_hint}"
-    );
-    assert!(
-        card.needs_redraw,
-        "scroll must set needs_redraw; log={log_hint}"
-    );
-}
-
-/// DS-235: scroll_arena_output scrolls forward (towards tail).
-#[test]
-fn arena_scroll_output_scrolls_forward_towards_tail() {
-    let (mut log, log_path) =
-        common::create_test_log("arena_scroll_output_scrolls_forward_towards_tail");
-
-    let mut card = make_arena_card_with_output(50);
-
-    // Scroll up 10, then back down 3.
-    card.scroll_arena_output(ArenaSide::Left, 10);
-    card.needs_redraw = false;
-    card.scroll_arena_output(ArenaSide::Left, -3);
-    let arena = card.arena.as_ref().unwrap();
-    let _ = writeln!(
-        log,
-        "after +10 then -3: offset={}",
-        arena.left.scroll_offset
-    );
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert_eq!(
-        arena.left.scroll_offset, 7,
-        "scroll up 10 then down 3 must yield offset=7; log={log_hint}"
-    );
-    assert!(
-        card.needs_redraw,
-        "scroll must set needs_redraw; log={log_hint}"
-    );
-}
-
-/// DS-236: scrolling down past tail clamps to zero.
-#[test]
-fn arena_scroll_output_clamps_at_zero() {
-    let (mut log, log_path) = common::create_test_log("arena_scroll_output_clamps_at_zero");
-
-    let mut card = make_arena_card_with_output(50);
-
-    // Scroll up 5 then down 10 — should clamp to 0, not underflow.
-    card.scroll_arena_output(ArenaSide::Left, 5);
-    card.scroll_arena_output(ArenaSide::Left, -10);
-    let arena = card.arena.as_ref().unwrap();
-    let _ = writeln!(log, "after +5 -10: offset={}", arena.left.scroll_offset);
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert_eq!(
-        arena.left.scroll_offset, 0,
-        "scroll past tail must clamp to 0; log={log_hint}"
-    );
-}
-
-/// DS-237: scrolling up past the beginning clamps to max_offset.
-#[test]
-fn arena_scroll_output_clamps_at_max() {
-    let (mut log, log_path) = common::create_test_log("arena_scroll_output_clamps_at_max");
-
-    let mut card = make_arena_card_with_output(10);
-
-    // Try to scroll way back — should clamp to (len - 1).
-    card.scroll_arena_output(ArenaSide::Left, 9999);
-    let arena = card.arena.as_ref().unwrap();
-    let total = arena.left.recent_output.len();
-    let expected_max = total.saturating_sub(1);
-    let _ = writeln!(
-        log,
-        "total_lines={} expected_max={} offset={}",
-        total, expected_max, arena.left.scroll_offset
-    );
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert_eq!(
-        arena.left.scroll_offset, expected_max,
-        "scroll past beginning must clamp to max; log={log_hint}"
-    );
-}
-
-/// DS-238: scroll left vs right sides are independent.
-#[test]
-fn arena_scroll_output_left_right_independent() {
-    let (mut log, log_path) = common::create_test_log("arena_scroll_output_left_right_independent");
-
-    let mut card = make_arena_card_with_output(50);
-
-    // Also add output to the right side.
-    let settings = default_settings();
-    for i in 0..30 {
-        card.process_task_event_for_session(
-            "scroll-test-right",
-            SessionEvent::Log {
-                level: ah_core::LogLevel::Info,
-                message: format!("right line {i}"),
-                tool_execution_id: None,
-                ts: Utc::now(),
-            },
-            &settings,
-        );
-    }
-
-    // Scroll left up 7, right up 3.
-    card.scroll_arena_output(ArenaSide::Left, 7);
-    card.scroll_arena_output(ArenaSide::Right, 3);
-
-    let arena = card.arena.as_ref().unwrap();
-    let _ = writeln!(
-        log,
-        "left={} right={}",
-        arena.left.scroll_offset, arena.right.scroll_offset
-    );
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert_eq!(
-        arena.left.scroll_offset, 7,
-        "left offset must be 7; log={log_hint}"
-    );
-    assert_eq!(
-        arena.right.scroll_offset, 3,
-        "right offset must be 3; log={log_hint}"
-    );
-}
-
-/// DS-239: scroll on a non-arena card is a no-op (no panic).
-#[test]
-fn arena_scroll_output_noop_on_non_arena_card() {
-    let (mut log, log_path) = common::create_test_log("arena_scroll_output_noop_on_non_arena_card");
-
-    let task = TaskExecution {
-        id: "non-arena".to_string(),
-        repository: "repo".to_string(),
-        branch: "main".to_string(),
-        agents: vec![make_agent(AgentSoftware::Claude, "opus", "Claude")],
-        state: TaskState::Running,
-        timestamp: "2025-01-01T00:00:00Z".to_string(),
-        activity: Vec::new(),
-        delivery_status: Vec::new(),
-        working_dir: None,
-    };
-    let mut card = TaskExecutionViewModel {
-        id: "non-arena".to_string(),
-        task: task.clone(),
-        title: "non-arena".to_string(),
-        metadata: TaskMetadataViewModel {
-            repository: task.repository.clone(),
-            branch: task.branch.clone(),
-            models: task.agents.clone(),
-            state: task.state,
-            timestamp: task.timestamp.clone(),
-            delivery_indicators: String::new(),
-        },
-        info: Default::default(),
-        height: 1,
-        card_type: TaskCardType::Active {
-            activity_entries: Vec::new(),
-            pause_delete_buttons: "Pause | Delete".to_string(),
-        },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
-        arena: None,
-        launch_command: None,
-        focus_element: TaskExecutionFocusState::None,
-        needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
-        token_usage: Default::default(),
-    };
-
-    // Must not panic.
-    card.scroll_arena_output(ArenaSide::Left, 5);
-    let _ = writeln!(log, "no-op scroll completed without panic");
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert!(
-        !card.needs_redraw,
-        "no-op scroll must not set needs_redraw; log={log_hint}"
-    );
-}
+// NOTE: Arena output pane scrolling tests (DS-234 through DS-239) were removed
+// because `scroll_arena_output()` and `ArenaSideViewModel::scroll_offset` no
+// longer exist in the current codebase.

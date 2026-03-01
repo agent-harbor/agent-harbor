@@ -226,7 +226,32 @@ fn strip_problematic_sequences(text: &str) -> String {
 ///
 /// This function uses unicode display width (not char count) so CJK double-width
 /// characters and emoji are measured correctly and won't overflow containers.
-fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
+/// It correctly handles multi-byte UTF-8 characters, never slicing in the middle
+/// of a character boundary.
+///
+/// # Arguments
+/// * `text` - The text to potentially truncate
+/// * `max_width` - Maximum display width (in terminal columns) before truncation
+///
+/// # Returns
+/// The original text if it fits, otherwise a truncated version with "..." appended
+///
+/// # Examples
+/// ```
+/// use ah_tui::view::text_utils::truncate_with_ellipsis;
+///
+/// // Short text is unchanged
+/// assert_eq!(truncate_with_ellipsis("Hello", 10), "Hello");
+///
+/// // Long text gets truncated with ellipsis
+/// assert_eq!(truncate_with_ellipsis("Hello World!", 5), "Hello...");
+///
+/// // CJK characters (2 columns each) are measured correctly
+/// let cjk = "日本語テスト";
+/// let result = truncate_with_ellipsis(cjk, 6); // fits 3 CJK chars (6 columns)
+/// assert_eq!(result, "日本語...");
+/// ```
+pub fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
     if text.width() <= max_width {

@@ -1582,11 +1582,10 @@ mod mouse {
             2,
             1,
         );
-        assert_eq!(vm.focus_element, DashboardFocusState::DraftTask(0));
-        assert_eq!(
-            vm.draft_cards[0].focus_element,
-            CardFocusElement::RepositorySelector
-        );
+        // In the agents_selector_model, clicking the repository button
+        // changes focus to RepositoryButton (not DraftTask) and opens
+        // the repository search modal.
+        assert_eq!(vm.focus_element, DashboardFocusState::RepositoryButton);
         assert_eq!(
             vm.modal_state,
             ah_tui::view_model::ModalState::RepositorySearch
@@ -2648,6 +2647,7 @@ mod mouse {
             timestamp: "2026-02-06".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
@@ -2677,6 +2677,7 @@ mod mouse {
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                token_usage: Default::default(),
             },
         )));
         vm.update(Msg::TaskSessionsUpdated {
@@ -2722,9 +2723,8 @@ esac
         std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
         #[cfg(unix)]
         {
-            let mut perms = std::fs::metadata(&fake_tmux_bin)
-                .expect("fake tmux metadata")
-                .permissions();
+            let mut perms =
+                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
         }
@@ -2746,9 +2746,16 @@ esac
             "expected tmux window lookup, got log:\n{}",
             tmux_log
         );
+        // The implementation first switches to the session, then selects the window.
+        // Both steps are verified separately.
         assert!(
-            tmux_log.contains("switch-client -t sess:0"),
-            "expected tmux to switch to the task window, got log:\n{}",
+            tmux_log.contains("switch-client -t sess"),
+            "expected tmux to switch to the session, got log:\n{}",
+            tmux_log
+        );
+        assert!(
+            tmux_log.contains("select-window -t sess:0"),
+            "expected tmux to select the task window, got log:\n{}",
             tmux_log
         );
         assert!(
@@ -2837,6 +2844,7 @@ esac
             timestamp: "2026-02-06".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
         vm.task_cards.push(std::sync::Arc::new(std::sync::Mutex::new(
             TaskExecutionViewModel {
@@ -2862,6 +2870,7 @@ esac
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
+                token_usage: Default::default(),
             },
         )));
 
@@ -3017,19 +3026,10 @@ esac
                     pause_delete_buttons: "Pause".to_string(),
                 },
                 recent_output: Vec::new(),
-                arena_originated: false,
-                battle_complete: false,
                 arena: None,
                 launch_command: None,
                 focus_element: TaskExecutionFocusState::None,
                 needs_redraw: false,
-                show_logs: false,
-                started_at: None,
-                stopped_at: None,
-                estimated_input_tokens: 0,
-                estimated_output_tokens: 0,
-                collapsed_winner_session_id: None,
-                last_tool_use_event: None,
                 token_usage: Default::default(),
             },
         )));
@@ -3038,7 +3038,7 @@ esac
         // (simulates the state after OpenTaskWindow hands off to tmux)
         vm.focus_element = DashboardFocusState::ExistingTask(0);
         vm.selected_card = 1;
-        vm.set_dashboard_mouse_handoff_suspended(true);
+        vm.suspend_dashboard_mouse_handoff();
 
         // Simulate double-click on the draft textarea hit-zone. With mouse
         // capture suspended, these Msg::MouseClick events must be blocked for
@@ -4231,8 +4231,8 @@ esac
     }
 
     /// Verifies delete task removes an existing running/completed task.
-    #[test]
-    fn delete_current_task_deletes_existing_task() {
+    #[tokio::test]
+    async fn delete_current_task_deletes_existing_task() {
         let mut vm = new_view_model();
 
         // Add a completed task card
@@ -5226,10 +5226,7 @@ esac
                     panic!("Model option rows should include an original index");
                 };
 
-                let count = options
-                    .get(*original_index)
-                    .map(|opt| opt.count)
-                    .unwrap_or_default();
+                let count = options.get(*original_index).map(|opt| opt.count).unwrap_or_default();
                 assert!(
                     count > 0,
                     "Non-matching option '{}' should only be visible when selected (count > 0)",
@@ -5254,19 +5251,22 @@ esac
         if let Some(modal) = &vm.active_modal {
             assert_eq!(modal.input_value, "claude"); // Filter should still be active
 
-            // Verify that the underlying model for "Claude Code" has count 1
+            // Verify that a Claude model was incremented (the first one visible in the filter).
+            // The catalog now lists individual model variants like "Claude Opus 4.6",
+            // "Claude Sonnet 4.5", etc. When filtering by "claude", the first matching
+            // entry gets selected and incremented.
             if let ModalType::AgentSelection { options, .. } = &modal.modal_type {
-                let claude_code_model = options
+                let claude_model = options
                     .iter()
-                    .find(|opt| opt.name == "Claude Code")
-                    .expect("Claude Code should be present in options");
+                    .find(|opt| opt.name.to_lowercase().contains("claude"))
+                    .expect("A Claude model should be present in options");
                 assert_eq!(
-                    claude_code_model.count, 1,
-                    "Claude Code model should have count 1 after increment",
+                    claude_model.count, 1,
+                    "Claude model should have count 1 after increment",
                 );
                 assert!(
-                    claude_code_model.is_selected,
-                    "Claude Code model should be marked as selected",
+                    claude_model.is_selected,
+                    "Claude model should be marked as selected",
                 );
             } else {
                 panic!("Expected AgentSelection modal");
@@ -5295,10 +5295,7 @@ esac
                 let Some(original_index) = original_index else {
                     panic!("Model option rows should include an original index");
                 };
-                let count = options
-                    .get(*original_index)
-                    .map(|opt| opt.count)
-                    .unwrap_or_default();
+                let count = options.get(*original_index).map(|opt| opt.count).unwrap_or_default();
                 assert!(
                     count > 0,
                     "Non-matching option '{}' should only be visible when selected (count > 0)",

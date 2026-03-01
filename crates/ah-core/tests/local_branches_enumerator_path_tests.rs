@@ -74,6 +74,10 @@ async fn local_branches_enumerator_accepts_filesystem_path_identifier() {
         run_git(&repo_dir, &["init"], &mut log).expect("git init");
     }
 
+    // Disable GPG signing to avoid failures when global config has commit.gpgsign=true
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"], &mut log)
+        .expect("disable gpgsign");
+
     std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write file");
     run_git(&repo_dir, &["add", "."], &mut log).expect("git add");
     run_git(&repo_dir, &["commit", "-m", "init"], &mut log).expect("git commit");
@@ -86,7 +90,8 @@ async fn local_branches_enumerator_accepts_filesystem_path_identifier() {
     run_git(&repo_dir, &["checkout", "main"], &mut log).expect("checkout main");
 
     let db_path = tmp.path().join("ah-test.db");
-    let db_manager = DatabaseManager::with_path(&db_path).expect("create db");
+    let db_url = format!("sqlite:{}", db_path.display());
+    let db_manager = DatabaseManager::with_path(&db_url).await.expect("create db");
     let enumerator = LocalBranchesEnumerator::new(db_manager);
 
     let repo_path = repo_dir.to_string_lossy().to_string();

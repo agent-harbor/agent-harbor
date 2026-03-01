@@ -679,6 +679,8 @@ impl AgentFsFuse {
         // Pre-populate special inodes
         inodes.insert(FUSE_ROOT_ID, b"/".to_vec());
         paths.insert(b"/".to_vec(), FUSE_ROOT_ID);
+        inodes.insert(BRANCHES_INO, b"/branches".to_vec());
+        paths.insert(b"/branches".to_vec(), BRANCHES_INO);
         inodes.insert(AGENTFS_DIR_INO, b"/.agentfs".to_vec());
         paths.insert(b"/.agentfs".to_vec(), AGENTFS_DIR_INO);
         inodes.insert(CONTROL_FILE_INO, b"/.agentfs/control".to_vec());
@@ -1844,7 +1846,29 @@ impl AgentFsFuse {
         match request {
             Request::SnapshotCreate((_, req)) => {
                 let name_str = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
-                match self.core.snapshot_create(name_str.as_deref()) {
+
+                // If a branch ID is specified, snapshot that branch; otherwise use default behavior
+                let snapshot_result = if let Some(branch_bytes) = &req.branch {
+                    let branch_str = String::from_utf8_lossy(branch_bytes);
+                    match branch_str.parse::<BranchId>() {
+                        Ok(branch_id) => {
+                            self.core.snapshot_create_for_branch(branch_id, name_str.as_deref())
+                        }
+                        Err(_) => {
+                            let response = Response::error(
+                                format!("Invalid branch ID: {}", branch_str),
+                                Some(EINVAL as u32),
+                            );
+                            return Ok(Self::frame_response_bytes(
+                                <Response as Encode>::as_ssz_bytes(&response),
+                            ));
+                        }
+                    }
+                } else {
+                    self.core.snapshot_create(name_str.as_deref())
+                };
+
+                match snapshot_result {
                     Ok(snapshot_id) => {
                         // Get snapshot name from the list (inefficient but works for now)
                         let snapshots = self.core.snapshot_list();
@@ -2298,7 +2322,19 @@ impl fuser::Filesystem for AgentFsFuse {
 
             // Return synthetic directory for branch root
             // Use "/" as the path for the branch root
-            let attr = self.make_virtual_dir_attr(generate_inode(branch_id, Path::new("/")));
+            let branch_root_ino = generate_inode(branch_id, Path::new("/"));
+            let attr = self.make_virtual_dir_attr(branch_root_ino);
+
+            // Cache the branch root path so that subsequent lookups within this branch
+            // can resolve the parent inode back to the path. Without this, lookups for
+            // paths like /branches/{branch_id}/subdir would fail because inode_to_path()
+            // would not find the branch root inode.
+            let branch_root_path = format!("/branches/{}", branch_id);
+            self.inodes
+                .insert(branch_root_ino, branch_root_path.as_bytes().to_vec());
+            self.paths
+                .insert(branch_root_path.into_bytes(), branch_root_ino);
+
             reply.entry(&self.entry_ttl, &attr, 0);
             return;
         }
@@ -3398,9 +3434,38 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let final_mode = mode & 0o7777;
 
-        match self.core.create(&client_pid, path, &options) {
+        // Resolve path to determine if this is a branch path
+        let resolved = resolve_fuse_path(path);
+
+        // Determine which create method to call based on path type
+        let (create_result, branch_path_for_mode) = match &resolved {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                // Create in specific branch
+                (
+                    self.core
+                        .create_in_branch(*branch_id, &client_pid, branch_path, &options),
+                    Some(branch_path.as_path()),
+                )
+            }
+            _ => {
+                // Create in default branch (process's branch)
+                (self.core.create(&client_pid, path, &options), None)
+            }
+        };
+
+        match create_result {
             Ok(handle_id) => {
-                if let Err(e) = self.core.set_mode(&client_pid, path, final_mode) {
+                // Use branch_path for set_mode if this was a branch operation
+                let mode_path = branch_path_for_mode.unwrap_or(path);
+                let set_mode_result = match &resolved {
+                    ResolvedPath::BranchPath(branch_id, _) => {
+                        self.core
+                            .set_mode_in_branch(*branch_id, &client_pid, mode_path, final_mode)
+                    }
+                    _ => self.core.set_mode(&client_pid, path, final_mode),
+                };
+
+                if let Err(e) = set_mode_result {
                     reply.error(match e {
                         FsError::AccessDenied => EACCES,
                         FsError::OperationNotPermitted => EPERM,
@@ -3411,22 +3476,45 @@ impl fuser::Filesystem for AgentFsFuse {
                     return;
                 }
 
-                match self.core.getattr(&client_pid, path) {
-                    Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
-                        Ok(ino) => {
-                            let fuse_attr = self.attr_to_fuse(&attr, ino);
-                            self.track_handle(ino, handle_id.0, &client_pid);
-                            self.bump_lookup(ino, 1);
-                            reply.created(
-                                &self.entry_ttl,
-                                &fuse_attr,
-                                0,
-                                handle_id.0,
-                                self.open_flags(),
-                            );
+                // Use branch-aware getattr if this was a branch operation
+                let attr_result = match &resolved {
+                    ResolvedPath::BranchPath(branch_id, branch_path) => {
+                        self.core
+                            .getattr_in_branch(*branch_id, &client_pid, branch_path)
+                    }
+                    _ => self.core.getattr(&client_pid, path),
+                };
+
+                match attr_result {
+                    Ok(attr) => {
+                        let ino = match &resolved {
+                            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                                // Generate branch-specific inode
+                                let ino = generate_inode(*branch_id, branch_path);
+                                // Cache the path mapping
+                                self.inodes.insert(ino, full_path.clone());
+                                self.paths.insert(full_path.clone(), ino);
+                                Ok(ino)
+                            }
+                            _ => self.ensure_inode_for_path(&client_pid, &full_path, path),
+                        };
+
+                        match ino {
+                            Ok(ino) => {
+                                let fuse_attr = self.attr_to_fuse(&attr, ino);
+                                self.track_handle(ino, handle_id.0, &client_pid);
+                                self.bump_lookup(ino, 1);
+                                reply.created(
+                                    &self.entry_ttl,
+                                    &fuse_attr,
+                                    0,
+                                    handle_id.0,
+                                    self.open_flags(),
+                                );
+                            }
+                            Err(err) => reply.error(errno_from_fs_error(&err)),
                         }
-                        Err(err) => reply.error(errno_from_fs_error(&err)),
-                    },
+                    }
                     Err(_) => reply.error(EIO),
                 }
             }

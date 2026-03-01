@@ -482,16 +482,20 @@ impl Database {
         // doesn't work with AnyPool.
         //
         // For in-memory databases, we use SQLite's shared memory mode to ensure
-        // the database persists across connections. The format is:
-        // "sqlite:file::memory:?mode=memory&cache=shared"
-        let is_in_memory = backend == DatabaseBackend::Sqlite && url.ends_with(":memory:");
+        // the database persists across connections. Supported formats:
+        // - "sqlite::memory:" (legacy, converted to shared format)
+        // - "sqlite:file:mem_uuid?mode=memory&cache=shared" (unique per-instance)
+        // - "sqlite:file::memory:?mode=memory&cache=shared" (shared global)
+        let is_in_memory = backend == DatabaseBackend::Sqlite
+            && (url.ends_with(":memory:") || url.contains("mode=memory"));
 
         let migration_url = if backend == DatabaseBackend::Sqlite {
-            if is_in_memory {
-                // Convert regular memory URL to shared memory URL
+            if url.ends_with(":memory:") {
+                // Convert legacy memory URL to shared memory URL
                 // This ensures the database persists across connections within the same process
                 "sqlite:file::memory:?mode=memory&cache=shared".to_string()
             } else {
+                // URL is already in the correct format (e.g., with unique name or shared cache)
                 url.to_string()
             }
         } else {
@@ -536,11 +540,8 @@ impl Database {
 
         // Now create the AnyPool connection
         // Use the same migration URL to ensure we connect to the same database
-        let final_url = if backend == DatabaseBackend::Sqlite && url.ends_with(":memory:") {
-            &migration_url
-        } else {
-            url
-        };
+        // For in-memory databases, we use the migration_url which has the correct format
+        let final_url = if is_in_memory { &migration_url } else { url };
 
         let mut connect_options = AnyConnectOptions::from_str(final_url)
             .map_err(|e| crate::Error::generic(format!("Invalid database URL: {}", e)))?;
@@ -576,8 +577,23 @@ impl Database {
     }
 
     /// Open an in-memory SQLite database for testing.
+    ///
+    /// Each call creates a unique, isolated in-memory database using a UUID-based
+    /// name. This ensures tests running in parallel do not share database state.
+    ///
+    /// The format uses SQLite's URI filename with shared cache mode:
+    /// `sqlite:file:mem_{uuid}?mode=memory&cache=shared`
+    ///
+    /// This creates a named in-memory database that:
+    /// - Is unique per call (no cross-test pollution)
+    /// - Persists across connections within the same pool (cache=shared)
+    /// - Is automatically cleaned up when all connections close
     pub async fn open_in_memory() -> crate::Result<Self> {
-        Self::open("sqlite::memory:", &PoolConfig::default()).await
+        // Generate a unique database name for this instance to ensure test isolation.
+        // Using UUID v4 ensures no collisions between parallel test runs.
+        let unique_id = uuid::Uuid::new_v4();
+        let url = format!("sqlite:file:mem_{}?mode=memory&cache=shared", unique_id);
+        Self::open(&url, &PoolConfig::default()).await
     }
 
     /// Get a reference to the underlying connection pool.

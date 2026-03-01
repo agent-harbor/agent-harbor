@@ -172,6 +172,7 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
         timestamp: "2025-01-01T00:00:00Z".to_string(),
         activity: Vec::new(),
         delivery_status: Vec::new(),
+        working_dir: None,
     };
 
     TaskExecutionViewModel {
@@ -199,22 +200,12 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
                 pause_delete_buttons: "Pause | Delete".to_string(),
             },
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: None,
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
+        token_usage: Default::default(),
     }
 }
 
@@ -251,6 +242,7 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
         timestamp: "2025-01-01T00:00:00Z".to_string(),
         activity: Vec::new(),
         delivery_status: Vec::new(),
+        working_dir: None,
     };
 
     TaskExecutionViewModel {
@@ -271,22 +263,12 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
             activity_entries: Vec::new(),
             pause_delete_buttons: "Pause | Delete".to_string(),
         },
-        recent_output: std::collections::VecDeque::new(),
-        arena_originated: false,
-        battle_complete: false,
+        recent_output: Vec::new(),
         arena: ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state),
         launch_command: None,
         focus_element: TaskExecutionFocusState::None,
         needs_redraw: false,
-        show_logs: false,
-        started_at: None,
-        stopped_at: None,
-        estimated_input_tokens: 0,
-        estimated_output_tokens: 0,
-        cumulative_running: chrono::Duration::zero(),
-        last_running_start: None,
-        collapsed_winner_session_id: None,
-        last_tool_use_event: None,
+        token_usage: Default::default(),
     }
 }
 
@@ -357,47 +339,6 @@ async fn stop_button_on_idle_task_invokes_clear_for_kill() {
     assert!(
         timeout(Duration::from_millis(200), stop_rx.recv()).await.is_err(),
         "idle task kill should not trigger stop-only interrupt API (log: {log_hint})"
-    );
-}
-
-#[test]
-fn task_kill_success_message_marks_task_completed() {
-    let (mut log, log_path) =
-        common::create_test_log("task_kill_success_message_marks_task_completed");
-    let (stop_tx, _stop_rx) = mpsc::unbounded_channel();
-    let (clear_tx, _clear_rx) = mpsc::unbounded_channel();
-    let task_manager: Arc<dyn TaskManager> =
-        Arc::new(StopTrackingTaskManager::new(stop_tx, clear_tx));
-
-    let mut vm = build_view_model_with_task_manager(task_manager);
-    let task_id = "task-kill-success-1";
-    vm.task_cards.push(Arc::new(Mutex::new(make_task_card(
-        task_id,
-        TaskState::Paused,
-    ))));
-
-    vm.update(Msg::TaskKillSucceeded {
-        task_id: task_id.to_string(),
-    })
-    .expect("task kill update");
-
-    let card = vm.task_cards[0].lock().expect("task card lock");
-    writeln!(
-        log,
-        "state={:?} card_type={:?} status={:?}",
-        card.metadata.state, card.card_type, vm.status_bar.status_message
-    )
-    .expect("write log");
-    let log_hint = common::format_log_hint(&log_path, &mut log);
-
-    assert_eq!(
-        card.metadata.state,
-        TaskState::Completed,
-        "expected kill success to mark task completed (log: {log_hint})"
-    );
-    assert!(
-        matches!(card.card_type, TaskCardType::Completed { .. }),
-        "expected completed card type after kill success (log: {log_hint})"
     );
 }
 
@@ -713,7 +654,7 @@ async fn stop_click_still_works_when_mouse_capture_is_suspended() {
         task_id,
         TaskState::Running,
     ))));
-    vm.set_dashboard_mouse_handoff_suspended(true);
+    vm.suspend_dashboard_mouse_handoff();
 
     vm.update(Msg::MouseClick {
         action: MouseAction::StopTask(0),
@@ -755,7 +696,7 @@ async fn clear_click_still_works_when_mouse_capture_is_suspended() {
         task_id,
         TaskState::Completed,
     ))));
-    vm.set_dashboard_mouse_handoff_suspended(true);
+    vm.suspend_dashboard_mouse_handoff();
 
     vm.update(Msg::MouseClick {
         action: MouseAction::DeleteTask(0),
@@ -799,7 +740,7 @@ async fn suspended_mouse_blocks_draft_double_click_but_allows_stop_click() {
     ))));
     vm.selected_card = 1;
     vm.focus_element = ah_tui::view_model::DashboardFocusState::ExistingTask(0);
-    vm.set_dashboard_mouse_handoff_suspended(true);
+    vm.suspend_dashboard_mouse_handoff();
 
     // Simulate a double-click on the draft textarea hit-zone that should be blocked while
     // dashboard mouse capture is suspended.

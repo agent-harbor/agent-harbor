@@ -14,7 +14,9 @@ expression: snapshot
 ║   ╭─┤ RAN ls ├───────────────────────────────────────────┤ ❐ │ ▼ │ 00:00 ├─╮   ║
 ║   │ ╰────────╯                                           ╰───┴───┴───────╯ │   ║
 ║   │ $ ls -la                                                               │   ║
-║   │ total 128drwxr-xr-x  12 user  group   384 Jan 15 10:30 .drwxr-xr-x ... │   ║
+║   │ total 128
+drwxr-xr-x  12 user  group   384 Jan 15 10:30 .
+drwxr-xr-... │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                ║
 ║                                                                                ║
@@ -26,5 +28,5 @@ expression: snapshot
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 45% ║
+║  Alt+↑↓ Select Card   Ctrl+↑↓ Fork                 Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

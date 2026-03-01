@@ -136,14 +136,18 @@ async fn test_repository_modal_populates_after_background_load() {
         Repository {
             id: "repo-1".to_string(),
             name: "repo-one".to_string(),
+            path: "/tmp/repo-one".to_string(),
             url: String::new(),
             default_branch: "main".to_string(),
+            last_accessed: 0,
         },
         Repository {
             id: "repo-2".to_string(),
             name: "repo-two".to_string(),
+            path: "/tmp/repo-two".to_string(),
             url: String::new(),
             default_branch: "main".to_string(),
+            last_accessed: 0,
         },
     ]));
 
@@ -202,8 +206,10 @@ async fn test_repository_modal_populates_after_background_load() {
         "expected repository load to complete (log: {})",
         log_hint
     );
+    // Check raw_repositories for unformatted repository data
+    let repo_names: Vec<String> = vm.raw_repositories.iter().map(|r| r.name.clone()).collect();
     assert_eq!(
-        vm.available_repositories,
+        repo_names,
         vec!["repo-one".to_string(), "repo-two".to_string()],
         "expected repositories to be populated (log: {})",
         log_hint
@@ -219,21 +225,24 @@ async fn test_repository_modal_populates_after_background_load() {
         .active_modal
         .as_ref()
         .unwrap_or_else(|| panic!("expected repository modal open (log: {})", log_hint));
-    let option_texts = modal
+    // The modal's filtered_options contain formatted display strings with icons and padding,
+    // e.g., "📁  repo-one                         [main]"
+    // We check that the repository names appear within these display strings.
+    let option_texts: Vec<&str> = modal
         .filtered_options
         .iter()
         .filter_map(|opt| match opt {
             FilteredOption::Option { text, .. } => Some(text.as_str()),
             _ => None,
         })
-        .collect::<Vec<_>>();
+        .collect();
     assert!(
-        option_texts.contains(&"repo-one"),
+        option_texts.iter().any(|t| t.contains("repo-one")),
         "expected repo-one option present (log: {})",
         log_hint
     );
     assert!(
-        option_texts.contains(&"repo-two"),
+        option_texts.iter().any(|t| t.contains("repo-two")),
         "expected repo-two option present (log: {})",
         log_hint
     );
@@ -255,7 +264,7 @@ async fn test_repository_modal_populates_after_background_load() {
         log_hint
     );
     assert_eq!(
-        vm.draft_cards[0].repository, "repo-one",
+        vm.draft_cards[0].repository, "/tmp/repo-one",
         "expected repository selection to apply (log: {})",
         log_hint
     );
@@ -413,12 +422,12 @@ async fn test_branch_modal_populates_after_background_load() {
         Branch {
             name: "main".to_string(),
             is_default: true,
-            last_commit: None,
+            ..Branch::default()
         },
         Branch {
             name: "feature-x".to_string(),
             is_default: false,
-            last_commit: None,
+            ..Branch::default()
         },
     ]));
 
@@ -477,8 +486,10 @@ async fn test_branch_modal_populates_after_background_load() {
         "expected branch modal to remain open (log: {})",
         log_hint
     );
+    let branch_names: Vec<String> =
+        vm.available_branches.iter().map(|b| b.name.clone()).collect();
     assert_eq!(
-        vm.available_branches,
+        branch_names,
         vec!["main".to_string(), "feature-x".to_string()],
         "expected branches to be populated (log: {})",
         log_hint

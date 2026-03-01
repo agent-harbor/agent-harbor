@@ -3,12 +3,12 @@ source: crates/ah-tui/tests/dashboard_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║──┤ Existing Tasks ├────────────────────────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌Task 0─────────────────────────────────────────┐  ┌Task 1─────────────────────────────────────────┐║
-║│t╭┤ Advanced Launch Options ├───────────────────────────────────────────────────────────────────╮ │║
-║│●│                                                                                              │ │║
-║│G│ Sandbox & Environment                                 │ Keyboard Shortcuts                   │ │║
-║└─│                                                       │                                      │ ┘║
+║                                                                                                    ║
+║                                                                                                    ║
+║  ╭┤ Advanced Launch Options ├───────────────────────────────────────────────────────────────────╮  ║
+║  │                                                                                              │  ║
+║  │ Sandbox & Environment                                 │ Keyboard Shortcuts                   │  ║
+║  │                                                       │                                      │  ║
 ║  │   Sandbox Profile           : disabled                │ t Launch in new tab                  │  ║
 ║  │   Working Copy Mode         : in-place                │ s Launch in split view               │  ║
 ║  │   FS Snapshots              : disable                 │ h Launch in horizontal split         │  ║

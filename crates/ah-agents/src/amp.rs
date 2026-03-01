@@ -106,7 +106,7 @@ pub async fn prepare_session_amp_home(
     // Copy credentials from system home if requested
     if copy_credentials {
         if let Some(system_home) = dirs::home_dir() {
-            if system_home != session_home {
+            if system_home != *session_home {
                 let paths = credential_paths();
                 if let Err(e) =
                     crate::credentials::copy_files(&paths, &system_home, session_home).await

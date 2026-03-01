@@ -306,6 +306,7 @@ mod tests {
             profile: None,
             init_command: None,
             focus: true,
+            env: None,
         };
         let result = mux.start_session("session-name", Some("echo hello"), &opts);
 

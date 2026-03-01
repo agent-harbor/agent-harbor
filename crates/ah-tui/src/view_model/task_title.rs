@@ -370,6 +370,7 @@ mod tests {
                 "Implement user authentication\nwith JWT tokens".to_string(),
             ],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         let title = format_title_from_execution(&task);
@@ -501,6 +502,7 @@ mod tests {
             timestamp: "2026-02-06T00:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         let title = format_title_from_execution(&task);

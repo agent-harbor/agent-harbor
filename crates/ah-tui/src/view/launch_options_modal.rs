@@ -330,7 +330,7 @@ fn get_renderable_options<'a>(config: &AdvancedLaunchOptions) -> Vec<RenderableO
     });
     options.push(RenderableOption {
         label: "Arena Mode",
-        value: if config.arena_non_interactive {
+        value: if config.non_interactive {
             "Non-Interactive".to_string()
         } else {
             "Interactive".to_string()

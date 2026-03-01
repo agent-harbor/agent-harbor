@@ -20,26 +20,13 @@ pub use platform::*;
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::Once;
-
-/// Ensure the shim cdylib has been built before we try to load it.
-fn ensure_shim_built() {
-    static BUILD_ONCE: Once = Once::new();
-    BUILD_ONCE.call_once(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let status = Command::new(cargo)
-            .args(["build", "-p", "ah-command-trace-shim"])
-            .status()
-            .expect("failed to invoke cargo build for ah-command-trace-shim");
-        if !status.success() {
-            panic!("failed to build ah-command-trace-shim");
-        }
-    });
-}
 
 fn locate_shim_artifact(profile: &str) -> PathBuf {
-    ensure_shim_built();
+    // NOTE: We do NOT attempt to build the shim here. The `just test-rust*` commands
+    // run `build-rust-test-binaries` before running tests, which builds the shim.
+    // Attempting to run `cargo build` during tests causes cargo lock contention
+    // with nextest, leading to tests hanging or timing out.
+    // If the shim isn't found, the panic message below provides clear guidance.
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")

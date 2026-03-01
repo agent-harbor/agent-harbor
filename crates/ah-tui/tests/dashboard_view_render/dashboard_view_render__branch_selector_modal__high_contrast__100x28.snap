@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/dashboard_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║──┤ Existing Tasks ├────────────────────────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
-║┌Task 0─────────────────────────────────────────┐  ┌Task 1─────────────────────────────────────────┐║
-║│test-repo • main                               │  │test-repo • main                               │║
-║│● Running • 00:00      Info Logs Open Interrupt│  │● Running • 00:00      Info Logs Open Interrupt│║
-║│GPT-5         ╭┤ Select Branch — agent-harbor ├────────────────────────────────────╮              │║
-║└──────────────│                                                                    │ ─────────────┘║
-║               │ Type to search branches...                                 + New   │               ║
+║                                                                                                    ║
+║                                                                                                    ║
+║      ⬤                                                                                             ║
+║    ⬤ ⬤ ⬤    agent                                                                                  ║
+║  ⬤ ⬤   ⬤ ⬤  ha╭┤ Select Branch — agent-harbor ├────────────────────────────────────╮               ║
+║    ⬤ ⬤ ⬤      │                                                                    │               ║
+║      ⬤        │ Type to search branches...                                 + New   │               ║
 ║               │ ────────────────────────────────────────────────────────────────── │               ║
 ║               │ * main ✓ +0 -0                                                     │               ║
-║               │ ○ feature/auth +5 -0                                               │               ║
-║               │ ○ feature/payments +3 -2                                           │               ║
-║               │ ○ bugfix/login +1 -0                                               │               ║
-║               │ ◈ release/v2.0 +12 -0                                              │               ║
+║    ╭──────────│ ○ feature/auth +5 -0                                               │               ║
+║  ╭─┤ New Task │ ○ feature/payments +3 -2                                           │ ───────────╮  ║
+║  │ ╰──────────│ ○ bugfix/login +1 -0                                               │            │  ║
+║  │  Describe w│ ◈ release/v2.0 +12 -0                                              │            │  ║
+║  │            │                                                                    │            │  ║
+║  │            │                                                                    │            │  ║
+║  │            │                                                                    │            │  ║
+║  │            │                                                                    │            │  ║
+║  │ ╭─────────┬│                                                                    │ ─────────╮ │  ║
+║  ╰─┤ ⚔ ARENA ││                                                                    │  OPTIONS ├─╯  ║
+║    ╰─────────┴│                                                                    │ ─────────╯    ║
 ║               │                                                                    │               ║
-║               │                                                                    │               ║
-║               │                                                                    │               ║
-║               │                                                                    │               ║
-║               │                                                                    │               ║
-║               │                                                                    │               ║
-║               │                                                                    │               ║
-║               │                                                                    │               ║
-║               │                                                                    │               ║
+║  ──┤ Existing │                                                                    │ tor: All ├──  ║
 ║               │         ↑/↓ Navigate  Enter Select  Ctrl+N New  Esc Cancel         │               ║
 ║               ╰────────────────────────────────────────────────────────────────────╯               ║
 ║                                                                                                    ║

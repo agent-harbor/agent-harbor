@@ -43,6 +43,7 @@ ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 chrono = "0.4"
+dirs = { workspace = true }
 flate2 = "1.0"
 futures = { workspace = true }
 regex = "1.10"

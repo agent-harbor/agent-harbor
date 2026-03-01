@@ -313,6 +313,7 @@ mod tests {
             timestamp: "2026-01-07T12:00:00Z".to_string(),
             activity: vec![],
             delivery_status: vec![],
+            working_dir: None,
         };
 
         let metadata = TaskMetadataViewModel {
@@ -335,22 +336,12 @@ mod tests {
                 activity_entries: vec![],
                 pause_delete_buttons: String::new(),
             },
-            recent_output: std::collections::VecDeque::new(),
-            arena_originated: false,
-            battle_complete: false,
+            recent_output: Vec::new(),
             arena: None,
             launch_command: None,
             focus_element: TaskExecutionFocusState::None,
             needs_redraw: false,
-            show_logs: false,
-            started_at: None,
-            stopped_at: None,
-            estimated_input_tokens: 0,
-            estimated_output_tokens: 0,
-            cumulative_running: chrono::Duration::zero(),
-            last_running_start: None,
-            collapsed_winner_session_id: None,
-            last_tool_use_event: None,
+            token_usage: Default::default(),
         };
 
         vm.task_cards = vec![Arc::new(Mutex::new(task_vm))];

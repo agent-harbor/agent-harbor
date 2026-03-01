@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/dashboard_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║  ╭──────────╮                                                                  ║
-║╭─┤ New Task ├─────────────────────────────────────────────────────────────────╮║
-║│ ╰──────────╯                                                                 │║
-║│  Describe what you want the agent to do...                                   │║
-║│                                                                              │║
-║│                                                                              │║
-║│                                                                              │║
-║│                                                                              │║
-║│ ╭─────────┬──────────┬────────────┬───────────╮         ╭──────┬───────────╮ │║
-║╰─┤ ⚔ ARENA │ 📁  REPOS │ * BRANCHES │ 🤖  AGENTS ├─────────┤ ⏎ GO │ ≡ OPTIONS ├─╯║
-║  ╰─────────┴──────────┴────────────┴───────────╯         ╰──────┴───────────╯  ║
-║──┤ Existing Tasks ├────────────────┤ Repo: All │ Status: All │ Creator: All ├──║
 ║                                                                                ║
 ║                                                                                ║
+║      ⬤                                                                         ║
+║    ⬤ ⬤ ⬤    agent                                                              ║
+║  ⬤ ⬤   ⬤ ⬤  harbor                                                             ║
+║    ⬤ ⬤ ⬤                                                                       ║
+║      ⬤                                                                         ║
 ║                                                                                ║
 ║                                                                                ║
+║    ╭──────────╮                                                                ║
+║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
+║  │ ╰──────────╯                                                             │  ║
+║  │  Describe what you want the agent to do...                               │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │ ╭─────────┬─────────────────┬─────┬───────────╮     ╭──────┬───────────╮ │  ║
+║  ╰─┤ ⚔ ARENA │ 📁  agent-harbor │ ○ - │ 🤖  AGENTS ├─────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
+║    ╰─────────┴─────────────────┴─────┴───────────╯     ╰──────┴───────────╯    ║
 ║                                                                                ║
+║  ──┤ Existing Tasks ├────────────┤ Repo: All │ Status: All │ Creator: All ├──  ║
+║  F1 Focus dashboard window • Enter Launch task • Tab Next field • Shift+Tab Pre║
 ║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║  F1 Dashboard • Enter Launch task • Tab Next field • Shift+Tab Previous field •║
 ╚════════════════════════════════════════════════════════════════════════════════╝
