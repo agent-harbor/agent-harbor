@@ -238,10 +238,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         card_type: TaskCardType::Completed {
             delivery_indicators: "⎇ feature/payments".to_string(),
         },
-        recent_output: vec![
-            "edit1".to_string(),
-            "edit2".to_string(),
-        ],
+        recent_output: vec!["edit1".to_string(), "edit2".to_string()],
         arena: None,
         launch_command: None,
         focus_element: ah_tui::view_model::TaskExecutionFocusState::None,

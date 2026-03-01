@@ -845,7 +845,10 @@ fn multi_frame_rendering_consistency() {
     let screen = harness.screen_text();
     // Check for any task card being visible (Task 0, Task 1, or Task 2)
     assert!(
-        screen.contains("Task 0") || screen.contains("Task 1") || screen.contains("Task 2") || screen.contains("●"),
+        screen.contains("Task 0")
+            || screen.contains("Task 1")
+            || screen.contains("Task 2")
+            || screen.contains("●"),
         "Task cards should still be visible after multiple frame cycles. Screen:\n{}",
         screen
     );
@@ -1666,8 +1669,16 @@ fn ds099_completed_only_from_process_exit() {
     let completed_screen = completed_harness.initial_render();
     let completed_has_done = completed_screen.contains('✓') || completed_screen.contains("Done");
 
-    assert!(!running_has_done, "Running card should NOT show done cue. Screen:\n{}", running_screen);
-    assert!(completed_has_done, "Completed card should show done cue. Screen:\n{}", completed_screen);
+    assert!(
+        !running_has_done,
+        "Running card should NOT show done cue. Screen:\n{}",
+        running_screen
+    );
+    assert!(
+        completed_has_done,
+        "Completed card should show done cue. Screen:\n{}",
+        completed_screen
+    );
 }
 
 /// DS-116: Five concurrent agents with different types render without panic.
@@ -1870,10 +1881,8 @@ fn arena_output_pane_shows_injected_content() {
         // Increase the card height to give arena sides more room.
         card.height = 20;
         if let Some(arena) = card.arena.as_mut() {
-            arena.left.recent_output =
-                vec!["Hello from Claude agent".to_string()];
-            arena.right.recent_output =
-                vec!["Hello from Codex agent".to_string()];
+            arena.left.recent_output = vec!["Hello from Claude agent".to_string()];
+            arena.right.recent_output = vec!["Hello from Codex agent".to_string()];
         }
     }
     harness.inject_task_cards(vec![arena_card]);

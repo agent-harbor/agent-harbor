@@ -486,8 +486,7 @@ async fn test_branch_modal_populates_after_background_load() {
         "expected branch modal to remain open (log: {})",
         log_hint
     );
-    let branch_names: Vec<String> =
-        vm.available_branches.iter().map(|b| b.name.clone()).collect();
+    let branch_names: Vec<String> = vm.available_branches.iter().map(|b| b.name.clone()).collect();
     assert_eq!(
         branch_names,
         vec!["main".to_string(), "feature-x".to_string()],

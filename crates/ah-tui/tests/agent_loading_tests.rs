@@ -107,6 +107,7 @@ fn create_test_catalog() -> AgentCatalog {
     }
 }
 
+#[allow(dead_code)]
 fn create_single_agent_catalog(display_name: &str, default_model: &str) -> AgentCatalog {
     AgentCatalog {
         agents: vec![AgentMetadata {
@@ -132,12 +133,14 @@ fn create_single_agent_catalog(display_name: &str, default_model: &str) -> Agent
 }
 
 #[derive(Debug)]
+#[allow(dead_code)]
 struct RotatingAgentsEnumerator {
     catalogs: Vec<AgentCatalog>,
     refresh_calls: AtomicUsize,
 }
 
 impl RotatingAgentsEnumerator {
+    #[allow(dead_code)]
     fn new(catalogs: Vec<AgentCatalog>) -> Self {
         assert!(!catalogs.is_empty(), "catalog list must not be empty");
         Self {

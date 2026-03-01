@@ -5889,7 +5889,7 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            NoopMux::default(),
+            NoopMux,
             None,
         )
         .await
@@ -5938,7 +5938,7 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            NoopMux::default(),
+            NoopMux,
             None,
         )
         .await

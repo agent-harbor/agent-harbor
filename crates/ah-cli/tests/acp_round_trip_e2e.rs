@@ -235,8 +235,8 @@ fn acp_round_trip_recording() {
 
         assert!(ahr_path.exists(), "recording not created at {:?}", ahr_path);
 
-        let interleaved =
-            create_branch_points(ahr_path.clone(), Option::<PathBuf>::None).expect("replay recording");
+        let interleaved = create_branch_points(ahr_path.clone(), Option::<PathBuf>::None)
+            .expect("replay recording");
         let joined = interleaved
             .items
             .iter()

@@ -494,6 +494,4 @@ fn branch_modal_esc_dismissal() {
         !vm.exit_confirmation_armed,
         "Exit confirmation should not be armed after closing branch modal (log: {log_hint})"
     );
-
-    println!("OK. Log: {log_hint}");
 }

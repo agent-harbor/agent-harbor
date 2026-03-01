@@ -644,7 +644,7 @@ pub struct TaskExecutionViewModel {
     pub arena: Option<ArenaTaskViewModel>,
     pub launch_command: Option<String>, // Debug launch command for this task
     pub focus_element: TaskExecutionFocusState, // Current focus within this card
-    pub needs_redraw: bool,      // Flag indicating if the task card needs to be redrawn
+    pub needs_redraw: bool,             // Flag indicating if the task card needs to be redrawn
     /// Token usage tracking for this task's session.
     ///
     /// Accumulates input/output tokens from TurnComplete events to display
@@ -1731,8 +1731,8 @@ fn summarize_event_for_dashboard(event: &SessionEvent) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_core::task_manager::OutputStats;
     use ah_core::SessionEvent;
+    use ah_core::task_manager::OutputStats;
     use ah_domain_types::task::{LogLevel, ToolStatus};
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution};
     use chrono::Utc;
@@ -1781,10 +1781,7 @@ mod tests {
 
         let mut arena =
             ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state).expect("arena");
-        arena.set_session_ids(&[
-            "session-left".to_string(),
-            "session-right".to_string(),
-        ]);
+        arena.set_session_ids(&["session-left".to_string(), "session-right".to_string()]);
 
         let metadata = TaskMetadataViewModel {
             repository: task.repository.clone(),
@@ -2010,7 +2007,7 @@ mod tests {
     fn collapse_returns_none_when_not_finalized() {
         let mut card = make_test_arena_card();
         // Arena is not finalized (no winner marked).
-        assert!(card.arena.as_ref().unwrap().is_finalized() == false);
+        assert!(!card.arena.as_ref().unwrap().is_finalized());
         assert!(card.try_collapse_arena_to_winner().is_none());
         // Arena should still be present.
         assert!(card.arena.is_some());
@@ -2042,7 +2039,10 @@ mod tests {
         );
 
         // Arena collapse is no longer automatic — arena persists after event processing.
-        assert!(card.arena.is_some(), "arena should persist after event processing (interactive mode)");
+        assert!(
+            card.arena.is_some(),
+            "arena should persist after event processing (interactive mode)"
+        );
 
         // Explicitly trigger collapse.
         let result = card.try_collapse_arena_to_winner();
@@ -2080,7 +2080,10 @@ mod tests {
 
         // Arena collapse is no longer automatic — must be explicitly triggered.
         // Arena should still be present after event processing.
-        assert!(card.arena.is_some(), "arena should persist after event processing (interactive mode)");
+        assert!(
+            card.arena.is_some(),
+            "arena should persist after event processing (interactive mode)"
+        );
 
         // Explicitly trigger collapse.
         let result = card.try_collapse_arena_to_winner();
@@ -2090,9 +2093,7 @@ mod tests {
         assert!(card.arena.is_none());
         // Winner's recent output should be preserved on the main card.
         assert!(
-            card.recent_output
-                .iter()
-                .any(|line| line.contains("winner output")),
+            card.recent_output.iter().any(|line| line.contains("winner output")),
             "winner's arena-side output should be preserved in card.recent_output after collapse, got: {:?}",
             card.recent_output,
         );
@@ -2111,7 +2112,10 @@ mod tests {
         );
 
         // Arena collapse is no longer automatic — arena persists after event processing.
-        assert!(card.arena.is_some(), "arena should persist after event processing (interactive mode)");
+        assert!(
+            card.arena.is_some(),
+            "arena should persist after event processing (interactive mode)"
+        );
 
         // First explicit collapse should succeed.
         let result = card.try_collapse_arena_to_winner();
@@ -2148,11 +2152,7 @@ mod tests {
             card.mark_arena_winner(ArenaSide::Right);
 
             // Move left (loser) to terminal state.
-            card.process_task_event_for_session(
-                "session-left",
-                status_event(terminal),
-                &settings,
-            );
+            card.process_task_event_for_session("session-left", status_event(terminal), &settings);
 
             // Arena should persist after event processing (interactive mode).
             assert!(
@@ -2447,11 +2447,7 @@ mod tests {
 
         // 100 bytes → ~25 tokens heuristic.
         let output = "x".repeat(100);
-        card.process_task_event_for_session(
-            "session-right",
-            tool_result_event(&output),
-            &settings,
-        );
+        card.process_task_event_for_session("session-right", tool_result_event(&output), &settings);
 
         let arena = card.arena.as_ref().unwrap();
         assert_eq!(arena.right.estimated_input_tokens, 25);
@@ -2529,10 +2525,8 @@ mod tests {
             display_name: None,
             acp_stdio_launch_command: None,
         };
-        let result = ArenaTaskViewModel::maybe_from_agents(
-            &[agent.clone(), agent],
-            TaskState::Running,
-        );
+        let result =
+            ArenaTaskViewModel::maybe_from_agents(&[agent.clone(), agent], TaskState::Running);
         assert!(result.is_none(), "same software should not create arena");
     }
 

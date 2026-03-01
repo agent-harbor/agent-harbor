@@ -1399,9 +1399,7 @@ impl KeymapConfig {
             KeyboardOperation::OpenBranchSwitcher => {
                 self.open_branch_switcher.clone().unwrap_or_default()
             }
-            KeyboardOperation::FocusDashboard => {
-                self.focus_dashboard.clone().unwrap_or_default()
-            }
+            KeyboardOperation::FocusDashboard => self.focus_dashboard.clone().unwrap_or_default(),
         }
     }
 }
@@ -1700,9 +1698,7 @@ impl Default for KeymapConfig {
                     KeyboardOperation::OpenBranchSwitcher => {
                         config.open_branch_switcher = Some(matchers)
                     }
-                    KeyboardOperation::FocusDashboard => {
-                        config.focus_dashboard = Some(matchers)
-                    }
+                    KeyboardOperation::FocusDashboard => config.focus_dashboard = Some(matchers),
                 }
             }
         }

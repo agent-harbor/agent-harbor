@@ -122,9 +122,7 @@ fn compute_branch_exec_path(
     branch_id: &str,
 ) -> std::path::PathBuf {
     // Compute the relative path from mount_root to workspace_path
-    let relative_path = workspace_path
-        .strip_prefix(mount_root)
-        .unwrap_or(std::path::Path::new(""));
+    let relative_path = workspace_path.strip_prefix(mount_root).unwrap_or(std::path::Path::new(""));
 
     // Build the branch-based exec_path: {mount_root}/branches/{branch_id}/{relative_path}
     let branch_exec_path = mount_root.join("branches").join(branch_id).join(relative_path);
@@ -345,11 +343,8 @@ impl AgentFsProvider {
         // In FUSE mode, writes are isolated by accessing the branch directory at
         // {mount_root}/branches/{branch_id}/{relative_path}.
         // This ensures that writes go to the branch, not the source directory.
-        let exec_path = compute_branch_exec_path(
-            &workspace.mount_root,
-            &workspace.workspace_path,
-            &branch_id,
-        );
+        let exec_path =
+            compute_branch_exec_path(&workspace.mount_root, &workspace.workspace_path, &branch_id);
 
         Ok(PreparedWorkspace {
             exec_path,

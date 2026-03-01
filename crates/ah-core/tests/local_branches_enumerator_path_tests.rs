@@ -75,8 +75,7 @@ async fn local_branches_enumerator_accepts_filesystem_path_identifier() {
     }
 
     // Disable GPG signing to avoid failures when global config has commit.gpgsign=true
-    run_git(&repo_dir, &["config", "commit.gpgsign", "false"], &mut log)
-        .expect("disable gpgsign");
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"], &mut log).expect("disable gpgsign");
 
     std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write file");
     run_git(&repo_dir, &["add", "."], &mut log).expect("git add");

@@ -34,7 +34,8 @@ use proptest::prelude::*;
 use ratatui::layout::Rect;
 
 use support::buffer_invariants::{
-    assert_buffer_invariants, assert_multiframe_buffer_invariants, check_no_orphan_status_indicators,
+    assert_buffer_invariants, assert_multiframe_buffer_invariants,
+    check_no_orphan_status_indicators,
 };
 use support::dashboard_render::{
     DASHBOARD_VIEWPORTS, PersistentTerminal, render_dashboard_buffer,

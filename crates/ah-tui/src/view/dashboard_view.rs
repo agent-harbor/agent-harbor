@@ -125,14 +125,11 @@ fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: ratatui::st
 fn action_label_width_for_state(state: Option<TaskState>) -> usize {
     match state {
         Some(
-            TaskState::Queued
-            | TaskState::Provisioning
-            | TaskState::Running
-            | TaskState::Resuming,
+            TaskState::Queued | TaskState::Provisioning | TaskState::Running | TaskState::Resuming,
         ) => " Interrupt ".len(),
-        Some(
-            TaskState::Pausing | TaskState::Paused | TaskState::Stopping | TaskState::Stopped,
-        ) => " Kill ".len(),
+        Some(TaskState::Pausing | TaskState::Paused | TaskState::Stopping | TaskState::Stopped) => {
+            " Kill ".len()
+        }
         Some(
             TaskState::Completed | TaskState::Failed | TaskState::Cancelled | TaskState::Merged,
         ) => " Clear ".len(),
@@ -475,9 +472,7 @@ pub fn render(
                 for candidate in (0..=focused_index).rev() {
                     let mut h: u16 = 0;
                     let mut includes_focused = false;
-                    for (idx, (_, item_h)) in
-                        items_with_height.iter().enumerate().skip(candidate)
-                    {
+                    for (idx, (_, item_h)) in items_with_height.iter().enumerate().skip(candidate) {
                         if h.saturating_add(*item_h) > tasks_area.height {
                             break;
                         }
@@ -576,7 +571,8 @@ pub fn render(
                     // Register task card hit zones (for task cards)
                     // Register the title box for OpenTaskWindow
                     if let Some(title_rect) = task_hit_zones.title_rect {
-                        hit_registry.register(title_rect, MouseAction::OpenTaskWindow(card_info.index));
+                        hit_registry
+                            .register(title_rect, MouseAction::OpenTaskWindow(card_info.index));
                     }
 
                     // Register stop/delete button
@@ -593,10 +589,14 @@ pub fn render(
 
                     // Register arena keep buttons
                     if let Some(keep_left_rect) = task_hit_zones.arena_keep_left_rect {
-                        hit_registry.register(keep_left_rect, MouseAction::ArenaKeepLeft(card_info.index));
+                        hit_registry
+                            .register(keep_left_rect, MouseAction::ArenaKeepLeft(card_info.index));
                     }
                     if let Some(keep_right_rect) = task_hit_zones.arena_keep_right_rect {
-                        hit_registry.register(keep_right_rect, MouseAction::ArenaKeepRight(card_info.index));
+                        hit_registry.register(
+                            keep_right_rect,
+                            MouseAction::ArenaKeepRight(card_info.index),
+                        );
                     }
 
                     // For regular task cards, also register a small info button
@@ -1100,23 +1100,39 @@ fn render_task_card(
                 // Render "[ Keep Left ]"
                 draw_string_at(frame, start_x, button_y, "[", border_color);
                 for (i, ch) in keep_left_label.chars().enumerate() {
-                    if let Some(cell) = frame.buffer_mut().cell_mut((start_x + 1 + i as u16, button_y)) {
+                    if let Some(cell) =
+                        frame.buffer_mut().cell_mut((start_x + 1 + i as u16, button_y))
+                    {
                         cell.set_char(ch);
                         cell.set_style(left_style);
                     }
                 }
-                draw_string_at(frame, start_x + 1 + keep_left_label.len() as u16, button_y, "]", border_color);
+                draw_string_at(
+                    frame,
+                    start_x + 1 + keep_left_label.len() as u16,
+                    button_y,
+                    "]",
+                    border_color,
+                );
 
                 // Render "[ Keep Right ]"
                 let right_x = start_x + left_width + gap;
                 draw_string_at(frame, right_x, button_y, "[", border_color);
                 for (i, ch) in keep_right_label.chars().enumerate() {
-                    if let Some(cell) = frame.buffer_mut().cell_mut((right_x + 1 + i as u16, button_y)) {
+                    if let Some(cell) =
+                        frame.buffer_mut().cell_mut((right_x + 1 + i as u16, button_y))
+                    {
                         cell.set_char(ch);
                         cell.set_style(right_style);
                     }
                 }
-                draw_string_at(frame, right_x + 1 + keep_right_label.len() as u16, button_y, "]", border_color);
+                draw_string_at(
+                    frame,
+                    right_x + 1 + keep_right_label.len() as u16,
+                    button_y,
+                    "]",
+                    border_color,
+                );
 
                 let left_rect = Rect {
                     x: start_x,
@@ -1184,12 +1200,10 @@ fn render_active_task_card(
         _ => ("● ", None, theme.warning),
     };
 
-    let mut metadata_spans = vec![
-        Span::styled(
-            status_icon,
-            Style::default().fg(status_color).add_modifier(Modifier::BOLD),
-        ),
-    ];
+    let mut metadata_spans = vec![Span::styled(
+        status_icon,
+        Style::default().fg(status_color).add_modifier(Modifier::BOLD),
+    )];
     if let Some(label) = status_label {
         metadata_spans.push(Span::styled(
             label,

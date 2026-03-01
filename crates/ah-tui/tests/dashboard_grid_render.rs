@@ -1461,7 +1461,11 @@ fn test_arena_gap_cleared_after_render() {
     // that depended on knowing the exact card rectangles.
     for &(width, height) in &[(80u16, 24u16), (120, 32), (160, 40)] {
         let _buffer = render_dashboard_buffer(&mut vm, width, height, &theme);
-        let _ = writeln!(log, "viewport {}x{} rendered (gap check skipped)", width, height);
+        let _ = writeln!(
+            log,
+            "viewport {}x{} rendered (gap check skipped)",
+            width, height
+        );
     }
     let _ = common::format_log_hint(&log_path, &mut log);
 }

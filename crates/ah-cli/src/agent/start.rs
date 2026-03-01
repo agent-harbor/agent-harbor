@@ -33,26 +33,16 @@ use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 /// isolated workspace. When a path contains any of these patterns, workspace
 /// preparation should be skipped to prevent double-isolation.
 ///
-/// The patterns correspond to different snapshot providers and storage locations:
-///
-/// Cache-based patterns (under `~/.cache/ah/`):
-/// - `/.cache/ah/git-worktrees/` - Git worktree-based isolation
-/// - `/.cache/ah/agentfs/` - AgentFS FUSE-based isolation
-/// - `/.cache/ah/zfs/` - ZFS snapshot-based isolation
-/// - `/.cache/ah/btrfs/` - Btrfs snapshot-based isolation
-///
-/// Root-based clone patterns (for clones stored outside user home):
-/// - `/ah-zfs-clones/` - ZFS clones in a dedicated root directory
-/// - `/ah-btrfs-clones/` - Btrfs clones in a dedicated root directory
-/// - `/ah-git-worktrees/` - Git worktrees in a dedicated root directory
+/// The patterns correspond to different snapshot providers:
+/// - `git-worktrees/` - Git worktree-based isolation
+/// - `agentfs/` - AgentFS FUSE-based isolation
+/// - `zfs/` - ZFS snapshot-based isolation
+/// - `btrfs/` - Btrfs snapshot-based isolation
 const ISOLATION_PATH_PATTERNS: &[&str] = &[
     "/.cache/ah/git-worktrees/",
     "/.cache/ah/agentfs/",
     "/.cache/ah/zfs/",
     "/.cache/ah/btrfs/",
-    "/ah-zfs-clones/",
-    "/ah-btrfs-clones/",
-    "/ah-git-worktrees/",
 ];
 
 /// Checks if a path is already within an Agent Harbor isolated workspace.
@@ -466,22 +456,6 @@ impl AgentStartArgs {
         // Validate command-line arguments
         self.validate_args()?;
 
-        // Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
-        // The values have already been captured in CLI arg fields (self.task_manager_socket,
-        // self.session_id). Leaving them in the environment causes interference when agents
-        // run test suites or other tools that spawn `ah` binaries — those children read the
-        // env fallback, connect to the REAL dashboard's task manager socket, and their eventual
-        // exit/watchdog triggers corrupt the real agent's recorder socket connection.
-        // See: DS-159 — agent crash caused by env var leakage to `just test-rust`.
-        std::env::remove_var("AH_TASK_MANAGER_SOCKET");
-        std::env::remove_var("AH_SESSION_ID");
-        // AH_TMUX_SOCKET is set by the dashboard launcher to direct tmux operations to
-        // the correct named socket. If leaked to agent children (e.g. `just test-rust`),
-        // test code calling `best_effort_kill_all_ah_tmux_sessions()` or
-        // `take_exit_request()` would kill live agent panes on the production socket.
-        // See: DS-162 — agent SIGHUP caused by AH_TMUX_SOCKET leaking to test children.
-        std::env::remove_var("AH_TMUX_SOCKET");
-
         // Get the agent executor from the abstraction layer
         let agent: Box<dyn AgentExecutor> = match agent_software {
             AgentSoftware::Claude => Box::new(ah_agents::claude()),
@@ -490,7 +464,6 @@ impl AgentStartArgs {
             AgentSoftware::CursorCli => Box::new(ah_agents::cursor_cli()),
             AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
             AgentSoftware::Acp => Box::new(ah_agents::acp()),
-            AgentSoftware::Amp => Box::new(ah_agents::amp()),
             // Cloud agents should use ACP protocol via TypeScript adapters
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
@@ -504,6 +477,7 @@ impl AgentStartArgs {
                 );
             }
             AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
+            AgentSoftware::Amp => Box::new(ah_agents::amp()),
             // For agents not yet implemented in ah-agents, fall back to old logic
             AgentSoftware::Qwen | AgentSoftware::Goose => {
                 return self.run_legacy_agent(agent_software).await;
@@ -767,27 +741,19 @@ impl AgentStartArgs {
                     }
                 }
 
-                // Propagate task manager socket configuration to sandboxed processes.
-                // These values come from CLI args (--task-manager-socket, --session-id) which
-                // fall back to env vars (AH_TASK_MANAGER_SOCKET, AH_SESSION_ID). The env vars
-                // were removed earlier in this function to prevent leakage to other child
-                // processes, but we captured the values in self.task_manager_socket and
-                // self.session_id via clap's env fallback before removal.
-                // Without these, the sandboxed agent cannot communicate events back to the
-                // task manager (e.g., REST server).
-                if let Some(ref socket_path) = self.task_manager_socket {
+                // Propagate critical environment variables from parent process.
+                // These are set by `ah agent record` to enable event forwarding from
+                // sandboxed processes back to the task manager socket.
+                // Without these, the sandboxed agent cannot communicate events.
+                if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
                     tracing::info!(
-                        socket_path = %socket_path.display(),
+                        socket_path = %socket_path,
                         "Linux sandbox: propagating AH_TASK_MANAGER_SOCKET to sandboxed process"
                     );
-                    env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_path.to_string_lossy().to_string()));
+                    env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_path));
                 }
-                if let Some(ref session_id) = self.session_id {
-                    tracing::info!(
-                        session_id = %session_id,
-                        "Linux sandbox: propagating AH_SESSION_ID to sandboxed process"
-                    );
-                    env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
+                if let Ok(session_id) = std::env::var("AH_SESSION_ID") {
+                    env_vars.push(("AH_SESSION_ID".to_string(), session_id));
                 }
 
                 let allow_network = self.allow_network.unwrap_or(false);
@@ -900,10 +866,10 @@ impl AgentStartArgs {
                 "anthropic",
                 "https://api.anthropic.com",
                 vec![
-                    serde_json::json!({"source_pattern": "claude", "provider": "anthropic", "model": "claude-opus-4-6"}),
-                    serde_json::json!({"source_pattern": "haiku", "provider": "anthropic", "model": "claude-haiku-4-5-20251001"}),
-                    serde_json::json!({"source_pattern": "opus", "provider": "anthropic", "model": "claude-opus-4-6"}),
-                    serde_json::json!({"source_pattern": "sonnet", "provider": "anthropic", "model": "claude-sonnet-4-5-20250929"}),
+                    serde_json::json!({"source_pattern": "claude", "provider": "anthropic", "model": "claude-3-5-sonnet-20241022"}),
+                    serde_json::json!({"source_pattern": "haiku", "provider": "anthropic", "model": "claude-3-5-haiku-20241022"}),
+                    serde_json::json!({"source_pattern": "opus", "provider": "anthropic", "model": "claude-3-opus-20240229"}),
+                    serde_json::json!({"source_pattern": "sonnet", "provider": "anthropic", "model": "claude-3-5-sonnet-20241022"}),
                 ],
             ),
             AgentSoftware::Copilot => (
@@ -1136,14 +1102,14 @@ impl AgentStartArgs {
                 self.codex_model
                     .clone()
                     .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| "gpt-5.1-codex".to_string())
+                    .unwrap_or_else(|| "gpt-5-codex".to_string())
             }
             AgentSoftware::Claude => {
                 // claude-model takes precedence over model
                 self.claude_model
                     .clone()
                     .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| "opus".to_string())
+                    .unwrap_or_else(|| "sonnet".to_string())
             }
             AgentSoftware::Copilot => {
                 // copilot-model takes precedence over model
@@ -1169,12 +1135,9 @@ impl AgentStartArgs {
             config = config.model(model);
         }
 
-        // Set snapshot command to use full path to ah agent fs snapshot.
-        // Suppress stderr so that provider-unavailable errors (e.g. no AgentFS daemon,
-        // no btrfs/zfs backing) don't pollute the agent's terminal output when the hook
-        // fires but no snapshot provider is configured.
+        // Set snapshot command to use full path to ah agent fs snapshot
         if let Ok(ah_path) = ah_full_path() {
-            config = config.snapshot_cmd(format!("{} agent fs snapshot 2>/dev/null", ah_path));
+            config = config.snapshot_cmd(format!("{} agent fs snapshot", ah_path));
         }
 
         // Configure MCP servers
@@ -2513,54 +2476,36 @@ mod tests {
 
     /// Verifies the constant ISOLATION_PATH_PATTERNS contains all expected patterns.
     ///
-    /// This test serves as documentation and ensures all snapshot providers
-    /// have corresponding detection patterns for both cache-based and root-based
-    /// isolation directories.
+    /// This test serves as documentation and ensures all four snapshot providers
+    /// have corresponding detection patterns.
     ///
     /// @tag workspace
     /// @tag unit
     #[test]
     fn test_isolation_path_patterns_completeness() {
-        // Verify all expected cache-based patterns are present (under ~/.cache/ah/)
+        // Verify all expected patterns are present
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/git-worktrees/"),
-            "git-worktrees cache pattern should be defined"
+            "git-worktrees pattern should be defined"
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/agentfs/"),
-            "agentfs cache pattern should be defined"
+            "agentfs pattern should be defined"
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/zfs/"),
-            "zfs cache pattern should be defined"
+            "zfs pattern should be defined"
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/btrfs/"),
-            "btrfs cache pattern should be defined"
+            "btrfs pattern should be defined"
         );
 
-        // Verify root-based clone directories are also recognized
-        // These are used when clones are stored outside the user's home directory
-        assert!(
-            super::ISOLATION_PATH_PATTERNS.contains(&"/ah-zfs-clones/"),
-            "zfs root clones pattern should be defined"
-        );
-        assert!(
-            super::ISOLATION_PATH_PATTERNS.contains(&"/ah-btrfs-clones/"),
-            "btrfs root clones pattern should be defined"
-        );
-        assert!(
-            super::ISOLATION_PATH_PATTERNS.contains(&"/ah-git-worktrees/"),
-            "git-worktrees root clones pattern should be defined"
-        );
-
-        // Verify we have exactly 7 patterns:
-        // - 4 cache-based patterns (one per snapshot provider)
-        // - 3 root-based clone patterns (for zfs, btrfs, and git-worktrees)
+        // Verify we have exactly 4 patterns (one per snapshot provider)
         assert_eq!(
             super::ISOLATION_PATH_PATTERNS.len(),
-            7,
-            "Should have exactly 7 isolation path patterns"
+            4,
+            "Should have exactly 4 isolation path patterns"
         );
     }
 }

@@ -2330,10 +2330,8 @@ impl fuser::Filesystem for AgentFsFuse {
             // paths like /branches/{branch_id}/subdir would fail because inode_to_path()
             // would not find the branch root inode.
             let branch_root_path = format!("/branches/{}", branch_id);
-            self.inodes
-                .insert(branch_root_ino, branch_root_path.as_bytes().to_vec());
-            self.paths
-                .insert(branch_root_path.into_bytes(), branch_root_ino);
+            self.inodes.insert(branch_root_ino, branch_root_path.as_bytes().to_vec());
+            self.paths.insert(branch_root_path.into_bytes(), branch_root_ino);
 
             reply.entry(&self.entry_ttl, &attr, 0);
             return;
@@ -3442,8 +3440,7 @@ impl fuser::Filesystem for AgentFsFuse {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 // Create in specific branch
                 (
-                    self.core
-                        .create_in_branch(*branch_id, &client_pid, branch_path, &options),
+                    self.core.create_in_branch(*branch_id, &client_pid, branch_path, &options),
                     Some(branch_path.as_path()),
                 )
             }
@@ -3459,8 +3456,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 let mode_path = branch_path_for_mode.unwrap_or(path);
                 let set_mode_result = match &resolved {
                     ResolvedPath::BranchPath(branch_id, _) => {
-                        self.core
-                            .set_mode_in_branch(*branch_id, &client_pid, mode_path, final_mode)
+                        self.core.set_mode_in_branch(*branch_id, &client_pid, mode_path, final_mode)
                     }
                     _ => self.core.set_mode(&client_pid, path, final_mode),
                 };
@@ -3479,8 +3475,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 // Use branch-aware getattr if this was a branch operation
                 let attr_result = match &resolved {
                     ResolvedPath::BranchPath(branch_id, branch_path) => {
-                        self.core
-                            .getattr_in_branch(*branch_id, &client_pid, branch_path)
+                        self.core.getattr_in_branch(*branch_id, &client_pid, branch_path)
                     }
                     _ => self.core.getattr(&client_pid, path),
                 };

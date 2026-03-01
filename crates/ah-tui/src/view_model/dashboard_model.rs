@@ -1325,8 +1325,7 @@ impl ViewModel {
             // Add advanced launch options if provided
             if let Some(options) = &advanced_options {
                 // Convert string options to AgentOutputConfig
-                let is_non_interactive_arena =
-                    card_arena_mode_enabled && options.non_interactive;
+                let is_non_interactive_arena = card_arena_mode_enabled && options.non_interactive;
                 let output_config = ah_domain_types::AgentOutputConfig {
                     output_format: options.output_format.parse().unwrap_or_default(),
                     // Force native UI for non-interactive arena so agents produce visible
@@ -5293,18 +5292,14 @@ impl ViewModel {
                         self.available_models.len()
                     );
                     for card in &mut self.draft_cards {
-                        crate::view_model::arena::refresh_arena_state(
-                            card,
-                            &self.available_models,
-                        );
+                        crate::view_model::arena::refresh_arena_state(card, &self.available_models);
                     }
 
                     // Resolve the software-level `agents` config into concrete
                     // `default_agents` now that we know which models are actually
                     // available.  All matching agents become *enabled* in the
                     // selector; only the first is preselected on the draft card.
-                    self.settings
-                        .resolve_configured_agent_software(&self.available_models);
+                    self.settings.resolve_configured_agent_software(&self.available_models);
                     if self.settings.configured_agent_software.is_some() {
                         if let Some(first_agent) = self
                             .settings
@@ -5328,11 +5323,8 @@ impl ViewModel {
                     // stays in `selected_agents`, passes the launch_task
                     // `!is_empty()` guard, and the spawn fails with
                     // binary-not-found.
-                    let available_software: std::collections::HashSet<AgentSoftware> = self
-                        .available_models
-                        .iter()
-                        .map(|m| m.agent.software)
-                        .collect();
+                    let available_software: std::collections::HashSet<AgentSoftware> =
+                        self.available_models.iter().map(|m| m.agent.software).collect();
                     for card in &mut self.draft_cards {
                         card.selected_agents
                             .retain(|a| available_software.contains(&a.agent.software));
@@ -5889,16 +5881,13 @@ impl ViewModel {
                 // Mouse click on a suggestion in a modal (e.g. repository search).
                 // Select the clicked option and apply the selection.
                 if let Some(modal) = self.active_modal.as_ref() {
-                    let option_text = modal
-                        .filtered_options
-                        .get(index)
-                        .and_then(|opt| {
-                            if let FilteredOption::Option { text, .. } = opt {
-                                Some(text.clone())
-                            } else {
-                                None
-                            }
-                        });
+                    let option_text = modal.filtered_options.get(index).and_then(|opt| {
+                        if let FilteredOption::Option { text, .. } = opt {
+                            Some(text.clone())
+                        } else {
+                            None
+                        }
+                    });
                     if let Some(selected_text) = option_text {
                         let modal_type = modal.modal_type.clone();
                         self.apply_modal_selection(modal_type, selected_text);
@@ -6028,8 +6017,9 @@ impl ViewModel {
         // ensure the currently selected repository value stays selectable.
         if matches!(modal_state, ModalState::RepositorySearch) {
             if self.available_repositories.is_empty() {
-                self.status_bar.status_message =
-                    Some("No repositories found — type any directory path and press Enter".to_string());
+                self.status_bar.status_message = Some(
+                    "No repositories found — type any directory path and press Enter".to_string(),
+                );
 
                 if let Some(ref mut modal) = self.active_modal {
                     modal.modal_type = ModalType::Search {
@@ -6191,11 +6181,8 @@ impl ViewModel {
 
         if resolved.is_dir() {
             // Canonicalize to get a clean absolute path.
-            let canonical = resolved
-                .canonicalize()
-                .unwrap_or(resolved)
-                .to_string_lossy()
-                .to_string();
+            let canonical =
+                resolved.canonicalize().unwrap_or(resolved).to_string_lossy().to_string();
 
             // Apply the resolved path as the repository selection.
             if let DashboardFocusState::DraftTask(idx) = self.focus_element {
@@ -6213,8 +6200,7 @@ impl ViewModel {
             }
         } else {
             // Directory does not exist - show error and keep modal open.
-            self.status_bar.error_message =
-                Some("Directory does not exist".to_string());
+            self.status_bar.error_message = Some("Directory does not exist".to_string());
             self.needs_redraw = true;
         }
     }

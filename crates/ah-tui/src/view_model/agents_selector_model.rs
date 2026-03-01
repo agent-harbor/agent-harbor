@@ -1260,11 +1260,10 @@ impl ViewModel {
                 // directory suggestions visible in the modal.
                 if let Some(modal) = self.active_modal.as_mut() {
                     modal.input_value = new_query.clone();
-                    modal.filtered_options =
-                        Self::build_repository_search_filtered_options(
-                            &self.available_repositories,
-                            &new_query,
-                        );
+                    modal.filtered_options = Self::build_repository_search_filtered_options(
+                        &self.available_repositories,
+                        &new_query,
+                    );
                     // Reset selected_index to 0 for the new filtered list.
                     modal.selected_index = 0;
                 }
@@ -1492,11 +1491,10 @@ impl ViewModel {
                     // with directory suggestions (mirrors the logic in handle_char_input).
                     if let Some(modal) = self.active_modal.as_mut() {
                         modal.input_value = new_query.clone();
-                        modal.filtered_options =
-                            Self::build_repository_search_filtered_options(
-                                &self.available_repositories,
-                                &new_query,
-                            );
+                        modal.filtered_options = Self::build_repository_search_filtered_options(
+                            &self.available_repositories,
+                            &new_query,
+                        );
                         modal.selected_index = 0;
                     }
 
@@ -2678,10 +2676,8 @@ impl ViewModel {
                             }
                             Ok(None) => {}
                             Err(error) => {
-                                self.status_bar.error_message = Some(format!(
-                                    "Failed to locate task panes in tmux: {}",
-                                    error
-                                ));
+                                self.status_bar.error_message =
+                                    Some(format!("Failed to locate task panes in tmux: {}", error));
                             }
                         }
                     }
@@ -3952,7 +3948,10 @@ impl ViewModel {
         // a slash suffix (e.g. `gpt-5.2-codex/xhigh`). Codex ChatGPT-account sessions
         // reject these model ids, so we normalize to the base id.
         if base.starts_with("gpt-")
-            && matches!(suffix, "none" | "minimal" | "low" | "medium" | "high" | "xhigh")
+            && matches!(
+                suffix,
+                "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+            )
         {
             return base;
         }
@@ -4827,9 +4826,7 @@ impl ViewModel {
                         rs.filtered_repositories.get(rs.selected_index).map(|item| {
                             self.repository_display_to_info
                                 .iter()
-                                .find(|(_, (path, id))| {
-                                    *id == item.id || *path == item.full_path
-                                })
+                                .find(|(_, (path, id))| *id == item.id || *path == item.full_path)
                                 .map(|(display, _)| display.clone())
                                 .unwrap_or_else(|| item.full_path.clone())
                         })
@@ -8400,13 +8397,17 @@ impl ViewModel {
                         // Only apply the restriction if we have a valid current branch
                         // (not the placeholder "-" and not empty). If the current branch
                         // is the placeholder, we look for a branch with is_current=true instead.
-                        let valid_current_branch = if current_branch.is_empty() || current_branch == "-" {
-                            // Fall back to finding the branch with is_current flag
-                            self.available_branches.iter().find(|b| b.is_current).map(|b| b.name.clone())
-                        } else {
-                            // Use the explicitly selected branch
-                            Some(current_branch.clone())
-                        };
+                        let valid_current_branch =
+                            if current_branch.is_empty() || current_branch == "-" {
+                                // Fall back to finding the branch with is_current flag
+                                self.available_branches
+                                    .iter()
+                                    .find(|b| b.is_current)
+                                    .map(|b| b.name.clone())
+                            } else {
+                                // Use the explicitly selected branch
+                                Some(current_branch.clone())
+                            };
 
                         // Only apply restriction if we found a valid current branch
                         if let Some(ref branch_name) = valid_current_branch {
@@ -8448,18 +8449,14 @@ impl ViewModel {
                         self.available_models.len()
                     );
                     for card in &mut self.draft_cards {
-                        crate::view_model::arena::refresh_arena_state(
-                            card,
-                            &self.available_models,
-                        );
+                        crate::view_model::arena::refresh_arena_state(card, &self.available_models);
                     }
 
                     // Resolve the software-level `agents` config into concrete
                     // `default_agents` now that we know which models are actually
                     // available.  All matching agents become *enabled* in the
                     // selector; only the first is preselected on the draft card.
-                    self.settings
-                        .resolve_configured_agent_software(&self.available_models);
+                    self.settings.resolve_configured_agent_software(&self.available_models);
                     if self.settings.configured_agent_software.is_some() {
                         if let Some(first_agent) = self
                             .settings
@@ -8483,11 +8480,8 @@ impl ViewModel {
                     // stays in `selected_agents`, passes the launch_task
                     // `!is_empty()` guard, and the spawn fails with
                     // binary-not-found.
-                    let available_software: std::collections::HashSet<AgentSoftware> = self
-                        .available_models
-                        .iter()
-                        .map(|m| m.agent.software)
-                        .collect();
+                    let available_software: std::collections::HashSet<AgentSoftware> =
+                        self.available_models.iter().map(|m| m.agent.software).collect();
                     for card in &mut self.draft_cards {
                         card.selected_agents
                             .retain(|a| available_software.contains(&a.agent.software));
@@ -8498,8 +8492,7 @@ impl ViewModel {
                     // Priority order: Claude > Codex > OpenCode > first available.
                     if self.settings.default_agents.is_none() {
                         if let Some(draft) = self.draft_cards.first_mut() {
-                            if draft.selected_agents.is_empty()
-                                && !self.available_models.is_empty()
+                            if draft.selected_agents.is_empty() && !self.available_models.is_empty()
                             {
                                 let best = Self::pick_best_agent(&self.available_models);
                                 if let Some(agent) = best {
@@ -9079,9 +9072,7 @@ impl ViewModel {
             MouseAction::FocusDraftTextarea(_idx) => {
                 // Guard against empty draft_cards (DS-157 pattern)
                 if !self.draft_cards.is_empty() {
-                    self.close_autocomplete_if_leaving_textarea(
-                        DashboardFocusState::DraftTask(0),
-                    );
+                    self.close_autocomplete_if_leaving_textarea(DashboardFocusState::DraftTask(0));
                     self.change_focus(DashboardFocusState::DraftTask(0));
                 }
             }
@@ -9482,7 +9473,6 @@ impl ViewModel {
                     current_repo_id.as_deref(),
                 ),
             );
-
         } else {
             // Clear repository selector for other modals
             self.repository_selector = None;
@@ -9600,7 +9590,6 @@ impl ViewModel {
         // Get branch names for the legacy modal interface
         let branch_names: Vec<String> =
             self.available_branches.iter().map(|b| b.name.clone()).collect();
-
 
         let current_draft = self.get_focused_draft_card().map(|card| {
             let selected_agents =
@@ -10550,11 +10539,8 @@ impl ViewModel {
         };
 
         if resolved.is_dir() {
-            let canonical = resolved
-                .canonicalize()
-                .unwrap_or(resolved)
-                .to_string_lossy()
-                .to_string();
+            let canonical =
+                resolved.canonicalize().unwrap_or(resolved).to_string_lossy().to_string();
 
             if let DashboardFocusState::DraftTask(idx) = self.focus_element {
                 if let Some(card) = self.draft_cards.get_mut(idx) {
@@ -11966,7 +11952,12 @@ impl ViewModel {
     pub fn best_effort_kill_all_ah_tmux_windows() {
         // List all windows in the format "session:window_index window_name"
         let output = match Self::tmux_command()
-            .args(["list-windows", "-a", "-F", "#{session_name}:#{window_index} #{window_name}"])
+            .args([
+                "list-windows",
+                "-a",
+                "-F",
+                "#{session_name}:#{window_index} #{window_name}",
+            ])
             .output()
         {
             Ok(o) if o.status.success() => o,
@@ -11979,9 +11970,7 @@ impl ViewModel {
             if parts.len() == 2 && parts[1].starts_with("ah-task") {
                 let target = parts[0]; // "session:window_index"
                 debug!(target = %target, name = %parts[1], "Killing orphaned ah-task tmux window");
-                let _ = Self::tmux_command()
-                    .args(["kill-window", "-t", target])
-                    .output();
+                let _ = Self::tmux_command().args(["kill-window", "-t", target]).output();
             }
         }
     }
@@ -11991,22 +11980,18 @@ impl ViewModel {
     /// Best-effort cleanup for orphaned dashboard sessions. Like the window
     /// variant above, errors are silently swallowed.
     pub fn best_effort_kill_all_ah_tmux_sessions() {
-        let output = match Self::tmux_command()
-            .args(["list-sessions", "-F", "#{session_name}"])
-            .output()
-        {
-            Ok(o) if o.status.success() => o,
-            Ok(_) | Err(_) => return,
-        };
+        let output =
+            match Self::tmux_command().args(["list-sessions", "-F", "#{session_name}"]).output() {
+                Ok(o) if o.status.success() => o,
+                Ok(_) | Err(_) => return,
+            };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         for session_name in stdout.lines() {
             let trimmed = session_name.trim();
             if trimmed.starts_with("ah-") {
                 debug!(session = %trimmed, "Killing orphaned ah- tmux session");
-                let _ = Self::tmux_command()
-                    .args(["kill-session", "-t", trimmed])
-                    .output();
+                let _ = Self::tmux_command().args(["kill-session", "-t", trimmed]).output();
             }
         }
     }
