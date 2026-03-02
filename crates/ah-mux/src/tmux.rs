@@ -1230,7 +1230,7 @@ mod tests {
 
     /// When env vars exceed the inline limit, `build_new_session_args`
     /// must NOT include `-e` flags and instead produce a launcher script
-    /// reference (last arg starts with `sh /tmp/ah-env-`).
+    /// reference (last arg starts with `sh <temp_dir>/ah-env-`).
     #[test]
     fn build_new_session_args_uses_launcher_script_for_large_env() {
         let mut log = TestLog::new("build_new_session_args_uses_launcher_script_for_large_env");
@@ -1254,10 +1254,14 @@ mod tests {
         );
 
         // Must contain a reference to a launcher script.
+        // The script is created in the system temp directory, which may vary
+        // (e.g., /tmp, /tmp/nix-shell.*/), so we check for the pattern dynamically.
+        let temp_dir = std::env::temp_dir();
+        let expected_prefix = format!("sh {}/ah-env-", temp_dir.display());
         let last_arg = args.last().expect("args must not be empty");
         assert!(
-            last_arg.starts_with("sh /tmp/ah-env-"),
-            "Last arg must reference a launcher script; got: {last_arg}"
+            last_arg.starts_with(&expected_prefix),
+            "Last arg must reference a launcher script; got: {last_arg}, expected prefix: {expected_prefix}"
         );
 
         // Verify the launcher script was created and contains the env vars.
@@ -1297,7 +1301,10 @@ mod tests {
             "Small env vars must be passed inline via -e; got args: {args:?}"
         );
         // Must NOT contain a launcher script reference.
-        let has_script = args.iter().any(|a| a.starts_with("sh /tmp/ah-env-"));
+        // Check for the pattern dynamically using the actual temp directory.
+        let temp_dir = std::env::temp_dir();
+        let script_prefix = format!("sh {}/ah-env-", temp_dir.display());
+        let has_script = args.iter().any(|a| a.starts_with(&script_prefix));
         assert!(
             !has_script,
             "Small env vars must not use a launcher script; got args: {args:?}"
