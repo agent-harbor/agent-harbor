@@ -159,6 +159,15 @@ export KITTY_DISABLE_WAYLAND=1
 export GDK_BACKEND=x11
 unset WAYLAND_DISPLAY
 
+# Prevent kitty-specific rendering quirks from leaking into test processes.
+# When a developer runs tests from a kitty terminal, TERM=xterm-kitty and
+# KITTY_WINDOW_ID are inherited. Code that detects kitty (e.g. logo glyph
+# selection in ah-tui) would produce different output, making snapshot tests
+# non-deterministic across terminal emulators. Under Xvfb there is no real
+# kitty instance, so these variables are meaningless.
+unset KITTY_WINDOW_ID
+unset KITTY_PID
+
 # Enable software OpenGL rendering for Xvfb (no hardware GPU).
 # Kitty requires OpenGL 3.1 — mesa's llvmpipe provides this via LIBGL_ALWAYS_SOFTWARE.
 # See: https://www.mesa3d.org/envvars.html
