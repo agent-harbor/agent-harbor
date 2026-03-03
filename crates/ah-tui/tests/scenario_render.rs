@@ -241,12 +241,17 @@ fn normalize_screen_content(content: &str) -> String {
     // on the line and replace everything from the gap onward.
     //
     // Pattern: ╮ followed by anything containing ╭ (i.e. the right group
-    // border top), or ╯ followed by anything containing ╰.
+    // border top).
     normalized = regex::Regex::new(r"(?m)(╮)([^\n]*╭[^\n]*)")
         .unwrap()
         .replace_all(&normalized, "${1}[STATUS_BAR_RIGHT]")
         .to_string();
-    normalized = regex::Regex::new(r"(?m)(╯)([^\n]*╰[^\n]*)")
+    // Bottom border: match from the left group's last `┴───` to the end of
+    // the line.  In the normal case the left group closes with `╯`, but
+    // emoji width overflow can push `╯` off the line, leaving `┴───`
+    // directly followed by an ANSI reset.  By anchoring on `┴───` we
+    // normalise both variants to the same deterministic output.
+    normalized = regex::Regex::new(r"(?m)(┴───)(╯[^\n]*╰[^\n]*|\x1b\[\d+(?:;\d+)*m[^\n]*╰[^\n]*)")
         .unwrap()
         .replace_all(&normalized, "${1}[STATUS_BAR_RIGHT]")
         .to_string();
@@ -272,6 +277,17 @@ fn normalize_screen_content(content: &str) -> String {
     .unwrap()
     .replace_all(&normalized, "${1}[TEXTAREA_CONTENT]${2}")
     .to_string();
+
+    // Normalize variable-width padding after [TEXTAREA_CONTENT].
+    // The padding between the replaced text and the closing card border │
+    // shifts depending on how many characters of the typed text were
+    // actually rendered before the screen capture (timing-dependent).
+    // We collapse everything between [TEXTAREA_CONTENT] and the closing
+    // ANSI-styled │ to a single space for deterministic snapshots.
+    normalized = regex::Regex::new(r"\[TEXTAREA_CONTENT\][^\n]*?(\x1b\[\d+(?:;\d+)*m│)")
+        .unwrap()
+        .replace_all(&normalized, "[TEXTAREA_CONTENT] $1")
+        .to_string();
 
     normalized
 }

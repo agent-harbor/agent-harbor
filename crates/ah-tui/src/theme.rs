@@ -175,6 +175,17 @@ pub struct Theme {
     pub logo_gradient: [Color; 12],
     /// Near-white color used for the "agent harbor" text next to the logo diamond.
     pub logo_text: Color,
+    /// Character used for the logo diamond dots.
+    ///
+    /// Defaults to `"⬤"` (U+2B24, BLACK LARGE CIRCLE) which renders well on most
+    /// terminals. Kitty renders this glyph with incorrect width, so production
+    /// code detects kitty and overrides to `"●"` (U+25CF, BLACK CIRCLE) via
+    /// [`Theme::apply_terminal_quirks`].
+    ///
+    /// Tests always use the default `"⬤"` because `Theme::default()` never reads
+    /// environment variables — this keeps snapshot output deterministic regardless
+    /// of which terminal the developer uses to run tests.
+    pub logo_dot: &'static str,
 
     // Spinners
     pub spinners: HashMap<String, Spinner>,
@@ -269,6 +280,7 @@ impl Default for Theme {
                 Color::Rgb(171, 209, 250), // c12 - bottom
             ],
             logo_text: Color::Rgb(252, 255, 254), // near-white for "agent harbor" text
+            logo_dot: "⬤", // U+2B24 — overridden to "●" for kitty via apply_terminal_quirks()
 
             spinners,
         }
@@ -323,12 +335,18 @@ impl Theme {
             // High contrast uses the same logo gradient (it's brand identity)
             logo_gradient: default.logo_gradient,
             logo_text: Color::Rgb(226, 232, 240), // slate-200 for consistency
+            logo_dot: default.logo_dot,
 
             spinners: default.spinners,
         }
     }
 
     /// Resolve a theme from configuration (optional custom file + high contrast).
+    ///
+    /// This is the standard production entry point. It applies terminal quirks
+    /// (e.g. kitty logo-dot override) so that the rendered UI matches the
+    /// current terminal's capabilities. Test code should use [`Theme::default()`]
+    /// directly to keep snapshot output deterministic.
     pub fn from_tui_config(config: &TuiConfig) -> Result<Self, ThemeLoadError> {
         let mut theme = if config.high_contrast.unwrap_or(false) {
             Theme::high_contrast()
@@ -340,7 +358,28 @@ impl Theme {
             theme = theme.merge_overrides_from_file(path)?;
         }
 
+        theme.apply_terminal_quirks();
         Ok(theme)
+    }
+
+    /// Adjust theme fields to work around terminal-specific rendering quirks.
+    ///
+    /// Currently handles:
+    /// - **Kitty**: The `⬤` (U+2B24) glyph renders with incorrect cell width in
+    ///   kitty, so we swap it for `●` (U+25CF) which kitty handles correctly.
+    ///   We require *both* `TERM=xterm-kitty` *and* `KITTY_WINDOW_ID` to be set
+    ///   so that subprocesses that merely inherit `TERM` (CI, tests) are not
+    ///   affected.
+    ///
+    /// This method is intentionally **not** called by [`Theme::default()`] so
+    /// that test snapshots stay deterministic regardless of the developer's
+    /// terminal emulator.
+    pub fn apply_terminal_quirks(&mut self) {
+        let in_kitty = std::env::var("TERM").is_ok_and(|term| term.contains("kitty"))
+            && std::env::var("KITTY_WINDOW_ID").is_ok();
+        if in_kitty {
+            self.logo_dot = "●"; // U+25CF — narrower glyph that kitty sizes correctly
+        }
     }
 
     /// Merge overrides from an external TOML file on top of the current theme.

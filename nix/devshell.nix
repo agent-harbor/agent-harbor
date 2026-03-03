@@ -213,17 +213,15 @@
         else
           videoTools;
 
-      # Core development packages — used by the default devShell.
+      # Core development packages — used by the lean devShell (.#lean).
       # Excludes terminal emulators, text editors, video tools, and GUI test
-      # tools to keep the default PATH lean and avoid polluting it with
-      # random editors and GUI applications.
-      # Use `nix develop .#full` for the complete environment.
+      # tools for faster shell startup. Some tests may fail in this environment.
       corePackages =
         commonPackages ++ linuxPackages ++ darwinPackages ++ [ self'.packages.ah-status-lint ];
 
-      # All packages combined — used by the full devShell.
+      # All packages combined — used by the default devShell.
       # Includes terminal test tools (editors, emulators, multiplexers),
-      # video recording tools, and GUI test tools on top of corePackages.
+      # video recording tools, and GUI test tools needed to run the full test suite.
       allPackages = corePackages ++ terminalTestTools ++ videoToolsOverride ++ guiTestTools;
 
       # Dynamically detect Chromium revision from playwright-driver.browsers
@@ -445,19 +443,21 @@
 
     in
     {
-      # Default devShell: core development tools without editors, terminal
-      # emulators, video recorders, or GUI test tools in PATH.
-      # Use `nix develop .#full` for the complete environment.
+      # Default devShell: complete development environment with all tools
+      # needed to run the full test suite, including terminal emulators,
+      # video tools, and GUI test tools.
       devShells.default = pkgs.mkShell {
-        buildInputs = corePackages;
+        buildInputs = allPackages;
         shellHook = mkDevShellHook "development environment";
       };
 
-      # Full devShell: everything from default plus terminal test tools
-      # (editors, emulators, multiplexers), video tools, and GUI test tools.
-      devShells.full = pkgs.mkShell {
-        buildInputs = allPackages;
-        shellHook = mkDevShellHook "full development environment";
+      # Lean devShell: minimal environment without editors, terminal emulators,
+      # video recorders, or GUI test tools. Use this for faster shell startup
+      # when you don't need the full test infrastructure.
+      # Note: Some tests may fail in this environment due to missing tools.
+      devShells.lean = pkgs.mkShell {
+        buildInputs = corePackages;
+        shellHook = mkDevShellHook "lean development environment";
       };
 
       devShells.hooks = pkgs.mkShell {

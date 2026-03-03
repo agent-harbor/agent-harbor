@@ -212,6 +212,81 @@ check_daemon() {
   fi
 }
 
+# Xvfb availability marker file path (used by tests to skip if Xvfb is unavailable)
+XVFB_AVAILABLE_MARKER="${REPO_ROOT}/.ci-xvfb-available"
+
+check_xvfb() {
+  # Xvfb is only available/needed on Linux
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    log_check "Xvfb" "skip" "Not on Linux (X11 not needed)"
+    return
+  fi
+
+  # Check if Xvfb binary is available in PATH
+  if ! command -v Xvfb >/dev/null 2>&1; then
+    log_check "Xvfb" "warning" "Binary not found in PATH"
+    echo "   Fix: Ensure xorg.xorgserver is in your nix dev shell"
+    rm -f "$XVFB_AVAILABLE_MARKER"
+    return
+  fi
+
+  # Try to actually start Xvfb briefly to verify it works
+  # This catches cases where the binary exists but can't run (e.g., missing libraries,
+  # kernel features, or permissions in MicroVM environments)
+  local test_display=":99"
+  local xvfb_pid=""
+  local xvfb_works=false
+
+  # Find an unused display number (start from 99)
+  local display_num=99
+  while [ -e "/tmp/.X${display_num}-lock" ] || [ -e "/tmp/.X11-unix/X${display_num}" ]; do
+    display_num=$((display_num + 1))
+    if [[ $display_num -gt 150 ]]; then
+      log_check "Xvfb" "warning" "Could not find free display number"
+      rm -f "$XVFB_AVAILABLE_MARKER"
+      return
+    fi
+  done
+  test_display=":${display_num}"
+
+  # Try to start Xvfb
+  if Xvfb "$test_display" -screen 0 640x480x24 -nolisten tcp &>/dev/null & then
+    xvfb_pid=$!
+    # Give it a moment to start
+    sleep 0.5
+
+    # Check if the process is still running (didn't crash immediately)
+    if kill -0 "$xvfb_pid" 2>/dev/null; then
+      # Try to verify with xdpyinfo if available
+      if command -v xdpyinfo >/dev/null 2>&1; then
+        if DISPLAY="$test_display" xdpyinfo >/dev/null 2>&1; then
+          xvfb_works=true
+        fi
+      else
+        # No xdpyinfo, but Xvfb started and is running - assume it works
+        xvfb_works=true
+      fi
+    fi
+
+    # Clean up the test Xvfb instance
+    kill "$xvfb_pid" 2>/dev/null || true
+    wait "$xvfb_pid" 2>/dev/null || true
+  fi
+
+  if $xvfb_works; then
+    log_check "Xvfb" "ok" "Available and working (GUI tests will run)"
+    # Create marker file that tests can check
+    touch "$XVFB_AVAILABLE_MARKER"
+    # Also export environment variable for the current shell
+    export AH_XVFB_AVAILABLE=1
+  else
+    log_check "Xvfb" "warning" "Binary found but failed to start (GUI tests will skip)"
+    echo "   Note: This may be expected in MicroVM or containerized environments"
+    rm -f "$XVFB_AVAILABLE_MARKER"
+    export AH_XVFB_AVAILABLE=0
+  fi
+}
+
 # =============================================================================
 # Main execution
 # =============================================================================
@@ -231,6 +306,7 @@ main() {
   check_sudo
   check_test_filesystems
   check_daemon
+  check_xvfb
 
   if ! $QUIET; then
     echo ""

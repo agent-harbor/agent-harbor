@@ -73,35 +73,68 @@ impl ZellijMultiplexer {
             return Ok(());
         }
 
+        // If ZELLIJ_SESSION_NAME indicates we're inside this session, trust that
+        // the session exists even if list-sessions doesn't show it (edge case
+        // where the env var is set but the session isn't visible yet or at all).
+        // We cannot use `zellij attach --create-background` for the "current"
+        // session since zellij will reject attaching to yourself.
+        if let Ok(current_session) = std::env::var("ZELLIJ_SESSION_NAME") {
+            if current_session == session_name {
+                debug!("ZELLIJ_SESSION_NAME matches target session; assuming it exists");
+                return Ok(());
+            }
+        }
+
         debug!("Starting missing zellij session for action command");
 
-        let mut cmd = Command::new("zellij");
-        cmd.arg("--session")
-            .arg(session_name)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        // Use `zellij attach --create-background` to create a detached/headless
+        // session without requiring a controlling terminal or PTY. This command
+        // returns immediately after creating the session.
+        // See: https://zellij.dev/documentation/cli-actions#attach
+        let result = Command::new("zellij")
+            .args(["attach", "--create-background", session_name])
+            .output();
 
-        let mut child = cmd.spawn().map_err(|e| {
-            error!(
-                component = "ah-mux",
-                operation = "zellij_ensure_session",
-                error = %e,
-                "Failed to start zellij session"
-            );
-            MuxError::Other(format!("Failed to start zellij session: {}", e))
-        })?;
+        match result {
+            Ok(output) if output.status.success() => {
+                debug!("Background session created successfully");
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!(
+                    exit_code = ?output.status.code(),
+                    stderr = %stderr,
+                    "zellij attach --create-background returned non-zero"
+                );
+                return Err(MuxError::CommandFailed(format!(
+                    "zellij attach --create-background '{}' failed: {}",
+                    session_name, stderr
+                )));
+            }
+            Err(e) => {
+                error!(
+                    component = "ah-mux",
+                    operation = "zellij_ensure_session",
+                    error = %e,
+                    "Failed to start zellij session"
+                );
+                return Err(MuxError::Other(format!(
+                    "Failed to start zellij session: {}",
+                    e
+                )));
+            }
+        }
 
-        for _ in 0..5 {
+        // Give the server time to initialise (zellij can be slow to start)
+        for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(300));
             if self.session_exists(session_name) {
                 return Ok(());
             }
         }
 
-        let _ = child.try_wait();
         Err(MuxError::CommandFailed(format!(
-            "zellij session creation failed for '{}'",
+            "zellij session creation failed for '{}': session not found after creation",
             session_name
         )))
     }
@@ -1651,18 +1684,24 @@ mod tests {
         kill_zellij_session(&session);
     }
 
-    /// Verifies run_command fails gracefully for invalid session.
+    /// Verifies run_command auto-creates session when targeting non-existent session.
+    ///
+    /// When targeting a non-existent session (via pane ID), the ensure_session
+    /// function automatically creates the session using `zellij attach --create-background`,
+    /// so the command should succeed.
     #[test]
     #[serial_test::file_serial]
-    fn test_run_command_invalid_session() {
+    fn test_run_command_auto_creates_session() {
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
         skip_in_ci!("zellij not available in CI environment");
 
-        let session_name = "test-invalid-run-99999";
+        // Clear ZELLIJ_SESSION_NAME to ensure we test the "outside Zellij" path
+        // where the session name is derived from the pane ID.
+        env::remove_var("ZELLIJ_SESSION_NAME");
 
-        env::set_var("ZELLIJ_SESSION_NAME", session_name);
+        let session_name = format!("test-auto-create-run-{}", std::process::id());
 
         if let Ok(mux) = ZellijMultiplexer::new() {
             let cmd_opts = CommandOptions {
@@ -1670,16 +1709,22 @@ mod tests {
                 env: None,
             };
 
-            let result = mux.run_command(&"dummy-pane".to_string(), "echo 'test'", &cmd_opts);
+            // Use a pane ID that will derive to the session name.
+            // The pane_to_session_name function extracts the part before the dot.
+            let pane_id = format!("{}.0", session_name);
+            let result = mux.run_command(&pane_id, "echo 'test'", &cmd_opts);
             info!("result: {:?}", result);
 
-            assert!(result.is_ok());
+            // The session should be auto-created and the command should succeed.
+            assert!(
+                result.is_ok(),
+                "Expected success after auto-creating session, got: {:?}",
+                result
+            );
 
             // Clean up the auto-created session
-            kill_zellij_session(session_name);
+            kill_zellij_session(&session_name);
         }
-
-        env::remove_var("ZELLIJ_SESSION_NAME");
     }
 
     /// Verifies basic text sending to a pane.
@@ -1776,30 +1821,42 @@ mod tests {
         kill_zellij_session(&session);
     }
 
-    /// Verifies send_text behavior for invalid session.
+    /// Verifies send_text auto-creates session when targeting non-existent session.
+    ///
+    /// When targeting a non-existent session (via pane ID), the ensure_session
+    /// function automatically creates the session using `zellij attach --create-background`,
+    /// so the send_text should succeed.
     #[test]
     #[serial_test::file_serial]
-    fn test_send_text_invalid_session() {
+    fn test_send_text_auto_creates_session() {
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
         skip_in_ci!("zellij not available in CI environment");
 
-        let session_name = "test-invalid-send-99999";
+        // Clear ZELLIJ_SESSION_NAME to ensure we test the "outside Zellij" path
+        // where the session name is derived from the pane ID.
+        env::remove_var("ZELLIJ_SESSION_NAME");
 
-        env::set_var("ZELLIJ_SESSION_NAME", session_name);
+        let session_name = format!("test-auto-create-send-{}", std::process::id());
 
         if let Ok(mux) = ZellijMultiplexer::new() {
-            let result = mux.send_text(&"dummy-pane".to_string(), "echo 'test'");
+            // Use a pane ID that will derive to the session name.
+            // The pane_to_session_name function extracts the part before the dot.
+            let pane_id = format!("{}.0", session_name);
+            let result = mux.send_text(&pane_id, "echo 'test'");
             info!("result: {:?}", result);
 
-            assert!(result.is_ok());
+            // The session should be auto-created and the send_text should succeed.
+            assert!(
+                result.is_ok(),
+                "Expected success after auto-creating session, got: {:?}",
+                result
+            );
 
             // Clean up the auto-created session
-            kill_zellij_session(session_name);
+            kill_zellij_session(&session_name);
         }
-
-        env::remove_var("ZELLIJ_SESSION_NAME");
     }
 
     /// Verifies listing all zellij sessions.
@@ -2306,6 +2363,10 @@ mod tests {
 
         let name_for_thread = session_name.clone();
         let handle = thread::spawn(move || {
+            // Clear ZELLIJ_SESSION_NAME to simulate running outside any Zellij
+            // session, ensuring we test the "create new session" code path.
+            env::remove_var("ZELLIJ_SESSION_NAME");
+
             let mux = ZellijMultiplexer::new().unwrap();
             let opts = WindowOptions {
                 cwd: Some(std::path::Path::new("/tmp")),

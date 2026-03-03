@@ -188,8 +188,6 @@ pub(crate) fn render_agent_harbor_ascii_logo(
 ) {
     // Check if running in GNU Screen which may not support RGB colors
     let in_screen = std::env::var("TERM").is_ok_and(|term| term.contains("screen"));
-    // Check if running in kitty which has different font rendering
-    let in_kitty = std::env::var("TERM").is_ok_and(|term| term.contains("kitty"));
 
     // Resolve the 12 gradient colors — use 256-color approximation for GNU Screen,
     // otherwise use the theme's RGB values directly.
@@ -199,90 +197,53 @@ pub(crate) fn render_agent_harbor_ascii_logo(
         theme.logo_gradient
     };
 
+    // The dot character is set by the theme: "⬤" (U+2B24) for most terminals,
+    // "●" (U+25CF) for kitty (applied via Theme::apply_terminal_quirks).
+    // This avoids reading env vars at render time, keeping test snapshots
+    // deterministic regardless of the developer's terminal emulator.
+    let dot = theme.logo_dot;
+
     let text_color = theme.logo_text;
-    let logo_lines = if in_kitty {
-        vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled("●", Style::default().fg(c1)),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled("●", Style::default().fg(c2)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c3)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c4)),
-                Span::raw("    "),
-                Span::styled("agent", Style::default().fg(text_color).bold()),
-            ]),
-            Line::from(vec![
-                Span::styled("●", Style::default().fg(c5)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c6)),
-                Span::raw("   "),
-                Span::styled("●", Style::default().fg(c7)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c8)),
-                Span::raw("  "),
-                Span::styled("harbor", Style::default().fg(text_color).bold()),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled("●", Style::default().fg(c9)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c10)),
-                Span::raw(" "),
-                Span::styled("●", Style::default().fg(c11)),
-            ]),
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled("●", Style::default().fg(c12)),
-            ]),
-        ]
-    } else {
-        vec![
-            Line::from(""),
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled("⬤", Style::default().fg(c1)),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled("⬤", Style::default().fg(c2)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c3)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c4)),
-                Span::raw("    "),
-                Span::styled("agent", Style::default().fg(text_color).bold()),
-            ]),
-            Line::from(vec![
-                Span::styled("⬤", Style::default().fg(c5)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c6)),
-                Span::raw("   "),
-                Span::styled("⬤", Style::default().fg(c7)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c8)),
-                Span::raw("  "),
-                Span::styled("harbor", Style::default().fg(text_color).bold()),
-            ]),
-            Line::from(vec![
-                Span::raw("  "),
-                Span::styled("⬤", Style::default().fg(c9)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c10)),
-                Span::raw(" "),
-                Span::styled("⬤", Style::default().fg(c11)),
-            ]),
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled("⬤", Style::default().fg(c12)),
-            ]),
-        ]
-    };
+    let logo_lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::raw("    "),
+            Span::styled(dot, Style::default().fg(c1)),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(dot, Style::default().fg(c2)),
+            Span::raw(" "),
+            Span::styled(dot, Style::default().fg(c3)),
+            Span::raw(" "),
+            Span::styled(dot, Style::default().fg(c4)),
+            Span::raw("    "),
+            Span::styled("agent", Style::default().fg(text_color).bold()),
+        ]),
+        Line::from(vec![
+            Span::styled(dot, Style::default().fg(c5)),
+            Span::raw(" "),
+            Span::styled(dot, Style::default().fg(c6)),
+            Span::raw("   "),
+            Span::styled(dot, Style::default().fg(c7)),
+            Span::raw(" "),
+            Span::styled(dot, Style::default().fg(c8)),
+            Span::raw("  "),
+            Span::styled("harbor", Style::default().fg(text_color).bold()),
+        ]),
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(dot, Style::default().fg(c9)),
+            Span::raw(" "),
+            Span::styled(dot, Style::default().fg(c10)),
+            Span::raw(" "),
+            Span::styled(dot, Style::default().fg(c11)),
+        ]),
+        Line::from(vec![
+            Span::raw("    "),
+            Span::styled(dot, Style::default().fg(c12)),
+        ]),
+    ];
 
     let header = Paragraph::new(logo_lines).style(Style::default()).alignment(Alignment::Left);
     frame.render_widget(header, area);

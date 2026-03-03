@@ -18,6 +18,7 @@ tests/logs/
 manual-tests/
 tmp/
 .ci-skipped-tests/
+.ci-xvfb-available
 
 # Proof-of-concept experiments (not part of main codebase)
 PoC/

@@ -439,6 +439,49 @@ macro_rules! skip_if_path_missing {
     };
 }
 
+/// Returns true if Xvfb (X Virtual Framebuffer) is available and working.
+///
+/// This checks the `AH_XVFB_AVAILABLE` environment variable which is set by:
+/// - `check-test-environment.sh` - performs an actual Xvfb smoke test
+/// - `xvfb-run-test.sh` - sets it based on whether Xvfb can start
+///
+/// On non-Linux platforms, always returns false (Xvfb is Linux-only).
+///
+/// The smoke test verifies that Xvfb can actually start, not just that the binary
+/// exists in PATH. This catches MicroVM and containerized environments where Xvfb
+/// may be present but unable to function.
+///
+/// # Example
+///
+/// ```ignore
+/// use ci_skip_tracker::{is_xvfb_available, skip_void};
+///
+/// #[test]
+/// fn test_gui_rendering() {
+///     if !is_xvfb_available() {
+///         skip_void!("Xvfb not available - GUI tests require X11 display");
+///     }
+///
+///     // Test code that requires Xvfb
+/// }
+/// ```
+#[inline]
+pub fn is_xvfb_available() -> bool {
+    // Xvfb is Linux-only
+    if cfg!(not(target_os = "linux")) {
+        return false;
+    }
+
+    // Check environment variable (set by check-test-environment.sh or xvfb-run-test.sh)
+    if let Ok(val) = std::env::var("AH_XVFB_AVAILABLE") {
+        return val == "1";
+    }
+
+    // If env var is not set, assume Xvfb is not available
+    // (tests should be run via xvfb-run-test.sh which sets the variable)
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +564,45 @@ mod tests {
         // Clean up
         let _ = fs::remove_dir_all(&dir);
         env::remove_var("CI_SKIP_TRACKER_WORKSPACE_ROOT");
+    }
+
+    #[test]
+    fn test_is_xvfb_available_env_var() {
+        // Save original value
+        let original = env::var("AH_XVFB_AVAILABLE").ok();
+
+        // Test when env var is set to "1" (Linux only)
+        env::set_var("AH_XVFB_AVAILABLE", "1");
+        #[cfg(target_os = "linux")]
+        assert!(
+            is_xvfb_available(),
+            "Should be available when env var is '1' on Linux"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(
+            !is_xvfb_available(),
+            "Should never be available on non-Linux"
+        );
+
+        // Test when env var is set to "0"
+        env::set_var("AH_XVFB_AVAILABLE", "0");
+        assert!(
+            !is_xvfb_available(),
+            "Should not be available when env var is '0'"
+        );
+
+        // Test when env var is not set
+        env::remove_var("AH_XVFB_AVAILABLE");
+        assert!(
+            !is_xvfb_available(),
+            "Should not be available when env var is unset"
+        );
+
+        // Restore
+        if let Some(val) = original {
+            env::set_var("AH_XVFB_AVAILABLE", val);
+        } else {
+            env::remove_var("AH_XVFB_AVAILABLE");
+        }
     }
 }

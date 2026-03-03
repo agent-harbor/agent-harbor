@@ -20,6 +20,7 @@ use ah_mux::available_multiplexers;
 use ah_mux_core::{
     CommandOptions, Multiplexer, MuxError, SplitDirection, TestMultiplexer, WindowOptions,
 };
+use ci_skip_tracker::skip_in_ci;
 use tracing::info;
 
 mod common;
@@ -1172,6 +1173,7 @@ mod tests {
         #[cfg(feature = "wezterm")]
         #[serial_test::file_serial]
         fn test_wezterm_comprehensive() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             let log_file = init_tracing_with_file("wezterm_comprehensive")
                 .expect("Failed to initialize tracing");
             let result = run_wezterm_comprehensive_test();
@@ -1186,6 +1188,7 @@ mod tests {
         #[cfg(all(target_os = "linux", feature = "tilix"))]
         #[serial_test::file_serial]
         fn test_tilix_comprehensive() {
+            skip_in_ci!("Tilix GUI tests require D-Bus services not available in CI");
             let log_file = init_tracing_with_file("tilix_comprehensive")
                 .expect("Failed to initialize tracing");
             let result = run_tilix_comprehensive_test();
@@ -1214,6 +1217,7 @@ mod tests {
         #[cfg(feature = "tmux")]
         #[serial_test::file_serial]
         fn test_tmux_comprehensive() {
+            skip_in_ci!("tmux comprehensive tests require TTY environment not available in CI");
             let log_file =
                 init_tracing_with_file("tmux_comprehensive").expect("Failed to initialize tracing");
             let result = run_tmux_comprehensive_test();
@@ -1228,6 +1232,7 @@ mod tests {
         #[cfg(feature = "screen")]
         #[serial_test::file_serial]
         fn test_screen_comprehensive() {
+            skip_in_ci!("screen comprehensive tests require TTY environment not available in CI");
             let log_file = init_tracing_with_file("screen_comprehensive")
                 .expect("Failed to initialize tracing");
             let result = run_screen_comprehensive_test();
@@ -1242,6 +1247,7 @@ mod tests {
         #[cfg(feature = "zellij")]
         #[serial_test::file_serial]
         fn test_zellij_comprehensive() {
+            skip_in_ci!("zellij comprehensive tests require TTY environment not available in CI");
             let log_file = init_tracing_with_file("zellij_comprehensive")
                 .expect("Failed to initialize tracing");
             let result = run_zellij_comprehensive_test();
