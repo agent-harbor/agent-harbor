@@ -315,11 +315,37 @@ impl TerminalState {
         // current screen into our virtual scrollback before the new frame overwrites it.
         // Only triggers when the parser has no natural scrollback (cursor-addressed mode)
         // to avoid interfering with apps that produce scrollback normally (shells, etc.).
-        if self.parser.screen().used_scrollback_lines() == 0
-            && contains_tui_frame_boundary(&filtered)
-            && !self.is_screen_blank()
-        {
-            self.capture_frame_to_scrollback();
+        if self.parser.screen().used_scrollback_lines() == 0 {
+            let positions = find_frame_boundary_positions(&filtered);
+            if positions.len() > 1 {
+                // Multiple frame boundaries in one chunk (common when a TUI produces
+                // output quickly and the PTY read batches multiple frames together).
+                // Split at each boundary so that every intermediate frame is captured
+                // to scrollback before the next frame overwrites it.
+
+                // Process any data before the first boundary (e.g. trailing bytes
+                // from a previous incomplete write).
+                if positions[0] > 0 {
+                    self.parser.process(&filtered[..positions[0]]);
+                }
+
+                for (i, &pos) in positions.iter().enumerate() {
+                    // Before processing this frame's data, capture the current screen
+                    // into scrollback (the screen still shows the *previous* frame).
+                    if !self.is_screen_blank() {
+                        self.capture_frame_to_scrollback();
+                    }
+
+                    let segment_end = positions.get(i + 1).copied().unwrap_or(filtered.len());
+                    self.parser.process(&filtered[pos..segment_end]);
+                }
+                return;
+            }
+
+            // Single boundary: capture once before processing (existing behavior).
+            if !positions.is_empty() && !self.is_screen_blank() {
+                self.capture_frame_to_scrollback();
+            }
         }
 
         self.parser.process(&filtered);
@@ -504,32 +530,71 @@ impl TerminalState {
                     self.frame_scrollback_plain.extend(new_plain.iter().skip(overlap).cloned());
                     self.frame_scrollback_formatted
                         .extend(new_formatted.iter().skip(overlap).cloned());
-                } else if same_pos_ratio >= 0.85 {
-                    // 2) In-place update (spinner, context counters, streaming text).
-                    //
-                    // Avoid appending duplicates. Instead, update the trailing lines
-                    // of the scrollback so that the captured history reflects the
-                    // latest state for the last captured frame.
-                    let doc_len = self.frame_scrollback_plain.len();
-                    if doc_len >= curr_len {
-                        let start = doc_len - curr_len;
-                        for (idx, line) in new_plain.iter().enumerate() {
-                            self.frame_scrollback_plain[start + idx] = line.clone();
-                        }
-                        for (idx, bytes) in new_formatted.iter().enumerate() {
-                            self.frame_scrollback_formatted[start + idx] = bytes.clone();
+                } else {
+                    // 1b) Chrome-aware fallback: Codex (and similar TUI apps) end every
+                    // frame with fixed "chrome" rows (separator, prompt, shortcuts, status
+                    // bar). The shift-overlap check above fails because suffix(prev) is
+                    // chrome while prefix(curr) is content — they never match. Strip the
+                    // identical trailing chrome and retry shift-overlap on the content
+                    // portion only.
+                    let trailing = common_trailing_lines(prev_plain, &new_plain);
+                    let chrome_compacted = if trailing > 0 && trailing < min_len {
+                        let prev_content = &prev_plain[..prev_len - trailing];
+                        let curr_content = &new_plain[..curr_len - trailing];
+                        let content_overlap = shift_overlap_len(prev_content, curr_content);
+                        let content_min = prev_content.len().min(curr_content.len());
+                        if content_overlap > 0
+                            && content_overlap >= (content_min * 2) / 3
+                            && curr_content.len() > content_overlap
+                        {
+                            // Append only the new content lines (skip chrome entirely
+                            // — it will be present on the current screen anyway).
+                            self.frame_scrollback_plain
+                                .extend(curr_content.iter().skip(content_overlap).cloned());
+                            self.frame_scrollback_formatted.extend(
+                                new_formatted[..curr_len - trailing]
+                                    .iter()
+                                    .skip(content_overlap)
+                                    .cloned(),
+                            );
+                            true
+                        } else {
+                            false
                         }
                     } else {
-                        // Defensive fallback: if the doc is shorter than the frame,
-                        // we can't update in-place safely; append the full frame.
-                        self.frame_scrollback_plain.extend(new_plain.iter().cloned());
-                        self.frame_scrollback_formatted.extend(new_formatted.iter().cloned());
+                        false
+                    };
+
+                    if !chrome_compacted {
+                        if same_pos_ratio >= 0.85 {
+                            // 2) In-place update (spinner, context counters, streaming text).
+                            //
+                            // Avoid appending duplicates. Instead, update the trailing lines
+                            // of the scrollback so that the captured history reflects the
+                            // latest state for the last captured frame.
+                            let doc_len = self.frame_scrollback_plain.len();
+                            if doc_len >= curr_len {
+                                let start = doc_len - curr_len;
+                                for (idx, line) in new_plain.iter().enumerate() {
+                                    self.frame_scrollback_plain[start + idx] = line.clone();
+                                }
+                                for (idx, bytes) in new_formatted.iter().enumerate() {
+                                    self.frame_scrollback_formatted[start + idx] = bytes.clone();
+                                }
+                            } else {
+                                // Defensive fallback: if the doc is shorter than the frame,
+                                // we can't update in-place safely; append the full frame.
+                                self.frame_scrollback_plain.extend(new_plain.iter().cloned());
+                                self.frame_scrollback_formatted
+                                    .extend(new_formatted.iter().cloned());
+                            }
+                        } else {
+                            // 3) Major redraw / screen change: preserve history by appending
+                            // the full frame (might contain content that won't reappear).
+                            self.frame_scrollback_plain.extend(new_plain.iter().cloned());
+                            self.frame_scrollback_formatted.extend(new_formatted.iter().cloned());
+                        }
                     }
-                } else {
-                    // 3) Major redraw / screen change: preserve history by appending
-                    // the full frame (might contain content that won't reappear).
-                    self.frame_scrollback_plain.extend(new_plain.iter().cloned());
-                    self.frame_scrollback_formatted.extend(new_formatted.iter().cloned());
                 }
             }
             _ => {
@@ -848,14 +913,60 @@ impl TerminalState {
 /// the update so it can provide scrollback through past frames.
 ///
 /// Reference: https://gist.github.com/fnky/458719343aabd01cfb17a3a4f7296797#synchronized-output
+/// Check if the data contains sequences indicating a TUI frame update.
+///
+/// Thin wrapper around [`find_frame_boundary_positions`] for readability in
+/// call sites that only need a boolean answer.
+#[cfg(test)]
 fn contains_tui_frame_boundary(data: &[u8]) -> bool {
+    !find_frame_boundary_positions(data).is_empty()
+}
+
+/// Find byte offsets of ALL frame boundary sequences in a data slice.
+///
+/// Returns sorted, deduplicated positions of:
+/// - `ESC[H`       (3 bytes) — Cursor Position to (1,1)
+/// - `ESC[1;1H`    (6 bytes) — Cursor Position to row 1, column 1 (explicit)
+/// - `ESC[?2026h`  (8 bytes) — Begin Synchronized Output
+///
+/// Used by `process_data` to split multi-frame chunks so that each intermediate
+/// frame is captured to scrollback before the next frame overwrites it.
+fn find_frame_boundary_positions(data: &[u8]) -> Vec<usize> {
+    let mut positions = Vec::new();
+
     // Fast path: no ESC byte means no escape sequences
     if !data.contains(&0x1b) {
-        return false;
+        return positions;
     }
-    data.windows(3).any(|w| w == b"\x1b[H")
-        || data.windows(6).any(|w| w == b"\x1b[1;1H")
-        || data.windows(8).any(|w| w == b"\x1b[?2026h")
+
+    for i in 0..data.len() {
+        if data[i] != 0x1b {
+            continue;
+        }
+        // Check longest patterns first to avoid false substring matches.
+        let is_boundary =
+            // ESC[?2026h (8 bytes) — Begin Synchronized Output
+            (i + 7 < data.len() && data[i..i + 8] == *b"\x1b[?2026h")
+            // ESC[1;1H (6 bytes) — explicit cursor to (1,1)
+            || (i + 5 < data.len() && data[i..i + 6] == *b"\x1b[1;1H")
+            // ESC[H (3 bytes) — default cursor to (1,1)
+            || (i + 2 < data.len() && data[i..i + 3] == *b"\x1b[H");
+        if is_boundary {
+            positions.push(i);
+        }
+    }
+
+    positions
+}
+
+/// Count identical trailing lines shared between two frames.
+///
+/// Used by the chrome-aware compaction path: Codex frames always end with fixed
+/// chrome rows (separator, prompt, shortcuts, status bar). By counting how many
+/// trailing rows are identical, we can strip the chrome and retry shift-overlap
+/// on the content portion only.
+fn common_trailing_lines(prev: &[String], curr: &[String]) -> usize {
+    prev.iter().rev().zip(curr.iter().rev()).take_while(|(a, b)| a == b).count()
 }
 
 /// Strip alternate screen DECSET/DECRST sequences from PTY data.
@@ -2647,5 +2758,393 @@ mod tests {
             state.frame_scrollback_line_count() <= 5,
             "Frame scrollback should be trimmed to non-blank rows"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // RC1 + RC2 regression tests: multi-boundary splitting & chrome-aware compaction
+    // -----------------------------------------------------------------------
+
+    /// RC1 regression: when multiple synchronized output frames arrive in a single
+    /// `process_data` call (common with large PTY reads), every intermediate frame
+    /// must be captured to scrollback. Previously, only one capture happened per call.
+    #[test]
+    fn test_multiple_frame_boundaries_in_single_process_data() {
+        let mut log = TestLog::new("multiple_frame_boundaries_sync");
+
+        let rows: u16 = 4;
+        let cols: u16 = 40;
+        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+
+        // Build 10 sync-output frames in a single byte buffer.
+        // Each frame writes 4 rows using ESC[?2026h / ESC[?2026l.
+        let mut big_chunk = Vec::new();
+        for i in 0..10u32 {
+            big_chunk.extend_from_slice(b"\x1b[?2026h");
+            for r in 1..=rows {
+                let label = format!("F{:02}R{}", i, r);
+                let padded = format!("{:<width$}", label, width = cols as usize);
+                big_chunk.extend_from_slice(format!("\x1b[{};1H{}", r, padded).as_bytes());
+            }
+            big_chunk.extend_from_slice(b"\x1b[?2026l");
+        }
+
+        log.record(&format!("chunk_size={}", big_chunk.len()));
+
+        // Process the entire multi-frame chunk in one call.
+        state.process_data(&big_chunk);
+
+        let scrollback_len = state.frame_scrollback_plain.len();
+        log.record(&format!("scrollback_len={}", scrollback_len));
+        log.record(&format!("scrollback={:?}", state.frame_scrollback_plain));
+
+        // Frames 0-8 should be captured (frame 9 is on the current screen).
+        // Each frame has 4 rows, but shift-overlap compaction applies from frame 1 onwards
+        // (suffix of frame i-1 overlaps prefix of frame i by 3 lines).
+        // Expected: 4 (initial) + 9 * 1 (one new row per shift) = 13 lines.
+        // But the first capture (frame 0) happens only after frame 1's boundary is seen,
+        // and frames 0..8 are captured. That's 9 captures total.
+        //
+        // Be somewhat lenient: the key invariant is that ALL intermediate frame content
+        // is present in scrollback. Check that frames 0 through 8 have at least their
+        // unique row present.
+        for i in 0..9u32 {
+            let marker = format!("F{:02}R1", i);
+            let found = state.frame_scrollback_plain.iter().any(|l| l.contains(&marker));
+            assert!(
+                found,
+                "Frame {} (marker '{}') should appear in scrollback. \
+                 scrollback_len={}, content={:?}",
+                i, marker, scrollback_len, state.frame_scrollback_plain
+            );
+        }
+
+        // Frame 9 should be on the current screen (not in scrollback).
+        let screen_line = state.line_content(InMemoryLineIndex(scrollback_len));
+        assert!(
+            screen_line.contains("F09R1"),
+            "Frame 9 should be on the current screen, got: '{}'",
+            screen_line
+        );
+    }
+
+    /// RC1 regression: same as above but using ESC[H (cursor-to-home) boundaries
+    /// instead of synchronized output, matching the Claude Code pattern.
+    #[test]
+    fn test_multiple_esc_h_boundaries_in_single_process_data() {
+        let mut log = TestLog::new("multiple_esc_h_boundaries");
+
+        let rows: u16 = 3;
+        let cols: u16 = 30;
+        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+
+        // Build 5 ESC[H frames in one chunk.
+        let mut big_chunk = Vec::new();
+        for i in 0..5u32 {
+            big_chunk.extend_from_slice(b"\x1b[H");
+            for r in 1..=rows {
+                let label = format!("E{:02}R{}", i, r);
+                let padded = format!("{:<width$}", label, width = cols as usize);
+                big_chunk.extend_from_slice(format!("\x1b[{};1H{}", r, padded).as_bytes());
+            }
+        }
+
+        state.process_data(&big_chunk);
+
+        let scrollback_len = state.frame_scrollback_plain.len();
+        log.record(&format!("scrollback_len={}", scrollback_len));
+        log.record(&format!("scrollback={:?}", state.frame_scrollback_plain));
+
+        // Frames 0-3 should be captured; frame 4 is on the current screen.
+        for i in 0..4u32 {
+            let marker = format!("E{:02}R1", i);
+            let found = state.frame_scrollback_plain.iter().any(|l| l.contains(&marker));
+            assert!(
+                found,
+                "Frame {} (marker '{}') should appear in scrollback. content={:?}",
+                i, marker, state.frame_scrollback_plain
+            );
+        }
+    }
+
+    /// RC2 regression: Codex-style frames with fixed chrome (separator, prompt, shortcuts,
+    /// status) at the bottom. The chrome-aware compaction should strip identical trailing
+    /// chrome and compact the content portion via shift-overlap.
+    #[test]
+    fn test_frame_scrollback_compacts_with_codex_chrome() {
+        let mut log = TestLog::new("frame_scrollback_compacts_codex_chrome");
+
+        // 8-row screen: 5 content rows + 3 chrome rows (separator, prompt, shortcuts)
+        let rows: u16 = 8;
+        let cols: u16 = 40;
+        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+
+        // Chrome lines that appear at the bottom of every Codex frame.
+        let chrome = [
+            "────────────────────────────────────────",
+            "> Enter a prompt                        ",
+            "Ctrl+C to exit                          ",
+        ];
+
+        // Build frames where content scrolls up by 1 line and chrome stays fixed.
+        // Frame i shows content lines [i, i+1, i+2, i+3, i+4] + 3 chrome rows.
+        let make_frame = |start: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x1b[?2026h");
+            for r in 0..5usize {
+                let label = format!("C{:04}", start + r);
+                let padded = format!("{:<width$}", label, width = cols as usize);
+                out.extend_from_slice(format!("\x1b[{};1H{}", r + 1, padded).as_bytes());
+            }
+            for (ci, chrome_line) in chrome.iter().enumerate() {
+                out.extend_from_slice(format!("\x1b[{};1H{}", 6 + ci, chrome_line).as_bytes());
+            }
+            out.extend_from_slice(b"\x1b[?2026l");
+            out
+        };
+
+        // Process 6 frames: content shifts up by 1 each time.
+        for i in 0..6usize {
+            state.process_data(&make_frame(i));
+        }
+
+        let scrollback_len = state.frame_scrollback_plain.len();
+        log.record(&format!("scrollback_len={}", scrollback_len));
+        log.record(&format!("scrollback={:?}", state.frame_scrollback_plain));
+
+        // Without chrome-aware compaction, each of the 5 captures would append all 8 rows
+        // (8 initial + 4 * 8 = 40 lines). With compaction, content should be compacted
+        // and chrome should be stripped.
+
+        // Naive maximum: 5 captures × 8 rows = 40 lines
+        let naive_max = 5 * 8;
+        assert!(
+            scrollback_len < naive_max,
+            "Chrome-aware compaction should reduce scrollback below naive max. \
+             Got {} (naive max={})",
+            scrollback_len,
+            naive_max
+        );
+
+        // Verify all content lines from frames 0-4 (captured frames) are present.
+        // The last frame (frame 5) is on the current screen.
+        for content_num in 0..9usize {
+            // Content lines C0000 through C0008 should be in scrollback
+            // (frame 0 has C0000-C0004, frame 1 adds C0005, ..., frame 4 adds C0008)
+            let marker = format!("C{:04}", content_num);
+            let found = state.frame_scrollback_plain.iter().any(|l| l.contains(&marker));
+            assert!(
+                found,
+                "Content line '{}' should appear in scrollback. content={:?}",
+                marker, state.frame_scrollback_plain
+            );
+        }
+
+        // Chrome lines should NOT be duplicated in scrollback (they live on the current
+        // screen). At most the initial capture includes them.
+        let separator_count =
+            state.frame_scrollback_plain.iter().filter(|l| l.starts_with("────")).count();
+        assert!(
+            separator_count <= 1,
+            "Chrome separator should appear at most once in scrollback (from initial capture), \
+             found {} times",
+            separator_count
+        );
+    }
+
+    /// Unit test for `find_frame_boundary_positions`.
+    #[test]
+    fn test_find_frame_boundary_positions() {
+        let _log = TestLog::new("find_frame_boundary_positions");
+
+        // No boundaries
+        assert!(find_frame_boundary_positions(b"Hello world").is_empty());
+
+        // Single ESC[H
+        let data = b"\x1b[HContent";
+        let pos = find_frame_boundary_positions(data);
+        assert_eq!(pos, vec![0], "ESC[H at position 0");
+
+        // ESC[H in the middle
+        let data = b"prefix\x1b[Hsuffix";
+        let pos = find_frame_boundary_positions(data);
+        assert_eq!(pos, vec![6], "ESC[H at position 6");
+
+        // ESC[1;1H
+        let data = b"\x1b[1;1HContent";
+        let pos = find_frame_boundary_positions(data);
+        assert_eq!(pos, vec![0], "ESC[1;1H at position 0");
+
+        // ESC[?2026h
+        let data = b"\x1b[?2026hContent\x1b[?2026l";
+        let pos = find_frame_boundary_positions(data);
+        assert_eq!(
+            pos,
+            vec![0],
+            "ESC[?2026h at position 0 (ESC[?2026l is not a boundary)"
+        );
+
+        // Multiple boundaries of different types
+        let data = b"\x1b[HFirst\x1b[?2026hSecond\x1b[1;1HThird";
+        let pos = find_frame_boundary_positions(data);
+        assert_eq!(pos.len(), 3, "Should find 3 boundaries");
+        assert_eq!(pos[0], 0); // ESC[H
+        assert_eq!(pos[1], 8); // ESC[?2026h (after "First" = 5 chars + ESC[H = 3)
+        assert_eq!(pos[2], 22); // ESC[1;1H (after "Second" = 6 + ESC[?2026h = 8)
+
+        // Two ESC[?2026h in sequence (simulating batched sync output)
+        let data = b"\x1b[?2026hFrame1\x1b[?2026l\x1b[?2026hFrame2\x1b[?2026l";
+        let pos = find_frame_boundary_positions(data);
+        assert_eq!(pos.len(), 2, "Should find 2 sync output boundaries");
+
+        // No false positives: ESC[?2026l (end sync) is NOT a boundary
+        let data = b"\x1b[?2026l";
+        assert!(find_frame_boundary_positions(data).is_empty());
+
+        // No false positives: ESC[2;1H (not cursor-to-home) is NOT a boundary
+        assert!(find_frame_boundary_positions(b"\x1b[2;1H").is_empty());
+    }
+
+    /// Unit test for `common_trailing_lines`.
+    #[test]
+    fn test_common_trailing_lines() {
+        let _log = TestLog::new("common_trailing_lines");
+
+        // No common trailing lines
+        let prev = vec!["a".to_string(), "b".to_string()];
+        let curr = vec!["c".to_string(), "d".to_string()];
+        assert_eq!(common_trailing_lines(&prev, &curr), 0);
+
+        // All lines identical
+        let prev = vec!["a".to_string(), "b".to_string()];
+        let curr = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(common_trailing_lines(&prev, &curr), 2);
+
+        // Last 2 lines identical (chrome pattern)
+        let prev = vec![
+            "content1".to_string(),
+            "chrome1".to_string(),
+            "chrome2".to_string(),
+        ];
+        let curr = vec![
+            "content2".to_string(),
+            "chrome1".to_string(),
+            "chrome2".to_string(),
+        ];
+        assert_eq!(common_trailing_lines(&prev, &curr), 2);
+
+        // Different lengths: only trailing lines of the shorter can match
+        let prev = vec!["x".to_string(), "a".to_string(), "b".to_string()];
+        let curr = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(common_trailing_lines(&prev, &curr), 2);
+
+        // Single trailing line match
+        let prev = vec!["foo".to_string(), "bar".to_string()];
+        let curr = vec!["baz".to_string(), "bar".to_string()];
+        assert_eq!(common_trailing_lines(&prev, &curr), 1);
+
+        // Empty slices
+        let empty: Vec<String> = vec![];
+        assert_eq!(common_trailing_lines(&empty, &empty), 0);
+        assert_eq!(common_trailing_lines(&empty, &["a".to_string()]), 0);
+    }
+
+    /// End-to-end regression: simulate 100 Codex frames (numbers 1-100) with chrome,
+    /// batched into large chunks. All 100 numbers must appear in scrollback or on the
+    /// current screen. This exercises both RC1 (multi-boundary splitting) and RC2
+    /// (chrome-aware compaction).
+    #[test]
+    fn test_codex_numbers_1_to_100_all_preserved() {
+        let mut log = TestLog::new("codex_numbers_1_to_100");
+
+        // Simulate a 10-row terminal: 5 content rows + 5 chrome rows
+        let rows: u16 = 10;
+        let cols: u16 = 50;
+        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+
+        let chrome_lines = [
+            "──────────────────────────────────────────────────",
+            "› codex                                           ",
+            "──────────────────────────────────────────────────",
+            "Esc to interrupt  • for shortcuts                 ",
+            "[tokens: 1234 | cost: $0.01]                      ",
+        ];
+
+        // Generate 100 frames. Each frame shows the last 5 numbers as content.
+        // Frame i shows numbers [max(1, i-3), ..., i] in the content area.
+        let make_frame = |num: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x1b[?2026h");
+            let start = if num >= 5 { num - 4 } else { 1 };
+            for r in 0..5usize {
+                let content_num = start + r;
+                let label = if content_num <= num {
+                    format!("Number: {}", content_num)
+                } else {
+                    String::new()
+                };
+                let padded = format!("{:<width$}", label, width = cols as usize);
+                out.extend_from_slice(format!("\x1b[{};1H{}", r + 1, padded).as_bytes());
+            }
+            for (ci, chrome_line) in chrome_lines.iter().enumerate() {
+                out.extend_from_slice(format!("\x1b[{};1H{}", 6 + ci, chrome_line).as_bytes());
+            }
+            out.extend_from_slice(b"\x1b[?2026l");
+            out
+        };
+
+        // Batch frames into ~6KB chunks to simulate realistic PTY reads.
+        let mut chunk = Vec::new();
+        for num in 1..=100usize {
+            let frame = make_frame(num);
+            chunk.extend_from_slice(&frame);
+            // Flush when chunk exceeds 6KB or at end.
+            if chunk.len() > 6000 || num == 100 {
+                state.process_data(&chunk);
+                chunk.clear();
+            }
+        }
+
+        let scrollback_len = state.frame_scrollback_plain.len();
+        let total = state.total_output_lines_in_memory();
+        log.record(&format!(
+            "scrollback_len={}, total={}",
+            scrollback_len, total
+        ));
+
+        // Collect all text from scrollback + current screen.
+        let mut all_text = String::new();
+        for i in 0..total {
+            let line = state.line_content(InMemoryLineIndex(i));
+            all_text.push_str(&line);
+            all_text.push('\n');
+        }
+        log.record(&format!("total_text_len={}", all_text.len()));
+
+        // Every number from 1 to 100 must appear somewhere.
+        for num in 1..=100usize {
+            let marker = format!("Number: {}", num);
+            assert!(
+                all_text.contains(&marker),
+                "Number {} ('{}') should appear in scrollback or current screen. \
+                 scrollback_len={}, total={}",
+                num,
+                marker,
+                scrollback_len,
+                total
+            );
+        }
+
+        // Verify compaction: without compaction, 100 frames × 10 rows = 1000 lines.
+        // With compaction, should be significantly less.
+        let naive_max = 100 * rows as usize;
+        assert!(
+            scrollback_len < naive_max / 2,
+            "Compaction should keep scrollback well below naive max. \
+             Got {} (naive max={})",
+            scrollback_len,
+            naive_max
+        );
+
+        log.record("PASS: all 100 numbers preserved with compaction");
     }
 }
