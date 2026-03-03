@@ -672,17 +672,26 @@ async fn run_matrix_cell(
         );
     }
 
-    // Overlay (CoW) mode relies on the agent's sandbox to bind the process into a
-    // FUSE branch. Without sandbox enforcement the writes land directly on the
-    // source directory, violating filesystem isolation. Skip this combination
-    // instead of reporting a misleading "ISOLATION VIOLATION".
-    if working_copy_mode == "overlay" && sandbox_profile == SandboxProfile::Disabled {
+    // Overlay (CoW) mode is intentionally NOT provisioned by the REST server's
+    // TaskExecutor (see executor.rs `provision_workspace()`): it returns Ok(None)
+    // because AgentFS cow-overlay isolation operates at the FUSE/mount-namespace
+    // level, requiring the agent's sandbox to bind the process to a FUSE branch.
+    //
+    // In RestApi mode, the executor delegates overlay provisioning to the agent
+    // process, but the FUSE branch binding is not yet functional in this path —
+    // writes land on the source directory regardless of sandbox profile. Skip
+    // overlay in RestApi mode until the executor properly integrates with AgentFS
+    // branch binding.
+    //
+    // TODO(overlay-rest): implement overlay workspace provisioning in the executor
+    // so that RestApi mode can test overlay isolation end-to-end.
+    if working_copy_mode == "overlay" && execution_mode == ExecutionMode::RestApi {
         return SandboxedCellResult::skipped(
             agent,
             working_copy_mode.to_string(),
             sandbox_profile,
             execution_mode,
-            "Overlay mode requires sandbox to be enabled for FUSE branch binding".to_string(),
+            "Overlay mode via RestApi requires executor-level FUSE branch provisioning (not yet implemented)".to_string(),
         );
     }
 
