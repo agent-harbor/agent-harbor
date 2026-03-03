@@ -165,6 +165,13 @@ test-group = 'command-trace-e2e-serial'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The acp_round_trip_recording test uses a 60s internal watchdog
+# (AH_ACP_CLIENT_TEST_WATCHDOG_MS=60000) plus process startup overhead,
+# exceeding the default 60s nextest timeout under workspace-wide contention.
+filter = 'package(ah-cli) & test(acp_round_trip_recording)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Nested Cargo invocations can block on shared workspace locks during the full
 # workspace run; serialize and extend timeout to avoid false negatives.
 filter = '''
