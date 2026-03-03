@@ -13,7 +13,8 @@ use crate::theme::Theme;
 use crate::view::TuiDependencies;
 use crate::view_model::autocomplete::AutocompleteDependencies;
 use crate::view_model::session_viewer_model::{
-    GutterConfig, GutterPosition, SessionViewerMsg, switch_to_dashboard_window_sync,
+    GutterConfig, GutterPosition, SessionViewerMsg, SessionViewerViewModel,
+    switch_to_dashboard_window_sync,
 };
 use crate::view_model::task_execution::AgentActivityRow;
 use crate::viewer::{
@@ -54,6 +55,41 @@ use tokio::{
 };
 use tracing::error;
 use tracing::{debug, info, trace, warn};
+
+/// The ratatui Terminal type used by both the session viewer and the overlay.
+type RatatuiTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>;
+
+/// A bundled viewer state: view model, config, and ratatui terminal.
+///
+/// Used by both the regular session viewer (`viewer_setup`) and the headless overlay
+/// (`overlay_viewer`). The terminal is wrapped in `ManuallyDrop` to prevent ratatui's
+/// `Terminal::drop()` from running when stdout is closed (tmux pane killed), which would
+/// cause a panic via `eprintln!`.
+type ViewerBundle = (
+    SessionViewerViewModel,
+    ViewerConfig,
+    ManuallyDrop<RatatuiTerminal>,
+);
+
+/// Runtime mode for the recorder's rendering pipeline.
+///
+/// In `Headless` mode (default for `--headless`), PTY output is mirrored directly to stdout
+/// via [`HeadlessPaneFilter`], providing a native terminal experience. The agent's TUI
+/// renders natively in the tmux pane — native scrollback, text selection, and mouse all work.
+///
+/// In `Overlay` mode, an alternate screen is entered and a ratatui-based
+/// [`SessionViewerViewModel`] renders the terminal content from the in-memory
+/// `TerminalState`. This provides frame scrollback, snapshot navigation, and search — all
+/// features that the native view cannot offer.
+///
+/// Toggling is done with F2 (configurable via `--overlay-key`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordMode {
+    /// PTY output goes directly to stdout (filtered). Native experience.
+    Headless,
+    /// Alternate screen with ratatui session viewer overlay.
+    Overlay,
+}
 
 /// Position of the snapshot indicator gutter
 #[derive(clap::ValueEnum, Clone, Debug, Default)]
@@ -177,9 +213,19 @@ pub struct RecordArgs {
     #[arg(long)]
     pub rows: Option<u16>,
 
-    /// Disable live viewer (headless mode)
+    /// Disable live viewer (headless mode).
+    ///
+    /// In headless mode, the agent's native TUI renders directly in the tmux pane.
+    /// Press the overlay key (default: F2) to toggle a scrollback/search overlay.
     #[arg(long)]
     pub headless: bool,
+
+    /// Function key number (1-12) that toggles the overlay in headless mode.
+    ///
+    /// The overlay provides frame scrollback, snapshot navigation, and search
+    /// while headless mode provides native terminal rendering. Default: 2 (F2).
+    #[arg(long, default_value = "2", value_name = "N")]
+    pub overlay_key: u8,
 
     /// Position of the snapshot indicator gutter column
     #[arg(long, default_value = "left", value_enum)]
@@ -1270,11 +1316,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         )
     };
 
-    // Set up viewer if not in headless mode AND not in tmux.
-    // In tmux panes, skip the viewer (ratatui) entirely and mirror raw PTY output
-    // instead. This creates natural scrollback for terminal-level auto-scroll during
-    // drag-selection, while ratatui's frame-based rendering prevents scrollback.
-    let mut viewer_setup = if !args.headless && !in_tmux {
+    // Set up viewer if not in headless mode (including inside tmux panes).
+    // The session viewer provides mouse wheel scroll, keyboard scroll (PageUp/Down),
+    // frame scrollback for TUI agents, and text selection with clipboard copy.
+    // In tmux, users can still Shift+click to bypass application mouse tracking
+    // and access tmux features (standard terminal convention).
+    let mut viewer_setup = if !args.headless {
         info!("Setting up live viewer");
 
         // Create viewer configuration (viewer gets full terminal size)
@@ -1324,29 +1371,35 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
         Some((view_model, viewer_config, terminal))
     } else {
-        // In tmux mode (not headless), set up terminal without viewer.
-        // This enables input handling while keeping PTY mirroring for scrollback.
-        if in_tmux && !args.headless {
-            info!("Setting up terminal for tmux mode (no viewer)");
-            let mut config = TerminalConfig::minimal();
-            config.install_signal_handlers = false; // Already set up above
-            config.mouse_capture = false; // Let tmux handle mouse events
-            config.bracketed_paste = true; // Enable paste aggregation
-            config.alternate_screen = false; // Stay in primary screen for scrollback
-            terminal::setup_terminal(config)
-                .map_err(|e| anyhow::anyhow!("Failed to setup terminal for tmux mode: {}", e))?;
-        }
-        // Drop the receiver since we won't use it in headless/tmux mode
+        // Headless mode: no viewer, no terminal setup
         None
     };
 
-    // Set up input event handling (skip when headless to avoid TTY-dependent reads)
-    let mut input_rx = if args.headless {
-        debug!("Headless mode: skipping input event handling");
-        None
-    } else {
+    // Set up input event handling.
+    //
+    // In headless mode with overlay support, we still need the crossterm event reader
+    // thread to detect the overlay toggle key (F2). Raw mode is required for crossterm
+    // to receive key events. We enable it here and disable it when the recorder exits.
+    //
+    // When overlay is not active, all non-overlay-toggle keys are forwarded to the
+    // agent's PTY as raw bytes, preserving the native terminal experience.
+    let headless_with_overlay = args.headless;
+    let overlay_key_num = args.overlay_key;
+
+    // In headless+overlay mode, enable raw mode so crossterm can intercept F2.
+    // The terminal is NOT in alternate screen — the agent renders natively.
+    if headless_with_overlay {
+        // Enable raw mode for key interception. We do NOT enter alternate screen
+        // because the agent's TUI should render directly.
+        crossterm::terminal::enable_raw_mode().map_err(|e| {
+            anyhow::anyhow!("Failed to enable raw mode for headless overlay: {}", e)
+        })?;
+    }
+
+    let mut input_rx = {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-        // Event reader thread
+        // Event reader thread — always started (non-headless needs it for the viewer,
+        // headless needs it for overlay toggle detection).
         debug!("Setting up input event handling");
         thread::spawn(move || {
             loop {
@@ -1412,6 +1465,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // primary screen (preserving scrollback for dead-pane scroll).
     let mut headless_filter = HeadlessPaneFilter::new();
     let mut filtered_buf = Vec::with_capacity(4096);
+
+    // Overlay state for headless mode. When `record_mode` is `Overlay`, the session
+    // viewer renders in an alternate screen; when `Headless`, PTY passthrough resumes.
+    let mut record_mode = if headless_with_overlay {
+        RecordMode::Headless
+    } else {
+        // Non-headless mode: we always use the viewer_setup (full TUI). The RecordMode
+        // enum is not meaningful here — the viewer_setup drives rendering.
+        RecordMode::Headless // placeholder; viewer_setup.is_some() is the real indicator
+    };
+    // The overlay viewer + terminal are lazily created on first F2 press and torn down
+    // when the overlay is dismissed. This avoids creating ratatui state in the common
+    // headless-only path.
+    let mut overlay_viewer: Option<ViewerBundle> = None;
 
     // Render once up-front so the pane isn't blank while waiting for the first PTY event.
     if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
@@ -1606,12 +1673,30 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             Event::Mouse(mouse_event) => {
                                 match mouse_event.kind {
                                     MouseEventKind::Down(MouseButton::Left) => {
+                                        // Gutter click handling for snapshot navigation
                                         handle_mouse_click_for_view(
                                             view_model,
                                             viewer_config,
                                             mouse_event.column,
                                             mouse_event.row,
                                         );
+                                        // Start text selection
+                                        let _ = view_model.update(SessionViewerMsg::MouseDown {
+                                            column: mouse_event.column,
+                                            row: mouse_event.row,
+                                        });
+                                    }
+                                    MouseEventKind::Drag(MouseButton::Left) => {
+                                        let _ = view_model.update(SessionViewerMsg::MouseDrag {
+                                            column: mouse_event.column,
+                                            row: mouse_event.row,
+                                        });
+                                    }
+                                    MouseEventKind::Up(MouseButton::Left) => {
+                                        let _ = view_model.update(SessionViewerMsg::MouseUp {
+                                            column: mouse_event.column,
+                                            row: mouse_event.row,
+                                        });
                                     }
                                     MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft
                                     | MouseEventKind::ScrollDown | MouseEventKind::ScrollRight => {
@@ -1722,36 +1807,195 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                             _ => {}
                         }
-                    } else if in_tmux {
-                        // Tmux mode (no viewer): forward all input directly to PTY
+                    } else if headless_with_overlay {
+                        // Headless mode with overlay support.
+                        // F<N> toggles between headless passthrough and overlay view.
                         match event {
                             Event::Key(key) => {
-                                debug!(
-                                    key_code = ?key.code,
-                                    modifiers = ?key.modifiers,
-                                    "Tmux mode: forwarding key to PTY"
+                                let is_overlay_toggle = matches!(
+                                    key.code,
+                                    crossterm::event::KeyCode::F(n) if n == overlay_key_num
                                 );
 
-                                // Convert key event to bytes and forward to PTY
-                                let app_cursor_mode = session.term_features().app_cursor_1;
-                                if let Some(key_bytes) = terminal::key_event_to_bytes_with_features(
-                                    &key,
-                                    app_cursor_mode,
-                                ) {
-                                    let _ = session.write_input(&key_bytes);
+                                if is_overlay_toggle {
+                                    match record_mode {
+                                        RecordMode::Headless => {
+                                            // Enter overlay: switch to alternate screen, create
+                                            // ratatui terminal and session viewer.
+                                            info!("F{} pressed — entering overlay mode", overlay_key_num);
+                                            record_mode = RecordMode::Overlay;
+
+                                            // Enter alternate screen so the native view is preserved
+                                            // underneath and will be restored on overlay exit.
+                                            let _ = crossterm::execute!(
+                                                std::io::stdout(),
+                                                crossterm::terminal::EnterAlternateScreen,
+                                                crossterm::event::EnableMouseCapture
+                                            );
+
+                                            // Create the overlay viewer from the live TerminalState.
+                                            let viewer_config = ViewerConfig {
+                                                terminal_cols: outer_cols,
+                                                terminal_rows: outer_rows,
+                                                scrollback: 1_000_000,
+                                                gutter: gutter_config,
+                                                is_replay_mode: false,
+                                            };
+                                            let view_model = build_session_viewer_view_model(
+                                                recording_terminal_state.clone(),
+                                                &viewer_config,
+                                                Some(autocomplete_dependencies.clone()),
+                                                &theme,
+                                            );
+                                            let backend = ratatui::backend::CrosstermBackend::new(
+                                                std::io::stdout(),
+                                            );
+                                            match ratatui::Terminal::new(backend) {
+                                                Ok(terminal) => {
+                                                    overlay_viewer = Some((
+                                                        view_model,
+                                                        viewer_config,
+                                                        ManuallyDrop::new(terminal),
+                                                    ));
+                                                    needs_redraw = true;
+                                                }
+                                                Err(e) => {
+                                                    error!("Failed to create overlay terminal: {}", e);
+                                                    // Fall back to headless mode
+                                                    record_mode = RecordMode::Headless;
+                                                    let _ = crossterm::execute!(
+                                                        std::io::stdout(),
+                                                        crossterm::event::DisableMouseCapture,
+                                                        crossterm::terminal::LeaveAlternateScreen
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        RecordMode::Overlay => {
+                                            // Exit overlay: leave alternate screen, drop viewer,
+                                            // resume headless passthrough.
+                                            info!("F{} pressed — leaving overlay mode", overlay_key_num);
+                                            record_mode = RecordMode::Headless;
+
+                                            // Drop the overlay viewer before leaving alternate screen
+                                            // to avoid ratatui's Drop sending cursor commands into
+                                            // the alternate screen buffer.
+                                            overlay_viewer = None;
+
+                                            let _ = crossterm::execute!(
+                                                std::io::stdout(),
+                                                crossterm::event::DisableMouseCapture,
+                                                crossterm::terminal::LeaveAlternateScreen
+                                            );
+                                        }
+                                    }
+                                } else if record_mode == RecordMode::Overlay {
+                                    // Overlay is active — route keys to the session viewer.
+                                    if let Some((view_model, viewer_config, _terminal)) =
+                                        &mut overlay_viewer
+                                    {
+                                        needs_redraw = true;
+
+                                        // ESC in overlay mode exits the overlay (not the recorder)
+                                        if key.code == crossterm::event::KeyCode::Esc {
+                                            info!("ESC in overlay — leaving overlay mode");
+                                            record_mode = RecordMode::Headless;
+                                            overlay_viewer = None;
+                                            let _ = crossterm::execute!(
+                                                std::io::stdout(),
+                                                crossterm::event::DisableMouseCapture,
+                                                crossterm::terminal::LeaveAlternateScreen
+                                            );
+                                        } else {
+                                            // Let the session viewer handle scroll, search, etc.
+                                            let _ = view_model.update(SessionViewerMsg::Key(key));
+                                            update_row_metadata_with_autofollow(
+                                                view_model,
+                                                viewer_config,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    // Headless mode — forward the key to the agent's PTY.
+                                    let app_cursor_mode = session.term_features().app_cursor_1;
+                                    if let Some(key_bytes) =
+                                        terminal::key_event_to_bytes_with_features(
+                                            &key,
+                                            app_cursor_mode,
+                                        )
+                                    {
+                                        let _ = session.write_input(&key_bytes);
+                                    }
                                 }
+                            }
+                            Event::Mouse(mouse_event) => {
+                                if record_mode == RecordMode::Overlay {
+                                    if let Some((view_model, viewer_config, _)) = &mut overlay_viewer
+                                    {
+                                        needs_redraw = true;
+                                        match mouse_event.kind {
+                                            MouseEventKind::ScrollUp
+                                            | MouseEventKind::ScrollLeft => {
+                                                let _ = view_model
+                                                    .update(SessionViewerMsg::MouseScrollUp);
+                                                update_row_metadata_with_autofollow(
+                                                    view_model,
+                                                    viewer_config,
+                                                );
+                                            }
+                                            MouseEventKind::ScrollDown
+                                            | MouseEventKind::ScrollRight => {
+                                                let _ = view_model
+                                                    .update(SessionViewerMsg::MouseScrollDown);
+                                                update_row_metadata_with_autofollow(
+                                                    view_model,
+                                                    viewer_config,
+                                                );
+                                            }
+                                            MouseEventKind::Down(MouseButton::Left) => {
+                                                let _ =
+                                                    view_model.update(SessionViewerMsg::MouseDown {
+                                                        column: mouse_event.column,
+                                                        row: mouse_event.row,
+                                                    });
+                                            }
+                                            MouseEventKind::Drag(MouseButton::Left) => {
+                                                let _ =
+                                                    view_model.update(SessionViewerMsg::MouseDrag {
+                                                        column: mouse_event.column,
+                                                        row: mouse_event.row,
+                                                    });
+                                            }
+                                            MouseEventKind::Up(MouseButton::Left) => {
+                                                let _ =
+                                                    view_model.update(SessionViewerMsg::MouseUp {
+                                                        column: mouse_event.column,
+                                                        row: mouse_event.row,
+                                                    });
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                // In headless mode, mouse events are handled by tmux natively
                             }
                             Event::Paste(text) => {
-                                debug!(len = text.len(), "Tmux mode: forwarding paste to PTY");
-                                let feats = session.term_features();
-                                let payload = build_paste_payload(&text, feats.bracketed_paste_2004);
-                                let _ = session.write_input(&payload);
-                            }
-                            Event::Resize(width, height) => {
-                                debug!(width, height, "Tmux mode: handling resize");
-                                if let Err(e) = pty_control.resize(width, height) {
-                                    warn!(error = %e, width, height, "Failed to resize PTY in tmux mode");
+                                if record_mode == RecordMode::Headless {
+                                    // Forward paste to agent PTY
+                                    let feats = session.term_features();
+                                    let payload =
+                                        build_paste_payload(&text, feats.bracketed_paste_2004);
+                                    let _ = session.write_input(&payload);
                                 }
+                                // In overlay mode, paste is ignored (read-only view)
+                            }
+                            Event::Resize(_width, _height) => {
+                                if record_mode == RecordMode::Overlay {
+                                    if let Some((_, _, terminal)) = &mut overlay_viewer {
+                                        let _ = terminal.autoresize();
+                                    }
+                                }
+                                // In headless mode, tmux handles resize natively
                             }
                             _ => {}
                         }
@@ -1901,12 +2145,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
-                        // Mirror PTY output to stdout in headless mode OR tmux mode so the
-                        // agent's output renders directly in the pane. Mouse tracking and
-                        // alternate screen sequences are stripped so tmux's key-table bindings
-                        // (drag-to-select, wheel scroll) work and the pane stays in primary
-                        // screen (preserving scrollback for dead-pane scroll and auto-scroll).
-                        if args.headless || in_tmux {
+                        // Mirror PTY output to stdout only in headless mode when the overlay
+                        // is NOT active. When the session viewer or overlay is rendering via
+                        // ratatui, mirroring would cause double rendering. When the overlay
+                        // is active, PTY output still feeds TerminalState (above) but is not
+                        // written to stdout — the overlay will show it on next redraw.
+                        if viewer_setup.is_none() && record_mode == RecordMode::Headless {
                             if let PtyEvent::Data(data) = &pty_event {
                                 filtered_buf.clear();
                                 headless_filter.filter_chunk(data, &mut filtered_buf);
@@ -2036,6 +2280,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 }) {
                     error!("Failed to render viewer: {}", e);
                 }
+            } else if record_mode == RecordMode::Overlay {
+                // Render the overlay viewer (headless mode with overlay active).
+                if let Some((view_model, viewer_config, terminal)) = &mut overlay_viewer {
+                    update_row_metadata_with_autofollow(view_model, viewer_config);
+                    let recorded_dims = view_model.recording_dims();
+                    if let Err(e) = terminal.draw(|f| {
+                        render_view_frame(
+                            f,
+                            view_model,
+                            viewer_config,
+                            false, // exit_confirmation_armed is for the non-headless path
+                            recorded_dims,
+                            &theme,
+                        );
+                    }) {
+                        error!("Failed to render overlay viewer: {}", e);
+                    }
+                }
             }
         }
     }
@@ -2052,6 +2314,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // in ManuallyDrop so its Drop (which can panic when stdout is closed) never
     // runs. We rely on cleanup_terminal() for all terminal state restoration.
     drop(viewer_setup);
+
+    // Drop the overlay viewer (headless+overlay mode) before terminal cleanup.
+    // If overlay was active when recording ended, leave alternate screen first.
+    if record_mode == RecordMode::Overlay {
+        overlay_viewer = None;
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen
+        );
+    }
+    drop(overlay_viewer);
+
+    // Disable raw mode that was enabled for headless+overlay key interception.
+    if headless_with_overlay {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
 
     // Clean up IPC temp directory (only if it was created)
     drop(ipc_temp_dir);
