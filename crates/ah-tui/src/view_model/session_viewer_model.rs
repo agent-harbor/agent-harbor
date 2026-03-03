@@ -161,6 +161,12 @@ pub enum SessionViewerMsg {
     Key(KeyEvent),
     /// Mouse click events
     MouseClick { column: u16, row: u16 },
+    /// Mouse button pressed — starts text selection
+    MouseDown { column: u16, row: u16 },
+    /// Mouse dragged — extends text selection
+    MouseDrag { column: u16, row: u16 },
+    /// Mouse button released — finalizes selection, copies selected text to clipboard
+    MouseUp { column: u16, row: u16 },
     /// Mouse scroll up event
     MouseScrollUp,
     /// Mouse scroll down event
@@ -559,6 +565,18 @@ impl SessionViewerViewModel {
         match msg {
             SessionViewerMsg::Key(key_event) => self.handle_key_event(key_event),
             SessionViewerMsg::MouseClick { column, row } => self.handle_mouse_click(column, row),
+            SessionViewerMsg::MouseDown { .. } => {
+                // Text selection start — placeholder for future implementation.
+                vec![]
+            }
+            SessionViewerMsg::MouseDrag { .. } => {
+                // Text selection extend — placeholder for future implementation.
+                vec![]
+            }
+            SessionViewerMsg::MouseUp { .. } => {
+                // Text selection finalize — placeholder for future implementation.
+                vec![]
+            }
             SessionViewerMsg::MouseScrollUp => self.handle_mouse_scroll_up(),
             SessionViewerMsg::MouseScrollDown => self.handle_mouse_scroll_down(),
             SessionViewerMsg::Tick => self.handle_tick(),
