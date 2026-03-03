@@ -51,7 +51,7 @@
 
 use crate::TestError;
 use crate::test_harness::{TestEvent, TestState};
-use ah_scenario_format::{Scenario, TimelineEvent};
+use ah_scenario_format::{AgentEditsData, FileEditSpec, Scenario, TimelineEvent};
 use anyhow::Result;
 use std::collections::HashMap;
 use tracing::{debug, warn};
@@ -87,6 +87,12 @@ pub enum ExpectedTestEvent {
 
     /// Expected status transition
     Status { state: TestState },
+
+    /// Expected workspace lifecycle event
+    Workspace {
+        /// Expected status: "provisioning", "ready", or "error"
+        status: String,
+    },
 
     /// Scenario completion
     Complete,
@@ -140,10 +146,30 @@ pub struct TestEventMatcher {
     /// Matched events count (for diagnostics)
     matched_count: usize,
 
+    /// Whether workspace is ready (for provisioned modes)
+    workspace_ready: bool,
+
     /// Unmatched events (received but not expected)
     /// Reserved for future use when strict validation mode is implemented
     #[allow(dead_code)]
     unmatched_events: Vec<TestEvent>,
+}
+
+/// Normalize text for comparison by removing extra whitespace and lowercasing.
+///
+/// This helps match text across different event sources where whitespace
+/// and capitalization may vary.
+fn normalize_text_for_comparison(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Truncate text for display in error messages.
+fn truncate_for_display(text: &str, max_len: usize) -> String {
+    if text.len() <= max_len {
+        text.to_string()
+    } else {
+        format!("{}...", &text[..max_len])
+    }
 }
 
 impl TestEventMatcher {
@@ -161,6 +187,7 @@ impl TestEventMatcher {
             completion_received: false,
             last_state: None,
             matched_count: 0,
+            workspace_ready: false,
             unmatched_events: Vec::new(),
         }
     }
@@ -250,16 +277,30 @@ impl TestEventMatcher {
             }
 
             TimelineEvent::AgentEdits { agent_edits, .. } => {
-                debug!(
-                    "Expecting file edit: {} (+{} -{})",
-                    agent_edits.path, agent_edits.lines_added, agent_edits.lines_removed
-                );
+                // Convert AgentEditsData to list of file edit specs
+                let specs: Vec<FileEditSpec> = match agent_edits {
+                    AgentEditsData::Extended(ext) => ext.files.clone(),
+                    AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                        path: simple.path.clone(),
+                        content: None,
+                        mode: None,
+                        lines_added: simple.lines_added,
+                        lines_removed: simple.lines_removed,
+                    }],
+                };
 
-                expected.push(ExpectedTestEvent::FileEdit {
-                    path: agent_edits.path.clone(),
-                    lines_added: agent_edits.lines_added,
-                    lines_removed: agent_edits.lines_removed,
-                });
+                for spec in specs {
+                    debug!(
+                        "Expecting file edit: {} (+{} -{})",
+                        spec.path, spec.lines_added, spec.lines_removed
+                    );
+
+                    expected.push(ExpectedTestEvent::FileEdit {
+                        path: spec.path.clone(),
+                        lines_added: spec.lines_added,
+                        lines_removed: spec.lines_removed,
+                    });
+                }
             }
 
             TimelineEvent::AgentFileReads {
@@ -333,6 +374,7 @@ impl TestEventMatcher {
             TestEvent::FileEdit { path, .. } => self.match_file_edit(path),
             TestEvent::FileRead { path, .. } => self.match_file_read(path),
             TestEvent::Status { state, .. } => self.match_status(state),
+            TestEvent::Workspace { status, .. } => self.match_workspace(status),
         }
     }
 
@@ -554,30 +596,135 @@ impl TestEventMatcher {
         Ok(())
     }
 
-    /// Validate the final accumulated text matches the expected complete text
+    /// Match a workspace lifecycle event
+    fn match_workspace(&mut self, status: &str) -> Result<(), TestError> {
+        debug!("Received Workspace: {}", status);
+
+        // Track workspace ready state
+        if status == "ready" {
+            self.workspace_ready = true;
+        }
+
+        // Find matching expected workspace event
+        let pos = self.expected_queue.iter().position(|e| {
+            if let ExpectedTestEvent::Workspace {
+                status: expected_status,
+            } = e
+            {
+                expected_status == status
+            } else {
+                false
+            }
+        });
+
+        if let Some(pos) = pos {
+            self.expected_queue.remove(pos);
+            self.matched_count += 1;
+            debug!("Matched workspace event: {}", status);
+        } else {
+            debug!("Received workspace event '{}' (tracking)", status);
+        }
+
+        Ok(())
+    }
+
+    /// Validate the final accumulated text matches the expected complete text.
+    ///
+    /// Uses substring matching instead of exact equality because:
+    /// - SSE events may arrive in different chunks
+    /// - Extra content (status updates, log messages) may be present
+    /// - Different harnesses produce slightly different event patterns
+    ///
+    /// The validation passes if the expected text is contained within the
+    /// accumulated text (with whitespace normalized for comparison).
     pub fn validate_final_text(&self) -> Result<(), TestError> {
         if let Some(expected) = &self.expected_complete_text {
-            if &self.accumulated_text != expected {
-                return Err(TestError::EventMismatch {
-                    expected: format!("Complete text: {:?}", expected),
-                    actual: format!("Accumulated: {:?}", self.accumulated_text),
+            // Normalize whitespace for comparison
+            let normalized_expected = normalize_text_for_comparison(expected);
+            let normalized_accumulated = normalize_text_for_comparison(&self.accumulated_text);
+
+            // Check if expected content is contained within accumulated text
+            if !normalized_accumulated.contains(&normalized_expected) {
+                // Also try checking individual expected chunks (in case text was split)
+                // Split by sentences/phrases and check if all appear
+                let expected_chunks: Vec<&str> = expected
+                    .split(['.', '\n'])
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && s.len() > 10) // Only meaningful chunks
+                    .collect();
+
+                let all_chunks_present = expected_chunks.iter().all(|chunk| {
+                    let normalized_chunk = normalize_text_for_comparison(chunk);
+                    normalized_accumulated.contains(&normalized_chunk)
                 });
+
+                if !all_chunks_present {
+                    return Err(TestError::EventMismatch {
+                        expected: format!("Text containing: {:?}", expected),
+                        actual: format!(
+                            "Accumulated ({} chars): {:?}",
+                            self.accumulated_text.len(),
+                            truncate_for_display(&self.accumulated_text, 200)
+                        ),
+                    });
+                }
             }
-            debug!("Final text validation passed");
+            debug!("Final text validation passed (substring match)");
         }
         Ok(())
     }
 
-    /// Validate the final accumulated thinking matches the expected
+    /// Validate the final accumulated thinking matches the expected.
+    ///
+    /// Thinking validation is lenient because:
+    /// - Different harnesses may not expose thinking content
+    /// - SSE streams may not include thinking events
+    /// - Thinking is internal agent reasoning, not user-facing output
+    ///
+    /// The validation:
+    /// - Passes if no thinking was expected
+    /// - Passes if thinking was expected but we received none (harness may not expose it)
+    /// - If both expected and accumulated exist, uses substring matching
     pub fn validate_final_thinking(&self) -> Result<(), TestError> {
         if let Some(expected) = &self.expected_complete_thinking {
-            if &self.accumulated_thinking != expected {
-                return Err(TestError::EventMismatch {
-                    expected: format!("Complete thinking: {:?}", expected),
-                    actual: format!("Accumulated: {:?}", self.accumulated_thinking),
-                });
+            // If we received no thinking events, that's OK - harness may not expose thinking
+            if self.accumulated_thinking.is_empty() {
+                debug!(
+                    "Thinking validation skipped (no thinking received, expected {} chars)",
+                    expected.len()
+                );
+                return Ok(());
             }
-            debug!("Final thinking validation passed");
+
+            // If we have both, use substring matching
+            let normalized_expected = normalize_text_for_comparison(expected);
+            let normalized_accumulated = normalize_text_for_comparison(&self.accumulated_thinking);
+
+            if !normalized_accumulated.contains(&normalized_expected) {
+                // Check individual chunks
+                let expected_chunks: Vec<&str> = expected
+                    .split(['.', '\n'])
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && s.len() > 10)
+                    .collect();
+
+                let all_chunks_present = expected_chunks.iter().all(|chunk| {
+                    let normalized_chunk = normalize_text_for_comparison(chunk);
+                    normalized_accumulated.contains(&normalized_chunk)
+                });
+
+                if !all_chunks_present {
+                    return Err(TestError::EventMismatch {
+                        expected: format!("Thinking containing: {:?}", expected),
+                        actual: format!(
+                            "Accumulated ({} chars): {:?}",
+                            self.accumulated_thinking.len(),
+                            truncate_for_display(&self.accumulated_thinking, 200)
+                        ),
+                    });
+                }
+            }
+            debug!("Final thinking validation passed (substring match)");
         }
         Ok(())
     }

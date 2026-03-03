@@ -48,8 +48,52 @@ pub mod btrfs {
         cache_dir().join("btrfs_backing.img")
     }
 
+    /// Btrfs mount point path
+    pub fn mount_point() -> std::path::PathBuf {
+        cache_dir().join("btrfs_mount")
+    }
+
+    /// Test subvolume path
+    pub fn test_subvol() -> std::path::PathBuf {
+        mount_point().join("test_subvol")
+    }
+
     /// Btrfs loop device path
     pub const LOOP_DEVICE: &str = "/dev/loop99";
+}
+
+/// Get the mount point of the Btrfs test filesystem.
+///
+/// This function returns the mount point of the shared Btrfs test filesystem
+/// created by the test setup scripts (`just create-test-filesystems`).
+///
+/// # Returns
+/// The test subvolume path if Btrfs is mounted, otherwise an error.
+pub fn get_btrfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error> {
+    use std::process::Command;
+
+    let mount_point = btrfs::mount_point();
+    let test_subvol = btrfs::test_subvol();
+
+    // Check if the mount point is actually mounted
+    let output = Command::new("mountpoint").arg("-q").arg(&mount_point).status();
+
+    match output {
+        Ok(status) if status.success() => {
+            if test_subvol.exists() {
+                Ok(test_subvol)
+            } else {
+                Err(anyhow::anyhow!(
+                    "Btrfs test subvolume does not exist at {}. Run 'just create-test-filesystems'",
+                    test_subvol.display()
+                ))
+            }
+        }
+        _ => Err(anyhow::anyhow!(
+            "Btrfs filesystem not mounted at {}. Run 'just create-test-filesystems'",
+            mount_point.display()
+        )),
+    }
 }
 
 /// Get the mount point of the ZFS test filesystem.

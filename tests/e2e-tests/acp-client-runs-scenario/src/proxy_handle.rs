@@ -6,11 +6,19 @@
 //! This module provides `ProxyHandle` which manages the lifecycle of the LLM API Proxy
 //! process running in test-server mode. It includes health checking, cleanup, and
 //! automatic process termination when the handle is dropped.
+//!
+//! # Dynamic Port Allocation
+//!
+//! When spawning with port 0, the proxy will bind to an OS-assigned port and print
+//! the actual port to stdout. The `ProxyHandle` will scan stdout for this announcement
+//! and store the actual port. This eliminates race conditions when multiple tests
+//! run in parallel.
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
@@ -25,6 +33,13 @@ const HEALTH_CHECK_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 /// Maximum number of health check retries (10 attempts)
 const HEALTH_CHECK_MAX_RETRIES: usize = 10;
 
+/// Timeout for waiting for the port announcement when using dynamic port allocation
+const PORT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Prefix used by the proxy when announcing its listening port.
+/// The full line format is: `[llm-api-proxy] Server listening on port {PORT}`
+pub const PORT_ANNOUNCEMENT_PREFIX: &str = "[llm-api-proxy] Server listening on port ";
+
 /// Handle to a running LLM API Proxy test server process
 ///
 /// This handle manages the lifecycle of the proxy process, including health checks
@@ -37,7 +52,7 @@ pub struct ProxyHandle {
     /// Process ID (cached for logging, stored outside Mutex for LocalSet compatibility)
     pid: Option<u32>,
 
-    /// Port the proxy is listening on
+    /// Port the proxy is listening on (actual port after binding)
     port: u16,
 
     /// Path to the scenario file being used
@@ -53,15 +68,22 @@ struct ProxyHandleInner {
 }
 
 impl ProxyHandle {
-    /// Spawn the LLM API Proxy in test-server mode
+    /// Spawn the LLM API Proxy in test-server mode.
+    ///
+    /// # Dynamic Port Allocation
+    ///
+    /// If `port` is 0, the proxy will bind to an OS-assigned port. This method
+    /// will read stdout to discover the actual port from the proxy's announcement
+    /// line (prefixed with [`PORT_ANNOUNCEMENT_PREFIX`]).
     ///
     /// # Arguments
     /// * `command` - The configured command to spawn
-    /// * `port` - Port the proxy will listen on
+    /// * `port` - Port the proxy should listen on (0 for dynamic allocation)
     /// * `scenario_file` - Path to the scenario file
     ///
     /// # Returns
-    /// A `ProxyHandle` that manages the process lifecycle
+    /// A `ProxyHandle` that manages the process lifecycle, with the actual port
+    /// (which may differ from the requested port if 0 was passed).
     pub async fn spawn(mut command: Command, port: u16, scenario_file: PathBuf) -> Result<Self> {
         debug!("Spawning proxy process: {:?}", command);
 
@@ -70,10 +92,33 @@ impl ProxyHandle {
         command.stderr(std::process::Stdio::piped());
 
         // Spawn the process
-        let child = command.spawn().context("Failed to spawn proxy process")?;
+        let mut child = command.spawn().context("Failed to spawn proxy process")?;
 
         let pid = child.id();
         debug!("Proxy process spawned with PID: {:?}", pid);
+
+        // Determine actual port - either from port announcement (if port=0) or use provided port
+        let actual_port = if port == 0 {
+            // Take stdout for reading the port announcement
+            let stdout = child
+                .stdout
+                .take()
+                .context("Failed to capture proxy stdout for port discovery")?;
+
+            // Discover port from stdout (with timeout)
+            let discovered_port = timeout(PORT_DISCOVERY_TIMEOUT, Self::discover_port(stdout))
+                .await
+                .context("Timeout waiting for proxy port announcement")?
+                .context("Failed to discover proxy port from stdout")?;
+
+            info!(
+                "Discovered proxy listening on dynamically assigned port {}",
+                discovered_port
+            );
+            discovered_port
+        } else {
+            port
+        };
 
         let inner = Arc::new(Mutex::new(ProxyHandleInner {
             child: Some(child),
@@ -83,9 +128,34 @@ impl ProxyHandle {
         Ok(Self {
             inner,
             pid,
-            port,
+            port: actual_port,
             scenario_file,
         })
+    }
+
+    /// Read stdout lines looking for the port announcement.
+    ///
+    /// Scans each line for [`PORT_ANNOUNCEMENT_PREFIX`] and parses the port number.
+    /// This is robust against other log lines appearing before the announcement.
+    async fn discover_port(stdout: tokio::process::ChildStdout) -> Result<u16> {
+        let mut reader = BufReader::new(stdout).lines();
+
+        while let Some(line) = reader.next_line().await? {
+            debug!("Proxy stdout: {}", line);
+
+            if let Some(port_str) = line.strip_prefix(PORT_ANNOUNCEMENT_PREFIX) {
+                let port: u16 = port_str
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("Failed to parse port from: {}", line))?;
+                return Ok(port);
+            }
+        }
+
+        anyhow::bail!(
+            "Proxy process ended without printing port announcement (expected line starting with '{}')",
+            PORT_ANNOUNCEMENT_PREFIX
+        )
     }
 
     /// Get the process ID of the proxy
@@ -253,6 +323,8 @@ impl Drop for ProxyHandleInner {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// Verifies URL format types compile correctly for proxy handle.
     #[test]
     fn test_proxy_handle_construction() {
@@ -275,5 +347,17 @@ mod tests {
 
         assert_eq!(base_url, "http://localhost:18081");
         assert_eq!(health_url, "http://localhost:18081/health");
+    }
+
+    /// Tests that port announcement prefix is correctly formatted.
+    #[test]
+    fn test_port_announcement_prefix() {
+        let line = format!("{}12345", PORT_ANNOUNCEMENT_PREFIX);
+        assert_eq!(line, "[llm-api-proxy] Server listening on port 12345");
+
+        // Verify we can parse it back
+        let port_str = line.strip_prefix(PORT_ANNOUNCEMENT_PREFIX).unwrap();
+        let port: u16 = port_str.parse().unwrap();
+        assert_eq!(port, 12345);
     }
 }

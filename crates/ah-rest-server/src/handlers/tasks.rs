@@ -1,28 +1,38 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Task management REST API endpoints (STUB)
+//! Task management REST API endpoints
 //!
-//! NOTE: Loop-specific task management has been removed from the database layer.
-//! The loop driver now manages its own state in files rather than the database.
+//! A **Task** is the user's unit of work - what the user wants to achieve.
+//! Tasks may spawn one or more **Sessions** (individual agent runs).
 //!
-//! These endpoints are stubs that return NotImplemented until they are redesigned
-//! to work with the new architecture where the database only tracks sessions.
+//! The POST /api/v1/tasks endpoint creates a task and immediately spawns
+//! session(s) based on the task executor configuration:
 //!
-//! See: User feedback on layer separation in Long-Horizon Loop Driver spec
+//! - **Native executor** (default): Creates sessions directly with the designated agent(s).
+//!   Multiple sessions may be created if `agents` contains multiple entries or if
+//!   any entry has `count > 1`.
+//!
+//! - **Agent-harbor executor**: Creates a single session with the start-up agent,
+//!   which analyzes the task and selects the appropriate execution strategy.
+//!
+//! See: specs/Public/Long-Horizon-Task-Execution.md for the Task/Session model.
 
 use crate::config::ExecutionConfig;
 use crate::error::{ServerError, ServerResult};
-use crate::services::SessionService;
 use crate::state::AppState;
-use ah_rest_api_contract::validation::validate_create_task_request;
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_local_db::{
+    CreateTaskParams, TaskLaunchParamsRecord, TaskLaunchParamsStore, TaskStore, TenantContext,
+};
 use ah_rest_api_contract::{
     CreateLongHorizonTaskRequest, CreateLongHorizonTaskResponse, CreateTaskRequest,
     CreateTaskResponse, LongHorizonTaskListResponse, LongHorizonTaskResponse, PauseTaskRequest,
-    ResumeTaskRequest, TaskControlResponse, TaskFilterQuery, TaskSessionsResponse,
+    ResumeTaskRequest, SessionStatus, TaskControlResponse, TaskExecutorEngineConfig,
+    TaskFilterQuery, TaskLinks, TaskSessionsResponse,
 };
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
 };
 use std::path::Path as FilePath;
@@ -117,41 +127,221 @@ fn normalize_path_components(path: &FilePath) -> Result<PathBuf, String> {
 }
 
 // =============================================================================
-// Task Endpoints (STUBS - Loop-specific functionality removed)
+// Task Endpoints
 // =============================================================================
 
-/// Create a new task
+/// Create a new task and spawn session(s)
 ///
 /// POST /api/v1/tasks
 ///
-/// Compatibility endpoint that forwards task requests to session creation.
-/// This preserves `agents[].count` fanout semantics for clients and local tools
-/// while loop-driver specific task orchestration is still evolving.
+/// Creates a task (the user's unit of work) and immediately spawns session(s)
+/// based on the task executor configuration:
+///
+/// - **Native executor** (default): Creates sessions directly with the designated agent(s).
+/// - **Agent-harbor executor**: Creates a single session with the start-up agent.
+///
+/// # Response
+///
+/// Returns a `CreateTaskResponse` containing:
+/// - `session_ids`: Array of session IDs created for this task
+/// - `status`: The initial status (queued)
+/// - `links`: URLs to access the first session's events and logs
 #[utoipa::path(
     post,
     path = "/api/v1/tasks",
     request_body = CreateTaskRequest,
     responses(
-        (status = 200, description = "Task accepted and session(s) created", body = CreateTaskResponse),
+        (status = 201, description = "Task created successfully", body = CreateTaskResponse),
         (status = 400, description = "Invalid request"),
         (status = 500, description = "Internal server error")
     )
 )]
 pub async fn create_task(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Json(request): Json<CreateTaskRequest>,
 ) -> ServerResult<Json<CreateTaskResponse>> {
-    validate_create_task_request(&request)
-        .map_err(|err| ServerError::BadRequest(format!("invalid create_task request: {err}")))?;
-
-    if let Some(ws_path) = request.workspace_path.as_deref() {
-        validate_workspace_path(ws_path, &state.config.execution)
-            .map_err(ServerError::BadRequest)?;
+    // Validate prompt is not empty
+    if request.prompt.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "Prompt cannot be empty".to_string(),
+        ));
     }
 
-    let service = SessionService::new(state.session_store.clone());
-    let response = service.create_session(&request).await?;
-    Ok(Json(response))
+    // Validate workspace path if provided
+    if let Some(ref ws_path) = request.workspace_path {
+        validate_workspace_path(ws_path, &state.config.execution).map_err(|e| {
+            tracing::warn!(
+                workspace_path = %ws_path,
+                error = %e,
+                "Workspace path validation failed - rejecting task creation"
+            );
+            ServerError::BadRequest(e)
+        })?;
+    }
+
+    // Determine the execution mode
+    let executor_engine = request
+        .task_executor
+        .as_ref()
+        .map(|te| te.engine)
+        .unwrap_or(TaskExecutorEngineConfig::Native);
+
+    // Generate a unique task ID (used as a logical grouping for sessions)
+    let task_id = uuid::Uuid::new_v4().to_string();
+
+    // Create the task record in the database first (required due to foreign key constraint
+    // on sessions.task_id -> tasks.id)
+    let task_store_db = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let workspace_path = request
+        .workspace_path
+        .clone()
+        .or_else(|| request.repo.url.as_ref().map(|u| u.to_string()));
+
+    let task_params = CreateTaskParams {
+        id: Some(ah_local_db::TaskId(task_id.clone())),
+        prompt: request.prompt.clone(),
+        workspace_path,
+    };
+    task_store_db.create(&task_params).await.map_err(|e| {
+        tracing::error!(error = %e, task_id = %task_id, "Failed to create task record");
+        ServerError::Internal(format!("Failed to create task: {}", e))
+    })?;
+
+    let db_session_store = ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx);
+    let task_launch_params_store = TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
+
+    // Use the polymorphic SessionStore from state for session creation.
+    // This enables agent spawning when using AcpBridgeSessionStore (in E2E tests),
+    // while still supporting other session store implementations.
+    let session_ids: Vec<String> = match executor_engine {
+        TaskExecutorEngineConfig::Native => {
+            // Native executor: Create sessions directly with the designated agent(s).
+            // The SessionStore::create_session handles the per-agent iteration internally.
+            state.session_store.create_session(&request).await.map_err(|e| {
+                tracing::error!(error = %e, task_id = %task_id, "Failed to create sessions");
+                ServerError::Internal(format!("Failed to create sessions: {}", e))
+            })?
+        }
+        TaskExecutorEngineConfig::AgentHarbor => {
+            // Agent-harbor executor: Create a single session with the start-up agent.
+            // The start-up agent analyzes the task and selects the execution strategy.
+            // We use an ACP agent type as the startup agent is a TypeScript-based agent
+            // that communicates via ACP.
+            let startup_agent = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Acp,
+                    version: "latest".to_string(),
+                },
+                model: "startup-agent".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: Some("Startup Agent".to_string()),
+                acp_stdio_launch_command: None, // Loop driver will configure this
+            };
+
+            // Create a modified request with the startup agent
+            let startup_request = CreateTaskRequest {
+                agents: vec![startup_agent],
+                ..request.clone()
+            };
+
+            state.session_store.create_session(&startup_request).await.map_err(|e| {
+                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
+                ServerError::Internal(format!("Failed to create startup session: {}", e))
+            })?
+        }
+    };
+
+    // Create database records for each session:
+    // - SessionRecord: Needed for FK constraint on TaskLaunchParamsRecord
+    // - TaskLaunchParamsRecord: Stores the prompt and config for the executor
+    //
+    // Note: The polymorphic SessionStore may also create its own session records
+    // (e.g., AcpBridgeSessionStore uses MockControlSessionStore for in-memory state
+    // and agent spawning). The database records are needed for the loop driver.
+    for (idx, session_id) in session_ids.iter().enumerate() {
+        let agent = request.agents.get(idx).or(request.agents.first());
+
+        // Create minimal session record in the database (satisfies FK constraint)
+        let session_record = ah_local_db::SessionRecord {
+            id: session_id.clone(),
+            task_id: Some(task_id.clone()),
+            repo_id: None,
+            workspace_id: None,
+            agent_id: None,
+            runtime_id: None,
+            multiplexer_kind: None,
+            mux_session: None,
+            mux_window: None,
+            pane_left: None,
+            pane_right: None,
+            pid_agent: None,
+            status: "queued".to_string(),
+            log_path: None,
+            workspace_path: request.workspace_path.clone(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            ended_at: None,
+            agent_config: agent.map(|a| serde_json::to_string(a).unwrap_or_default()),
+            runtime_config: None,
+        };
+
+        db_session_store.insert(&session_record).await.map_err(|e| {
+            tracing::error!(error = %e, session_id = %session_id, "Failed to create session record");
+            ServerError::Internal(format!("Failed to create session record: {}", e))
+        })?;
+
+        // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
+        let task_launch_params = TaskLaunchParamsRecord {
+            id: 0, // Will be set by database
+            session_id: session_id.clone(),
+            prompt: request.prompt.clone(),
+            repo_url: request.repo.url.as_ref().map(|u| u.to_string()),
+            branch: request.repo.branch.clone(),
+            commit: request.repo.commit.clone(),
+            delivery: request
+                .delivery
+                .as_ref()
+                .map(|d| serde_json::to_string(d).unwrap_or_default()),
+            instances: agent.map(|a| a.count as i64),
+            labels: if request.labels.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&request.labels).unwrap_or_default())
+            },
+            browser_automation: 1, // Default enabled
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+        };
+
+        task_launch_params_store
+            .insert(&task_launch_params)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, session_id = %session_id, "Failed to create task launch params");
+                ServerError::Internal(format!("Failed to create task launch params: {}", e))
+            })?;
+    }
+
+    let first_session_id = session_ids.first().cloned().unwrap_or_default();
+
+    tracing::info!(
+        task_id = %task_id,
+        session_count = session_ids.len(),
+        executor = ?executor_engine,
+        "Created task with sessions"
+    );
+
+    Ok(Json(CreateTaskResponse {
+        session_ids,
+        status: SessionStatus::Queued,
+        links: TaskLinks {
+            self_link: format!("/api/v1/sessions/{}", first_session_id),
+            events: format!("/api/v1/sessions/{}/events", first_session_id),
+            logs: format!("/api/v1/sessions/{}/logs", first_session_id),
+        },
+    }))
 }
 
 /// Create a new long-horizon task - STUB

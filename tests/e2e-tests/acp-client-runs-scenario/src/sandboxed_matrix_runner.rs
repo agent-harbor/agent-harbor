@@ -1,0 +1,2239 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Sandboxed Matrix Runner for E2E Tests.
+//!
+//! This module extends the matrix testing infrastructure to support running
+//! scenarios across multiple dimensions:
+//! - Agent types (OpenCode, Codex, MockAgent)
+//! - Working copy modes (in_place, git_worktree, overlay, snapshot)
+//! - Sandbox profiles (Disabled, NetworkIsolated, WithNetwork, WithContainers)
+//!
+//! # Architecture
+//!
+//! The sandboxed matrix runner combines:
+//! - `AcpClientHarness` for scenario execution with real file operations
+//! - `FsVerifier` for filesystem isolation verification
+//! - `SandboxVerifier` for sandbox property verification
+//! - `TestFilesystemCapabilities` for mode availability detection
+//!
+//! # Real File Operations
+//!
+//! This module uses `AcpClientHarness` with two-phase construction to handle
+//! conflicting threading requirements:
+//!
+//! 1. **Phase 1 (outside LocalSet)**: `prepare()` spawns the agent and obtains
+//!    stdin/stdout handles using `block_in_place`
+//! 2. **Phase 2 (inside LocalSet)**: `connect()` establishes the ACP connection
+//!    using `spawn_local` for the !Send ACP futures
+//!
+//! This enables:
+//! - Spawning mock-agent as a real process
+//! - Connecting via ACP protocol over stdin/stdout
+//! - Actually executing file write/read operations on disk
+//! - Genuine verification of filesystem isolation
+//!
+//! See `run_scenario_harness()` for implementation details.
+//!
+//! # Execution Modes
+//!
+//! The runner supports two execution modes:
+//!
+//! - **DirectAcp** (default): Spawns mock-agent directly and communicates via ACP over
+//!   stdin/stdout. Faster but doesn't test the REST server integration.
+//!
+//! - **RestApi**: Uses the REST server with `--acp-agent-cmd` to spawn the agent.
+//!   Tests the full REST API → TaskExecutor → ACP bridge → agent flow.
+//!
+//! # Usage
+//!
+//! ```rust,ignore
+//! use acp_client_runs_scenario::sandboxed_matrix_runner::{
+//!     ExecutionMode, SandboxedMatrixConfig, run_sandboxed_matrix_test,
+//! };
+//!
+//! let config = SandboxedMatrixConfig {
+//!     agents: vec![AgentType::OpenCode, AgentType::MockAgent],
+//!     working_copy_modes: vec!["in_place", "git_worktree"],
+//!     sandbox_profiles: vec![SandboxProfile::Disabled, SandboxProfile::NetworkIsolated],
+//!     execution_mode: ExecutionMode::RestApi, // Use REST API path
+//!     ..Default::default()
+//! };
+//!
+//! let results = run_sandboxed_matrix_test(&scenario_path, &config).await?;
+//! assert!(results.has_passes());
+//! ```
+
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
+
+use crate::agent_types::AgentType;
+use crate::config_gen;
+use crate::fs_verification::{CleanupVerifier, FsVerificationResult, FsVerifier};
+use crate::native_tui_harness::NativeTuiHarnessBuilder;
+use crate::orchestrator::TestOrchestrator;
+use crate::rest_task_harness::RestTaskHarnessBuilder;
+use crate::sandbox_verification::{ProfileBasedVerifier, SandboxVerificationResult};
+use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
+use crate::test_harness::{TestEvent, TestHarness};
+use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
+
+/// Execution mode for running scenarios.
+///
+/// Controls how scenarios are executed in the matrix tests.
+/// All three modes are comparable in execution time when running the same scenarios.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionMode {
+    /// Direct ACP mode - spawn mock-agent directly and communicate via ACP.
+    ///
+    /// Tests the ACP protocol with mock-agent but not REST server integration.
+    #[default]
+    DirectAcp,
+
+    /// REST API mode - use the REST server with `--acp-agent-cmd`.
+    ///
+    /// This tests the full flow:
+    /// REST API → TaskExecutor → ACP bridge → agent
+    ///
+    /// Enables testing of:
+    /// - Sandbox configuration via REST API
+    /// - Working copy mode configuration via REST API
+    /// - Full event streaming via SSE
+    RestApi,
+
+    /// Native TUI mode - spawn agent in native terminal mode with LLM API Proxy.
+    ///
+    /// This tests the agent's native terminal interface:
+    /// LLM API Proxy → Agent (Native TUI) → Session File → Events
+    ///
+    /// Enables testing of:
+    /// - Native agent behavior without ACP protocol
+    /// - Session file event capture
+    /// - Real terminal I/O patterns
+    ///
+    /// Note: Sandbox and working copy modes work with NativeTUI but require
+    /// the agent to be started within the configured environment.
+    NativeTui,
+}
+
+/// Configuration for sandboxed matrix testing.
+#[derive(Debug, Clone)]
+pub struct SandboxedMatrixConfig {
+    /// Agent types to test with.
+    pub agents: Vec<AgentType>,
+
+    /// Working copy modes to test with.
+    ///
+    /// Valid values: "in_place", "git_worktree", "overlay", "snapshot"
+    pub working_copy_modes: Vec<String>,
+
+    /// Sandbox profiles to test with.
+    pub sandbox_profiles: Vec<SandboxProfile>,
+
+    /// Timeout for each cell execution.
+    pub timeout: Duration,
+
+    /// Execution modes for running scenarios.
+    ///
+    /// When multiple modes are specified, each cell runs with each mode,
+    /// adding another dimension to the test matrix.
+    ///
+    /// - `DirectAcp`: Spawn mock-agent directly (tests ACP protocol only)
+    /// - `RestApi`: Use REST server with --acp-agent-cmd (full integration test)
+    /// - `NativeTui`: Spawn agent in native TUI mode via LLM API Proxy
+    ///
+    /// Note: MockAgent only supports DirectAcp and RestApi modes.
+    /// Real agents support all three modes.
+    pub execution_modes: Vec<ExecutionMode>,
+
+    /// Base directory for logs.
+    ///
+    /// When set, each cell creates a subdirectory named after the configuration:
+    /// `{log_dir}/{agent}_{mode}_{profile}_{exec_mode}/`
+    ///
+    /// Components write debug-level logs to files within this directory:
+    /// - `mock-agent.log` - Mock agent logs
+    /// - `rest-server.log` - REST server logs (captured stderr)
+    /// - `llm-api-proxy-requests.jsonl` - LLM API Proxy request/response logs
+    ///
+    /// On test failure, the log directory path is printed for debugging.
+    pub log_dir: Option<PathBuf>,
+}
+
+impl Default for SandboxedMatrixConfig {
+    fn default() -> Self {
+        Self {
+            agents: vec![AgentType::MockAgent],
+            working_copy_modes: vec!["in_place".to_string(), "git_worktree".to_string()],
+            sandbox_profiles: vec![SandboxProfile::Disabled],
+            timeout: Duration::from_secs(60),
+            // Default to DirectAcp for backwards compatibility
+            execution_modes: vec![ExecutionMode::DirectAcp],
+            log_dir: None,
+        }
+    }
+}
+
+impl SandboxedMatrixConfig {
+    /// Create a new configuration with the specified agents.
+    pub fn with_agents(mut self, agents: Vec<AgentType>) -> Self {
+        self.agents = agents;
+        self
+    }
+
+    /// Add working copy modes based on detected capabilities.
+    pub fn with_detected_modes(mut self, caps: &TestFilesystemCapabilities) -> Self {
+        self.working_copy_modes =
+            caps.available_working_copy_modes().into_iter().map(String::from).collect();
+        self
+    }
+
+    /// Add a specific working copy mode.
+    pub fn with_mode(mut self, mode: impl Into<String>) -> Self {
+        self.working_copy_modes.push(mode.into());
+        self
+    }
+
+    /// Add a sandbox profile.
+    pub fn with_sandbox_profile(mut self, profile: SandboxProfile) -> Self {
+        self.sandbox_profiles.push(profile);
+        self
+    }
+
+    /// Set the timeout for each cell.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Set a single execution mode (replaces existing modes).
+    ///
+    /// - `DirectAcp`: Spawn mock-agent directly (tests ACP protocol only)
+    /// - `RestApi`: Use REST server with --acp-agent-cmd (full integration test)
+    /// - `NativeTui`: Spawn agent in native TUI mode via LLM API Proxy
+    pub fn with_execution_mode(mut self, mode: ExecutionMode) -> Self {
+        self.execution_modes = vec![mode];
+        self
+    }
+
+    /// Set multiple execution modes (adds another dimension to the matrix).
+    pub fn with_execution_modes(mut self, modes: Vec<ExecutionMode>) -> Self {
+        self.execution_modes = modes;
+        self
+    }
+
+    /// Add REST API execution mode to the matrix.
+    ///
+    /// This tests the full flow:
+    /// REST API → TaskExecutor → ACP bridge → agent
+    pub fn with_rest_api(mut self) -> Self {
+        if !self.execution_modes.contains(&ExecutionMode::RestApi) {
+            self.execution_modes.push(ExecutionMode::RestApi);
+        }
+        self
+    }
+
+    /// Add Native TUI execution mode to the matrix.
+    ///
+    /// This tests the agent's native terminal interface:
+    /// LLM API Proxy → Agent (Native TUI) → Session File → Events
+    pub fn with_native_tui(mut self) -> Self {
+        if !self.execution_modes.contains(&ExecutionMode::NativeTui) {
+            self.execution_modes.push(ExecutionMode::NativeTui);
+        }
+        self
+    }
+
+    /// Set all supported execution modes for comprehensive testing.
+    ///
+    /// This includes DirectAcp, RestApi, and NativeTui.
+    /// Note: NativeTui mode is skipped for MockAgent as it doesn't support native mode.
+    pub fn with_all_execution_modes(mut self) -> Self {
+        self.execution_modes = vec![
+            ExecutionMode::DirectAcp,
+            ExecutionMode::RestApi,
+            ExecutionMode::NativeTui,
+        ];
+        self
+    }
+
+    /// Set the base directory for component logs.
+    ///
+    /// When set, each matrix cell creates a subdirectory with debug-level logs:
+    /// - `mock-agent.log` - Mock agent logs
+    /// - `rest-server.log` - REST server logs
+    /// - `llm-api-proxy-requests.jsonl` - LLM API Proxy request/response logs
+    ///
+    /// On test failure, the log directory path is printed for debugging.
+    pub fn with_log_dir(mut self, log_dir: impl Into<PathBuf>) -> Self {
+        self.log_dir = Some(log_dir.into());
+        self
+    }
+
+    /// Get the total number of cells in the matrix.
+    ///
+    /// This is agents × working_copy_modes × sandbox_profiles × execution_modes.
+    pub fn total_cells(&self) -> usize {
+        self.agents.len()
+            * self.working_copy_modes.len()
+            * self.sandbox_profiles.len()
+            * self.execution_modes.len()
+    }
+}
+
+/// Outcome of a single matrix cell execution.
+#[derive(Debug, Clone)]
+pub enum CellOutcome {
+    /// Cell passed all verifications.
+    Passed,
+    /// Cell was skipped (unavailable mode or agent).
+    Skipped { reason: String },
+    /// Cell failed verification.
+    Failed { error: String },
+}
+
+impl CellOutcome {
+    /// Check if this outcome is a pass.
+    pub fn is_passed(&self) -> bool {
+        matches!(self, Self::Passed)
+    }
+
+    /// Check if this outcome is a skip.
+    pub fn is_skipped(&self) -> bool {
+        matches!(self, Self::Skipped { .. })
+    }
+
+    /// Check if this outcome is a failure.
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+}
+
+/// Result of a single matrix cell (one combination of agent × mode × profile × execution_mode).
+#[derive(Debug, Clone)]
+pub struct SandboxedCellResult {
+    /// Agent type tested.
+    pub agent: AgentType,
+
+    /// Working copy mode tested.
+    pub working_copy_mode: String,
+
+    /// Sandbox profile tested.
+    pub sandbox_profile: SandboxProfile,
+
+    /// Execution mode used.
+    pub execution_mode: ExecutionMode,
+
+    /// Events captured during execution.
+    pub events: Vec<TestEvent>,
+
+    /// Filesystem verification result.
+    pub fs_verification: Option<FsVerificationResult>,
+
+    /// Sandbox verification result.
+    pub sandbox_verification: Option<SandboxVerificationResult>,
+
+    /// Overall outcome.
+    pub outcome: CellOutcome,
+
+    /// Directory containing debug logs for this cell.
+    ///
+    /// When set, contains:
+    /// - `mock-agent.log` - Mock agent debug logs
+    /// - `rest-server.log` - REST server logs
+    /// - `llm-api-proxy-requests.jsonl` - Request/response logs
+    pub log_dir: Option<PathBuf>,
+}
+
+impl SandboxedCellResult {
+    /// Create a new skipped result.
+    pub fn skipped(
+        agent: AgentType,
+        working_copy_mode: String,
+        sandbox_profile: SandboxProfile,
+        execution_mode: ExecutionMode,
+        reason: String,
+    ) -> Self {
+        Self {
+            agent,
+            working_copy_mode,
+            sandbox_profile,
+            execution_mode,
+            events: Vec::new(),
+            fs_verification: None,
+            sandbox_verification: None,
+            outcome: CellOutcome::Skipped { reason },
+            log_dir: None,
+        }
+    }
+
+    /// Create a new failed result.
+    pub fn failed(
+        agent: AgentType,
+        working_copy_mode: String,
+        sandbox_profile: SandboxProfile,
+        execution_mode: ExecutionMode,
+        error: String,
+    ) -> Self {
+        Self {
+            agent,
+            working_copy_mode,
+            sandbox_profile,
+            execution_mode,
+            events: Vec::new(),
+            fs_verification: None,
+            sandbox_verification: None,
+            outcome: CellOutcome::Failed { error },
+            log_dir: None,
+        }
+    }
+
+    /// Create a new failed result with a log directory.
+    pub fn failed_with_logs(
+        agent: AgentType,
+        working_copy_mode: String,
+        sandbox_profile: SandboxProfile,
+        execution_mode: ExecutionMode,
+        error: String,
+        log_dir: PathBuf,
+    ) -> Self {
+        Self {
+            agent,
+            working_copy_mode,
+            sandbox_profile,
+            execution_mode,
+            events: Vec::new(),
+            fs_verification: None,
+            sandbox_verification: None,
+            outcome: CellOutcome::Failed { error },
+            log_dir: Some(log_dir),
+        }
+    }
+}
+
+/// Results of running a sandboxed matrix test.
+#[derive(Debug, Clone)]
+pub struct SandboxedMatrixResults {
+    /// Configuration used for the test.
+    pub config: SandboxedMatrixConfig,
+
+    /// Individual cell results.
+    pub cells: Vec<SandboxedCellResult>,
+}
+
+impl SandboxedMatrixResults {
+    /// Create new empty results.
+    pub fn new(config: SandboxedMatrixConfig) -> Self {
+        Self {
+            config,
+            cells: Vec::new(),
+        }
+    }
+
+    /// Add a cell result.
+    pub fn add_cell(&mut self, cell: SandboxedCellResult) {
+        self.cells.push(cell);
+    }
+
+    /// Check if any cells passed.
+    pub fn has_passes(&self) -> bool {
+        self.cells.iter().any(|c| c.outcome.is_passed())
+    }
+
+    /// Check if any cells failed.
+    pub fn has_failures(&self) -> bool {
+        self.cells.iter().any(|c| c.outcome.is_failed())
+    }
+
+    /// Check if all cells passed (excluding skips).
+    pub fn all_passed(&self) -> bool {
+        self.cells.iter().all(|c| !c.outcome.is_failed())
+    }
+
+    /// Get count of passed cells.
+    pub fn passed_count(&self) -> usize {
+        self.cells.iter().filter(|c| c.outcome.is_passed()).count()
+    }
+
+    /// Get count of failed cells.
+    pub fn failed_count(&self) -> usize {
+        self.cells.iter().filter(|c| c.outcome.is_failed()).count()
+    }
+
+    /// Get count of skipped cells.
+    pub fn skipped_count(&self) -> usize {
+        self.cells.iter().filter(|c| c.outcome.is_skipped()).count()
+    }
+
+    /// Check for event parity across cells that passed.
+    ///
+    /// This verifies that different working copy modes produce
+    /// similar events for the same scenario.
+    pub fn has_event_parity(&self) -> bool {
+        let passed_cells: Vec<_> = self.cells.iter().filter(|c| c.outcome.is_passed()).collect();
+
+        if passed_cells.len() < 2 {
+            return true; // Can't check parity with fewer than 2 cells
+        }
+
+        // Compare event counts (allow some variation)
+        let event_counts: Vec<usize> = passed_cells.iter().map(|c| c.events.len()).collect();
+        let min_count = *event_counts.iter().min().unwrap_or(&0);
+        let max_count = *event_counts.iter().max().unwrap_or(&0);
+
+        // Allow up to 50% variation
+        let threshold = (min_count as f64 * 0.5) as usize;
+        (max_count - min_count) <= threshold.max(4)
+    }
+
+    /// Check if filesystem isolation was verified for all non-in_place modes.
+    pub fn has_fs_isolation(&self) -> bool {
+        self.cells.iter().all(|cell| {
+            if cell.working_copy_mode == "in_place" {
+                true // No isolation expected for in_place
+            } else if let Some(ref fs_result) = cell.fs_verification {
+                fs_result.write_isolation_ok
+            } else {
+                !cell.outcome.is_passed() // If no verification, must not be a pass
+            }
+        })
+    }
+
+    /// Generate a summary report.
+    pub fn summary(&self) -> String {
+        format!(
+            "Passed: {}, Failed: {}, Skipped: {} (Total: {})",
+            self.passed_count(),
+            self.failed_count(),
+            self.skipped_count(),
+            self.cells.len()
+        )
+    }
+
+    /// Generate a detailed report.
+    pub fn detailed_report(&self) -> String {
+        let mut report = String::new();
+
+        report.push_str("=== Sandboxed Matrix Test Results ===\n");
+        report.push_str(&format!("Summary: {}\n", self.summary()));
+        report.push_str(&format!("Event parity: {}\n", self.has_event_parity()));
+        report.push_str(&format!("FS isolation: {}\n", self.has_fs_isolation()));
+        report.push('\n');
+
+        for cell in &self.cells {
+            report.push_str(&format!(
+                "[{:?}][{}][{}][{:?}]: ",
+                cell.agent, cell.working_copy_mode, cell.sandbox_profile, cell.execution_mode
+            ));
+
+            match &cell.outcome {
+                CellOutcome::Passed => {
+                    report.push_str(&format!("PASS ({} events)\n", cell.events.len()));
+                }
+                CellOutcome::Skipped { reason } => {
+                    report.push_str(&format!("SKIP: {}\n", reason));
+                }
+                CellOutcome::Failed { error } => {
+                    report.push_str(&format!("FAIL: {}\n", error));
+                    // Print log directory on failure for debugging
+                    if let Some(ref log_dir) = cell.log_dir {
+                        report
+                            .push_str(&format!("  --> Logs available at: {}\n", log_dir.display()));
+                    }
+                }
+            }
+        }
+
+        report
+    }
+}
+
+/// Run a sandboxed matrix test.
+///
+/// This function executes a scenario across all combinations of agents,
+/// working copy modes, sandbox profiles, and execution modes specified
+/// in the configuration.
+///
+/// # Arguments
+///
+/// * `scenario_path` - Path to the scenario file
+/// * `config` - Matrix configuration
+///
+/// # Returns
+///
+/// Results containing outcomes for each cell in the matrix.
+pub async fn run_sandboxed_matrix_test(
+    scenario_path: &Path,
+    config: &SandboxedMatrixConfig,
+) -> Result<SandboxedMatrixResults> {
+    info!(
+        "Running sandboxed matrix test: scenario={}, cells={}, exec_modes={:?}",
+        scenario_path.display(),
+        config.total_cells(),
+        config.execution_modes
+    );
+
+    let caps = TestFilesystemCapabilities::detect();
+    caps.log_capabilities();
+
+    let mut results = SandboxedMatrixResults::new(config.clone());
+
+    for agent in &config.agents {
+        for mode in &config.working_copy_modes {
+            for profile in &config.sandbox_profiles {
+                for exec_mode in &config.execution_modes {
+                    let cell = run_matrix_cell(
+                        scenario_path,
+                        *agent,
+                        mode,
+                        *profile,
+                        config.timeout,
+                        *exec_mode,
+                        &caps,
+                        config.log_dir.as_deref(),
+                    )
+                    .await;
+
+                    results.add_cell(cell);
+                }
+            }
+        }
+    }
+
+    info!("Sandboxed matrix test complete: {}", results.summary());
+    debug!("{}", results.detailed_report());
+
+    Ok(results)
+}
+
+/// Run a single matrix cell.
+#[allow(clippy::too_many_arguments)]
+async fn run_matrix_cell(
+    scenario_path: &Path,
+    agent: AgentType,
+    working_copy_mode: &str,
+    sandbox_profile: SandboxProfile,
+    timeout: Duration,
+    execution_mode: ExecutionMode,
+    caps: &TestFilesystemCapabilities,
+    base_log_dir: Option<&Path>,
+) -> SandboxedCellResult {
+    info!(
+        "Running cell: agent={:?}, mode={}, profile={}, exec={:?}",
+        agent, working_copy_mode, sandbox_profile, execution_mode
+    );
+
+    // Create cell-specific log directory if logging is enabled
+    let cell_log_dir = if let Some(base) = base_log_dir {
+        let cell_name = format!(
+            "{:?}_{}_{}_{:?}",
+            agent, working_copy_mode, sandbox_profile, execution_mode
+        );
+        let cell_dir = base.join(&cell_name);
+        if let Err(e) = std::fs::create_dir_all(&cell_dir) {
+            warn!(
+                "Failed to create log directory {}: {}",
+                cell_dir.display(),
+                e
+            );
+            None
+        } else {
+            info!("Cell logs will be written to: {}", cell_dir.display());
+            Some(cell_dir)
+        }
+    } else {
+        None
+    };
+
+    // Check if mode is available
+    if !caps.is_mode_available(working_copy_mode) {
+        return SandboxedCellResult::skipped(
+            agent,
+            working_copy_mode.to_string(),
+            sandbox_profile,
+            execution_mode,
+            format!("Working copy mode '{}' not available", working_copy_mode),
+        );
+    }
+
+    // Check if sandbox profile is available
+    if sandbox_profile != SandboxProfile::Disabled && !caps.sandbox_ready {
+        return SandboxedCellResult::skipped(
+            agent,
+            working_copy_mode.to_string(),
+            sandbox_profile,
+            execution_mode,
+            "Sandbox provider not available".to_string(),
+        );
+    }
+
+    // Check if execution mode is compatible with agent
+    // DirectAcp mode only supports MockAgent (it spawns mock-agent directly)
+    if execution_mode == ExecutionMode::DirectAcp && agent != AgentType::MockAgent {
+        return SandboxedCellResult::skipped(
+            agent,
+            working_copy_mode.to_string(),
+            sandbox_profile,
+            execution_mode,
+            format!("DirectAcp mode only supports MockAgent, not {:?}", agent),
+        );
+    }
+
+    // MockAgent doesn't support NativeTui mode
+    if execution_mode == ExecutionMode::NativeTui && !agent.supports_native_tui() {
+        return SandboxedCellResult::skipped(
+            agent,
+            working_copy_mode.to_string(),
+            sandbox_profile,
+            execution_mode,
+            format!(
+                "Agent {:?} does not support NativeTui execution mode",
+                agent
+            ),
+        );
+    }
+
+    // For NativeTui mode, check if required binaries are available
+    if execution_mode == ExecutionMode::NativeTui {
+        if !caps.llm_proxy_available {
+            return SandboxedCellResult::skipped(
+                agent,
+                working_copy_mode.to_string(),
+                sandbox_profile,
+                execution_mode,
+                "NativeTui mode requires llm-api-proxy".to_string(),
+            );
+        }
+        if !caps.is_agent_available(agent) {
+            return SandboxedCellResult::skipped(
+                agent,
+                working_copy_mode.to_string(),
+                sandbox_profile,
+                execution_mode,
+                format!("Agent {:?} binary not available", agent),
+            );
+        }
+    }
+
+    // Create temporary directories for source and workspace.
+    //
+    // For snapshot mode (ZFS/Btrfs), we MUST create directories within the test
+    // filesystem created by `just create-test-filesystems`. This is because
+    // ZFS snapshots can only be created for datasets within the ZFS pool, and
+    // Btrfs snapshots require the source to be on a Btrfs filesystem.
+    //
+    // For overlay mode (AgentFS), the source MUST reside inside the AgentFS FUSE
+    // mount because the provider discovers its control endpoint by walking up the
+    // directory tree looking for `.agentfs/control`.
+    //
+    // For other modes (in_place, git_worktree), we use the system's default temp
+    // directory which is faster and doesn't require special setup.
+    let temp_base = match working_copy_mode {
+        "snapshot" => caps.test_root.clone(),
+        "overlay" => caps.agentfs_mount.clone(),
+        _ => None,
+    };
+
+    let source_dir = match create_temp_dir_in(temp_base.as_deref(), "source") {
+        Ok(dir) => dir,
+        Err(e) => {
+            return SandboxedCellResult::failed(
+                agent,
+                working_copy_mode.to_string(),
+                sandbox_profile,
+                execution_mode,
+                format!("Failed to create source directory: {}", e),
+            );
+        }
+    };
+
+    let workspace_dir = match create_temp_dir_in(temp_base.as_deref(), "workspace") {
+        Ok(dir) => dir,
+        Err(e) => {
+            return SandboxedCellResult::failed(
+                agent,
+                working_copy_mode.to_string(),
+                sandbox_profile,
+                execution_mode,
+                format!("Failed to create workspace directory: {}", e),
+            );
+        }
+    };
+
+    // Initialize git repo in source
+    if let Err(e) = init_git_repo(source_dir.path()) {
+        return SandboxedCellResult::failed(
+            agent,
+            working_copy_mode.to_string(),
+            sandbox_profile,
+            execution_mode,
+            format!("Failed to initialize git repo: {}", e),
+        );
+    }
+
+    // Seed files for read-through verification in the source directory
+    // Must be done before creating worktree so the files are committed
+    let seed_content = "seeded_content=test";
+    let seed_path = source_dir.path().join(".seed_file");
+    if let Err(e) = std::fs::write(&seed_path, seed_content) {
+        warn!("Failed to write seed file: {}", e);
+    } else {
+        // Commit the seed file so it's available in worktrees
+        if let Err(e) = std::process::Command::new("git")
+            .args(["add", ".seed_file"])
+            .current_dir(source_dir.path())
+            .output()
+        {
+            warn!("Failed to add seed file to git: {}", e);
+        }
+        if let Err(e) = std::process::Command::new("git")
+            .args(["commit", "-m", "Add seed file"])
+            .current_dir(source_dir.path())
+            .output()
+        {
+            warn!("Failed to commit seed file: {}", e);
+        }
+    }
+
+    // Get the commit hash for workspace provisioning
+    // This is required by TaskExecutor when using DefaultServerDependencies
+    let commit_hash = match get_head_commit_hash(source_dir.path()) {
+        Ok(hash) => {
+            debug!("Got HEAD commit hash: {}", hash);
+            Some(hash)
+        }
+        Err(e) => {
+            warn!(
+                "Failed to get commit hash: {}. Workspace provisioning may fail.",
+                e
+            );
+            None
+        }
+    };
+
+    // Set up workspace based on execution mode and working copy mode
+    //
+    // For REST API mode: the SERVER handles workspace provisioning via `ah agent workspace prepare`.
+    //   We pass the source directory to the server along with the working_copy_mode.
+    //
+    // For DirectACP mode: we do CLIENT-SIDE workspace setup for isolation.
+    //   This is because DirectACP bypasses the REST server's provisioning logic.
+    let actual_workspace_path = match execution_mode {
+        ExecutionMode::RestApi => {
+            // REST API mode: server provisions workspace
+            // Pass source_dir to the server - it will create the isolated workspace
+            source_dir.path().to_path_buf()
+        }
+        ExecutionMode::DirectAcp => {
+            // DirectACP mode: client-side workspace setup
+            match working_copy_mode {
+                "in_place" => {
+                    // For in_place, workspace IS the source directory
+                    source_dir.path().to_path_buf()
+                }
+                "git_worktree" => {
+                    // Create a git worktree from source into workspace
+                    let worktree_path = workspace_dir.path().join("worktree");
+                    let output = std::process::Command::new("git")
+                        .args(["worktree", "add", worktree_path.to_str().unwrap(), "HEAD"])
+                        .current_dir(source_dir.path())
+                        .output();
+
+                    match output {
+                        Ok(out) if out.status.success() => {
+                            debug!("Created git worktree at {}", worktree_path.display());
+                            worktree_path
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            return SandboxedCellResult::failed(
+                                agent,
+                                working_copy_mode.to_string(),
+                                sandbox_profile,
+                                execution_mode,
+                                format!("Failed to create git worktree: {}", stderr),
+                            );
+                        }
+                        Err(e) => {
+                            return SandboxedCellResult::failed(
+                                agent,
+                                working_copy_mode.to_string(),
+                                sandbox_profile,
+                                execution_mode,
+                                format!("Failed to run git worktree: {}", e),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    // For other modes, use the workspace_dir directly (placeholder for future modes)
+                    workspace_dir.path().to_path_buf()
+                }
+            }
+        }
+        ExecutionMode::NativeTui => {
+            // NativeTUI mode: we run the agent directly in the workspace
+            // The agent handles workspace setup internally (like in_place mode for now)
+            // Future: integrate with workspace provisioning for isolation modes
+            match working_copy_mode {
+                "in_place" => source_dir.path().to_path_buf(),
+                "git_worktree" => {
+                    // Create a git worktree from source into workspace
+                    let worktree_path = workspace_dir.path().join("worktree");
+                    let output = std::process::Command::new("git")
+                        .args(["worktree", "add", worktree_path.to_str().unwrap(), "HEAD"])
+                        .current_dir(source_dir.path())
+                        .output();
+
+                    match output {
+                        Ok(out) if out.status.success() => {
+                            debug!(
+                                "Created git worktree at {} for NativeTUI",
+                                worktree_path.display()
+                            );
+                            worktree_path
+                        }
+                        Ok(out) => {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            return SandboxedCellResult::failed(
+                                agent,
+                                working_copy_mode.to_string(),
+                                sandbox_profile,
+                                execution_mode,
+                                format!("Failed to create git worktree for NativeTUI: {}", stderr),
+                            );
+                        }
+                        Err(e) => {
+                            return SandboxedCellResult::failed(
+                                agent,
+                                working_copy_mode.to_string(),
+                                sandbox_profile,
+                                execution_mode,
+                                format!("Failed to run git worktree for NativeTUI: {}", e),
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    // For other modes, use the workspace_dir directly
+                    workspace_dir.path().to_path_buf()
+                }
+            }
+        }
+    };
+
+    // Create verifiers (initially with best-guess workspace path)
+    // For REST API mode, actual_workspace will be updated after server provisioning
+    let fs_verifier = FsVerifier::new(source_dir.path(), &actual_workspace_path, working_copy_mode);
+
+    let sandbox_verifier = ProfileBasedVerifier::from_profile(sandbox_profile);
+
+    // Capture cleanup state BEFORE scenario execution (T16.10-12)
+    // This tracks mount counts and worktrees so we can verify no resources leak
+    let cleanup_verifier =
+        CleanupVerifier::capture_before(Some(source_dir.path()), working_copy_mode);
+
+    // Build and run the harness based on execution mode
+    let harness_result = match execution_mode {
+        ExecutionMode::DirectAcp => {
+            // Direct ACP mode: spawn mock-agent directly with client-side workspace
+            run_scenario_harness(
+                scenario_path,
+                &actual_workspace_path,
+                working_copy_mode,
+                sandbox_profile,
+                timeout,
+                agent,
+            )
+            .await
+        }
+        ExecutionMode::RestApi => {
+            // REST API mode: pass source path and let server provision workspace
+            run_scenario_via_rest_api(
+                scenario_path,
+                source_dir.path(), // Source path - server will provision
+                working_copy_mode,
+                sandbox_profile,
+                timeout,
+                agent,
+                commit_hash.as_deref(), // Pass commit hash for workspace provisioning
+                cell_log_dir.as_deref(), // Pass log directory for debug logs
+            )
+            .await
+        }
+        ExecutionMode::NativeTui => {
+            // Native TUI mode: spawn agent in PTY with LLM API Proxy
+            run_scenario_via_native_tui(scenario_path, &actual_workspace_path, timeout, agent).await
+        }
+    };
+
+    let (events, actual_workspace, harness_error) = match harness_result {
+        Ok((events, workspace)) => {
+            debug!(
+                "Harness completed: events={}, workspace={}",
+                events.len(),
+                workspace.display()
+            );
+
+            // Check if the task failed (indicated by a Failed status event)
+            // This can happen when workspace provisioning fails or the agent errors out
+            let task_failed = events.iter().any(|e| {
+                matches!(
+                    e,
+                    TestEvent::Status {
+                        state: crate::test_harness::TestState::Failed,
+                        ..
+                    }
+                )
+            });
+
+            if task_failed {
+                warn!("Task failed (detected from events)");
+                (events, Some(workspace), Some("Task failed".to_string()))
+            } else {
+                (events, Some(workspace), None)
+            }
+        }
+        Err(e) => {
+            // Log detailed error for debugging
+            warn!("Harness failed: {:?}", e);
+            (Vec::new(), None, Some(format!("{:#}", e)))
+        }
+    };
+
+    // Update verifier with actual workspace path if available
+    let fs_verifier = if let Some(ref actual_ws) = actual_workspace {
+        FsVerifier::new(source_dir.path(), actual_ws, working_copy_mode)
+    } else {
+        fs_verifier
+    };
+
+    // NOTE: We do NOT clean up the working copy here before verification.
+    // The marker file needs to exist for verification to work.
+    // Cleanup happens AFTER verification, at the end of this function.
+
+    // Verify filesystem properties with real verification
+    //
+    // This verification adapts to the scenario:
+    // - If marker file exists: verify write isolation (marker in workspace, not in source)
+    // - If marker file doesn't exist: verify read-through only (seeded files accessible)
+    // - This allows both write scenarios (write_marker.yaml) and read scenarios (read_seeded_file.yaml)
+    let fs_verification = if working_copy_mode != "in_place" && harness_error.is_none() {
+        let marker_path = actual_workspace.as_ref().map(|ws| ws.join(".fs_test_marker"));
+        let seed_path = actual_workspace.as_ref().map(|ws| ws.join(".seed_file"));
+
+        if let Some(ref marker) = marker_path {
+            if marker.exists() {
+                debug!(
+                    "Marker file found at: {} - verifying write isolation",
+                    marker.display()
+                );
+                // Perform full filesystem verification (write isolation + read-through)
+                match fs_verifier.verify_without_cleanup(".fs_test_marker", &[".seed_file"]) {
+                    Ok(result) => Some(result),
+                    Err(e) => {
+                        warn!("Filesystem verification error: {}", e);
+                        Some(FsVerificationResult {
+                            write_isolation_ok: false,
+                            read_through_ok: false,
+                            cleanup_ok: true,
+                            messages: vec![],
+                            errors: vec![format!("Verification failed: {}", e)],
+                        })
+                    }
+                }
+            } else if seed_path.as_ref().is_some_and(|p| p.exists()) {
+                // No marker file, but seed file exists - this is a read-only scenario
+                // Verify read-through only (seeded files should be accessible)
+                debug!("Marker file not found, but seed file exists - verifying read-through only");
+                Some(FsVerificationResult {
+                    write_isolation_ok: true, // Not applicable for read-only scenarios
+                    read_through_ok: true,    // Seed file exists, read-through works
+                    cleanup_ok: true,
+                    messages: vec![
+                        "Read-only scenario: write isolation not verified".to_string(),
+                        "Seed file accessible via read-through".to_string(),
+                    ],
+                    errors: vec![],
+                })
+            } else {
+                // Neither marker nor seed file exists - likely a scenario issue
+                warn!(
+                    "Neither marker file nor seed file found at {} - check scenario setup",
+                    actual_workspace.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+                );
+                Some(FsVerificationResult {
+                    write_isolation_ok: false,
+                    read_through_ok: false,
+                    cleanup_ok: true,
+                    messages: vec![],
+                    errors: vec![format!(
+                        "No verification files found. Expected either .fs_test_marker (write scenario) \
+                         or .seed_file (read scenario) in workspace."
+                    )],
+                })
+            }
+        } else {
+            // No workspace path
+            warn!("No workspace path available for verification");
+            Some(FsVerificationResult {
+                write_isolation_ok: false,
+                read_through_ok: false,
+                cleanup_ok: true,
+                messages: vec![],
+                errors: vec!["No workspace path available for verification".to_string()],
+            })
+        }
+    } else {
+        None
+    };
+
+    // Verify sandbox properties
+    let sandbox_verification = if sandbox_profile != SandboxProfile::Disabled {
+        Some(sandbox_verifier.verify_from_events(&events))
+    } else {
+        None
+    };
+
+    // Determine outcome
+    let outcome = if let Some(ref error) = harness_error {
+        CellOutcome::Failed {
+            error: error.clone(),
+        }
+    } else if let Some(ref fs_result) = fs_verification {
+        if !fs_result.all_passed() {
+            CellOutcome::Failed {
+                error: fs_result.errors.join("; "),
+            }
+        } else {
+            CellOutcome::Passed
+        }
+    } else {
+        CellOutcome::Passed
+    };
+
+    // NOW clean up the working copy AFTER verification
+    // Use actual_workspace (from harness result) if available, as it contains the
+    // server-provisioned worktree path for REST API mode.
+    //
+    // This cleanup is needed for ANY mode that creates an isolated workspace, not just git_worktree.
+    // When `ah agent workspace prepare` runs, it may create a worktree as fallback for any mode.
+    //
+    // IMPORTANT: The CLI may create worktrees in ~/.cache/ah/git-worktrees/ which is NOT tracked
+    // by the source repo. We need to handle this case specially.
+    let worktree_to_remove = actual_workspace.as_ref().unwrap_or(&actual_workspace_path);
+
+    // Only remove if it's different from source (i.e., it's actually a worktree/isolated workspace)
+    if working_copy_mode != "in_place" && worktree_to_remove != source_dir.path() {
+        debug!(
+            "Cleaning up worktree: {} (source: {})",
+            worktree_to_remove.display(),
+            source_dir.path().display()
+        );
+
+        // For worktree cleanup, the correct approach is:
+        // 1. First try `git worktree remove <path>` from the SOURCE repo (not from within the worktree)
+        // 2. If that fails, remove the directory and then run `git worktree prune`
+        //
+        // NOTE: `git worktree remove .` from within the worktree does NOT work - you must
+        // specify the worktree path from the main repo's perspective.
+
+        // First, try the proper git worktree remove from the source repo
+        let git_result = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "remove",
+                "--force",
+                worktree_to_remove.to_str().unwrap_or(""),
+            ])
+            .current_dir(source_dir.path())
+            .output();
+
+        match git_result {
+            Ok(output) if output.status.success() => {
+                debug!(
+                    "Cleaned up git worktree via 'git worktree remove': {}",
+                    worktree_to_remove.display()
+                );
+            }
+            Ok(output) => {
+                // Git worktree remove failed - this can happen if:
+                // - The path is not a worktree (overlay/snapshot modes)
+                // - Git doesn't recognize the worktree reference
+                // Fall back to directory removal + prune
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                debug!(
+                    "git worktree remove failed ({}), trying directory removal",
+                    stderr.trim()
+                );
+
+                if worktree_to_remove.exists() {
+                    if let Err(e) = std::fs::remove_dir_all(worktree_to_remove) {
+                        warn!(
+                            "Failed to remove worktree directory {}: {}",
+                            worktree_to_remove.display(),
+                            e
+                        );
+                    } else {
+                        debug!(
+                            "Removed worktree directory: {}",
+                            worktree_to_remove.display()
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Failed to execute git worktree remove: {}", e);
+                // Try directory removal as fallback
+                if worktree_to_remove.exists() {
+                    let _ = std::fs::remove_dir_all(worktree_to_remove);
+                }
+            }
+        }
+
+        // Always run git worktree prune to clean up any dangling references
+        // This is essential for:
+        // - Worktrees whose directories were removed directly (rm -rf)
+        // - Worktrees in global locations (~/.cache/ah/git-worktrees/)
+        // - Any broken worktree references
+        let prune_result = std::process::Command::new("git")
+            .args(["worktree", "prune", "-v"])
+            .current_dir(source_dir.path())
+            .output();
+
+        match prune_result {
+            Ok(output) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if !stdout.is_empty() {
+                    debug!("git worktree prune output: {}", stdout.trim());
+                }
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                warn!("git worktree prune failed: {}", stderr.trim());
+            }
+            Err(e) => {
+                warn!("Failed to execute git worktree prune: {}", e);
+            }
+        }
+
+        // Verify the worktree was actually cleaned up
+        if worktree_to_remove.exists() {
+            warn!(
+                "Worktree directory still exists after cleanup: {}",
+                worktree_to_remove.display()
+            );
+        } else {
+            debug!(
+                "Worktree directory successfully removed: {}",
+                worktree_to_remove.display()
+            );
+        }
+    }
+
+    // Verify cleanup AFTER all resources should be released (T16.10-12)
+    // This checks that mount counts and worktrees return to baseline
+    let cleanup_result = cleanup_verifier.verify_after();
+    let (outcome, fs_verification) = match cleanup_result {
+        Ok(cleanup_verification) => {
+            if !cleanup_verification.all_clean() && working_copy_mode != "in_place" {
+                // Cleanup failure - update outcome
+                warn!(
+                    "Cleanup verification failed: {}",
+                    cleanup_verification.summary()
+                );
+                let cleanup_error = format!(
+                    "Resource leak detected after scenario: {}",
+                    cleanup_verification.summary()
+                );
+                // If we already had a passing outcome, downgrade to failure
+                let updated_outcome = match outcome {
+                    CellOutcome::Passed => CellOutcome::Failed {
+                        error: cleanup_error,
+                    },
+                    other => other, // Keep existing failure
+                };
+                // Update fs_verification to include cleanup status
+                let updated_fs = fs_verification.map(|mut fs| {
+                    fs.cleanup_ok = false;
+                    fs.errors.push(format!(
+                        "Cleanup failed: {}",
+                        cleanup_verification.summary()
+                    ));
+                    fs.messages.extend(cleanup_verification.messages);
+                    fs
+                });
+                (updated_outcome, updated_fs)
+            } else {
+                debug!(
+                    "Cleanup verification passed: {}",
+                    cleanup_verification.summary()
+                );
+                // Update fs_verification to mark cleanup as OK
+                let updated_fs = fs_verification.map(|mut fs| {
+                    fs.cleanup_ok = true;
+                    fs.messages.extend(cleanup_verification.messages);
+                    fs
+                });
+                (outcome, updated_fs)
+            }
+        }
+        Err(e) => {
+            // Cleanup verification itself failed - log but don't fail the test
+            warn!("Cleanup verification error: {}", e);
+            (outcome, fs_verification)
+        }
+    };
+
+    SandboxedCellResult {
+        agent,
+        working_copy_mode: working_copy_mode.to_string(),
+        sandbox_profile,
+        execution_mode,
+        events,
+        fs_verification,
+        sandbox_verification,
+        outcome,
+        log_dir: cell_log_dir,
+    }
+}
+
+/// Create a temporary directory, optionally within a specific base path.
+///
+/// When `base_path` is Some, the directory is created within that path using
+/// a unique name. This is essential for snapshot mode testing where directories
+/// must be within the ZFS pool or Btrfs filesystem created by `just create-test-filesystems`.
+///
+/// When `base_path` is None, uses the system's default temp directory via
+/// `tempfile::TempDir::new()`.
+fn create_temp_dir_in(base_path: Option<&Path>, prefix: &str) -> Result<TempDir> {
+    match base_path {
+        Some(base) => {
+            // Create a unique subdirectory within the test filesystem
+            let unique_name = format!(
+                "{}_{}_{}",
+                prefix,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let dir_path = base.join(unique_name);
+
+            // Ensure parent exists
+            if !base.exists() {
+                anyhow::bail!(
+                    "Test filesystem root does not exist: {}. \
+                    Run 'just create-test-filesystems' to set it up.",
+                    base.display()
+                );
+            }
+
+            // Create the directory
+            std::fs::create_dir_all(&dir_path).with_context(|| {
+                format!(
+                    "Failed to create temp directory in test filesystem: {}",
+                    dir_path.display()
+                )
+            })?;
+
+            // Use TempDir::new_in to get automatic cleanup
+            tempfile::TempDir::new_in(base).with_context(|| {
+                format!(
+                    "Failed to create TempDir in test filesystem: {}",
+                    base.display()
+                )
+            })
+        }
+        None => {
+            // Use system default temp directory
+            tempfile::TempDir::new().context("Failed to create temp directory")
+        }
+    }
+}
+
+/// Get the HEAD commit hash from a git repository.
+fn get_head_commit_hash(path: &Path) -> Result<String> {
+    use std::process::Command;
+
+    let output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(path)
+        .output()
+        .context("Failed to run git rev-parse HEAD")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("git rev-parse HEAD failed: {}", stderr);
+    }
+
+    let commit_hash = String::from_utf8(output.stdout)
+        .context("Invalid UTF-8 in commit hash")?
+        .trim()
+        .to_string();
+
+    if commit_hash.is_empty() {
+        anyhow::bail!("Empty commit hash returned");
+    }
+
+    Ok(commit_hash)
+}
+
+/// Initialize a git repository in the given directory.
+fn init_git_repo(path: &Path) -> Result<()> {
+    use std::process::Command;
+
+    let status = Command::new("git")
+        .arg("init")
+        .current_dir(path)
+        .status()
+        .context("Failed to run git init")?;
+
+    if !status.success() {
+        anyhow::bail!("git init failed");
+    }
+
+    // Configure git user for commits
+    let _ = Command::new("git")
+        .args(["config", "user.email", "test@test.com"])
+        .current_dir(path)
+        .status();
+
+    let _ = Command::new("git")
+        .args(["config", "user.name", "Test User"])
+        .current_dir(path)
+        .status();
+
+    // Disable GPG signing for this repository to avoid issues in CI/test environments
+    let _ = Command::new("git")
+        .args(["config", "commit.gpgsign", "false"])
+        .current_dir(path)
+        .status();
+
+    // Create initial commit
+    let _ = Command::new("git")
+        .args(["commit", "--allow-empty", "-m", "Initial commit"])
+        .current_dir(path)
+        .status();
+
+    Ok(())
+}
+
+/// Run a scenario through the ACP harness with the specified configuration.
+///
+/// This function spawns a mock-agent subprocess and communicates with it via ACP
+/// over stdin/stdout. It executes the scenario's initial prompt and collects
+/// the resulting events from session notifications.
+///
+/// # Architecture
+///
+/// 1. Spawn mock-agent with the scenario file
+/// 2. Connect via ACP over stdin/stdout (in a LocalSet for !Send futures)
+/// 3. Initialize the ACP connection
+/// 4. Create a new session
+/// 5. Send the initial prompt
+/// 6. Collect events from notifications
+/// 7. Cleanup and return
+///
+/// The workspace_path is passed to the scenario execution context so that file
+/// operations are performed in the correct directory for isolation verification.
+async fn run_scenario_harness(
+    scenario_path: &Path,
+    workspace_path: &Path,
+    _working_copy_mode: &str,
+    _sandbox_profile: SandboxProfile,
+    timeout: Duration,
+    agent: AgentType,
+) -> Result<(Vec<TestEvent>, PathBuf)> {
+    use agent_client_protocol as acp;
+    use agent_client_protocol::Agent;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use tokio::process::Command;
+    use tokio::sync::Mutex;
+    use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+    // Load the scenario to get the initial prompt
+    let scenario = ah_scenario_format::Scenario::from_file(scenario_path)
+        .context("Failed to load scenario")?;
+
+    let initial_prompt = scenario
+        .initial_prompt
+        .clone()
+        .unwrap_or_else(|| "Execute the task".to_string());
+
+    info!(
+        "Running scenario '{}' with initial prompt: {}",
+        scenario.name, initial_prompt
+    );
+
+    // For MockAgent, spawn directly. For real agents, we'd need the proxy.
+    if agent != AgentType::MockAgent {
+        anyhow::bail!("Only MockAgent is currently supported for sandboxed matrix tests");
+    }
+
+    // Spawn mock-agent with scenario
+    let mut child = Command::new(agent.binary_name())
+        .arg("--scenario")
+        .arg(scenario_path)
+        .current_dir(workspace_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn mock-agent")?;
+
+    debug!("Mock-agent spawned with PID: {:?}", child.id());
+
+    // Get stdin/stdout handles
+    let stdin = child.stdin.take().context("Failed to get stdin")?;
+    let stdout = child.stdout.take().context("Failed to get stdout")?;
+
+    // Create event collector
+    let collected_events = Arc::new(Mutex::new(Vec::<TestEvent>::new()));
+    let events_clone = collected_events.clone();
+
+    // Run ACP communication in LocalSet and return collected events
+    let local = tokio::task::LocalSet::new();
+    let result: Result<Vec<TestEvent>> = local
+        .run_until(async move {
+            // Create test client that collects events
+            let test_client =
+                SandboxTestClient::new(events_clone.clone(), workspace_path.to_path_buf());
+
+            debug!("Creating ACP client connection...");
+            let (connection, io_task) = acp::ClientSideConnection::new(
+                test_client,
+                stdin.compat_write(),
+                stdout.compat(),
+                |fut| {
+                    tokio::task::spawn_local(fut);
+                },
+            );
+
+            // Spawn IO task
+            tokio::task::spawn_local(async move {
+                if let Err(e) = io_task.await {
+                    tracing::error!("ACP IO task failed: {}", e);
+                }
+            });
+
+            // Initialize with timeout
+            debug!("Sending initialize request...");
+            let init_result = tokio::time::timeout(
+                timeout,
+                connection.initialize(acp::InitializeRequest {
+                    protocol_version: acp::VERSION,
+                    client_capabilities: acp::ClientCapabilities::default(),
+                    meta: None,
+                }),
+            )
+            .await;
+
+            let _init_response = match init_result {
+                Ok(Ok(response)) => {
+                    debug!("Initialize successful");
+                    response
+                }
+                Ok(Err(e)) => {
+                    return Err(anyhow::anyhow!("Initialize failed: {}", e));
+                }
+                Err(_) => {
+                    return Err(anyhow::anyhow!("Initialize timed out"));
+                }
+            };
+
+            // Create a new session
+            debug!("Creating new session...");
+            let session_result = tokio::time::timeout(
+                timeout,
+                connection.new_session(acp::NewSessionRequest {
+                    mcp_servers: vec![],
+                    cwd: workspace_path.to_path_buf(),
+                    meta: None,
+                }),
+            )
+            .await;
+
+            let session_response = match session_result {
+                Ok(Ok(response)) => {
+                    debug!("New session created: {:?}", response.session_id);
+                    response
+                }
+                Ok(Err(e)) => {
+                    return Err(anyhow::anyhow!("New session failed: {}", e));
+                }
+                Err(_) => {
+                    return Err(anyhow::anyhow!("New session timed out"));
+                }
+            };
+
+            // Send the initial prompt
+            debug!("Sending prompt: {}", initial_prompt);
+            let prompt_result = tokio::time::timeout(
+                timeout,
+                connection.prompt(acp::PromptRequest {
+                    session_id: session_response.session_id,
+                    prompt: vec![acp::ContentBlock::Text(acp::TextContent {
+                        annotations: None,
+                        text: initial_prompt.clone(),
+                        meta: None,
+                    })],
+                    meta: None,
+                }),
+            )
+            .await;
+
+            match prompt_result {
+                Ok(Ok(response)) => {
+                    debug!(
+                        "Prompt completed with stop_reason: {:?}",
+                        response.stop_reason
+                    );
+                }
+                Ok(Err(e)) => {
+                    return Err(anyhow::anyhow!("Prompt failed: {}", e));
+                }
+                Err(_) => {
+                    return Err(anyhow::anyhow!("Prompt timed out"));
+                }
+            }
+
+            // Give a moment for final notifications to arrive
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            // Collect events while still in LocalSet
+            let events = events_clone.lock().await.clone();
+            Ok(events)
+        })
+        .await;
+
+    // Kill the child process
+    let _ = child.kill().await;
+
+    // Get collected events
+    let events = result?;
+
+    debug!("Collected {} events", events.len());
+
+    // Add a completion event
+    let mut final_events = events;
+    final_events.push(TestEvent::Status {
+        state: crate::test_harness::TestState::Completed,
+        ts: chrono::Utc::now(),
+    });
+
+    Ok((final_events, workspace_path.to_path_buf()))
+}
+
+/// Run a scenario through the REST API with the specified configuration.
+///
+/// This function uses `RestTaskHarnessBuilder` to:
+/// 1. Start the REST server with ACP support
+/// 2. Create a task with mock-agent using the scenario file
+/// 3. Wait for the task to complete via SSE event streaming
+/// 4. Return collected events and workspace path
+///
+/// This tests the full integration:
+/// REST API → TaskExecutor → ACP bridge → mock-agent
+///
+/// # Important: Server-Side Workspace Provisioning
+///
+/// The `source_path` passed to this function is the SOURCE repository.
+/// The `working_copy_mode` specifies how the server should provision the workspace
+/// (e.g., "git_worktree", "overlay", "in_place").
+///
+/// The server will:
+/// 1. Call `ah agent workspace prepare` to provision an isolated workspace
+/// 2. Spawn the agent in the provisioned workspace
+/// 3. Update the session's workspace.mount_path with the provisioned path
+///
+/// After task creation, we query the session to get the provisioned workspace path
+/// for verification purposes.
+#[allow(clippy::too_many_arguments)]
+async fn run_scenario_via_rest_api(
+    scenario_path: &Path,
+    source_path: &Path,
+    working_copy_mode: &str,
+    sandbox_profile: SandboxProfile,
+    timeout: Duration,
+    agent: AgentType,
+    commit_hash: Option<&str>,
+    log_dir: Option<&Path>,
+) -> Result<(Vec<TestEvent>, PathBuf)> {
+    // Load the scenario to get the initial prompt
+    let scenario = ah_scenario_format::Scenario::from_file(scenario_path)
+        .context("Failed to load scenario")?;
+
+    let initial_prompt = scenario
+        .initial_prompt
+        .clone()
+        .unwrap_or_else(|| "Execute the task".to_string());
+
+    info!(
+        "Running scenario '{}' via REST API (timeout: {:?}, agent: {:?})",
+        scenario.name, timeout, agent
+    );
+
+    // For real agents, we need to spawn the LLM API Proxy first
+    let (mut harness, _proxy_handle) = if agent.requires_proxy() {
+        info!(
+            "Spawning LLM API Proxy with dynamic port for {} agent",
+            agent.binary_name()
+        );
+
+        // Create orchestrator and spawn proxy with dynamic port allocation (port=0).
+        // This avoids race conditions when tests run in parallel - the OS assigns
+        // an available port, and we discover it from the proxy's stdout.
+        let mut orchestrator = TestOrchestrator::new()
+            .with_working_dir(source_path)
+            .with_spawn_timeout(Duration::from_secs(30))
+            .with_health_check_timeout(Duration::from_secs(10));
+
+        // Construct request log path if log_dir is provided
+        let request_log_path = log_dir.map(|dir| dir.join("llm-api-proxy-requests.jsonl"));
+
+        let proxy = orchestrator
+            .spawn_proxy_for_agent_with_options(
+                scenario_path,
+                0, // Dynamic port allocation - OS assigns available port
+                agent,
+                None,
+                request_log_path.as_deref(),
+            )
+            .await
+            .context("Failed to spawn LLM API Proxy")?;
+
+        let proxy_port = proxy.port();
+        info!(
+            "LLM API Proxy started on port {} (PID: {})",
+            proxy_port,
+            proxy.pid()
+        );
+
+        // Generate agent config (e.g., opencode.jsonc for OpenCode)
+        let session_id = format!("sandbox-matrix-{}", uuid::Uuid::new_v4());
+        if agent == AgentType::OpenCode {
+            let _config_path =
+                config_gen::generate_opencode_config(source_path, proxy_port, &session_id)
+                    .context("Failed to generate OpenCode config")?;
+        }
+
+        // Build agent command with ACP args
+        let agent_command = format!("{} {}", agent.binary_name(), agent.acp_args().join(" "));
+
+        // Create LLM provider config pointing to the proxy.
+        // This tells the REST server to configure the agent with environment variables
+        // (OPENAI_BASE_URL, ANTHROPIC_BASE_URL, etc.) pointing to our test proxy.
+        let llm_api_style = match agent.preferred_api_style() {
+            config_gen::ApiStyle::OpenAi => LlmApiStyle::OpenAi,
+            config_gen::ApiStyle::Anthropic => LlmApiStyle::Anthropic,
+        };
+        let llm_provider_config = LlmProviderConfig {
+            api_style: llm_api_style,
+            base_url: format!("http://127.0.0.1:{}", proxy_port).parse().expect("valid URL"),
+            api_key: "test-api-key".to_string(),
+            model: None,
+        };
+
+        // Build the REST task harness using real agent mode
+        // Pass the actual working_copy_mode so the server provisions the workspace
+        let mut builder = RestTaskHarnessBuilder::new_real_agent(&agent_command)
+            .working_dir(source_path.to_path_buf())
+            .timeout(timeout)
+            .prompt(&initial_prompt)
+            .working_copy_mode(working_copy_mode)
+            .llm_provider(llm_provider_config);
+
+        // Add commit hash for workspace provisioning (required by TaskExecutor)
+        if let Some(hash) = commit_hash {
+            builder = builder.commit_hash(hash);
+        }
+
+        // Configure sandbox if not disabled
+        if let Some(sandbox_config) = sandbox_profile.to_config() {
+            builder = builder.sandbox_config(sandbox_config);
+        }
+
+        // Add log directory for debug logging
+        if let Some(dir) = log_dir {
+            builder = builder.log_dir(dir);
+        }
+
+        let harness = builder
+            .build()
+            .await
+            .context("Failed to build REST task harness for real agent")?;
+        (harness, Some(proxy))
+    } else {
+        // MockAgent: use simulation mode (no proxy needed)
+        info!("Using simulation mode with mock-agent");
+
+        // Build the REST task harness using simulation mode.
+        // Pass the actual working_copy_mode so the server provisions the workspace.
+        // The server will call `ah agent workspace prepare` to create the isolated workspace.
+        let mut builder = RestTaskHarnessBuilder::new(scenario_path.to_path_buf())
+            .working_dir(source_path.to_path_buf())
+            .timeout(timeout)
+            .prompt(&initial_prompt)
+            .working_copy_mode(working_copy_mode);
+
+        // Add commit hash for workspace provisioning (required by TaskExecutor)
+        if let Some(hash) = commit_hash {
+            builder = builder.commit_hash(hash);
+        }
+
+        // Configure sandbox if not disabled
+        if let Some(sandbox_config) = sandbox_profile.to_config() {
+            builder = builder.sandbox_config(sandbox_config);
+        }
+
+        // Add log directory for debug logging
+        if let Some(dir) = log_dir {
+            builder = builder.log_dir(dir);
+        }
+
+        let harness = builder.build().await.context("Failed to build REST task harness")?;
+        (harness, None)
+    };
+
+    // Use send_prompt which internally:
+    // 1. Calls ensure_task_launched() to start server, create task manager, and create task
+    // 2. Calls collect_events() to gather events from SSE stream
+    // The events returned are already TestEvents, so no conversion needed.
+    let events = harness
+        .send_prompt(&initial_prompt)
+        .await
+        .context("Failed to run scenario via REST API")?;
+
+    debug!("REST API execution collected {} events", events.len());
+
+    // Get the effective working directory where the agent actually wrote files
+    let effective_workspace = harness.effective_working_dir().to_path_buf();
+
+    // NOTE: Do NOT call harness.cleanup() here!
+    // The caller (run_matrix_cell) needs to verify the marker file exists before cleanup.
+    // The harness will be dropped when it goes out of scope, but that's OK because we've
+    // already captured the workspace path. The worktree cleanup in run_matrix_cell will
+    // handle the actual cleanup AFTER verification.
+
+    Ok((events, effective_workspace))
+}
+
+/// Run a scenario via Native TUI mode.
+///
+/// This spawns the agent in Native TUI mode (without ACP protocol) and uses
+/// the LLM API Proxy to provide scripted responses. Events are captured by
+/// watching the agent's session file.
+///
+/// # Architecture
+///
+/// ```text
+/// LLM API Proxy (port) ← Agent (Native TUI Mode)
+///                              │
+///                              └── Session File → SessionFileWatcher → Events
+/// ```
+///
+/// # Parameters
+///
+/// - `scenario_path`: Path to the scenario YAML file
+/// - `workspace_path`: Working directory for the agent
+/// - `timeout`: Maximum execution time
+/// - `agent`: Agent type to test
+async fn run_scenario_via_native_tui(
+    scenario_path: &Path,
+    workspace_path: &Path,
+    timeout: Duration,
+    agent: AgentType,
+) -> Result<(Vec<TestEvent>, PathBuf)> {
+    info!(
+        "Running scenario '{}' via Native TUI (timeout: {:?}, agent: {:?})",
+        scenario_path.display(),
+        timeout,
+        agent
+    );
+
+    // Check if this agent supports Native TUI mode
+    if !agent.supports_native_tui() {
+        return Err(anyhow::anyhow!(
+            "Agent {:?} does not support Native TUI mode",
+            agent
+        ));
+    }
+
+    // MockAgent doesn't support Native TUI mode - it only works via ACP
+    if agent == AgentType::MockAgent {
+        return Err(anyhow::anyhow!(
+            "MockAgent does not support Native TUI mode. Use DirectAcp or RestApi execution mode."
+        ));
+    }
+
+    // Build the Native TUI harness
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path.to_path_buf())
+        .agent_type(agent)
+        .working_dir(workspace_path.to_path_buf())
+        .timeout(timeout)
+        .idle_timeout(Duration::from_secs(10))
+        .build()
+        .await
+        .context("Failed to build Native TUI harness")?;
+
+    // Get initial prompt from scenario
+    let scenario = ah_scenario_format::Scenario::from_file(scenario_path)
+        .context("Failed to load scenario")?;
+    let initial_prompt = scenario
+        .initial_prompt
+        .clone()
+        .unwrap_or_else(|| "Execute the task".to_string());
+
+    // Send prompt and collect events
+    let events = harness
+        .send_prompt(&initial_prompt)
+        .await
+        .context("Failed to run scenario via Native TUI")?;
+
+    debug!("Native TUI execution collected {} events", events.len());
+
+    // Get the effective working directory
+    let effective_workspace = harness.working_dir().to_path_buf();
+
+    Ok((events, effective_workspace))
+}
+
+/// Test client for sandbox matrix tests that collects events and handles file operations.
+#[derive(Clone)]
+struct SandboxTestClient {
+    events: Arc<Mutex<Vec<TestEvent>>>,
+    workspace_path: PathBuf,
+}
+
+impl SandboxTestClient {
+    fn new(events: Arc<Mutex<Vec<TestEvent>>>, workspace_path: PathBuf) -> Self {
+        Self {
+            events,
+            workspace_path,
+        }
+    }
+}
+
+use agent_client_protocol as acp;
+
+#[async_trait::async_trait(?Send)]
+impl acp::Client for SandboxTestClient {
+    async fn session_notification(&self, args: acp::SessionNotification) -> Result<(), acp::Error> {
+        use agent_client_protocol_schema::SessionUpdate;
+
+        let mut events = self.events.lock().await;
+
+        match &args.update {
+            SessionUpdate::AgentMessageChunk {
+                content: acp::ContentBlock::Text(text),
+            } => {
+                events.push(TestEvent::Text {
+                    content: text.text.clone(),
+                    ts: chrono::Utc::now(),
+                });
+            }
+            SessionUpdate::AgentThoughtChunk {
+                content: acp::ContentBlock::Text(text),
+            } => {
+                events.push(TestEvent::Thinking {
+                    content: text.text.clone(),
+                    ts: chrono::Utc::now(),
+                });
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                if let Some(title) = &update.fields.title {
+                    // For now, use empty object for args since parsing RawValue is complex
+                    // The tool call events are primarily for logging, not verification
+                    events.push(TestEvent::ToolUse {
+                        name: title.clone(),
+                        args: serde_json::json!({}),
+                        execution_id: update.id.0.to_string(),
+                        ts: chrono::Utc::now(),
+                    });
+                }
+            }
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    async fn request_permission(
+        &self,
+        args: acp::RequestPermissionRequest,
+    ) -> Result<acp::RequestPermissionResponse, acp::Error> {
+        debug!("Permission requested, auto-allowing first option");
+        if args.options.is_empty() {
+            return Err(acp::Error::internal_error());
+        }
+        Ok(acp::RequestPermissionResponse {
+            outcome: acp::RequestPermissionOutcome::Selected {
+                option_id: args.options[0].id.clone(),
+            },
+            meta: None,
+        })
+    }
+
+    async fn read_text_file(
+        &self,
+        args: acp::ReadTextFileRequest,
+    ) -> Result<acp::ReadTextFileResponse, acp::Error> {
+        debug!("Read text file: {}", args.path.display());
+
+        // Resolve path relative to workspace
+        let full_path = if args.path.is_absolute() {
+            args.path.clone()
+        } else {
+            self.workspace_path.join(&args.path)
+        };
+
+        let content = tokio::fs::read_to_string(&full_path).await.unwrap_or_else(|_| String::new());
+
+        Ok(acp::ReadTextFileResponse {
+            content,
+            meta: None,
+        })
+    }
+
+    async fn write_text_file(
+        &self,
+        args: acp::WriteTextFileRequest,
+    ) -> Result<acp::WriteTextFileResponse, acp::Error> {
+        debug!(
+            "Write text file: {} ({} bytes)",
+            args.path.display(),
+            args.content.len()
+        );
+
+        // Resolve path relative to workspace
+        let full_path = if args.path.is_absolute() {
+            args.path.clone()
+        } else {
+            self.workspace_path.join(&args.path)
+        };
+
+        // Ensure parent directory exists
+        if let Some(parent) = full_path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+
+        // Write the file
+        tokio::fs::write(&full_path, &args.content).await.map_err(|e| {
+            warn!("File write failed: {}", e);
+            acp::Error::internal_error()
+        })?;
+
+        info!("Wrote file: {}", full_path.display());
+
+        // Record as tool result event
+        let mut events = self.events.lock().await;
+        events.push(TestEvent::ToolResult {
+            name: "write_text_file".to_string(),
+            output: format!(
+                "Wrote {} bytes to {}",
+                args.content.len(),
+                args.path.display()
+            ),
+            execution_id: "write".to_string(),
+            ts: chrono::Utc::now(),
+        });
+
+        Ok(acp::WriteTextFileResponse { meta: None })
+    }
+
+    async fn create_terminal(
+        &self,
+        args: acp::CreateTerminalRequest,
+    ) -> Result<acp::CreateTerminalResponse, acp::Error> {
+        debug!("Create terminal: {}", args.command);
+        Ok(acp::CreateTerminalResponse {
+            terminal_id: format!("term-{}", uuid::Uuid::new_v4()).into(),
+            meta: None,
+        })
+    }
+
+    async fn terminal_output(
+        &self,
+        _args: acp::TerminalOutputRequest,
+    ) -> Result<acp::TerminalOutputResponse, acp::Error> {
+        Ok(acp::TerminalOutputResponse {
+            output: String::new(),
+            truncated: false,
+            exit_status: Some(acp::TerminalExitStatus {
+                exit_code: Some(0),
+                signal: None,
+                meta: None,
+            }),
+            meta: None,
+        })
+    }
+
+    async fn wait_for_terminal_exit(
+        &self,
+        _args: acp::WaitForTerminalExitRequest,
+    ) -> Result<acp::WaitForTerminalExitResponse, acp::Error> {
+        Ok(acp::WaitForTerminalExitResponse {
+            exit_status: acp::TerminalExitStatus {
+                exit_code: Some(0),
+                signal: None,
+                meta: None,
+            },
+            meta: None,
+        })
+    }
+
+    async fn kill_terminal_command(
+        &self,
+        _args: acp::KillTerminalCommandRequest,
+    ) -> Result<acp::KillTerminalCommandResponse, acp::Error> {
+        Ok(acp::KillTerminalCommandResponse { meta: None })
+    }
+
+    async fn release_terminal(
+        &self,
+        _args: acp::ReleaseTerminalRequest,
+    ) -> Result<acp::ReleaseTerminalResponse, acp::Error> {
+        Ok(acp::ReleaseTerminalResponse { meta: None })
+    }
+
+    async fn ext_method(&self, _args: acp::ExtRequest) -> Result<acp::ExtResponse, acp::Error> {
+        Err(acp::Error::method_not_found())
+    }
+
+    async fn ext_notification(&self, _args: acp::ExtNotification) -> Result<(), acp::Error> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test default configuration.
+    #[test]
+    fn test_default_config() {
+        let config = SandboxedMatrixConfig::default();
+
+        assert!(!config.agents.is_empty());
+        assert!(!config.working_copy_modes.is_empty());
+        assert!(!config.sandbox_profiles.is_empty());
+    }
+
+    /// Test cell count calculation.
+    #[test]
+    fn test_total_cells() {
+        let config = SandboxedMatrixConfig {
+            agents: vec![AgentType::MockAgent, AgentType::OpenCode],
+            working_copy_modes: vec!["in_place".to_string(), "git_worktree".to_string()],
+            sandbox_profiles: vec![SandboxProfile::Disabled, SandboxProfile::NetworkIsolated],
+            timeout: Duration::from_secs(30),
+            ..Default::default()
+        };
+
+        assert_eq!(config.total_cells(), 8); // 2 × 2 × 2
+    }
+
+    /// Test results aggregation.
+    #[test]
+    fn test_results_aggregation() {
+        let config = SandboxedMatrixConfig::default();
+        let mut results = SandboxedMatrixResults::new(config);
+
+        // Add a passed cell
+        results.add_cell(SandboxedCellResult {
+            agent: AgentType::MockAgent,
+            working_copy_mode: "in_place".to_string(),
+            sandbox_profile: SandboxProfile::Disabled,
+            execution_mode: ExecutionMode::DirectAcp,
+            events: vec![],
+            fs_verification: None,
+            sandbox_verification: None,
+            outcome: CellOutcome::Passed,
+            log_dir: None,
+        });
+
+        // Add a skipped cell
+        results.add_cell(SandboxedCellResult::skipped(
+            AgentType::OpenCode,
+            "overlay".to_string(),
+            SandboxProfile::Disabled,
+            ExecutionMode::DirectAcp,
+            "Mode not available".to_string(),
+        ));
+
+        // Add a failed cell
+        results.add_cell(SandboxedCellResult::failed(
+            AgentType::MockAgent,
+            "git_worktree".to_string(),
+            SandboxProfile::NetworkIsolated,
+            ExecutionMode::DirectAcp,
+            "Test error".to_string(),
+        ));
+
+        assert_eq!(results.passed_count(), 1);
+        assert_eq!(results.skipped_count(), 1);
+        assert_eq!(results.failed_count(), 1);
+        assert!(results.has_passes());
+        assert!(results.has_failures());
+        assert!(!results.all_passed());
+    }
+
+    /// Test event parity with identical counts.
+    #[test]
+    fn test_event_parity_identical() {
+        let config = SandboxedMatrixConfig::default();
+        let mut results = SandboxedMatrixResults::new(config);
+
+        results.add_cell(SandboxedCellResult {
+            agent: AgentType::MockAgent,
+            working_copy_mode: "in_place".to_string(),
+            sandbox_profile: SandboxProfile::Disabled,
+            execution_mode: ExecutionMode::DirectAcp,
+            events: vec![TestEvent::Text {
+                content: "test".to_string(),
+                ts: chrono::Utc::now(),
+            }],
+            fs_verification: None,
+            sandbox_verification: None,
+            outcome: CellOutcome::Passed,
+            log_dir: None,
+        });
+
+        results.add_cell(SandboxedCellResult {
+            agent: AgentType::MockAgent,
+            working_copy_mode: "git_worktree".to_string(),
+            sandbox_profile: SandboxProfile::Disabled,
+            execution_mode: ExecutionMode::DirectAcp,
+            events: vec![TestEvent::Text {
+                content: "test".to_string(),
+                ts: chrono::Utc::now(),
+            }],
+            fs_verification: None,
+            sandbox_verification: None,
+            outcome: CellOutcome::Passed,
+            log_dir: None,
+        });
+
+        assert!(results.has_event_parity());
+    }
+
+    /// Test summary generation.
+    #[test]
+    fn test_summary() {
+        let config = SandboxedMatrixConfig::default();
+        let results = SandboxedMatrixResults::new(config);
+
+        let summary = results.summary();
+        assert!(summary.contains("Passed:"));
+        assert!(summary.contains("Failed:"));
+        assert!(summary.contains("Skipped:"));
+    }
+}

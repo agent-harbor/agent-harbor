@@ -1,0 +1,74 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: multi_file_operation
+#
+# Purpose: Comprehensive filesystem verification that combines:
+# 1. Reading a pre-seeded file (verifies read-through)
+# 2. Creating a new marker file (verifies write isolation)
+# 3. Additional write to verify persistence
+#
+# This scenario exercises the full read/write path and can be used to
+# verify that filesystem isolation is working correctly across all modes.
+#
+# NOTE: Uses agentFileReads and agentEdits which trigger actual ACP
+# file operations (read_text_file and write_text_file).
+
+name: multi_file_operation
+description: 'Comprehensive read+write operations for full filesystem verification'
+
+initialPrompt: 'Read the seed file, then create a marker file to verify the filesystem operations'
+
+repo:
+  init: true
+
+timeline:
+  # Phase 1: Read seeded file via ACP
+  - llmResponse:
+      - think:
+          - relativeTime: 100
+            content: "First, I'll read the seed file to verify read access works."
+      - assistant:
+          - relativeTime: 50
+            content: 'Reading the seed file...'
+
+  # This triggers read_text_file in ACP mode
+  - agentFileReads:
+      files:
+        - path: '.seed_file'
+          expectedContent: 'seeded_content=test'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "Successfully read the seed file. Now I'll create a marker file."
+
+  # Phase 2: Create marker file via ACP write_text_file
+  - agentEdits:
+      path: '.multi_test_marker'
+      linesAdded: 4
+      linesRemoved: 0
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Created the marker file.'
+
+  # Phase 3: Create second marker to verify multiple writes
+  - agentEdits:
+      path: '.multi_test_marker_2'
+      linesAdded: 2
+      linesRemoved: 0
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 150
+            content: 'All operations completed successfully. Created both marker files confirming write operations work.'
+
+expect:
+  exitCode: 0
+  artifacts:
+    - type: 'taskFile'
+      pattern: '.multi_test_marker'
+    - type: 'taskFile'
+      pattern: '.multi_test_marker_2'

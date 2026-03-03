@@ -600,7 +600,15 @@ The left column contains grouped configuration options organized by category and
 - **Output Format**: `text`, `text-normalized` - Control output formatting
 - **Record Session**: `yes`/`no` - Enable session recording (default: `yes`)
 - **Timeout**: Duration limit for agent execution
-- **LLM Provider**: A pre-configured LLM provider to use for this session (e.g. OpenRouter)
+- **LLM Provider**: Select a pre-configured LLM provider preset for this session
+  - **Preset Selection**: Dropdown showing configured presets from `[[llm-provider]]` blocks
+  - **"New" Option**: Creates a custom one-time or saved preset
+    - **URL** (required): LLM API base URL (e.g., `https://api.openai.com/v1`)
+    - **API Key File** (optional): Path to file containing API key (e.g., `~/.config/agent-harbor/keys/my-key.key`)
+    - **Preset Name** (optional): If provided, saves to user configuration for future use
+  - When a named preset is saved, it appears in subsequent preset selections
+  - Presets are stored in user scope configuration (`~/.config/agent-harbor/config.toml`)
+  - API key files should have restricted permissions (chmod 600)
 - **Environment Variables**: Key-value pairs for agent environment
 
 ###### Task Management

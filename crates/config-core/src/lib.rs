@@ -539,4 +539,90 @@ multiplexer = "zellij"
             Some(&Scope::Repo)
         );
     }
+
+    /// Verifies that [[llm-provider]] preset blocks are correctly parsed and validated.
+    #[test]
+    fn test_llm_provider_presets_parsing() {
+        let toml_config = r#"
+            [[llm-provider]]
+            name = "openrouter"
+            base-url = "https://openrouter.ai/api/v1"
+            api-key-file = "~/.config/agent-harbor/keys/openrouter.key"
+            api-style = "openai"
+
+            [[llm-provider]]
+            name = "local-ollama"
+            base-url = "http://localhost:11434/v1"
+
+            [[llm-provider]]
+            name = "custom-anthropic"
+            base-url = "https://api.anthropic.com"
+            api-key-env = "ANTHROPIC_API_KEY"
+            api-style = "anthropic"
+            model = "claude-3-opus"
+        "#;
+
+        let json = loader::parse_toml_to_json(toml_config).unwrap();
+        assert!(loader::validate_against_schema(&json).is_ok());
+
+        // Verify the array of llm-provider presets is correctly parsed
+        let presets = json["llm-provider"].as_array().unwrap();
+        assert_eq!(presets.len(), 3);
+
+        // Check first preset
+        assert_eq!(presets[0]["name"], "openrouter");
+        assert_eq!(presets[0]["base-url"], "https://openrouter.ai/api/v1");
+        assert_eq!(
+            presets[0]["api-key-file"],
+            "~/.config/agent-harbor/keys/openrouter.key"
+        );
+        assert_eq!(presets[0]["api-style"], "openai");
+
+        // Check second preset (minimal config)
+        assert_eq!(presets[1]["name"], "local-ollama");
+        assert_eq!(presets[1]["base-url"], "http://localhost:11434/v1");
+
+        // Check third preset
+        assert_eq!(presets[2]["name"], "custom-anthropic");
+        assert_eq!(presets[2]["api-key-env"], "ANTHROPIC_API_KEY");
+        assert_eq!(presets[2]["api-style"], "anthropic");
+        assert_eq!(presets[2]["model"], "claude-3-opus");
+    }
+
+    /// Verifies that LLM provider presets can be extracted into typed structs.
+    #[test]
+    fn test_llm_provider_typed_extraction() {
+        let json = serde_json::json!({
+            "llm-provider": [
+                {
+                    "name": "test-preset",
+                    "base-url": "https://api.example.com/v1",
+                    "api-key-file": "~/.config/keys/test.key",
+                    "api-style": "openai"
+                },
+                {
+                    "name": "local",
+                    "base-url": "http://localhost:8000/v1"
+                }
+            ]
+        });
+
+        let schema_root: schema::SchemaRoot = extract::get(&json).unwrap();
+        assert_eq!(schema_root.llm_provider.len(), 2);
+
+        let preset1 = &schema_root.llm_provider[0];
+        assert_eq!(preset1.name, "test-preset");
+        assert_eq!(preset1.base_url, "https://api.example.com/v1");
+        assert_eq!(
+            preset1.api_key_file,
+            Some(std::path::PathBuf::from("~/.config/keys/test.key"))
+        );
+        assert_eq!(preset1.api_style, "openai");
+
+        let preset2 = &schema_root.llm_provider[1];
+        assert_eq!(preset2.name, "local");
+        assert_eq!(preset2.base_url, "http://localhost:8000/v1");
+        assert!(preset2.api_key_file.is_none());
+        assert_eq!(preset2.api_style, "openai"); // default value
+    }
 }

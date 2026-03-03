@@ -58,20 +58,7 @@ DAEMON_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemon"
 CLI_BIN="$REPO_ROOT/target/release/ah-fs-snapshots-daemonctl"
 HOST_BIN="${AGENTFS_FUSE_HOST_BIN:-$REPO_ROOT/target/release/agentfs-fuse-host}"
 INTERPOSE_DAEMON_BIN="${AGENTFS_INTERPOSE_DAEMON_BIN:-$REPO_ROOT/target/release/agentfs-daemon}"
-if [ "$OS_NAME" = "Darwin" ]; then
-  LOG_DIR="$HOME/Library/Logs/agent-harbor"
-else
-  LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/agent-harbor"
-fi
 RUNTIME_INTERPOSE_DIR="${AGENTFS_INTERPOSE_RUNTIME_DIR:-$RUNTIME_BASE/agentfs-interpose}"
-
-mkdir -p "$LOG_DIR"
-
-# Clear previous daemon/interpose logs (they may be root-owned)
-echo "Clearing previous AgentFS daemon logs in $LOG_DIR ..."
-for log_name in ah-fs-snapshots-daemon.log agentfs-daemon.log agentfs-trampoline.log; do
-  sudo rm -f "$LOG_DIR/$log_name" 2>/dev/null || true
-done
 
 # Ensure sudo available; prompt if needed (interactive)
 if ! sudo -n true >/dev/null 2>&1; then
@@ -99,10 +86,38 @@ else
   SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
 fi
 
+# Worktree-isolated FUSE runtime directory: compute BEFORE running sudo.
+# The FUSE runtime directory stores daemon state (config, logs, pid, status)
+# and must be worktree-specific to prevent conflicts between parallel dev worktrees.
+if [ -n "${AGENTFS_FUSE_RUNTIME_DIR:-}" ]; then
+  FUSE_RUNTIME_DIR="$AGENTFS_FUSE_RUNTIME_DIR"
+else
+  FUSE_RUNTIME_DIR="$("$CLI_BIN" print-fuse-runtime-dir)"
+fi
+
+# Worktree-isolated log directory: compute BEFORE running sudo.
+if [ -n "${AH_FS_SNAPSHOTS_LOG_DIR:-}" ]; then
+  LOG_DIR="$AH_FS_SNAPSHOTS_LOG_DIR"
+else
+  LOG_DIR="$("$CLI_BIN" print-log-dir)"
+fi
+
+mkdir -p "$LOG_DIR"
+
+# Clear previous daemon/interpose logs (they may be root-owned).
+# Remove ALL *.log files in the log directory, and the agentfs-fuse-host
+# log in the FUSE runtime dir, so each restart starts with a clean slate.
+echo "Clearing previous AgentFS daemon logs in $LOG_DIR ..."
+sudo rm -f "$LOG_DIR"/*.log 2>/dev/null || true
+sudo rm -f "$FUSE_RUNTIME_DIR/agentfs-fuse-host.log" 2>/dev/null || true
+
 # Ensure socket directory exists and is private
 SOCKET_DIR="$(dirname "$SOCKET_PATH")"
 mkdir -p "$SOCKET_DIR"
 chmod 700 "$SOCKET_DIR" || true
+
+# Ensure FUSE runtime directory exists
+mkdir -p "$FUSE_RUNTIME_DIR"
 
 # Check if daemon is already running
 if "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
@@ -118,8 +133,9 @@ fi
 
 echo "Launching AH filesystem snapshots daemon with sudo (debug logging to file)..."
 echo "Socket: $SOCKET_PATH"
+echo "FUSE runtime: $FUSE_RUNTIME_DIR"
+echo "Log dir: $LOG_DIR"
 echo "Stop it with: just stop-ah-fs-snapshots-daemon"
-echo "Logs: $LOG_DIR/ah-fs-snapshots-daemon.log (platform-default if dir missing)"
 
 # On NixOS, the fusermount3 binary in /nix/store lacks the suid bit required for
 # non-root users to mount FUSE filesystems. The suid wrapper lives at
@@ -130,9 +146,11 @@ DAEMON_PATH="/run/wrappers/bin:$PATH"
 
 sudo -b \
   PATH="$DAEMON_PATH" \
+  RUST_LOG=debug \
   AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
   AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
   AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+  AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
   "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
   >/dev/null 2>&1
 

@@ -125,6 +125,10 @@ impl DeviceConfig {
         let mut config = Self::for_containers();
         config.allow_kvm = true;
         config.allowed_devices.push("/dev/kvm".to_string());
+        // Remove /dev/kvm from prohibited devices since we're enabling KVM access.
+        // The for_containers() config prohibits /dev/kvm by default, but when
+        // combining with VM support, we need to allow it.
+        config.prohibited_devices.retain(|d| d != "/dev/kvm");
         config
     }
 

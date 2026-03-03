@@ -30,6 +30,8 @@ pub enum AgentSoftware {
     CursorCli,
     /// Goose agent
     Goose,
+    /// Sourcegraph Amp Code agent
+    Amp,
     /// ACP client (bridges to external ACP agents)
     Acp,
     /// Cloud-based Codex (via browser automation)
@@ -94,6 +96,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen => "qwen",
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
+            AgentSoftware::Amp => "amp",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
@@ -135,6 +138,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen => "qwen", // Placeholder - no ACP support yet
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
+            AgentSoftware::Amp => "amp",        // Amp CLI binary
             AgentSoftware::Acp => "acp-client", // Generic ACP client
             AgentSoftware::CloudCodex => "cloud-codex-adapter",
             AgentSoftware::CloudCopilot => "cloud-copilot-adapter",
@@ -156,6 +160,7 @@ impl AgentSoftware {
             AgentSoftware::Gemini => &[], // Placeholder
             AgentSoftware::Qwen => &[],  // Placeholder
             AgentSoftware::CursorCli => &[], // Placeholder
+            AgentSoftware::Amp => &[],   // Amp uses --execute for non-interactive mode
             AgentSoftware::Acp => &["stdio"], // Generic ACP mode
             AgentSoftware::CloudCodex => &[], // Cloud adapters launch directly in ACP mode
             AgentSoftware::CloudCopilot => &[], // Cloud adapters launch directly in ACP mode
@@ -193,6 +198,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen => "qwen",
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Goose => "goose",
+            AgentSoftware::Amp => "amp",
             AgentSoftware::Acp => "acp",
             AgentSoftware::CloudCodex => "cloud-codex",
             AgentSoftware::CloudCopilot => "cloud-copilot",
@@ -224,6 +230,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen => "Qwen",
             AgentSoftware::CursorCli => "Cursor CLI",
             AgentSoftware::Goose => "Goose",
+            AgentSoftware::Amp => "Amp Code",
             AgentSoftware::Acp => "ACP Client",
             AgentSoftware::CloudCodex => "Cloud Codex",
             AgentSoftware::CloudCopilot => "Cloud Copilot",
@@ -245,6 +252,7 @@ impl AgentSoftware {
             "qwen" | "qwencode" => Some(AgentSoftware::Qwen),
             "cursor" | "cursorcli" => Some(AgentSoftware::CursorCli),
             "goose" => Some(AgentSoftware::Goose),
+            "amp" | "ampcode" => Some(AgentSoftware::Amp),
             "acp" | "acpclient" => Some(AgentSoftware::Acp),
             "cloudcodex" => Some(AgentSoftware::CloudCodex),
             "cloudcopilot" => Some(AgentSoftware::CloudCopilot),
@@ -265,6 +273,7 @@ impl AgentSoftware {
             AgentSoftware::Qwen,
             AgentSoftware::CursorCli,
             AgentSoftware::Goose,
+            AgentSoftware::Amp,
             AgentSoftware::Acp,
             AgentSoftware::CloudCodex,
             AgentSoftware::CloudCopilot,

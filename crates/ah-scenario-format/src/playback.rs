@@ -4,9 +4,9 @@
 use crate::{
     Result, ScenarioError,
     model::{
-        AgentFileReadsData, AgentPermissionRequestData, AgentPlanData, AssertionData, ErrorData,
-        FileEditData, ResponseElement, Scenario, SetModeData, SetModelData, TimelineEvent,
-        ToolUseData, UserInputEntry, extract_prompt_from_input_content,
+        AgentEditsData, AgentFileReadsData, AgentPermissionRequestData, AgentPlanData,
+        AssertionData, ErrorData, ResponseElement, Scenario, SetModeData, SetModelData,
+        TimelineEvent, ToolUseData, UserInputEntry, extract_prompt_from_input_content,
         extract_text_from_content_block,
     },
 };
@@ -109,7 +109,7 @@ pub enum PlaybackEventKind {
         status: String,
         output: Option<serde_yaml::Value>,
     },
-    FileEdit(FileEditData),
+    FileEdit(AgentEditsData),
     UserInput {
         target: Option<String>,
         value: String,

@@ -3850,15 +3850,13 @@ exit {}
         // Set AH_HOME for database operations
         cmd.env("AH_HOME", ah_home_dir.path());
 
-        // Pass the daemon socket path explicitly so the checkpoint command
-        // (`ah agent fs snapshot`) connects to the daemon running for this
-        // workspace, not a non-existent daemon derived from the test repo's
-        // git directory name.
+        // Pass the daemon socket path from the test's worktree context.
+        // Without this, the subprocess would try to find a daemon socket based on
+        // the test repo's path (agent_start_fs_test), which doesn't have its own daemon.
+        // We want it to use the daemon running for this development worktree.
         let daemon_socket = ah_domain_types::get_default_socket_path();
-        cmd.env(
-            "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
-            daemon_socket.to_string_lossy().as_ref(),
-        );
+        cmd.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket);
+        eprintln!("Using daemon socket: {}", daemon_socket.display());
 
         let output = cmd.output()?;
         let status = output.status;
@@ -3876,9 +3874,8 @@ exit {}
         // The command should succeed
         assert!(
             status.success(),
-            "Agent start with FS snapshots should succeed, stderr: {}\nstdout: {}",
-            stderr,
-            stdout
+            "Agent start with FS snapshots should succeed, stderr: {}",
+            stderr
         );
 
         // Verify that the expected file from demo scenario was created
@@ -3899,7 +3896,7 @@ exit {}
         // The demo scenario should create 2 checkpoints (one for each agentToolUse step)
         let provider = ah_fs_snapshots::provider_for(&repo_dir)?;
 
-        // Try to list snapshots - this may fail if daemon is not running
+        // Try to list snapshots - this requires the daemon to be running
         match provider.list_snapshots(&repo_dir) {
             Ok(snapshots) => {
                 eprintln!("Found {} snapshots for the session", snapshots.len());
@@ -3908,7 +3905,8 @@ exit {}
                 // With the daemon running, it may create additional snapshots (initial, etc.)
                 assert!(
                     snapshots.len() >= 2,
-                    "Demo scenario should create at least 2 snapshots, found {}",
+                    "Demo scenario should create at least 2 snapshots, found {}. \
+                    Make sure the daemon is running: just restart-ah-fs-snapshots-daemon",
                     snapshots.len()
                 );
 
@@ -4342,6 +4340,11 @@ exit {}
                     format!("http://127.0.0.1:{}/v1", server_port),
                 )
                 .env("CODEX_API_KEY", "mock-key")
+                // Pass daemon socket from dev worktree context (test repo has different workspace ID)
+                .env(
+                    "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+                    ah_domain_types::get_default_socket_path(),
+                )
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
 

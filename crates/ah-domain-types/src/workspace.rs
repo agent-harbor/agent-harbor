@@ -203,6 +203,71 @@ impl DaemonPaths {
             self.mount_base.join(&self.mount_prefix)
         }
     }
+
+    /// Get the FUSE runtime directory path, applying worktree isolation if in dev mode.
+    ///
+    /// The FUSE runtime directory stores daemon state files (config, logs, pid, status)
+    /// and must be separate from the FUSE mount point to avoid being shadowed.
+    ///
+    /// The path can be overridden via `AGENTFS_FUSE_RUNTIME_DIR` env var.
+    pub fn fuse_runtime_dir(&self) -> PathBuf {
+        // Check for explicit override first
+        if let Ok(runtime_dir) = std::env::var("AGENTFS_FUSE_RUNTIME_DIR") {
+            return PathBuf::from(runtime_dir);
+        }
+
+        // Put the runtime directory inside the socket base directory, which is already
+        // worktree-isolated. This keeps all daemon files together.
+        let base = if let Some(suffix) = get_worktree_suffix() {
+            self.socket_base.join(suffix)
+        } else {
+            self.socket_base.clone()
+        };
+
+        base.join("fuse-runtime")
+    }
+
+    /// Get the log directory path, applying worktree isolation if in dev mode.
+    ///
+    /// Log files for the daemon and its sub-processes (agentfs-fuse-host, agentfs-daemon)
+    /// are stored here. Worktree isolation prevents concurrent worktree daemons from
+    /// overwriting each other's logs.
+    ///
+    /// Platform defaults:
+    /// - **Linux**: `$XDG_RUNTIME_DIR/agentfsd[/{worktree-suffix}]/logs`
+    /// - **macOS**: `$HOME/Library/Logs/agent-harbor[/{worktree-suffix}]`
+    ///
+    /// The path can be overridden via `AH_FS_SNAPSHOTS_LOG_DIR` env var.
+    pub fn log_dir(&self) -> PathBuf {
+        // Check for explicit override first
+        if let Ok(log_dir) = std::env::var("AH_FS_SNAPSHOTS_LOG_DIR") {
+            return PathBuf::from(log_dir);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // macOS: ~/Library/Logs/agent-harbor[/{worktree-suffix}]
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            let base = PathBuf::from(home).join("Library").join("Logs").join("agent-harbor");
+            if let Some(suffix) = get_worktree_suffix() {
+                base.join(suffix)
+            } else {
+                base
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Linux and others: put logs inside the socket base directory (which is
+            // already worktree-isolated), mirroring the fuse-runtime approach.
+            let base = if let Some(suffix) = get_worktree_suffix() {
+                self.socket_base.join(suffix)
+            } else {
+                self.socket_base.clone()
+            };
+            base.join("logs")
+        }
+    }
 }
 
 /// Get the default daemon socket path for the current platform and mode.
@@ -217,6 +282,20 @@ pub fn get_default_socket_path() -> PathBuf {
 /// This is a convenience function that uses `DaemonPaths::default().mount_point()`.
 pub fn get_default_mount_point() -> PathBuf {
     DaemonPaths::default().mount_point()
+}
+
+/// Get the default FUSE runtime directory for the current platform and mode.
+///
+/// This is a convenience function that uses `DaemonPaths::default().fuse_runtime_dir()`.
+pub fn get_default_fuse_runtime_dir() -> PathBuf {
+    DaemonPaths::default().fuse_runtime_dir()
+}
+
+/// Get the default log directory for the current platform and mode.
+///
+/// This is a convenience function that uses `DaemonPaths::default().log_dir()`.
+pub fn get_default_log_dir() -> PathBuf {
+    DaemonPaths::default().log_dir()
 }
 
 #[cfg(test)]

@@ -22,6 +22,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use std::net::SocketAddr;
+use tokio::net::TcpListener;
 use tower::ServiceBuilder;
 use tower_http::{
     compression::CompressionLayer,
@@ -31,9 +32,45 @@ use tower_http::{
 };
 use tracing::info;
 
+/// Prefix used when announcing the server's listening port.
+/// Format: `[ah-rest-server] Server listening on port {PORT}`
+///
+/// This follows the same pattern as `llm-api-proxy` to enable dynamic port discovery
+/// when the server is spawned as a subprocess with `--bind-addr 127.0.0.1:0`.
+pub const PORT_ANNOUNCEMENT_PREFIX: &str = "[ah-rest-server] Server listening on port ";
+
 /// REST API server
 pub struct Server {
     config: ServerConfig,
+    app: Router,
+    acp_gateway: Option<AcpGateway>,
+}
+
+/// A server that has been bound to a socket but not yet started serving.
+///
+/// This intermediate state allows callers to discover the actual bound address
+/// (important when binding to port 0 for dynamic allocation) before starting
+/// the server loop.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// let config = ServerConfig {
+///     bind_addr: "127.0.0.1:0".parse().unwrap(), // Dynamic port
+///     ..Default::default()
+/// };
+/// let server = Server::new(config).await?;
+/// let bound = server.bind().await?;
+///
+/// // Get the actual port assigned by the OS
+/// let actual_addr = bound.local_addr();
+/// println!("Server bound to {}", actual_addr);
+///
+/// // Now start serving
+/// bound.serve().await?;
+/// ```
+pub struct BoundServer {
+    listener: TcpListener,
     app: Router,
     acp_gateway: Option<AcpGateway>,
 }
@@ -267,13 +304,103 @@ impl Server {
         app
     }
 
-    /// Run the server
-    pub async fn run(self) -> ServerResult<()> {
+    /// Bind the server to its configured address without starting to serve requests.
+    ///
+    /// This allows callers to discover the actual bound address before the server
+    /// starts accepting connections. This is particularly useful when binding to
+    /// port 0 for dynamic port allocation.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let config = ServerConfig {
+    ///     bind_addr: "127.0.0.1:0".parse().unwrap(),
+    ///     ..Default::default()
+    /// };
+    /// let server = Server::new(config).await?;
+    /// let bound = server.bind().await?;
+    ///
+    /// let actual_addr = bound.local_addr();
+    /// println!("Server will listen on {}", actual_addr);
+    ///
+    /// bound.serve().await?;
+    /// ```
+    pub async fn bind(self) -> ServerResult<BoundServer> {
         let addr = self.config.bind_addr;
+        info!("Binding server to {}", addr);
+
+        let listener = TcpListener::bind(addr).await?;
+        let actual_addr = listener.local_addr()?;
+
+        if addr.port() == 0 {
+            info!(
+                "Server bound to dynamically assigned address: {}",
+                actual_addr
+            );
+        }
+
+        Ok(BoundServer {
+            listener,
+            app: self.app,
+            acp_gateway: self.acp_gateway,
+        })
+    }
+
+    /// Run the server (convenience method that calls `bind()` then `serve()`).
+    ///
+    /// For more control over the startup sequence (e.g., to discover the actual
+    /// bound port before serving), use [`bind()`](Self::bind) followed by
+    /// [`BoundServer::serve()`].
+    pub async fn run(self) -> ServerResult<()> {
+        self.bind().await?.serve().await
+    }
+
+    /// Address of the ACP gateway when it is enabled and bound.
+    pub fn acp_bind_addr(&self) -> Option<std::net::SocketAddr> {
+        self.acp_gateway.as_ref().and_then(|gateway| gateway.handle().map(|h| h.addr()))
+    }
+
+    /// Get the bind address
+    pub fn addr(&self) -> SocketAddr {
+        self.config.bind_addr
+    }
+}
+
+impl BoundServer {
+    /// Get the actual local address the server is bound to.
+    ///
+    /// This is particularly useful when the server was configured to bind to port 0,
+    /// as it returns the actual port assigned by the operating system.
+    pub fn local_addr(&self) -> SocketAddr {
+        // local_addr() was already checked in bind(), so this should not fail
+        self.listener.local_addr().expect("listener has valid local address")
+    }
+
+    /// Start serving requests.
+    ///
+    /// This prints the listening port in a format that can be parsed by callers
+    /// who spawn the server as a subprocess (similar to `llm-api-proxy`).
+    ///
+    /// The announcement format is:
+    /// ```text
+    /// [ah-rest-server] Server listening on port {PORT}
+    /// ```
+    pub async fn serve(self) -> ServerResult<()> {
+        let addr = self.local_addr();
+
+        // Print the port announcement for subprocess discovery.
+        // This uses the same pattern as llm-api-proxy to enable dynamic port allocation
+        // when the server is spawned as a subprocess with bind_addr 127.0.0.1:0.
+        // Note: println! is intentionally used here (not tracing) because this is a
+        // machine-readable protocol for parent processes to discover the bound port.
+        #[allow(clippy::disallowed_methods)]
+        {
+            println!("{}{}", PORT_ANNOUNCEMENT_PREFIX, addr.port());
+        }
+
         info!("Starting server on {}", addr);
 
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        let rest_server = axum::serve(listener, self.app);
+        let rest_server = axum::serve(self.listener, self.app);
 
         if let Some(acp_gateway) = self.acp_gateway {
             tokio::try_join!(
@@ -291,16 +418,6 @@ impl Server {
         }
 
         Ok(())
-    }
-
-    /// Address of the ACP gateway when it is enabled and bound.
-    pub fn acp_bind_addr(&self) -> Option<std::net::SocketAddr> {
-        self.acp_gateway.as_ref().and_then(|gateway| gateway.handle().map(|h| h.addr()))
-    }
-
-    /// Get the bind address
-    pub fn addr(&self) -> SocketAddr {
-        self.config.bind_addr
     }
 }
 

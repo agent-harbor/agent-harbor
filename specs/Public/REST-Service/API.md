@@ -107,12 +107,22 @@ Request (multi-modal prompt, ACP-compatible):
   },
   "agents": [
     {
-      "type": "claude-code",
-      "version": "latest",
+      "agent": { "software": "claude", "version": "latest" },
+      "model": "sonnet",
       "count": 1,
       "settings": { "maxTokens": 8000 }
     }
   ],
+  "sandbox": {
+    "mode": "static",
+    "allow-network": true,
+    "containers": false,
+    "blacklist-paths": ["~/.ssh", "~/.gnupg"],
+    "limits": {
+      "pids-max": 2048,
+      "memory-max": "4G"
+    }
+  },
   "output": {
     "format": "text",
     "flavor": "native",
@@ -143,6 +153,113 @@ Notes:
   - `nonInteractive`: Controls whether the agent exits after the first turn
     - `false` (default): Agent remains running for follow-up prompts
     - `true`: Agent Harbor exits when the agent turn ends (equivalent to `--print` mode in claude-code, `exec` in codex, etc.)
+
+- `agents` (required): Array of agent configurations for task execution. Each agent entry includes:
+  - `agent`: Agent software specification
+    - `software`: Agent software type - `"claude"`, `"codex"`, `"copilot"`, `"gemini"`, `"opencode"`, `"qwen"`, `"cursor-cli"`, `"goose"`, `"acp"`, or cloud variants (`"cloud-codex"`, `"cloud-copilot"`, `"cloud-cursor"`, `"cloud-jules"`)
+    - `version`: Version string (e.g., `"latest"`, `"1.0.0"`)
+  - `model`: Model identifier string (e.g., `"sonnet"`, `"gpt-5"`, `"claude-3.5-sonnet"`)
+  - `count`: Number of instances to spawn (default: 1)
+  - `settings`: Agent-specific key-value settings
+  - `displayName` (optional): Display name for UI purposes
+  - `acpStdioLaunchCommand` (optional): Custom ACP agent command for `acp` agent type. This allows spawning custom ACP-compatible agents via stdio.
+    - `binary`: Path to the executable (e.g., `"mock-agent"`)
+    - `args`: Array of arguments (e.g., `["--scenario", "/path/to/scenario.yaml"]`)
+    - Alternative: String form accepted (e.g., `"mock-agent --scenario /path/to/scenario.yaml"`)
+
+  **Example with custom ACP agent:**
+
+  ```json
+  "agents": [
+    {
+      "agent": { "software": "acp", "version": "latest" },
+      "model": "mock-agent",
+      "count": 1,
+      "acpStdioLaunchCommand": {
+        "binary": "mock-agent",
+        "args": ["--scenario", "/path/to/scenario.yaml"]
+      }
+    }
+  ]
+  ```
+
+  This is equivalent to the CLI flag `--acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"`.
+
+- `llmProvider` (optional): Configures the LLM backend for agent execution. When specified, the REST server may automatically enable the LLM API Proxy for API style translation or statistics gathering:
+
+  ```json
+  "llmProvider": {
+    "apiStyle": "openai",
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "sk-...",
+    "model": "gpt-4"
+  }
+  ```
+
+  - `apiStyle`: Provider's API format (`"openai"` or `"anthropic"`). Used to determine if translation is needed.
+  - `baseUrl`: Base URL for the LLM provider API (e.g., `"https://api.openai.com/v1"` for OpenAI, `"https://api.anthropic.com"` for Anthropic)
+  - `apiKey`: API key for authentication with the provider
+  - `model` (optional): Model identifier to use (e.g., `"gpt-4"`, `"claude-3-opus-20240229"`)
+
+  **Automatic Proxy Enablement:** When `llmProvider` is configured and the provider's `apiStyle` differs from the agent's native style, the LLM API Proxy is automatically enabled for format translation:
+  - OpenCode, Codex, Goose: Native OpenAI format → proxy enabled if `apiStyle: "anthropic"`
+  - Claude Code: Native Anthropic format → proxy enabled if `apiStyle: "openai"`
+
+  **Agent Environment Configuration:** When `llmProvider` is specified, the server automatically configures each agent type with the appropriate environment variables:
+
+  | Agent           | Environment Variables                                            |
+  | --------------- | ---------------------------------------------------------------- |
+  | **OpenCode**    | `OPENAI_BASE_URL` (with `/v1` suffix), `OPENAI_API_KEY`          |
+  | **Codex**       | `OPENAI_BASE_URL` (with `/v1` suffix), `CODEX_API_KEY`           |
+  | **Claude Code** | `ANTHROPIC_BASE_URL` (without `/v1` suffix), `ANTHROPIC_API_KEY` |
+  | **Goose**       | `OPENAI_HOST` (without `/v1` suffix), `OPENAI_API_KEY`           |
+
+  The server normalizes the `baseUrl` appropriately for each agent:
+  - For OpenAI-native agents (OpenCode, Codex): Ensures URL ends with `/v1`
+  - For Anthropic-native agents (Claude Code): Uses URL without version suffix
+  - For Goose: Uses host-only URL format as required by Goose's configuration
+
+- `statistics` (optional): Configures token counting and request logging. When enabled, requires the LLM API Proxy:
+
+  ```json
+  "statistics": {
+    "gatherTokenStats": true,
+    "logLlmRequests": false
+  }
+  ```
+
+  - `gatherTokenStats`: Enable token counting and cost estimation. Results are included in task completion events.
+  - `logLlmRequests`: Enable full request/response logging for debugging. Generates large log volumes.
+
+  **Note:** Both statistics features require the LLM API Proxy to intercept traffic, so enabling either will automatically spawn the proxy even if no API style translation is needed.
+
+- `sandbox` (optional): Configures the security sandbox environment for agent execution. See [Local-Sandboxing-on-Linux](../Sandboxing/Local-Sandboxing-on-Linux.md) for full details.
+  - `mode`: Sandbox operating mode
+    - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval
+    - `"static"`: Read-only with blacklists, no interactive gating
+  - `allow-network`: Enable internet egress via slirp4netns
+    - `false` (default): Loopback-only networking
+    - `true`: Outbound internet access enabled
+  - `containers`: Allow rootless containers inside the sandbox
+    - `false` (default): Containers disabled
+    - `true`: Enables `/dev/fuse`, delegated cgroup subtree, and pre-allowed storage directories
+  - `vm`: Allow VMs inside the sandbox
+    - `false` (default): VMs disabled
+    - `true`: Allows running VMs with QEMU user-mode networking
+  - `allow-kvm`: Expose `/dev/kvm` for VM hardware acceleration (only effective when `vm` is enabled)
+  - `debug`: Enable debugging/ptrace inside the sandbox
+    - `true` (default): Debuggers can attach to sandbox processes
+    - `false`: ptrace disabled
+  - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
+  - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
+  - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
+  - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`)
+  - `limits`: Resource limits via cgroups v2
+    - `pids-max`: Maximum number of processes (default: 1024)
+    - `memory-max`: Hard memory limit (default: `"2G"`)
+    - `memory-high`: Memory high watermark for reclaim (default: `"1G"`)
+    - `cpu-max`: CPU quota/period (e.g., `"80000 100000"` = 80% of one core)
+    - `io-max`: I/O throttle settings
 
 Response `201 Created`:
 
@@ -178,10 +295,10 @@ The server implements a sophisticated task execution workflow designed for perfo
    - Once the agent process starts, the mutex is released since the agent handles snapshot creation
 
 3. **Configuration Policy**:
-   - The server does not specify policy flags (e.g., sandbox, runtime) to launched processes, relying instead on the configuration system
-   - If the server is launched with `--config <path>`, it forwards this parameter to both `ah agent start` and `ah agent record`
-   - This allows server administrators to specify consistent configuration across all agent executions via config files
-   - Individual task requests cannot override server-level configuration policies
+   - The server supports sandbox configuration per-request via the `sandbox` field, allowing clients to specify security isolation requirements
+   - Server-level defaults can be configured via `--config <path>`, which is forwarded to both `ah agent start` and `ah agent record`
+   - Request-level `sandbox` settings are merged with server defaults, with request settings taking precedence
+   - Server administrators can enforce minimum security requirements through server configuration that cannot be weakened by client requests
 
 4. **Agent Command Integration**:
    - Tasks are executed using `ah agent record --session-id <id> -- <agent_command>`
@@ -401,6 +518,64 @@ Additional event types for agent activity:
 ```
 
 `diff` events are emitted automatically whenever the passthrough recorder detects a completed file write: Harbor takes a snapshot, computes the diff against the previous snapshot for the touched file, and streams the diff over SSE (and ACP). Clients can render these diffs immediately without re-fetching files. For very large files, Harbor may send truncated diffs along with a hint to fetch the full diff via `GET /api/v1/sessions/{id}/diff/{file}`.
+
+**Workspace Lifecycle Events:**
+
+```json
+{
+  "type": "workspace",
+  "status": "provisioning",
+  "workingCopyMode": "overlay",
+  "provider": "agentfs",
+  "ts": "2025-01-01T12:00:00Z"
+}
+```
+
+```json
+{
+  "type": "workspace",
+  "status": "ready",
+  "mountPath": "/tmp/ah-workspace-01HVZ6K9T1...",
+  "workingCopyMode": "overlay",
+  "provider": "agentfs",
+  "ts": "2025-01-01T12:00:05Z"
+}
+```
+
+```json
+{
+  "type": "workspace",
+  "status": "error",
+  "workingCopyMode": "overlay",
+  "provider": "agentfs",
+  "error": "AgentFS daemon not running",
+  "ts": "2025-01-01T12:00:05Z"
+}
+```
+
+**Design Rationale for Async Workspace Provisioning:**
+
+Workspace provisioning is performed asynchronously for several important reasons:
+
+1. **Time-Consuming Operations**: Workspace provisioning can involve time-consuming operations such as:
+   - Creating ZFS/Btrfs filesystem snapshots
+   - Setting up OverlayFS mounts via AgentFS daemon
+   - Cloning git worktrees
+   - Provisioning devcontainers
+
+2. **HTTP Timeout Constraints**: These operations may exceed typical HTTP infrastructure timeouts (e.g., load balancers, proxies, and client libraries often timeout after 30-60 seconds). Making the task creation endpoint wait for provisioning could cause spurious failures.
+
+3. **Progressive Status Updates**: By emitting workspace lifecycle events via SSE, clients receive real-time visibility into provisioning progress and can display appropriate UI feedback.
+
+**Client Integration Pattern:**
+
+Clients that need to wait for workspace provisioning to complete should:
+
+1. Subscribe to the session's SSE event stream (`GET /api/v1/sessions/{id}/events`)
+2. Wait for a `workspace` event with `status: "ready"` before performing workspace-dependent operations
+3. Handle `status: "error"` events gracefully with appropriate error messages
+
+The `mountPath` field in the `ready` event provides the actual filesystem path where the isolated workspace is mounted, which may differ from the source repository path depending on the `workingCopyMode` used.
 
 **Large diff truncation rules**
 
@@ -1896,6 +2071,7 @@ SSE event taxonomy for sessions:
 ```json
 { "type": "status",  "status": "provisioning", "ts": "..." }
 { "type": "log",     "level": "info", "message": "Running tests...", "ts": "..." }
+{ "type": "workspace", "status": "provisioning|ready|error", "mountPath": "...", "workingCopyMode": "overlay|snapshot|git_worktree|in_place", "provider": "agentfs|zfs|btrfs|git", "error": "...", "ts": "..." }
 { "type": "moment",  "snapshotId": "snap-01H...", "note": "post-fence", "ts": "..." }
 { "type": "delivery", "mode": "pr", "url": "https://github.com/.../pull/123", "ts": "..." }
 { "type": "fenceStarted",  "snapshotId": "snap-01H...", "ts": "..." }

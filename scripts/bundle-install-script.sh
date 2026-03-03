@@ -68,7 +68,7 @@ cat >"$OUTPUT_DIR/install.sh" <<HEADER_EOF
 # --- BUNDLED INSTALL SCRIPT ---
 # This is an auto-generated bundled version. For development, see install/ directory.
 #
-# Usage: curl -fsSL https://install.agent-harbor.com/install.sh | bash
+# Usage: curl -fsSL https://install.agent-harbor.com | bash
 
 set -euo pipefail
 
@@ -97,6 +97,14 @@ if [[ -n "${STORE_PATH_x86_64_linux:-}" ]] || [[ -n "${STORE_PATH_aarch64_darwin
     fi
   done
 fi
+
+# Inject agent bundle store paths
+for var in STORE_PATH_AGENTS_x86_64_linux STORE_PATH_AGENTS_aarch64_darwin; do
+  val="${!var:-}"
+  if [[ -n "$val" ]]; then
+    sed -i "s|${var}=\"\${${var}:-}\"|${var}=\"\${${var}:-${val}}\"|" "$OUTPUT_DIR/install.sh"
+  fi
+done
 
 # Add embedded backend marker
 cat >>"$OUTPUT_DIR/install.sh" <<'BACKEND_MARKER'
@@ -142,6 +150,9 @@ VERBOSE="${VERBOSE:-false}"
 NO_CONFIRM="${NO_CONFIRM:-false}"
 export NO_CONFIRM
 
+# Agent installation: "yes", "no", or empty (prompt interactively)
+INSTALL_AGENTS="${INSTALL_AGENTS:-}"
+
 # Debug logging
 debug() {
   if [[ "$VERBOSE" == "true" ]]; then
@@ -180,13 +191,15 @@ usage() {
 Agent Harbor Installation Script
 
 Usage:
-  curl -fsSL https://install.agent-harbor.com/install.sh | bash
-  curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- [OPTIONS]
+  curl -fsSL https://install.agent-harbor.com | bash
+  curl -fsSL https://install.agent-harbor.com | bash -s -- [OPTIONS]
 
 Options:
   --nix               Force Nix-based installation
   --native            Force native package manager installation
   --auto              Auto-detect best method (default: prefer native)
+  --with-agents       Install AI coding agents without prompting (Nix only)
+  --without-agents    Skip AI coding agent installation (Nix only)
   --variant NAME      Package variant (agent-harbor, agent-harbor-cli, agent-harbor-fs)
   --version VERSION   Specific version to install (default: latest)
   --yes, -y           Skip confirmation prompts (same as --no-confirm)
@@ -208,6 +221,8 @@ parse_args() {
     --auto) INSTALL_MODE="auto"; shift ;;
     --variant) PACKAGE_VARIANT="$2"; shift 2 ;;
     --version) VERSION="$2"; shift 2 ;;
+    --with-agents) INSTALL_AGENTS="yes"; shift ;;
+    --without-agents) INSTALL_AGENTS="no"; shift ;;
     --yes|-y) NO_CONFIRM="true"; shift ;;
     --no-confirm) NO_CONFIRM="true"; shift ;;
     --verbose) VERBOSE="true"; shift ;;
@@ -299,9 +314,19 @@ main() {
   info "Mode: $INSTALL_MODE | Version: $VERSION | Variant: $PACKAGE_VARIANT | Confirm: $confirm_status"
 
   case "$INSTALL_MODE" in
-    nix) try_nix_install || die "Nix install failed" ;;
+    nix)
+      try_nix_install || die "Nix install failed"
+      # Offer AI coding agent installation (Nix only)
+      prompt_agent_install || true
+      ;;
     native) try_native_install || die "Native install failed" ;;
-    auto) auto_install || die "Installation failed" ;;
+    auto)
+      auto_install || die "Installation failed"
+      # Offer agents if Nix was used (auto may have chosen Nix)
+      if [[ "$INSTALL_MODE" == "nix" ]] || check_nix_installed 2>/dev/null; then
+        prompt_agent_install || true
+      fi
+      ;;
     *) die "Unknown mode: $INSTALL_MODE" ;;
   esac
 
@@ -313,5 +338,13 @@ main "$@"
 BASH
 
 chmod +x "$OUTPUT_DIR/install.sh"
+
+# Ensure the domain root serves the installer content directly.
+# Cloudflare Pages applies this rewrite so `curl https://install.agent-harbor.com`
+# returns the bundled script without requiring `/install.sh`.
+cat >"$OUTPUT_DIR/_redirects" <<'REDIRECTS'
+/ /install.sh 200
+REDIRECTS
+
 echo "Bundled install script generated at: $OUTPUT_DIR/install.sh"
 echo "Script size: $(wc -c <"$OUTPUT_DIR/install.sh") bytes"

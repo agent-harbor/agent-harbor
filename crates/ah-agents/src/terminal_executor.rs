@@ -163,12 +163,31 @@ pub struct TerminalHandle {
     /// Contains total output bytes, line count, etc. Note that PTY output
     /// merges stdout/stderr, so stdout_bytes contains combined output.
     output_stats: Arc<Mutex<Option<OutputStats>>>,
+
+    /// Captured output content from the terminal execution.
+    /// This buffer is populated in real-time as the command runs.
+    output_buffer: Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 impl TerminalHandle {
     /// Check if the terminal is still running.
     pub async fn is_running(&self) -> bool {
         *self.running.lock().await
+    }
+
+    /// Get the captured output content as a string.
+    /// Returns empty string if output cannot be read or is not valid UTF-8.
+    pub fn get_output(&self) -> String {
+        self.output_buffer
+            .lock()
+            .ok()
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// Get the captured output content as raw bytes.
+    pub fn get_output_bytes(&self) -> Vec<u8> {
+        self.output_buffer.lock().ok().map(|buf| buf.clone()).unwrap_or_default()
     }
 }
 
@@ -262,11 +281,16 @@ impl TerminalCommandExecutor {
             .unwrap_or_else(|_| "ah".to_string());
 
         // Build sandbox arguments
+        // We add `--fs-snapshots disable` because the workspace is already prepared at the
+        // agent session level. Per-command sandbox execution should only enforce network/process
+        // isolation, not re-prepare workspace snapshots which is expensive and causes timeouts.
         let mut sandbox_args = vec![
             "agent".to_string(),
             "sandbox".to_string(),
             "--type".to_string(),
             "local".to_string(),
+            "--fs-snapshots".to_string(),
+            "disable".to_string(),
         ];
 
         // Add network flag if enabled
@@ -426,6 +450,11 @@ impl TerminalCommandExecutor {
             "Creating terminal execution"
         );
 
+        // Create output buffer to capture terminal output for programmatic retrieval.
+        // This is separate from the session socket backlog and can be read even after completion.
+        let output_buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output_buffer_for_recorder = output_buffer.clone();
+
         // Create PassthroughRecorder config
         // Note: We import ah_recorder types here. The ah-recorder dependency
         // must be added to Cargo.toml
@@ -441,6 +470,7 @@ impl TerminalCommandExecutor {
                 as u64,
             session_socket_max_bytes: self.config.output_byte_limit.unwrap_or(4 * 1024 * 1024)
                 as usize,
+            output_buffer: Some(output_buffer_for_recorder),
             ..Default::default()
         };
 
@@ -631,6 +661,7 @@ impl TerminalCommandExecutor {
             running,
             exit_status,
             output_stats,
+            output_buffer,
         };
 
         // Store in active terminals
@@ -716,6 +747,24 @@ impl TerminalCommandExecutor {
             None
         }
     }
+
+    /// Get the captured output content of a terminal execution as a string.
+    ///
+    /// This returns the accumulated output that has been captured from the PTY.
+    /// The output is available in real-time (can be called while terminal is running)
+    /// and persists after the terminal exits.
+    ///
+    /// Returns empty string if:
+    /// - The terminal doesn't exist
+    /// - Output cannot be read (lock contention)
+    /// - Output is not valid UTF-8 (lossy conversion returns partial content)
+    pub async fn get_output(&self, execution_id: &str) -> String {
+        if let Some(handle) = self.get_terminal(execution_id).await {
+            handle.get_output()
+        } else {
+            String::new()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -760,6 +809,7 @@ mod tests {
             running: running.clone(),
             exit_status: Arc::new(Mutex::new(None)),
             output_stats: Arc::new(Mutex::new(None)),
+            output_buffer: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
 
         assert!(handle.is_running().await);

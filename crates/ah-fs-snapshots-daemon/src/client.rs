@@ -50,6 +50,33 @@ pub fn get_default_mount_point() -> String {
     ah_domain_types::get_default_mount_point().to_string_lossy().to_string()
 }
 
+/// Get the platform-specific default FUSE runtime directory.
+///
+/// This is a convenience function that delegates to `DaemonPaths::default().fuse_runtime_dir()`.
+///
+/// The FUSE runtime directory stores daemon state files (config, logs, pid, status)
+/// and must be separate from the FUSE mount point to avoid being shadowed.
+///
+/// In production mode, returns a well-known system path shared across all workspaces.
+/// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
+///
+/// The path can be overridden via the `AGENTFS_FUSE_RUNTIME_DIR` environment variable.
+pub fn get_default_fuse_runtime_dir() -> String {
+    ah_domain_types::get_default_fuse_runtime_dir().to_string_lossy().to_string()
+}
+
+/// Get the platform-specific default log directory for daemon logs.
+///
+/// This is a convenience function that delegates to `DaemonPaths::default().log_dir()`.
+///
+/// In production mode, returns a well-known system path shared across all workspaces.
+/// In dev mode (`AH_DEV_MODE=1`), returns a worktree-isolated path to prevent conflicts.
+///
+/// The path can be overridden via the `AH_FS_SNAPSHOTS_LOG_DIR` environment variable.
+pub fn get_default_log_dir() -> String {
+    ah_domain_types::get_default_log_dir().to_string_lossy().to_string()
+}
+
 /// Client for communicating with the filesystem snapshots daemon.
 #[derive(Clone, Debug)]
 pub struct DaemonClient {
@@ -278,14 +305,17 @@ impl DaemonClient {
     }
 
     /// Create a Btrfs snapshot.
-    pub fn snapshot_btrfs(&self, source: &str, destination: &str) -> Result<(), DaemonError> {
+    ///
+    /// Returns the path of the created snapshot on success.
+    pub fn snapshot_btrfs(&self, source: &str, destination: &str) -> Result<String, DaemonError> {
         let response = self.send_request(Request::snapshot_btrfs(
             source.to_string(),
             destination.to_string(),
         ))?;
 
         match response {
-            Response::Success(_) => Ok(()),
+            Response::Success(_) => Ok(destination.to_string()),
+            Response::SuccessWithPath(path) => Ok(String::from_utf8_lossy(&path).to_string()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
             )),

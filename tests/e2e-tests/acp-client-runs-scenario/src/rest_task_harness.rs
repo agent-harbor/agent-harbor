@@ -42,18 +42,18 @@
 //!                                                                   → TestEvent conversion
 //! ```
 
-use crate::local_task_harness::ensure_minimal_git_repo;
-use crate::port_allocator::allocate_port;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
+use ah_config_types::sandbox::SandboxConfig;
 use ah_core::rest_task_manager::GenericRestTaskManager;
 use ah_core::task_manager::TaskManager;
 use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
-    CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    CreateTaskRequest, LlmProviderConfig, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
+    RuntimeType,
 };
 use ah_rest_client::{RestClient, auth::AuthConfig};
-use ah_rest_server::{Server, config::ServerConfig, mock_dependencies::RealAgentDependencies};
+use ah_rest_server::{Server, config::ServerConfig, dependencies::DefaultServerDependencies};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -200,14 +200,55 @@ pub struct RestTaskHarness {
     /// Spawn mode controlling how agents are launched
     spawn_mode: SpawnMode,
 
-    /// Working directory for the test
+    /// Working directory for the test (may be original source or isolated path)
     working_dir: PathBuf,
+
+    /// Original source repository path (for git_worktree mode, tracks the source).
+    /// This is where the test verifies that writes do NOT appear.
+    source_path: Option<PathBuf>,
+
+    /// Git worktree path (when using git_worktree isolation).
+    /// This is where the agent actually writes files.
+    worktree_path: Option<PathBuf>,
 
     /// Timeout for operations (from spawn_mode or explicit override)
     timeout: Duration,
 
     /// The prompt to send to the agent
     prompt: String,
+
+    /// Working copy mode for filesystem isolation.
+    ///
+    /// Controls how the workspace is prepared for the agent:
+    /// - `"in_place"`: Execute directly in the specified workspace_path (no isolation)
+    /// - `"git_worktree"`: Create a git worktree for isolation
+    /// - `"overlay"`: Use OverlayFS or AgentFS for copy-on-write isolation
+    /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
+    working_copy_mode: Option<String>,
+
+    /// Sandbox configuration for security isolation.
+    ///
+    /// Controls the security sandbox environment in which the agent executes,
+    /// including network access, filesystem isolation, container/VM support,
+    /// resource limits, and path restrictions.
+    sandbox_config: Option<SandboxConfig>,
+
+    /// Git commit hash for workspace provisioning.
+    ///
+    /// Required by TaskExecutor for workspace provisioning. Should be the HEAD
+    /// commit of the repository passed as workspace_path.
+    commit_hash: Option<String>,
+
+    /// Directory for component debug logs.
+    ///
+    /// When set, mock-agent logs are written to `{log_dir}/mock-agent.log`.
+    log_dir: Option<PathBuf>,
+
+    /// LLM provider configuration for agent execution.
+    ///
+    /// When set, the server configures the agent with the appropriate environment
+    /// variables for the specified LLM provider (base URL, API key, etc.).
+    llm_provider: Option<LlmProviderConfig>,
 
     /// REST server instance (spawned when needed)
     server: Option<Server>,
@@ -236,8 +277,12 @@ impl std::fmt::Debug for RestTaskHarness {
         f.debug_struct("RestTaskHarness")
             .field("spawn_mode", &self.spawn_mode)
             .field("working_dir", &self.working_dir)
+            .field("source_path", &self.source_path)
+            .field("worktree_path", &self.worktree_path)
             .field("timeout", &self.timeout)
             .field("prompt", &self.prompt)
+            .field("working_copy_mode", &self.working_copy_mode)
+            .field("sandbox_config", &self.sandbox_config)
             .field("session_id", &self.session_id)
             .field("server_addr", &self.server_addr)
             .field("all_events_count", &self.all_events.len())
@@ -268,8 +313,15 @@ impl RestTaskHarness {
             scenario: Some(scenario),
             spawn_mode: SpawnMode::Simulation { scenario_path },
             working_dir,
+            source_path: None,
+            worktree_path: None,
             timeout,
             prompt: "Test scenario execution".to_string(),
+            working_copy_mode: None,
+            sandbox_config: None,
+            commit_hash: None,
+            log_dir: None,
+            llm_provider: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -297,8 +349,15 @@ impl RestTaskHarness {
             scenario: None,
             spawn_mode,
             working_dir,
+            source_path: None,
+            worktree_path: None,
             timeout,
             prompt,
+            working_copy_mode: None,
+            sandbox_config: None,
+            commit_hash: None,
+            log_dir: None,
+            llm_provider: None,
             server: None,
             server_addr: None,
             rest_client: None,
@@ -320,17 +379,38 @@ impl RestTaskHarness {
     }
 
     /// Build the ACP launch command based on the current spawn mode.
+    ///
+    /// If `log_dir` is set, adds logging parameters:
+    /// - `--log-level debug --log-file {log_dir}/mock-agent.log`
     fn build_launch_command(&self) -> Result<AcpLaunchCommand> {
         match &self.spawn_mode {
             SpawnMode::Simulation { scenario_path } => {
-                // Simulation mode: use mock-agent with scenario file
-                let mock_agent_cmd = format!("mock-agent --scenario {}", scenario_path.display());
+                // Simulation mode: use mock-agent with scenario file.
+                // Use --disable-follower to send raw commands (e.g., sh -c "curl ...")
+                // instead of wrapping them with `ah show-sandbox-execution`, which is
+                // meant for clients (like TUI) to display output, not for server execution.
+                let mut mock_agent_cmd = format!(
+                    "mock-agent --disable-follower --scenario {}",
+                    scenario_path.display()
+                );
+
+                // Add logging parameters if log_dir is set
+                if let Some(ref log_dir) = self.log_dir {
+                    let log_file = log_dir.join("mock-agent.log");
+                    mock_agent_cmd.push_str(&format!(
+                        " --log-level debug --log-file {}",
+                        log_file.display()
+                    ));
+                }
+
                 info!("Simulation mode agent command: {}", mock_agent_cmd);
                 AcpLaunchCommand::from_command_string(&mock_agent_cmd)
                     .map_err(|e| anyhow::anyhow!("Failed to parse mock-agent command: {}", e))
             }
             SpawnMode::RealAgent { agent_command, .. } => {
                 // Real agent mode: use the configured command
+                // Note: logging parameters for real agents are handled by the caller
+                // (e.g., via LLM API Proxy configuration)
                 info!("Real agent mode command: {}", agent_command);
                 AcpLaunchCommand::from_command_string(agent_command)
                     .map_err(|e| anyhow::anyhow!("Failed to parse agent command: {}", e))
@@ -347,37 +427,52 @@ impl RestTaskHarness {
 
         info!("Starting REST server for testing");
 
-        // Allocate a real port so we know the address before the server starts
-        // (Server::addr() only returns the config address, not the actual bound address)
-        let port = allocate_port().await.context("Failed to allocate port for REST server")?;
-        let bind_addr: SocketAddr = format!("127.0.0.1:{}", port).parse()?;
-
-        // Create server config with allocated port
+        // Create server config with port 0 for dynamic allocation and UNIQUE database file.
+        // CRITICAL: We use a unique temp file database to ensure each test cell
+        // has an ISOLATED database. The default ":memory:" uses cache=shared
+        // which causes all in-memory DBs in the process to share the same
+        // underlying database - leading to cross-cell executor interference
+        // where cell 1's executor picks up cell 2's sessions.
+        //
+        // Using a temp file database ensures complete isolation between cells.
+        let unique_db_path = std::env::temp_dir().join(format!(
+            "ah_test_db_{}.sqlite",
+            uuid::Uuid::new_v4().as_simple()
+        ));
         let config = ServerConfig {
-            bind_addr,
+            bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
             enable_cors: true, // Enable CORS for testing
+            database_path: unique_db_path.to_string_lossy().to_string(),
             ..Default::default()
         };
 
-        // Create dependencies with real agent spawning via AcpBridge.
-        // When sessions are created with acp_stdio_launch_command, the AcpBridge
-        // will spawn the actual mock-agent process and handle ACP communication.
-        // This enables the full M3 event flow:
-        //   mock-agent → AcpBridge → SessionStore → SSE → RestTaskManager
-        let deps = RealAgentDependencies::new(config.clone(), self.working_dir.clone())
+        // Use DefaultServerDependencies to exercise the production code path.
+        //
+        // This uses TaskExecutor for agent spawning, which:
+        // - Applies sandbox configuration via CLI args (--sandbox, --network-access, etc.)
+        // - Handles workspace provisioning via `ah agent start --working-copy <mode>`
+        // - Supports acp_stdio_launch_command for custom agent commands (e.g., mock-agent)
+        //
+        // The workspace_path and working_copy_mode come from the CreateTaskRequest,
+        // and the TaskExecutor uses them to provision the workspace before spawning the agent.
+        let deps = DefaultServerDependencies::new(config.clone())
             .await
-            .context("Failed to create real agent dependencies")?;
+            .context("Failed to create server dependencies")?;
 
-        // Create and start the server
+        // Create the server
         let server = Server::with_state(config, deps.into_state())
             .await
             .context("Failed to create server")?;
 
-        info!("REST server starting on {}", bind_addr);
+        // Bind to get the actual address (eliminates race condition with port 0)
+        let bound_server = server.bind().await.context("Failed to bind server")?;
+        let bind_addr = bound_server.local_addr();
+
+        info!("REST server bound to {}", bind_addr);
 
         // Spawn server in background
         let _server_handle = tokio::spawn(async move {
-            if let Err(e) = server.run().await {
+            if let Err(e) = bound_server.serve().await {
                 warn!("REST server error: {}", e);
             }
         });
@@ -385,8 +480,8 @@ impl RestTaskHarness {
         // Store server address
         self.server_addr = Some(bind_addr);
 
-        // Give server a moment to fully start
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Give server a moment to fully start accepting connections
+        tokio::time::sleep(Duration::from_millis(100)).await;
 
         Ok(())
     }
@@ -465,7 +560,7 @@ impl RestTaskHarness {
                 mode: RepoMode::Git,
                 url: Some(repo_url),
                 branch: Some("main".to_string()),
-                commit: None,
+                commit: self.commit_hash.clone(),
             },
             runtime: RuntimeConfig {
                 runtime_type: RuntimeType::Local,
@@ -473,9 +568,14 @@ impl RestTaskHarness {
                 resources: None,
             },
             workspace: None,
-            workspace_path: None,
-            working_copy_mode: None,
+            // Set workspace_path so the server can provision the workspace
+            // based on working_copy_mode (git_worktree, overlay, snapshot, etc.)
+            workspace_path: Some(self.working_dir.to_string_lossy().to_string()),
+            working_copy_mode: self.working_copy_mode.clone(),
+            sandbox: self.sandbox_config.clone(),
             agents: vec![agent_choice],
+            llm_provider: self.llm_provider.clone(),
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
@@ -497,6 +597,57 @@ impl RestTaskHarness {
         let session_id = response.session_ids[0].clone();
         info!("Task created successfully with session ID: {}", session_id);
 
+        // Query the session to get the provisioned workspace path.
+        // The server provisions the workspace synchronously during create_task,
+        // so by the time the REST call returns, the session should have the
+        // updated mount_path.
+        //
+        // For async provisioning modes (overlay, snapshot, git_worktree), the
+        // workspace events are emitted during task creation but may not be
+        // received by broadcast since we subscribe after the events are sent.
+        // Instead, we query the session directly which has the definitive state.
+        if let Ok(session) = rest_client.get_session(&session_id).await {
+            let mount_path = &session.workspace.mount_path;
+            info!(
+                "Session workspace mount_path: '{}' (mode: {:?})",
+                mount_path, self.working_copy_mode
+            );
+
+            if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
+                let provisioned_path = PathBuf::from(mount_path);
+                // Only treat as provisioned workspace if the path is DIFFERENT from working_dir.
+                // For in_place mode, mount_path == working_dir, so we should NOT set worktree_path
+                // (otherwise cleanup would try to remove the original workspace as a worktree).
+                let is_provisioned = provisioned_path != self.working_dir;
+                if is_provisioned && provisioned_path.exists() {
+                    info!(
+                        "Server provisioned workspace at: {}",
+                        provisioned_path.display()
+                    );
+                    self.worktree_path = Some(provisioned_path);
+                    // Store the source path for cleanup - the original repo is at working_dir
+                    self.source_path = Some(self.working_dir.clone());
+                } else if !is_provisioned {
+                    debug!(
+                        "in_place mode: mount_path == working_dir, no separate worktree: {}",
+                        provisioned_path.display()
+                    );
+                } else {
+                    warn!(
+                        "Workspace path {} does not exist, using working_dir",
+                        mount_path
+                    );
+                }
+            } else {
+                debug!(
+                    "No provisioned workspace path, using working_dir: {}",
+                    self.working_dir.display()
+                );
+            }
+        } else {
+            warn!("Failed to query session {}, using working_dir", session_id);
+        }
+
         self.session_id = Some(session_id);
 
         Ok(())
@@ -514,26 +665,73 @@ impl RestTaskHarness {
 
         let mut events = Vec::new();
         let timeout_duration = self.timeout;
+        // Grace period to collect remaining events after terminal state.
+        // Events from multiple sources (recorder, ACP session) may arrive out of order,
+        // with ToolResult events arriving after Status(Completed).
+        let grace_period = Duration::from_millis(200);
+        let mut terminal_seen = false;
+        // Maximum events to collect after terminal state to prevent infinite loop
+        let max_post_terminal_events = 50;
+        let mut post_terminal_count = 0;
 
         info!("Collecting events with timeout: {:?}", timeout_duration);
 
-        // Collect events until we hit a terminal state or timeout
+        // Collect events until we hit a terminal state (plus grace period) or timeout
         loop {
-            let event_result = tokio::time::timeout(timeout_duration, rx.recv()).await;
+            // Use shorter timeout after terminal state to drain remaining events quickly
+            let current_timeout = if terminal_seen {
+                grace_period
+            } else {
+                timeout_duration
+            };
+            let event_result = tokio::time::timeout(current_timeout, rx.recv()).await;
 
             match event_result {
                 Ok(Ok(task_event)) => {
                     debug!("Received task event: {:?}", task_event);
 
+                    // Capture workspace path from WorkspacePrepared event
+                    // This is the authoritative source for the provisioned workspace path
+                    // since workspace provisioning happens asynchronously after task creation.
+                    if let ah_core::task_manager::SessionEvent::WorkspacePrepared {
+                        ref working_dir,
+                        ..
+                    } = task_event
+                    {
+                        info!(
+                            "Received WorkspacePrepared event with path: {}",
+                            working_dir.display()
+                        );
+                        if working_dir.exists() && working_dir != &self.working_dir {
+                            self.worktree_path = Some(working_dir.clone());
+                            self.source_path = Some(self.working_dir.clone());
+                            info!(
+                                "Updated worktree_path from WorkspacePrepared event: {}",
+                                working_dir.display()
+                            );
+                        }
+                    }
+
                     // Convert SessionEvent to TestEvent
                     if let Some(test_event) = self.convert_session_event(task_event) {
                         events.push(test_event.clone());
 
+                        if terminal_seen {
+                            post_terminal_count += 1;
+                            if post_terminal_count >= max_post_terminal_events {
+                                info!("Reached max post-terminal events, finishing");
+                                break;
+                            }
+                        }
+
                         // Check if this is a terminal status event
                         if let TestEvent::Status { state, .. } = &test_event {
                             if state.is_terminal() {
-                                info!("Received terminal state: {:?}", state);
-                                break;
+                                info!(
+                                    "Received terminal state: {:?}, collecting remaining events",
+                                    state
+                                );
+                                terminal_seen = true;
                             }
                         }
                     }
@@ -547,13 +745,22 @@ impl RestTaskHarness {
                     break;
                 }
                 Err(_) => {
-                    warn!("Timeout waiting for events");
+                    if terminal_seen {
+                        // Grace period expired - all events collected
+                        debug!("Grace period expired after terminal state, finishing");
+                    } else {
+                        warn!("Timeout waiting for events");
+                    }
                     break;
                 }
             }
         }
 
-        info!("Collected {} events", events.len());
+        info!(
+            "Collected {} events (terminal_seen: {})",
+            events.len(),
+            terminal_seen
+        );
 
         Ok(events)
     }
@@ -659,7 +866,22 @@ impl RestTaskHarness {
             SessionEvent::SandboxCommandStarted { .. } => None,
             SessionEvent::SandboxCommandCompleted { .. } => None,
             SessionEvent::RawAcpMessage { .. } => None,
-            SessionEvent::WorkspacePrepared { .. } => None,
+
+            // Workspace lifecycle events - convert to TestEvent::Workspace
+            // The core SessionEvent has WorkspacePrepared which represents a "ready" state
+            SessionEvent::WorkspacePrepared {
+                working_dir,
+                working_copy,
+                provider,
+                ts,
+            } => Some(TestEvent::Workspace {
+                status: "ready".to_string(),
+                mount_path: Some(working_dir.to_string_lossy().to_string()),
+                working_copy_mode: Some(working_copy),
+                provider: Some(provider),
+                error: None,
+                ts,
+            }),
             // Fine-grained command trace events
             SessionEvent::CommandStart { .. } => None,
             SessionEvent::CommandChunk { .. } => None,
@@ -724,20 +946,6 @@ impl TestHarness for RestTaskHarness {
         Ok(events)
     }
 
-    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()> {
-        info!(
-            "RestTaskHarness: inject_tool_result({}, {})",
-            tool_id, result
-        );
-
-        // TODO: Implement tool result injection through REST API
-        // This would use POST /api/v1/sessions/{id}/tool-result or similar endpoint
-
-        warn!("RestTaskHarness: tool result injection not yet implemented");
-
-        Ok(())
-    }
-
     fn last_stop_reason(&self) -> Option<StopReason> {
         self.last_stop_reason
     }
@@ -750,10 +958,78 @@ impl TestHarness for RestTaskHarness {
         self.rest_client = None;
         self.session_id = None;
 
+        // Clean up git worktree if one was created
+        if let Some(ref worktree_path) = self.worktree_path {
+            if let Some(ref source_path) = self.source_path {
+                info!("Cleaning up git worktree at {:?}", worktree_path);
+
+                // Remove the worktree using git command
+                let output = std::process::Command::new("git")
+                    .args(["worktree", "remove", "--force"])
+                    .arg(worktree_path)
+                    .current_dir(source_path)
+                    .output();
+
+                match output {
+                    Ok(output) if output.status.success() => {
+                        info!("Successfully removed git worktree");
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        warn!("Failed to remove git worktree: {}", stderr);
+                        // Try to remove the directory manually as fallback
+                        if worktree_path.exists() {
+                            let _ = std::fs::remove_dir_all(worktree_path);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Failed to execute git worktree remove: {}", e);
+                        // Try to remove the directory manually as fallback
+                        if worktree_path.exists() {
+                            let _ = std::fs::remove_dir_all(worktree_path);
+                        }
+                    }
+                }
+
+                // Also prune any dangling worktree references
+                let _ = std::process::Command::new("git")
+                    .args(["worktree", "prune"])
+                    .current_dir(source_path)
+                    .output();
+            }
+        }
+
         // Note: The server will be cleaned up when the handle is dropped
         // In a production implementation, we would explicitly stop the server
 
         Ok(())
+    }
+}
+
+// Additional methods for RestTaskHarness (not part of TestHarness trait)
+impl RestTaskHarness {
+    /// Get the source path (original repository) for git_worktree mode verification.
+    ///
+    /// In git_worktree mode, this returns the original repository path where
+    /// writes should NOT appear. Returns None for non-isolated modes.
+    pub fn source_path(&self) -> Option<&PathBuf> {
+        self.source_path.as_ref()
+    }
+
+    /// Get the worktree path (isolated working directory) for git_worktree mode.
+    ///
+    /// In git_worktree mode, this returns the worktree path where the agent
+    /// actually operates. Returns None for non-isolated modes.
+    pub fn worktree_path(&self) -> Option<&PathBuf> {
+        self.worktree_path.as_ref()
+    }
+
+    /// Get the effective working directory where the agent operates.
+    ///
+    /// For isolated modes (git_worktree), this returns the isolated path.
+    /// For in_place mode, this returns the original working_dir.
+    pub fn effective_working_dir(&self) -> &PathBuf {
+        self.worktree_path.as_ref().unwrap_or(&self.working_dir)
     }
 }
 
@@ -793,6 +1069,37 @@ pub struct RestTaskHarnessBuilder {
 
     /// Prompt to send to the agent
     prompt: Option<String>,
+
+    /// Working copy mode for filesystem isolation.
+    ///
+    /// Controls how the workspace is prepared for the agent:
+    /// - `"in_place"`: Execute directly in the specified workspace_path (no isolation)
+    /// - `"git_worktree"`: Create a git worktree for isolation
+    /// - `"overlay"`: Use OverlayFS or AgentFS for copy-on-write isolation
+    /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
+    working_copy_mode: Option<String>,
+
+    /// Sandbox configuration for security isolation.
+    sandbox_config: Option<SandboxConfig>,
+
+    /// Git commit hash for workspace provisioning.
+    ///
+    /// Required by TaskExecutor for workspace provisioning. Should be the HEAD
+    /// commit of the repository passed as workspace_path.
+    commit_hash: Option<String>,
+
+    /// Directory for component debug logs.
+    ///
+    /// When set, mock-agent and other components write debug-level logs to files:
+    /// - `mock-agent.log` - Mock agent logs (--log-level debug --log-file)
+    /// - `rest-server.log` - REST server logs (captured stderr)
+    log_dir: Option<PathBuf>,
+
+    /// LLM provider configuration for agent execution.
+    ///
+    /// When set, the server configures the agent with the appropriate environment
+    /// variables for the specified LLM provider (base URL, API key, etc.).
+    llm_provider: Option<LlmProviderConfig>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -805,6 +1112,11 @@ impl RestTaskHarnessBuilder {
             working_dir: None,
             timeout: None,
             prompt: None,
+            working_copy_mode: None,
+            sandbox_config: None,
+            commit_hash: None,
+            log_dir: None,
+            llm_provider: None,
         }
     }
 
@@ -833,6 +1145,11 @@ impl RestTaskHarnessBuilder {
             working_dir: None,
             timeout: None,
             prompt: None,
+            working_copy_mode: None,
+            sandbox_config: None,
+            commit_hash: None,
+            log_dir: None,
+            llm_provider: None,
         }
     }
 
@@ -843,6 +1160,11 @@ impl RestTaskHarnessBuilder {
             working_dir: None,
             timeout: None,
             prompt: None,
+            working_copy_mode: None,
+            sandbox_config: None,
+            commit_hash: None,
+            log_dir: None,
+            llm_provider: None,
         }
     }
 
@@ -872,6 +1194,159 @@ impl RestTaskHarnessBuilder {
         self
     }
 
+    /// Set the working copy mode for filesystem isolation.
+    ///
+    /// Controls how the workspace is prepared for the agent:
+    /// - `"in_place"`: Execute directly in the specified workspace_path (no isolation)
+    /// - `"git_worktree"`: Create a git worktree for isolation
+    /// - `"overlay"`: Use OverlayFS or AgentFS for copy-on-write isolation
+    /// - `"snapshot"`: Use filesystem snapshots (ZFS/Btrfs) for isolation
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .working_copy_mode("overlay")
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn working_copy_mode(mut self, mode: impl Into<String>) -> Self {
+        self.working_copy_mode = Some(mode.into());
+        self
+    }
+
+    /// Set the sandbox configuration for security isolation.
+    ///
+    /// Controls the security sandbox environment in which the agent executes,
+    /// including network access, filesystem isolation, container/VM support,
+    /// resource limits, and path restrictions.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// use ah_config_types::sandbox::SandboxConfig;
+    ///
+    /// let mut sandbox = SandboxConfig::default();
+    /// sandbox.allow_network = Some(false);
+    ///
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .sandbox_config(sandbox)
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn sandbox_config(mut self, config: SandboxConfig) -> Self {
+        self.sandbox_config = Some(config);
+        self
+    }
+
+    /// Set the git commit hash for workspace provisioning.
+    ///
+    /// Required by TaskExecutor for workspace provisioning when using
+    /// DefaultServerDependencies. Should be the HEAD commit of the
+    /// repository passed as workspace_path.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .commit_hash("abc123def456")
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn commit_hash(mut self, hash: impl Into<String>) -> Self {
+        self.commit_hash = Some(hash.into());
+        self
+    }
+
+    /// Set the directory for component debug logs.
+    ///
+    /// When set, components write debug-level logs to files in this directory:
+    /// - `mock-agent.log` - Mock agent logs (--log-level debug --log-file)
+    /// - `rest-server.log` - REST server logs (captured stderr)
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .log_dir("/tmp/test-logs")
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn log_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.log_dir = Some(dir.into());
+        self
+    }
+
+    /// Set LLM provider configuration for agent execution.
+    ///
+    /// When set, the REST server configures the agent with appropriate environment
+    /// variables for the specified LLM provider (base URL, API key, etc.).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let llm_config = LlmProviderConfig {
+    ///     api_style: Some("openai".to_string()),
+    ///     base_url: "http://localhost:8000".to_string(),
+    ///     api_key: "test-key".to_string(),
+    ///     model: Some("gpt-4".to_string()),
+    /// };
+    ///
+    /// let harness = RestTaskHarnessBuilder::new_real_agent("opencode-local acp")
+    ///     .llm_provider(llm_config)
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn llm_provider(mut self, config: LlmProviderConfig) -> Self {
+        self.llm_provider = Some(config);
+        self
+    }
+
+    /// Set a network-isolated sandbox profile.
+    ///
+    /// Convenience method that creates a sandbox configuration with network
+    /// access disabled (loopback only).
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let harness = RestTaskHarnessBuilder::new(scenario_path)
+    ///     .sandbox_network_isolated()
+    ///     .build()
+    ///     .await?;
+    /// ```
+    pub fn sandbox_network_isolated(mut self) -> Self {
+        self.sandbox_config = Some(SandboxConfig {
+            allow_network: Some(false),
+            ..SandboxConfig::default()
+        });
+        self
+    }
+
+    /// Set a sandbox profile that allows network access.
+    ///
+    /// Convenience method that creates a sandbox configuration with network
+    /// access enabled via slirp4netns.
+    pub fn sandbox_with_network(mut self) -> Self {
+        self.sandbox_config = Some(SandboxConfig {
+            allow_network: Some(true),
+            ..SandboxConfig::default()
+        });
+        self
+    }
+
+    /// Set a sandbox profile that allows containers.
+    ///
+    /// Convenience method that creates a sandbox configuration allowing
+    /// rootless containers inside the sandbox.
+    pub fn sandbox_with_containers(mut self) -> Self {
+        self.sandbox_config = Some(SandboxConfig {
+            containers: Some(true),
+            ..SandboxConfig::default()
+        });
+        self
+    }
+
     /// Build the harness.
     ///
     /// For simulation mode, this loads the scenario file.
@@ -881,15 +1356,6 @@ impl RestTaskHarnessBuilder {
         let working_dir = self
             .working_dir
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-
-        // Ensure a minimal git repo exists so that parity tests see the same
-        // filesystem baseline (e.g. README.md) as LocalTaskHarness.
-        ensure_minimal_git_repo(&working_dir).with_context(|| {
-            format!(
-                "Failed to initialize minimal git repository in working_dir={}",
-                working_dir.display()
-            )
-        })?;
 
         match &self.spawn_mode {
             SpawnMode::Simulation { scenario_path } => {
@@ -904,8 +1370,15 @@ impl RestTaskHarnessBuilder {
                     scenario: Some(scenario),
                     spawn_mode: self.spawn_mode,
                     working_dir,
+                    source_path: None,
+                    worktree_path: None,
                     timeout,
                     prompt,
+                    working_copy_mode: self.working_copy_mode,
+                    sandbox_config: self.sandbox_config,
+                    commit_hash: self.commit_hash,
+                    log_dir: self.log_dir,
+                    llm_provider: self.llm_provider,
                     server: None,
                     server_addr: None,
                     rest_client: None,
@@ -929,8 +1402,15 @@ impl RestTaskHarnessBuilder {
                     scenario: None,
                     spawn_mode: self.spawn_mode,
                     working_dir,
+                    source_path: None,
+                    worktree_path: None,
                     timeout,
                     prompt,
+                    working_copy_mode: self.working_copy_mode,
+                    sandbox_config: self.sandbox_config,
+                    commit_hash: self.commit_hash,
+                    log_dir: self.log_dir,
+                    llm_provider: self.llm_provider,
                     server: None,
                     server_addr: None,
                     rest_client: None,

@@ -15,12 +15,12 @@ use agent_client_protocol_schema::{
 use agent_client_protocol_schema::{
     ContentBlock, RequestPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
     TerminalId, TerminalOutputRequest, TextContent, ToolCall, ToolCallContent, ToolCallLocation,
-    ToolCallStatus, ToolKind, WaitForTerminalExitRequest,
+    ToolCallStatus, ToolKind,
 };
 use ah_scenario_format::{
-    AgentFileReadsData, AgentPermissionRequestData, AgentPlanData, AssistantStep, FileEditData,
-    InitializeData, ResponseElement, Scenario, SessionStartData, TimelineEvent, ToolResultData,
-    ToolUseData, UserInputEntry,
+    AgentEditsData, AgentFileReadsData, AgentPermissionRequestData, AgentPlanData, AssistantStep,
+    FileEditSpec, InitializeData, ResponseElement, Scenario, SessionStartData, TimelineEvent,
+    ToolResultData, ToolUseData, UserInputEntry,
 };
 use anyhow::Result;
 use std::collections::HashMap;
@@ -63,7 +63,7 @@ pub enum AcpAction {
         plan: AgentPlanData,
     },
     UpdateFileEdit {
-        edit: FileEditData,
+        edit: AgentEditsData,
     },
     Status {
         status: String,
@@ -107,7 +107,7 @@ struct ActionsResult {
     permission_requests: Vec<AgentPermissionRequestData>,
     file_reads: Vec<AgentFileReadsData>,
     tool_runs: Vec<ToolReplay>,
-    file_writes: Vec<FileEditData>,
+    file_writes: Vec<FileEditSpec>,
 }
 /// ACP-ready transcript produced from a playbook.
 #[derive(Debug, Clone)]
@@ -119,7 +119,7 @@ pub struct AcpTranscript {
     pub permission_requests: Vec<AgentPermissionRequestData>,
     pub file_reads: Vec<AgentFileReadsData>,
     pub tool_runs: Vec<ToolReplay>,
-    pub file_writes: Vec<FileEditData>,
+    pub file_writes: Vec<FileEditSpec>,
     pub initialize_response: agent_client_protocol_schema::InitializeResponse,
     pub new_session_response: agent_client_protocol_schema::NewSessionResponse,
     pub cwd_override: Option<std::path::PathBuf>,
@@ -288,37 +288,50 @@ impl ScenarioAgent {
         );
         if let Some(tx) = &*self.notifier.lock().await {
             for (idx, note) in updates.into_iter().enumerate() {
-                // Add delay before each notification to simulate realistic streaming
-                // (skip delay for first notification to avoid initial lag)
-                if idx > 0 {
-                    sleep(Duration::from_millis(100)).await;
-                }
                 // Check for cancellation between notifications
                 if self.get_cancel_flag(session_id).await {
                     return true;
                 }
                 let _ = tx.send(note);
+                // Yield to allow IO loop to process - minimal overhead
+                if idx % 5 == 4 {
+                    tokio::task::yield_now().await;
+                }
             }
             return false;
         }
 
         if let Some(conn) = &*self.client_conn.lock().await {
             for (idx, note) in updates.into_iter().enumerate() {
-                // Add delay before each notification to simulate realistic streaming
-                // (skip delay for first notification to avoid initial lag)
-                if idx > 0 {
-                    sleep(Duration::from_millis(100)).await;
-                }
                 // Check for cancellation between notifications
                 if self.get_cancel_flag(session_id).await {
                     return true;
                 }
+                tracing::debug!(
+                    session_id = %session_id,
+                    idx = idx,
+                    update_type = ?std::mem::discriminant(&note.update),
+                    "stream_notifications: sending ACP notification"
+                );
+                // Send notification via the SDK
                 let _ = conn.notify(
                     CLIENT_METHOD_NAMES.session_update,
                     Some(
-                        agent_client_protocol_schema::AgentNotification::SessionNotification(note),
+                        agent_client_protocol_schema::AgentNotification::SessionNotification(
+                            note.clone(),
+                        ),
                     ),
                 );
+                // Flush stdout after each notification to ensure the client receives it
+                // before we send the response. This is critical for notifications sent
+                // just before EndTurn, as the process may be killed after the response.
+                use tokio::io::AsyncWriteExt;
+                let _ = tokio::io::stdout().flush().await;
+
+                // Yield every few notifications to give IO loop a chance to write
+                if idx % 3 == 2 {
+                    tokio::task::yield_now().await;
+                }
             }
         }
         false
@@ -445,9 +458,12 @@ impl Agent for ScenarioAgent {
         })?;
 
         let load_cap = transcript.initialize_response.agent_capabilities.load_session;
-        // Only replay historical on session/new when loadSession is not advertised.
+        // Only replay historical notifications on session/new when loadSession is not advertised.
+        // NOTE: We do NOT execute side effects (tool calls, file operations) here.
+        // Per ACP spec, session/new should only stream conversation history as notifications.
+        // Side effects are executed during session/prompt when the client is ready to process
+        // incoming requests (unlike session/new where the client blocks waiting for the response).
         if !load_cap {
-            self.replay_side_effects_for_session(&session_id).await;
             // Note: For new_session, we don't need to check cancellation return value
             // since cancellation is only relevant during prompt streaming
             let _ = self.stream_notifications(transcript.historical.clone(), &session_id).await;
@@ -468,9 +484,41 @@ impl Agent for ScenarioAgent {
 
         if !cancelled {
             if let Some(transcript) = self.get_transcript(Some(&session_id)).await {
-                self.replay_side_effects_for_session(&session_id).await;
+                // Execute side effects including terminal commands.
+                // This returns JoinHandles for any pending terminal streaming tasks.
+                let pending_terminals = self.replay_side_effects_for_session(&session_id).await;
+
                 // Stream notifications and check if cancellation occurred mid-flight
                 cancelled = self.stream_notifications(transcript.live.clone(), &session_id).await;
+
+                // CRITICAL: Yield to allow the SDK's IO loop to write queued notifications
+                // The notify() calls queue data but don't write immediately - the IO loop
+                // must run to flush the write buffer.
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+
+                // Small delay to allow the SDK's IO loop to write queued notifications
+                // before we return the PromptResponse.
+                sleep(Duration::from_millis(50)).await;
+
+                // Wait for all pending terminal tasks to complete before returning.
+                // This ensures that ToolCallUpdate notifications with terminal output
+                // are sent before we signal EndTurn, which triggers agent shutdown.
+                if !pending_terminals.is_empty() {
+                    tracing::info!(
+                        session_id = %session_id,
+                        count = pending_terminals.len(),
+                        "Waiting for pending terminal tasks to complete"
+                    );
+                    for handle in pending_terminals {
+                        let _ = handle.await;
+                    }
+                    tracing::info!(
+                        session_id = %session_id,
+                        "All pending terminal tasks completed"
+                    );
+                }
             }
         }
 
@@ -501,7 +549,9 @@ impl Agent for ScenarioAgent {
 
         if !self.is_load_replayed(&session_id).await {
             if let Some(transcript) = self.get_transcript(Some(&session_id)).await {
-                self.replay_side_effects_for_session(&session_id).await;
+                // NOTE: We do NOT execute side effects here, only stream conversation history.
+                // Per ACP spec, session/load replays conversation history as notifications.
+                // Side effects are executed during session/prompt.
                 // Note: For load_session, we don't need to check cancellation return value
                 // since cancellation is only relevant during prompt streaming
                 let _ = self.stream_notifications(transcript.historical.clone(), &session_id).await;
@@ -852,47 +902,57 @@ fn timed_notifications_from_actions(
                 );
 
                 // Immediately emit a status update so the UI renders the running tool row.
-                push_update(
-                    action.at_ms,
-                    SessionUpdate::ToolCallUpdate(agent_client_protocol_schema::ToolCallUpdate {
-                        id: id.clone(),
-                        fields: ToolCallUpdateFields {
-                            status: Some(status),
-                            ..Default::default()
-                        },
-                        meta: tool.meta.as_ref().map(yaml_to_json),
-                    }),
-                    action.meta.as_ref(),
-                    &mut out,
-                );
-
-                let mut last_at = action.at_ms;
-
-                if let Some(progress) = &tool.progress {
-                    for step in progress {
-                        let at = action.at_ms.saturating_add(step.relative_time);
-                        last_at = last_at.max(at);
-                        push_update(
-                            at,
-                            SessionUpdate::ToolCallUpdate(agent_client_protocol_schema::ToolCallUpdate {
+                // For runCmd tools, skip this - the status will come from real terminal execution.
+                // This enforces the "Mock Only the LLM" principle: tool results come from real execution.
+                if tool.tool_name != "runCmd" {
+                    push_update(
+                        action.at_ms,
+                        SessionUpdate::ToolCallUpdate(
+                            agent_client_protocol_schema::ToolCallUpdate {
                                 id: id.clone(),
                                 fields: ToolCallUpdateFields {
-                                    status: Some(agent_client_protocol_schema::ToolCallStatus::InProgress),
-                                    raw_output: Some(serde_json::Value::String(step.message.clone())),
-                                    content: Some(vec![ToolCallContent::Content {
-                                        content: ContentBlock::Text(TextContent {
-                                            annotations: None,
-                                            text: step.message.clone(),
-                                            meta: None,
-                                        }),
-                                    }]),
+                                    status: Some(status),
                                     ..Default::default()
                                 },
                                 meta: tool.meta.as_ref().map(yaml_to_json),
-                            }),
-                            action.meta.as_ref(),
-                            &mut out,
-                        );
+                            },
+                        ),
+                        action.meta.as_ref(),
+                        &mut out,
+                    );
+                }
+
+                let mut last_at = action.at_ms;
+
+                // For runCmd tools, skip sending static progress messages - the real
+                // terminal output will be streamed by stream_terminal_output().
+                if let Some(progress) = &tool.progress {
+                    if tool.tool_name != "runCmd" {
+                        for step in progress {
+                            let at = action.at_ms.saturating_add(step.relative_time);
+                            last_at = last_at.max(at);
+                            push_update(
+                                at,
+                                SessionUpdate::ToolCallUpdate(agent_client_protocol_schema::ToolCallUpdate {
+                                    id: id.clone(),
+                                    fields: ToolCallUpdateFields {
+                                        status: Some(agent_client_protocol_schema::ToolCallStatus::InProgress),
+                                        raw_output: Some(serde_json::Value::String(step.message.clone())),
+                                        content: Some(vec![ToolCallContent::Content {
+                                            content: ContentBlock::Text(TextContent {
+                                                annotations: None,
+                                                text: step.message.clone(),
+                                                meta: None,
+                                            }),
+                                        }]),
+                                        ..Default::default()
+                                    },
+                                    meta: tool.meta.as_ref().map(yaml_to_json),
+                                }),
+                                action.meta.as_ref(),
+                                &mut out,
+                            );
+                        }
                     }
                 }
 
@@ -970,26 +1030,32 @@ fn timed_notifications_from_actions(
                     }
                 }
 
+                // For runCmd tools, don't send the static scenario result - the real
+                // terminal output will be sent by stream_terminal_output() which polls
+                // terminal/output and forwards the actual command output.
+                // This ensures "Mock Only the LLM" architecture: tool execution is real.
                 if let Some(result) = &tool.result {
-                    last_at = last_at.max(action.at_ms);
-                    push_update(
-                        last_at,
-                        SessionUpdate::ToolCallUpdate(
-                            agent_client_protocol_schema::ToolCallUpdate {
-                                id,
-                                fields: ToolCallUpdateFields {
-                                    status: Some(
-                                        agent_client_protocol_schema::ToolCallStatus::Completed,
-                                    ),
-                                    raw_output: serde_json::to_value(result).ok(),
-                                    ..Default::default()
+                    if tool.tool_name != "runCmd" {
+                        last_at = last_at.max(action.at_ms);
+                        push_update(
+                            last_at,
+                            SessionUpdate::ToolCallUpdate(
+                                agent_client_protocol_schema::ToolCallUpdate {
+                                    id,
+                                    fields: ToolCallUpdateFields {
+                                        status: Some(
+                                            agent_client_protocol_schema::ToolCallStatus::Completed,
+                                        ),
+                                        raw_output: serde_json::to_value(result).ok(),
+                                        ..Default::default()
+                                    },
+                                    meta: tool.meta.as_ref().map(yaml_to_json),
                                 },
-                                meta: tool.meta.as_ref().map(yaml_to_json),
-                            },
-                        ),
-                        action.meta.as_ref(),
-                        &mut out,
-                    );
+                            ),
+                            action.meta.as_ref(),
+                            &mut out,
+                        );
+                    }
                 } else if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
                     push_update(
                         last_at,
@@ -1452,52 +1518,60 @@ fn actions_to_notifications(
                 });
 
                 // Emit an initial ToolCallUpdate so clients that only listen for updates still receive the event.
-                notifications.push(SessionNotification {
-                    session_id: session_id.clone(),
-                    update: SessionUpdate::ToolCallUpdate(
-                        agent_client_protocol_schema::ToolCallUpdate {
-                            id: id.clone(),
-                            fields: agent_client_protocol_schema::ToolCallUpdateFields {
-                                status: Some(status),
-                                ..Default::default()
-                            },
-                            meta: action.meta.as_ref().map(yaml_to_json),
-                        },
-                    ),
-                    meta: action.meta.as_ref().map(yaml_to_json),
-                });
-
-                if let Some(progress) = &tool.progress {
-                    for step in progress {
-                        notifications.push(SessionNotification {
-                            session_id: session_id.clone(),
-                            update: SessionUpdate::ToolCallUpdate(agent_client_protocol_schema::ToolCallUpdate {
+                // For runCmd tools, skip this - the status will come from real terminal execution.
+                // This enforces the "Mock Only the LLM" principle: tool results come from real execution.
+                if tool.tool_name != "runCmd" {
+                    notifications.push(SessionNotification {
+                        session_id: session_id.clone(),
+                        update: SessionUpdate::ToolCallUpdate(
+                            agent_client_protocol_schema::ToolCallUpdate {
                                 id: id.clone(),
                                 fields: agent_client_protocol_schema::ToolCallUpdateFields {
-                                    status: Some(agent_client_protocol_schema::ToolCallStatus::InProgress),
-                                    content: Some(vec![ToolCallContent::Content {
-                                        content: ContentBlock::Text(TextContent {
-                                            annotations: None,
-                                            text: step.message.clone(),
-                                            meta: None,
-                                        }),
-                                    }]),
+                                    status: Some(status),
                                     ..Default::default()
                                 },
                                 meta: action.meta.as_ref().map(yaml_to_json),
-                            }),
-                            meta: action.meta.as_ref().map(yaml_to_json),
-                        });
+                            },
+                        ),
+                        meta: action.meta.as_ref().map(yaml_to_json),
+                    });
+                }
 
-                        // Optional validation hook: if expect_output is provided, emit a warning if mismatch occurs.
-                        if let Some(expected) = &step.expect_output {
-                            if step.message.trim() != expected.trim() {
-                                tracing::warn!(
-                                    tool_call_id = %id.0,
-                                    expected,
-                                    got = %step.message,
-                                    "progress output mismatch"
-                                );
+                // For runCmd tools, skip sending static progress messages - the real
+                // terminal output will be streamed by stream_terminal_output().
+                if let Some(progress) = &tool.progress {
+                    if tool.tool_name != "runCmd" {
+                        for step in progress {
+                            notifications.push(SessionNotification {
+                                session_id: session_id.clone(),
+                                update: SessionUpdate::ToolCallUpdate(agent_client_protocol_schema::ToolCallUpdate {
+                                    id: id.clone(),
+                                    fields: agent_client_protocol_schema::ToolCallUpdateFields {
+                                        status: Some(agent_client_protocol_schema::ToolCallStatus::InProgress),
+                                        content: Some(vec![ToolCallContent::Content {
+                                            content: ContentBlock::Text(TextContent {
+                                                annotations: None,
+                                                text: step.message.clone(),
+                                                meta: None,
+                                            }),
+                                        }]),
+                                        ..Default::default()
+                                    },
+                                    meta: action.meta.as_ref().map(yaml_to_json),
+                                }),
+                                meta: action.meta.as_ref().map(yaml_to_json),
+                            });
+
+                            // Optional validation hook: if expect_output is provided, emit a warning if mismatch occurs.
+                            if let Some(expected) = &step.expect_output {
+                                if step.message.trim() != expected.trim() {
+                                    tracing::warn!(
+                                        tool_call_id = %id.0,
+                                        expected,
+                                        got = %step.message,
+                                        "progress output mismatch"
+                                    );
+                                }
                             }
                         }
                     }
@@ -1529,6 +1603,36 @@ fn actions_to_notifications(
                                     fields: agent_client_protocol_schema::ToolCallUpdateFields {
                                         status,
                                         content,
+                                        ..Default::default()
+                                    },
+                                    meta: action.meta.as_ref().map(yaml_to_json),
+                                },
+                            ),
+                            meta: action.meta.as_ref().map(yaml_to_json),
+                        });
+                    }
+                }
+
+                // Send final ToolCallUpdate with result if present
+                // This mirrors the behavior in timed_notifications_from_actions
+                // For runCmd tools, skip sending static scenario result - the real
+                // terminal output will be sent by stream_terminal_output() which polls
+                // terminal/output and forwards the actual command output.
+                if let Some(result) = &tool.result {
+                    if tool.tool_name != "runCmd" {
+                        let status = map_tool_status(
+                            tool.status.as_deref(),
+                            agent_client_protocol_schema::ToolCallStatus::Completed,
+                        );
+                        let raw_output_val = serde_json::to_value(result).ok();
+                        notifications.push(SessionNotification {
+                            session_id: session_id.clone(),
+                            update: SessionUpdate::ToolCallUpdate(
+                                agent_client_protocol_schema::ToolCallUpdate {
+                                    id: id.clone(),
+                                    fields: agent_client_protocol_schema::ToolCallUpdateFields {
+                                        status: Some(status),
+                                        raw_output: raw_output_val,
                                         ..Default::default()
                                     },
                                     meta: action.meta.as_ref().map(yaml_to_json),
@@ -1651,23 +1755,42 @@ fn actions_to_notifications(
                 None
             }
             AcpAction::UpdateFileEdit { edit } => {
-                file_writes.push(edit.clone());
-                // Emit an AgentMessageChunk with file edit metadata so it can be translated to SessionEvent::FileEdit
-                Some(SessionUpdate::AgentMessageChunk {
-                    content: ContentBlock::Text(TextContent {
-                        annotations: None,
-                        text: format!(
-                            "Edited {} (+{} -{} lines)",
-                            edit.path, edit.lines_added, edit.lines_removed
-                        ),
-                        meta: Some(serde_json::json!({
-                            "is_file_edit": true,
-                            "file_path": edit.path,
-                            "lines_added": edit.lines_added,
-                            "lines_removed": edit.lines_removed
-                        })),
-                    }),
-                })
+                // Expand AgentEditsData into individual FileEditSpec items
+                let specs: Vec<FileEditSpec> = match &edit {
+                    AgentEditsData::Extended(ext) => ext.files.clone(),
+                    AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                        path: simple.path.clone(),
+                        content: None,
+                        mode: None,
+                        lines_added: simple.lines_added,
+                        lines_removed: simple.lines_removed,
+                    }],
+                };
+
+                // Emit file edit notifications for each file
+                for spec in &specs {
+                    file_writes.push(spec.clone());
+                    notifications.push(SessionNotification {
+                        session_id: session_id.clone(),
+                        update: SessionUpdate::AgentMessageChunk {
+                            content: ContentBlock::Text(TextContent {
+                                annotations: None,
+                                text: format!(
+                                    "Edited {} (+{} -{} lines)",
+                                    spec.path, spec.lines_added, spec.lines_removed
+                                ),
+                                meta: Some(serde_json::json!({
+                                    "is_file_edit": true,
+                                    "file_path": spec.path,
+                                    "lines_added": spec.lines_added,
+                                    "lines_removed": spec.lines_removed
+                                })),
+                            }),
+                        },
+                        meta: action.meta.as_ref().map(yaml_to_json),
+                    });
+                }
+                None // Notifications already pushed above
             }
             AcpAction::Cancel => {
                 cancel = true;
@@ -2133,15 +2256,26 @@ fn validate_file_content(
 
 impl ScenarioAgent {
     /// Replay side-effectful requests for a specific session.
-    async fn replay_side_effects_for_session(&self, session_id: &str) {
+    ///
+    /// This method sends ACP requests for file reads, file writes, and permissions
+    /// to the client (REST server), enabling the client to perform actual filesystem
+    /// operations and emit corresponding events.
+    ///
+    /// Returns JoinHandles for any pending terminal streaming tasks.
+    /// The caller should await these handles before returning from the prompt handler
+    /// to ensure terminal output is captured and sent before the agent exits.
+    async fn replay_side_effects_for_session(
+        &self,
+        session_id: &str,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
         let transcript = match self.get_transcript(Some(session_id)).await {
             Some(t) => t,
-            None => return,
+            None => return Vec::new(),
         };
 
         let conn = { self.client_conn.lock().await.clone() };
         let Some(conn) = conn else {
-            return;
+            return Vec::new();
         };
 
         let session_id_arc = SessionId(Arc::from(session_id));
@@ -2211,12 +2345,15 @@ impl ScenarioAgent {
             }
         }
 
-        // File writes (simulate write_text_file for agent edits)
+        // File writes (send write_text_file for agent edits)
         for edit in &transcript.file_writes {
-            let content = format!(
-                "// mock-agent wrote {} lines (+{}) (-{})\n",
-                edit.path, edit.lines_added, edit.lines_removed
-            );
+            // Use content from scenario if available, otherwise generate default content
+            let content = edit.content.clone().unwrap_or_else(|| {
+                format!(
+                    "// mock-agent wrote {} lines (+{}) (-{})\n",
+                    edit.path, edit.lines_added, edit.lines_removed
+                )
+            });
             // Include file edit metadata so ah-acp-bridge can emit SessionEvent::FileEdit
             let meta = serde_json::json!({
                 "is_file_edit": true,
@@ -2237,6 +2374,8 @@ impl ScenarioAgent {
         }
 
         // Tool runs (terminal follower command creation + streaming output)
+        // Collect JoinHandles for terminal streaming tasks so we can wait for them
+        let mut terminal_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         for (idx, run) in transcript.tool_runs.iter().enumerate() {
             if run.tool.tool_name != "runCmd" {
                 continue;
@@ -2283,7 +2422,7 @@ impl ScenarioAgent {
                 })
                 .ok();
 
-            // Spawn a background poller to stream terminal output into tool updates.
+            // Start a background poller to stream terminal output into tool updates.
             if let Some(term_id) = terminal_id {
                 // Emit initial in-progress update with observability of wrapped follower when used.
                 if let Some(raw) = raw_output.clone() {
@@ -2309,14 +2448,27 @@ impl ScenarioAgent {
                     );
                 }
 
+                // Spawn terminal streaming task in the background.
+                // The task will poll terminal/output and send ToolCallUpdate notifications.
+                // The handle is collected so the caller can wait for completion.
                 let conn = conn.clone();
                 let session_id_for_task = session_id_arc.clone();
                 let tool_id = run.id.clone();
-                tokio::task::spawn_local(async move {
+
+                tracing::info!(
+                    tool_id = %run.id,
+                    terminal_id = %term_id.0,
+                    "Spawning terminal streaming task for runCmd tool"
+                );
+
+                let handle = tokio::task::spawn_local(async move {
                     stream_terminal_output(conn, session_id_for_task, tool_id, term_id).await;
                 });
+                terminal_handles.push(handle);
             }
         }
+
+        terminal_handles
     }
 
     /// Replay side-effectful requests like permissions and file reads against the client connection.
@@ -2353,36 +2505,39 @@ async fn stream_terminal_output(
         {
             Ok(resp) => {
                 if !resp.output.is_empty() {
-                    let _ = conn.notify(
-                        CLIENT_METHOD_NAMES.session_update,
-                        Some(
-                            agent_client_protocol_schema::AgentNotification::SessionNotification(
-                                SessionNotification {
-                                    session_id: session_id.clone(),
-                                    update: SessionUpdate::ToolCallUpdate(
-                                        agent_client_protocol_schema::ToolCallUpdate {
-                                            id: agent_client_protocol_schema::ToolCallId(
-                                                Arc::from(tool_id.clone()),
-                                            ),
-                                            fields:
-                                                agent_client_protocol_schema::ToolCallUpdateFields {
-                                                    content: Some(vec![ToolCallContent::Content {
-                                                        content: ContentBlock::Text(TextContent {
-                                                            annotations: None,
-                                                            text: resp.output.clone(),
-                                                            meta: None,
-                                                        }),
-                                                    }]),
-                                                    ..Default::default()
-                                                },
-                                            meta: None,
-                                        },
-                                    ),
-                                    meta: None,
-                                },
-                            ),
-                        ),
+                    let notification =
+                        agent_client_protocol_schema::AgentNotification::SessionNotification(
+                            SessionNotification {
+                                session_id: session_id.clone(),
+                                update: SessionUpdate::ToolCallUpdate(
+                                    agent_client_protocol_schema::ToolCallUpdate {
+                                        id: agent_client_protocol_schema::ToolCallId(Arc::from(
+                                            tool_id.clone(),
+                                        )),
+                                        fields:
+                                            agent_client_protocol_schema::ToolCallUpdateFields {
+                                                content: Some(vec![ToolCallContent::Content {
+                                                    content: ContentBlock::Text(TextContent {
+                                                        annotations: None,
+                                                        text: resp.output.clone(),
+                                                        meta: None,
+                                                    }),
+                                                }]),
+                                                ..Default::default()
+                                            },
+                                        meta: None,
+                                    },
+                                ),
+                                meta: None,
+                            },
+                        );
+                    tracing::info!(
+                        tool_id = %tool_id,
+                        output_len = resp.output.len(),
+                        notification_json = ?serde_json::to_string(&notification),
+                        "stream_terminal_output: sending ToolCallUpdate with output"
                     );
+                    let _ = conn.notify(CLIENT_METHOD_NAMES.session_update, Some(notification));
                 }
 
                 if let Some(status) = resp.exit_status {
@@ -2391,6 +2546,12 @@ async fn stream_terminal_output(
                     } else {
                         ToolCallStatus::Failed
                     };
+                    tracing::info!(
+                        tool_id = %tool_id,
+                        exit_code = ?status.exit_code,
+                        stop_status = ?stop_status,
+                        "stream_terminal_output: terminal completed, sending final ToolCallUpdate"
+                    );
                     let _ = conn.notify(
                         CLIENT_METHOD_NAMES.session_update,
                         Some(
@@ -2423,17 +2584,47 @@ async fn stream_terminal_output(
                 break;
             }
         }
-        if attempts > 20 {
+        // Poll for up to 60 seconds (1200 attempts at 50ms each).
+        // This gives enough time for commands like curl with 5-second connect timeout.
+        if attempts > 1200 {
+            tracing::warn!(%tool_id, attempts, "terminal_output polling timed out after 60 seconds");
+            // Send a timeout notification so test harness can detect the failure
+            let _ = conn.notify(
+                CLIENT_METHOD_NAMES.session_update,
+                Some(
+                    agent_client_protocol_schema::AgentNotification::SessionNotification(
+                        SessionNotification {
+                            session_id: session_id.clone(),
+                            update: SessionUpdate::ToolCallUpdate(
+                                agent_client_protocol_schema::ToolCallUpdate {
+                                    id: agent_client_protocol_schema::ToolCallId(Arc::from(
+                                        tool_id.clone(),
+                                    )),
+                                    fields: agent_client_protocol_schema::ToolCallUpdateFields {
+                                        status: Some(ToolCallStatus::Failed),
+                                        content: Some(vec![ToolCallContent::Content {
+                                            content: ContentBlock::Text(TextContent {
+                                                annotations: None,
+                                                text: "Terminal output polling timed out after 60 seconds".to_string(),
+                                                meta: None,
+                                            }),
+                                        }]),
+                                        ..Default::default()
+                                    },
+                                    meta: None,
+                                },
+                            ),
+                            meta: None,
+                        },
+                    ),
+                ),
+            );
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-
-    let _ = conn
-        .wait_for_terminal_exit(WaitForTerminalExitRequest {
-            session_id,
-            terminal_id,
-            meta: None,
-        })
-        .await;
+    // Note: We intentionally don't call wait_for_terminal_exit here because:
+    // 1. The polling loop above already handles terminal completion detection
+    // 2. wait_for_terminal_exit would block indefinitely if the terminal never completes
+    // 3. The 60-second timeout above ensures we don't wait forever
 }

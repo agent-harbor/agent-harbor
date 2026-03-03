@@ -90,6 +90,8 @@ pub enum EventCategory {
     FileEdit,
     /// File read operation
     FileRead,
+    /// Workspace lifecycle event
+    Workspace,
 }
 
 impl EventCategory {
@@ -107,6 +109,7 @@ impl EventCategory {
             TestEvent::Status { .. } => EventCategory::Status,
             TestEvent::FileEdit { .. } => EventCategory::FileEdit,
             TestEvent::FileRead { .. } => EventCategory::FileRead,
+            TestEvent::Workspace { .. } => EventCategory::Workspace,
         }
     }
 }
@@ -121,6 +124,7 @@ impl fmt::Display for EventCategory {
             EventCategory::Status => write!(f, "Status"),
             EventCategory::FileEdit => write!(f, "FileEdit"),
             EventCategory::FileRead => write!(f, "FileRead"),
+            EventCategory::Workspace => write!(f, "Workspace"),
         }
     }
 }

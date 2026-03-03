@@ -3321,6 +3321,21 @@ fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) ->
             return workspace_control;
         }
 
+        // Walk up from workspace_path to find the FUSE mount root. This handles the common
+        // case where the workspace is a subdirectory of the mount (e.g., workspace at
+        // /run/user/1003/agentfs-xxx/my-project while control is at
+        // /run/user/1003/agentfs-xxx/.agentfs/control). This is more robust than relying
+        // on environment variables (AH_DEV_MODE) which may not be set in subprocesses.
+        if let Some(mount_root) = find_agentfs_mount_root(workspace_path) {
+            let control = mount_root.join(".agentfs").join("control");
+            tracing::debug!(
+                target: "ah::sandbox::agentfs",
+                control = %control.display(),
+                "Found AgentFS control file by walking up from workspace"
+            );
+            return control;
+        }
+
         // Use DaemonPaths to get the correct FUSE mount point (respects AH_DEV_MODE for
         // worktree isolation). This is more robust than parsing the socket path structure.
         let mount_point = ah_domain_types::get_default_mount_point();

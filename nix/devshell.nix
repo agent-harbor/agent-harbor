@@ -213,17 +213,18 @@
         else
           videoTools;
 
-      # All packages combined
-      # Note: prek is included in commonPackages for pre-commit hook execution
-      # Note: ah-status-lint is needed for the status-lint pre-commit hook
-      allPackages =
-        commonPackages
-        ++ linuxPackages
-        ++ darwinPackages
-        ++ terminalTestTools
-        ++ videoToolsOverride
-        ++ guiTestTools
-        ++ [ self'.packages.ah-status-lint ];
+      # Core development packages — used by the default devShell.
+      # Excludes terminal emulators, text editors, video tools, and GUI test
+      # tools to keep the default PATH lean and avoid polluting it with
+      # random editors and GUI applications.
+      # Use `nix develop .#full` for the complete environment.
+      corePackages =
+        commonPackages ++ linuxPackages ++ darwinPackages ++ [ self'.packages.ah-status-lint ];
+
+      # All packages combined — used by the full devShell.
+      # Includes terminal test tools (editors, emulators, multiplexers),
+      # video recording tools, and GUI test tools on top of corePackages.
+      allPackages = corePackages ++ terminalTestTools ++ videoToolsOverride ++ guiTestTools;
 
       # Dynamically detect Chromium revision from playwright-driver.browsers
       # This prevents hardcoded revision numbers from going stale when nixpkgs is updated.
@@ -317,131 +318,146 @@
         else
           "";
 
-    in
-    {
-      devShells.default = pkgs.mkShell {
-        buildInputs = allPackages;
+      # Shell hook builder for development shells.
+      # Takes a variant name (e.g., "development environment", "full development
+      # environment") for the startup message. All devShells share the same
+      # environment configuration — only the package set differs.
+      mkDevShellHook = variant: ''
+        export PATH="$PATH:$PWD/target/debug"
 
-        shellHook = ''
-          export PATH="$PATH:$PWD/target/debug"
+        # Enable dev mode for worktree-isolated daemon and database paths.
+        # This prevents conflicts when multiple git worktrees have different daemon instances.
+        # In production, AH_DEV_MODE is not set, so a single well-known path is used.
+        export AH_DEV_MODE=1
 
-          # Enable dev mode for worktree-isolated daemon and database paths.
-          # This prevents conflicts when multiple git worktrees have different daemon instances.
-          # In production, AH_DEV_MODE is not set, so a single well-known path is used.
-          export AH_DEV_MODE=1
+        # Make GCC runtime libraries available for pip-installed packages with native extensions
+        # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
+        # to be available in standard FHS paths, but NixOS doesn't use FHS.
+        export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
 
-          # Make GCC runtime libraries available for pip-installed packages with native extensions
-          # (e.g., numpy, pyarrow). These packages have pre-compiled binaries that expect libstdc++.so.6
-          # to be available in standard FHS paths, but NixOS doesn't use FHS.
-          export LD_LIBRARY_PATH="${pkgs.stdenv.cc.cc.lib}/lib:''${LD_LIBRARY_PATH:-}"
+        # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
+        # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
+        # This uses `language: system` hooks that rely on tools being in PATH.
+        prek install --install-hooks 2>/dev/null || true
 
-          # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
-          # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
-          # This uses `language: system` hooks that rely on tools being in PATH.
-          prek install --install-hooks 2>/dev/null || true
+        # Set default license for addlicense tool
+        export ADDLICENSE_LICENSE="AGPL-3.0-only"
 
-          # Set default license for addlicense tool
-          export ADDLICENSE_LICENSE="AGPL-3.0-only"
+        # Load Yarn plugins
+        export YARN_PLUGINS="${yarnOutdated}"
+        echo "Loaded yarn-outdated plugin from Nix: $YARN_PLUGINS"
 
-          # Load Yarn plugins
-          export YARN_PLUGINS="${yarnOutdated}"
-          echo "Loaded yarn-outdated plugin from Nix: $YARN_PLUGINS"
+        echo "Agent harbor ${variant} loaded${
+          if isDarwin then
+            " (macOS)"
+          else if isLinux then
+            " (Linux)"
+          else
+            ""
+        }"
 
-          echo "Agent harbor development environment loaded${
-            if isDarwin then
-              " (macOS)"
-            else if isLinux then
-              " (Linux)"
-            else
-              ""
-          }"
+        # Spell config
+        just setup-git-spell
 
-          # Spell config
-          just setup-git-spell
+        # Seed lychee link checker cache with known-good URLs.
+        # The .lycheecache file cannot be committed to git because:
+        # 1. The pre-commit hook runs lychee with --cache, which updates the cache file
+        # 2. Pre-commit detects this modification and fails with "files were modified by this hook"
+        # 3. Cache entries include timestamps that change on every run, causing constant diffs
+        # Instead, we maintain .lychee-known-good-urls (committed) and seed the local cache on setup.
+        # Run `just md-links` after this to fully populate the cache (~20s).
+        just lychee-seed-cache
 
-          # Seed lychee link checker cache with known-good URLs.
-          # The .lycheecache file cannot be committed to git because:
-          # 1. The pre-commit hook runs lychee with --cache, which updates the cache file
-          # 2. Pre-commit detects this modification and fails with "files were modified by this hook"
-          # 3. Cache entries include timestamps that change on every run, causing constant diffs
-          # Instead, we maintain .lychee-known-good-urls (committed) and seed the local cache on setup.
-          # Run `just md-links` after this to fully populate the cache (~20s).
-          just lychee-seed-cache
+        # Playwright setup (use Nix-provided browsers, skip runtime downloads)
+        export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
+        export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+        export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true
+        export PLAYWRIGHT_NODEJS_PATH="${pkgs.nodejs}/bin/node"
 
-          # Playwright setup (use Nix-provided browsers, skip runtime downloads)
-          export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
-          export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-          export PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS=true
-          export PLAYWRIGHT_NODEJS_PATH="${pkgs.nodejs}/bin/node"
+        ${exportLinuxEnvVars}
+        ${exportDarwinEnvVars}
 
-          ${exportLinuxEnvVars}
-          ${exportDarwinEnvVars}
+        # Playwright version validation
+        # This checks that yarn package.json files use the same Playwright version as Nix.
+        # Version mismatches cause "browser not found" errors because Playwright's JS code
+        # expects specific browser revisions that may not match the nix-provided browsers.
+        #
+        # CRITICAL: When updating nixpkgs (which may update playwright-driver), you MUST
+        # also update the @playwright/test version in all package.json files to match.
+        # The validation below will warn you if versions drift out of sync.
+        export PLAYWRIGHT_NIX_VERSION="${pkgs.playwright-driver.version}"
 
-          # Playwright version validation
-          # This checks that yarn package.json files use the same Playwright version as Nix.
-          # Version mismatches cause "browser not found" errors because Playwright's JS code
-          # expects specific browser revisions that may not match the nix-provided browsers.
-          #
-          # CRITICAL: When updating nixpkgs (which may update playwright-driver), you MUST
-          # also update the @playwright/test version in all package.json files to match.
-          # The validation below will warn you if versions drift out of sync.
-          export PLAYWRIGHT_NIX_VERSION="${pkgs.playwright-driver.version}"
+        validate_playwright_version() {
+          local pkg_json="$1"
+          local pkg_name="$2"
 
-          validate_playwright_version() {
-            local pkg_json="$1"
-            local pkg_name="$2"
-
-            if [ ! -f "$pkg_json" ]; then
-              return 0
-            fi
-
-            # Extract @playwright/test version from package.json (handles both exact and semver)
-            local yarn_version=$(grep -o '"@playwright/test":[[:space:]]*"[^^~]*[0-9.]*"' "$pkg_json" | grep -o '[0-9][0-9.]*' | head -1)
-
-            if [ -n "$yarn_version" ] && [ "$yarn_version" != "$PLAYWRIGHT_NIX_VERSION" ]; then
-              echo "⚠️  WARNING: Playwright version mismatch detected in $pkg_name!" >&2
-              echo "   Nix playwright-driver version: $PLAYWRIGHT_NIX_VERSION" >&2
-              echo "   $pkg_name @playwright/test version: $yarn_version" >&2
-              echo "   This WILL cause 'browser not found' errors!" >&2
-              echo "   Fix: Update $pkg_json to use @playwright/test version $PLAYWRIGHT_NIX_VERSION" >&2
-              echo "" >&2
-              return 1
-            fi
-          }
-
-          # Check all package.json files that use Playwright
-          playwright_validation_failed=0
-          validate_playwright_version "webui/e2e-tests/package.json" "webui/e2e-tests" || playwright_validation_failed=1
-          validate_playwright_version "electron-app/package.json" "electron-app" || playwright_validation_failed=1
-
-          if [ $playwright_validation_failed -eq 0 ]; then
-            echo "✅ Playwright version $PLAYWRIGHT_NIX_VERSION (chromium revision: $PLAYWRIGHT_CHROMIUM_REVISION)"
+          if [ ! -f "$pkg_json" ]; then
+            return 0
           fi
 
-          export PUPPETEER_PRODUCT=chrome
-          # Use the Nix-provided browser path (fully reproducible)
+          # Extract @playwright/test version from package.json (handles both exact and semver)
+          local yarn_version=$(grep -o '"@playwright/test":[[:space:]]*"[^^~]*[0-9.]*"' "$pkg_json" | grep -o '[0-9][0-9.]*' | head -1)
 
-          # Convenience function for Docson
-          docson () {
-            if command -v docson >/dev/null 2>&1; then
-              command docson "$@"
-              return
-            fi
-            if [ -n "''${IN_NIX_SHELL:-}" ]; then
-              echo "Docson is not available in this Nix dev shell. Add it to flake.nix (or choose an alternative) — no fallbacks allowed." >&2
-              return 127
-            fi
-            if command -v npx >/dev/null 2>&1; then
-              npx -y docson "$@"
-            else
-              echo "Docson not found and npx unavailable. Install Docson or enter nix develop with it provisioned." >&2
-              return 127
-            fi
-          }
-          echo "Tip: run: docson -d ./specs/schemas  # then open http://localhost:3000"
-          echo "🧪 Use: just mitm <program> [args...]  # to run programs behind mitmproxy with full HTTP(S) dumps"
-          echo "📊 AI Agent Benchmarks: just evals-install-deps && just evals-list"
-        '';
+          if [ -n "$yarn_version" ] && [ "$yarn_version" != "$PLAYWRIGHT_NIX_VERSION" ]; then
+            echo "⚠️  WARNING: Playwright version mismatch detected in $pkg_name!" >&2
+            echo "   Nix playwright-driver version: $PLAYWRIGHT_NIX_VERSION" >&2
+            echo "   $pkg_name @playwright/test version: $yarn_version" >&2
+            echo "   This WILL cause 'browser not found' errors!" >&2
+            echo "   Fix: Update $pkg_json to use @playwright/test version $PLAYWRIGHT_NIX_VERSION" >&2
+            echo "" >&2
+            return 1
+          fi
+        }
+
+        # Check all package.json files that use Playwright
+        playwright_validation_failed=0
+        validate_playwright_version "webui/e2e-tests/package.json" "webui/e2e-tests" || playwright_validation_failed=1
+        validate_playwright_version "electron-app/package.json" "electron-app" || playwright_validation_failed=1
+
+        if [ $playwright_validation_failed -eq 0 ]; then
+          echo "✅ Playwright version $PLAYWRIGHT_NIX_VERSION (chromium revision: $PLAYWRIGHT_CHROMIUM_REVISION)"
+        fi
+
+        export PUPPETEER_PRODUCT=chrome
+        # Use the Nix-provided browser path (fully reproducible)
+
+        # Convenience function for Docson
+        docson () {
+          if command -v docson >/dev/null 2>&1; then
+            command docson "$@"
+            return
+          fi
+          if [ -n "''${IN_NIX_SHELL:-}" ]; then
+            echo "Docson is not available in this Nix dev shell. Add it to flake.nix (or choose an alternative) — no fallbacks allowed." >&2
+            return 127
+          fi
+          if command -v npx >/dev/null 2>&1; then
+            npx -y docson "$@"
+          else
+            echo "Docson not found and npx unavailable. Install Docson or enter nix develop with it provisioned." >&2
+            return 127
+          fi
+        }
+        echo "Tip: run: docson -d ./specs/schemas  # then open http://localhost:3000"
+        echo "🧪 Use: just mitm <program> [args...]  # to run programs behind mitmproxy with full HTTP(S) dumps"
+        echo "📊 AI Agent Benchmarks: just evals-install-deps && just evals-list"
+      '';
+
+    in
+    {
+      # Default devShell: core development tools without editors, terminal
+      # emulators, video recorders, or GUI test tools in PATH.
+      # Use `nix develop .#full` for the complete environment.
+      devShells.default = pkgs.mkShell {
+        buildInputs = corePackages;
+        shellHook = mkDevShellHook "development environment";
+      };
+
+      # Full devShell: everything from default plus terminal test tools
+      # (editors, emulators, multiplexers), video tools, and GUI test tools.
+      devShells.full = pkgs.mkShell {
+        buildInputs = allPackages;
+        shellHook = mkDevShellHook "full development environment";
       };
 
       devShells.hooks = pkgs.mkShell {

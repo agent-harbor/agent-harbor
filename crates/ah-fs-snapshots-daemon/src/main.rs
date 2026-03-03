@@ -67,9 +67,8 @@ async fn main() -> Result<()> {
     let socket_path =
         socket_path.unwrap_or_else(|| PathBuf::from(client::get_default_socket_path()));
 
-    // Initialize logging with ah_logging
-    // Initialize logging - fs-snapshots-daemon is not a TUI app
-    // It logs to console by default, or to file when --log-file/--log-dir is specified
+    // Initialize logging - fs-snapshots-daemon is not a TUI app.
+    // It logs to console by default, or to file when --log-file/--log-dir is specified.
     let log_level = logging.log_level.unwrap_or(CliLogLevel::Info);
     let log_level_str = log_level.to_string();
     let should_log_to_file = logging.log_file.is_some() || logging.log_dir.is_some();

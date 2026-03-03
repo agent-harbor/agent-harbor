@@ -3,12 +3,14 @@
 
 //! Agent health check implementations
 
+mod amp;
 mod claude;
 mod codex;
 mod copilot;
 mod cursor;
 mod gemini;
 
+pub use amp::check_amp_health;
 pub use claude::check_claude_health;
 pub use codex::check_codex_health;
 pub use copilot::check_copilot_health;
@@ -85,6 +87,17 @@ pub async fn collect_agent_health(supported_agents: Option<&[String]>) -> Vec<Ag
                     agent_statuses.push(status);
                 }
             }
+            "amp" => {
+                if let Some(status) = check_amp_health().await {
+                    debug!(
+                        agent = "amp",
+                        available = status.available,
+                        authenticated = status.authenticated,
+                        "Amp health check completed"
+                    );
+                    agent_statuses.push(status);
+                }
+            }
             _ => {
                 // Unknown agent type - create a status indicating this
                 warn!(agent_type = %agent_type, "Unknown agent type requested");
@@ -116,6 +129,7 @@ fn get_agents_to_check(supported_agents: Option<&[String]>) -> Vec<String> {
             "claude".to_string(),
             "copilot".to_string(),
             "gemini".to_string(),
+            "amp".to_string(),
         ]
     }
 }

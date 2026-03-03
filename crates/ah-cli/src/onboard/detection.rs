@@ -102,12 +102,12 @@ pub struct DetectedAgent {
 /// Detect all supported agents and their availability/auth status.
 ///
 /// Uses the same per-agent health checks that power `ah health`. The list of
-/// agents matches the spec: claude-code, codex, copilot, gemini, opencode.
+/// agents matches the spec: claude-code, codex, copilot, gemini, opencode, amp.
 pub async fn detect_agents() -> Vec<DetectedAgent> {
     debug!("Detecting installed agents for onboarding");
 
     // The health module checks these agent keys (the order here defines wizard order).
-    let health_agents: &[&str] = &["claude", "codex", "copilot", "gemini"];
+    let health_agents: &[&str] = &["claude", "codex", "copilot", "gemini", "amp"];
 
     let health_statuses = agents::collect_agent_health(Some(
         &health_agents.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -159,6 +159,8 @@ fn normalise_agent_name(health_name: &str) -> Option<(String, String)> {
         Some(("gemini".to_string(), "Gemini".to_string()))
     } else if lower.contains("opencode") {
         Some(("opencode".to_string(), "OpenCode".to_string()))
+    } else if lower.contains("amp") {
+        Some(("amp".to_string(), "Amp Code".to_string()))
     } else {
         None
     }
@@ -213,6 +215,10 @@ mod tests {
         assert_eq!(
             normalise_agent_name("Gemini CLI"),
             Some(("gemini".to_string(), "Gemini".to_string()))
+        );
+        assert_eq!(
+            normalise_agent_name("Amp CLI"),
+            Some(("amp".to_string(), "Amp Code".to_string()))
         );
     }
 

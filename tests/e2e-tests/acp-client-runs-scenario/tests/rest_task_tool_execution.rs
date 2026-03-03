@@ -80,7 +80,6 @@ fn scenarios_dir() -> PathBuf {
 /// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
-#[ignore = "Task endpoints are now stubs - RestTaskHarness needs redesign for session-centric API"]
 async fn test_rest_harness_file_read_execution() -> Result<()> {
     init_logging();
     info!("Test: test_rest_harness_file_read_execution (M4)");
@@ -220,7 +219,6 @@ async fn test_rest_harness_file_read_execution() -> Result<()> {
 /// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
-#[ignore = "Task endpoints are now stubs - RestTaskHarness needs redesign for session-centric API"]
 async fn test_rest_harness_file_write_execution() -> Result<()> {
     init_logging();
     info!("Test: test_rest_harness_file_write_execution (M4)");
@@ -359,7 +357,6 @@ async fn test_rest_harness_file_write_execution() -> Result<()> {
 /// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
-#[ignore = "Task endpoints are now stubs - RestTaskHarness needs redesign for session-centric API"]
 async fn test_rest_harness_terminal_execution() -> Result<()> {
     init_logging();
     info!("Test: test_rest_harness_terminal_execution (M4)");
@@ -496,7 +493,6 @@ async fn test_rest_harness_terminal_execution() -> Result<()> {
 /// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
-#[ignore = "Task endpoints are now stubs - RestTaskHarness needs redesign for session-centric API"]
 async fn test_rest_harness_event_content() -> Result<()> {
     init_logging();
     info!("Test: test_rest_harness_event_content (M4)");

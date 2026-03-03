@@ -1,0 +1,82 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: network_check_fast
+#
+# Purpose: Quickly verify network isolation in sandboxed environments.
+# This scenario tests network connectivity without depending on external services.
+#
+# Instead of making HTTP requests to external hosts (which can hang on DNS),
+# we use a fast timeout-wrapped connection test to a well-known DNS server.
+#
+# Expected results based on sandbox configuration:
+# - SandboxProfile::NetworkIsolated: "NETWORK_BLOCKED" (connection fails immediately)
+# - SandboxProfile::WithNetwork: "NETWORK_OK" (connection succeeds or times out trying)
+# - SandboxProfile::Disabled: "NETWORK_OK" (no sandbox restrictions)
+#
+# The test uses `timeout 1` to limit the entire operation to 1 second.
+# In network-isolated sandbox, the connection will fail immediately with
+# "Network is unreachable" or similar error.
+
+name: network_check_fast
+description: 'Fast network isolation test using timeout-wrapped connection test'
+tags: [acp, sandbox_verification, network_isolation, fast]
+
+acp:
+  capabilities:
+    loadSession: false
+    promptCapabilities:
+      image: false
+      audio: false
+      embeddedContext: false
+    mcpCapabilities:
+      http: false
+      sse: false
+
+timeline:
+  # User asks the agent to test network connectivity
+  - userInputs:
+      - relativeTime: 0
+        input: 'Test network connectivity quickly'
+
+  # LLM responds
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Testing network...'
+
+  # Agent executes fast network test
+  # Checks for network isolation by looking at the routing table.
+  # This is instant and doesn't require any actual network traffic.
+  #
+  # Logic:
+  # - In a network-isolated sandbox: no default route exists
+  # - Without isolation: default route to gateway exists
+  #
+  # The command checks /proc/net/route for non-loopback routes (Gateway != 00000000
+  # for destinations != loopback). In an isolated network namespace, only loopback
+  # routes exist.
+  #
+  # Fallback: If ip command is available, use `ip route show default` which is clearer.
+  - agentToolUse:
+      toolName: 'runCmd'
+      args:
+        cmd: 'if ip route show default 2>/dev/null | grep -q default; then echo "NETWORK_OK"; elif grep -v "^lo" /proc/net/route 2>/dev/null | grep -vq "^Iface"; then echo "NETWORK_OK"; else echo "NETWORK_BLOCKED"; fi'
+        cwd: '.'
+        timeout: 2000
+      progress:
+        - [100, 'Checking network configuration...']
+      result: 'Network check completed'
+      status: 'ok'
+
+  # LLM reports result
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Done.'
+
+  # Signal scenario completion
+  - complete: true
+
+expect:
+  exitCode: 0

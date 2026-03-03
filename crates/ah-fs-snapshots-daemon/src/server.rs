@@ -278,7 +278,7 @@ pub struct DaemonState {
 impl DaemonState {
     pub fn new(log_level: String, log_to_file: bool, log_dir: std::path::PathBuf) -> Self {
         Self {
-            fuse_manager: Arc::new(AgentfsFuseManager::new()),
+            fuse_manager: Arc::new(AgentfsFuseManager::with_log_level(log_level.clone())),
             interpose_manager: Arc::new(AgentfsInterposeManager::new()),
             log_level,
             log_to_file,
@@ -1178,7 +1178,14 @@ impl Default for DaemonState {
     }
 }
 
-/// Get the standard log directory for the current user (handles sudo case)
+/// Get the standard log directory for the current user.
+///
+/// Delegates to `DaemonPaths::default().log_dir()`, which handles:
+/// - Platform-specific defaults (Linux vs macOS)
+/// - Worktree isolation in dev mode
+/// - `AH_FS_SNAPSHOTS_LOG_DIR` env var override
+///
+/// Ensures the directory exists before returning.
 pub fn get_log_directory() -> std::path::PathBuf {
     // Allow callers/tests to override the log directory (useful in unprivileged runs).
     if let Ok(dir) = std::env::var("AH_FS_SNAPSHOTS_LOG_DIR") {

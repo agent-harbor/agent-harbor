@@ -401,6 +401,29 @@ def _coerce_input_text(input_val: Any) -> str:
     except Exception:
         return str(input_val)
 
+
+def _parse_response_step(item: Any) -> tuple:
+    """Parse a think/assistant step item from either old [ms, text] or new {relativeTime, content} format.
+
+    Returns (ms, text) tuple.
+    """
+    if isinstance(item, (list, tuple)) and len(item) == 2:
+        # Old format: [ms, text]
+        return item[0], item[1]
+    elif isinstance(item, dict):
+        # New format: {relativeTime: ms, content: text}
+        ms = item.get("relativeTime", 0)
+        content = item.get("content", "")
+        # Handle content that might be a dict (rich content block)
+        if isinstance(content, dict):
+            # Extract text from rich content block
+            content = content.get("text", str(content))
+        return ms, content
+    else:
+        # Fallback: treat as text with 0 delay
+        return 0, str(item)
+
+
 def _execute_checkpoint_cmd(checkpoint_cmd: str, workspace: str) -> None:
     """Execute the checkpoint command after agentToolUse or agentEdits events."""
     if not checkpoint_cmd:
@@ -822,8 +845,9 @@ def _run_scenario_fast_mode(scenario: Dict[str, Any], workspace: str, codex_home
             llm_response_elements = step["llmResponse"]
             for element in llm_response_elements:
                 if "think" in element:
-                    # Think events: array of [ms, text] pairs
-                    for ms, text in element["think"]:
+                    # Think events: {relativeTime, content} dicts (or legacy [ms, text] pairs)
+                    for item in element["think"]:
+                        ms, text = _parse_response_step(item)
                         timeline_events.append({
                             "time": current_time,
                             "type": "think",
@@ -832,8 +856,9 @@ def _run_scenario_fast_mode(scenario: Dict[str, Any], workspace: str, codex_home
                         })
                         current_time += ms
                 elif "assistant" in element:
-                    # Assistant events: array of [ms, text] pairs
-                    for ms, text in element["assistant"]:
+                    # Assistant events: {relativeTime, content} dicts (or legacy [ms, text] pairs)
+                    for item in element["assistant"]:
+                        ms, text = _parse_response_step(item)
                         timeline_events.append({
                             "time": current_time,
                             "type": "assistant",
@@ -1282,8 +1307,9 @@ def _run_scenario_codex(scenario: Dict[str, Any], workspace: str, codex_home: st
             llm_response_elements = step["llmResponse"]
             for element in llm_response_elements:
                 if "think" in element:
-                    # Think events: array of [ms, text] pairs
-                    for ms, text in element["think"]:
+                    # Think events: {relativeTime, content} dicts (or legacy [ms, text] pairs)
+                    for item in element["think"]:
+                        ms, text = _parse_response_step(item)
                         _rich_output.print_thinking(text)
                         _rich_output.start_spinner("Thinking...")
                         time.sleep(ms / 1000.0)  # Sleep for the specified milliseconds
@@ -1291,8 +1317,9 @@ def _run_scenario_codex(scenario: Dict[str, Any], workspace: str, codex_home: st
                         recorder.record_reasoning(summary_text=text)
                         recorder.record_event("agent_message", {"message": text, "id": f"msg_{uuid.uuid4().hex[:6]}"})
                 elif "assistant" in element:
-                    # Assistant events: array of [ms, text] pairs
-                    for ms, text in element["assistant"]:
+                    # Assistant events: {relativeTime, content} dicts (or legacy [ms, text] pairs)
+                    for item in element["assistant"]:
+                        ms, text = _parse_response_step(item)
                         _print_trace("assistant", text)  # Uses enhanced _print_trace
                         time.sleep(ms / 1000.0)
                         recorder.record_message("assistant", text)
@@ -1578,16 +1605,18 @@ def _run_scenario_claude(scenario: Dict[str, Any], workspace: str, codex_home: s
             llm_response_elements = step["llmResponse"]
             for element in llm_response_elements:
                 if "think" in element:
-                    # Think events: array of [ms, text] pairs
-                    for ms, text in element["think"]:
+                    # Think events: {relativeTime, content} dicts (or legacy [ms, text] pairs)
+                    for item in element["think"]:
+                        ms, text = _parse_response_step(item)
                         _rich_output.print_thinking(text)
                         _rich_output.start_spinner("Thinking...")
                         time.sleep(ms / 1000.0)  # Sleep for the specified milliseconds
                         _rich_output.stop_spinner()
                         recorder.record_assistant_message(f"I need to think about this: {text}")
                 elif "assistant" in element:
-                    # Assistant events: array of [ms, text] pairs
-                    for ms, text in element["assistant"]:
+                    # Assistant events: {relativeTime, content} dicts (or legacy [ms, text] pairs)
+                    for item in element["assistant"]:
+                        ms, text = _parse_response_step(item)
                         _print_trace("assistant", text)  # Uses enhanced _print_trace
                         time.sleep(ms / 1000.0)
                         recorder.record_assistant_message(text)

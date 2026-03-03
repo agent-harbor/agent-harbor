@@ -144,6 +144,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -155,6 +156,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
@@ -186,6 +189,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -197,6 +201,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
@@ -277,6 +283,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -288,6 +295,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
@@ -557,6 +566,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -568,6 +578,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig::default(),
             task_executor: Some(TaskExecutorRequest::agent_harbor_with_electron()),
@@ -629,6 +641,7 @@ mod tests {
             prompt: "Fix the bug".to_string(),
             role: None,
             workspace_path: Some("/tmp/test".to_string()),
+            sandbox: None,
             agent: None,
             output: None,
             task_executor: Some(TaskExecutorRequest::native()),

@@ -715,9 +715,11 @@ impl<'a> SessionStore<'a> {
     ///
     /// The session is automatically assigned to the tenant from the TenantContext.
     pub async fn insert(&self, record: &SessionRecord) -> crate::Result<()> {
+        // Use INSERT OR REPLACE to handle the case where the session already exists
+        // (e.g., when DatabaseSessionStore::create_session already created the record)
         sqlx::query(
             r#"
-            INSERT INTO sessions (
+            INSERT OR REPLACE INTO sessions (
                 id, tenant_id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
                 log_path, workspace_path, started_at, ended_at, agent_config, runtime_config

@@ -719,6 +719,29 @@ impl RemoteAgentCatalog {
                     args: vec!["acp".to_string()],
                 }),
             },
+            // Sourcegraph Amp Code
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Amp,
+                    version: "latest".to_string(),
+                },
+                display_name: "Amp Code".to_string(),
+                description: "Sourcegraph's Amp Code agent for autonomous AI coding".to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec!["default".to_string()],
+                    supports_multi_instance: false,
+                    supports_custom_settings: true,
+                    capabilities: vec![
+                        ah_domain_types::AgentCapability::CodeGeneration,
+                        ah_domain_types::AgentCapability::FileEditing,
+                        ah_domain_types::AgentCapability::TerminalAccess,
+                        ah_domain_types::AgentCapability::AutonomousExecution,
+                    ],
+                },
+                default_model: "default".to_string(),
+                acp_stdio_launch_command: None,
+            },
         ];
 
         ah_domain_types::AgentCatalog {
@@ -1296,6 +1319,14 @@ impl LocalAgentCatalog {
                 ],
                 None,
             ),
+            AgentSoftware::Amp => (
+                vec![ModelInfo {
+                    model_id: "default".to_string(),
+                    name: "Default".to_string(),
+                    description: Some("Sourcegraph Amp Code agent".to_string()),
+                }],
+                None,
+            ),
             _ => (
                 vec![ModelInfo {
                     model_id: "default".to_string(),
@@ -1362,6 +1393,7 @@ impl LocalAgentCatalog {
             AgentSoftware::CursorCli,
             AgentSoftware::Opencode,
             AgentSoftware::Goose,
+            AgentSoftware::Amp,
         ]
         .iter()
         {
@@ -1490,6 +1522,18 @@ impl LocalAgentCatalog {
                         binary: "opencode".into(),
                         args: vec!["acp".to_string()],
                     }),
+                ),
+                AgentSoftware::Amp => (
+                    "Amp Code".to_string(),
+                    "Sourcegraph's Amp Code agent for autonomous AI coding".to_string(),
+                    false,
+                    vec![
+                        AgentCapability::CodeGeneration,
+                        AgentCapability::FileEditing,
+                        AgentCapability::TerminalAccess,
+                        AgentCapability::AutonomousExecution,
+                    ],
+                    None,
                 ),
                 _ => (
                     format!("{:?}", software),

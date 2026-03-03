@@ -63,6 +63,8 @@ Usage:
 Options:
   --nix               Use Nix-based installation (uses Cachix binary cache)
   --native            Use native package manager installation (APT/YUM/DNF/APK/Brew)
+  --with-agents       Install AI coding agents without prompting (Nix only)
+  --without-agents    Skip AI coding agent installation (Nix only)
   --variant NAME      Package variant to install (agent-harbor, agent-harbor-cli, agent-harbor-fs)
   --version VERSION   Specific version to install (default: latest)
   --yes, -y           Skip confirmation prompts (same as --no-confirm)
@@ -158,6 +160,14 @@ parse_args() {
       ;;
     --no-confirm)
       NO_CONFIRM="true"
+      shift
+      ;;
+    --with-agents)
+      INSTALL_AGENTS="yes"
+      shift
+      ;;
+    --without-agents)
+      INSTALL_AGENTS="no"
       shift
       ;;
     --verbose | -v)
@@ -286,6 +296,8 @@ main() {
     if ! try_nix_install; then
       die "Nix installation failed"
     fi
+    # Offer AI coding agent installation (Nix only)
+    prompt_agent_install || true
     ;;
   native)
     debug "Dispatching to native installation backend..."

@@ -651,7 +651,7 @@
     - crates/ah-command-trace-e2e-tests/tests/agent_capture.rs - Existing trace integration tests
     - crates/ah-command-trace-server/src/lib.rs - CommandTraceServer event handling
     - specs/Public/Command-Execution-Tracing.md - Tracing architecture
-    - tests/e2e-tests/acp-client-runs-scenario/DESIGN.md - E2E test harness patterns
+    - tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md - E2E test harness patterns
 
 * References
   - [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] - Product requirements

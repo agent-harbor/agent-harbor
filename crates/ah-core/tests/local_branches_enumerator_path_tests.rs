@@ -74,6 +74,10 @@ async fn local_branches_enumerator_accepts_filesystem_path_identifier() {
         run_git(&repo_dir, &["init"], &mut log).expect("git init");
     }
 
+    // Disable GPG signing which may be enabled globally and requires a TTY.
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"], &mut log)
+        .expect("disable gpg signing");
+
     std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write file");
     run_git(&repo_dir, &["add", "."], &mut log).expect("git add");
     run_git(&repo_dir, &["commit", "-m", "init"], &mut log).expect("git commit");

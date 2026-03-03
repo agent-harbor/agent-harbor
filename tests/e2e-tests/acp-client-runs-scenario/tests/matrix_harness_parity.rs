@@ -913,12 +913,10 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
 /// - OpenCode binary not available
 /// - LLM API Proxy not available
 /// - PTY support not available (non-Unix)
-/// NOTE: This test may panic due to runtime issues when mixing LocalSet (used by
-/// AcpClient harness) with the multi-threaded runtime. The panic occurs during
-/// cleanup when Drop tries to call blocking code. This is a known infrastructure
-/// issue that will be addressed separately.
+///
+/// NOTE: This test uses the two-phase pattern (prepare outside LocalSet, connect inside)
+/// to avoid runtime issues when mixing LocalSet with block_in_place calls.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "LocalSet/multi-thread runtime cleanup issues - see M16 infrastructure work"]
 async fn test_native_tui_acp_parity() -> Result<()> {
     init_logging();
     info!("Test: test_native_tui_acp_parity (M16)");
@@ -1018,10 +1016,9 @@ async fn test_native_tui_acp_parity() -> Result<()> {
 /// Note: LocalTask and RestTask harnesses use MockAgent, so they're not
 /// included in this OpenCode-specific test.
 ///
-/// NOTE: This test may panic due to runtime issues when mixing LocalSet (used by
-/// AcpClient harness) with the multi-threaded runtime.
+/// NOTE: This test uses the two-phase pattern (prepare outside LocalSet, connect inside)
+/// to avoid runtime issues when mixing LocalSet with block_in_place calls.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "LocalSet/multi-thread runtime cleanup issues - see M16 infrastructure work"]
 async fn test_opencode_harness_parity() -> Result<()> {
     init_logging();
     info!("Test: test_opencode_harness_parity (M16)");

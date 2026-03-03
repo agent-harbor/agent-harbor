@@ -26,7 +26,7 @@ for real:
 This architecture ensures we test the complete agent → ACP → tool execution → result
 pipeline, with only the LLM responses being scripted via scenario files.
 
-For technical architecture details, see [DESIGN.md](DESIGN.md).
+For technical architecture details, see [E2E-Test-Design.md](E2E-Test-Design.md).
 
 ## Current Implementation Status
 
@@ -34,29 +34,18 @@ For technical architecture details, see [DESIGN.md](DESIGN.md).
 | ----------------- | -------- | --------------------------------------------------------------------------- |
 | TestHarness trait | Complete | Full abstraction in `test_harness.rs`                                       |
 | AcpClientHarness  | Partial  | Works for real agents; builder has LocalSet issues; cannot use MockAgent    |
-| LocalTaskHarness  | Complete | Works with mock-agent; `inject_tool_result()` not yet implemented           |
-| RestTaskHarness   | Complete | Uses ScenarioPlayback; same limitations as LocalTaskHarness                 |
+| LocalTaskHarness  | Complete | Works with mock-agent                                                       |
+| RestTaskHarness   | Complete | Uses DefaultServerDependencies; executes real tools via ACP                 |
 | Harness Matrix    | Complete | Parity tests pass for LocalTask + RestTask; AcpClient skipped for MockAgent |
 
 ### Known Limitations
 
 1. **AcpClientHarness + MockAgent**: AcpClientHarness cannot be used with MockAgent because
    MockAgent reads scenarios directly and doesn't connect to the LLM API Proxy. For
-   deterministic testing, use LocalTaskHarness with MockAgent instead.
+   deterministic testing, use LocalTaskHarness or RestTaskHarness with MockAgent instead.
 
-2. **RestTaskHarness uses Simulation Mode**: The current RestTaskHarness implementation
-   uses `ScenarioPlaybackOptions` which **does NOT spawn mock-agent or execute any tools**.
-   It replays pre-scripted events directly from the scenario file. This tests the HTTP/SSE
-   network path but NOT the end-to-end ACP pipeline or tool execution.
-   See [DESIGN.md](DESIGN.md#3-resttaskharness-rest-api--sse) for details.
-
-3. **Multi-turn Conversations**: Limited support - prompt injection beyond initial launch
+2. **Multi-turn Conversations**: Limited support - prompt injection beyond initial launch
    requires further implementation work.
-
-Note: The `inject_tool_result()` method in TestHarness is a placeholder for an optional
-"simulation mode" where tool results could be scripted instead of executed. This is NOT
-needed for normal integration tests - `TestAcpClient` handles tool execution automatically
-by responding to agent ACP requests (read_text_file, create_terminal, etc.).
 
 ## Quick Start
 

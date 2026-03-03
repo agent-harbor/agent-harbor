@@ -167,6 +167,10 @@ pub struct TenantMockState {
     /// Per-session event broadcasters for live subscription.
     /// Co-located with sessions to enable single-lock event pushing.
     pub broadcasters: HashMap<String, broadcast::Sender<SessionEvent>>,
+    /// Per-session stored events for historical retrieval.
+    /// Events are stored when pushed so SSE clients connecting late can
+    /// still receive all events (solves race condition with fast tasks).
+    pub events: HashMap<String, Vec<SessionEvent>>,
     /// Draft tasks for this tenant.
     pub drafts: HashMap<String, DraftTask>,
     /// Captured requests for verification.
@@ -243,9 +247,12 @@ impl TenantMockState {
         self.captured_requests.push(request);
     }
 
-    /// Push an event to a session's broadcast channel.
+    /// Push an event to a session's broadcast channel and store it for historical retrieval.
     /// Returns true if the event was sent (even if no receivers).
-    pub fn push_event(&self, session_id: &str, event: SessionEvent) -> bool {
+    pub fn push_event(&mut self, session_id: &str, event: SessionEvent) -> bool {
+        // Store the event for historical retrieval (solves race condition with fast tasks)
+        self.events.entry(session_id.to_string()).or_default().push(event.clone());
+
         if let Some(tx) = self.broadcasters.get(session_id) {
             // send() returns Err only if there are no receivers, which is fine
             let _ = tx.send(event);
@@ -253,6 +260,11 @@ impl TenantMockState {
         } else {
             false
         }
+    }
+
+    /// Get all stored events for a session.
+    pub fn get_events(&self, session_id: &str) -> Vec<SessionEvent> {
+        self.events.get(session_id).cloned().unwrap_or_default()
     }
 
     /// Subscribe to a session's event stream.
@@ -538,6 +550,8 @@ mod tests {
                 branch: None,
                 commit: None,
             },
+            sandbox: None,
+            llm_provider: None,
             status: ah_rest_api_contract::SessionStatus::Queued,
             started_at: None,
             ended_at: None,
@@ -605,7 +619,7 @@ mod tests {
 
                 // Push an event
                 {
-                    if let Some(tenant) = state.get_tenant(&tenant_key) {
+                    if let Some(mut tenant) = state.get_tenant_mut(&tenant_key) {
                         tenant.push_event(
                             &session_id,
                             ah_rest_api_contract::SessionEvent::status(

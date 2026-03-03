@@ -344,12 +344,53 @@ fn get_renderable_options<'a>(config: &AdvancedLaunchOptions) -> Vec<RenderableO
         is_header: false,
         indent: 1,
     });
+    // LLM Provider preset selection - show formatted display value
+    let llm_display = if config.llm_provider.is_empty() {
+        "None".to_string()
+    } else if config.llm_provider == "new" {
+        "New...".to_string()
+    } else {
+        config.llm_provider.clone()
+    };
     options.push(RenderableOption {
         label: "LLM Provider",
-        value: config.llm_provider.clone(),
+        value: llm_display,
         is_header: false,
         indent: 1,
     });
+    // Show additional fields when "new" preset is selected
+    if config.llm_provider == "new" {
+        options.push(RenderableOption {
+            label: "  URL",
+            value: if config.llm_provider_custom_url.is_empty() {
+                "(required)".to_string()
+            } else {
+                config.llm_provider_custom_url.clone()
+            },
+            is_header: false,
+            indent: 2,
+        });
+        options.push(RenderableOption {
+            label: "  API Key File",
+            value: if config.llm_provider_custom_api_key_file.is_empty() {
+                "(optional)".to_string()
+            } else {
+                config.llm_provider_custom_api_key_file.clone()
+            },
+            is_header: false,
+            indent: 2,
+        });
+        options.push(RenderableOption {
+            label: "  Save As",
+            value: if config.llm_provider_save_as.is_empty() {
+                "(optional - preset name)".to_string()
+            } else {
+                config.llm_provider_save_as.clone()
+            },
+            is_header: false,
+            indent: 2,
+        });
+    }
     // Environment Variables - simplified for display
     let env_count = config.environment_variables.len();
     options.push(RenderableOption {

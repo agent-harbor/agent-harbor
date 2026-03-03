@@ -28,7 +28,7 @@ expression: snapshot
 ║          │   Record Session            : no                         │                                       │          ║
 ║          │   Arena Mode                : Interactive                │                                       │          ║
 ║          │   Timeout                   :                            │                                       │          ║
-║          │   LLM Provider              :                            │                                       │          ║
+║          │   LLM Provider              : None                       │                                       │          ║
 ║          │                                                                                                  │          ║
 ║          │ ENTER Apply • Esc Cancel • SPACE Edit Value                                  ⚙ Advanced Settings │          ║
 ║          │                                                                                                  │          ║

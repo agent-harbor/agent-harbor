@@ -14,6 +14,8 @@ tests firsts, one by one:
 
 ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts.
 
+After test failures, use `just test-results-output <test_name>` to retrieve captured failure output from the JUnit XML report. Run `just test-results` for a summary, or `just test-results-failures` for all failure logs at once.
+
 ### AgentFS POSIX Conformance Testing (pjdfstest)
 
 When modifying the AgentFS FUSE implementation, consider running the pjdfstest suite for
