@@ -251,8 +251,23 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
                     }
                     Event::Mouse(mouse_event) => {
-                        let mouse_enabled = view_model.settings.mouse_enabled();
-                        let handoff_suspended = view_model.is_dashboard_mouse_handoff_suspended();
+                        let mut mouse_enabled = view_model.settings.mouse_enabled();
+                        let mut handoff_suspended = view_model.is_dashboard_mouse_handoff_suspended();
+                        // If we just returned from an agent pane (handoff_suspended=true), the
+                        // first mouse event should re-enable dashboard mouse capture so clicks
+                        // work immediately (no keyboard action required).
+                        if handoff_suspended
+                            && view_model.clear_dashboard_mouse_handoff_suspension()
+                        {
+                            if let Err(err) = sync_mouse_capture_setting(
+                                &mut applied_mouse_capture,
+                                view_model.settings.mouse_enabled(),
+                            ) {
+                                error!("Failed to re-enable mouse capture after focus return: {err}");
+                            }
+                            mouse_enabled = view_model.settings.mouse_enabled();
+                            handoff_suspended = false;
+                        }
                         let mut handled = false;
                         match mouse_event.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
