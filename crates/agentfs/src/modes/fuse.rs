@@ -769,6 +769,7 @@ mod tests {
     mod integration {
         use super::*;
         use crate::config::{BackstoreSpec, ModeConfig};
+        use ci_skip_tracker::skip_in_ci_async;
         use std::time::Duration;
         use tracing::warn;
 
@@ -842,6 +843,7 @@ mod tests {
         /// - Graceful teardown of the FUSE mount
         #[tokio::test]
         async fn test_fuse_mode_standalone_setup_teardown() {
+            skip_in_ci_async!("FUSE filesystem not available in CI runners");
             require_fuse_or_skip();
 
             let mode = FuseMode::new();
@@ -898,6 +900,7 @@ mod tests {
         /// - Exit codes are reported correctly
         #[tokio::test]
         async fn test_fuse_mode_execute_command() {
+            skip_in_ci_async!("FUSE filesystem not available in CI runners");
             require_fuse_or_skip();
 
             let mode = FuseMode::new();
@@ -950,6 +953,7 @@ mod tests {
         /// This test verifies actual filesystem operations work through FUSE.
         #[tokio::test]
         async fn test_fuse_mode_file_operations() {
+            skip_in_ci_async!("FUSE filesystem not available in CI runners");
             require_fuse_or_skip();
 
             let mode = FuseMode::new();
@@ -1017,6 +1021,7 @@ mod tests {
         /// Test that teardown handles already-unmounted filesystems gracefully.
         #[tokio::test]
         async fn test_fuse_mode_teardown_idempotent() {
+            skip_in_ci_async!("FUSE filesystem not available in CI runners");
             require_fuse_or_skip();
 
             let mode = FuseMode::new();

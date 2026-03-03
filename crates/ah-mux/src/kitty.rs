@@ -955,7 +955,7 @@ impl TestMultiplexer for KittyMultiplexer {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
-    use ci_skip_tracker::skip_void;
+    use ci_skip_tracker::{skip_in_ci, skip_void};
     use std::path::Path;
     use std::sync::Mutex;
     use std::thread;
@@ -2421,6 +2421,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_open_window_with_title_and_cwd() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
@@ -2460,6 +2461,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_open_window_focus() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
@@ -2500,6 +2502,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_split_pane() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
@@ -2584,6 +2587,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_split_pane_with_initial_command() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
@@ -2620,6 +2624,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_run_command_and_send_text() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
@@ -2692,6 +2697,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_focus_window_and_pane() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
@@ -2789,6 +2795,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_list_windows_filtering() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
@@ -2909,6 +2916,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_error_handling_invalid_window() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
@@ -2933,6 +2941,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_error_handling_invalid_pane() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );
@@ -2969,6 +2978,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_complex_layout_creation() {
+            skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             start_test_kitty().expect(
                 "kitty test setup requires DISPLAY — tests run under Xvfb via just test-rust",
             );

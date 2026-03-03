@@ -976,6 +976,7 @@ impl TestMultiplexer for WezTermMultiplexer {
 mod tests {
     use super::*;
     use crate::detection::is_in_wezterm;
+    use ci_skip_tracker::skip_in_ci;
     use std::path::Path;
     use std::thread;
     use std::time::Duration;
@@ -1986,6 +1987,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_start_wezterm_instance() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             tracing::debug!("Testing start_test_wezterm function");
             if !ensure_wezterm_ready() {
                 return;
@@ -1997,6 +1999,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_open_tab_with_title_and_cwd() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
             }
@@ -2024,6 +2027,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_open_tab_with_focus() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
             }
@@ -2073,6 +2077,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_split_pane_horizontal_vertical() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
             }
@@ -2130,6 +2135,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_split_pane_with_initial_command() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
             }
@@ -2174,6 +2180,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_run_command_and_send_text() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
             }
@@ -2213,6 +2220,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_focus_window_and_pane() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
             }
@@ -2265,6 +2273,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_list_windows_and_filtering() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
             }
@@ -2330,6 +2339,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_list_panes() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             setup_test_wezterm().expect("Should start test wezterm");
 
             let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
@@ -2379,6 +2389,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_complex_layout_creation() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             setup_test_wezterm().expect("Should start test wezterm");
 
             let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
@@ -2459,6 +2470,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_error_handling_invalid_pane() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
             }
@@ -2489,6 +2501,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_set_tab_title() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             setup_test_wezterm().expect("Should start test wezterm");
 
             let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
@@ -2523,6 +2536,7 @@ mod tests {
         #[test]
         #[serial_test::file_serial]
         fn test_kill_pane() {
+            skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             setup_test_wezterm().expect("Should start test wezterm");
 
             let mux = WezTermMultiplexer::new().expect("Should create WezTermMultiplexer");
