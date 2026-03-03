@@ -174,6 +174,13 @@ package(mock-agent) & test(run_smoke_via_just)
 test-group = 'nested-cargo'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
+[[profile.default.overrides]]
+# ACP round-trip E2E test spawns a mock ACP agent, records a session, and verifies
+# event replay. Under workspace-wide contention it regularly exceeds 60s.
+# Timeout: 120s (2 minutes).
+filter = 'package(ah-cli) & test(acp_round_trip_recording)'
+slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
+
 [profile.single]
 status-level = "fail"
 final-status-level = "fail"
