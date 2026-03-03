@@ -36,13 +36,15 @@ use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 /// The patterns correspond to different snapshot providers:
 /// - `git-worktrees/` - Git worktree-based isolation
 /// - `agentfs/` - AgentFS FUSE-based isolation
-/// - `zfs/` - ZFS snapshot-based isolation
+/// - `zfs/` - ZFS snapshot-based isolation (cache path)
 /// - `btrfs/` - Btrfs snapshot-based isolation
+/// - `ah-zfs-clones/` - ZFS clone mountpoints (see `zfs.rs` mount_root at `/tmp/ah-zfs-clones/`)
 const ISOLATION_PATH_PATTERNS: &[&str] = &[
     "/.cache/ah/git-worktrees/",
     "/.cache/ah/agentfs/",
     "/.cache/ah/zfs/",
     "/.cache/ah/btrfs/",
+    "/tmp/ah-zfs-clones/",
 ];
 
 /// Checks if a path is already within an Agent Harbor isolated workspace.
@@ -2957,6 +2959,15 @@ mod tests {
             super::is_already_isolated_workspace(zfs_path),
             "Path within zfs should be detected as isolated"
         );
+
+        // ZFS clones are mounted at /tmp/ah-zfs-clones/ (the actual mount_root in zfs.rs)
+        let zfs_clone_path = Path::new(
+            "/tmp/ah-zfs-clones/zfs_root_root_home-ah_clone_ah_123_456_0/user/code/repos/my-repo",
+        );
+        assert!(
+            super::is_already_isolated_workspace(zfs_clone_path),
+            "Path within /tmp/ah-zfs-clones/ should be detected as isolated"
+        );
     }
 
     /// Verifies detection of Btrfs snapshot isolation paths.
@@ -3123,8 +3134,10 @@ mod tests {
 
     /// Verifies the constant ISOLATION_PATH_PATTERNS contains all expected patterns.
     ///
-    /// This test serves as documentation and ensures all four snapshot providers
-    /// have corresponding detection patterns.
+    /// This test serves as documentation and ensures all snapshot providers
+    /// have corresponding detection patterns. ZFS has two patterns: one for the
+    /// cache path (`/.cache/ah/zfs/`) and one for the actual clone mountpoint
+    /// (`/tmp/ah-zfs-clones/`).
     ///
     /// @tag workspace
     /// @tag unit
@@ -3141,18 +3154,22 @@ mod tests {
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/zfs/"),
-            "zfs pattern should be defined"
+            "zfs cache pattern should be defined"
         );
         assert!(
             super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/btrfs/"),
             "btrfs pattern should be defined"
         );
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/tmp/ah-zfs-clones/"),
+            "ZFS clone mountpoint pattern should be defined"
+        );
 
-        // Verify we have exactly 4 patterns (one per snapshot provider)
+        // Verify we have exactly 5 patterns (one per provider, plus ZFS clone mountpoint)
         assert_eq!(
             super::ISOLATION_PATH_PATTERNS.len(),
-            4,
-            "Should have exactly 4 isolation path patterns"
+            5,
+            "Should have exactly 5 isolation path patterns"
         );
     }
 }
