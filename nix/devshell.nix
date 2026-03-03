@@ -166,6 +166,13 @@
           pkgs.nfpm # Packaging tool for creating .deb/.rpm from config files
           # dpkg for post-processing bundled .deb packages (adding symlinks)
           pkgs.dpkg # Provides dpkg-deb for extracting/repacking .deb files
+          # Xvfb and OpenGL support for headless GUI testing (just test-rust).
+          # xvfb-run-test.sh wraps the test runner in a virtual X11 display so
+          # terminal emulator tests (kitty, wezterm, tilix) can start.
+          pkgs.xorg.xorgserver # Xvfb virtual display server
+          pkgs.xorg.xdpyinfo # Display info for verifying X11 is working
+          pkgs.mesa # Software OpenGL (llvmpipe) — provides GLX for kitty in Xvfb
+          pkgs.libglvnd # GL vendor-neutral dispatch library
         ]
       );
 
@@ -214,17 +221,21 @@
           videoTools;
 
       # Core development packages — used by the default devShell.
-      # Excludes terminal emulators, text editors, video tools, and GUI test
-      # tools to keep the default PATH lean and avoid polluting it with
-      # random editors and GUI applications.
+      # Includes terminal test tools (multiplexers, emulators, editors) because
+      # `just test-rust` runs GUI multiplexer tests that require these binaries.
+      # Excludes video tools and GUI test tools (Wayland compositors, screen recorders).
       # Use `nix develop .#full` for the complete environment.
       corePackages =
-        commonPackages ++ linuxPackages ++ darwinPackages ++ [ self'.packages.ah-status-lint ];
+        commonPackages
+        ++ linuxPackages
+        ++ darwinPackages
+        ++ terminalTestTools
+        ++ [ self'.packages.ah-status-lint ];
 
       # All packages combined — used by the full devShell.
-      # Includes terminal test tools (editors, emulators, multiplexers),
-      # video recording tools, and GUI test tools on top of corePackages.
-      allPackages = corePackages ++ terminalTestTools ++ videoToolsOverride ++ guiTestTools;
+      # Adds video recording tools and GUI test tools (Wayland compositors,
+      # screen recorders) on top of corePackages.
+      allPackages = corePackages ++ videoToolsOverride ++ guiTestTools;
 
       # Dynamically detect Chromium revision from playwright-driver.browsers
       # This prevents hardcoded revision numbers from going stale when nixpkgs is updated.
@@ -453,8 +464,8 @@
         shellHook = mkDevShellHook "development environment";
       };
 
-      # Full devShell: everything from default plus terminal test tools
-      # (editors, emulators, multiplexers), video tools, and GUI test tools.
+      # Full devShell: everything from default plus video tools and
+      # GUI test tools (Wayland compositors, screen recorders).
       devShells.full = pkgs.mkShell {
         buildInputs = allPackages;
         shellHook = mkDevShellHook "full development environment";
