@@ -65,7 +65,8 @@ pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,
 };
 pub use terminal_state::{
-    ColumnIndex, InMemoryLineIndex, LineIndex, ScreenLineIndex, TermFeatures, TerminalState,
+    CaptureResult, ColumnIndex, InMemoryLineIndex, LineIndex, ScreenLineIndex, TermFeatures,
+    TerminalState,
 };
 pub use writer::{AhrWriter, WriterConfig, now_ns};
 

@@ -80,6 +80,60 @@ fn cli_gutter_to_viewer_gutter(
     }
 }
 
+/// Push committed lines into the terminal's native scrollback using DECSTBM scroll regions.
+///
+/// This is the core mechanism for the inline viewport prototype (Approach C). It works by:
+/// 1. Setting a scroll region from row 1 to `viewport_top - 1` (the area above the viewport)
+/// 2. Moving the cursor to the bottom of that region
+/// 3. Writing each committed line with `\r\n` — this scrolls content within the region,
+///    pushing older lines into the terminal's native scrollback
+/// 4. Resetting the scroll region to full screen
+///
+/// The viewport (agent's live frame) stays at the bottom of the terminal, undisturbed.
+///
+/// # Arguments
+/// * `lines` — ANSI-formatted byte lines to push into scrollback
+/// * `viewport_top` — 1-based row number where the viewport starts. Lines are pushed into
+///   the region above this row.
+///
+/// # Important notes
+/// - DECSTBM inside tmux panes has edge cases — tmux intercepts and re-processes scroll
+///   regions. This works reliably for simple cases but may need tuning for complex layouts.
+/// - Ref: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html (DECSTBM)
+fn push_committed_lines_to_scrollback(lines: &[Vec<u8>], viewport_top: u16) {
+    if lines.is_empty() || viewport_top <= 1 {
+        return;
+    }
+
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    // Save cursor position (DECSC)
+    let _ = out.write_all(b"\x1b7");
+
+    // Set scroll region to the area above the viewport: rows 1 to (viewport_top - 1).
+    // DECSTBM uses 1-based row numbers.
+    let region_bottom = viewport_top - 1;
+    let _ = write!(out, "\x1b[1;{}r", region_bottom);
+
+    // Move cursor to the bottom-left of the scroll region
+    let _ = write!(out, "\x1b[{};1H", region_bottom);
+
+    // Write each committed line with \r\n to scroll it into native scrollback
+    for line_bytes in lines {
+        let _ = out.write_all(b"\r\n");
+        let _ = out.write_all(line_bytes);
+    }
+
+    // Reset scroll region to full screen (DECSTBM with no parameters)
+    let _ = out.write_all(b"\x1b[r");
+
+    // Restore cursor position (DECRC)
+    let _ = out.write_all(b"\x1b8");
+
+    let _ = out.flush();
+}
+
 fn compute_display_area_for_pty(outer_cols: u16, outer_rows: u16, gutter_width: u16) -> (u16, u16) {
     let cols = outer_cols.saturating_sub(4).saturating_sub(gutter_width).max(1);
     let rows = outer_rows.saturating_sub(1).max(1);
@@ -177,9 +231,20 @@ pub struct RecordArgs {
     #[arg(long)]
     pub rows: Option<u16>,
 
-    /// Disable live viewer (headless mode)
+    /// Disable live viewer (headless mode).
+    ///
+    /// In headless mode, the agent's native TUI renders directly in the tmux pane.
     #[arg(long)]
     pub headless: bool,
+
+    /// Enable inline viewport mode (prototype C).
+    ///
+    /// In this mode, committed agent output is pushed into the terminal's native scrollback
+    /// using DECSTBM scroll regions. Only the live frame renders in a ratatui inline viewport
+    /// at the bottom of the screen. This gives native scrollback and text selection while
+    /// keeping the live agent TUI visible.
+    #[arg(long, default_value_t = false)]
+    pub inline_viewport: bool,
 
     /// Position of the snapshot indicator gutter column
     #[arg(long, default_value = "left", value_enum)]
@@ -1271,11 +1336,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         )
     };
 
-    // Set up viewer if not in headless mode AND not in tmux.
-    // In tmux panes, skip the viewer (ratatui) entirely and mirror raw PTY output
-    // instead. This creates natural scrollback for terminal-level auto-scroll during
-    // drag-selection, while ratatui's frame-based rendering prevents scrollback.
-    let mut viewer_setup = if !args.headless && !in_tmux {
+    // Set up viewer if not in headless mode (including inside tmux panes).
+    // The session viewer provides mouse wheel scroll, keyboard scroll (PageUp/Down),
+    // frame scrollback for TUI agents, and text selection with clipboard copy.
+    // In tmux, users can still Shift+click to bypass application mouse tracking
+    // and access tmux features (standard terminal convention).
+    let inline_viewport_mode = args.inline_viewport;
+
+    let mut viewer_setup = if !args.headless && !inline_viewport_mode {
         info!("Setting up live viewer");
 
         // Create viewer configuration (viewer gets full terminal size)
@@ -1297,28 +1365,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
         // Set up terminal for rendering.
         //
-        // Mouse capture is conditionally enabled:
+        // Mouse capture is always enabled so crossterm receives scroll and
+        // click/drag events directly. The session viewer handles mouse wheel
+        // scroll (3-line increments), click-drag text selection with
+        // clipboard copy, and gutter snapshot clicks.
         //
-        // **Inside tmux** ($TMUX set): mouse capture is OFF. Enabling it
-        // sends \x1b[?1003h which makes tmux set mouse_any_flag=1 and
-        // forward ALL mouse events to the application. This completely
-        // breaks tmux copy-mode (drag-to-select, word/line selection).
-        //
-        // With mouse capture OFF, tmux handles mouse events via its own
-        // bindings. Scroll works because the WheelUpPane/WheelDownPane
-        // bindings detect alternate_on=1 (crossterm enters alternate screen)
-        // and send C-Up/C-Down, which the session viewer's key handler
-        // converts to 3-line scroll (see resolves_key / handle_key_event).
-        //
-        // **Outside tmux** (standalone `ah record`): mouse capture is ON
-        // so crossterm receives scroll events directly for the session
-        // viewer's virtual frame scrollback. Text selection uses Shift+drag
-        // to bypass application mouse tracking (standard in Ghostty,
-        // Alacritty, iTerm2, etc.).
+        // Users can Shift+click to bypass application mouse tracking and
+        // access tmux features like copy-mode (standard terminal convention
+        // supported by Ghostty, Alacritty, iTerm2, etc.).
         let mut config = TerminalConfig::minimal();
         debug!(in_tmux, "Setting up terminal");
         config.install_signal_handlers = false; // We already set up signal handlers above
-        config.mouse_capture = !in_tmux;
+        config.mouse_capture = true;
         // Bracketed paste must remain enabled for the viewer terminal so that
         // crossterm continues to aggregate paste input into Event::Paste.
         // The initial setup_terminal above already sent EnableBracketedPaste
@@ -1338,20 +1396,48 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let terminal = ManuallyDrop::new(ratatui::Terminal::new(backend)?);
 
         Some((view_model, viewer_config, terminal))
+    } else if inline_viewport_mode {
+        // Inline viewport mode (Prototype C):
+        // - No alternate screen — committed content goes to native scrollback
+        // - ratatui Viewport::Inline renders only the live frame at the bottom
+        // - Raw mode is needed for crossterm key input
+        info!("Setting up inline viewport mode");
+
+        let viewport_rows = outer_rows;
+        let viewer_config = ViewerConfig {
+            terminal_cols: outer_cols,
+            terminal_rows: viewport_rows,
+            scrollback: 1_000_000,
+            gutter: gutter_config,
+            is_replay_mode: false,
+        };
+        activity_viewer_config = Some(viewer_config.clone());
+
+        let view_model = build_session_viewer_view_model(
+            recording_terminal_state.clone(),
+            &viewer_config,
+            Some(autocomplete_dependencies.clone()),
+            &theme,
+        );
+
+        // Enable raw mode and mouse capture, but NOT alternate screen
+        crossterm::terminal::enable_raw_mode()
+            .map_err(|e| anyhow::anyhow!("Failed to enable raw mode for inline viewport: {}", e))?;
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::EnableMouseCapture,
+            crossterm::event::EnableBracketedPaste
+        );
+
+        let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Inline(viewport_rows),
+        };
+        let terminal = ManuallyDrop::new(ratatui::Terminal::with_options(backend, options)?);
+
+        Some((view_model, viewer_config, terminal))
     } else {
-        // In tmux mode (not headless), set up terminal without viewer.
-        // This enables input handling while keeping PTY mirroring for scrollback.
-        if in_tmux && !args.headless {
-            info!("Setting up terminal for tmux mode (no viewer)");
-            let mut config = TerminalConfig::minimal();
-            config.install_signal_handlers = false; // Already set up above
-            config.mouse_capture = false; // Let tmux handle mouse events
-            config.bracketed_paste = true; // Enable paste aggregation
-            config.alternate_screen = false; // Stay in primary screen for scrollback
-            terminal::setup_terminal(config)
-                .map_err(|e| anyhow::anyhow!("Failed to setup terminal for tmux mode: {}", e))?;
-        }
-        // Drop the receiver since we won't use it in headless/tmux mode
+        // Headless mode: no viewer, no terminal setup
         None
     };
 
@@ -1874,9 +1960,44 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         if matches!(pty_event, PtyEvent::Data(_)) {
                             last_pty_output_at = Some(std::time::Instant::now());
                         }
+                        // Inline viewport mode: track frame_scrollback growth before and
+                        // after processing to detect committed lines that should be pushed
+                        // to native scrollback.
+                        let pre_fs_len = if inline_viewport_mode {
+                            recording_terminal_state.borrow().frame_scrollback_len()
+                        } else {
+                            0
+                        };
+
                         // Process PTY event through the pipeline: AHR writer -> TerminalState
                         if let Err(e) = session.process_pty_event(pty_event.clone()) {
                             error!(error = %e, "Failed to process PTY event");
+                        }
+
+                        // Inline viewport: if new lines were added to frame scrollback,
+                        // push them to the terminal's native scrollback via DECSTBM.
+                        if inline_viewport_mode {
+                            let ts = recording_terminal_state.borrow();
+                            let post_fs_len = ts.frame_scrollback_len();
+                            if post_fs_len > pre_fs_len {
+                                let new_count = post_fs_len - pre_fs_len;
+                                // Collect the newly committed formatted lines
+                                let committed_lines: Vec<Vec<u8>> = (pre_fs_len..post_fs_len)
+                                    .map(|idx| {
+                                        ts.line_content_formatted(ah_recorder::InMemoryLineIndex(idx))
+                                    })
+                                    .collect();
+                                drop(ts); // Release borrow before writing to stdout
+                                push_committed_lines_to_scrollback(
+                                    &committed_lines,
+                                    outer_rows, // viewport starts at the bottom of the screen
+                                );
+                                tracing::debug!(
+                                    new_count,
+                                    total = post_fs_len,
+                                    "Pushed committed lines to native scrollback"
+                                );
+                            }
                         }
 
                         // Forward PTY data over task manager socket for followers
@@ -1916,12 +2037,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
-                        // Mirror PTY output to stdout in headless mode OR tmux mode so the
-                        // agent's output renders directly in the pane. Mouse tracking and
-                        // alternate screen sequences are stripped so tmux's key-table bindings
-                        // (drag-to-select, wheel scroll) work and the pane stays in primary
-                        // screen (preserving scrollback for dead-pane scroll and auto-scroll).
-                        if args.headless || in_tmux {
+                        // Mirror PTY output to stdout only in headless mode when no viewer
+                        // is active. When the session viewer or inline viewport is rendering
+                        // via ratatui, mirroring would cause double rendering.
+                        if viewer_setup.is_none() {
                             if let PtyEvent::Data(data) = &pty_event {
                                 filtered_buf.clear();
                                 headless_filter.filter_chunk(data, &mut filtered_buf);
@@ -2073,7 +2192,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Clean up terminal state (uses `let _ =` to silently handle I/O errors
     // when stdout/stderr are already closed, e.g. tmux pane killed).
-    if !args.headless {
+    if inline_viewport_mode {
+        // Inline viewport mode: restore terminal state. No alternate screen was used,
+        // so we just disable raw mode and mouse capture.
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableBracketedPaste
+        );
+        let _ = crossterm::terminal::disable_raw_mode();
+    } else if !args.headless {
         // Preserve the session viewer's last frame in the tmux pane. With
         // `remain-on-exit on`, the frozen TUI content is far more useful than
         // the empty primary screen that LeaveAlternateScreen would restore.
