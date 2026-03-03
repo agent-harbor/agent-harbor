@@ -213,6 +213,7 @@ impl AgentExecutor {
     /// - `persist_recording`: Whether to save the recording to a file on disk
     ///   (only effective when `with_recording` is true)
     /// - `headless`: Whether to run in headless mode (no TTY required, useful for tests)
+    /// - `inline_viewport`: Whether to use Codex-style inline viewport rendering
     #[allow(clippy::too_many_arguments)]
     pub fn get_agent_command(
         &self,
@@ -229,6 +230,7 @@ impl AgentExecutor {
         task_manager_socket_path: Option<&str>,
         session_socket_path: Option<&Path>,
         headless: bool,
+        inline_viewport: bool,
     ) -> Result<Vec<String>, String> {
         let exe_path = ah_full_path()?;
 
@@ -360,6 +362,13 @@ impl AgentExecutor {
                 cmd_parts.push("--headless".to_string());
             }
 
+            // Add inline viewport flag for Codex-style rendering where committed
+            // output goes into native terminal scrollback via DECSTBM scroll
+            // region while a ratatui inline viewport renders the live frame.
+            if inline_viewport {
+                cmd_parts.push("--inline-viewport".to_string());
+            }
+
             // Add --out-file parameter with the default recordings path only when persistence is requested
             if persist_recording {
                 let recordings_dir = Self::get_recordings_dir().map_err(|e| e.to_string())?;
@@ -420,6 +429,7 @@ impl AgentExecutor {
             task_manager_socket_path,
             session_socket_path,
             false, // headless: default false for backwards compatibility
+            false, // inline_viewport: default false for backwards compatibility
         )?;
 
         Ok(cmd_args
@@ -459,6 +469,12 @@ impl AgentExecutor {
             model.agent.software.cli_arg()
         };
 
+        // In the unified dashboard (Ah UI style), default to inline viewport mode
+        // so committed agent output goes into native scrollback (via DECSTBM)
+        // while the live frame renders in a ratatui inline viewport.
+        let inline_viewport = params.inline_viewport()
+            || output_config.agent_ui_style == ah_domain_types::AgentUiStyle::Ah;
+
         let mut agent_args = self.get_agent_command(
             session_id,
             agent_cli_arg,
@@ -473,6 +489,7 @@ impl AgentExecutor {
             task_manager_socket_path,
             session_socket_path,
             params.headless(),
+            inline_viewport,
         )?;
 
         if let Some(acp_cmd) = acp_stdio_command {
@@ -840,6 +857,7 @@ impl AgentExecutor {
                         .as_deref(),
                     session_socket_path.as_deref(),
                     headless, // Pass through headless flag for REST API execution without TTY
+                    false,    // inline_viewport: not used for direct process spawning
                 ) {
                     Ok(args) => args,
                     Err(e) => {
@@ -948,7 +966,8 @@ mod tests {
                 false,
                 None,
                 None,
-                false,
+                false, // headless
+                false, // inline_viewport
             )
             .expect("command args");
 

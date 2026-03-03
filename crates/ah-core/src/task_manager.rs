@@ -128,6 +128,14 @@ pub struct TaskLaunchParams {
     mcp_servers: Option<Vec<McpServerConfig>>,
     /// Run in headless mode (no TTY required, useful for tests)
     headless: bool,
+    /// Use inline viewport rendering (Codex-style ratatui inline viewport).
+    ///
+    /// When true, the `ah agent record` command receives `--inline-viewport`,
+    /// which makes the recorder render committed output into native terminal
+    /// scrollback (via DECSTBM scroll region) while keeping a live ratatui
+    /// inline viewport at the bottom.  The dashboard auto-enables this for
+    /// its own agent panes (`AgentUiStyle::Ah`).
+    inline_viewport: bool,
     /// Human-readable title for the task, used for tmux window names.
     /// Derived from the dashboard card title (e.g. first line of description).
     title: Option<String>,
@@ -179,6 +187,8 @@ pub struct TaskLaunchParamsBuilder {
     mcp_servers: Option<Vec<McpServerConfig>>,
     /// Run in headless mode (no TTY required, useful for tests)
     headless: Option<bool>,
+    /// Use inline viewport rendering (Codex-style ratatui inline viewport)
+    inline_viewport: Option<bool>,
     /// Human-readable title for tmux window naming
     title: Option<String>,
     /// Workspace isolation mode for arena launches (see TaskLaunchParams).
@@ -346,6 +356,11 @@ impl TaskLaunchParams {
         self.headless
     }
 
+    /// Get inline viewport setting
+    pub fn inline_viewport(&self) -> bool {
+        self.inline_viewport
+    }
+
     /// Get the human-readable title for tmux window naming
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
@@ -423,6 +438,7 @@ impl TaskLaunchParamsBuilder {
             fleet: None,
             mcp_servers: None,
             headless: None,
+            inline_viewport: None,
             title: None,
             arena_workspace_mode: None,
         }
@@ -657,6 +673,17 @@ impl TaskLaunchParamsBuilder {
         self
     }
 
+    /// Set inline viewport mode (Codex-style ratatui inline viewport).
+    ///
+    /// When true, the `ah agent record` command receives `--inline-viewport`,
+    /// which renders committed output into native terminal scrollback (via
+    /// DECSTBM scroll region) while the live frame renders in a ratatui inline
+    /// viewport at the bottom.
+    pub fn inline_viewport(mut self, v: bool) -> Self {
+        self.inline_viewport = Some(v);
+        self
+    }
+
     /// Set a human-readable title for the task (used for tmux window naming).
     ///
     /// When set, the tmux window hosting this task's agent session will be
@@ -809,6 +836,7 @@ impl TaskLaunchParamsBuilder {
             fleet: self.fleet,
             mcp_servers: self.mcp_servers,
             headless: self.headless.unwrap_or(false),
+            inline_viewport: self.inline_viewport.unwrap_or(false),
             title: self.title,
             arena_workspace_mode: self.arena_workspace_mode,
         })
