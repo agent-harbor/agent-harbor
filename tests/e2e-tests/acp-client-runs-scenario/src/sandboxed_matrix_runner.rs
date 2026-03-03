@@ -672,6 +672,20 @@ async fn run_matrix_cell(
         );
     }
 
+    // Overlay (CoW) mode relies on the agent's sandbox to bind the process into a
+    // FUSE branch. Without sandbox enforcement the writes land directly on the
+    // source directory, violating filesystem isolation. Skip this combination
+    // instead of reporting a misleading "ISOLATION VIOLATION".
+    if working_copy_mode == "overlay" && sandbox_profile == SandboxProfile::Disabled {
+        return SandboxedCellResult::skipped(
+            agent,
+            working_copy_mode.to_string(),
+            sandbox_profile,
+            execution_mode,
+            "Overlay mode requires sandbox to be enabled for FUSE branch binding".to_string(),
+        );
+    }
+
     // Check if execution mode is compatible with agent
     // DirectAcp mode only supports MockAgent (it spawns mock-agent directly)
     if execution_mode == ExecutionMode::DirectAcp && agent != AgentType::MockAgent {

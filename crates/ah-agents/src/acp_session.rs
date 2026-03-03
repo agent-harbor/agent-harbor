@@ -57,7 +57,7 @@ use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::process::Child;
 use tokio::sync::{Mutex, Notify, broadcast};
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
@@ -543,7 +543,9 @@ impl AcpAgentSession {
 
         // Process any messages that were queued during initialization.
         // These include session/update notifications that arrived before session/new response.
+        // EndTurn is not expected during init, so a standalone flag is fine here.
         if !pending_messages.is_empty() {
+            let init_end_turn = Arc::new(AtomicBool::new(false));
             for msg in pending_messages {
                 Self::process_agent_line_static(
                     self.entry.session_id(),
@@ -558,6 +560,7 @@ impl AcpAgentSession {
                     &self.pending_prompt_request_ids,
                     &self.entry,
                     &self.agent_process,
+                    &init_end_turn,
                 )
                 .await;
             }
@@ -920,6 +923,10 @@ impl AcpAgentSession {
                 }
             };
 
+            // In shared mode the process lifetime is managed externally, so the
+            // end_turn_received flag is unused — exit is always treated as success.
+            let end_turn_received = Arc::new(AtomicBool::new(false));
+
             // Process messages from the receiver
             while let Some(line) = receiver.recv().await {
                 // Process the line using the same logic as standalone mode
@@ -936,6 +943,7 @@ impl AcpAgentSession {
                     &pending_prompt_request_ids,
                     &entry,
                     &agent_process,
+                    &end_turn_received,
                 )
                 .await;
             }
@@ -996,6 +1004,11 @@ impl AcpAgentSession {
         let workspace_dir = self.config.workspace_dir.clone();
         let entry = self.entry.clone();
 
+        // Track whether the agent was intentionally killed after receiving an EndTurn
+        // prompt response. On Unix, SIGKILL causes ExitStatus::code() to return None,
+        // which the exit-code handler would otherwise misinterpret as a failure.
+        let end_turn_received = Arc::new(AtomicBool::new(false));
+
         tokio::spawn(async move {
             while let Some(line_result) = stdout_reader.next().await {
                 let line = match line_result {
@@ -1024,6 +1037,7 @@ impl AcpAgentSession {
                     &pending_prompt_request_ids,
                     &entry,
                     &agent_process,
+                    &end_turn_received,
                 )
                 .await;
             }
@@ -1054,7 +1068,19 @@ impl AcpAgentSession {
             // Emit a terminal Status event so the TUI transitions the card.
             // This is a safety net for agents that don't send an explicit
             // completion signal (PromptResponse / stopReason) before exiting.
-            let final_task_state = if exit_code == Some(0) {
+            //
+            // When the agent sent an EndTurn response, we intentionally killed it
+            // (SIGKILL), which on Unix yields exit_code == None. We must treat
+            // that as success rather than failure.
+            let graceful_end_turn = end_turn_received.load(Ordering::Acquire);
+            let final_task_state = if exit_code == Some(0) || graceful_end_turn {
+                if graceful_end_turn && exit_code != Some(0) {
+                    debug!(
+                        session_id = %session_id,
+                        exit_code = ?exit_code,
+                        "Agent killed after EndTurn — treating as successful completion"
+                    );
+                }
                 ah_domain_types::TaskState::Completed
             } else {
                 ah_domain_types::TaskState::Failed
@@ -1071,8 +1097,8 @@ impl AcpAgentSession {
             )
             .await;
 
-            // Update state and notify
-            let final_state = if exit_code == Some(0) {
+            // Update state and notify (must agree with final_task_state above)
+            let final_state = if exit_code == Some(0) || graceful_end_turn {
                 SessionState::Completed
             } else {
                 SessionState::Failed
@@ -1119,6 +1145,7 @@ impl AcpAgentSession {
         pending_prompt_request_ids: &Arc<Mutex<HashSet<String>>>,
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
+        end_turn_received: &Arc<AtomicBool>,
     ) {
         // Parse method for logging and later processing
         let method = serde_json::from_str::<serde_json::Value>(line)
@@ -1375,6 +1402,12 @@ impl AcpAgentSession {
                         stop_reason = %reason,
                         "Received EndTurn response, terminating agent"
                     );
+
+                    // Mark that we are intentionally terminating the agent after a
+                    // successful EndTurn. The exit-code handler uses this flag to
+                    // emit Completed instead of Failed when the process is killed by
+                    // SIGKILL (which yields exit_code == None on Unix).
+                    end_turn_received.store(true, Ordering::Release);
 
                     // Kill the agent process to trigger clean shutdown.
                     // The output processor will detect stdout closed and set ended = true.
@@ -2209,6 +2242,7 @@ mod tests {
         })
         .to_string();
 
+        let end_turn_flag = Arc::new(AtomicBool::new(false));
         AcpAgentSession::process_agent_line_static(
             session_id,
             &prompt_response,
@@ -2222,6 +2256,7 @@ mod tests {
             &pending_prompt_request_ids,
             &entry,
             &agent_process,
+            &end_turn_flag,
         )
         .await;
 
@@ -2299,6 +2334,7 @@ mod tests {
         })
         .to_string();
 
+        let end_turn_flag = Arc::new(AtomicBool::new(false));
         AcpAgentSession::process_agent_line_static(
             session_id,
             &prompt_response,
@@ -2312,6 +2348,7 @@ mod tests {
             &pending_prompt_request_ids,
             &entry,
             &agent_process,
+            &end_turn_flag,
         )
         .await;
 
