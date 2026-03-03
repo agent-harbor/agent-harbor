@@ -459,11 +459,10 @@ impl AgentExecutor {
             model.agent.software.cli_arg()
         };
 
-        // In the unified dashboard (Ah UI style), default to headless mode so the agent's
-        // native TUI renders directly in the tmux pane. The overlay (F2) provides scrollback,
-        // search, and snapshot navigation on demand.
-        let headless = params.headless()
-            || output_config.agent_ui_style == ah_domain_types::AgentUiStyle::Ah;
+        // When launched from a dashboard (task_manager_socket_path is set), default to
+        // headless mode so the agent's native TUI renders directly in the tmux pane.
+        // The overlay (F2) provides scrollback, search, and snapshot navigation on demand.
+        let headless = params.headless() || task_manager_socket_path.is_some();
 
         let mut agent_args = self.get_agent_command(
             session_id,
