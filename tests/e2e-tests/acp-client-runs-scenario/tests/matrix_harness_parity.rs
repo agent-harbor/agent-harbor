@@ -44,7 +44,7 @@
 use acp_client_runs_scenario::{
     agent_types::AgentType,
     harness_matrix::{HarnessType, run_harness_matrix_test},
-    local_task_harness::LocalTaskHarnessBuilder,
+    local_task_harness::{LocalTaskHarnessBuilder, ensure_minimal_git_repo},
     rest_task_harness::RestTaskHarnessBuilder,
     test_harness::{TestEvent, TestHarness},
 };
@@ -599,9 +599,18 @@ async fn run_with_rest_harness(
         scenario_path.display()
     );
 
-    // Build and run the harness
+    // Initialize a minimal git repo in the working dir so the starting filesystem
+    // state matches LocalTaskHarness (which does this in its build() method).
+    // Without this, parity checks would fail due to missing setup artifacts.
+    ensure_minimal_git_repo(temp_dir.path())?;
+
+    // Build and run the harness.
+    // Explicitly set "in_place" working copy mode because the default (None) causes
+    // the REST server to use "auto", which attempts AgentFS/overlay provisioning.
+    // AgentFS requires a FUSE mount and is not available in the test environment.
     let mut harness = RestTaskHarnessBuilder::new(scenario_path.to_path_buf())
         .working_dir(temp_dir.path().to_path_buf())
+        .working_copy_mode("in_place")
         .timeout(Duration::from_secs(30))
         .build()
         .await?;

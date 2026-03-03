@@ -56,7 +56,7 @@ fn is_git_repo(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
+pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     if is_git_repo(path) {
         return Ok(());
     }

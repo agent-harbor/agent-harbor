@@ -778,15 +778,22 @@ impl AgentStartArgs {
                 // These are set by `ah agent record` to enable event forwarding from
                 // sandboxed processes back to the task manager socket.
                 // Without these, the sandboxed agent cannot communicate events.
-                if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
+                //
+                // NOTE: We read from the clap-captured struct fields (`self.task_manager_socket`,
+                // `self.session_id`) instead of `std::env::var()` because `scrub_internal_env_vars()`
+                // has already removed these env vars earlier in `run()` to prevent leakage to
+                // grandchild processes. The struct fields were populated by clap from env/CLI
+                // args before scrubbing, so they hold the correct values.
+                if let Some(ref socket_path) = self.task_manager_socket {
+                    let socket_str = socket_path.to_string_lossy().to_string();
                     tracing::info!(
-                        socket_path = %socket_path,
+                        socket_path = %socket_str,
                         "Linux sandbox: propagating AH_TASK_MANAGER_SOCKET to sandboxed process"
                     );
-                    env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_path));
+                    env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_str));
                 }
-                if let Ok(session_id) = std::env::var("AH_SESSION_ID") {
-                    env_vars.push(("AH_SESSION_ID".to_string(), session_id));
+                if let Some(ref session_id) = self.session_id {
+                    env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
                 }
 
                 let allow_network = self.allow_network.unwrap_or(false);
