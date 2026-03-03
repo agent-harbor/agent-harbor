@@ -153,6 +153,10 @@ fi
 # This ensures GUI applications use X11 instead of attempting Wayland.
 export XDG_SESSION_TYPE=x11
 export KITTY_DISABLE_WAYLAND=1
+# GTK3/GDK needs an explicit backend hint under Xvfb; without it, GDK's
+# automatic backend detection fails to connect to the virtual display and
+# GTK apps (e.g. tilix) exit with "cannot open display".
+export GDK_BACKEND=x11
 unset WAYLAND_DISPLAY
 
 # Prevent kitty-specific rendering quirks from leaking into test processes.
