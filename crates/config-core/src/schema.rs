@@ -50,6 +50,13 @@ pub struct SchemaRoot {
     #[serde(default, rename = "fleet-followers")]
     pub fleet_followers: Vec<ah_config_types::fleetctl::FleetFollowers>,
 
+    /// LLM provider presets for configuring agent LLM backends.
+    ///
+    /// Pre-configured LLM provider settings (URL, API key) that can be
+    /// saved as named presets and selected from the TUI's Advanced Launch Options.
+    #[serde(default, rename = "llm-provider")]
+    pub llm_provider: Vec<ah_config_types::llm_provider::LlmProviderPreset>,
+
     /// Optional: a system-only key to declare enforced dotted keys
     #[serde(default)]
     pub enforced: Vec<String>,

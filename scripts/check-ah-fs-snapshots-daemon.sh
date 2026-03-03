@@ -30,6 +30,14 @@ else
   SOCKET_PATH="$("$CLI_BIN" print-socket-path)"
 fi
 
+# Print the centralized log directory so developers know where to look
+if [ -n "${AH_FS_SNAPSHOTS_LOG_DIR:-}" ]; then
+  LOG_DIR="$AH_FS_SNAPSHOTS_LOG_DIR"
+else
+  LOG_DIR="$("$CLI_BIN" print-log-dir)"
+fi
+echo "Log dir: $LOG_DIR"
+
 # Check if daemon is responding
 if ! "$CLI_BIN" --socket-path "$SOCKET_PATH" ping 2>/dev/null; then
   echo "AH filesystem snapshots daemon is not running (socket: $SOCKET_PATH)"

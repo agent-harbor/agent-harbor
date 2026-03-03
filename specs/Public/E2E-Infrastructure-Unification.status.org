@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Complete the integration of command tracing shim with SSE events and automatic snapshots for Native TUI mode
-  :related_specs: [[file:3rd-Party-Agent-Snapshots-Support.status.org][3rd-Party-Agent-Snapshots-Support]], [[file:Command-Execution-Tracing.md][Command-Execution-Tracing]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][E2E Test DESIGN.md]]
+  :related_specs: [[file:3rd-Party-Agent-Snapshots-Support.status.org][3rd-Party-Agent-Snapshots-Support]], [[file:Command-Execution-Tracing.md][Command-Execution-Tracing]], [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][E2E Test Design]]
   :END:
 
   This initiative addresses gaps in the Native TUI mode infrastructure. While the
@@ -20,7 +20,7 @@
 ** Testing Approach
 
    E2E tests for milestones M6-M8 (agent message capture) follow the "mock only
-   the LLM" architecture from [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][DESIGN.md]]:
+   the LLM" architecture from [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][E2E-Test-Design.md]]:
 
    - *LLM API Proxy* provides deterministic responses from scenario files
    - *Real agents* (Claude Code, Codex, Goose) execute against the proxy
@@ -361,7 +361,7 @@
 
     The key challenge is that agent output formats are complex, version-specific,
     and may change. We use scenario-based testing with LLM API Proxy, following
-    the "mock only the LLM" architecture from =tests/e2e-tests/acp-client-runs-scenario/DESIGN.md=.
+    the "mock only the LLM" architecture from =tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md=.
 
 **** Scenario-Based Testing (Primary Approach)
 
@@ -805,7 +805,7 @@
 ** Testing Infrastructure References
 
    - [[file:Scenario-Format.md][Scenario-Format.md]] - YAML scenario format for tests
-   - [[file:../../tests/e2e-tests/acp-client-runs-scenario/DESIGN.md][ACP Client Runs Scenario DESIGN.md]] - Test harness architecture
+   - [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][ACP Client Runs Scenario E2E-Test-Design.md]] - Test harness architecture
    - Key principle: "Mock only the LLM" - real agents execute with LLM API Proxy
      providing deterministic responses from scenario files
 

@@ -18,6 +18,7 @@ use reqwest::Client;
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
 use ah_agents::{AgentExecutor, AgentLaunchConfig, mcp_config::load_mcp_config_file};
+use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
 use ah_domain_types::AcpLaunchCommand;
 use ah_domain_types::{
@@ -25,6 +26,58 @@ use ah_domain_types::{
     TaskExecutorConfig, TaskExecutorEngine, WorkspacePrepareOutput,
 };
 use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
+
+/// Agent Harbor isolation directory path patterns.
+///
+/// These patterns identify paths that are already within an Agent Harbor
+/// isolated workspace. When a path contains any of these patterns, workspace
+/// preparation should be skipped to prevent double-isolation.
+///
+/// The patterns correspond to different snapshot providers:
+/// - `git-worktrees/` - Git worktree-based isolation
+/// - `agentfs/` - AgentFS FUSE-based isolation
+/// - `zfs/` - ZFS snapshot-based isolation
+/// - `btrfs/` - Btrfs snapshot-based isolation
+const ISOLATION_PATH_PATTERNS: &[&str] = &[
+    "/.cache/ah/git-worktrees/",
+    "/.cache/ah/agentfs/",
+    "/.cache/ah/zfs/",
+    "/.cache/ah/btrfs/",
+];
+
+/// Checks if a path is already within an Agent Harbor isolated workspace.
+///
+/// This function detects whether the given path is under one of the Agent Harbor
+/// isolation directories (e.g., `~/.cache/ah/git-worktrees/`, `~/.cache/ah/agentfs/`).
+/// When running inside an already-isolated workspace, additional workspace preparation
+/// should be skipped to prevent double-isolation and ensure nested agent invocations
+/// work correctly.
+///
+/// # Arguments
+///
+/// * `path` - The path to check for isolation status
+///
+/// # Returns
+///
+/// Returns `true` if the path is within an isolated workspace, `false` otherwise.
+///
+/// # Example
+///
+/// ```ignore
+/// use std::path::Path;
+///
+/// // Path inside an isolated workspace
+/// let isolated = Path::new("/home/user/.cache/ah/git-worktrees/abc123/my-repo");
+/// assert!(is_already_isolated_workspace(isolated));
+///
+/// // Regular path - not isolated
+/// let regular = Path::new("/home/user/projects/my-repo");
+/// assert!(!is_already_isolated_workspace(regular));
+/// ```
+pub fn is_already_isolated_workspace(path: &Path) -> bool {
+    let path_str = path.to_string_lossy();
+    ISOLATION_PATH_PATTERNS.iter().any(|pattern| path_str.contains(pattern))
+}
 
 /// Agent start command arguments
 #[derive(Args, Clone)]
@@ -316,17 +369,7 @@ impl AgentStartArgs {
             std::env::current_dir().context("Failed to get current directory")?
         };
 
-        // Check if we're already in an isolated workspace by looking for common patterns
-        let repo_path_str = repo_path.to_string_lossy();
-        let is_already_isolated = repo_path_str.contains("/.cache/ah/git-worktrees/")
-            || repo_path_str.contains("/.cache/ah/agentfs/")
-            || repo_path_str.contains("/.cache/ah/zfs/")
-            || repo_path_str.contains("/.cache/ah/btrfs/")
-            || repo_path_str.contains("/ah-zfs-clones/")
-            || repo_path_str.contains("/ah-btrfs-clones/")
-            || repo_path_str.contains("/ah-git-worktrees/");
-
-        if is_already_isolated {
+        if is_already_isolated_workspace(&repo_path) {
             tracing::info!(
                 "Already in isolated workspace at {}, skipping workspace preparation",
                 repo_path.display()
@@ -454,6 +497,7 @@ impl AgentStartArgs {
             AgentSoftware::CursorCli => Box::new(ah_agents::cursor_cli()),
             AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
             AgentSoftware::Acp => Box::new(ah_agents::acp()),
+            AgentSoftware::Amp => Box::new(ah_agents::amp()),
             // Cloud agents should use ACP protocol via TypeScript adapters
             AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
@@ -476,8 +520,14 @@ impl AgentStartArgs {
         // Check if we need to run an ACP agent with task manager socket forwarding.
         // When a task manager socket is provided, we cannot use exec() because we need
         // to forward ACP events to the socket. Instead, we spawn an AcpAgentSession.
-        let is_acp_with_socket =
-            agent_software == AgentSoftware::Acp && self.task_manager_socket.is_some();
+        //
+        // IMPORTANT: When sandbox mode is enabled, we should NOT use the socket forwarding
+        // path because it bypasses sandbox isolation. The outer `ah agent record` process
+        // handles socket forwarding in this case, and we should use the sandbox exec path
+        // which properly isolates the agent in Linux namespaces.
+        let is_acp_with_socket = agent_software == AgentSoftware::Acp
+            && self.task_manager_socket.is_some()
+            && !self.sandbox;
 
         // Prepare isolated workspace if not in-place mode
         let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
@@ -501,10 +551,83 @@ impl AgentStartArgs {
         // If ACP with socket forwarding, use the special path
         if is_acp_with_socket {
             tracing::info!("Using ACP socket forwarding path");
+
+            // Override working directory if we prepared an isolated workspace
+            let config = if let Some(ref workspace) = prepared_workspace {
+                tracing::info!(
+                    "Using isolated workspace at: {} (mode: {:?}, provider: {:?})",
+                    workspace.exec_path.display(),
+                    workspace.working_copy,
+                    workspace.provider
+                );
+                config.working_dir(workspace.exec_path.clone())
+            } else {
+                config
+            };
+
             let result = self.run_acp_with_socket_forwarding(config).await;
             if let Err(ref e) = result {
                 tracing::error!("ACP socket forwarding failed: {:?}", e);
             }
+
+            // Clean up the prepared workspace after the ACP session completes
+            if let Some(workspace) = prepared_workspace {
+                if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Disable {
+                    tracing::info!(
+                        "Cleaning up workspace: {} (token: {})",
+                        workspace.exec_path.display(),
+                        workspace.cleanup_token
+                    );
+                    // Use the provider that matches the cleanup token, not the auto-detected one.
+                    // The cleanup token prefix indicates which provider created the workspace.
+                    // This is necessary because provider_for() auto-detects based on filesystem
+                    // type (e.g., ZFS), but the cleanup token is provider-specific.
+                    let provider: Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider> =
+                        if workspace.cleanup_token.starts_with("git:") {
+                            Box::new(ah_fs_snapshots::GitProvider::new())
+                        } else if workspace.cleanup_token.starts_with("zfs:") {
+                            Box::new(ah_fs_snapshots::ZfsProvider::new())
+                        } else if workspace.cleanup_token.starts_with("btrfs:") {
+                            Box::new(ah_fs_snapshots::BtrfsProvider::new())
+                        } else if workspace.cleanup_token.starts_with("agentfs:") {
+                            Box::new(ah_fs_snapshots::AgentFsProvider::new())
+                        } else {
+                            // Fallback to auto-detection for unknown tokens
+                            match ah_fs_snapshots::provider_for(&workspace.exec_path) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        exec_path = %workspace.exec_path.display(),
+                                        error = %err,
+                                        "Failed to get provider for workspace cleanup"
+                                    );
+                                    return result;
+                                }
+                            }
+                        };
+
+                    if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
+                        tracing::warn!(
+                            cleanup_token = %workspace.cleanup_token,
+                            error = %err,
+                            "Failed to cleanup workspace"
+                        );
+                    } else {
+                        tracing::info!(
+                            "Successfully cleaned up workspace: {}",
+                            workspace.exec_path.display()
+                        );
+                    }
+                } else {
+                    tracing::debug!(
+                        "Skipping cleanup for disabled provider workspace: {}",
+                        workspace.exec_path.display()
+                    );
+                }
+            } else {
+                tracing::debug!("No prepared workspace to clean up (in-place mode)");
+            }
+
             return result;
         }
 
@@ -523,6 +646,8 @@ impl AgentStartArgs {
 
         // Execute the agent (replace current process)
         if self.sandbox {
+            tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
+
             #[cfg(target_os = "macos")]
             {
                 use ah_macos_launcher::{MmapExecPolicy, launch_in_sandbox};
@@ -573,6 +698,8 @@ impl AgentStartArgs {
                 // Linux sandbox implementation for real agents
                 use sandbox_core::ProcessConfig;
 
+                tracing::debug!("Linux sandbox: starting sandbox setup");
+
                 // Validate sandbox type
                 if self.sandbox_type != "local" {
                     return Err(anyhow::anyhow!(
@@ -582,6 +709,32 @@ impl AgentStartArgs {
                 }
 
                 // Create sandbox configuration from CLI parameters
+                tracing::debug!("Linux sandbox: creating sandbox configuration");
+
+                // Collect additional paths that need to be bind-mounted into the sandbox.
+                // This includes the task manager socket directory so the sandboxed agent
+                // can communicate back to the REST server's task manager listener.
+                //
+                // The socket path can come from either:
+                // - CLI argument: --task-manager-socket
+                // - Environment variable: AH_TASK_MANAGER_SOCKET (set by ah agent record)
+                let mut extended_mount_rw: Vec<PathBuf> = self.mount_rw.clone();
+                let socket_path_opt = self
+                    .task_manager_socket
+                    .clone()
+                    .or_else(|| std::env::var("AH_TASK_MANAGER_SOCKET").ok().map(PathBuf::from));
+                if let Some(ref socket_path) = socket_path_opt {
+                    if let Some(socket_dir) = socket_path.parent() {
+                        if socket_dir.exists() {
+                            tracing::info!(
+                                socket_dir = %socket_dir.display(),
+                                "Linux sandbox: adding task manager socket directory to bind mounts"
+                            );
+                            extended_mount_rw.push(socket_dir.to_path_buf());
+                        }
+                    }
+                }
+
                 #[allow(deprecated)]
                 let mut sandbox = crate::sandbox::create_sandbox_from_args(
                     self.allow_network.unwrap_or(false),
@@ -589,20 +742,28 @@ impl AgentStartArgs {
                     self.allow_kvm.unwrap_or(false),
                     self.seccomp.unwrap_or(false),
                     self.seccomp_debug.unwrap_or(false),
-                    &self.mount_rw,
+                    &extended_mount_rw,
                     &self.overlay,
                     Some(&config.working_dir),
                 )?;
 
+                tracing::debug!("Linux sandbox: sandbox configuration created successfully");
+
                 // Prepare command
+                tracing::debug!("Linux sandbox: preparing agent launch command");
                 let cmd = agent.prepare_launch(config.clone()).await?;
                 let program = cmd.as_std().get_program().to_string_lossy().to_string();
                 let args: Vec<String> =
                     cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
-                let mut full_cmd = vec![program];
-                full_cmd.extend(args);
+                let mut full_cmd = vec![program.clone()];
+                full_cmd.extend(args.clone());
+                tracing::info!(
+                    "Linux sandbox: prepared command: {} {}",
+                    program,
+                    args.join(" ")
+                );
 
-                // Extract env vars
+                // Extract env vars from the prepared command
                 let mut env_vars = Vec::new();
                 for (key, val) in cmd.as_std().get_envs() {
                     if let Some(val_str) = val {
@@ -611,6 +772,21 @@ impl AgentStartArgs {
                             val_str.to_string_lossy().to_string(),
                         ));
                     }
+                }
+
+                // Propagate critical environment variables from parent process.
+                // These are set by `ah agent record` to enable event forwarding from
+                // sandboxed processes back to the task manager socket.
+                // Without these, the sandboxed agent cannot communicate events.
+                if let Ok(socket_path) = std::env::var("AH_TASK_MANAGER_SOCKET") {
+                    tracing::info!(
+                        socket_path = %socket_path,
+                        "Linux sandbox: propagating AH_TASK_MANAGER_SOCKET to sandboxed process"
+                    );
+                    env_vars.push(("AH_TASK_MANAGER_SOCKET".to_string(), socket_path));
+                }
+                if let Ok(session_id) = std::env::var("AH_SESSION_ID") {
+                    env_vars.push(("AH_SESSION_ID".to_string(), session_id));
                 }
 
                 let allow_network = self.allow_network.unwrap_or(false);
@@ -627,7 +803,18 @@ impl AgentStartArgs {
 
                 sandbox = sandbox.with_process_config(process_config);
 
+                tracing::info!(
+                    "Linux sandbox: starting sandboxed process execution (network_isolated={}, working_dir={:?})",
+                    !allow_network,
+                    config.working_dir
+                );
+
                 let exec_result = sandbox.exec_process().await;
+
+                tracing::debug!(
+                    "Linux sandbox: exec_process completed with result: {:?}",
+                    exec_result.is_ok()
+                );
 
                 if let Err(err) = sandbox.stop() {
                     tracing::warn!(error = %err, "Sandbox stop cleanup encountered an error");
@@ -635,6 +822,26 @@ impl AgentStartArgs {
 
                 if let Err(err) = sandbox.cleanup().await {
                     tracing::warn!(error = %err, "Sandbox filesystem cleanup encountered an error");
+                }
+
+                // Clean up the prepared workspace after sandbox execution completes
+                if let Some(workspace) = prepared_workspace {
+                    if workspace.provider != ah_fs_snapshots::SnapshotProviderKind::Disable {
+                        tracing::info!(
+                            "Cleaning up workspace: {} (token: {})",
+                            workspace.exec_path.display(),
+                            workspace.cleanup_token
+                        );
+                        if let Ok(provider) = ah_fs_snapshots::provider_for(&workspace.exec_path) {
+                            if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
+                                tracing::warn!(
+                                    cleanup_token = %workspace.cleanup_token,
+                                    error = %err,
+                                    "Failed to cleanup workspace"
+                                );
+                            }
+                        }
+                    }
                 }
 
                 exec_result.context("Failed to execute agent in sandbox")?;
@@ -1084,12 +1291,28 @@ impl AgentStartArgs {
             .acp_stdio_command
             .ok_or_else(|| anyhow::anyhow!("No ACP agent command configured"))?;
 
+        // Build sandbox configuration from CLI arguments if sandbox mode is enabled.
+        // This configuration is passed to the TerminalCommandExecutor which wraps
+        // terminal commands (like `terminal/executeCommand` requests from the ACP agent)
+        // with `ah agent sandbox` to enforce isolation.
+        let sandbox_config = if self.sandbox {
+            Some(SandboxConfig {
+                allow_network: self.allow_network,
+                containers: self.allow_containers,
+                allow_kvm: self.allow_kvm,
+                rw_paths: self.mount_rw.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                ..SandboxConfig::default()
+            })
+        } else {
+            None
+        };
+
         // Create ACP session configuration
         let session_config = AcpSessionConfig {
             agent_command: acp_command,
             workspace_dir: Some(config.working_dir.clone()),
             session_socket_dir: PathBuf::from("/tmp/ah-sessions"),
-            sandbox_config: None,
+            sandbox_config,
             initial_prompt: config.prompt.clone(),
             protocol_version: 1,
             pty_cols: 120,
@@ -1111,9 +1334,12 @@ impl AgentStartArgs {
         let (event_tx, mut event_rx) =
             tokio::sync::mpsc::unbounded_channel::<(String, SessionEvent)>();
 
-        // Spawn background task to write to socket
+        // Spawn background task to write to socket. We store the handle so we can
+        // await it after the session ends to ensure all events are flushed.
         let mut writer = writer;
-        tokio::spawn(async move {
+        let socket_writer_task = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+
             while let Some((sid, event)) = event_rx.recv().await {
                 if let Some(session_event) = task_event_to_session_event(&sid, &event) {
                     let msg = TaskManagerMessage::SessionEvent(session_event);
@@ -1122,6 +1348,12 @@ impl AgentStartArgs {
                         break;
                     }
                 }
+            }
+
+            // Explicitly flush the socket to ensure all events are sent before we exit.
+            // Without this, buffered writes might be discarded when the writer is dropped.
+            if let Err(e) = writer.flush().await {
+                tracing::warn!("Failed to flush task manager socket: {}", e);
             }
         });
 
@@ -1153,7 +1385,21 @@ impl AgentStartArgs {
         session.run_until_ended().await.context("ACP session failed")?;
         info!("ACP session completed");
 
-        info!(session_id = %session_id, "ACP session completed");
+        // Explicitly detach sinks to close the channel sender.
+        // The sinks field is Arc<Mutex<Vec<...>>> so dropping the session alone
+        // won't close the channel because spawned tasks hold references to the Arc.
+        // By calling detach_sinks(), we clear the sinks vector which drops our
+        // ChannelSink, closing the channel and allowing the socket writer task to exit.
+        session.detach_sinks();
+        drop(session);
+
+        // Wait for the socket writer task to finish flushing all events.
+        // This ensures all events are written to the socket before we return.
+        if let Err(e) = socket_writer_task.await {
+            tracing::warn!("Socket writer task panicked: {:?}", e);
+        }
+
+        info!(session_id = %session_id, "ACP session completed, all events flushed");
 
         Ok(())
     }
@@ -2623,5 +2869,283 @@ mod tests {
                 std::env::set_var(var, v);
             }
         }
+    }
+
+    // =========================================================================
+    // Already Isolated Workspace Detection Tests
+    // =========================================================================
+
+    /// Verifies that workspace preparation detects already-isolated paths.
+    ///
+    /// When the current directory is under one of the Agent Harbor isolation
+    /// directories (~/.cache/ah/git-worktrees/, ~/.cache/ah/agentfs/, etc.),
+    /// workspace preparation should be skipped to prevent double-isolation.
+    /// This is critical for nested agent invocations where an outer agent
+    /// spawns an inner agent - the inner agent should not attempt to create
+    /// another isolated workspace.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    /// @spec specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
+    #[test]
+    fn test_is_already_isolated_workspace_detects_git_worktrees() {
+        use std::path::Path;
+
+        // Git worktree isolation paths should be detected
+        let git_worktree_path =
+            Path::new("/home/user/.cache/ah/git-worktrees/abc123/my-repo/src/main.rs");
+        assert!(
+            super::is_already_isolated_workspace(git_worktree_path),
+            "Path within git-worktrees should be detected as isolated"
+        );
+
+        // Also test the root of a worktree
+        let git_worktree_root = Path::new("/home/user/.cache/ah/git-worktrees/abc123");
+        assert!(
+            super::is_already_isolated_workspace(git_worktree_root),
+            "Git worktree root path should be detected as isolated"
+        );
+    }
+
+    /// Verifies detection of AgentFS isolation paths.
+    ///
+    /// AgentFS is a FUSE-based filesystem that provides copy-on-write
+    /// semantics for agent workspaces. Paths under ~/.cache/ah/agentfs/
+    /// should be recognized as already isolated.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_detects_agentfs() {
+        use std::path::Path;
+
+        let agentfs_path = Path::new("/home/user/.cache/ah/agentfs/session-456/project");
+        assert!(
+            super::is_already_isolated_workspace(agentfs_path),
+            "Path within agentfs should be detected as isolated"
+        );
+
+        let agentfs_nested =
+            Path::new("/home/user/.cache/ah/agentfs/session-456/project/deep/nested/file.rs");
+        assert!(
+            super::is_already_isolated_workspace(agentfs_nested),
+            "Deeply nested path within agentfs should be detected as isolated"
+        );
+    }
+
+    /// Verifies detection of ZFS snapshot isolation paths.
+    ///
+    /// ZFS snapshots provide filesystem-level isolation with efficient
+    /// copy-on-write semantics. Paths under ~/.cache/ah/zfs/ should be
+    /// recognized as already isolated.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_detects_zfs() {
+        use std::path::Path;
+
+        let zfs_path = Path::new("/home/user/.cache/ah/zfs/snapshot-789/workspace");
+        assert!(
+            super::is_already_isolated_workspace(zfs_path),
+            "Path within zfs should be detected as isolated"
+        );
+    }
+
+    /// Verifies detection of Btrfs snapshot isolation paths.
+    ///
+    /// Btrfs subvolumes and snapshots provide efficient copy-on-write
+    /// isolation. Paths under ~/.cache/ah/btrfs/ should be recognized
+    /// as already isolated.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_detects_btrfs() {
+        use std::path::Path;
+
+        let btrfs_path = Path::new("/home/user/.cache/ah/btrfs/subvol-abc/repo");
+        assert!(
+            super::is_already_isolated_workspace(btrfs_path),
+            "Path within btrfs should be detected as isolated"
+        );
+    }
+
+    /// Verifies that regular paths are NOT detected as isolated.
+    ///
+    /// Non-isolated paths (user home directories, project directories, etc.)
+    /// should NOT trigger isolation detection. These paths require normal
+    /// workspace preparation.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_rejects_regular_paths() {
+        use std::path::Path;
+
+        // Regular user home directory
+        let home_path = Path::new("/home/user/projects/my-repo");
+        assert!(
+            !super::is_already_isolated_workspace(home_path),
+            "Regular home directory path should NOT be detected as isolated"
+        );
+
+        // System path
+        let system_path = Path::new("/usr/local/bin");
+        assert!(
+            !super::is_already_isolated_workspace(system_path),
+            "System path should NOT be detected as isolated"
+        );
+
+        // Tmp directory
+        let tmp_path = Path::new("/tmp/test-workspace");
+        assert!(
+            !super::is_already_isolated_workspace(tmp_path),
+            "Tmp directory should NOT be detected as isolated"
+        );
+
+        // Root path
+        let root_path = Path::new("/");
+        assert!(
+            !super::is_already_isolated_workspace(root_path),
+            "Root path should NOT be detected as isolated"
+        );
+
+        // Current directory marker
+        let current_dir = Path::new(".");
+        assert!(
+            !super::is_already_isolated_workspace(current_dir),
+            "Current directory marker should NOT be detected as isolated"
+        );
+    }
+
+    /// Verifies that paths with similar but different patterns are NOT detected.
+    ///
+    /// This tests edge cases where paths might look similar to isolation
+    /// patterns but are actually different directories. For example, a
+    /// user-created directory named "ah" that is not under ~/.cache.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_rejects_similar_patterns() {
+        use std::path::Path;
+
+        // User has a directory named "ah" but not in .cache
+        let fake_ah_path = Path::new("/home/user/ah/git-worktrees/something");
+        assert!(
+            !super::is_already_isolated_workspace(fake_ah_path),
+            "Path with 'ah' not under .cache should NOT be detected as isolated"
+        );
+
+        // Directory named git-worktrees outside of ah cache
+        let fake_worktrees = Path::new("/home/user/.cache/other/git-worktrees/repo");
+        assert!(
+            !super::is_already_isolated_workspace(fake_worktrees),
+            "git-worktrees not under .cache/ah should NOT be detected as isolated"
+        );
+
+        // Partial pattern match - missing trailing slash in directory name
+        // This path contains "agentfs" as a file/directory name, not the pattern
+        let partial_match = Path::new("/home/user/.cache/ah/agentfs-backup");
+        assert!(
+            !super::is_already_isolated_workspace(partial_match),
+            "Partial pattern without trailing slash should NOT be detected as isolated"
+        );
+
+        // Path that contains pattern as substring but in non-standard location.
+        // This WILL match because the pattern is present in the path.
+        // The detection is intentionally permissive - if you're in a path that
+        // contains the pattern, you're considered isolated regardless of where
+        // .cache is relative to the actual home directory. This is a deliberate
+        // design choice to err on the side of caution and avoid double-isolation.
+        let non_standard_location = Path::new("/home/user/docs/.cache/ah/git-worktrees/notes.txt");
+        assert!(
+            super::is_already_isolated_workspace(non_standard_location),
+            "Path with isolation pattern in non-standard location should still be detected \
+             (intentionally permissive to prevent double-isolation)"
+        );
+
+        // Similar directory names that shouldn't match
+        let similar_name = Path::new("/home/user/.cache/ah/git-worktree/repo");
+        assert!(
+            !super::is_already_isolated_workspace(similar_name),
+            "git-worktree (singular, no trailing slash) should NOT be detected"
+        );
+    }
+
+    /// Verifies isolation detection works with different home directory paths.
+    ///
+    /// Different systems and users may have different home directory structures.
+    /// The detection should work regardless of the user name or home location.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_is_already_isolated_workspace_different_home_paths() {
+        use std::path::Path;
+
+        // Different usernames
+        let alice_path = Path::new("/home/alice/.cache/ah/git-worktrees/repo");
+        assert!(
+            super::is_already_isolated_workspace(alice_path),
+            "Path with different username should be detected as isolated"
+        );
+
+        // macOS-style home directory
+        let macos_path = Path::new("/Users/bob/.cache/ah/agentfs/project");
+        assert!(
+            super::is_already_isolated_workspace(macos_path),
+            "macOS-style path should be detected as isolated"
+        );
+
+        // Root user
+        let root_path = Path::new("/root/.cache/ah/zfs/snapshot");
+        assert!(
+            super::is_already_isolated_workspace(root_path),
+            "Root user path should be detected as isolated"
+        );
+
+        // Non-standard home location
+        let custom_home = Path::new("/data/users/charlie/.cache/ah/btrfs/subvol");
+        assert!(
+            super::is_already_isolated_workspace(custom_home),
+            "Custom home location should be detected as isolated"
+        );
+    }
+
+    /// Verifies the constant ISOLATION_PATH_PATTERNS contains all expected patterns.
+    ///
+    /// This test serves as documentation and ensures all four snapshot providers
+    /// have corresponding detection patterns.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    fn test_isolation_path_patterns_completeness() {
+        // Verify all expected patterns are present
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/git-worktrees/"),
+            "git-worktrees pattern should be defined"
+        );
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/agentfs/"),
+            "agentfs pattern should be defined"
+        );
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/zfs/"),
+            "zfs pattern should be defined"
+        );
+        assert!(
+            super::ISOLATION_PATH_PATTERNS.contains(&"/.cache/ah/btrfs/"),
+            "btrfs pattern should be defined"
+        );
+
+        // Verify we have exactly 4 patterns (one per snapshot provider)
+        assert_eq!(
+            super::ISOLATION_PATH_PATTERNS.len(),
+            4,
+            "Should have exactly 4 isolation path patterns"
+        );
     }
 }

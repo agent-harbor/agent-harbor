@@ -35,4 +35,8 @@ tracing = { workspace = true }
 url = "2.5"
 
 [dev-dependencies]
+axum = { version = "0.7", features = ["tokio"] }
+chrono = { workspace = true }
+tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-test = "0.4"
+uuid = { workspace = true }

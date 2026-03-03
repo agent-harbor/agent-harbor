@@ -3,6 +3,7 @@
 
 //! API contract types for the agent-harbor REST service
 
+pub use ah_config_types::sandbox::{MmapExecPolicy, SandboxConfig, SandboxLimits, SandboxMode};
 use ah_domain_types::{AgentChoice, LogLevel};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -260,6 +261,157 @@ pub struct OutputConfig {
     pub non_interactive: bool,
 }
 
+/// LLM API style - determines request/response format for LLM provider communication.
+///
+/// Different agents have native preferences:
+/// - OpenCode, Codex, Goose: Prefer OpenAI Chat Completions format
+/// - Claude Code: Prefers Anthropic Messages format
+///
+/// When the configured provider's API style differs from the agent's native style,
+/// the LLM API Proxy is automatically enabled for format translation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LlmApiStyle {
+    /// OpenAI-compatible Chat Completions API format (default)
+    ///
+    /// Uses `/v1/chat/completions` endpoint with messages array format.
+    /// Native format for: OpenCode, Codex, Goose
+    #[default]
+    OpenAi,
+    /// Anthropic Messages API format
+    ///
+    /// Uses `/v1/messages` endpoint with Anthropic-specific request format.
+    /// Native format for: Claude Code
+    Anthropic,
+}
+
+/// LLM provider configuration for task execution.
+///
+/// Configures the LLM backend that the agent will use. When provided,
+/// the REST server may automatically enable the LLM API Proxy for:
+/// - **API style translation**: When provider style differs from agent's native style
+/// - **Token/cost statistics**: When statistics gathering is enabled
+/// - **Request/response logging**: For debugging and auditing
+///
+/// # Example
+/// ```json
+/// {
+///   "llmProvider": {
+///     "apiStyle": "openai",
+///     "baseUrl": "https://api.openai.com/v1",
+///     "apiKey": "sk-...",
+///     "model": "gpt-4"
+///   }
+/// }
+/// ```
+///
+/// # Proxy Auto-Detection
+///
+/// The proxy is automatically enabled when:
+/// 1. Provider's `apiStyle` differs from the selected agent's native style
+/// 2. `statistics.gatherTokenStats` is enabled (requires proxy for counting)
+/// 3. `statistics.logLlmRequests` is enabled (requires proxy for logging)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LlmProviderConfig {
+    /// API style of the configured provider.
+    ///
+    /// This determines how requests are formatted and responses parsed.
+    /// Used to detect if style translation is needed based on agent's native style.
+    #[serde(rename = "apiStyle", default)]
+    pub api_style: LlmApiStyle,
+
+    /// Base URL for the LLM provider API.
+    ///
+    /// For OpenAI: typically "https://api.openai.com/v1"
+    /// For Anthropic: typically "https://api.anthropic.com"
+    /// For custom/local: e.g., "http://localhost:8080"
+    #[serde(rename = "baseUrl")]
+    pub base_url: Url,
+
+    /// API key for authentication with the LLM provider.
+    ///
+    /// This is passed to the agent via environment variables or config files.
+    /// The key format depends on the provider (e.g., "sk-..." for OpenAI).
+    #[serde(rename = "apiKey")]
+    #[validate(length(min = 1, message = "API key cannot be empty"))]
+    pub api_key: String,
+
+    /// Model identifier to use for this task.
+    ///
+    /// Examples: "gpt-4", "gpt-4-turbo", "claude-3-opus-20240229"
+    /// When not specified, the agent's default model is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Statistics and logging configuration for LLM interactions.
+///
+/// When statistics gathering is enabled, the LLM API Proxy is used to
+/// intercept and measure token usage, latency, and costs.
+///
+/// # Example
+/// ```json
+/// {
+///   "statistics": {
+///     "gatherTokenStats": true,
+///     "logLlmRequests": false
+///   }
+/// }
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct StatisticsConfig {
+    /// Enable token counting and cost estimation.
+    ///
+    /// When enabled, the LLM API Proxy counts input/output tokens and
+    /// estimates costs based on the model being used. Results are included
+    /// in task completion events.
+    #[serde(rename = "gatherTokenStats", default)]
+    pub gather_token_stats: bool,
+
+    /// Enable request/response logging for debugging.
+    ///
+    /// When enabled, full LLM request/response payloads are logged.
+    /// This is useful for debugging but may generate large log volumes.
+    #[serde(rename = "logLlmRequests", default)]
+    pub log_llm_requests: bool,
+}
+
+impl StatisticsConfig {
+    /// Check if any statistics features require the LLM API Proxy.
+    ///
+    /// Returns `true` if token statistics or request logging are enabled,
+    /// both of which require the proxy to intercept LLM traffic.
+    pub fn requires_proxy(&self) -> bool {
+        self.gather_token_stats || self.log_llm_requests
+    }
+}
+
+impl LlmApiStyle {
+    /// Convert to the string representation used in API requests.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LlmApiStyle::OpenAi => "openai",
+            LlmApiStyle::Anthropic => "anthropic",
+        }
+    }
+}
+
+impl LlmProviderConfig {
+    /// Check if the provider requires API style translation for a given agent.
+    ///
+    /// Returns `true` if the provider's API style differs from the agent's native style,
+    /// indicating that the LLM API Proxy is needed for format translation.
+    ///
+    /// # Arguments
+    /// * `agent_native_style` - The API style natively supported by the agent
+    pub fn requires_translation(&self, agent_native_style: LlmApiStyle) -> bool {
+        self.api_style != agent_native_style
+    }
+}
+
 /// Task creation request
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -298,8 +450,74 @@ pub struct CreateTaskRequest {
     /// - `snapshot`: Use filesystem snapshots (ZFS/Btrfs) for isolation
     #[serde(rename = "working_copy_mode", skip_serializing_if = "Option::is_none")]
     pub working_copy_mode: Option<String>,
+    /// Sandbox configuration for the task execution.
+    ///
+    /// Controls the security sandbox environment in which the agent executes.
+    /// This includes network access, filesystem isolation, container/VM support,
+    /// resource limits (PIDs, memory, CPU), and path restrictions.
+    ///
+    /// When not provided, the system uses secure defaults:
+    /// - Network: disabled (loopback only)
+    /// - Mode: dynamic (interactive path approval)
+    /// - Containers/VMs: disabled
+    /// - Resource limits: pids=1024, memory=2G, cpu=80%
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "sandbox": {
+    ///     "allow-network": true,
+    ///     "mode": "static",
+    ///     "containers": true,
+    ///     "blacklist-paths": ["~/.ssh", "~/.gnupg"],
+    ///     "limits": {
+    ///       "pids-max": 2048,
+    ///       "memory-max": "4G"
+    ///     }
+    ///   }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
     #[validate(length(min = 1, message = "At least one agent must be specified"))]
     pub agents: Vec<AgentChoice>,
+    /// LLM provider configuration for agent execution.
+    ///
+    /// When specified, configures the LLM backend that the agent will use.
+    /// The REST server automatically enables the LLM API Proxy when:
+    /// - Provider's `apiStyle` differs from the agent's native style (translation needed)
+    /// - Statistics gathering is enabled (requires proxy for token counting)
+    ///
+    /// # Example
+    /// ```json
+    /// {
+    ///   "llmProvider": {
+    ///     "apiStyle": "openai",
+    ///     "baseUrl": "https://api.openai.com/v1",
+    ///     "apiKey": "sk-...",
+    ///     "model": "gpt-4"
+    ///   }
+    /// }
+    /// ```
+    #[serde(rename = "llmProvider", skip_serializing_if = "Option::is_none")]
+    #[validate(nested)]
+    pub llm_provider: Option<LlmProviderConfig>,
+    /// Statistics and logging configuration for LLM interactions.
+    ///
+    /// When enabled, the LLM API Proxy is used to gather token usage statistics
+    /// and optionally log request/response payloads for debugging.
+    ///
+    /// # Example
+    /// ```json
+    /// {
+    ///   "statistics": {
+    ///     "gatherTokenStats": true,
+    ///     "logLlmRequests": false
+    ///   }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statistics: Option<StatisticsConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery: Option<DeliveryConfig>,
     /// Output configuration for the task execution (required)
@@ -334,6 +552,51 @@ pub struct CreateTaskRequest {
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub webhooks: Vec<WebhookConfig>,
+}
+
+impl CreateTaskRequest {
+    /// Determine if the LLM API Proxy is required based on the request configuration.
+    ///
+    /// The proxy is required when:
+    /// 1. Statistics gathering is enabled (token counting, request logging)
+    /// 2. The configured LLM provider's API style differs from the agent's native style
+    ///
+    /// # Arguments
+    /// * `agent_native_style` - The API style natively supported by the selected agent
+    ///
+    /// # Returns
+    /// `true` if the proxy should be enabled for this request
+    ///
+    /// # Example
+    /// ```no_run
+    /// use ah_rest_api_contract::{CreateTaskRequest, LlmApiStyle};
+    ///
+    /// # fn example(request: &CreateTaskRequest) {
+    /// // Agent like OpenCode natively uses OpenAI style
+    /// let agent_style = LlmApiStyle::OpenAi;
+    ///
+    /// if request.requires_proxy(agent_style) {
+    ///     // Spawn LLM API Proxy before starting the agent
+    /// }
+    /// # }
+    /// ```
+    pub fn requires_proxy(&self, agent_native_style: LlmApiStyle) -> bool {
+        // Check if statistics features require proxy
+        if let Some(ref stats) = self.statistics {
+            if stats.requires_proxy() {
+                return true;
+            }
+        }
+
+        // Check if provider style translation is needed
+        if let Some(ref provider) = self.llm_provider {
+            if provider.requires_translation(agent_native_style) {
+                return true;
+            }
+        }
+
+        false
+    }
 }
 
 /// Webhook configuration for task events
@@ -409,6 +672,20 @@ pub struct Session {
     pub runtime: RuntimeConfig,
     pub workspace: WorkspaceInfo,
     pub vcs: VcsInfo,
+    /// Sandbox configuration for this session's agent execution.
+    ///
+    /// Controls security isolation settings including network access,
+    /// container/VM support, and resource limits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
+    /// LLM provider configuration for agent execution.
+    ///
+    /// When set, the executor uses this to configure agent environment variables:
+    /// - OpenCode/Codex: `OPENAI_BASE_URL`, `OPENAI_API_KEY`/`CODEX_API_KEY`
+    /// - Claude Code: `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`
+    /// - Goose: `OPENAI_HOST`, `OPENAI_API_KEY`
+    #[serde(rename = "llmProvider", skip_serializing_if = "Option::is_none")]
+    pub llm_provider: Option<LlmProviderConfig>,
     pub status: SessionStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
@@ -726,6 +1003,58 @@ pub struct SessionTurnCompleteEvent {
     pub timestamp: u64,
 }
 
+/// Workspace lifecycle status
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[ssz(enum_behaviour = "tag")]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStatus {
+    /// Workspace provisioning has started
+    Provisioning,
+    /// Workspace is ready for use
+    Ready,
+    /// Workspace provisioning failed
+    Error,
+}
+
+/// Workspace lifecycle event
+///
+/// Emitted during workspace provisioning to track the state of isolated workspaces
+/// (overlay, snapshot, git_worktree modes). Clients should wait for `WorkspaceStatus::Ready`
+/// before assuming the workspace is available at the specified mount path.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionWorkspaceEvent {
+    /// Current workspace status
+    pub status: WorkspaceStatus,
+    /// Mount path where the workspace is available (set when status is Ready)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<Vec<u8>>,
+    /// Working copy mode used (e.g., "overlay", "git_worktree", "snapshot", "in_place")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_copy_mode: Option<Vec<u8>>,
+    /// Snapshot provider used (e.g., "agentfs", "zfs", "btrfs", "git")
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Vec<u8>>,
+    /// Error message (set when status is Error)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Vec<u8>>,
+    /// Unix timestamp
+    pub timestamp: u64,
+}
+
 /// Diff event emitted after automatic snapshotting
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -796,6 +1125,8 @@ pub enum SessionEvent {
     Plan(SessionPlanEvent),
     /// LLM turn completion event with stop reason and token usage
     TurnComplete(SessionTurnCompleteEvent),
+    /// Workspace lifecycle event (provisioning, ready, error)
+    Workspace(SessionWorkspaceEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -828,6 +1159,7 @@ impl SessionEvent {
             SessionEvent::UserInput(event) => event.timestamp,
             SessionEvent::Plan(event) => event.timestamp,
             SessionEvent::TurnComplete(event) => event.timestamp,
+            SessionEvent::Workspace(event) => event.timestamp,
         }
     }
 
@@ -1036,6 +1368,66 @@ impl SessionEvent {
             stop_reason: stop_reason.as_bytes().to_vec(),
             input_tokens,
             output_tokens,
+            timestamp,
+        })
+    }
+
+    /// Create a workspace provisioning event.
+    ///
+    /// Emitted when workspace provisioning begins for async working copy modes
+    /// (overlay, snapshot, git_worktree).
+    pub fn workspace_provisioning(
+        working_copy_mode: &str,
+        provider: Option<&str>,
+        timestamp: u64,
+    ) -> Self {
+        Self::Workspace(SessionWorkspaceEvent {
+            status: WorkspaceStatus::Provisioning,
+            mount_path: None,
+            working_copy_mode: Some(working_copy_mode.as_bytes().to_vec()),
+            provider: provider.map(|s| s.as_bytes().to_vec()),
+            error: None,
+            timestamp,
+        })
+    }
+
+    /// Create a workspace ready event.
+    ///
+    /// Emitted when workspace provisioning completes successfully.
+    /// The mount_path field contains the actual filesystem path where the
+    /// isolated workspace is mounted.
+    pub fn workspace_ready(
+        mount_path: &str,
+        working_copy_mode: &str,
+        provider: &str,
+        timestamp: u64,
+    ) -> Self {
+        Self::Workspace(SessionWorkspaceEvent {
+            status: WorkspaceStatus::Ready,
+            mount_path: Some(mount_path.as_bytes().to_vec()),
+            working_copy_mode: Some(working_copy_mode.as_bytes().to_vec()),
+            provider: Some(provider.as_bytes().to_vec()),
+            error: None,
+            timestamp,
+        })
+    }
+
+    /// Create a workspace error event.
+    ///
+    /// Emitted when workspace provisioning fails. The error field contains
+    /// a description of what went wrong.
+    pub fn workspace_error(
+        working_copy_mode: &str,
+        provider: Option<&str>,
+        error: &str,
+        timestamp: u64,
+    ) -> Self {
+        Self::Workspace(SessionWorkspaceEvent {
+            status: WorkspaceStatus::Error,
+            mount_path: None,
+            working_copy_mode: Some(working_copy_mode.as_bytes().to_vec()),
+            provider: provider.map(|s| s.as_bytes().to_vec()),
+            error: Some(error.as_bytes().to_vec()),
             timestamp,
         })
     }
@@ -2019,6 +2411,15 @@ pub struct CreateSessionRequest {
     /// Inherits from task if not specified and task_id is provided.
     #[serde(rename = "workspace_path", skip_serializing_if = "Option::is_none")]
     pub workspace_path: Option<String>,
+
+    /// Sandbox configuration for the session execution.
+    ///
+    /// Controls the security sandbox environment in which the agent executes.
+    /// Inherits from task if not specified and task_id is provided.
+    ///
+    /// See `CreateTaskRequest.sandbox` for full documentation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxConfig>,
 
     /// Agent configuration for this session
     #[serde(skip_serializing_if = "Option::is_none")]

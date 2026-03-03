@@ -9,10 +9,14 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "ah-agents",
+ "ah-cli",
+ "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-fs-snapshots-daemon",
  "ah-ipc",
  "ah-mux-core",
+ "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
@@ -24,6 +28,7 @@ dependencies = [
  "chrono",
  "ci-skip-tracker",
  "ethereum_ssz",
+ "fs-snapshots-test-harness",
  "llm-api-proxy",
  "mock-agent",
  "nix 0.29.0",
@@ -34,6 +39,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "serial_test",
+ "shell-escape",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -550,6 +556,7 @@ dependencies = [
  "dirs 5.0.1",
  "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -605,10 +612,12 @@ dependencies = [
  "dirs 5.0.1",
  "flate2",
  "futures",
+ "libc",
  "llm-api-proxy",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
+ "sandbox-devices",
  "secret-service",
  "security-framework 2.11.1",
  "serde",
@@ -829,9 +838,11 @@ dependencies = [
  "schemars 0.8.22",
  "serde",
  "serde_json",
+ "shellexpand",
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "utoipa",
 ]
 
 [[package]]
@@ -1348,6 +1359,7 @@ dependencies = [
 name = "ah-rest-api-contract"
 version = "0.2.0"
 dependencies = [
+ "ah-config-types",
  "ah-domain-types",
  "chrono",
  "ethereum_ssz",
@@ -1371,6 +1383,7 @@ dependencies = [
  "ah-rest-api-contract",
  "async-stream",
  "async-trait",
+ "axum 0.7.9",
  "base64 0.22.1",
  "chrono",
  "eventsource-client",
@@ -1380,9 +1393,11 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-stream",
  "tokio-test",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -9711,6 +9726,12 @@ dependencies = [
  "lazy_static",
  "libc",
 ]
+
+[[package]]
+name = "shell-escape"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "45bb67a18fa91266cc7807181f62f9178a6873bfad7dc788c42e6430db40184f"
 
 [[package]]
 name = "shell-words"

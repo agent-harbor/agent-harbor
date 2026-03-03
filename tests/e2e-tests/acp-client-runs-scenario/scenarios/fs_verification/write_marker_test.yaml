@@ -1,0 +1,35 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: write_marker_test
+#
+# Purpose: Test scenario with file edit and completion signal.
+# Uses agentEdits to create a marker file via ACP fs/write_text_file.
+
+name: write_marker_test
+tags: [acp, fs_verification]
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a marker file'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Creating the marker file.'
+
+  - agentEdits:
+      path: '.fs_test_marker'
+      linesAdded: 1
+      linesRemoved: 0
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Done.'
+
+  - complete: true
+
+expect:
+  exitCode: 0

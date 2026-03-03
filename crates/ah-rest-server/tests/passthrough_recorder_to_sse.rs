@@ -153,6 +153,9 @@ impl PassthroughRecorderTestHarness {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: OutputConfig {
                 format: OutputFormatConfig::Text,
@@ -184,11 +187,11 @@ impl PassthroughRecorderTestHarness {
     }
 
     /// Subscribe to session events via the broadcast channel.
-    fn subscribe_session_events(
+    async fn subscribe_session_events(
         &self,
         session_id: &str,
     ) -> Option<tokio::sync::broadcast::Receiver<SessionEvent>> {
-        self.session_store.subscribe_session_events(session_id)
+        self.session_store.subscribe_session_events(session_id).await
     }
 
     /// Shutdown the test server.
@@ -213,6 +216,7 @@ async fn test_passthrough_recorder_stream_to_rest_sse() {
     // Subscribe to events before pushing data
     let _event_receiver = harness
         .subscribe_session_events(&session_id)
+        .await
         .expect("should be able to subscribe to events");
 
     // Simulate passthrough recorder sending PTY data
@@ -555,7 +559,8 @@ async fn test_session_event_broadcast_to_subscribers() {
     let session_id = harness.create_session().await;
 
     // Subscribe to session events
-    let mut event_receiver = harness.subscribe_session_events(&session_id).expect("subscribe");
+    let mut event_receiver =
+        harness.subscribe_session_events(&session_id).await.expect("subscribe");
 
     // Add an event to the session store
     let ts = chrono::Utc::now().timestamp_millis() as u64;

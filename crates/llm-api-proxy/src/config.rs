@@ -392,12 +392,8 @@ impl ProxyConfig {
 
     /// Validate the configuration
     pub fn validate(&self) -> std::result::Result<(), Error> {
-        // Validate server config
-        if self.server.port == 0 {
-            return Err(Error::Config {
-                message: "Server port cannot be 0".to_string(),
-            });
-        }
+        // Note: server.port == 0 is valid - it means "let the OS assign an available port".
+        // This is useful for tests running in parallel to avoid port conflicts.
 
         // Validate providers
         if self.providers.is_empty() {

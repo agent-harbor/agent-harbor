@@ -75,6 +75,71 @@ Loads scenario definitions from YAML files, allowing you to define complex inter
 
 Supports weighted round-robin selection across multiple provider replicas. When fallback routing is enabled, the router will select among providers that share a logical name (e.g., regional OpenRouter deployments).
 
+### REST API Integration
+
+The LLM API Proxy integrates with the Agent Harbor REST API to provide transparent proxying for agent tasks. When creating tasks via the REST API, you can configure the LLM provider and the proxy will be automatically enabled when needed.
+
+#### Automatic Proxy Enablement
+
+The REST API automatically spawns the LLM API Proxy when:
+
+1. **API Style Translation Required**: The configured provider's API style differs from the agent's native format
+   - OpenCode, Codex, Goose use OpenAI format natively
+   - Claude Code uses Anthropic format natively
+   - If you configure an Anthropic provider for OpenCode, the proxy translates requests/responses
+
+2. **Statistics Gathering Enabled**: Token counting or request logging is requested
+   - `gatherTokenStats: true` - Proxy counts input/output tokens
+   - `logLlmRequests: true` - Proxy logs full request/response payloads
+
+#### REST API Configuration
+
+When creating a task via `POST /api/v1/tasks`, include the `llmProvider` and optionally `statistics` fields:
+
+```json
+{
+  "prompt": "Fix the authentication bug",
+  "repo": { "mode": "git", "url": "..." },
+  "agents": [{ "agent": { "software": "opencode", "version": "latest" }, "model": "gpt-4" }],
+  "llmProvider": {
+    "apiStyle": "openai",
+    "baseUrl": "https://api.openai.com/v1",
+    "apiKey": "sk-...",
+    "model": "gpt-4"
+  },
+  "statistics": {
+    "gatherTokenStats": true,
+    "logLlmRequests": false
+  }
+}
+```
+
+#### API Style Types
+
+| Style       | Description                                                 | Native Agents          |
+| ----------- | ----------------------------------------------------------- | ---------------------- |
+| `openai`    | OpenAI Chat Completions API format (`/v1/chat/completions`) | OpenCode, Codex, Goose |
+| `anthropic` | Anthropic Messages API format (`/v1/messages`)              | Claude Code            |
+
+#### Proxy Decision Logic
+
+The REST server uses this logic to determine if the proxy is needed:
+
+```rust
+// Proxy required if:
+// 1. Statistics gathering is enabled
+if statistics.gather_token_stats || statistics.log_llm_requests {
+    return true;
+}
+
+// 2. Provider style doesn't match agent's native style
+if llm_provider.api_style != agent.native_api_style() {
+    return true;
+}
+```
+
+See [REST-Service/API.md](../../../specs/Public/REST-Service/API.md) for full REST API documentation.
+
 ### Current Limitations
 
 - Streaming conversions currently cover text deltas and tool call payloads; additional content types (audio, images) are skipped with warnings.

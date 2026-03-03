@@ -304,7 +304,6 @@ async fn test_real_agent_timeout_handling() -> Result<()> {
 /// - Valid API key configuration
 /// - Network access to LLM provider
 #[tokio::test]
-#[ignore = "Requires opencode-local acp and LLM access - run with --ignored"]
 async fn test_opencode_real_agent() -> Result<()> {
     init_tracing();
     if !should_run_real_agent_tests() {

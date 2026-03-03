@@ -351,9 +351,19 @@ class MockAPIHandler(BaseHTTPRequestHandler):
                 if isinstance(event_data, dict) and "text" in event_data:
                     assistant_text += event_data["text"]
                 elif isinstance(event_data, list):
-                    # Array of [milliseconds, text] pairs
-                    for _, text in event_data:
-                        assistant_text += text
+                    # Array of steps: either {relativeTime, content} dicts or [ms, text] pairs
+                    for item in event_data:
+                        if isinstance(item, dict):
+                            # New format: {relativeTime: ms, content: text}
+                            content = item.get("content", "")
+                            if isinstance(content, dict):
+                                content = content.get("text", str(content))
+                            assistant_text += content
+                        elif isinstance(item, (list, tuple)) and len(item) == 2:
+                            # Legacy format: [ms, text]
+                            assistant_text += item[1]
+                        else:
+                            assistant_text += str(item)
                 else:
                     assistant_text += str(event_data)
             elif event_type in ["runCmd", "grep", "readFile", "listDir", "find", "sed", "editFile", "writeFile", "task", "webFetch", "webSearch", "todoWrite", "notebookEdit", "exitPlanMode", "bashOutput", "killShell", "slashCommand"]:

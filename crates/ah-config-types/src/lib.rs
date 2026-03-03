@@ -11,6 +11,7 @@
 //! like `RepoConfig` remain as nested sections.
 
 pub mod fleetctl;
+pub mod llm_provider;
 pub mod repo;
 pub mod repositories;
 pub mod research;

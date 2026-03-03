@@ -168,6 +168,55 @@ Flags and mapping:
 - `--fleet <NAME>` selects a fleet; default is the fleet named `default`.
 - Bare `ah` uses `ui` to decide between TUI and WebUI (defaults to `tui`).
 
+### LLM Provider Presets
+
+Pre-configured LLM provider settings for agent execution. Presets can define
+base URL, API key source, and optional model defaults. These are selectable
+from the TUI's Advanced Launch Options dialog.
+
+```toml
+[[llm-provider]]
+name = "openrouter"
+base-url = "https://openrouter.ai/api/v1"
+api-key-file = "~/.config/agent-harbor/keys/openrouter.key"  # File containing API key (recommended)
+api-style = "openai"                 # openai|anthropic
+
+[[llm-provider]]
+name = "local-ollama"
+base-url = "http://localhost:11434/v1"
+# No API key needed for local servers
+api-style = "openai"
+
+[[llm-provider]]
+name = "custom-anthropic"
+base-url = "https://api.anthropic.com"
+api-key-file = "~/.config/agent-harbor/keys/anthropic.key"
+api-style = "anthropic"
+model = "claude-3-opus-20240229"     # Optional default model
+
+[[llm-provider]]
+name = "work-proxy"
+base-url = "https://llm-proxy.company.com/v1"
+api-key-env = "COMPANY_LLM_KEY"      # Alternative: environment variable
+api-style = "openai"
+```
+
+**Keys:**
+
+- `name` (required): Preset identifier for selection
+- `base-url` (required): LLM API base URL
+- `api-key-file`: Path to file containing API key (recommended - supports `~` expansion)
+- `api-key-env`: Environment variable containing API key (alternative)
+- `api-key`: Direct API key value (not recommended for security)
+- `api-style`: API format - `openai` (default) or `anthropic`
+- `model` (optional): Default model to use with this provider
+
+**API Key Resolution Order:** `api-key-file` > `api-key-env` > `api-key`
+
+**Security:** Use `api-key-file` to store API keys in dedicated files with restricted
+permissions (e.g., `chmod 600`). This is simpler than environment variables and keeps
+secrets out of shell history and configuration files.
+
 ### Filesystem Snapshots
 
 Control snapshotting and working‑copy strategy. Defaults are `auto`.

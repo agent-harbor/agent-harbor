@@ -78,12 +78,69 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-/// Builder for configuring an `ah acp` client process
+/// Builder for configuring an `ah acp` client process.
+///
+/// The builder supports two modes:
+///
+/// 1. **Daemon Mode**: Connect to an existing access-point daemon via UDS socket.
+///    Use `.endpoint()` to specify the socket path.
+///
+/// 2. **Bridge Mode**: Wrap an upstream ACP agent, executing tool calls through
+///    Agent Harbor infrastructure (sandbox, working copies, etc.).
+///    Use `.acp_agent_cmd()` to specify the upstream agent command.
+///
+/// # Bridge Mode
+///
+/// In bridge mode, `ah acp` acts as a bridge between the test harness and an
+/// upstream agent:
+///
+/// ```text
+/// Test Harness ─► ah acp (bridge) ─► Upstream Agent (OpenCode, Codex, etc.)
+///                    │
+///                    └──► Agent Harbor (sandbox, working copies, snapshots)
+/// ```
+///
+/// This enables testing of:
+/// - Tool execution through the Agent Harbor tool runner
+/// - Sandbox isolation with real tool calls
+/// - Working copy provisioning (overlay, git_worktree, snapshot)
+/// - Filesystem snapshot integration
 #[derive(Debug, Clone)]
 pub struct AcpClientBuilder {
-    endpoint: Option<PathBuf>,
-    daemonize: DaemonizeMode,
-    log_to_stdout: bool,
+    /// The UDS socket endpoint to connect to.
+    pub endpoint: Option<PathBuf>,
+
+    /// Daemonize mode for the `ah acp` process.
+    pub daemonize: DaemonizeMode,
+
+    /// Whether to log to stdout for debugging.
+    pub log_to_stdout: bool,
+
+    /// Remote REST server URL for REST bridge mode.
+    ///
+    /// When set, `ah acp` connects to a remote Agent Harbor server
+    /// instead of a local daemon. This enables testing against
+    /// remote task execution infrastructure.
+    pub remote_server: Option<String>,
+
+    /// Upstream ACP agent command for bridge mode.
+    ///
+    /// When set, `ah acp` spawns this command and acts as a bridge,
+    /// wrapping the agent's tool calls through Agent Harbor infrastructure.
+    /// Format: "opencode-local acp" or "mock-agent --scenario /path/to/scenario.yaml"
+    pub acp_agent_cmd: Option<String>,
+
+    /// Working copy mode for bridge mode.
+    ///
+    /// Controls filesystem isolation when executing agent commands:
+    /// - "in_place": Direct execution (no isolation)
+    /// - "git_worktree": Git worktree isolation
+    /// - "overlay": OverlayFS/AgentFS copy-on-write
+    /// - "snapshot": ZFS/Btrfs snapshot
+    pub working_copy_mode: Option<String>,
+
+    /// Working directory for the agent in bridge mode.
+    pub working_dir: Option<PathBuf>,
 }
 
 /// Daemon spawning mode for `ah acp`
@@ -109,12 +166,16 @@ impl std::fmt::Display for DaemonizeMode {
 }
 
 impl AcpClientBuilder {
-    /// Create a new builder
+    /// Create a new builder.
     pub fn new() -> Self {
         Self {
             endpoint: None,
             daemonize: DaemonizeMode::default(),
             log_to_stdout: false,
+            remote_server: None,
+            acp_agent_cmd: None,
+            working_copy_mode: None,
+            working_dir: None,
         }
     }
 
@@ -154,29 +215,156 @@ impl AcpClientBuilder {
         self
     }
 
-    /// Spawn the `ah acp` client process
-    pub async fn spawn(self) -> Result<AcpClientHandle> {
-        let endpoint =
-            self.endpoint.ok_or_else(|| anyhow::anyhow!("endpoint must be specified"))?;
+    /// Set the remote REST server URL for REST bridge mode.
+    ///
+    /// When set, `ah acp` connects to a remote Agent Harbor server.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let client = AcpClientHandle::builder()
+    ///     .remote_server("http://localhost:8080")
+    ///     .daemonize_never()
+    ///     .spawn()
+    ///     .await?;
+    /// ```
+    pub fn remote_server(mut self, url: impl Into<String>) -> Self {
+        self.remote_server = Some(url.into());
+        self
+    }
 
-        // Build command arguments
-        let args = vec![
-            "acp".to_string(),
+    /// Set the upstream ACP agent command for bridge mode.
+    ///
+    /// When set, `ah acp` spawns this command and acts as a bridge,
+    /// wrapping the agent's tool calls through Agent Harbor infrastructure.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let client = AcpClientHandle::builder()
+    ///     .acp_agent_cmd("opencode-local acp")
+    ///     .working_dir("/tmp/workspace")
+    ///     .daemonize_never()
+    ///     .spawn()
+    ///     .await?;
+    /// ```
+    pub fn acp_agent_cmd(mut self, cmd: impl Into<String>) -> Self {
+        self.acp_agent_cmd = Some(cmd.into());
+        self
+    }
+
+    /// Set the working copy mode for bridge mode.
+    ///
+    /// Controls filesystem isolation when executing agent commands:
+    /// - "in_place": Direct execution (no isolation)
+    /// - "git_worktree": Git worktree isolation
+    /// - "overlay": OverlayFS/AgentFS copy-on-write
+    /// - "snapshot": ZFS/Btrfs snapshot
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let client = AcpClientHandle::builder()
+    ///     .acp_agent_cmd("opencode-local acp")
+    ///     .working_copy_mode("git_worktree")
+    ///     .spawn()
+    ///     .await?;
+    /// ```
+    pub fn working_copy_mode(mut self, mode: impl Into<String>) -> Self {
+        self.working_copy_mode = Some(mode.into());
+        self
+    }
+
+    /// Set the working directory for the agent in bridge mode.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let client = AcpClientHandle::builder()
+    ///     .acp_agent_cmd("opencode-local acp")
+    ///     .working_dir("/path/to/workspace")
+    ///     .spawn()
+    ///     .await?;
+    /// ```
+    pub fn working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.working_dir = Some(dir.into());
+        self
+    }
+
+    /// Check if this builder is configured for bridge mode.
+    ///
+    /// Bridge mode is enabled when `acp_agent_cmd` or `remote_server` is set.
+    pub fn is_bridge_mode(&self) -> bool {
+        self.acp_agent_cmd.is_some() || self.remote_server.is_some()
+    }
+
+    /// Spawn the `ah acp` client process.
+    ///
+    /// This method supports two modes:
+    ///
+    /// 1. **Daemon Mode**: Requires `endpoint` to be set. Connects to an existing
+    ///    access-point daemon.
+    ///
+    /// 2. **Bridge Mode**: Requires `acp_agent_cmd` or `remote_server` to be set.
+    ///    Spawns `ah acp` as a bridge to the upstream agent or server.
+    pub async fn spawn(self) -> Result<AcpClientHandle> {
+        // Check bridge mode before moving any fields
+        let is_bridge_mode = self.is_bridge_mode();
+
+        // Build command arguments based on mode
+        let mut args = vec!["acp".to_string()];
+
+        // Determine the mode and build arguments accordingly
+        let endpoint = if is_bridge_mode {
+            // Bridge mode - endpoint is optional, agent command is primary
+            if let Some(ref remote) = self.remote_server {
+                args.extend(["--remote-server".to_string(), remote.clone()]);
+            }
+
+            if let Some(ref agent_cmd) = self.acp_agent_cmd {
+                args.extend(["--acp-agent-cmd".to_string(), agent_cmd.clone()]);
+            }
+
+            if let Some(ref mode) = self.working_copy_mode {
+                args.extend(["--working-copy-mode".to_string(), mode.clone()]);
+            }
+
+            // Use endpoint if set, otherwise generate a temporary one
+            self.endpoint.clone().unwrap_or_else(|| {
+                std::env::temp_dir().join(format!(
+                    "ah-acp-bridge-{}.sock",
+                    uuid::Uuid::new_v4().as_simple()
+                ))
+            })
+        } else {
+            // Daemon mode - endpoint is required
+            self.endpoint
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("endpoint must be specified for daemon mode"))?
+        };
+
+        args.extend([
             "--endpoint".to_string(),
             endpoint.display().to_string(),
             "--daemonize".to_string(),
             self.daemonize.to_string(),
-        ];
+        ]);
 
         info!(
             endpoint = %endpoint.display(),
             daemonize = %self.daemonize,
+            bridge_mode = is_bridge_mode,
             "spawning ah acp client process"
         );
 
         // Spawn the process
         let mut command = Command::new("ah");
         command.args(&args);
+
+        // Set working directory if specified (used in bridge mode)
+        if let Some(ref working_dir) = self.working_dir {
+            command.current_dir(working_dir);
+        }
 
         // Configure stdio - we need stdin/stdout for ACP communication
         command.stdin(Stdio::piped());
@@ -477,5 +665,57 @@ mod tests {
         assert_eq!(DaemonizeMode::Auto.to_string(), "auto");
         assert_eq!(DaemonizeMode::Never.to_string(), "never");
         assert_eq!(DaemonizeMode::Always.to_string(), "always");
+    }
+
+    /// Tests bridge mode detection.
+    #[test]
+    fn test_bridge_mode_detection() {
+        // No bridge mode by default
+        let builder = AcpClientBuilder::new();
+        assert!(!builder.is_bridge_mode());
+
+        // With acp_agent_cmd
+        let builder = AcpClientBuilder::new().acp_agent_cmd("opencode-local acp");
+        assert!(builder.is_bridge_mode());
+
+        // With remote_server
+        let builder = AcpClientBuilder::new().remote_server("http://localhost:8080");
+        assert!(builder.is_bridge_mode());
+
+        // With both
+        let builder = AcpClientBuilder::new()
+            .acp_agent_cmd("opencode-local acp")
+            .remote_server("http://localhost:8080");
+        assert!(builder.is_bridge_mode());
+    }
+
+    /// Tests fluent API for bridge mode options.
+    #[test]
+    fn test_bridge_mode_builder_api() {
+        let builder = AcpClientBuilder::new()
+            .acp_agent_cmd("mock-agent --scenario /tmp/test.yaml")
+            .working_dir("/tmp/workspace")
+            .working_copy_mode("git_worktree")
+            .daemonize_never();
+
+        assert_eq!(
+            builder.acp_agent_cmd,
+            Some("mock-agent --scenario /tmp/test.yaml".to_string())
+        );
+        assert_eq!(builder.working_dir, Some(PathBuf::from("/tmp/workspace")));
+        assert_eq!(builder.working_copy_mode, Some("git_worktree".to_string()));
+        assert_eq!(builder.daemonize, DaemonizeMode::Never);
+        assert!(builder.is_bridge_mode());
+    }
+
+    /// Tests that bridge mode doesn't require explicit endpoint.
+    #[test]
+    fn test_bridge_mode_auto_endpoint() {
+        // Bridge mode with acp_agent_cmd but no explicit endpoint
+        let builder = AcpClientBuilder::new().acp_agent_cmd("mock-agent").daemonize_never();
+
+        // This should work - endpoint will be auto-generated
+        assert!(builder.is_bridge_mode());
+        assert!(builder.endpoint.is_none());
     }
 }

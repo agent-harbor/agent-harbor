@@ -801,13 +801,25 @@ fn test_command_chained_snapshot() {
 fn test_command_complex_snapshot() {
     let _guard = make_settings().bind_to_scope();
 
-    let events = vec![ah_core::SessionEvent::ToolUse {
-        tool_name: "find . -name '*.rs' -type f | xargs grep -n TODO > todos.txt".into(),
-        tool_execution_id: "complex-cmd".into(),
-        tool_args: "{}".into(),
-        status: ah_domain_types::task::ToolStatus::Completed,
-        ts: chrono::Utc::now(),
-    }];
+    // Note: We send both ToolUse and ToolResult events to properly freeze the elapsed time.
+    // Without ToolResult, the end_time remains None and elapsed time is computed live,
+    // which can cause flaky snapshots if there's any delay in test execution.
+    let events = vec![
+        ah_core::SessionEvent::ToolUse {
+            tool_name: "find . -name '*.rs' -type f | xargs grep -n TODO > todos.txt".into(),
+            tool_execution_id: "complex-cmd".into(),
+            tool_args: "{}".into(),
+            status: ah_domain_types::task::ToolStatus::Started,
+            ts: chrono::Utc::now(),
+        },
+        ah_core::SessionEvent::ToolResult {
+            tool_name: "find . -name '*.rs' -type f | xargs grep -n TODO > todos.txt".into(),
+            tool_execution_id: "complex-cmd".into(),
+            tool_output: "completed".into(),
+            status: ah_domain_types::task::ToolStatus::Completed,
+            ts: chrono::Utc::now(),
+        },
+    ];
 
     let vm = vm_with_events("command-complex", events, 4);
 

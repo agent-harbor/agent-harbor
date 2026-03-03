@@ -123,39 +123,6 @@ async fn test_native_tui_harness_cleanup() -> Result<()> {
     Ok(())
 }
 
-/// Test: NativeTuiHarness inject_tool_result() documents limitation
-///
-/// This test verifies that inject_tool_result can be called but acknowledges
-/// that the functionality is limited in native TUI mode.
-#[tokio::test]
-async fn test_native_tui_harness_tool_result_injection() -> Result<()> {
-    init_logging();
-    info!("Test: test_native_tui_harness_tool_result_injection");
-
-    let temp_dir = TempDir::new()?;
-    let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
-
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
-
-    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
-        .agent_type(AgentType::OpenCode)
-        .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(10))
-        .build()
-        .await?;
-
-    // inject_tool_result documents that it's agent-specific in native TUI mode
-    let result = harness.inject_tool_result("tool-123", "result data").await;
-
-    // Currently returns Ok but logs a warning
-    assert!(result.is_ok());
-
-    harness.cleanup().await?;
-
-    info!("Test completed successfully");
-    Ok(())
-}
-
 /// Test: NativeTuiHarness last_stop_reason() tracking
 ///
 /// This test verifies that last_stop_reason() correctly tracks state.

@@ -311,14 +311,20 @@ impl AgentExecutor {
             agent_args.push(cwd.to_string_lossy().to_string());
         }
 
-        // Add task manager socket path if available (needed for ACP event forwarding)
+        // Add task manager socket path to the inner command only when NOT recording.
+        // When recording is enabled, the outer `ah agent record` command handles the
+        // task manager socket communication, so the inner command should not also connect.
+        // Having both connect causes issues with ACP mode where `run_acp_with_socket_forwarding`
+        // would create a duplicate connection that interferes with event flow.
         if let Some(socket_path) = task_manager_socket_path {
-            agent_args.push("--task-manager-socket".to_string());
-            agent_args.push(socket_path.to_string());
+            if !with_recording {
+                agent_args.push("--task-manager-socket".to_string());
+                agent_args.push(socket_path.to_string());
 
-            // Pass session ID to ah agent start for socket forwarding
-            agent_args.push("--session-id".to_string());
-            agent_args.push(session_id.to_string());
+                // Pass session ID to ah agent start for socket forwarding
+                agent_args.push("--session-id".to_string());
+                agent_args.push(session_id.to_string());
+            }
         }
 
         if with_recording {
@@ -332,30 +338,26 @@ impl AgentExecutor {
                 session_id.to_string(),
             ];
 
-            if session_socket_path.is_some() {
+            // When session_socket_path is provided, use passthrough mode to forward
+            // events directly to the session socket instead of rendering them in a TUI.
+            // Note: --passthrough requires --session-socket to be specified.
+            if let Some(session_sock) = session_socket_path {
                 cmd_parts.push("--passthrough".to_string());
+                cmd_parts.push("--session-socket".to_string());
+                cmd_parts.push(session_sock.to_string_lossy().to_string());
+            }
+
+            // Pass task manager socket to the record command so it can forward status events.
+            // This is critical for REST API integration where the recorder needs to signal
+            // task completion back to the REST server via the task manager socket.
+            if let Some(socket_path) = task_manager_socket_path {
+                cmd_parts.push("--task-manager-socket".to_string());
+                cmd_parts.push(socket_path.to_string());
             }
 
             // Add headless flag for test environments without TTY
             if headless {
                 cmd_parts.push("--headless".to_string());
-            }
-
-            // Pass task-manager-socket and session-socket to record.rs for native
-            // agents so it can forward PtyData/PtyExit events to the dashboard.
-            // ACP agents handle socket forwarding from within ah-agent-start
-            // (run_acp_with_socket_forwarding), so skip to avoid dual-connection
-            // conflicts (recorder_sender replacement, duplicate events).
-            let is_acp = agent_type == "acp";
-            if !is_acp {
-                if let Some(socket_name) = task_manager_socket_path {
-                    cmd_parts.push("--task-manager-socket".to_string());
-                    cmd_parts.push(socket_name.to_string());
-                }
-                if let Some(session_sock) = session_socket_path {
-                    cmd_parts.push("--session-socket".to_string());
-                    cmd_parts.push(session_sock.to_string_lossy().to_string());
-                }
             }
 
             // Add --out-file parameter with the default recordings path only when persistence is requested
@@ -627,6 +629,111 @@ impl AgentExecutor {
         escaped
     }
 
+    /// Build CLI arguments from a SandboxConfig.
+    ///
+    /// Converts the REST API SandboxConfig into CLI arguments for `ah agent start`.
+    /// This is used by the REST server executor to pass sandbox configuration
+    /// to the agent spawning process.
+    ///
+    /// Per CLI.md, sandbox defaults to `local` mode. When a SandboxConfig is provided,
+    /// we always enable sandbox mode and be explicit about all settings.
+    pub fn sandbox_config_to_cli_args(config: &ah_rest_api_contract::SandboxConfig) -> Vec<String> {
+        let mut args = Vec::new();
+
+        // Note: The `--sandbox` flag is NOT added here because this function only
+        // converts configuration options to CLI args. The caller (e.g., REST server
+        // executor) should add `--sandbox` when sandbox mode should be enabled.
+        //
+        // Per CLI.md, sandbox defaults to `local` mode when `--sandbox` is passed.
+
+        // Network access
+        // Per CLI.md: --allow-network defaults to false in sandbox mode
+        if let Some(true) = config.allow_network {
+            args.push("--allow-network".to_string());
+        }
+
+        // Container support
+        if let Some(true) = config.containers {
+            args.push("--allow-containers".to_string());
+        }
+
+        // VM support (implies --allow-kvm for hardware acceleration)
+        if let Some(true) = config.vm {
+            args.push("--allow-kvm".to_string());
+        } else if let Some(true) = config.allow_kvm {
+            // If only allow_kvm is set without vm, still add it
+            args.push("--allow-kvm".to_string());
+        }
+
+        // Debug/ptrace support
+        if let Some(false) = config.debug {
+            args.push("--no-debug".to_string());
+        }
+
+        // Sandbox mode (dynamic vs static)
+        if let Some(ref mode) = config.mode {
+            match mode {
+                ah_rest_api_contract::SandboxMode::Static => {
+                    args.push("--sandbox-mode".to_string());
+                    args.push("static".to_string());
+                }
+                ah_rest_api_contract::SandboxMode::Dynamic => {
+                    // Dynamic is the default, no need to specify
+                }
+            }
+        }
+
+        // Blacklist paths
+        for path in &config.blacklist_paths {
+            args.push("--blacklist-path".to_string());
+            args.push(path.clone());
+        }
+
+        // Read-write paths
+        for path in &config.rw_paths {
+            args.push("--rw-path".to_string());
+            args.push(path.clone());
+        }
+
+        // Overlay paths
+        for path in &config.overlay_paths {
+            args.push("--overlay-path".to_string());
+            args.push(path.clone());
+        }
+
+        // tmpfs size
+        if let Some(ref size) = config.tmpfs_size {
+            args.push("--tmpfs-size".to_string());
+            args.push(size.clone());
+        }
+
+        // Resource limits
+        if let Some(ref limits) = config.limits {
+            if let Some(pids) = limits.pids_max {
+                args.push("--pids-max".to_string());
+                args.push(pids.to_string());
+            }
+            if let Some(ref mem) = limits.memory_max {
+                args.push("--memory-max".to_string());
+                args.push(mem.clone());
+            }
+            if let Some(ref mem) = limits.memory_high {
+                args.push("--memory-high".to_string());
+                args.push(mem.clone());
+            }
+            if let Some(ref cpu) = limits.cpu_max {
+                args.push("--cpu-max".to_string());
+                args.push(cpu.clone());
+            }
+            if let Some(ref io) = limits.io_max {
+                args.push("--io-max".to_string());
+                args.push(io.clone());
+            }
+        }
+
+        args
+    }
+
     /// Spawn the agent process using `ah agent record` wrapping `ah agent start`
     ///
     /// This method is kept for backward compatibility but is deprecated in favor
@@ -645,7 +752,7 @@ impl AgentExecutor {
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
     ) -> Result<JoinHandle<()>> {
-        // Delegate to the new method with empty environment variables
+        // Delegate to the new method with empty environment variables, extra args, and headless=false
         self.spawn_agent_process_with_env(
             session_id,
             agent_type,
@@ -657,6 +764,8 @@ impl AgentExecutor {
             task_manager_socket_path,
             session_socket_path,
             Vec::new(),
+            Vec::new(),
+            false, // backwards compatibility: default to non-headless (TUI) mode
         )
         .await
     }
@@ -672,6 +781,9 @@ impl AgentExecutor {
     ///
     /// * `env_vars` - Additional environment variables to set for the spawned process.
     ///   Each entry is a (key, value) tuple.
+    /// * `extra_cli_args` - Additional CLI arguments to append to the agent command.
+    ///   These are typically sandbox-related arguments like --allow-network, --allow-containers, etc.
+    /// * `headless` - If true, disables terminal setup. Use for REST API execution which doesn't have a TTY.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent_process_with_env(
         &self,
@@ -685,6 +797,8 @@ impl AgentExecutor {
         task_manager_socket_path: Option<std::path::PathBuf>,
         session_socket_path: Option<std::path::PathBuf>,
         env_vars: Vec<(String, String)>,
+        extra_cli_args: Vec<String>,
+        headless: bool,
     ) -> Result<JoinHandle<()>> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
@@ -701,7 +815,7 @@ impl AgentExecutor {
             info!("Spawning agent process for session {}", session_id);
 
             // Get the command arguments from the shared method
-            let command_args = {
+            let mut command_args = {
                 // Create a temporary executor to get the command (since we can't call async methods in spawn)
                 let temp_config = AgentExecutionConfig {
                     config_file: config_file.clone(),
@@ -725,7 +839,7 @@ impl AgentExecutor {
                         .map(|p| p.to_string_lossy().to_string())
                         .as_deref(),
                     session_socket_path.as_deref(),
-                    false, // spawn_agent_process: headless default false for backwards compatibility
+                    headless, // Pass through headless flag for REST API execution without TTY
                 ) {
                     Ok(args) => args,
                     Err(e) => {
@@ -734,6 +848,11 @@ impl AgentExecutor {
                     }
                 }
             };
+
+            // Append extra CLI arguments (e.g., sandbox configuration args)
+            if !extra_cli_args.is_empty() {
+                command_args.extend(extra_cli_args);
+            }
 
             info!("Executing command: {}", command_args.join(" "));
 
@@ -902,5 +1021,288 @@ mod tests {
         let result = resolve_exe_path(bad_path);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Failed to canonicalize executable path"));
+    }
+
+    use ah_rest_api_contract::{SandboxConfig, SandboxLimits, SandboxMode};
+
+    /// Verifies that an empty SandboxConfig produces no CLI arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_empty_config() {
+        let config = SandboxConfig::default();
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(args.is_empty(), "Default config should produce no args");
+    }
+
+    /// Verifies that `allow_network: Some(true)` produces `--allow-network`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_allow_network() {
+        let config = SandboxConfig {
+            allow_network: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--allow-network"]);
+    }
+
+    /// Verifies that `allow_network: Some(false)` produces no args (false is the default).
+    #[test]
+    fn test_sandbox_config_to_cli_args_allow_network_false() {
+        let config = SandboxConfig {
+            allow_network: Some(false),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(
+            args.is_empty(),
+            "allow_network=false should produce no args"
+        );
+    }
+
+    /// Verifies that `containers: Some(true)` produces `--allow-containers`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_containers() {
+        let config = SandboxConfig {
+            containers: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--allow-containers"]);
+    }
+
+    /// Verifies that `vm: Some(true)` produces `--allow-kvm` (VM implies KVM support).
+    #[test]
+    fn test_sandbox_config_to_cli_args_vm() {
+        let config = SandboxConfig {
+            vm: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--allow-kvm"]);
+    }
+
+    /// Verifies that `allow_kvm: Some(true)` without `vm` still produces `--allow-kvm`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_allow_kvm_standalone() {
+        let config = SandboxConfig {
+            allow_kvm: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--allow-kvm"]);
+    }
+
+    /// Verifies that `debug: Some(false)` produces `--no-debug`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_no_debug() {
+        let config = SandboxConfig {
+            debug: Some(false),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--no-debug"]);
+    }
+
+    /// Verifies that `debug: Some(true)` produces no args (true is the default).
+    #[test]
+    fn test_sandbox_config_to_cli_args_debug_true() {
+        let config = SandboxConfig {
+            debug: Some(true),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(args.is_empty(), "debug=true should produce no args");
+    }
+
+    /// Verifies that `mode: Some(SandboxMode::Static)` produces `--sandbox-mode static`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_static_mode() {
+        let config = SandboxConfig {
+            mode: Some(SandboxMode::Static),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--sandbox-mode", "static"]);
+    }
+
+    /// Verifies that `mode: Some(SandboxMode::Dynamic)` produces no args (Dynamic is default).
+    #[test]
+    fn test_sandbox_config_to_cli_args_dynamic_mode() {
+        let config = SandboxConfig {
+            mode: Some(SandboxMode::Dynamic),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(args.is_empty(), "dynamic mode should produce no args");
+    }
+
+    /// Verifies that blacklist_paths produces `--blacklist-path` for each path.
+    #[test]
+    fn test_sandbox_config_to_cli_args_blacklist_paths() {
+        let config = SandboxConfig {
+            blacklist_paths: vec![
+                "/home/user/.ssh".to_string(),
+                "/home/user/.gnupg".to_string(),
+            ],
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(
+            args,
+            vec![
+                "--blacklist-path",
+                "/home/user/.ssh",
+                "--blacklist-path",
+                "/home/user/.gnupg"
+            ]
+        );
+    }
+
+    /// Verifies that rw_paths produces `--rw-path` for each path.
+    #[test]
+    fn test_sandbox_config_to_cli_args_rw_paths() {
+        let config = SandboxConfig {
+            rw_paths: vec!["/home/user/project".to_string()],
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--rw-path", "/home/user/project"]);
+    }
+
+    /// Verifies that overlay_paths produces `--overlay-path` for each path.
+    #[test]
+    fn test_sandbox_config_to_cli_args_overlay_paths() {
+        let config = SandboxConfig {
+            overlay_paths: vec!["/usr/local".to_string(), "/opt".to_string()],
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(
+            args,
+            vec!["--overlay-path", "/usr/local", "--overlay-path", "/opt"]
+        );
+    }
+
+    /// Verifies that tmpfs_size produces `--tmpfs-size`.
+    #[test]
+    fn test_sandbox_config_to_cli_args_tmpfs_size() {
+        let config = SandboxConfig {
+            tmpfs_size: Some("512m".to_string()),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--tmpfs-size", "512m"]);
+    }
+
+    /// Verifies that resource limits produce the correct CLI arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_limits() {
+        let config = SandboxConfig {
+            limits: Some(SandboxLimits {
+                pids_max: Some(2048),
+                memory_max: Some("4G".to_string()),
+                memory_high: Some("2G".to_string()),
+                cpu_max: Some("160000 100000".to_string()),
+                io_max: Some("8:0 rbps=1048576".to_string()),
+            }),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(
+            args,
+            vec![
+                "--pids-max",
+                "2048",
+                "--memory-max",
+                "4G",
+                "--memory-high",
+                "2G",
+                "--cpu-max",
+                "160000 100000",
+                "--io-max",
+                "8:0 rbps=1048576"
+            ]
+        );
+    }
+
+    /// Verifies that partial limits produce only the specified CLI arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_partial_limits() {
+        let config = SandboxConfig {
+            limits: Some(SandboxLimits {
+                pids_max: Some(512),
+                memory_max: None,
+                memory_high: None,
+                cpu_max: None,
+                io_max: None,
+            }),
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert_eq!(args, vec!["--pids-max", "512"]);
+    }
+
+    /// Verifies that a comprehensive config with all options produces correct CLI arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_comprehensive() {
+        let config = SandboxConfig {
+            mode: Some(SandboxMode::Static),
+            debug: Some(false),
+            allow_network: Some(true),
+            containers: Some(true),
+            vm: Some(true),
+            allow_kvm: Some(true), // Redundant with vm, but should not duplicate --allow-kvm
+            rw_paths: vec!["/home/user/project".to_string()],
+            overlay_paths: vec!["/usr/local".to_string()],
+            blacklist_paths: vec!["/home/user/.ssh".to_string()],
+            tmpfs_size: Some("256m".to_string()),
+            limits: Some(SandboxLimits {
+                pids_max: Some(1024),
+                memory_max: Some("2G".to_string()),
+                memory_high: None,
+                cpu_max: None,
+                io_max: None,
+            }),
+            mmap_exec_policy: None,
+            mmap_exec_allowlist: Vec::new(),
+            allow_escape: None,
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+
+        // Verify expected arguments are present
+        assert!(args.contains(&"--allow-network".to_string()));
+        assert!(args.contains(&"--allow-containers".to_string()));
+        assert!(args.contains(&"--allow-kvm".to_string()));
+        assert!(args.contains(&"--no-debug".to_string()));
+        assert!(args.contains(&"--sandbox-mode".to_string()));
+        assert!(args.contains(&"static".to_string()));
+        assert!(args.contains(&"--blacklist-path".to_string()));
+        assert!(args.contains(&"/home/user/.ssh".to_string()));
+        assert!(args.contains(&"--rw-path".to_string()));
+        assert!(args.contains(&"/home/user/project".to_string()));
+        assert!(args.contains(&"--overlay-path".to_string()));
+        assert!(args.contains(&"/usr/local".to_string()));
+        assert!(args.contains(&"--tmpfs-size".to_string()));
+        assert!(args.contains(&"256m".to_string()));
+        assert!(args.contains(&"--pids-max".to_string()));
+        assert!(args.contains(&"1024".to_string()));
+        assert!(args.contains(&"--memory-max".to_string()));
+        assert!(args.contains(&"2G".to_string()));
+
+        // When vm=true, --allow-kvm should appear exactly once (not duplicated)
+        let kvm_count = args.iter().filter(|&a| a == "--allow-kvm").count();
+        assert_eq!(kvm_count, 1, "--allow-kvm should appear exactly once");
+    }
+
+    /// Verifies that empty path lists produce no path-related arguments.
+    #[test]
+    fn test_sandbox_config_to_cli_args_empty_paths() {
+        let config = SandboxConfig {
+            rw_paths: vec![],
+            overlay_paths: vec![],
+            blacklist_paths: vec![],
+            ..Default::default()
+        };
+        let args = AgentExecutor::sandbox_config_to_cli_args(&config);
+        assert!(args.is_empty(), "Empty paths should produce no args");
     }
 }

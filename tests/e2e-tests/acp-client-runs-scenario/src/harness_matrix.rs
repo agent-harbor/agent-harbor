@@ -519,23 +519,29 @@ async fn run_scenario_with_harness(
             info!("Created temp directory: {}", temp_dir.path().display());
 
             // AcpClientHarness requires LocalSet due to !Send futures in ACP protocol
-            // We must run the harness inside a LocalSet context
-            let local = tokio::task::LocalSet::new();
+            // Use the two-phase pattern:
+            // 1. prepare() OUTSIDE LocalSet (spawns processes, gets stdin/stdout)
+            // 2. connect() INSIDE LocalSet (establishes ACP communication)
+            use crate::acp_harness::AcpHarnessBuilder;
 
+            // Phase 1: Prepare outside LocalSet (this uses block_in_place internally)
+            let prepared = AcpHarnessBuilder::new()
+                .agent_type(agent_type)
+                .scenario_path(scenario_path.to_path_buf())
+                .working_dir(temp_dir.path().to_path_buf())
+                .timeout(Duration::from_secs(30))
+                .prepare()
+                .await?;
+
+            info!("AcpHarness prepared successfully");
+
+            // Phase 2: Connect inside LocalSet (ACP protocol uses !Send futures)
+            let local = tokio::task::LocalSet::new();
             let events = local
                 .run_until(async {
-                    // Build the AcpClientHarness
-                    use crate::acp_harness::AcpHarnessBuilder;
+                    let mut harness = prepared.connect().await?;
 
-                    let mut harness = AcpHarnessBuilder::new()
-                        .agent_type(agent_type)
-                        .scenario_path(scenario_path.to_path_buf())
-                        .working_dir(temp_dir.path().to_path_buf())
-                        .timeout(Duration::from_secs(30))
-                        .build()
-                        .await?;
-
-                    info!("AcpClientHarness created successfully");
+                    info!("AcpClientHarness connected successfully");
 
                     // Send the prompt and collect events
                     let events = harness.send_prompt(&first_prompt).await?;
@@ -643,9 +649,42 @@ async fn run_scenario_with_harness(
             // Build the RestTaskHarness
             use crate::rest_task_harness::RestTaskHarnessBuilder;
 
+            // FIXME: Test Weakness - Client-Side Workspace Setup
+            //
+            // This workaround weakens the E2E tests by bypassing server-side workspace
+            // provisioning. The proper fix is to let the REST server's TaskExecutor
+            // provision workspaces, which would test the full code path:
+            //
+            //   REST API → TaskExecutor → WorkspaceProvisioner → Sandbox/FS setup → Agent
+            //
+            // Current workaround:
+            // - We init git client-side and use `in_place` mode
+            // - This bypasses testing of git_worktree, overlay, snapshot provisioning
+            //
+            // Proper design (TODO):
+            // - `working_copy_mode` should be a parameter in the matrix test
+            // - For `in_place` mode: test executor CAN set up workspace (acceptable)
+            // - For `git_worktree/overlay/snapshot`: server MUST provision (required)
+            // - Matrix should test each mode with server-side provisioning
+            //
+            // The `working_copy_mode("in_place")` setting below bypasses auto-detection
+            // to avoid AgentFS daemon requirements, but this means we're not testing
+            // the full working copy mode resolution logic.
+            //
+            // See: rest_api_sandbox_matrix.rs module docs for detailed design notes.
+            let git_init_result = std::process::Command::new("git")
+                .args(["init"])
+                .current_dir(temp_dir.path())
+                .output();
+            if let Err(e) = git_init_result {
+                warn!("Failed to initialize git repo in temp dir: {}", e);
+            }
+
             let mut harness = RestTaskHarnessBuilder::new(scenario_path.to_path_buf())
                 .working_dir(temp_dir.path().to_path_buf())
                 .timeout(Duration::from_secs(30))
+                .working_copy_mode("in_place") // FIXME: Should be matrix parameter
+                .prompt(&first_prompt)
                 .build()
                 .await?;
 

@@ -533,3 +533,155 @@ fn test_workspace_prepare_disable_provider() {
         "Provider should be none when disabled"
     );
 }
+
+// =============================================================================
+// Graceful Degradation Tests (Provider Unavailability)
+// =============================================================================
+
+/// Verifies that requesting an unavailable fs-snapshot provider
+/// produces a clear error message with fallback suggestions.
+///
+/// This test uses macOS-only providers (agentfs-interpose, agentfs-fskit)
+/// which are always unavailable on Linux, ensuring consistent test behavior.
+///
+/// @tag fs-snapshot
+/// @tag error-handling
+/// @tag integration
+#[test]
+#[cfg(target_os = "linux")]
+fn test_workspace_prepare_unavailable_provider_interpose_shows_fallback_hints() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    // Request agentfs-interpose provider which is only available on macOS
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "agentfs-interpose",
+        ],
+        Some(&repo_path),
+    );
+
+    // Command should fail since provider is unavailable on Linux
+    assert!(
+        !output.status.success(),
+        "Command should fail when requesting unavailable provider"
+    );
+
+    // Verify the exit code indicates an error (non-zero)
+    let exit_code = output.status.code().unwrap_or(-1);
+    assert_ne!(exit_code, 0, "Exit code should indicate error");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // Error message should include the provider name
+    assert!(
+        stderr.contains("agentfs-interpose"),
+        "Error message should include the provider name. Got: {}",
+        stderr
+    );
+
+    // Error message should suggest alternatives
+    assert!(
+        stderr.contains("--fs-snapshots=git") || stderr.contains("--fs-snapshots=auto"),
+        "Error message should suggest fallback alternatives. Got: {}",
+        stderr
+    );
+}
+
+/// Verifies graceful degradation for agentfs-fskit provider on Linux.
+///
+/// This test complements the interpose test to ensure all macOS-only
+/// providers produce helpful error messages when requested on Linux.
+///
+/// @tag fs-snapshot
+/// @tag error-handling
+/// @tag integration
+#[test]
+#[cfg(target_os = "linux")]
+fn test_workspace_prepare_unavailable_provider_fskit_shows_fallback_hints() {
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    // Request agentfs-fskit provider which is only available on macOS
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "agentfs-fskit",
+        ],
+        Some(&repo_path),
+    );
+
+    // Command should fail since provider is unavailable on Linux
+    assert!(
+        !output.status.success(),
+        "Command should fail when requesting unavailable provider"
+    );
+
+    // Verify the exit code indicates an error (non-zero)
+    let exit_code = output.status.code().unwrap_or(-1);
+    assert_ne!(exit_code, 0, "Exit code should indicate error");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // Error message should include the provider name
+    assert!(
+        stderr.contains("agentfs-fskit"),
+        "Error message should include the provider name. Got: {}",
+        stderr
+    );
+
+    // Error message should suggest alternatives
+    assert!(
+        stderr.contains("--fs-snapshots=git") || stderr.contains("--fs-snapshots=auto"),
+        "Error message should suggest fallback alternatives. Got: {}",
+        stderr
+    );
+}
+
+/// Verifies that unavailable provider errors don't cause the CLI to hang.
+///
+/// This test ensures the command completes quickly when a provider is
+/// unavailable, rather than hanging on timeouts or blocking operations.
+///
+/// @tag fs-snapshot
+/// @tag error-handling
+/// @tag integration
+#[test]
+#[cfg(target_os = "linux")]
+fn test_workspace_prepare_unavailable_provider_does_not_hang() {
+    use std::time::{Duration, Instant};
+
+    let temp_repo = create_temp_git_repo();
+    let repo_path = temp_repo.path().to_path_buf();
+
+    let start = Instant::now();
+
+    // Request unavailable provider
+    let output = run_workspace_prepare(
+        &[
+            "--working-copy",
+            "worktree",
+            "--fs-snapshots",
+            "agentfs-interpose",
+        ],
+        Some(&repo_path),
+    );
+
+    let elapsed = start.elapsed();
+
+    // Command should complete within a reasonable time (5 seconds max)
+    // Actual failure should be nearly instant since it's a compile-time check
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Command should not hang. Completed in {:?}",
+        elapsed
+    );
+
+    // Still verify it failed as expected
+    assert!(!output.status.success());
+}

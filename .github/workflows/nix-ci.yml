@@ -8,6 +8,8 @@
 name: Nix CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -30,6 +32,7 @@ jobs:
   # Job 1: Build dev shells for supported platforms
   # ============================================================================
   build-devshell:
+    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -100,15 +103,22 @@ jobs:
           CACHIX_URL: https://${{ vars.CACHIX_CACHE }}.cachix.org
         run: |
           mkdir -p /tmp/build-metadata
+          # Build main ah CLI package
           ./scripts/nix-pkg-build.sh metadata \
             --output /tmp/build-metadata/${{ matrix.system }}.json \
             ".#packages.${{ matrix.system }}.default"
+          # Build ah-agents bundle (for --with-agents install option)
+          ./scripts/nix-pkg-build.sh metadata \
+            --output /tmp/build-metadata/${{ matrix.system }}-agents.json \
+            ".#packages.${{ matrix.system }}.ah-agents"
 
       - name: Upload build metadata
         uses: actions/upload-artifact@v4
         with:
           name: build-metadata-${{ matrix.system }}
-          path: /tmp/build-metadata/${{ matrix.system }}.json
+          path: |
+            /tmp/build-metadata/${{ matrix.system }}.json
+            /tmp/build-metadata/${{ matrix.system }}-agents.json
           retention-days: 1
 
   # ============================================================================
@@ -169,6 +179,12 @@ jobs:
             echo "x86_64_linux_closure_count=$(jq -r '.closure_count' "$X86_JSON")" >> "$GITHUB_OUTPUT"
           fi
 
+          # Parse x86_64-linux agents metadata
+          X86_AGENTS_JSON="./build-metadata/x86_64-linux-agents.json"
+          if [[ -f "$X86_AGENTS_JSON" ]]; then
+            echo "x86_64_linux_agents_path=$(jq -r '.store_path' "$X86_AGENTS_JSON")" >> "$GITHUB_OUTPUT"
+          fi
+
           # Parse aarch64-darwin metadata
           AARCH_JSON="./build-metadata/aarch64-darwin.json"
           if [[ -f "$AARCH_JSON" ]]; then
@@ -180,10 +196,18 @@ jobs:
             echo "aarch64_darwin_closure_count=$(jq -r '.closure_count' "$AARCH_JSON")" >> "$GITHUB_OUTPUT"
           fi
 
+          # Parse aarch64-darwin agents metadata
+          AARCH_AGENTS_JSON="./build-metadata/aarch64-darwin-agents.json"
+          if [[ -f "$AARCH_AGENTS_JSON" ]]; then
+            echo "aarch64_darwin_agents_path=$(jq -r '.store_path' "$AARCH_AGENTS_JSON")" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Generate install script
         env:
           STORE_PATH_x86_64_linux: ${{ steps.metadata.outputs.x86_64_linux_path }}
           STORE_PATH_aarch64_darwin: ${{ steps.metadata.outputs.aarch64_darwin_path }}
+          STORE_PATH_AGENTS_x86_64_linux: ${{ steps.metadata.outputs.x86_64_linux_agents_path }}
+          STORE_PATH_AGENTS_aarch64_darwin: ${{ steps.metadata.outputs.aarch64_darwin_agents_path }}
           GIT_COMMIT_SHA: ${{ github.sha }}
           GIT_PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
@@ -220,6 +244,7 @@ jobs:
   # Job 4: Generate the distro test matrix
   # ============================================================================
   generate-test-matrix:
+    if: github.event_name != 'push'
     needs:
       - build-install-script
     runs-on: ubuntu-latest
@@ -245,6 +270,7 @@ jobs:
   # Job 5: Test each distro in parallel using the matrix
   # ============================================================================
   test-distro:
+    if: github.event_name != 'push'
     needs:
       - generate-test-matrix
       - build-install-script
@@ -309,12 +335,12 @@ jobs:
   # Job 6: Summary
   # ============================================================================
   summary:
+    if: github.event_name != 'push' && always()
     needs:
       - build-devshell
       - build-package
       - build-install-script
       - test-distro
-    if: always()
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
       - uses: actions/checkout@v5

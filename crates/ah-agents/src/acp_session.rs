@@ -389,7 +389,7 @@ impl AcpAgentSession {
             "Spawning ACP agent subprocess"
         );
 
-        let init_config = AgentInitConfig::new()
+        let mut init_config = AgentInitConfig::new()
             .protocol_version(self.config.protocol_version as u32)
             .client_capabilities(serde_json::json!({
                 "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
@@ -398,6 +398,13 @@ impl AcpAgentSession {
             }))
             .request_id(1)
             .env_vars(self.config.agent_env_vars.clone());
+
+        // Pass workspace directory to the agent subprocess.
+        // This is essential for `in_place` working copy mode where the REST client
+        // specifies the workspace directory and file operations use relative paths.
+        if let Some(ref workspace_dir) = self.config.workspace_dir {
+            init_config = init_config.working_dir(workspace_dir.clone());
+        }
 
         let mut init_result = spawn_and_initialize(&self.config.agent_command, &init_config)
             .await
@@ -1113,9 +1120,31 @@ impl AcpAgentSession {
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
     ) {
+        // Parse method for logging and later processing
+        let method = serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(String::from));
+        tracing::trace!(
+            session_id = %session_id,
+            method = ?method,
+            line_len = line.len(),
+            "process_agent_line_static: received ACP message"
+        );
+
         // Use the unified helper to add message to backlog and translate to SessionEvents
         // This replaces the inline backlog + translation code that was here
         let translated_events = entry.add_message_with_translation(line).await;
+
+        // Log translated events (emission happens later, after prompt-response handling,
+        // where duplicate Status events from the translation layer are suppressed)
+        if !translated_events.is_empty() {
+            tracing::debug!(
+                session_id = %session_id,
+                event_count = translated_events.len(),
+                event_types = ?translated_events.iter().map(std::mem::discriminant).collect::<Vec<_>>(),
+                "process_agent_line_static: translated to SessionEvents"
+            );
+        }
 
         // Broadcast raw JSON to subscribers (when broadcast enabled)
         entry.broadcast(line);
@@ -1326,19 +1355,85 @@ impl AcpAgentSession {
         let modified = rewriter.rewrite_agent_message(&mut val);
         drop(rewriter);
 
+        // Check for prompt response with stop_reason: end_turn.
+        // When we receive this, the prompt has completed and we should terminate the agent.
+        // This is especially important for REST API tasks where we don't want the agent
+        // to stay running after the initial prompt completes.
+        if let Some(result) = val.get("result") {
+            if let Some(stop_reason) =
+                result.get("stopReason").or_else(|| result.get("stop_reason"))
+            {
+                let reason = stop_reason.as_str().unwrap_or("");
+                if reason == "end_turn" || reason == "endTurn" || reason == "EndTurn" {
+                    debug!(
+                        session_id = %session_id,
+                        stop_reason = %reason,
+                        "Received EndTurn response, terminating agent"
+                    );
+
+                    // Kill the agent process to trigger clean shutdown.
+                    // The output processor will detect stdout closed and set ended = true.
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        // First try to send a cancel notification for graceful shutdown
+                        let cancel_notification = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/cancel",
+                            "params": {
+                                "sessionId": session_id
+                            }
+                        });
+                        let _ = process.stdin_writer.send(cancel_notification.to_string()).await;
+
+                        // Give a longer grace period to allow the output processor to read
+                        // any remaining notifications (like AgentMessageChunk from llmResponse)
+                        // before we kill the process. The notifications are sent before the
+                        // PromptResponse but may still be in the pipe buffer.
+                        drop(process_guard);
+                        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+                        let mut process_guard = agent_process.lock().await;
+                        if let Some(process) = process_guard.as_mut() {
+                            let _ = process.child.kill().await;
+                        }
+                    }
+                }
+            }
+        }
+
         // Check for state changes and handle requests that need responses
         if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
+            tracing::trace!(
+                session_id = %session_id,
+                method = %method,
+                "Processing ACP method request"
+            );
+
             // Handle fs/write_text_file requests - auto-respond to unblock agent
             if method == "fs/write_text_file" {
                 if let Some(request_id) = &original_request_id {
                     // Actually write the file if possible
                     if let Some(params) = val.get("params") {
-                        if let (Some(path), Some(content)) = (
+                        if let (Some(path_str), Some(content)) = (
                             params.get("path").and_then(|p| p.as_str()),
                             params.get("content").and_then(|c| c.as_str()),
                         ) {
-                            let _ = std::fs::write(path, content);
-                            debug!(session_id = %session_id, path = %path, "Wrote file");
+                            // Resolve relative paths against the workspace directory.
+                            // This is essential for `in_place` working copy mode where
+                            // the agent sends relative paths like ".fs_test_marker".
+                            let path = std::path::Path::new(path_str);
+                            let full_path = if path.is_relative() {
+                                workspace_dir
+                                    .as_ref()
+                                    .cloned()
+                                    .or_else(|| std::env::current_dir().ok())
+                                    .unwrap_or_else(|| PathBuf::from("/"))
+                                    .join(path)
+                            } else {
+                                path.to_path_buf()
+                            };
+                            let _ = std::fs::write(&full_path, content);
+                            debug!(session_id = %session_id, path = %full_path.display(), "Wrote file");
                         }
                     }
 
@@ -1363,14 +1458,28 @@ impl AcpAgentSession {
                 if let Some(request_id) = &original_request_id {
                     // Read the file content if possible
                     let content = if let Some(params) = val.get("params") {
-                        if let Some(path) = params.get("path").and_then(|p| p.as_str()) {
-                            match std::fs::read_to_string(path) {
+                        if let Some(path_str) = params.get("path").and_then(|p| p.as_str()) {
+                            // Resolve relative paths against the workspace directory.
+                            // This is essential for `in_place` working copy mode where
+                            // the agent sends relative paths.
+                            let path = std::path::Path::new(path_str);
+                            let full_path = if path.is_relative() {
+                                workspace_dir
+                                    .as_ref()
+                                    .cloned()
+                                    .or_else(|| std::env::current_dir().ok())
+                                    .unwrap_or_else(|| PathBuf::from("/"))
+                                    .join(path)
+                            } else {
+                                path.to_path_buf()
+                            };
+                            match std::fs::read_to_string(&full_path) {
                                 Ok(content) => {
-                                    debug!(session_id = %session_id, path = %path, "Read file");
+                                    debug!(session_id = %session_id, path = %full_path.display(), "Read file");
                                     content
                                 }
                                 Err(e) => {
-                                    debug!(session_id = %session_id, path = %path, err = %e, "Failed to read file");
+                                    debug!(session_id = %session_id, path = %full_path.display(), err = %e, "Failed to read file");
                                     String::new()
                                 }
                             }
@@ -1435,6 +1544,133 @@ impl AcpAgentSession {
                         }
                     }
                     drop(process_guard);
+                }
+            }
+
+            // Handle terminal/output requests - return terminal output and completion status.
+            // The output is captured by TerminalCommandExecutor via an output buffer
+            // that is populated in real-time as the command runs.
+            if method == "terminal/output" {
+                debug!(
+                    session_id = %session_id,
+                    "Handling terminal/output request"
+                );
+                if let Some(request_id) = &original_request_id {
+                    let terminal_id = val
+                        .get("params")
+                        .and_then(|p| p.get("terminalId"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("");
+
+                    let executor = terminal_executor.lock().await;
+                    let is_running = executor.is_running(terminal_id).await;
+                    let exit_status = executor.get_exit_status(terminal_id).await;
+                    let output = executor.get_output(terminal_id).await;
+                    drop(executor);
+
+                    // Build exit_status for the response if terminal has exited
+                    let exit_status_json = if !is_running {
+                        if let Some(status) = exit_status {
+                            Some(serde_json::json!({
+                                "exitCode": status.code
+                            }))
+                        } else {
+                            // Terminal finished but no exit status available
+                            Some(serde_json::json!({
+                                "exitCode": null
+                            }))
+                        }
+                    } else {
+                        None
+                    };
+
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "output": output,
+                            "truncated": false,
+                            "isComplete": !is_running,
+                            "exitStatus": exit_status_json
+                        }
+                    });
+
+                    use futures::SinkExt;
+                    let mut process_guard = agent_process.lock().await;
+                    if let Some(process) = process_guard.as_mut() {
+                        let _ = process.stdin_writer.send(response.to_string()).await;
+                        debug!(
+                            session_id = %session_id,
+                            terminal_id = %terminal_id,
+                            output_len = output.len(),
+                            is_complete = !is_running,
+                            "Sent terminal/output response"
+                        );
+                    }
+                    drop(process_guard);
+                }
+            }
+
+            // Handle terminal/waitForExit requests - wait for terminal to complete and return status.
+            if method == "terminal/waitForExit" {
+                debug!(
+                    session_id = %session_id,
+                    "Handling terminal/waitForExit request"
+                );
+                if let Some(request_id) = &original_request_id {
+                    let terminal_id = val
+                        .get("params")
+                        .and_then(|p| p.get("terminalId"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+
+                    let request_id_clone = request_id.clone();
+                    let terminal_executor_clone = terminal_executor.clone();
+                    let agent_process_clone = agent_process.clone();
+                    let session_id_clone = session_id.to_string();
+
+                    // Spawn a task to wait for the terminal to exit
+                    tokio::spawn(async move {
+                        // Poll until terminal is not running
+                        loop {
+                            let executor = terminal_executor_clone.lock().await;
+                            if !executor.is_running(&terminal_id).await {
+                                break;
+                            }
+                            drop(executor);
+                            tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+                        }
+
+                        // Get exit status
+                        let executor = terminal_executor_clone.lock().await;
+                        let exit_status = executor.get_exit_status(&terminal_id).await;
+                        drop(executor);
+
+                        let exit_code = exit_status.as_ref().and_then(|s| s.code);
+
+                        let response = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request_id_clone,
+                            "result": {
+                                "exitStatus": {
+                                    "exitCode": exit_code
+                                }
+                            }
+                        });
+
+                        use futures::SinkExt;
+                        let mut process_guard = agent_process_clone.lock().await;
+                        if let Some(process) = process_guard.as_mut() {
+                            let _ = process.stdin_writer.send(response.to_string()).await;
+                            debug!(
+                                session_id = %session_id_clone,
+                                terminal_id = %terminal_id,
+                                exit_code = ?exit_code,
+                                "Sent terminal/waitForExit response"
+                            );
+                        }
+                    });
                 }
             }
         }

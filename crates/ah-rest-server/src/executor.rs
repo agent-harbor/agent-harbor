@@ -13,7 +13,7 @@ use ah_command_trace_proto::messages::{
     CommandStart as ProtoCommandStart, FileWrite as ProtoFileWrite,
 };
 use ah_core::{
-    AgentExecutionConfig, AgentExecutor, ShimEventAdapter,
+    AgentExecutionConfig, AgentExecutor, ShimEventAdapter, WorkingCopyMode,
     expected_events::{ApiFormat, ExpectedEvent},
     expected_events_client::{ExpectedEventRequest, ExpectedEventsClient},
     filtered_snapshot_policy::{FilteredSnapshotPolicy, MatchingConfig, SnapshotDecision},
@@ -21,8 +21,9 @@ use ah_core::{
     task_manager_ipc::{BoxedIpcStream, IpcListener},
     task_manager_wire::{TaskManagerMessage, socket_dir},
 };
+use ah_domain_types::AgentSoftware;
 use ah_local_db::Database;
-use ah_rest_api_contract::{Session, SessionEvent, SessionStatus};
+use ah_rest_api_contract::{LlmProviderConfig, Session, SessionEvent, SessionStatus};
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -62,6 +63,7 @@ impl SnapshotCache {
     }
 
     /// Get snapshot path for a repository and commit, if it exists
+    #[allow(dead_code)]
     fn get_snapshot(&self, repo_url: &str, commit: &str) -> Option<PathBuf> {
         self.entries
             .get(&(repo_url.to_string(), commit.to_string()))
@@ -112,6 +114,137 @@ impl SnapshotCache {
                 }
             }
         }
+    }
+}
+
+/// Parse a working copy mode string to the WorkingCopyMode enum.
+///
+/// Supports the following modes:
+/// - "auto" / "Auto" → WorkingCopyMode::Auto
+/// - "in_place" / "in-place" / "InPlace" → WorkingCopyMode::InPlace
+/// - "git_worktree" / "worktree" / "Worktree" → WorkingCopyMode::Worktree
+/// - "overlay" / "cow_overlay" / "cow-overlay" / "CowOverlay" → WorkingCopyMode::CowOverlay
+/// - Any other value defaults to Auto
+fn parse_working_copy_mode(mode_str: &str) -> WorkingCopyMode {
+    match mode_str.to_lowercase().as_str() {
+        "auto" => WorkingCopyMode::Auto,
+        "in_place" | "in-place" | "inplace" => WorkingCopyMode::InPlace,
+        "git_worktree" | "git-worktree" | "worktree" => WorkingCopyMode::Worktree,
+        "overlay" | "cow_overlay" | "cow-overlay" | "cowoverlay" => WorkingCopyMode::CowOverlay,
+        "snapshot" => WorkingCopyMode::Auto, // Snapshot is handled by Auto with ZFS/Btrfs
+        _ => {
+            warn!(
+                "Unknown working_copy_mode '{}', defaulting to Auto",
+                mode_str
+            );
+            WorkingCopyMode::Auto
+        }
+    }
+}
+
+/// Configure agent-specific environment variables based on LLM provider configuration.
+///
+/// Different agents require different environment variables for LLM backend configuration:
+///
+/// | Agent       | Environment Variables                                          |
+/// |-------------|----------------------------------------------------------------|
+/// | OpenCode    | `OPENAI_BASE_URL` (with `/v1` suffix), `OPENAI_API_KEY`        |
+/// | Codex       | `OPENAI_BASE_URL` (with `/v1` suffix), `CODEX_API_KEY`         |
+/// | Claude Code | `ANTHROPIC_BASE_URL` (without `/v1` suffix), `ANTHROPIC_API_KEY` |
+/// | Goose       | `OPENAI_HOST` (host only, no path), `OPENAI_API_KEY`           |
+///
+/// # Arguments
+/// * `agent_software` - The agent software type being configured
+/// * `llm_provider` - The LLM provider configuration from the session
+/// * `env_vars` - The environment variables vector to append to
+fn configure_llm_provider_env_vars(
+    agent_software: &AgentSoftware,
+    llm_provider: &LlmProviderConfig,
+    env_vars: &mut Vec<(String, String)>,
+) {
+    let base_url = llm_provider.base_url.as_str();
+
+    match agent_software {
+        AgentSoftware::Opencode => {
+            // OpenCode uses OPENAI_BASE_URL (with /v1 suffix) and OPENAI_API_KEY
+            let url = ensure_v1_suffix(base_url);
+            env_vars.push(("OPENAI_BASE_URL".to_string(), url));
+            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            debug!("Configured OpenCode with OPENAI_BASE_URL and OPENAI_API_KEY");
+        }
+        AgentSoftware::Codex => {
+            // Codex uses OPENAI_BASE_URL (with /v1 suffix) and CODEX_API_KEY
+            let url = ensure_v1_suffix(base_url);
+            env_vars.push(("OPENAI_BASE_URL".to_string(), url));
+            env_vars.push(("CODEX_API_KEY".to_string(), llm_provider.api_key.clone()));
+            debug!("Configured Codex with OPENAI_BASE_URL and CODEX_API_KEY");
+        }
+        AgentSoftware::Claude => {
+            // Claude Code uses ANTHROPIC_BASE_URL (without /v1 suffix) and ANTHROPIC_API_KEY
+            let url = strip_v1_suffix(base_url);
+            env_vars.push(("ANTHROPIC_BASE_URL".to_string(), url));
+            env_vars.push((
+                "ANTHROPIC_API_KEY".to_string(),
+                llm_provider.api_key.clone(),
+            ));
+            debug!("Configured Claude Code with ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY");
+        }
+        AgentSoftware::Goose => {
+            // Goose uses OPENAI_HOST (host-only URL) and OPENAI_API_KEY
+            let url = extract_host_url(base_url);
+            env_vars.push(("OPENAI_HOST".to_string(), url));
+            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            // Also set Goose-specific provider and model env vars
+            env_vars.push(("GOOSE_PROVIDER".to_string(), "openai".to_string()));
+            if let Some(ref model) = llm_provider.model {
+                env_vars.push(("GOOSE_MODEL".to_string(), model.clone()));
+            }
+            debug!("Configured Goose with OPENAI_HOST and OPENAI_API_KEY");
+        }
+        _ => {
+            // For other agents, fall back to generic OpenAI-style env vars
+            let url = ensure_v1_suffix(base_url);
+            env_vars.push(("OPENAI_BASE_URL".to_string(), url));
+            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
+            debug!(agent = ?agent_software, "Configured agent with generic OpenAI env vars");
+        }
+    }
+}
+
+/// Ensure URL ends with /v1 suffix for OpenAI-compatible APIs.
+fn ensure_v1_suffix(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    if url.ends_with("/v1") {
+        url.to_string()
+    } else {
+        format!("{}/v1", url)
+    }
+}
+
+/// Strip /v1 suffix from URL for Anthropic-style APIs.
+fn strip_v1_suffix(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    if let Some(stripped) = url.strip_suffix("/v1") {
+        stripped.to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+/// Extract host-only URL (scheme + host + port) for Goose.
+fn extract_host_url(url: &str) -> String {
+    // Parse the URL to extract scheme, host, and port
+    if let Ok(parsed) = url::Url::parse(url) {
+        let port_str = parsed.port().map(|p| format!(":{}", p)).unwrap_or_default();
+        format!(
+            "{}://{}{}",
+            parsed.scheme(),
+            parsed.host_str().unwrap_or("localhost"),
+            port_str
+        )
+    } else {
+        // Fallback: return as-is if parsing fails
+        url.to_string()
     }
 }
 
@@ -214,6 +347,14 @@ impl TaskExecutor {
         let task_manager_socket_path =
             socket_dir().join(format!("tm-{}-{}.sock", std::process::id(), short_uuid));
 
+        // Debug: trace socket path creation to diagnose potential executor reuse issues
+        debug!(
+            socket_path = %task_manager_socket_path.display(),
+            process_id = std::process::id(),
+            uuid_prefix = short_uuid,
+            "TaskExecutor::with_options: created new task manager socket path"
+        );
+
         Self {
             db,
             session_store,
@@ -241,13 +382,22 @@ impl TaskExecutor {
     async fn ensure_task_manager_listener(&self) -> anyhow::Result<()> {
         let mut running = self.accept_loop_running.lock().await;
         if *running {
+            info!("Task manager socket listener already running");
             return Ok(());
         }
 
         let socket_path = self.task_manager_socket_path.clone();
+        info!(
+            socket_path = %socket_path.display(),
+            "Task manager socket: starting listener"
+        );
         #[cfg(unix)]
         let _ = std::fs::remove_file(socket_path.clone());
         let listener = IpcListener::bind(&socket_path)?;
+        info!(
+            socket_path = %socket_path.display(),
+            "Task manager socket: listener bound successfully"
+        );
         let listener = Arc::new(Mutex::new(listener));
 
         {
@@ -262,9 +412,11 @@ impl TaskExecutor {
         let hub_root = Arc::clone(&self.task_socket_hub);
         let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
         let listener_root = Arc::clone(&listener);
+        info!("Task manager socket: accept loop spawned, waiting for connections");
         tokio::spawn(async move {
             loop {
                 if !*accept_loop_running.lock().await {
+                    info!("Task manager socket: accept loop stopping");
                     break;
                 }
 
@@ -274,6 +426,7 @@ impl TaskExecutor {
                 };
                 match accept_result {
                     Ok(stream) => {
+                        info!("Task manager socket: accepted new recorder connection");
                         let recorder_senders = Arc::clone(&recorder_senders);
                         let hub = Arc::clone(&hub_root);
                         let store = Arc::clone(&session_store);
@@ -502,15 +655,37 @@ impl TaskExecutor {
             .take(self.max_concurrent_tasks - running_count)
             .collect();
 
+        // Debug: trace which sessions this executor is picking up
+        if !queued_sessions.is_empty() {
+            let queued_ids: Vec<_> = queued_sessions.iter().map(|s| s.id.as_str()).collect();
+            debug!(
+                executor_socket = %self.task_manager_socket_path.display(),
+                queued_sessions = ?queued_ids,
+                "process_queued_tasks: executor found queued sessions"
+            );
+        }
+
         for session in queued_sessions {
             if let Err(e) = self.start_task(&session.id).await {
                 error!("Failed to start task {}: {}", session.id, e);
-                // Mark as failed
+                // Mark as failed and send status event to SSE stream
                 if let Some(mut internal_session) =
                     self.session_store.get_session(&session.id).await?
                 {
                     internal_session.session.status = SessionStatus::Failed;
                     let _ = self.session_store.update_session(&session.id, &internal_session).await;
+
+                    // Send status event so clients know the task failed
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            &session.id,
+                            SessionEvent::status(
+                                SessionStatus::Failed,
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
                 }
             }
         }
@@ -529,11 +704,41 @@ impl TaskExecutor {
         internal_session.session.status = SessionStatus::Provisioning;
         self.session_store.update_session(session_id, &internal_session).await?;
 
+        // Debug: trace which executor is starting which task (helps diagnose cross-cell issues)
+        debug!(
+            session_id = %session_id,
+            executor_socket = %self.task_manager_socket_path.display(),
+            "start_task: executor beginning task provisioning"
+        );
         info!("Starting task {}: provisioning", session_id);
 
+        // Determine working copy mode for workspace event emission.
+        // The snapshot_provider field stores the requested mode (e.g., "in_place", "git_worktree", "overlay").
+        let working_copy_mode_str = &internal_session.session.workspace.snapshot_provider;
+        let needs_async_provisioning = !working_copy_mode_str.is_empty()
+            && working_copy_mode_str != "in_place"
+            && working_copy_mode_str != "in-place";
+
+        // Emit workspace provisioning event for async provisioning modes.
+        // This allows clients to track provisioning progress via SSE.
+        if needs_async_provisioning {
+            let _ = self
+                .session_store
+                .add_session_event(
+                    session_id,
+                    SessionEvent::workspace_provisioning(
+                        working_copy_mode_str,
+                        None,
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+        }
+
         // Provision workspace
-        let snapshot_id = match self.provision_workspace(&internal_session.session).await {
-            Ok(snapshot_id) => snapshot_id,
+        let provisioned_workspace = match self.provision_workspace(&internal_session.session).await
+        {
+            Ok(workspace_path) => workspace_path,
             Err(e) => {
                 error!(
                     "Workspace provisioning failed for task {}: {}",
@@ -541,9 +746,72 @@ impl TaskExecutor {
                 );
                 internal_session.session.status = SessionStatus::Failed;
                 self.session_store.update_session(session_id, &internal_session).await?;
+
+                // Emit workspace error event if provisioning was attempted
+                if needs_async_provisioning {
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            session_id,
+                            SessionEvent::workspace_error(
+                                working_copy_mode_str,
+                                None,
+                                &e.to_string(),
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
+                }
+
+                // Send status event so clients know the task failed
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::status(
+                            SessionStatus::Failed,
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
                 return Err(e);
             }
         };
+
+        // If workspace was provisioned, update session's mount_path with the new path
+        if let Some(ref workspace_path) = provisioned_workspace {
+            internal_session.session.workspace.mount_path =
+                workspace_path.to_string_lossy().to_string();
+            self.session_store.update_session(session_id, &internal_session).await?;
+            info!(
+                "Updated session {} mount_path to: {}",
+                session_id,
+                workspace_path.display()
+            );
+        }
+
+        // Emit workspace ready event after successful provisioning.
+        let mount_path = &internal_session.session.workspace.mount_path;
+        if !mount_path.is_empty() && mount_path != "/tmp/workspace" {
+            let provider = match working_copy_mode_str.as_str() {
+                "overlay" | "cow_overlay" | "cow-overlay" => "agentfs",
+                "snapshot" => "zfs", // Could be btrfs, but we use zfs as default
+                "git_worktree" | "worktree" => "git",
+                _ => "none",
+            };
+            let _ = self
+                .session_store
+                .add_session_event(
+                    session_id,
+                    SessionEvent::workspace_ready(
+                        mount_path,
+                        working_copy_mode_str,
+                        provider,
+                        chrono::Utc::now().timestamp_millis() as u64,
+                    ),
+                )
+                .await;
+        }
 
         // Transition to running and start the process
         internal_session.session.status = SessionStatus::Running;
@@ -572,6 +840,33 @@ impl TaskExecutor {
             }
             path
         };
+
+        // Build sandbox CLI arguments from session's sandbox config.
+        // These will be appended to the agent command line.
+        // Per CLI.md, when sandbox config is provided, we enable sandbox mode (defaults to "local").
+        let mut extra_cli_args = if let Some(ref sandbox_config) = internal_session.session.sandbox
+        {
+            let mut args = vec!["--sandbox".to_string()];
+            args.extend(ah_core::AgentExecutor::sandbox_config_to_cli_args(
+                sandbox_config,
+            ));
+            args
+        } else {
+            Vec::new()
+        };
+
+        // Add ACP launch command if specified in the agent configuration.
+        // This allows REST API clients to specify a custom ACP agent command like:
+        //   --acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"
+        if let Some(ref acp_cmd) = internal_session.session.agent.acp_stdio_launch_command {
+            extra_cli_args.push("--acp-agent-cmd".to_string());
+            extra_cli_args.push(acp_cmd.to_command_string());
+            debug!(
+                session_id = %session_id,
+                acp_cmd = %acp_cmd.to_command_string(),
+                "Using ACP stdio launch command from agent config"
+            );
+        }
 
         // Set up command tracing if enabled.
         // The CommandTraceBridge listens on a Unix socket for command execution events
@@ -604,22 +899,93 @@ impl TaskExecutor {
             }
         }
 
-        // Start the agent process
+        // Configure LLM provider environment variables if specified in the session.
+        // This allows agents to connect to the LLM backend configured via REST API.
+        if let Some(ref llm_provider) = internal_session.session.llm_provider {
+            configure_llm_provider_env_vars(
+                &internal_session.session.agent.agent.software,
+                llm_provider,
+                &mut env_vars,
+            );
+            info!(
+                session_id = %session_id,
+                base_url = %llm_provider.base_url,
+                "Configured LLM provider environment variables for agent"
+            );
+        }
+
+        // Determine the agent type to use for spawning.
+        // If an ACP launch command is specified, use the ACP agent type to enable
+        // the ACP bridge for communication with the external agent.
+        let agent_type = if internal_session.session.agent.acp_stdio_launch_command.is_some() {
+            "acp".to_string()
+        } else {
+            format!("{:?}", internal_session.session.agent.agent.software)
+        };
+
+        // Determine the working copy mode for the agent process.
+        //
+        // If the executor already provisioned the workspace (provisioned_workspace is Some),
+        // the agent should use in-place mode to avoid double provisioning. The executor has
+        // already created the worktree/overlay/snapshot, and the agent should just run in
+        // the provisioned directory.
+        //
+        // If no provisioning was needed (in_place mode), use the original mode from config.
+        let working_copy_mode = if provisioned_workspace.is_some() {
+            debug!(
+                session_id = %session_id,
+                requested_mode = %internal_session.session.workspace.snapshot_provider,
+                "Workspace already provisioned by executor, using in-place mode for agent"
+            );
+            WorkingCopyMode::InPlace
+        } else {
+            let mode =
+                parse_working_copy_mode(&internal_session.session.workspace.snapshot_provider);
+            debug!(
+                session_id = %session_id,
+                requested_mode = %internal_session.session.workspace.snapshot_provider,
+                resolved_mode = ?mode,
+                "Using working copy mode from session configuration"
+            );
+            mode
+        };
+
+        // When overlay mode is delegated to the agent (not provisioned by executor),
+        // explicitly select the AgentFS snapshot provider. Without this, auto-detection
+        // would pick ZFS (score 90) over AgentFS (score 80), even though the source
+        // resides inside the AgentFS FUSE mount.
+        if matches!(working_copy_mode, WorkingCopyMode::CowOverlay)
+            && provisioned_workspace.is_none()
+        {
+            extra_cli_args.push("--fs-snapshots".to_string());
+            extra_cli_args.push("agentfs".to_string());
+            debug!(
+                session_id = %session_id,
+                "Added --fs-snapshots agentfs for overlay mode delegated to agent"
+            );
+        }
+
+        // Start the agent process with sandbox and ACP configuration.
+        // REST API execution is always headless since there's no terminal attached.
+        // Note: snapshot_id is None because workspace provisioning is done via `ah agent workspace prepare`
+        // and the workspace path is already available in session.workspace.mount_path.
         let handle = self
             .agent_executor
             .spawn_agent_process_with_env(
                 session_id,
-                &format!("{:?}", internal_session.session.agent.agent.software),
-                "sonnet", // Default model for REST server
+                &agent_type,
+                &internal_session.session.agent.model, // Use the model from agent config
                 &internal_session.session.task.prompt,
-                ah_core::WorkingCopyMode::Auto, // Server uses auto snapshot mode
+                working_copy_mode, // Use configured working copy mode
                 Some(&std::path::PathBuf::from(
                     &internal_session.session.workspace.mount_path,
                 )),
-                snapshot_id,
+                None, // snapshot_id: not needed, workspace is pre-provisioned
                 Some(tm_socket),
                 Some(session_socket_path),
                 env_vars,
+                extra_cli_args, // Pass sandbox and ACP configuration as CLI args
+                true,           // headless: REST API execution has no terminal
             )
             .await?;
 
@@ -902,64 +1268,155 @@ impl TaskExecutor {
 
     /// Provision workspace for the task
     ///
-    /// This implements the snapshot caching strategy:
-    /// 1. Check if snapshot exists for the commit
-    /// 2. If yes, mount it as workspace
-    /// 3. If no, acquire lock, checkout commit, let agent create snapshot
-    async fn provision_workspace(&self, session: &Session) -> Result<Option<String>> {
-        // Get repository and commit information
-        let repo_url = session.vcs.repo_url.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("Repository URL is required for workspace provisioning")
-        })?;
-        let commit =
-            session.vcs.commit.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("Commit hash is required for workspace provisioning")
-            })?;
+    /// This implements workspace provisioning for different working copy modes:
+    /// - `in_place`: Use source directory directly (no provisioning needed)
+    /// - `git_worktree`: Create git worktree via `ah agent workspace prepare`
+    /// - `overlay`: Delegated to the agent process (see below)
+    /// - `snapshot`: Create filesystem snapshot via `ah agent workspace prepare`
+    ///
+    /// **Overlay mode** is intentionally NOT provisioned by the executor because AgentFS
+    /// cow-overlay isolation operates at the FUSE/mount-namespace level, not via a
+    /// separate directory path. The `exec_path` returned by `ah agent workspace prepare`
+    /// for AgentFS is the *same* as the source path — actual isolation requires the
+    /// agent's sandbox to bind the process to the FUSE branch. Provisioning here would
+    /// create the branch but the agent would then run in-place without binding, causing
+    /// writes to leak to the source.
+    ///
+    /// Returns the provisioned workspace path which should be stored in session.workspace.mount_path.
+    async fn provision_workspace(&self, session: &Session) -> Result<Option<PathBuf>> {
+        let working_copy_mode = &session.workspace.snapshot_provider;
+        let source_path = &session.workspace.mount_path;
 
-        // Check if we have a cached snapshot
-        let snapshot_path = {
-            let cache = self.snapshot_cache.read().await;
-            cache.get_snapshot(repo_url, commit).clone()
-        };
-
-        if let Some(_snapshot_path) = snapshot_path {
-            info!("Using cached snapshot for {}@{}", repo_url, commit);
-            let snapshot_id = format!("{}@{}", repo_url, commit);
-            return Ok(Some(snapshot_id));
+        // For in_place mode, no provisioning needed - use source directory directly.
+        // For overlay mode, provisioning is delegated to the agent process because
+        // AgentFS cow-overlay requires process-level FUSE branch binding that only the
+        // agent's sandbox can perform (see doc comment above).
+        if working_copy_mode.is_empty()
+            || working_copy_mode == "in_place"
+            || working_copy_mode == "in-place"
+            || working_copy_mode == "overlay"
+            || working_copy_mode == "cow-overlay"
+            || working_copy_mode == "cow_overlay"
+        {
+            info!(
+                "Using {} mode, no executor-level workspace provisioning needed",
+                if working_copy_mode.is_empty() {
+                    "in_place"
+                } else {
+                    working_copy_mode
+                }
+            );
+            return Ok(None);
         }
 
-        // No snapshot found, need to provision workspace
+        // For other modes, we need to call `ah agent workspace prepare` to provision
+        // an isolated workspace (git worktree, overlay, or snapshot)
+        if source_path.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Source path (workspace.mount_path) is required for {} mode",
+                working_copy_mode
+            ));
+        }
+
+        let source = PathBuf::from(source_path);
+        if !source.exists() {
+            return Err(anyhow::anyhow!(
+                "Source path {} does not exist",
+                source_path
+            ));
+        }
+
         info!(
-            "No snapshot found for {}@{}, provisioning workspace",
-            repo_url, commit
+            "Provisioning workspace: mode={}, source={}",
+            working_copy_mode,
+            source.display()
         );
 
-        // Acquire provisioning lock to prevent concurrent provisioning
-        let _lock = self.provisioning_lock.lock().await;
-
-        // Double-check cache in case another task provisioned it while we waited
-        let snapshot_path = {
-            let cache = self.snapshot_cache.read().await;
-            cache.get_snapshot(repo_url, commit).clone()
+        // Map working copy mode names from API format to CLI format
+        // API uses: "git_worktree", "overlay", "snapshot"
+        // CLI expects: "worktree", "cow-overlay", "auto"
+        let cli_mode = match working_copy_mode.as_str() {
+            "git_worktree" => "worktree",
+            "overlay" => "cow-overlay",
+            "snapshot" => "auto", // Let CLI auto-detect for snapshot mode
+            other => other,       // Pass through any other values
         };
 
-        if let Some(_snapshot_path) = snapshot_path {
-            info!(
-                "Snapshot became available during lock wait for {}@{}",
-                repo_url, commit
-            );
-            let snapshot_id = format!("{}@{}", repo_url, commit);
-            return Ok(Some(snapshot_id));
+        // Select the appropriate filesystem snapshot provider for the working copy mode.
+        // Without an explicit provider, auto-detection picks the highest-scoring provider
+        // (e.g., ZFS=90) which may not support the requested mode (ZFS rejects worktree mode)
+        // or the source filesystem (ZFS can't operate on tmpfs).
+        //
+        // Mode-to-provider mapping:
+        //   git_worktree → git (Git provider handles worktrees on any filesystem)
+        //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
+        //
+        // Note: overlay mode is handled by the agent process (not the executor), see
+        // the early return above and the doc comment on this function.
+        let fs_snapshots = match working_copy_mode.as_str() {
+            "git_worktree" => Some("git"),
+            _ => None, // Use auto-detection for snapshot and other modes
+        };
+
+        // Find the ah binary
+        let ah_path = ah_core::agent_executor::ah_full_path().map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to find 'ah' binary for workspace provisioning: {}",
+                e
+            )
+        })?;
+
+        // Build the workspace prepare command
+        let mut cmd = tokio::process::Command::new(&ah_path);
+        cmd.arg("agent")
+            .arg("workspace")
+            .arg("prepare")
+            .arg("--json")
+            .arg("--working-copy")
+            .arg(cli_mode)
+            .arg("--cwd")
+            .arg(&source);
+
+        if let Some(provider) = fs_snapshots {
+            cmd.arg("--fs-snapshots").arg(provider);
         }
 
-        // Perform checkout and initial build
-        self.checkout_and_prepare_workspace(repo_url, commit).await?;
+        debug!("Executing workspace prepare: {:?}", cmd);
 
-        // The agent will create the initial snapshot during execution
-        Ok(None)
+        // Execute and capture output
+        let output = cmd
+            .output()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to execute workspace prepare command: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!(
+                "Workspace prepare failed: {}",
+                stderr.trim()
+            ));
+        }
+
+        // Parse JSON output using the shared WorkspacePrepareOutput type
+        let stdout = String::from_utf8(output.stdout)
+            .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in workspace prepare output: {}", e))?;
+
+        let workspace_output: ah_domain_types::WorkspacePrepareOutput =
+            serde_json::from_str(&stdout)
+                .map_err(|e| anyhow::anyhow!("Failed to parse workspace prepare JSON: {}", e))?;
+
+        info!(
+            "Provisioned workspace at: {} (mode: {}, provider: {})",
+            workspace_output.exec_path.display(),
+            workspace_output.working_copy,
+            workspace_output.provider
+        );
+
+        Ok(Some(workspace_output.exec_path))
     }
 
     /// Checkout repository and prepare workspace for agent execution
+    #[allow(dead_code)]
     async fn checkout_and_prepare_workspace(&self, repo_url: &str, commit: &str) -> Result<()> {
         // Use the test filesystem instead of cloning real repositories
         // The test filesystem is mounted at /Volumes/AH_test_zfs/test_dataset
@@ -1005,6 +1462,7 @@ impl TaskExecutor {
     }
 
     /// Create a minimal test repository structure
+    #[allow(dead_code)]
     fn create_test_repository_structure(&self, workspace_path: &Path) -> Result<()> {
         // Create basic directory structure
         std::fs::create_dir_all(workspace_path.join("src"))?;
@@ -1048,11 +1506,25 @@ impl TaskExecutor {
             // Clean up command trace bridge if it exists
             self.cleanup_command_trace_bridge(&session_id).await;
 
-            // Update session status to completed
+            // Update session status to completed and send status event to SSE stream.
+            // The status event is critical for clients (including test harnesses) that wait
+            // for a terminal state to know when the task has finished.
             if let Some(mut internal_session) = self.session_store.get_session(&session_id).await? {
                 internal_session.session.status = SessionStatus::Completed;
                 internal_session.session.ended_at = Some(chrono::Utc::now());
                 let _ = self.session_store.update_session(&session_id, &internal_session).await;
+
+                // Send status event to SSE stream so clients know the task completed
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        &session_id,
+                        SessionEvent::status(
+                            SessionStatus::Completed,
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
             }
 
             // TODO: Clean up workspace, logs, etc.
@@ -1499,6 +1971,10 @@ async fn handle_recorder_connection(
         // Decode either the new envelope or legacy session event for logging
         match <TaskManagerMessage as ssz::Decode>::from_ssz_bytes(&buf) {
             Ok(TaskManagerMessage::SessionEvent(event)) => {
+                info!(
+                    "Task manager socket: received SessionEvent for session {}: {:?}",
+                    session_id, event
+                );
                 let _ = session_store.add_session_event(&session_id, event).await;
             }
             Ok(TaskManagerMessage::InjectInput(_)) => {
@@ -1722,6 +2198,85 @@ fn convert_core_event_to_api_event(
                 ts.timestamp_millis() as u64,
             ))
         }
+        // Convert ToolUse events from AcpAgentSession to REST API format.
+        // These events indicate tool invocations by the agent.
+        CoreEvent::ToolUse {
+            tool_name,
+            tool_args,
+            tool_execution_id,
+            status,
+            ts,
+        } => {
+            use ah_rest_api_contract::SessionToolStatus;
+            let api_status = match status {
+                ah_core::ToolStatus::Started => SessionToolStatus::Started,
+                ah_core::ToolStatus::Completed => SessionToolStatus::Completed,
+                ah_core::ToolStatus::Failed => SessionToolStatus::Failed,
+            };
+            Some(SessionEvent::tool_use(
+                tool_name.clone(),
+                tool_args.to_string(),
+                tool_execution_id.clone(),
+                api_status,
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        // Convert ToolResult events from AcpAgentSession to REST API format.
+        // These events contain the output/result of tool executions.
+        CoreEvent::ToolResult {
+            tool_name,
+            tool_output,
+            tool_execution_id,
+            status,
+            ts,
+        } => {
+            use ah_rest_api_contract::SessionToolStatus;
+            let api_status = match status {
+                ah_core::ToolStatus::Started => SessionToolStatus::Started,
+                ah_core::ToolStatus::Completed => SessionToolStatus::Completed,
+                ah_core::ToolStatus::Failed => SessionToolStatus::Failed,
+            };
+            Some(SessionEvent::tool_result(
+                tool_name.clone(),
+                tool_output.clone(),
+                tool_execution_id.clone(),
+                api_status,
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        // Convert Thought events from AcpAgentSession to REST API format.
+        // These events contain the agent's internal reasoning.
+        CoreEvent::Thought {
+            thought,
+            reasoning,
+            ts,
+        } => Some(SessionEvent::thought(
+            thought.clone(),
+            reasoning.clone(),
+            ts.timestamp_millis() as u64,
+        )),
+        // Convert Log events from AcpAgentSession to REST API format.
+        CoreEvent::Log {
+            level,
+            message,
+            tool_execution_id,
+            ts,
+        } => {
+            let log_level = match level {
+                ah_core::LogLevel::Trace | ah_core::LogLevel::Debug => {
+                    ah_rest_api_contract::SessionLogLevel::Debug
+                }
+                ah_core::LogLevel::Info => ah_rest_api_contract::SessionLogLevel::Info,
+                ah_core::LogLevel::Warn => ah_rest_api_contract::SessionLogLevel::Warn,
+                ah_core::LogLevel::Error => ah_rest_api_contract::SessionLogLevel::Error,
+            };
+            Some(SessionEvent::log(
+                log_level,
+                message.clone(),
+                tool_execution_id.clone(),
+                ts.timestamp_millis() as u64,
+            ))
+        }
         // Other core events are not relevant for command tracing or don't have
         // a direct REST API counterpart (e.g., SandboxCommandStarted/Completed
         // are handled through ToolUse/ToolResult events).
@@ -1877,6 +2432,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -1888,6 +2444,8 @@ mod tests {
                 display_name: None,
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
@@ -1960,6 +2518,7 @@ mod tests {
             workspace: None,
             workspace_path: None,
             working_copy_mode: None,
+            sandbox: None,
             agents: vec![AgentChoice {
                 agent: AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
@@ -1971,6 +2530,8 @@ mod tests {
                 display_name: Some("sonnet".into()),
                 acp_stdio_launch_command: None,
             }],
+            llm_provider: None,
+            statistics: None,
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)

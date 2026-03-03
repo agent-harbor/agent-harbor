@@ -1,0 +1,760 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Test filesystem detection for E2E matrix tests.
+//!
+//! This module provides unified detection of available filesystems and sandbox
+//! capabilities for matrix testing. It reuses existing infrastructure from:
+//! - `fs-snapshots-test-harness`: ZFS and Btrfs detection and environment setup
+//! - `ah-cli::test_config`: Test filesystem paths and configuration
+//! - `ah-sandbox`: Sandbox provider availability
+//!
+//! # Design Philosophy
+//!
+//! Rather than duplicating detection code, this module provides thin wrappers
+//! over existing utilities, ensuring consistency across the test suite.
+//!
+//! # Usage
+//!
+//! ```rust,ignore
+//! use acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities;
+//!
+//! let caps = TestFilesystemCapabilities::detect();
+//!
+//! if caps.zfs_ready {
+//!     // Run ZFS snapshot tests
+//! }
+//!
+//! if caps.sandbox_ready {
+//!     // Run sandboxed tests
+//! }
+//! ```
+
+use crate::agent_types::AgentType;
+use ah_cli::test_config;
+use std::path::PathBuf;
+use std::process::Command;
+use tracing::{debug, info};
+
+/// Unified detection results for E2E matrix tests.
+///
+/// This struct captures the availability of various filesystem and sandbox
+/// capabilities, enabling tests to gracefully skip unavailable modes.
+#[derive(Debug, Clone)]
+pub struct TestFilesystemCapabilities {
+    /// Whether ZFS is ready for snapshot testing.
+    ///
+    /// True when:
+    /// - ZFS tools are installed (`zfs` and `zpool` binaries)
+    /// - Test ZFS dataset exists and is mounted
+    /// - Running with sufficient privileges (typically root)
+    pub zfs_ready: bool,
+
+    /// Whether Btrfs is ready for snapshot testing.
+    ///
+    /// True when:
+    /// - Btrfs tools are installed (`btrfs`, `mkfs.btrfs`, `losetup`, `mount`)
+    /// - Running with sufficient privileges (typically root)
+    pub btrfs_ready: bool,
+
+    /// Whether git worktree mode is available.
+    ///
+    /// Always true since git is a required dependency for the project.
+    pub git_ready: bool,
+
+    /// Whether AgentFS overlay mode is available.
+    ///
+    /// True when the AgentFS daemon socket exists and is connectable.
+    /// This indicates that AgentFS has been started for the test session.
+    pub agentfs_ready: bool,
+
+    /// Path to the AgentFS FUSE mount point, if available and accessible.
+    ///
+    /// This is used as the temp directory base for overlay mode tests, because
+    /// the AgentFS provider requires the source path to reside inside the FUSE mount
+    /// (it probes upward for `.agentfs/control` to discover the mount root).
+    ///
+    /// Detected via `ah_domain_types::get_default_mount_point()` and validated
+    /// by checking for the `.agentfs/control` file.
+    pub agentfs_mount: Option<PathBuf>,
+
+    /// Whether the sandbox provider is available.
+    ///
+    /// True when the sandbox runtime requirements are met:
+    /// - Linux user namespaces support (unprivileged)
+    /// - The sandbox-core crate can create namespace isolation
+    pub sandbox_ready: bool,
+
+    /// Path to the preferred test filesystem root, if available.
+    ///
+    /// This is determined by:
+    /// 1. `AH_TEST_FILESYSTEM_ROOT` environment variable
+    /// 2. ZFS test mount point from `just create-test-filesystems`
+    pub test_root: Option<PathBuf>,
+
+    /// Whether OpenCode agent binary is available.
+    pub opencode_available: bool,
+
+    /// Whether Codex agent binary is available.
+    pub codex_available: bool,
+
+    /// Whether Claude Code agent binary is available.
+    pub claude_code_available: bool,
+
+    /// Whether Goose agent binary is available.
+    pub goose_available: bool,
+
+    /// Whether the LLM API Proxy binary is available.
+    ///
+    /// Required for running real agents with mocked LLM responses.
+    pub llm_proxy_available: bool,
+
+    /// Detailed status messages for debugging.
+    pub status_messages: Vec<String>,
+}
+
+impl TestFilesystemCapabilities {
+    /// Detect all available filesystem and sandbox capabilities.
+    ///
+    /// This performs runtime detection of available features, suitable for
+    /// use in test setup to determine which matrix dimensions are available.
+    pub fn detect() -> Self {
+        let mut status_messages = Vec::new();
+
+        // Check if the ah-fs-snapshots-daemon is available
+        // This daemon handles privileged ZFS/Btrfs operations without requiring root
+        // See specs/Public/FS-Snapshots/FS-Snapshots-Overview.md
+        let daemon_available = Self::check_agentfs_socket();
+
+        // Detect ZFS availability
+        // ZFS operations can be performed via daemon (no root needed) or directly (root needed)
+        let zfs_tools_available = fs_snapshots_test_harness::zfs_available();
+        let zfs_is_root = fs_snapshots_test_harness::zfs_is_root();
+        let zfs_dataset_exists = test_config::get_zfs_test_mount_point().is_ok();
+
+        // ZFS is ready if tools are available, dataset exists, and either:
+        // - Running as root (direct operations)
+        // - Daemon is available (privileged operations via socket)
+        let zfs_has_privileges = zfs_is_root || daemon_available;
+        let zfs_ready = zfs_tools_available && zfs_has_privileges && zfs_dataset_exists;
+
+        if !zfs_tools_available {
+            status_messages.push("ZFS: tools not installed".to_string());
+        } else if !zfs_dataset_exists {
+            status_messages.push(
+                "ZFS: test dataset not found (run `just create-test-filesystems`)".to_string(),
+            );
+        } else if !zfs_has_privileges {
+            status_messages.push(
+                "ZFS: requires daemon or root (run `just start-ah-fs-snapshots-daemon`)"
+                    .to_string(),
+            );
+        } else {
+            let method = if daemon_available {
+                "via daemon"
+            } else {
+                "as root"
+            };
+            status_messages.push(format!("ZFS: ready ({})", method));
+        }
+
+        // Detect Btrfs availability
+        // Btrfs operations can also be performed via daemon
+        let btrfs_tools_available = fs_snapshots_test_harness::btrfs_available();
+        let btrfs_is_root = fs_snapshots_test_harness::btrfs_is_root();
+        // Check for Btrfs test mount using standard cache location or environment override
+        let btrfs_mount_exists = Self::check_btrfs_test_mount();
+
+        let btrfs_has_privileges = btrfs_is_root || daemon_available;
+        let btrfs_ready = btrfs_tools_available && btrfs_has_privileges && btrfs_mount_exists;
+
+        if !btrfs_tools_available {
+            status_messages.push("Btrfs: tools not installed".to_string());
+        } else if !btrfs_mount_exists {
+            status_messages.push(
+                "Btrfs: test mount not found (run `just create-test-filesystems`)".to_string(),
+            );
+        } else if !btrfs_has_privileges {
+            status_messages.push(
+                "Btrfs: requires daemon or root (run `just start-ah-fs-snapshots-daemon`)"
+                    .to_string(),
+            );
+        } else {
+            let method = if daemon_available {
+                "via daemon"
+            } else {
+                "as root"
+            };
+            status_messages.push(format!("Btrfs: ready ({})", method));
+        }
+
+        // Git is always ready (required dependency)
+        let git_ready = true;
+        status_messages.push("Git: ready".to_string());
+
+        // Detect AgentFS/daemon availability
+        let agentfs_ready = daemon_available;
+        if agentfs_ready {
+            status_messages.push("AgentFS: daemon socket available".to_string());
+        } else {
+            status_messages.push("AgentFS: daemon not running".to_string());
+        }
+
+        // Detect AgentFS FUSE mount point (needed for overlay mode temp dir creation).
+        // The AgentFS provider requires source paths to be inside the FUSE mount, so
+        // overlay mode can only work when the mount is accessible and has a control file.
+        let agentfs_mount = if agentfs_ready {
+            let mount_point = ah_domain_types::get_default_mount_point();
+            let control = mount_point.join(".agentfs").join("control");
+            if control.exists() {
+                status_messages.push(format!(
+                    "AgentFS mount: {} (available)",
+                    mount_point.display()
+                ));
+                Some(mount_point)
+            } else {
+                status_messages.push(format!(
+                    "AgentFS mount: {} (control file missing)",
+                    mount_point.display()
+                ));
+                None
+            }
+        } else {
+            None
+        };
+
+        // Detect sandbox availability by checking for user namespace support
+        let sandbox_ready = Self::check_user_namespace_support();
+        if sandbox_ready {
+            status_messages.push("Sandbox: user namespaces available".to_string());
+        } else {
+            status_messages
+                .push("Sandbox: user namespaces not available (check kernel config)".to_string());
+        }
+
+        // Get preferred test root
+        let test_root = test_config::get_preferred_test_filesystem_root();
+        if let Some(ref root) = test_root {
+            status_messages.push(format!("Test root: {}", root.display()));
+        } else {
+            status_messages.push("Test root: not configured".to_string());
+        }
+
+        // Detect agent availability
+        let opencode_available = Self::check_binary_available(AgentType::OpenCode.binary_name());
+        let codex_available = Self::check_binary_available(AgentType::Codex.binary_name());
+        let claude_code_available =
+            Self::check_binary_available(AgentType::ClaudeCode.binary_name());
+        let goose_available = Self::check_binary_available(AgentType::Goose.binary_name());
+        let llm_proxy_available = Self::check_binary_available("llm-api-proxy");
+
+        // Add agent status messages
+        let agents_available: Vec<&str> = [
+            ("OpenCode", opencode_available),
+            ("Codex", codex_available),
+            ("ClaudeCode", claude_code_available),
+            ("Goose", goose_available),
+        ]
+        .iter()
+        .filter(|(_, available)| *available)
+        .map(|(name, _)| *name)
+        .collect();
+
+        if agents_available.is_empty() {
+            status_messages.push("Agents: none available".to_string());
+        } else {
+            status_messages.push(format!("Agents: {} available", agents_available.join(", ")));
+        }
+
+        if llm_proxy_available {
+            status_messages.push("LLM API Proxy: available".to_string());
+        } else {
+            status_messages.push("LLM API Proxy: not found".to_string());
+        }
+
+        let caps = Self {
+            zfs_ready,
+            btrfs_ready,
+            git_ready,
+            agentfs_ready,
+            agentfs_mount,
+            sandbox_ready,
+            test_root,
+            opencode_available,
+            codex_available,
+            claude_code_available,
+            goose_available,
+            llm_proxy_available,
+            status_messages,
+        };
+
+        debug!("Detected filesystem capabilities: {:?}", caps);
+
+        caps
+    }
+
+    /// Check if the AgentFS daemon socket exists and is connectable.
+    fn check_agentfs_socket() -> bool {
+        // First, try using the daemonctl to get the worktree-specific socket path.
+        // This is the most reliable way to find the correct socket since the daemon
+        // uses worktree-isolated paths to avoid conflicts between multiple worktrees.
+        if let Ok(output) =
+            Command::new("ah-fs-snapshots-daemonctl").arg("print-socket-path").output()
+        {
+            if output.status.success() {
+                let socket_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !socket_path.is_empty() && std::path::Path::new(&socket_path).exists() {
+                    debug!("Found AgentFS socket via daemonctl: {}", socket_path);
+                    return true;
+                }
+            }
+        }
+
+        // Also check environment variable for custom socket path
+        if let Ok(socket_path) = std::env::var("AGENTFS_SOCKET") {
+            if std::path::Path::new(&socket_path).exists() {
+                debug!(
+                    "Found AgentFS socket via AGENTFS_SOCKET env: {}",
+                    socket_path
+                );
+                return true;
+            }
+        }
+
+        // Fall back to checking standard socket locations
+        let mut socket_paths = vec![
+            // Standard locations for AgentFS socket
+            "/run/agentfs/daemon.sock".to_string(),
+            "/tmp/agentfs/daemon.sock".to_string(),
+        ];
+
+        // User-specific location: /run/user/{uid}/agentfsd/ah-fs-snapshots-daemon
+        if let Ok(uid) = std::env::var("UID").or_else(|_| {
+            // Try to get UID from id command
+            Command::new("id")
+                .arg("-u")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .ok_or(std::env::VarError::NotPresent)
+        }) {
+            socket_paths.push(format!("/run/user/{}/agentfsd/ah-fs-snapshots-daemon", uid));
+        }
+
+        // Also try with XDG_RUNTIME_DIR
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+            socket_paths.push(format!("{}/agentfsd/ah-fs-snapshots-daemon", runtime_dir));
+        }
+
+        for path in &socket_paths {
+            if std::path::Path::new(path).exists() {
+                debug!("Found AgentFS socket at: {}", path);
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Check if the Btrfs test mount exists.
+    ///
+    /// Checks standard locations based on test_config and environment variables.
+    fn check_btrfs_test_mount() -> bool {
+        // Check environment variable override first
+        if let Ok(path) = std::env::var("AH_BTRFS_TEST_PATH") {
+            if std::path::Path::new(&path).exists() {
+                return true;
+            }
+        }
+
+        // Check standard cache location
+        // Based on test_config::btrfs module conventions
+        if let Ok(home) = std::env::var("HOME") {
+            let standard_path = format!("{}/.cache/agent-harbor/btrfs_mount/test_subvol", home);
+            if std::path::Path::new(&standard_path).exists() {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Check if Linux user namespaces are available for sandboxing.
+    ///
+    /// The sandbox-core crate uses Linux user namespaces (CLONE_NEWUSER) for isolation.
+    /// This checks if unprivileged user namespaces are enabled on the system.
+    fn check_user_namespace_support() -> bool {
+        // Check if unprivileged user namespaces are enabled
+        // This sysctl controls whether unprivileged users can create user namespaces
+        if let Ok(content) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone") {
+            if content.trim() == "0" {
+                debug!("Unprivileged user namespaces disabled via sysctl");
+                return false;
+            }
+        }
+
+        // Also check user.max_user_namespaces - if set to 0, namespaces are disabled
+        if let Ok(content) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces") {
+            if let Ok(max) = content.trim().parse::<u64>() {
+                if max == 0 {
+                    debug!("User namespaces disabled (max_user_namespaces=0)");
+                    return false;
+                }
+            }
+        }
+
+        // User namespaces should be available on modern Linux kernels (3.8+)
+        // The actual test is whether we can create them, but that's expensive
+        // to check here. We assume they're available if not explicitly disabled.
+        true
+    }
+
+    /// Check if a binary is available in PATH.
+    fn check_binary_available(binary_name: &str) -> bool {
+        Command::new("which")
+            .arg(binary_name)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// Get the test filesystem root, or create a temporary one.
+    ///
+    /// If a configured test root exists, returns it. Otherwise, returns None.
+    /// Callers should fall back to `tempfile::TempDir` when None is returned.
+    pub fn test_root(&self) -> Option<&PathBuf> {
+        self.test_root.as_ref()
+    }
+
+    /// Get available working copy modes based on detected capabilities.
+    ///
+    /// Returns a list of working copy modes that can be used in matrix testing.
+    /// The list always includes `in_place` and `git_worktree` as they have no
+    /// special requirements beyond standard tools.
+    ///
+    /// # Note on Snapshot Mode
+    ///
+    /// The "snapshot" working copy mode (using ZFS/Btrfs as a worktree-like provider)
+    /// is NOT included because the ZFS worktree provider is not yet implemented.
+    /// ZFS returns "ZFS worktree mode not implemented - use CowOverlay".
+    ///
+    /// When ZFS/Btrfs working copy providers are implemented, add:
+    /// ```ignore
+    /// if self.zfs_ready || self.btrfs_ready {
+    ///     modes.push("snapshot");
+    /// }
+    /// ```
+    pub fn available_working_copy_modes(&self) -> Vec<&'static str> {
+        let mut modes = vec!["in_place", "git_worktree"];
+
+        // Overlay mode requires the AgentFS FUSE mount to be accessible (not just the
+        // daemon socket), because the provider probes upward for .agentfs/control and
+        // test sources must be created inside the mount.
+        if self.agentfs_mount.is_some() {
+            modes.push("overlay");
+        }
+
+        // NOTE: "snapshot" mode is NOT included because the ZFS worktree provider
+        // is not yet implemented. See ZfsProvider::get_working_copy() which returns
+        // "ZFS worktree mode not implemented - use CowOverlay".
+
+        modes
+    }
+
+    /// Check if a specific working copy mode is available.
+    ///
+    /// Working copy modes (--working-copy flag):
+    /// - `in_place` / `in-place`: No isolation, direct repository access
+    /// - `worktree` / `git_worktree`: Git worktree-based isolation
+    /// - `cow_overlay` / `cow-overlay` / `overlay`: Copy-on-write overlay (ZFS/Btrfs/AgentFS)
+    /// - `auto`: Auto-select based on available providers
+    ///
+    /// Note: Accepts both snake_case (internal) and kebab-case (CLI) formats.
+    pub fn is_mode_available(&self, mode: &str) -> bool {
+        match mode {
+            "in_place" | "in-place" => true,
+            "worktree" | "git_worktree" => self.git_ready,
+            "cow_overlay" | "cow-overlay" | "overlay" => {
+                // COW overlay is available if the AgentFS FUSE mount is accessible
+                // (daemon running AND mount point has control file), or if a native
+                // CoW filesystem (ZFS/Btrfs) is ready.
+                self.agentfs_mount.is_some() || self.zfs_ready || self.btrfs_ready
+            }
+            "auto" => true, // Auto mode always available
+            _ => false,
+        }
+    }
+
+    /// Check if a specific fs-snapshots provider is available.
+    ///
+    /// Provider types (--fs-snapshots flag):
+    /// - `zfs`: ZFS snapshots and clones
+    /// - `btrfs`: Btrfs subvolume snapshots
+    /// - `agentfs`: AgentFS user-space filesystem
+    /// - `git`: Git-based snapshots using worktrees
+    /// - `disable`: No snapshotting
+    /// - `auto`: Auto-detect best available provider
+    pub fn is_provider_available(&self, provider: &str) -> bool {
+        match provider {
+            "zfs" => self.zfs_ready,
+            "btrfs" => self.btrfs_ready,
+            "agentfs" => self.agentfs_ready,
+            "git" => self.git_ready,
+            "disable" => true,
+            "auto" => true,
+            _ => false,
+        }
+    }
+
+    /// Log the detected capabilities at info level.
+    pub fn log_capabilities(&self) {
+        info!("=== Test Filesystem Capabilities ===");
+        for msg in &self.status_messages {
+            info!("  {}", msg);
+        }
+        info!(
+            "Available working copy modes: {:?}",
+            self.available_working_copy_modes()
+        );
+        info!("Available agents: {:?}", self.available_agents());
+    }
+
+    /// Get available agent types for matrix testing.
+    ///
+    /// Returns all available agents including:
+    /// - MockAgent (always included)
+    /// - Real agents (OpenCode, Codex, ClaudeCode, Goose) when their binaries
+    ///   and the LLM API Proxy are available
+    ///
+    /// # Environment Variable
+    ///
+    /// - `E2E_SKIP_REAL_AGENTS=1`: Skip real agents (MockAgent only)
+    ///
+    /// Real agents are automatically included when available. Use the environment
+    /// variable to disable them in specific CI environments if needed.
+    ///
+    /// # Agent Requirements
+    ///
+    /// Real agents are included if:
+    /// 1. Their binary is available in PATH
+    /// 2. The LLM API Proxy is available (required for mocking LLM responses)
+    pub fn available_agents(&self) -> Vec<AgentType> {
+        let mut agents = vec![AgentType::MockAgent];
+
+        // Check if real agents should be skipped via environment variable
+        let skip_real_agents = std::env::var("E2E_SKIP_REAL_AGENTS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        if skip_real_agents {
+            tracing::debug!("Real agents disabled via E2E_SKIP_REAL_AGENTS=1");
+            return agents;
+        }
+
+        // Include real agents when their binaries and LLM proxy are available
+        if self.llm_proxy_available {
+            if self.opencode_available {
+                agents.push(AgentType::OpenCode);
+            }
+            if self.codex_available {
+                agents.push(AgentType::Codex);
+            }
+            if self.claude_code_available {
+                agents.push(AgentType::ClaudeCode);
+            }
+            if self.goose_available {
+                agents.push(AgentType::Goose);
+            }
+        }
+
+        agents
+    }
+
+    /// Get available real agents (excluding MockAgent).
+    pub fn available_real_agents(&self) -> Vec<AgentType> {
+        self.available_agents()
+            .into_iter()
+            .filter(|a| *a != AgentType::MockAgent)
+            .collect()
+    }
+
+    /// Check if any real agents are available for testing.
+    pub fn has_real_agents(&self) -> bool {
+        self.llm_proxy_available
+            && (self.opencode_available
+                || self.codex_available
+                || self.claude_code_available
+                || self.goose_available)
+    }
+
+    /// Check if a specific agent type is available.
+    pub fn is_agent_available(&self, agent: AgentType) -> bool {
+        match agent {
+            AgentType::MockAgent => true,
+            AgentType::OpenCode => self.llm_proxy_available && self.opencode_available,
+            AgentType::Codex => self.llm_proxy_available && self.codex_available,
+            AgentType::ClaudeCode => self.llm_proxy_available && self.claude_code_available,
+            AgentType::Goose => self.llm_proxy_available && self.goose_available,
+        }
+    }
+
+    /// Create a summary string suitable for test output.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+
+        if self.zfs_ready {
+            parts.push("ZFS");
+        }
+        if self.btrfs_ready {
+            parts.push("Btrfs");
+        }
+        if self.agentfs_ready {
+            parts.push("AgentFS");
+        }
+        if self.sandbox_ready {
+            parts.push("Sandbox");
+        }
+
+        if parts.is_empty() {
+            "No advanced capabilities available".to_string()
+        } else {
+            format!("Available: {}", parts.join(", "))
+        }
+    }
+}
+
+impl Default for TestFilesystemCapabilities {
+    fn default() -> Self {
+        Self::detect()
+    }
+}
+
+/// Predefined sandbox profiles for matrix testing.
+///
+/// These profiles represent common sandbox configurations that can be
+/// combined with working copy modes in matrix tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SandboxProfile {
+    /// No sandbox - agent runs without isolation.
+    Disabled,
+
+    /// Network-isolated sandbox - loopback only networking.
+    NetworkIsolated,
+
+    /// Full sandbox with network access via slirp4netns.
+    WithNetwork,
+
+    /// Sandbox allowing rootless containers.
+    WithContainers,
+}
+
+impl SandboxProfile {
+    /// Get all sandbox profiles for matrix testing.
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::Disabled,
+            Self::NetworkIsolated,
+            Self::WithNetwork,
+            Self::WithContainers,
+        ]
+    }
+
+    /// Get the human-readable name of this profile.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::NetworkIsolated => "network_isolated",
+            Self::WithNetwork => "with_network",
+            Self::WithContainers => "with_containers",
+        }
+    }
+
+    /// Convert to a SandboxConfig.
+    pub fn to_config(&self) -> Option<ah_config_types::sandbox::SandboxConfig> {
+        use ah_config_types::sandbox::SandboxConfig;
+
+        match self {
+            Self::Disabled => None,
+            Self::NetworkIsolated => Some(SandboxConfig {
+                allow_network: Some(false),
+                ..SandboxConfig::default()
+            }),
+            Self::WithNetwork => Some(SandboxConfig {
+                allow_network: Some(true),
+                ..SandboxConfig::default()
+            }),
+            Self::WithContainers => Some(SandboxConfig {
+                containers: Some(true),
+                ..SandboxConfig::default()
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for SandboxProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test that detection runs without panicking.
+    #[test]
+    fn test_capabilities_detection() {
+        let caps = TestFilesystemCapabilities::detect();
+
+        // Git should always be ready
+        assert!(caps.git_ready, "Git should always be available");
+
+        // Should have at least in_place and git_worktree modes
+        let modes = caps.available_working_copy_modes();
+        assert!(
+            modes.contains(&"in_place"),
+            "in_place should always be available"
+        );
+        assert!(
+            modes.contains(&"git_worktree"),
+            "git_worktree should always be available"
+        );
+    }
+
+    /// Test mode availability checks.
+    #[test]
+    fn test_mode_availability() {
+        let caps = TestFilesystemCapabilities::detect();
+
+        assert!(
+            caps.is_mode_available("in_place"),
+            "in_place should always be available"
+        );
+        assert!(
+            caps.is_mode_available("git_worktree"),
+            "git_worktree should always be available"
+        );
+
+        // Unknown modes should not be available
+        assert!(!caps.is_mode_available("unknown_mode"));
+    }
+
+    /// Test sandbox profile conversion.
+    #[test]
+    fn test_sandbox_profiles() {
+        assert!(SandboxProfile::Disabled.to_config().is_none());
+        assert!(SandboxProfile::NetworkIsolated.to_config().is_some());
+        assert!(SandboxProfile::WithNetwork.to_config().is_some());
+        assert!(SandboxProfile::WithContainers.to_config().is_some());
+    }
+
+    /// Test summary generation.
+    #[test]
+    fn test_summary() {
+        let caps = TestFilesystemCapabilities::detect();
+        let summary = caps.summary();
+
+        // Summary should be non-empty
+        assert!(!summary.is_empty());
+    }
+}

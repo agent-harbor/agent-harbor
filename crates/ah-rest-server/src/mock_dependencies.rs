@@ -10,11 +10,12 @@ use crate::{
     models::{InternalSession, SessionStore},
     state::AppState,
 };
+use ah_domain_types::WorkspacePrepareOutput;
 use ah_local_db::Database;
 use ah_rest_api_contract::*;
 use ah_scenario_format::{
-    PlaybackEventKind, PlaybackIterator, PlaybackOptions, Scenario, ScenarioLoader,
-    ScenarioMatcher, ScenarioRecord, ScenarioSource, SymbolTable,
+    AgentEditsData, FileEditSpec, PlaybackEventKind, PlaybackIterator, PlaybackOptions, Scenario,
+    ScenarioLoader, ScenarioMatcher, ScenarioRecord, ScenarioSource, SymbolTable,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -28,6 +29,151 @@ use tokio::{
     sync::broadcast,
     time::{Duration, sleep},
 };
+
+/// Configuration for workspace provisioning.
+///
+/// When provided, the server will provision an isolated workspace before
+/// spawning the agent, matching the behavior of `ah agent start --working-copy`.
+#[derive(Debug, Clone)]
+pub struct WorkspaceProvisionConfig {
+    /// The working copy mode (e.g., "in_place", "git_worktree", "overlay", "snapshot")
+    pub working_copy_mode: String,
+    /// The source workspace path (repository root)
+    pub source_path: PathBuf,
+}
+
+/// Result of workspace provisioning.
+#[derive(Debug)]
+struct ProvisionedWorkspace {
+    /// Path where the agent should execute (may be different from source)
+    exec_path: PathBuf,
+    /// The actual working copy mode used (may differ from requested if auto)
+    #[allow(dead_code)]
+    working_copy: String,
+    /// The snapshot provider used
+    #[allow(dead_code)]
+    provider: String,
+}
+
+/// Provision an isolated workspace by calling `ah agent workspace prepare`.
+///
+/// This mirrors the workspace provisioning logic in `ah agent start` - it runs
+/// the workspace prepare command and returns the path where the agent should execute.
+///
+/// # Arguments
+/// * `source_path` - The source repository path
+/// * `working_copy_mode` - The desired isolation mode ("git_worktree", "overlay", etc.)
+///
+/// # Returns
+/// * `Ok(Some(workspace))` - Successfully provisioned workspace
+/// * `Ok(None)` - In-place mode or already in isolated workspace
+/// * `Err(_)` - Provisioning failed
+async fn provision_workspace(
+    source_path: &std::path::Path,
+    working_copy_mode: &str,
+) -> Result<Option<ProvisionedWorkspace>> {
+    // In-place mode doesn't need provisioning.
+    // Overlay mode is delegated to the agent process because AgentFS cow-overlay
+    // requires process-level FUSE branch binding that only the agent's sandbox can
+    // perform. The exec_path returned by AgentFS is the same as the source path —
+    // provisioning here would create a branch but the agent would run in-place
+    // without binding, causing writes to leak.
+    if working_copy_mode == "in_place"
+        || working_copy_mode == "in-place"
+        || working_copy_mode == "overlay"
+        || working_copy_mode == "cow-overlay"
+        || working_copy_mode == "cow_overlay"
+    {
+        tracing::debug!(
+            "Using {} mode, no executor-level workspace provisioning needed",
+            working_copy_mode
+        );
+        return Ok(None);
+    }
+
+    // Map working copy mode names from test format to CLI format
+    // Test uses: "git_worktree", "in_place"
+    // CLI expects: "worktree", "in-place"
+    let cli_mode = match working_copy_mode {
+        "git_worktree" => "worktree",
+        "snapshot" => "auto", // Let CLI auto-detect for snapshot mode
+        other => other,       // Pass through any other values
+    };
+
+    // Select the appropriate filesystem snapshot provider for the working copy mode.
+    // Without an explicit provider, auto-detection picks the highest-scoring provider
+    // (e.g., ZFS=90) which may not support the requested mode (ZFS rejects worktree mode)
+    // or the source filesystem (ZFS can't operate on tmpfs).
+    //
+    // Mode-to-provider mapping:
+    //   git_worktree → git (Git provider handles worktrees on any filesystem)
+    //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
+    //
+    // Note: overlay mode is handled by the agent process, see early return above.
+    let fs_snapshots = match working_copy_mode {
+        "git_worktree" => Some("git"),
+        _ => None, // Use auto-detection for snapshot and other modes
+    };
+
+    // Find the ah binary using the same logic as agent_executor
+    let ah_path = ah_core::agent_executor::ah_full_path().map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to find 'ah' binary for workspace provisioning: {}",
+            e
+        )
+    })?;
+
+    // Build the workspace prepare command
+    let mut cmd = tokio::process::Command::new(&ah_path);
+    cmd.arg("agent")
+        .arg("workspace")
+        .arg("prepare")
+        .arg("--json")
+        .arg("--working-copy")
+        .arg(cli_mode)
+        .arg("--cwd")
+        .arg(source_path);
+
+    if let Some(provider) = fs_snapshots {
+        cmd.arg("--fs-snapshots").arg(provider);
+    }
+
+    tracing::debug!("Executing workspace prepare: {:?}", cmd);
+
+    // Execute and capture output
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to execute workspace prepare command: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow::anyhow!(
+            "Workspace prepare failed: {}",
+            stderr.trim()
+        ));
+    }
+
+    // Parse JSON output using the shared WorkspacePrepareOutput type
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in workspace prepare output: {}", e))?;
+
+    let workspace_output: WorkspacePrepareOutput = serde_json::from_str(&stdout)
+        .map_err(|e| anyhow::anyhow!("Failed to parse workspace prepare JSON: {}", e))?;
+
+    tracing::info!(
+        "Provisioned workspace at: {} (mode: {}, provider: {})",
+        workspace_output.exec_path.display(),
+        workspace_output.working_copy,
+        workspace_output.provider
+    );
+
+    Ok(Some(ProvisionedWorkspace {
+        exec_path: workspace_output.exec_path,
+        working_copy: workspace_output.working_copy,
+        provider: workspace_output.provider,
+    }))
+}
 use tracing::warn;
 use uuid::Uuid;
 
@@ -258,6 +404,8 @@ impl SessionStore for ScenarioSessionStore {
                         branch: request.repo.branch.clone(),
                         commit: request.repo.commit.clone(),
                     },
+                    sandbox: request.sandbox.clone(),
+                    llm_provider: request.llm_provider.clone(),
                     status: SessionStatus::Queued,
                     started_at: None,
                     ended_at: None,
@@ -425,7 +573,7 @@ impl SessionStore for ScenarioSessionStore {
             .unwrap_or_default())
     }
 
-    fn subscribe_session_events(
+    async fn subscribe_session_events(
         &self,
         session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
@@ -630,16 +778,31 @@ impl ScenarioSessionStore {
                 self.end_tool(session_id);
             }
             PlaybackEventKind::FileEdit(data) => {
-                self.push_event(
-                    session_id,
-                    SessionEvent::file_edit(
-                        data.path.clone(),
-                        data.lines_added as usize,
-                        data.lines_removed as usize,
-                        None,
-                        timestamp_ms,
-                    ),
-                )?;
+                // Convert AgentEditsData to list of file edit specs
+                let specs: Vec<FileEditSpec> = match &data {
+                    AgentEditsData::Extended(ext) => ext.files.clone(),
+                    AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                        path: simple.path.clone(),
+                        content: None,
+                        mode: None,
+                        lines_added: simple.lines_added,
+                        lines_removed: simple.lines_removed,
+                    }],
+                };
+
+                // Emit file edit events for each file
+                for spec in specs {
+                    self.push_event(
+                        session_id,
+                        SessionEvent::file_edit(
+                            spec.path.clone(),
+                            spec.lines_added as usize,
+                            spec.lines_removed as usize,
+                            None,
+                            timestamp_ms,
+                        ),
+                    )?;
+                }
             }
             PlaybackEventKind::UserInput { target, value } => {
                 // Emit proper user input event
@@ -940,22 +1103,67 @@ impl AcpBridgeSessionStore {
     ///
     /// This is called internally when a session is created with `acp_stdio_launch_command`,
     /// but can also be called externally if needed for testing.
+    ///
+    /// # Arguments
+    /// * `session_id` - The session ID for this agent
+    /// * `launch_command` - The ACP command to spawn
+    /// * `prompt` - The initial prompt for the agent
+    /// * `workspace_config` - Optional workspace provisioning config. If provided,
+    ///   the workspace will be provisioned (e.g., git worktree created) before spawning.
+    ///
+    /// # Returns
+    /// The actual workspace path where the agent is running.
     pub async fn spawn_agent_for_session(
         &self,
         session_id: &str,
         launch_command: &ah_domain_types::AcpLaunchCommand,
         prompt: &str,
-    ) -> Result<()> {
+        workspace_config: Option<&WorkspaceProvisionConfig>,
+    ) -> Result<PathBuf> {
+        // Determine the working directory - provision workspace if config provided
+        let working_dir = if let Some(config) = workspace_config {
+            // Provision the workspace based on working_copy_mode
+            match provision_workspace(&config.source_path, &config.working_copy_mode).await {
+                Ok(Some(provisioned)) => {
+                    tracing::info!(
+                        session_id = %session_id,
+                        exec_path = %provisioned.exec_path.display(),
+                        "Using provisioned workspace for agent"
+                    );
+                    provisioned.exec_path
+                }
+                Ok(None) => {
+                    // In-place mode or already isolated - use source path
+                    tracing::debug!(
+                        session_id = %session_id,
+                        "Using source path directly (in_place mode)"
+                    );
+                    config.source_path.clone()
+                }
+                Err(e) => {
+                    tracing::error!(
+                        session_id = %session_id,
+                        error = %e,
+                        "Failed to provision workspace, falling back to default"
+                    );
+                    self.inner.working_dir.clone()
+                }
+            }
+        } else {
+            // No workspace config - use the default working dir
+            self.inner.working_dir.clone()
+        };
+
         let config = AcpAgentSpawnConfig {
             launch_command: launch_command.clone(),
-            working_dir: self.inner.working_dir.clone(),
+            working_dir: working_dir.clone(),
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
             protocol_version: 1,
         };
 
         self.inner.bridge.spawn_agent(config).await?;
-        Ok(())
+        Ok(working_dir)
     }
 }
 
@@ -964,6 +1172,18 @@ impl SessionStore for AcpBridgeSessionStore {
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         // Create sessions in the underlying store
         let session_ids = self.inner.store.create_session(request).await?;
+
+        // Extract workspace provisioning config from request if available
+        let workspace_config = if let (Some(mode), Some(path)) =
+            (&request.working_copy_mode, &request.workspace_path)
+        {
+            Some(WorkspaceProvisionConfig {
+                working_copy_mode: mode.clone(),
+                source_path: PathBuf::from(path),
+            })
+        } else {
+            None
+        };
 
         // Spawn agents for sessions that have acp_stdio_launch_command
         for (agent_idx, agent_config) in request.agents.iter().enumerate() {
@@ -979,31 +1199,126 @@ impl SessionStore for AcpBridgeSessionStore {
                         tracing::info!(
                             session_id = %session_id,
                             command = %launch_cmd.to_command_string(),
+                            working_copy_mode = ?request.working_copy_mode,
                             "Spawning ACP agent for session"
                         );
 
-                        // Spawn the agent
-                        if let Err(e) = self
-                            .spawn_agent_for_session(session_id, launch_cmd, &request.prompt)
-                            .await
-                        {
-                            tracing::error!(
-                                session_id = %session_id,
-                                error = %e,
-                                "Failed to spawn ACP agent for session"
-                            );
-                            // Update session status to failed
+                        // Emit workspace provisioning event if workspace config is present
+                        // and mode is not in_place (which doesn't require async provisioning)
+                        let needs_provisioning = workspace_config
+                            .as_ref()
+                            .is_some_and(|cfg| cfg.working_copy_mode != "in_place");
+                        if needs_provisioning {
+                            let mode = workspace_config
+                                .as_ref()
+                                .map(|c| c.working_copy_mode.as_str())
+                                .unwrap_or("unknown");
                             let _ = self
                                 .inner
                                 .store
                                 .add_session_event(
                                     session_id,
-                                    SessionEvent::status(
-                                        SessionStatus::Failed,
+                                    SessionEvent::workspace_provisioning(
+                                        mode,
+                                        None,
                                         current_timestamp(),
                                     ),
                                 )
                                 .await;
+                        }
+
+                        // Spawn the agent with workspace provisioning if configured
+                        match self
+                            .spawn_agent_for_session(
+                                session_id,
+                                launch_cmd,
+                                &request.prompt,
+                                workspace_config.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(workspace_path) => {
+                                // Update session's workspace info with the provisioned path
+                                if let Ok(Some(mut session)) =
+                                    self.inner.store.get_session(session_id).await
+                                {
+                                    session.session.workspace.mount_path =
+                                        workspace_path.to_string_lossy().to_string();
+                                    let _ =
+                                        self.inner.store.update_session(session_id, &session).await;
+                                    tracing::debug!(
+                                        session_id = %session_id,
+                                        mount_path = %workspace_path.display(),
+                                        "Updated session workspace path"
+                                    );
+                                }
+
+                                // Emit workspace ready event
+                                let mode = workspace_config
+                                    .as_ref()
+                                    .map(|c| c.working_copy_mode.as_str())
+                                    .unwrap_or("in_place");
+                                let provider = match mode {
+                                    "overlay" => "agentfs",
+                                    "snapshot" => "zfs", // or btrfs, but we don't know here
+                                    "git_worktree" => "git",
+                                    _ => "none",
+                                };
+                                let _ = self
+                                    .inner
+                                    .store
+                                    .add_session_event(
+                                        session_id,
+                                        SessionEvent::workspace_ready(
+                                            &workspace_path.to_string_lossy(),
+                                            mode,
+                                            provider,
+                                            current_timestamp(),
+                                        ),
+                                    )
+                                    .await;
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    session_id = %session_id,
+                                    error = %e,
+                                    "Failed to spawn ACP agent for session"
+                                );
+
+                                // Emit workspace error event if workspace provisioning was attempted
+                                if needs_provisioning {
+                                    let mode = workspace_config
+                                        .as_ref()
+                                        .map(|c| c.working_copy_mode.as_str())
+                                        .unwrap_or("unknown");
+                                    let _ = self
+                                        .inner
+                                        .store
+                                        .add_session_event(
+                                            session_id,
+                                            SessionEvent::workspace_error(
+                                                mode,
+                                                None,
+                                                &e.to_string(),
+                                                current_timestamp(),
+                                            ),
+                                        )
+                                        .await;
+                                }
+
+                                // Update session status to failed
+                                let _ = self
+                                    .inner
+                                    .store
+                                    .add_session_event(
+                                        session_id,
+                                        SessionEvent::status(
+                                            SessionStatus::Failed,
+                                            current_timestamp(),
+                                        ),
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -1055,11 +1370,11 @@ impl SessionStore for AcpBridgeSessionStore {
         self.inner.store.get_session_events(session_id).await
     }
 
-    fn subscribe_session_events(
+    async fn subscribe_session_events(
         &self,
         session_id: &str,
     ) -> Option<broadcast::Receiver<SessionEvent>> {
-        self.inner.store.subscribe_session_events(session_id)
+        self.inner.store.subscribe_session_events(session_id).await
     }
 }
 

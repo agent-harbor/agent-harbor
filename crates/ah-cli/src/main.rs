@@ -150,6 +150,13 @@ async fn main() -> Result<()> {
                 args.run().await
             }
             AgentCommands::Record(args) => {
+                // For headless passthrough mode, skip expensive TuiDependencies initialization
+                // since execute_with_passthrough_api doesn't use them. This avoids blocking
+                // operations like VcsRepo::new() and DatabaseManager::new() that can fail
+                // or hang when the recorder is spawned in non-standard environments.
+                if args.passthrough && args.headless {
+                    return ah_tui::record::execute_with_passthrough_api(args.clone()).await;
+                }
                 let deps =
                     get_record_tui_dependencies(&cli, &config_result.config, args.headless).await?;
                 ah_tui::record::execute(deps, args.clone()).await

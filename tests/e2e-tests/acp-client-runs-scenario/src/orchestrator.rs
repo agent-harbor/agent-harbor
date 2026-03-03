@@ -127,11 +127,14 @@ impl TestOrchestrator {
         self
     }
 
-    /// Spawn the LLM API Proxy in test-server mode
+    /// Spawn the LLM API Proxy in test-server mode with dynamic port allocation.
+    ///
+    /// This is the recommended method for tests. It uses OS-assigned port allocation
+    /// to avoid race conditions when tests run in parallel. The actual port can be
+    /// retrieved from the returned `ProxyHandle` via `proxy.port()`.
     ///
     /// # Arguments
     /// * `scenario_file` - Path to the scenario file for mock responses
-    /// * `port` - Port to bind the proxy to
     ///
     /// # Returns
     /// A `ProxyHandle` that manages the proxy process lifecycle
@@ -142,10 +145,41 @@ impl TestOrchestrator {
     /// # use std::path::PathBuf;
     /// # async fn example() -> anyhow::Result<()> {
     /// let mut orchestrator = TestOrchestrator::new();
+    /// let proxy = orchestrator.spawn_proxy_dynamic(
+    ///     PathBuf::from("tests/scenarios/basic/simple_text.yaml"),
+    /// ).await?;
+    /// let port = proxy.port(); // Get the OS-assigned port
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn spawn_proxy_dynamic(
+        &mut self,
+        scenario_file: impl AsRef<Path>,
+    ) -> Result<ProxyHandle> {
+        self.spawn_proxy(scenario_file, 0).await
+    }
+
+    /// Spawn the LLM API Proxy in test-server mode.
+    ///
+    /// # Arguments
+    /// * `scenario_file` - Path to the scenario file for mock responses
+    /// * `port` - Port to bind the proxy to (use 0 for dynamic allocation)
+    ///
+    /// # Returns
+    /// A `ProxyHandle` that manages the proxy process lifecycle
+    ///
+    /// # Example
+    /// ```no_run
+    /// # use acp_client_runs_scenario::orchestrator::TestOrchestrator;
+    /// # use std::path::PathBuf;
+    /// # async fn example() -> anyhow::Result<()> {
+    /// let mut orchestrator = TestOrchestrator::new();
+    /// // Use port 0 for dynamic allocation (recommended)
     /// let proxy = orchestrator.spawn_proxy(
     ///     PathBuf::from("tests/scenarios/basic/simple_text.yaml"),
-    ///     18081,
+    ///     0,
     /// ).await?;
+    /// let actual_port = proxy.port();
     /// # Ok(())
     /// # }
     /// ```
@@ -229,15 +263,42 @@ impl TestOrchestrator {
         agent_type: AgentType,
         backend_style: Option<&str>,
     ) -> Result<ProxyHandle> {
+        self.spawn_proxy_for_agent_with_options(
+            scenario_file,
+            port,
+            agent_type,
+            backend_style,
+            None,
+        )
+        .await
+    }
+
+    /// Spawn LLM API Proxy with additional options including request logging.
+    ///
+    /// # Arguments
+    /// * `scenario_file` - Path to the scenario YAML file
+    /// * `port` - Port to listen on
+    /// * `agent_type` - Type of agent to configure the proxy for
+    /// * `backend_style` - Optional backend style (openai, anthropic)
+    /// * `request_log` - Optional path for request/response logging
+    pub async fn spawn_proxy_for_agent_with_options(
+        &mut self,
+        scenario_file: impl AsRef<Path>,
+        port: u16,
+        agent_type: AgentType,
+        backend_style: Option<&str>,
+        request_log: Option<&Path>,
+    ) -> Result<ProxyHandle> {
         let scenario_file = scenario_file.as_ref();
         let agent_type_str = agent_type.proxy_agent_type();
 
         info!(
-            "Spawning LLM API Proxy on port {} with scenario: {} (agent_type: {}, backend_style: {:?})",
+            "Spawning LLM API Proxy on port {} with scenario: {} (agent_type: {}, backend_style: {:?}, request_log: {:?})",
             port,
             scenario_file.display(),
             agent_type_str,
-            backend_style
+            backend_style,
+            request_log
         );
 
         // Verify scenario file exists
@@ -277,6 +338,11 @@ impl TestOrchestrator {
         // Add backend style if specified
         if let Some(style) = backend_style {
             cmd.arg("--backend-style").arg(style);
+        }
+
+        // Add request logging if specified
+        if let Some(log_path) = request_log {
+            cmd.arg("--request-log").arg(log_path);
         }
 
         // Spawn with timeout

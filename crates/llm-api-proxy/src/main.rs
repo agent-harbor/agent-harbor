@@ -364,12 +364,23 @@ async fn run_proxy_server(
         })
         .layer(CorsLayer::permissive());
 
-    // Bind to address
+    // Bind to address. Port 0 requests dynamic allocation from the OS.
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    tracing::info!("Server listening on {}", addr);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let actual_port = listener.local_addr()?.port();
+
+    tracing::info!("Server listening on 127.0.0.1:{}", actual_port);
+
+    // Print port announcement to stdout for programmatic discovery by test harnesses.
+    // This is not a log message - it's a machine-readable interface for discovering the
+    // dynamically assigned port when --port 0 is used. Using println! (not tracing)
+    // ensures it goes to stdout regardless of log configuration.
+    #[allow(clippy::disallowed_methods)] // Legitimate CLI output, not logging
+    {
+        println!("[llm-api-proxy] Server listening on port {}", actual_port);
+    }
 
     // Run the server
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
 
     Ok(())
@@ -494,12 +505,23 @@ async fn run_test_server(
         })
         .layer(CorsLayer::permissive());
 
-    // Bind to address
+    // Bind to address. Port 0 requests dynamic allocation from the OS.
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    tracing::info!("Server listening on {}", addr);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let actual_port = listener.local_addr()?.port();
+
+    tracing::info!("Server listening on 127.0.0.1:{}", actual_port);
+
+    // Print port announcement to stdout for programmatic discovery by test harnesses.
+    // This is not a log message - it's a machine-readable interface for discovering the
+    // dynamically assigned port when --port 0 is used. Using println! (not tracing)
+    // ensures it goes to stdout regardless of log configuration.
+    #[allow(clippy::disallowed_methods)] // Legitimate CLI output, not logging
+    {
+        println!("[llm-api-proxy] Server listening on port {}", actual_port);
+    }
 
     // Run the server
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
 
     Ok(())

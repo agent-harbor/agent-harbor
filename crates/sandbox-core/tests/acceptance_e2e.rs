@@ -1198,40 +1198,335 @@ fn test_full_sandbox_workflow() {
 }
 
 /// Verifies that multiple sandboxes can run concurrently without interference.
+///
+/// Each sandbox writes a unique marker to its own isolated `/tmp` and reads it
+/// back, confirming that sandboxes don't share filesystem state.
+///
+/// This test is sensitive to system resource pressure (user namespace limits,
+/// PID exhaustion, high load) when running as part of the full suite. The
+/// detailed log file captures system state and per-sandbox timing to help
+/// diagnose intermittent failures. The log is written incrementally so that
+/// partial data is available even if the test is killed by a timeout.
+///
+/// Each sandbox is given a per-process timeout (30 s) so that a stuck namespace
+/// setup under heavy load does not cause the entire test to hang until the
+/// global nextest timeout (10 min).
 #[test]
 fn test_concurrent_sandboxes() {
     skip_in_ci!("user namespaces not available in CI runners");
+    use nix::libc;
+    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+    use nix::unistd::{ForkResult, fork};
+    use std::fmt::Write as _;
+    use std::io::Write;
     use std::thread;
+    use std::time::{Duration, Instant};
 
-    let handles: Vec<_> = (0..3)
+    const NUM_SANDBOXES: usize = 3;
+    /// Per-sandbox timeout. Generous enough for slow systems, but short enough
+    /// to prevent the test from consuming the full 10-min global nextest timeout.
+    const SANDBOX_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Polling interval for the WNOHANG waitpid loop.
+    const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+    // --- log file setup ---
+    // Place logs under the workspace target directory which is gitignored and
+    // persists across runs. CARGO_MANIFEST_DIR (set at compile time) points to
+    // the crate root; the workspace target dir is two levels up at ../../target.
+    let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join(format!(
+        "test_concurrent_sandboxes_{}.log",
+        std::process::id()
+    ));
+
+    // Open the log file for incremental writes so that partial results survive
+    // a hard kill (SIGTERM from nextest on timeout).
+    let mut log_file = std::fs::File::create(&log_path).ok();
+
+    /// Append a line to both the file (if open) and an in-memory buffer.
+    macro_rules! log_line {
+        ($file:expr, $buf:expr, $($arg:tt)*) => {{
+            let line = format!($($arg)*);
+            writeln!($buf, "{}", line).unwrap();
+            if let Some(f) = $file.as_mut() {
+                let _ = writeln!(f, "{}", line);
+            }
+        }};
+    }
+
+    let mut log_buf = String::new();
+
+    log_line!(log_file, log_buf, "=== test_concurrent_sandboxes ===");
+    log_line!(
+        log_file,
+        log_buf,
+        "timestamp: {:?}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+    );
+    log_line!(log_file, log_buf, "pid: {}", std::process::id());
+    log_line!(log_file, log_buf, "num_sandboxes: {}", NUM_SANDBOXES);
+    log_line!(
+        log_file,
+        log_buf,
+        "sandbox_timeout: {}s",
+        SANDBOX_TIMEOUT.as_secs()
+    );
+
+    // --- system state snapshot (load, processes, namespace limits, fds) ---
+    let system_state = || -> String {
+        let mut s = String::new();
+        if let Ok(loadavg) = std::fs::read_to_string("/proc/loadavg") {
+            writeln!(s, "  loadavg: {}", loadavg.trim()).unwrap();
+        }
+        if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
+            for line in stat.lines() {
+                if line.starts_with("procs_running") || line.starts_with("procs_blocked") {
+                    writeln!(s, "  {}", line).unwrap();
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            let proc_count = entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .map(|n| n.chars().all(|c| c.is_ascii_digit()))
+                        .unwrap_or(false)
+                })
+                .count();
+            writeln!(s, "  host_process_count: {}", proc_count).unwrap();
+        }
+        if let Ok(max_ns) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces") {
+            writeln!(s, "  max_user_namespaces: {}", max_ns.trim()).unwrap();
+        }
+        if let Ok(fds) = std::fs::read_dir(format!("/proc/{}/fd", std::process::id())) {
+            let fd_count = fds.filter_map(|e| e.ok()).count();
+            writeln!(s, "  test_process_open_fds: {}", fd_count).unwrap();
+        }
+        s
+    };
+
+    log_line!(
+        log_file,
+        log_buf,
+        "\n--- system state BEFORE spawning sandboxes ---"
+    );
+    let state = system_state();
+    log_buf.push_str(&state);
+    if let Some(f) = log_file.as_mut() {
+        let _ = f.write_all(state.as_bytes());
+        let _ = f.flush();
+    }
+
+    let test_start = Instant::now();
+
+    // --- spawn sandbox threads ---
+    // Each thread uses `fork_and_exec` (returns the child PID) followed by a
+    // polling `waitpid(WNOHANG)` loop with a deadline. This prevents the test
+    // from hanging indefinitely when a sandbox gets stuck under resource
+    // pressure (the root cause of the intermittent failure in `just test-rust`).
+    let handles: Vec<_> = (0..NUM_SANDBOXES)
         .map(|i| {
             thread::spawn(move || {
+                let wall_start = Instant::now();
+
+                // The shell script writes a unique marker, reads it back, and
+                // emits diagnostics to stderr on failure so nextest captures them.
                 let check_script = format!(
                     r#"
-                    # Each sandbox creates a unique file
-                    echo "sandbox_{}" > /tmp/concurrent_test
+                    marker="sandbox_{idx}"
+                    echo "$marker" > /tmp/concurrent_test
                     content=$(cat /tmp/concurrent_test)
-                    test "$content" = "sandbox_{}" || exit 1
+                    if [ "$content" != "$marker" ]; then
+                        echo "[sandbox {idx}] CONTENT MISMATCH: expected '$marker', got '$content'" >&2
+                        echo "[sandbox {idx}] /tmp contents:" >&2
+                        ls -la /tmp/ >&2 2>&1
+                        echo "[sandbox {idx}] mount table:" >&2
+                        cat /proc/mounts >&2 2>&1
+                        exit 1
+                    fi
                     exit 0
                     "#,
-                    i, i
+                    idx = i,
                 );
 
-                run_sandboxed_command(
-                    vec!["sh".to_string(), "-c".to_string(), check_script],
-                    minimal_namespace_config(),
-                )
+                let config = ProcessConfig {
+                    command: vec!["sh".to_string(), "-c".to_string(), check_script],
+                    working_dir: None,
+                    env: vec![],
+                    tmpfs_size: None,
+                    net_isolation: true,
+                    allow_internet: false,
+                    agentfs_overlay: None,
+                    allow_containers: false,
+                };
+
+                let manager = ProcessManager::with_config(config)
+                    .with_namespace_config(minimal_namespace_config());
+
+                // Fork manually so we can implement a timed waitpid instead of
+                // blocking forever in exec_as_pid1. The child runs exec_as_pid1
+                // (which forks internally for namespace entry) and exits with
+                // the appropriate code. We avoid ProcessManager::fork_and_exec
+                // because its `unreachable!()` on the success path panics and
+                // produces noisy stderr output.
+                let child_pid = match unsafe { fork() } {
+                    Ok(ForkResult::Parent { child }) => child,
+                    Ok(ForkResult::Child) => {
+                        let code = match manager.exec_as_pid1() {
+                            Ok(()) => 0,
+                            Err(_) => 1,
+                        };
+                        std::process::exit(code);
+                    }
+                    Err(e) => {
+                        let elapsed = wall_start.elapsed();
+                        return (i, Err(format!("fork failed: {}", e)), elapsed);
+                    }
+                };
+
+                // Timed waitpid loop with WNOHANG.
+                let deadline = Instant::now() + SANDBOX_TIMEOUT;
+                let result: Result<(), String> = loop {
+                    match waitpid(child_pid, Some(WaitPidFlag::WNOHANG)) {
+                        Ok(WaitStatus::StillAlive) => {
+                            if Instant::now() >= deadline {
+                                // Collect child /proc state before killing.
+                                let child_status = std::fs::read_to_string(format!(
+                                    "/proc/{}/status",
+                                    child_pid.as_raw()
+                                ))
+                                .unwrap_or_else(|_| "<not available>".into());
+                                let child_wchan = std::fs::read_to_string(format!(
+                                    "/proc/{}/wchan",
+                                    child_pid.as_raw()
+                                ))
+                                .unwrap_or_else(|_| "<not available>".into());
+
+                                // SIGKILL the child tree. Using libc directly to
+                                // avoid requiring the nix "signal" feature.
+                                unsafe {
+                                    libc::kill(child_pid.as_raw(), libc::SIGKILL);
+                                }
+                                // Reap the zombie.
+                                let _ = waitpid(child_pid, None);
+
+                                break Err(format!(
+                                    "TIMEOUT after {:.1}s (sandbox process {} stuck)\n\
+                                     --- /proc/{}/status ---\n{}\
+                                     --- /proc/{}/wchan ---\n{}",
+                                    SANDBOX_TIMEOUT.as_secs_f64(),
+                                    child_pid,
+                                    child_pid,
+                                    child_status,
+                                    child_pid,
+                                    child_wchan.trim(),
+                                ));
+                            }
+                            thread::sleep(POLL_INTERVAL);
+                        }
+                        Ok(WaitStatus::Exited(_pid, 0)) => break Ok(()),
+                        Ok(WaitStatus::Exited(_pid, code)) => {
+                            break Err(format!("exited with code {}", code));
+                        }
+                        Ok(WaitStatus::Signaled(_pid, signal, _)) => {
+                            break Err(format!("killed by signal {:?}", signal));
+                        }
+                        Ok(other) => {
+                            break Err(format!("unexpected wait status: {:?}", other));
+                        }
+                        Err(e) => {
+                            break Err(format!("waitpid error: {}", e));
+                        }
+                    }
+                };
+
+                let elapsed = wall_start.elapsed();
+                (i, result, elapsed)
             })
         })
         .collect();
 
-    for (i, handle) in handles.into_iter().enumerate() {
-        let result = handle.join().expect("Thread should not panic");
-        assert!(
-            result.is_ok(),
-            "Concurrent sandbox {} failed: {:?}",
+    log_line!(log_file, log_buf, "\n--- per-sandbox results ---");
+
+    let mut failures: Vec<String> = Vec::new();
+
+    for handle in handles {
+        let (i, result, elapsed) = handle.join().unwrap_or_else(|panic_payload| {
+            let msg = panic_payload
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            (
+                usize::MAX,
+                Err(format!("Thread panicked: {}", msg)),
+                Duration::ZERO,
+            )
+        });
+
+        let status = match &result {
+            Ok(()) => "OK".to_string(),
+            Err(e) => format!("FAILED: {}", e),
+        };
+        log_line!(
+            log_file,
+            log_buf,
+            "  sandbox {}: {} (elapsed: {:.3}s)",
             i,
-            result.err()
+            status,
+            elapsed.as_secs_f64()
+        );
+
+        if let Err(e) = result {
+            failures.push(format!(
+                "sandbox {}: {} ({:.3}s)",
+                i,
+                e,
+                elapsed.as_secs_f64()
+            ));
+        }
+    }
+
+    let total_elapsed = test_start.elapsed();
+    log_line!(
+        log_file,
+        log_buf,
+        "\ntotal_elapsed: {:.3}s",
+        total_elapsed.as_secs_f64()
+    );
+
+    log_line!(
+        log_file,
+        log_buf,
+        "\n--- system state AFTER sandboxes completed ---"
+    );
+    let state = system_state();
+    log_buf.push_str(&state);
+    if let Some(f) = log_file.as_mut() {
+        let _ = f.write_all(state.as_bytes());
+        let _ = f.flush();
+    }
+
+    if !failures.is_empty() {
+        let log_size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        // Print each failure to stderr so nextest captures it.
+        #[allow(clippy::disallowed_methods)] // Test intentionally prints to stderr for nextest
+        for f in &failures {
+            eprintln!("[test_concurrent_sandboxes] {}", f);
+        }
+        panic!(
+            "{}/{} concurrent sandboxes failed. \
+             Log: {} ({} bytes)\nFailures:\n  {}",
+            failures.len(),
+            NUM_SANDBOXES,
+            log_path.display(),
+            log_size,
+            failures.join("\n  "),
         );
     }
 }

@@ -334,12 +334,39 @@ impl UnifiedSessionEntry {
 
         // Try to parse and translate
         let events = if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
-            if let Ok(acp_msg) = ah_acp_bridge::parsing::parse_acp_message(&val) {
-                ah_acp_bridge::acp_message_to_session_events(&acp_msg)
-            } else {
-                Vec::new()
+            match ah_acp_bridge::parsing::parse_acp_message(&val) {
+                Ok(acp_msg) => {
+                    let events = ah_acp_bridge::acp_message_to_session_events(&acp_msg);
+                    if !events.is_empty() {
+                        tracing::debug!(
+                            event_count = events.len(),
+                            acp_msg = ?std::mem::discriminant(&acp_msg),
+                            "Translated ACP message to {} SessionEvents",
+                            events.len()
+                        );
+                    }
+                    events
+                }
+                Err(e) => {
+                    // Log parsing failures for session/update notifications that might contain ToolCallUpdate
+                    if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
+                        if method == "session/update" {
+                            tracing::warn!(
+                                method = %method,
+                                error = %e,
+                                raw_json_preview = %&raw_json[..raw_json.len().min(500)],
+                                "Failed to parse session/update notification"
+                            );
+                        }
+                    }
+                    Vec::new()
+                }
             }
         } else {
+            tracing::warn!(
+                raw_json_preview = %&raw_json[..raw_json.len().min(200)],
+                "Failed to parse raw JSON"
+            );
             Vec::new()
         };
 
@@ -467,7 +494,10 @@ impl UnifiedSessionEntryBuilder {
             sandbox_config: self.sandbox_config,
             default_cwd: self.workspace_dir.clone(),
             output_byte_limit: Some(4 * 1024 * 1024), // 4 MiB
-            session_socket_grace_period: std::time::Duration::from_secs(30),
+            // Reduced from 30 seconds for faster terminal completion detection.
+            // The grace period allows late-joining followers to retrieve backlog,
+            // but for most commands a shorter delay is sufficient.
+            session_socket_grace_period: std::time::Duration::from_millis(100),
             pty_cols: self.pty_cols,
             pty_rows: self.pty_rows,
         };

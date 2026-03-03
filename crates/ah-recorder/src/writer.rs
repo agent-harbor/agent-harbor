@@ -88,8 +88,21 @@ pub struct AhrWriter {
 }
 
 impl AhrWriter {
-    /// Create a new writer with the given file path and config
+    /// Create a new writer with the given file path and config.
+    ///
+    /// Creates parent directories if they don't exist.
     pub fn create<P: AsRef<Path>>(path: P, config: WriterConfig) -> Result<Self> {
+        // Create parent directories if they don't exist.
+        // This is necessary for recording to work in clean environments (e.g., tests)
+        // where the recordings directory structure hasn't been created yet.
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create parent directory: {}", parent.display())
+                })?;
+            }
+        }
+
         let file = File::create(path.as_ref()).context("Failed to create .ahr file")?;
 
         debug!(

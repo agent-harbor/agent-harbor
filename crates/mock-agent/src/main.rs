@@ -70,6 +70,12 @@ struct Args {
     #[arg(long)]
     disable_follower: bool,
 
+    /// Grace period in milliseconds before exiting after IO completes.
+    /// This allows terminal streaming tasks to complete. Set to 0 for immediate exit.
+    /// Default: 10000 (10 seconds)
+    #[arg(long, default_value = "10000")]
+    grace_period_ms: u64,
+
     /// Optional log file (defaults to standard component log path).
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -130,6 +136,8 @@ async fn main() -> anyhow::Result<()> {
         !args.disable_follower,
     );
 
+    let grace_period_ms = args.grace_period_ms;
+
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async move {
@@ -145,8 +153,37 @@ async fn main() -> anyhow::Result<()> {
             );
             let agent_conn = Arc::new(agent_conn);
             agent.attach_client_connection(agent_conn.clone()).await;
-            agent_io.await?;
-            Ok::<(), anyhow::Error>(())
+
+            // Run the agent IO loop. The result doesn't affect the grace period.
+            let io_result = agent_io.await;
+            if let Err(e) = &io_result {
+                tracing::warn!(?e, "Agent IO returned with error");
+            }
+
+            // Give spawned terminal streaming tasks a chance to complete.
+            // Without this delay, tasks spawned via spawn_local may be cancelled
+            // when the LocalSet exits immediately after agent_io completes.
+            // This grace period allows terminal output to be captured and sent.
+            if grace_period_ms > 0 {
+                tracing::info!(
+                    grace_period_ms,
+                    "Agent IO completed, giving spawned tasks time to complete..."
+                );
+                let iterations = (grace_period_ms / 100).max(1);
+                for i in 0..iterations {
+                    // Yield to allow spawned tasks to run
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    if i % 10 == 0 && i > 0 {
+                        tracing::debug!("Grace period: {} seconds elapsed", i / 10);
+                    }
+                }
+                tracing::info!(grace_period_ms, "Grace period complete, exiting");
+            } else {
+                tracing::info!("Agent IO completed, no grace period, exiting immediately");
+            }
+
+            io_result
         })
         .await?;
 

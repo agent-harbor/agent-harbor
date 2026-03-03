@@ -24,7 +24,7 @@
 
 use crate::TestError;
 use agent_client_protocol as acp;
-use ah_scenario_format::{Scenario, TimelineEvent};
+use ah_scenario_format::{AgentEditsData, FileEditSpec, Scenario, TimelineEvent};
 use anyhow::Result;
 use std::collections::HashMap;
 use tracing::{debug, warn};
@@ -783,23 +783,35 @@ impl ScenarioAcpMatcher {
                     // This validates that agentEdits entries produce Diff content
                     for event in &self.scenario.timeline {
                         if let TimelineEvent::AgentEdits { agent_edits, .. } = event {
-                            if agent_edits.path == diff.path.to_string_lossy() {
-                                debug!(
-                                    "  Found matching agentEdits: path={}, linesAdded={}, linesRemoved={}",
-                                    agent_edits.path,
-                                    agent_edits.lines_added,
-                                    agent_edits.lines_removed
-                                );
+                            // Convert AgentEditsData to list of file edit specs
+                            let specs: Vec<FileEditSpec> = match agent_edits {
+                                AgentEditsData::Extended(ext) => ext.files.clone(),
+                                AgentEditsData::Simple(simple) => vec![FileEditSpec {
+                                    path: simple.path.clone(),
+                                    content: None,
+                                    mode: None,
+                                    lines_added: simple.lines_added,
+                                    lines_removed: simple.lines_removed,
+                                }],
+                            };
 
-                                // Note: The scenario specifies the expected diff stats,
-                                // but we're comparing them to the actual diff content.
-                                // In a real implementation, we would calculate the actual
-                                // lines added/removed by diffing old_text and new_text.
-                                // For now, we just log the information.
-                                debug!(
-                                    "  Scenario expects: +{} -{} lines",
-                                    agent_edits.lines_added, agent_edits.lines_removed
-                                );
+                            for spec in &specs {
+                                if spec.path == diff.path.to_string_lossy() {
+                                    debug!(
+                                        "  Found matching agentEdits: path={}, linesAdded={}, linesRemoved={}",
+                                        spec.path, spec.lines_added, spec.lines_removed
+                                    );
+
+                                    // Note: The scenario specifies the expected diff stats,
+                                    // but we're comparing them to the actual diff content.
+                                    // In a real implementation, we would calculate the actual
+                                    // lines added/removed by diffing old_text and new_text.
+                                    // For now, we just log the information.
+                                    debug!(
+                                        "  Scenario expects: +{} -{} lines",
+                                        spec.lines_added, spec.lines_removed
+                                    );
+                                }
                             }
                         }
                     }

@@ -533,7 +533,7 @@ pub enum TimelineEvent {
     },
     AgentEdits {
         #[serde(rename = "agentEdits")]
-        agent_edits: FileEditData,
+        agent_edits: AgentEditsData,
         #[serde(rename = "_meta")]
         meta: Option<serde_yaml::Value>,
     },
@@ -624,7 +624,7 @@ pub enum ResponseElement {
     #[serde(rename = "agentToolUse")]
     AgentToolUse { agent_tool_use: ToolUseData },
     #[serde(rename = "agentEdits")]
-    AgentEdits { agent_edits: FileEditData },
+    AgentEdits { agent_edits: AgentEditsData },
     #[serde(rename = "toolResult")]
     ToolResult { tool_result: ToolResultData },
     #[serde(rename = "error")]
@@ -777,13 +777,81 @@ pub struct ToolResultData {
     pub is_error: bool,
 }
 
+/// Agent file edit data - supports two formats:
+///
+/// 1. Simple format (single file, metadata only):
+///    ```yaml
+///    agentEdits:
+///      path: '.marker'
+///      linesAdded: 1
+///      linesRemoved: 0
+///    ```
+///
+/// 2. Extended format (multiple files with content):
+///    ```yaml
+///    agentEdits:
+///      files:
+///        - path: '.marker'
+///          content: 'marker content'
+///          mode: create
+///      progress:
+///        - [50, 'Creating file...']
+///      verifyWrite: true
+///    ```
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum AgentEditsData {
+    /// Extended format with files array and optional content
+    Extended(ExtendedAgentEditsData),
+    /// Simple format for backward compatibility
+    Simple(SimpleFileEditData),
+}
+
+/// Extended agent edits format with files array
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FileEditData {
+pub struct ExtendedAgentEditsData {
+    /// Files to edit
+    pub files: Vec<FileEditSpec>,
+    /// Progress updates: (percentage, message)
+    #[serde(default)]
+    pub progress: Vec<(u64, String)>,
+    /// If true, test harness should verify file was written
+    #[serde(default)]
+    pub verify_write: bool,
+}
+
+/// Individual file edit specification
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEditSpec {
+    /// File path (relative to workspace)
     pub path: String,
+    /// Optional content to write
+    pub content: Option<String>,
+    /// Edit mode: "create", "update", "delete"
+    pub mode: Option<String>,
+    /// Lines added (for metadata reporting)
+    #[serde(default)]
     pub lines_added: u32,
+    /// Lines removed (for metadata reporting)
+    #[serde(default)]
     pub lines_removed: u32,
 }
+
+/// Simple file edit format (backward compatible)
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimpleFileEditData {
+    pub path: String,
+    #[serde(default)]
+    pub lines_added: u32,
+    #[serde(default)]
+    pub lines_removed: u32,
+}
+
+/// Legacy alias for backward compatibility
+pub type FileEditData = SimpleFileEditData;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

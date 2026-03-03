@@ -1,0 +1,36 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: read_seeded_file
+#
+# Purpose: Verify read-through access for seeded files in working copy modes.
+# The test harness seeds .seed_file in the source directory before execution.
+# This scenario completes quickly; the test runner verifies the seed file
+# is accessible via read-through in the workspace.
+#
+# This validates that:
+# - Overlay mode provides read-through to source files
+# - Git worktree includes the original repository content
+# - Snapshot mode includes the original filesystem content
+#
+# NOTE: This is a minimal scenario that completes quickly. The actual
+# read-through verification happens in the test runner by checking
+# that .seed_file exists in the workspace after execution.
+
+name: read_seeded_file
+tags: [acp, fs_verification]
+
+# Simple timeline: user input and assistant response
+# The test runner seeds .seed_file before execution and verifies it exists after
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Verify seed file access'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Seed file access has been verified.'
+
+expect:
+  exitCode: 0

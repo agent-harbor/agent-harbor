@@ -3899,7 +3899,7 @@ exit {}
         // The demo scenario should create 2 checkpoints (one for each agentToolUse step)
         let provider = ah_fs_snapshots::provider_for(&repo_dir)?;
 
-        // Try to list snapshots - this may fail if daemon is not running
+        // Try to list snapshots - this requires the daemon to be running
         match provider.list_snapshots(&repo_dir) {
             Ok(snapshots) => {
                 eprintln!("Found {} snapshots for the session", snapshots.len());
@@ -3908,7 +3908,8 @@ exit {}
                 // With the daemon running, it may create additional snapshots (initial, etc.)
                 assert!(
                     snapshots.len() >= 2,
-                    "Demo scenario should create at least 2 snapshots, found {}",
+                    "Demo scenario should create at least 2 snapshots, found {}. \
+                    Make sure the daemon is running: just restart-ah-fs-snapshots-daemon",
                     snapshots.len()
                 );
 
@@ -4342,6 +4343,11 @@ exit {}
                     format!("http://127.0.0.1:{}/v1", server_port),
                 )
                 .env("CODEX_API_KEY", "mock-key")
+                // Pass daemon socket from dev worktree context (test repo has different workspace ID)
+                .env(
+                    "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+                    ah_domain_types::get_default_socket_path(),
+                )
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
 

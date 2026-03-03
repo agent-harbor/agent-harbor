@@ -82,7 +82,7 @@ pub mod colors; // Color manipulation utilities
 pub mod dashboard_view; // Dashboard rendering components
 pub mod dialogs;
 pub mod draft_card; // Draft card rendering components
-// NOTE: Filter bar rendering lives in dashboard_view.rs (render_filter_bar).
+pub mod filter_bar; // Filter bar rendering components
 pub mod header; // Header rendering components
 pub mod hit_test;
 pub mod launch_options_modal; // Launch options modal rendering components

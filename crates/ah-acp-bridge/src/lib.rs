@@ -77,6 +77,15 @@ pub fn session_event_to_notification(
                 stop_reason, evt.input_tokens, evt.output_tokens
             ))
         }
+        ApiSessionEvent::Workspace(evt) => {
+            let status = match evt.status {
+                ah_rest_api_contract::types::WorkspaceStatus::Provisioning => "provisioning",
+                ah_rest_api_contract::types::WorkspaceStatus::Ready => "ready",
+                ah_rest_api_contract::types::WorkspaceStatus::Error => "error",
+            };
+            let path = evt.mount_path.as_ref().map(|p| bytes_to_string(p)).unwrap_or_default();
+            agent_chunk(&format!("WORKSPACE: {} ({})", status, path))
+        }
     };
 
     SessionNotification {
@@ -841,6 +850,22 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "outputTokens": evt.output_tokens,
             "timestamp": evt.timestamp,
         }),
+        ApiSessionEvent::Workspace(evt) => {
+            let status = match evt.status {
+                ah_rest_api_contract::types::WorkspaceStatus::Provisioning => "provisioning",
+                ah_rest_api_contract::types::WorkspaceStatus::Ready => "ready",
+                ah_rest_api_contract::types::WorkspaceStatus::Error => "error",
+            };
+            json!({
+                "type": "workspace",
+                "status": status,
+                "mountPath": evt.mount_path.as_ref().map(|p| bytes_to_string(p)),
+                "workingCopyMode": evt.working_copy_mode.as_ref().map(|m| bytes_to_string(m)),
+                "provider": evt.provider.as_ref().map(|p| bytes_to_string(p)),
+                "error": evt.error.as_ref().map(|e| bytes_to_string(e)),
+                "timestamp": evt.timestamp,
+            })
+        }
     }
 }
 
@@ -995,5 +1020,68 @@ mod tests {
     fn default_uds_path_uses_expected_filename() {
         let path = default_uds_path();
         assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("acp.sock"));
+    }
+
+    /// Verifies that ToolCallUpdate JSON can be parsed and translated to ToolResult.
+    /// This tests the full parsing flow from JSON → AcpMessage → SessionEvent.
+    #[test]
+    fn tool_call_update_json_parses_to_tool_result() {
+        // This is the JSON format that mock-agent sends for ToolCallUpdate notifications
+        let json_str = r#"{
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "test-session-123",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tool-exec-456",
+                    "status": "completed",
+                    "rawOutput": "Network check completed"
+                }
+            }
+        }"#;
+
+        let val: serde_json::Value = serde_json::from_str(json_str).expect("valid JSON");
+        let acp_msg = parsing::parse_acp_message(&val).expect("should parse successfully");
+
+        // Verify it's a SessionUpdate
+        match &acp_msg {
+            parsing::AcpMessage::SessionUpdate(notif) => {
+                assert_eq!(notif.session_id.0.as_ref(), "test-session-123");
+                // Verify the update is ToolCallUpdate
+                match &notif.update {
+                    SessionUpdate::ToolCallUpdate(update) => {
+                        assert_eq!(update.id.0.as_ref(), "tool-exec-456");
+                        assert_eq!(update.fields.status, Some(ToolCallStatus::Completed));
+                        assert!(update.fields.raw_output.is_some());
+                    }
+                    other => panic!("Expected ToolCallUpdate, got {:?}", other),
+                }
+            }
+            other => panic!("Expected SessionUpdate, got {:?}", other),
+        }
+
+        // Verify translation to SessionEvent
+        let events = acp_message_to_session_events(&acp_msg);
+        assert_eq!(events.len(), 1, "Expected exactly one event");
+        match &events[0] {
+            CoreSessionEvent::ToolResult {
+                tool_name,
+                tool_output,
+                tool_execution_id,
+                status,
+                ..
+            } => {
+                // tool_name comes from title field (which is None) so defaults to "unknown"
+                assert_eq!(tool_name, "unknown");
+                assert!(tool_output.contains("Network check completed"));
+                assert_eq!(tool_execution_id, "tool-exec-456");
+                assert_eq!(
+                    *status,
+                    crate::translation::map_tool_status(&ToolCallStatus::Completed)
+                );
+            }
+            other => panic!("Expected ToolResult, got {:?}", other),
+        }
     }
 }

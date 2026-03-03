@@ -87,6 +87,7 @@ CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
 CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
+CARGO_BUILD_AH_CLI := "-p ah-cli"
 CARGO_BUILD_FS_SNAPSHOTS_HARNESS := "-p fs-snapshots-test-harness"
 CARGO_BUILD_AGENTFS_FUSE_HOST := "--package agentfs-fuse-host --features fuse"
 CARGO_RELEASE_BUILD_AGENTFS_FUSE_STRESS := "--package agentfs-fuse-stress --release"
@@ -113,6 +114,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_FLEETCTL + " " + \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
   CARGO_BUILD_AH_ACCESS_POINTD + " " + \
+  CARGO_BUILD_AH_CLI + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_MOCK_TUI_DASHBOARD
@@ -489,6 +491,37 @@ report-skipped-tests-text:
 # Collect skipped tests report for GitHub Actions (writes to GITHUB_OUTPUT)
 report-skipped-tests-github:
     @"{{root-dir}}/scripts/collect-skipped-tests.sh" --github-output
+
+# ---------------------------------------------------------------------------
+# JUnit XML test-result inspection
+# ---------------------------------------------------------------------------
+# These targets wrap scripts/parse-test-results.py which reads the JUnit XML
+# that cargo-nextest emits (configured in .config/nextest.toml).
+# Run any test target first to generate the XML, then inspect results here.
+
+# Show test-result summary (pass/fail/skip/error counts)
+test-results *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} summary
+
+# List failed and errored tests
+test-results-failed *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} failed
+
+# List passed tests with execution time
+test-results-passed *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} passed
+
+# List skipped tests
+test-results-skipped *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} skipped
+
+# Print captured output for all failed tests
+test-results-failures *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} failure-output
+
+# Print captured output for a specific test (substring match)
+test-results-output name *args:
+    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} test-output "{{name}}"
 
 # Run Rust tests
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
@@ -876,6 +909,12 @@ sync-spell-dicts:
 # Test that spell checking tools (cspell and vale) work correctly
 test-spell-checking:
     ./scripts/test_spell_checking.py
+
+# Check that the test environment is properly configured
+# This consolidates all prerequisite checks for running the test suite
+# Use --ci flag in CI pipelines to fail on critical errors
+check-test-environment *args:
+    scripts/check-test-environment.sh {{args}}
 
 # Create reusable file-backed filesystems for testing ZFS and Btrfs providers
 # This sets up persistent test environments in ~/.cache/agent-harbor
@@ -1439,27 +1478,24 @@ test-cgroups:
 # Usage:
 #   just generate-install-script                    # Use default output dir
 #   just generate-install-script ./output           # Custom output dir
+#
+# Note: CI uses nix-pkg-build.sh metadata to get store paths from build artifacts.
+# This recipe is for local development, evaluating paths directly from the flake.
 generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
     #!/usr/bin/env bash
     set -euo pipefail
     echo "Generating bundled install script with embedded store paths..."
     mkdir -p "{{OUTPUT_DIR}}"
 
-    # Evaluate store paths for each platform from the Nix flake
-    PLATFORMS=("x86_64-linux" "aarch64-darwin")
+    # Evaluate store paths using nix-pkg-build.sh eval (outputs STORE_PATH_* format)
+    echo "Evaluating ah CLI store paths..."
+    eval "$("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env '.#packages.{system}.ah')"
 
-    for platform in "${PLATFORMS[@]}"; do
-        echo "Evaluating store path for $platform..."
-        STORE_PATH=$(nix eval --raw ".#packages.${platform}.ah.outPath" 2>/dev/null || echo "")
-        if [[ -n "$STORE_PATH" ]]; then
-            echo "  $platform: $STORE_PATH"
-            # Convert platform to env var name (e.g., x86_64-linux -> STORE_PATH_x86_64_linux)
-            VAR_NAME="STORE_PATH_${platform//-/_}"
-            export "$VAR_NAME=$STORE_PATH"
-        else
-            echo "  Warning: Could not get store path for $platform"
-        fi
-    done
+    echo "Evaluating ah-agents store paths..."
+    # Rename STORE_PATH_* to STORE_PATH_AGENTS_* for agents bundle
+    while IFS='=' read -r key val; do
+        export "STORE_PATH_AGENTS_${key#STORE_PATH_}=$val"
+    done < <("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env '.#packages.{system}.ah-agents')
 
     # Bundle the install script with store paths injected
     "{{root-dir}}/scripts/bundle-install-script.sh" "{{OUTPUT_DIR}}"

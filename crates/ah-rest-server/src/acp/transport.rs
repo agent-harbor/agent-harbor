@@ -2196,7 +2196,7 @@ async fn handle_session_resume_stdio(
 
 async fn subscribe_session(ctx: &mut AcpSessionContext, app_state: &AppState, session_id: &str) {
     if !ctx.receivers.contains_key(session_id) {
-        if let Some(receiver) = app_state.session_store.subscribe_session_events(session_id) {
+        if let Some(receiver) = app_state.session_store.subscribe_session_events(session_id).await {
             ctx.receivers.insert(session_id.to_string(), receiver);
         }
     }
@@ -2219,7 +2219,7 @@ async fn subscribe_session_stdio(
     session_id: &str,
 ) {
     if !ctx.receivers.contains_key(session_id) {
-        if let Some(receiver) = app_state.session_store.subscribe_session_events(session_id) {
+        if let Some(receiver) = app_state.session_store.subscribe_session_events(session_id).await {
             ctx.receivers.insert(session_id.to_string(), receiver);
         }
     }
@@ -2822,7 +2822,10 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         workspace: None,
         workspace_path: None,
         working_copy_mode: None,
+        sandbox: None,
         agents: vec![agent],
+        llm_provider: None,
+        statistics: None,
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)

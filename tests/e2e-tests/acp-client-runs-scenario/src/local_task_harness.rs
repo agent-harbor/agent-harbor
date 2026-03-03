@@ -566,7 +566,22 @@ impl LocalTaskHarness {
             SessionEvent::SandboxCommandStarted { .. } => None,
             SessionEvent::SandboxCommandCompleted { .. } => None,
             SessionEvent::RawAcpMessage { .. } => None,
-            SessionEvent::WorkspacePrepared { .. } => None,
+
+            // Workspace lifecycle events - convert to TestEvent::Workspace
+            // The core SessionEvent has WorkspacePrepared which represents a "ready" state
+            SessionEvent::WorkspacePrepared {
+                working_dir,
+                working_copy,
+                provider,
+                ts,
+            } => Some(TestEvent::Workspace {
+                status: "ready".to_string(),
+                mount_path: Some(working_dir.to_string_lossy().to_string()),
+                working_copy_mode: Some(working_copy),
+                provider: Some(provider),
+                error: None,
+                ts,
+            }),
             // Fine-grained command trace events
             SessionEvent::CommandStart { .. } => None,
             SessionEvent::CommandChunk { .. } => None,
@@ -629,20 +644,6 @@ impl TestHarness for LocalTaskHarness {
         }
 
         Ok(events)
-    }
-
-    async fn inject_tool_result(&mut self, tool_id: &str, result: &str) -> Result<()> {
-        info!(
-            "LocalTaskHarness: inject_tool_result({}, {})",
-            tool_id, result
-        );
-
-        // TODO: Implement tool result injection through task manager
-        // This would use the task_manager's input injection mechanism
-
-        warn!("LocalTaskHarness: tool result injection not yet implemented");
-
-        Ok(())
     }
 
     fn last_stop_reason(&self) -> Option<StopReason> {

@@ -1,0 +1,39 @@
+---
+source: crates/ah-tui/tests/dashboard_view_render.rs
+assertion_line: 732
+expression: snapshot
+---
+╔════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗
+║  ╭──────────╮                                                                                                          ║
+║╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────────────────────────────╮║
+║│ ╰───────╭┤ Advanced Launch Options ├───────────────────────────────────────────────────────────────────────╮         │║
+║│  Describ│                                                                                                  │         │║
+║│         │ Sandbox & Environment                                    │ Keyboard Shortcuts                    │         │║
+║│         │                                                          │                                       │         │║
+║│         │   Sandbox Profile           : disabled                   │ t Launch in new tab                   │         │║
+║│         │   Working Copy Mode         : in-place                   │ s Launch in split view                │         │║
+║│ ╭───────│   FS Snapshots              : disable                    │ h Launch in horizontal split          │ ──────╮ │║
+║╰─┤ ⚔ AREN│   Devcontainer Path/Tag     :                            │ v Launch in vertical split            │ TIONS ├─╯║
+║  ╰───────│   Allow Egress              : no                         │ ─ Focus variants                      │ ──────╯  ║
+║──────────│   Allow Containers          : no                         │ T Launch in new tab and focus         │ ator: all║
+║          │   Allow VMs                 : no                         │ S Launch in split view and focus      │          ║
+║          │   Allow Web Search          : no                         │ H Launch in horizontal split and focu │          ║
+║          │                                                          │ V Launch in vertical split and focus  │          ║
+║          │ Agent Configuration                                      │                                       │          ║
+║          │                                                          │                                       │          ║
+║          │   Interactive Mode          : yes                        │                                       │          ║
+║          │   Output Format             : text                       │                                       │          ║
+║          │   Agent UI Style            : Native                     │                                       │          ║
+║          │   Task Executor             : Native                     │                                       │          ║
+║          │   Node.js Interpreter       : Auto                       │                                       │          ║
+║          │   Record Session            : no                         │                                       │          ║
+║          │   Arena Mode                : Interactive                │                                       │          ║
+║          │   Timeout                   :                            │                                       │          ║
+║          │   LLM Provider              : None                       │                                       │          ║
+║          │                                                                                                  │          ║
+║          │ ENTER Apply • Esc Cancel • SPACE Edit Value                                  ⚙ Advanced Settings │          ║
+║          │                                                                                                  │          ║
+║          ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯          ║
+║                                                                                                                        ║
+║                                                                                                                        ║
+╚════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╝

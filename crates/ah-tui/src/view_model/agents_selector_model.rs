@@ -4188,7 +4188,14 @@ pub struct AdvancedLaunchOptions {
     /// picking a winner does not kill the loser or collapse the arena.
     pub arena_non_interactive: bool,
     pub timeout: String,
+    /// Selected LLM provider preset name (empty = none, "new" = custom entry)
     pub llm_provider: String,
+    /// For "New" preset: custom URL
+    pub llm_provider_custom_url: String,
+    /// For "New" preset: path to API key file (e.g., ~/.config/agent-harbor/keys/my.key)
+    pub llm_provider_custom_api_key_file: String,
+    /// For "New" preset: name to save (empty = don't save)
+    pub llm_provider_save_as: String,
     pub environment_variables: Vec<(String, String)>,
 
     // Task Management
@@ -4227,6 +4234,9 @@ impl Default for AdvancedLaunchOptions {
             arena_non_interactive: false,
             timeout: "".to_string(),
             llm_provider: "".to_string(),
+            llm_provider_custom_url: "".to_string(),
+            llm_provider_custom_api_key_file: "".to_string(),
+            llm_provider_save_as: "".to_string(),
             environment_variables: vec![],
             delivery_method: "pr".to_string(),
             target_branch: "".to_string(),

@@ -5584,6 +5584,7 @@ fi
         );
 
         // Verify the count was incremented
+        // Note: "Amp Code" is the first option alphabetically after grouping
         if let Some(modal) = &vm.active_modal {
             match &modal.modal_type {
                 ModalType::AgentSelection { options, .. } => {

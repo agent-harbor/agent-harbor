@@ -10,11 +10,17 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+utoipa = ["dep:utoipa"]
+
 [dependencies]
 ah-domain-types = { workspace = true }
 ah-mux-core = { workspace = true }
 schemars = { version = "0.8", features = ["preserve_order"] }
 serde = { workspace = true }
+shellexpand = "3"
+utoipa = { version = "4.0", optional = true }
 
 [dev-dependencies]
 config-core = { path = "../config-core" }

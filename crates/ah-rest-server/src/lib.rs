@@ -35,4 +35,4 @@ pub use config::{DeploymentMode, ServerConfig};
 pub use error::{ServerError, ServerResult};
 pub use middleware::TenantMiddlewareConfig;
 pub use security_audit::SecurityAuditLogger;
-pub use server::Server;
+pub use server::{BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};

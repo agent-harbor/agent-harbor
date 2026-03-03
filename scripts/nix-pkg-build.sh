@@ -792,7 +792,7 @@ generate_pr_comment() {
   if [[ -n "$deployment_url" ]]; then
     comment+="Test this PR by running:\n"
     comment+="\`\`\`bash\n"
-    comment+="curl -fsSL ${deployment_url}/install.sh | bash\n"
+    comment+="curl -fsSL ${deployment_url} | bash\n"
     comment+="\`\`\`\n\n"
   fi
 

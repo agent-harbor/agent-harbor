@@ -28,7 +28,7 @@ use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig, PaneRole};
 use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex as TokioMutex, broadcast, mpsc};
@@ -2000,6 +2000,9 @@ where
                         ah_rest_api_contract::types::SessionEvent::TurnComplete(_) => {
                             "TurnComplete".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::Workspace(w) => {
+                            format!("Workspace({:?})", w.status)
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3952,6 +3955,42 @@ fn convert_api_session_event(
             output_tokens: event.output_tokens,
             ts: datetime_ts,
         }),
+        ApiSessionEvent::Workspace(event) => {
+            // Only convert Ready status to internal WorkspacePrepared event.
+            // Provisioning and Error statuses are SSE-only events for client coordination
+            // and don't need internal representation.
+            match event.status {
+                ah_rest_api_contract::types::WorkspaceStatus::Ready => {
+                    let working_dir = event
+                        .mount_path
+                        .as_ref()
+                        .map(|b| PathBuf::from(String::from_utf8_lossy(b).to_string()))
+                        .unwrap_or_default();
+                    let working_copy = event
+                        .working_copy_mode
+                        .as_ref()
+                        .map(|b| String::from_utf8_lossy(b).to_string())
+                        .unwrap_or_default();
+                    let provider = event
+                        .provider
+                        .as_ref()
+                        .map(|b| String::from_utf8_lossy(b).to_string())
+                        .unwrap_or_default();
+                    Some(SessionEvent::WorkspacePrepared {
+                        working_dir,
+                        working_copy,
+                        provider,
+                        ts: datetime_ts,
+                    })
+                }
+                ah_rest_api_contract::types::WorkspaceStatus::Provisioning
+                | ah_rest_api_contract::types::WorkspaceStatus::Error => {
+                    // These events are primarily for SSE client coordination and
+                    // don't need conversion to internal events
+                    None
+                }
+            }
+        }
     }
 }
 

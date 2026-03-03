@@ -16,7 +16,7 @@ use crate::error::ServerError;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
-use ah_local_db::TenantContext;
+use ah_local_db::{TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext};
 use ah_rest_api_contract::*;
 use axum::{
     Extension, Json,
@@ -100,9 +100,23 @@ pub async fn create_session(
     // Create the session record using the tenant context from the request
     let session_store = DbSessionStore::new(state.db.pool(), &tenant_ctx);
 
+    // Serialize sandbox config alongside runtime config for later retrieval.
+    // We use a wrapper structure that includes both runtime and sandbox configs.
+    let runtime_config_json = {
+        #[derive(serde::Serialize)]
+        struct ExtendedRuntimeConfig {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sandbox: Option<SandboxConfig>,
+        }
+        let extended = ExtendedRuntimeConfig {
+            sandbox: request.sandbox.clone(),
+        };
+        serde_json::to_string(&extended).ok()
+    };
+
     let session_record = SessionRecord {
         id: session_id.clone(),
-        task_id: None,
+        task_id: request.task_id.clone(),
         repo_id: None,
         workspace_id: None,
         agent_id: None,
@@ -119,7 +133,7 @@ pub async fn create_session(
         started_at: chrono::Utc::now().to_rfc3339(),
         ended_at: None,
         agent_config: request.agent.as_ref().map(|a| serde_json::to_string(a).unwrap_or_default()),
-        runtime_config: None,
+        runtime_config: runtime_config_json,
     };
 
     session_store.insert(&session_record).await.map_err(|e| {
@@ -127,9 +141,39 @@ pub async fn create_session(
         ServerError::Internal(format!("Failed to create session: {}", e))
     })?;
 
+    // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
+    // This record is required by the TaskExecutor to get the prompt and other launch params.
+    let task_store = TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
+    let task_launch_params = TaskLaunchParamsRecord {
+        id: 0, // Will be set by database
+        session_id: session_id.clone(),
+        prompt: request.prompt.clone(),
+        repo_url: None,
+        branch: None,
+        commit: None,
+        delivery: None,
+        instances: None,
+        labels: if request.labels.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&request.labels).unwrap_or_default())
+        },
+        browser_automation: 1, // Default enabled
+        browser_profile: None,
+        chatgpt_username: None,
+        codex_workspace: None,
+    };
+
+    task_store.insert(&task_launch_params).await.map_err(|e| {
+        tracing::error!(error = %e, session_id = %session_id, "Failed to create task launch params");
+        ServerError::Internal(format!("Failed to create task launch params: {}", e))
+    })?;
+
     tracing::info!(
         session_id = %session_id,
-        "Created session"
+        prompt_len = request.prompt.len(),
+        has_sandbox = request.sandbox.is_some(),
+        "Created session with task launch params"
     );
 
     Ok(Json(CreateSessionResponse {
@@ -367,27 +411,38 @@ pub async fn stream_session_events(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    let stream: SessionSseStream =
-        if let Some(receiver) = state.session_store.subscribe_session_events(&session_id) {
-            let history = state.session_store.get_session_events(&session_id).await?;
-            let history_stream = stream::iter(history.into_iter().map(session_event_to_sse));
-            let live_stream = BroadcastStream::new(receiver).filter_map(|result| async move {
-                match result {
-                    Ok(event) => Some(session_event_to_sse(event)),
-                    Err(_) => None,
+    tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
+    let stream: SessionSseStream = if let Some(receiver) =
+        state.session_store.subscribe_session_events(&session_id).await
+    {
+        let history = state.session_store.get_session_events(&session_id).await?;
+        tracing::info!(
+            session_id = %session_id,
+            history_count = history.len(),
+            "SSE: subscribed successfully, sending historical events"
+        );
+        let history_stream = stream::iter(history.into_iter().map(session_event_to_sse));
+        let live_stream = BroadcastStream::new(receiver).filter_map(|result| async move {
+            match result {
+                Ok(event) => {
+                    tracing::debug!("SSE: broadcasting live event: {:?}", event);
+                    Some(session_event_to_sse(event))
                 }
-            });
-            Box::pin(history_stream.chain(live_stream))
-        } else {
-            let heartbeat = stream::unfold(0, |count| async move {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                Some((
-                    Ok(Event::default().event("heartbeat").data(format!("heartbeat-{}", count))),
-                    count + 1,
-                ))
-            });
-            Box::pin(heartbeat)
-        };
+                Err(_) => None,
+            }
+        });
+        Box::pin(history_stream.chain(live_stream))
+    } else {
+        tracing::warn!(session_id = %session_id, "SSE: subscription failed, falling back to heartbeat");
+        let heartbeat = stream::unfold(0, |count| async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Some((
+                Ok(Event::default().event("heartbeat").data(format!("heartbeat-{}", count))),
+                count + 1,
+            ))
+        });
+        Box::pin(heartbeat)
+    };
 
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
