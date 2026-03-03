@@ -1063,8 +1063,12 @@ mod tests {
 
         // Verify translation to SessionEvent
         let events = acp_message_to_session_events(&acp_msg);
-        assert_eq!(events.len(), 1, "Expected exactly one event");
-        match &events[0] {
+        assert_eq!(
+            events.len(),
+            2,
+            "Expected Status event and ToolResult event"
+        );
+        match &events[1] {
             CoreSessionEvent::ToolResult {
                 tool_name,
                 tool_output,

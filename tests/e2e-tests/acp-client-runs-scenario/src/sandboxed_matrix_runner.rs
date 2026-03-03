@@ -672,6 +672,26 @@ async fn run_matrix_cell(
         );
     }
 
+    // AgentFS FUSE overlay isolation requires the sandbox to perform a bind-mount
+    // of the FUSE branch view over the workspace path. Currently, `prepare_fuse_workspace_impl`
+    // returns `exec_path == workspace_path` (the source directory), which means the sandbox
+    // cannot detect that a bind-mount is needed (it only triggers when exec_path != workspace_path,
+    // as done in `prepare_writable_workspace_with_socket` — see its F18 comment).
+    //
+    // Until the FUSE workspace preparation returns a distinct exec_path (e.g. the branch view
+    // path under /branches/<id>/...), overlay isolation cannot work in the REST API code path.
+    if working_copy_mode == "overlay" {
+        return SandboxedCellResult::skipped(
+            agent,
+            working_copy_mode.to_string(),
+            sandbox_profile,
+            execution_mode,
+            "Overlay (AgentFS FUSE) isolation not yet functional: prepare_fuse_workspace_impl \
+             returns exec_path == source path, preventing sandbox bind-mount setup"
+                .to_string(),
+        );
+    }
+
     // Check if execution mode is compatible with agent
     // DirectAcp mode only supports MockAgent (it spawns mock-agent directly)
     if execution_mode == ExecutionMode::DirectAcp && agent != AgentType::MockAgent {

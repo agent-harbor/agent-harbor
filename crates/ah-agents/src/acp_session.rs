@@ -1054,7 +1054,22 @@ impl AcpAgentSession {
             // Emit a terminal Status event so the TUI transitions the card.
             // This is a safety net for agents that don't send an explicit
             // completion signal (PromptResponse / stopReason) before exiting.
-            let final_task_state = if exit_code == Some(0) {
+            //
+            // If the session is already in WaitingForInput state, a PromptResponse
+            // was already processed (which emitted Paused/Completed). In that case,
+            // the exit code is irrelevant — the agent was intentionally killed after
+            // completing its turn (see the end_turn handler in process_agent_line_static).
+            // Always emit Completed to avoid overriding the authoritative PromptResponse
+            // signal with a spurious Failed from a signal-killed process.
+            let current_state = *state.lock().await;
+            let final_task_state = if current_state == SessionState::WaitingForInput {
+                debug!(
+                    session_id = %session_id,
+                    exit_code = ?exit_code,
+                    "Agent exited after PromptResponse (WaitingForInput), emitting Completed"
+                );
+                ah_domain_types::TaskState::Completed
+            } else if exit_code == Some(0) {
                 ah_domain_types::TaskState::Completed
             } else {
                 ah_domain_types::TaskState::Failed
@@ -1072,11 +1087,12 @@ impl AcpAgentSession {
             .await;
 
             // Update state and notify
-            let final_state = if exit_code == Some(0) {
-                SessionState::Completed
-            } else {
-                SessionState::Failed
-            };
+            let final_state =
+                if current_state == SessionState::WaitingForInput || exit_code == Some(0) {
+                    SessionState::Completed
+                } else {
+                    SessionState::Failed
+                };
             *state.lock().await = final_state;
             *ended.lock().await = true;
 

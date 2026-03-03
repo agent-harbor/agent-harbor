@@ -149,6 +149,13 @@ echo "Stop it with: just stop-ah-fs-snapshots-daemon"
 # daemon drops privileges and spawns agentfs-fuse-host as a non-root user.
 DAEMON_PATH="/run/wrappers/bin:$PATH"
 
+# On NixOS, the fusermount3 binary in /nix/store lacks the suid bit required for
+# non-root users to mount FUSE filesystems. The suid wrapper lives at
+# /run/wrappers/bin/fusermount3. Prepend it to PATH so that the fuser crate's
+# detect_fusermount_bin() finds the suid wrapper first — this is critical when the
+# daemon drops privileges and spawns agentfs-fuse-host as a non-root user.
+DAEMON_PATH="/run/wrappers/bin:$PATH"
+
 sudo -b \
   PATH="$DAEMON_PATH" \
   AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \

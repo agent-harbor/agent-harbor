@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/dashboard_view_render.rs
+assertion_line: 732
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╗
@@ -28,7 +29,7 @@ expression: snapshot
 ║          │   Record Session            : no                         │                                       │          ║
 ║          │   Arena Mode                : Interactive                │                                       │          ║
 ║          │   Timeout                   :                            │                                       │          ║
-║          │   LLM Provider              :                            │                                       │          ║
+║          │   LLM Provider              : None                       │                                       │          ║
 ║          │                                                                                                  │          ║
 ║          │ ENTER Apply • Esc Cancel • SPACE Edit Value                                  ⚙ Advanced Settings │          ║
 ║          │                                                                                                  │          ║
