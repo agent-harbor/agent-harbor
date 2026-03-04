@@ -2135,14 +2135,25 @@ controlling TTY is available for tmux.",
         //
         // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
 
-        // Enable tmux mouse mode so wheel/drag events reach tmux even when agent panes
-        // have mouse tracking disabled (our keyboard-first mode). This lets tmux handle
-        // scrollback and selection via copy-mode while the application keeps mouse
-        // capture off to preserve native scrollback/history.
+        // Disable tmux mouse mode to allow terminal-level text selection with auto-scroll.
+        //
+        // With mouse mode OFF:
+        //   - Ghostty (or other terminal emulators) handles text selection natively
+        //   - Auto-scroll during drag works (terminal feature)
+        //   - No tmux copy-mode position indicator
+        //   - Pane selection requires keyboard (Ctrl+b arrow keys, F1/F2)
+        //
+        // With mouse mode ON:
+        //   - tmux intercepts mouse events
+        //   - tmux copy-mode handles selection (no auto-scroll)
+        //   - Can click to select panes
+        //
+        // Trade-off: We prioritize auto-scroll selection over click-to-select-pane.
+        // Users can navigate with F1 (dashboard), F2 (agent), Ctrl+b arrow keys.
         let status = ah_mux::tmux::tmux_command()
-            .args(["set-option", "-g", "mouse", "on"])
+            .args(["set-option", "-g", "mouse", "off"])
             .status()
-            .context("Failed to enable tmux mouse mode")?;
+            .context("Failed to disable tmux mouse mode")?;
         if !status.success() {
             anyhow::bail!("tmux set-option failed for mouse mode");
         }
