@@ -347,30 +347,20 @@ impl AgentExecutor {
                 cmd_parts.push(session_sock.to_string_lossy().to_string());
             }
 
-            // Pass task manager socket to the record command so it can forward status events.
-            // This is critical for REST API integration where the recorder needs to signal
-            // task completion back to the REST server via the task manager socket.
-            if let Some(socket_path) = task_manager_socket_path {
-                cmd_parts.push("--task-manager-socket".to_string());
-                cmd_parts.push(socket_path.to_string());
-            }
-
             // Add headless flag for test environments without TTY
             if headless {
                 cmd_parts.push("--headless".to_string());
             }
 
-            // Pass task-manager-socket and session-socket to record.rs for native
-            // agents so it can forward PtyData/PtyExit events to the dashboard.
-            // ACP agents handle socket forwarding from within ah-agent-start
-            // (run_acp_with_socket_forwarding), so skip to avoid dual-connection
-            // conflicts (recorder_sender replacement, duplicate events).
+            // Pass sockets exactly once to avoid duplicate CLI args.
+            // ACP agents forward sockets internally; recorder only needs the task-manager socket.
+            // Native agents rely on recorder forwarding, so include both sockets.
             let is_acp = agent_type == "acp";
+            if let Some(socket_name) = task_manager_socket_path {
+                cmd_parts.push("--task-manager-socket".to_string());
+                cmd_parts.push(socket_name.to_string());
+            }
             if !is_acp {
-                if let Some(socket_name) = task_manager_socket_path {
-                    cmd_parts.push("--task-manager-socket".to_string());
-                    cmd_parts.push(socket_name.to_string());
-                }
                 if let Some(session_sock) = session_socket_path {
                     cmd_parts.push("--session-socket".to_string());
                     cmd_parts.push(session_sock.to_string_lossy().to_string());

@@ -33,7 +33,6 @@ use ah_tui::view_model::task_execution::{
     TaskCardType, TaskExecutionInfoViewModel, TaskExecutionViewModel, TaskMetadataViewModel,
 };
 use ah_tui::view_model::{DeliveryIndicator, TokenUsageVM};
-use chrono;
 use std::io::Write;
 
 /// Helper to create a test completed task card with specified delivery indicators.
