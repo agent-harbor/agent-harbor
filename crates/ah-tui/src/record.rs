@@ -35,7 +35,7 @@ use ratatui;
 use std::collections::VecDeque;
 use std::env;
 use std::future;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 // no std::os::fd items needed currently
@@ -941,8 +941,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     }
 
     // Detect tmux environment early for terminal configuration decisions
-    let in_tmux = std::env::var_os("TMUX").is_some();
-    debug!(in_tmux, "Environment detection");
+    let in_multiplexer = ah_mux::detection::is_in_multiplexer();
+    debug!(in_multiplexer, "Environment detection");
 
     if args.passthrough && args.session_socket.is_none() {
         anyhow::bail!("--passthrough requires --session-socket");
@@ -1347,7 +1347,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // owns selection and scrollback. We also stay on the primary screen to
         // preserve native scrollback.
         let mut config = TerminalConfig::minimal();
-        debug!(in_tmux, "Setting up terminal");
+        debug!(in_multiplexer, "Setting up terminal");
         config.install_signal_handlers = false; // We already set up signal handlers above
         config.mouse_capture = false;
         config.alternate_screen = false;
@@ -1377,29 +1377,36 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Set up input event handling.
     //
-    // In headless mode with overlay support, we still need the crossterm event reader
-    // thread to detect the overlay toggle key (F2). Raw mode is required for crossterm
-    // to receive key events. We enable it here and disable it when the recorder exits.
+    // In headless mode with overlay support, we need the crossterm event reader thread
+    // to detect the overlay toggle key (F2). Raw mode is required for crossterm to
+    // receive key events. We only enable this path when stdin is a real terminal.
     //
     // When overlay is not active, all non-overlay-toggle keys are forwarded to the
     // agent's PTY as raw bytes, preserving the native terminal experience.
-    let headless_with_overlay = args.headless;
+    let mut headless_with_overlay = args.headless;
     let overlay_key_num = args.overlay_key;
 
     // In headless+overlay mode, enable raw mode so crossterm can intercept F2.
     // The terminal is NOT in alternate screen — the agent renders natively.
     if headless_with_overlay {
-        // Enable raw mode for key interception. We do NOT enter alternate screen
-        // because the agent's TUI should render directly.
-        crossterm::terminal::enable_raw_mode().map_err(|e| {
-            anyhow::anyhow!("Failed to enable raw mode for headless overlay: {}", e)
-        })?;
+        // CI/local harnesses can run headless without a controlling TTY.
+        // In that case overlay key interception is unavailable, so keep pure
+        // passthrough mode and avoid failing the recorder.
+        if !std::io::stdin().is_terminal() {
+            info!("Headless overlay disabled: stdin is not a terminal");
+            headless_with_overlay = false;
+        } else if let Err(err) = crossterm::terminal::enable_raw_mode() {
+            warn!(
+                error = %err,
+                "Failed to enable raw mode for headless overlay; disabling overlay support"
+            );
+            headless_with_overlay = false;
+        }
     }
 
-    let mut input_rx = {
+    let enable_input_reader = viewer_setup.is_some() || headless_with_overlay;
+    let mut input_rx = if enable_input_reader {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
-        // Event reader thread — always started (non-headless needs it for the viewer,
-        // headless needs it for overlay toggle detection).
         debug!("Setting up input event handling");
         thread::spawn(move || {
             loop {
@@ -1412,13 +1419,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                     Err(err) => {
                         // Log the error so silent reader-thread deaths are visible in
-                        // structured logs and post-mortem analysis. On macOS CI (no TTY)
-                        // this fires once at startup; in production it indicates a real
-                        // problem (fd closed, EINTR not retried by crossterm, etc.).
-                        //
-                        // Uses tracing (not eprintln) per project logging guidelines.
-                        // The tracing subscriber is already initialized by the time the
-                        // event reader thread starts.
+                        // structured logs and post-mortem analysis.
                         error!(
                             error = %err,
                             "crossterm event reader error — input thread exiting"
@@ -1429,6 +1430,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             }
         });
         Some(rx)
+    } else {
+        None
     };
 
     debug!("Input event handling configured");
@@ -1516,7 +1519,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
         // Handle all events in unified tokio select (truly event-driven)
         tokio::select! {
-            // Handle user input events (disabled when headless to avoid TTY errors)
+            // Handle user input events when input reading is enabled.
             input_event = async {
                 if let Some(rx) = &mut input_rx {
                     rx.recv().await

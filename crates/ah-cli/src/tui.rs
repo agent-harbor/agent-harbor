@@ -2131,7 +2131,7 @@ controlling TTY is available for tmux.",
         // agent-harbor uses multiple tmux sessions on the same server: the dashboard
         // session (`agent-harbor-<name>`) and the agent window session (`ah`).
         // Per-session `-t <session>` would only cover the dashboard session, leaving
-        // mouse off for the agent windows where the user is actually attached.
+        // agent windows without the mouse bindings they rely on.
         //
         // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
 
@@ -2994,12 +2994,11 @@ exit 0
         let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
         let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
 
-        // Mouse mode must be disabled globally to allow terminal-level selection with auto-scroll.
-        // With mouse off, Ghostty (or other terminal emulators) handle text selection natively,
-        // providing auto-scroll during drag. Users navigate panes with F1/F2 and Ctrl+b keys.
+        // Mouse mode must be enabled globally so tmux receives wheel/drag events in
+        // agent panes and can apply the root/copy-mode bindings installed above.
         assert!(
-            tmux_log.contains("set-option -g mouse off"),
-            "expected mouse mode disabled globally for terminal auto-scroll (log: {log_hint})"
+            tmux_log.contains("set-option -g mouse on"),
+            "expected mouse mode enabled globally for tmux mouse bindings (log: {log_hint})"
         );
 
         // MouseDown1Pane, DoubleClick1Pane, TripleClick1Pane must be UNBOUND so

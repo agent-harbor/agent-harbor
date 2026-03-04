@@ -107,6 +107,19 @@ pub fn ah_full_path() -> Result<String, String> {
     let raw_exe = std::env::current_exe()
         .map_err(|e| format!("Failed to get current executable path: {}", e))?;
 
+    if let Some(ah_bin) = std::env::var_os("AH_BIN") {
+        let configured = PathBuf::from(ah_bin);
+        let canonical = configured.canonicalize().map_err(|e| {
+            format!(
+                "Failed to canonicalize AH_BIN '{}': {}",
+                configured.display(),
+                e
+            )
+        })?;
+        tracing::debug!("Using AH_BIN override: {}", canonical.display());
+        return Ok(canonical.to_string_lossy().to_string());
+    }
+
     let current_exe = resolve_exe_path(raw_exe)?;
 
     // Check if the current executable is named 'ah'
@@ -115,6 +128,18 @@ pub fn ah_full_path() -> Result<String, String> {
     if exe_name == "ah" {
         // Current exe is the ah binary, use it directly
         return Ok(current_exe.to_string_lossy().to_string());
+    }
+
+    if let Some(candidate) = workspace_ah_from_current_exe(&current_exe) {
+        let canonical = candidate
+            .canonicalize()
+            .map_err(|e| format!("Failed to canonicalize workspace ah path: {}", e))?;
+        tracing::debug!(
+            "Using workspace ah binary: {} (current_exe was: {})",
+            canonical.display(),
+            current_exe.display()
+        );
+        return Ok(canonical.to_string_lossy().to_string());
     }
 
     // Current exe is not 'ah' (e.g., we're running in a test), look in PATH
@@ -136,6 +161,30 @@ pub fn ah_full_path() -> Result<String, String> {
         current_exe.display()
     );
     Ok(current_exe.to_string_lossy().to_string())
+}
+
+fn workspace_ah_from_current_exe(current_exe: &Path) -> Option<PathBuf> {
+    let deps_dir = current_exe.parent()?;
+    if deps_dir.file_name().and_then(|n| n.to_str()) != Some("deps") {
+        return None;
+    }
+
+    let candidate = {
+        #[cfg(windows)]
+        {
+            deps_dir.parent()?.join("ah.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            deps_dir.parent()?.join("ah")
+        }
+    };
+
+    if candidate.exists() {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 impl AgentExecutor {
@@ -981,6 +1030,45 @@ mod tests {
         // Canonical path should be absolute and point to the same file
         assert!(result.is_absolute());
         assert!(result.exists());
+    }
+
+    #[test]
+    fn workspace_ah_from_current_exe_uses_target_sibling_binary() {
+        use std::fs;
+
+        let tmp = tempfile::TempDir::new().expect("create tempdir");
+        let deps_dir = tmp.path().join("target").join("debug").join("deps");
+        fs::create_dir_all(&deps_dir).expect("create deps dir");
+
+        let current_exe = deps_dir.join("matrix_agent_actions-abc123");
+        fs::write(&current_exe, b"test").expect("write test binary");
+
+        let expected_ah = {
+            #[cfg(windows)]
+            {
+                deps_dir.parent().expect("deps dir parent").join("ah.exe")
+            }
+            #[cfg(not(windows))]
+            {
+                deps_dir.parent().expect("deps dir parent").join("ah")
+            }
+        };
+        fs::write(&expected_ah, b"ah").expect("write ah binary");
+
+        let result = workspace_ah_from_current_exe(&current_exe);
+        assert_eq!(result, Some(expected_ah));
+    }
+
+    #[test]
+    fn workspace_ah_from_current_exe_returns_none_outside_deps_dir() {
+        use std::fs;
+
+        let tmp = tempfile::TempDir::new().expect("create tempdir");
+        let current_exe = tmp.path().join("target").join("debug").join("ah-rest-server");
+        fs::create_dir_all(current_exe.parent().expect("parent dir")).expect("create parent");
+        fs::write(&current_exe, b"test").expect("write test binary");
+
+        assert!(workspace_ah_from_current_exe(&current_exe).is_none());
     }
 
     /// Test that `resolve_exe_path` strips " (deleted)" suffix and returns the

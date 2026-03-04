@@ -3293,7 +3293,6 @@ impl ViewModel {
         ah_mux::tmux::tmux_command()
     }
 
-    #[allow(dead_code)]
     /// Returns true if this dashboard pane is currently active in tmux.
     ///
     /// When returning focus from an agent pane (F1), tmux does not emit a crossterm
