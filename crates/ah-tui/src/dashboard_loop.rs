@@ -251,22 +251,19 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                         refresh_ui(&mut view_model, &mut terminal, &mut view_cache, &mut hit_registry, &theme)?;
                     }
                     Event::Mouse(mouse_event) => {
+                        // If we just returned from an agent pane, clear handoff immediately so
+                        // the very first click (including modal buttons) is honored.
                         let mut mouse_enabled = view_model.settings.mouse_enabled();
                         let mut handoff_suspended = view_model.is_dashboard_mouse_handoff_suspended();
-                        // If we just returned from an agent pane (handoff_suspended=true), the
-                        // first mouse event should re-enable dashboard mouse capture so clicks
-                        // work immediately (no keyboard action required).
-                        if handoff_suspended {
-                            if view_model.clear_dashboard_mouse_handoff_suspension() {
-                                if let Err(err) = sync_mouse_capture_setting(
-                                    &mut applied_mouse_capture,
-                                    view_model.settings.mouse_enabled(),
-                                ) {
-                                    error!("Failed to re-enable mouse capture after focus return: {err}");
-                                }
-                                mouse_enabled = view_model.settings.mouse_enabled();
-                                handoff_suspended = false;
+                        if handoff_suspended && view_model.clear_dashboard_mouse_handoff_suspension() {
+                            if let Err(err) = sync_mouse_capture_setting(
+                                &mut applied_mouse_capture,
+                                view_model.settings.mouse_enabled(),
+                            ) {
+                                error!("Failed to re-enable mouse capture after focus return: {err}");
                             }
+                            mouse_enabled = view_model.settings.mouse_enabled();
+                            handoff_suspended = false;
                         }
                         let mut handled = false;
                         match mouse_event.kind {
@@ -274,30 +271,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                                 debug!("Mouse click at ({}, {})", mouse_event.column, mouse_event.row);
                                 debug!("Hit registry has {} zones", hit_registry.len());
                                 if let Some(hit) = hit_registry.hit_test(mouse_event.column, mouse_event.row) {
-                                    // When handoff is suspended, check allowed actions FIRST
-                                    // (before the mouse_enabled check, since suspension sets
-                                    // mouse_enabled=false). If the action is allowed, auto-clear
-                                    // the suspension so the click goes through.
-                                    if handoff_suspended {
-                                        if ViewModel::mouse_action_allowed_when_suspended(
-                                            &hit.action,
-                                        ) {
-                                            view_model.clear_dashboard_mouse_handoff_suspension();
-                                            if let Err(err) = sync_mouse_capture_setting(
-                                                &mut applied_mouse_capture,
-                                                view_model.settings.mouse_enabled(),
-                                            ) {
-                                                error!("Failed to re-enable mouse capture after click: {err}");
-                                            }
-                                            // Fall through to handle the action normally
-                                        } else {
-                                            debug!(
-                                                "Ignoring mouse click while capture suspended: {:?}",
-                                                hit.action
-                                            );
-                                            continue;
-                                        }
-                                    } else if !mouse_enabled {
+                                    if !mouse_enabled {
                                         continue;
                                     }
                                     debug!("Hit test found action: {:?} in bounds {:?}", hit.action, hit.rect);
@@ -412,6 +386,31 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
                 }
             }
             recv(rx_tick) -> _ => {
+                // If we handed off mouse to tmux for an agent pane, proactively re-enable
+                // mouse capture once the pane is active again OR after a short timeout.
+                if view_model.is_dashboard_mouse_handoff_suspended()
+                    && (ViewModel::is_current_tmux_pane_active()
+                        || view_model.dashboard_mouse_handoff_elapsed(std::time::Duration::from_millis(150)))
+                    && view_model.clear_dashboard_mouse_handoff_suspension()
+                {
+                    if let Err(err) = sync_mouse_capture_setting(
+                        &mut applied_mouse_capture,
+                        view_model.settings.mouse_enabled(),
+                    ) {
+                        error!("Failed to re-enable mouse capture after focus return (tick): {err}");
+                    }
+                    // Force immediate redraw so hit-testing reflects restored mouse capture.
+                    view_model.needs_redraw = true;
+                    refresh_ui(
+                        &mut view_model,
+                        &mut terminal,
+                        &mut view_cache,
+                        &mut hit_registry,
+                        &theme,
+                    )?;
+                    continue;
+                }
+
                 if let Err(error) = view_model.update(ViewModelMsg::Tick) {
                     error!("Error handling tick event: {}", error);
                 }
