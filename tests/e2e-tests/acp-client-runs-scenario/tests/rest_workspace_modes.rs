@@ -691,6 +691,9 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
 #[tokio::test]
 async fn test_workspace_devcontainer() -> Result<()> {
     init_tracing();
+    skip_in_ci_result!(
+        "Devcontainer workspace mode requires Docker/Podman socket not available in CI"
+    );
 
     if !is_container_runtime_available() {
         #[cfg(target_os = "linux")]

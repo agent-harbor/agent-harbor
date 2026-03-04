@@ -435,6 +435,7 @@ fn test_sandbox_environment_variables() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_tmp_isolation() {
+    skip_in_ci!("tmpfs /tmp isolation requires host mount namespace support not available in CI");
     use std::path::Path;
 
     // Generate a unique filename for this test

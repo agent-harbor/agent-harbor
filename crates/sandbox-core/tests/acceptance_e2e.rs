@@ -460,6 +460,7 @@ fn test_sandbox_can_write_to_tmp() {
 /// because the sandbox mounts a fresh tmpfs over it.
 #[test]
 fn test_sandbox_tmp_isolation_from_host() {
+    skip_in_ci!("tmpfs /tmp isolation requires host mount namespace support not available in CI");
     let unique_id = std::process::id();
     let marker_file = format!("/tmp/sandbox_isolation_marker_{}", unique_id);
 

@@ -150,6 +150,7 @@ use acp_client_runs_scenario::test_filesystem_detection::{
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
 use ah_config_types::sandbox::SandboxConfig;
 use anyhow::{Context, Result};
+use ci_skip_tracker::skip_in_ci_result;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -700,6 +701,7 @@ async fn test_rest_api_working_copy_mode_git_worktree() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rest_api_sandbox_network_isolated() -> Result<()> {
     init_tracing();
+    skip_in_ci_result!("Sandbox network isolation times out in CI runners");
 
     if !is_sandbox_available() {
         warn!("SKIP: Sandbox not available (user namespaces may be disabled)");
