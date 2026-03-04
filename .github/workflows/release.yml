@@ -93,7 +93,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -388,7 +388,7 @@ jobs:
           echo "All lightweight packages verified - no /nix/store dependencies found."
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-packages
           path: dist/*
@@ -397,7 +397,7 @@ jobs:
       # Upload portable binaries as a separate artifact to keep them distinct
       # from the distribution packages (.deb, .rpm, AppImage).
       - name: Upload portable binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: portable-linux-x86_64
           path: agent-harbor-portable-*.tar.gz
@@ -405,7 +405,7 @@ jobs:
 
       # Upload musl static binaries (M16) - fully static, works on ANY Linux.
       - name: Upload musl static binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: static-linux-x86_64
           path: agent-harbor-static-*.tar.gz
@@ -432,7 +432,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
         with:
           submodules: 'recursive'
 
@@ -486,7 +486,7 @@ jobs:
           ls -la dist/
 
       - name: Upload Electron Linux x64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: electron-linux-x64
           path: dist/*
@@ -498,7 +498,7 @@ jobs:
     runs-on: [self-hosted, nixos, aarch64]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
         with:
           submodules: 'recursive'
 
@@ -546,7 +546,7 @@ jobs:
           ls -la dist/
 
       - name: Upload Electron Linux arm64 artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: electron-linux-arm64
           path: dist/*
@@ -565,10 +565,10 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download Electron Linux x64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-linux-x64
           path: dist/
@@ -602,7 +602,7 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -661,7 +661,7 @@ jobs:
       packages: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -775,7 +775,7 @@ jobs:
       - name: Select Xcode 26.3
         run: sudo xcodes select 26.3
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -999,7 +999,7 @@ jobs:
           tar czf "ah-macos-${ARCH_NAME}.tar.gz" "ah-macos-${ARCH_NAME}/"
 
       - name: Upload CLI tarball
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-cli-tarball
           path: ah-macos-*.tar.gz
@@ -1118,7 +1118,7 @@ jobs:
               ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "AgentHarbor-${VERSION}.dmg"
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-dmg
           path: AgentHarbor-*.dmg
@@ -1154,10 +1154,10 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download Linux artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist/
@@ -1217,7 +1217,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -1229,20 +1229,20 @@ jobs:
           devshell: default
 
       - name: Download Linux CLI packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist/packages/
 
       - name: Download Electron Linux x64 packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-linux-x64
           path: dist/packages/
 
       # arm64 packages disabled — no arm64 runner available yet
       # - name: Download Electron Linux arm64 packages
-      #   uses: actions/download-artifact@v4
+      #   uses: actions/download-artifact@v8
       #   with:
       #     name: electron-linux-arm64
       #     path: dist/packages/
@@ -1371,7 +1371,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -1388,7 +1388,7 @@ jobs:
           just generate-install-script dist
 
       - name: Upload install script
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: install-script
           path: dist/install.sh
@@ -1427,49 +1427,49 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download Linux CLI artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist/
 
       - name: Download Electron Linux x64 artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: electron-linux-x64
           path: dist/
 
       # arm64 artifacts disabled — no arm64 runner available yet
       # - name: Download Electron Linux arm64 artifacts
-      #   uses: actions/download-artifact@v4
+      #   uses: actions/download-artifact@v8
       #   with:
       #     name: electron-linux-arm64
       #     path: dist/
 
       - name: Download macOS artifact
         if: needs.build-macos.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-dmg
           path: dist/
 
       - name: Download macOS CLI tarball
         if: needs.build-macos.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-cli-tarball
           path: dist/
 
       - name: Download install script
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: install-script
           path: dist/
 
       - name: Download portable Linux binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: portable-linux-x86_64
           path: dist/
