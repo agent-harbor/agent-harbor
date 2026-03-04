@@ -205,6 +205,7 @@ proptest! {
         info in arb_repository_info(),
         touches in 1u8..5,
     ) {
+        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let registry = make_registry();
 

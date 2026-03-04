@@ -91,6 +91,7 @@ which = "8.0"
 [dev-dependencies]
 ah-local-db = { workspace = true }
 ah-repo = { path = "../ah-repo" }
+ci-skip-tracker = { path = "../ci-skip-tracker" }
 mockall = "0.12"
 proptest = "1.6"
 tempfile = "3"
