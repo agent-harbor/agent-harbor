@@ -1,2 +1,0 @@
-cargo test -p ah-core --lib tmux_mouse_enable_uses_session_for_mouse_and_window_for_history -- --nocapture
-cargo test -p ah-core --lib tmux_launch_injects_selected_env_vars_into_panes -- --nocapture

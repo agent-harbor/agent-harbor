@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test stop_task_tests arena_keep_stops_losing_session_only -- --exact --nocapture
-cargo test -p ah-tui --test stop_task_tests delete_button_removes_completed_task -- --exact --nocapture

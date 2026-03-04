@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test prd_input_tests open_task_window_keeps_arena_unzoomed_so_both_panes_stay_visible -- --nocapture
-cargo test -p ah-tui --test task_window_focus_keyboard_tests enter_on_existing_task_focuses_task_window_like_open_button -- --nocapture

@@ -1,2 +1,0 @@
-cargo test -p ah-tui --lib test_task_title_derived_from_activity_prompt -- --nocapture
-cargo test -p ah-tui --lib test_summarize_description_strips_leading_request_phrase -- --nocapture
