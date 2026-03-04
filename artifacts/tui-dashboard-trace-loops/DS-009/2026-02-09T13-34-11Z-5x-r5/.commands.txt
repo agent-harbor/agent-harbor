@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test dashboard_mouse_context_tests draft_modal_mouse_actions_are_ignored_when_existing_task_is_focused -- --exact --nocapture
-cargo test -p ah-tui --test scenario_render test_tui_interaction_scenario -- --ignored --exact --nocapture

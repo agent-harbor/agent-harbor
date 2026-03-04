@@ -1,2 +1,0 @@
-cargo test -p ah-core --lib stop_task_sends_interrupt_only -- --nocapture
-cargo test -p ah-core --lib clear_task_sends_terminate_then_kill -- --nocapture

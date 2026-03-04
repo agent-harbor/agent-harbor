@@ -1,2 +1,0 @@
-cargo test -p ah-cli --lib install_tmux_mouse_bindings_prevent_click_forwarding -- --nocapture
-cargo test -p ah-core --lib tmux_mouse_enable_uses_session_for_mouse_and_window_for_history -- --nocapture

@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test prd_input_tests delete_current_task_kills_all_ah_tmux_windows_when_last_task_removed -- --nocapture
-cargo test -p ah-tui --test prd_input_tests delete_current_task_kills_ah_task_sessions_when_last_task_removed -- --nocapture

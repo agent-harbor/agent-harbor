@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test event_processing_tests completed_status_is_sticky_against_later_non_final_statuses -- --nocapture
-cargo test -p ah-tui --test event_processing_tests stopped_status_is_not_collapsed_to_running -- --nocapture

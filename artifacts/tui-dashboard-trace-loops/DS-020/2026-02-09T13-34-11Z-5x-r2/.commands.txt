@@ -1,2 +1,0 @@
-cargo test -p ah-tui --lib test_summarize_description_skips_generic_openers -- --nocapture
-cargo test -p ah-tui --lib test_summarize_description_strips_markdown_prefixes -- --nocapture

@@ -1,2 +1,0 @@
-cargo test -p ah-acp-bridge --test status_classifier_tests unknown_msg_with_end_turn_emits_paused_status -- --exact --nocapture
-cargo test -p ah-acp-bridge --test status_classifier_tests unknown_msg_with_tool_use_stop_reason_does_not_emit_paused -- --exact --nocapture

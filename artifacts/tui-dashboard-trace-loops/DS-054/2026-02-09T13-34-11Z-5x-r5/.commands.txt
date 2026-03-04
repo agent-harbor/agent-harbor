@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test stop_task_tests clear_button_targets_session_ids_from_mapping -- --exact --nocapture
-cargo test -p ah-tui --test stop_task_tests delete_button_removes_completed_task -- --exact --nocapture
