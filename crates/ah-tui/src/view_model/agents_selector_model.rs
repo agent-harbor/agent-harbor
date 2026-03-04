@@ -3293,6 +3293,33 @@ impl ViewModel {
         ah_mux::tmux::tmux_command()
     }
 
+    /// Returns true if this dashboard pane is currently active in tmux.
+    ///
+    /// When returning focus from an agent pane (F1), tmux does not emit a crossterm
+    /// event, so the dashboard can't rely on input to detect focus regain. We
+    /// use this helper on the dashboard loop tick to proactively re-enable mouse
+    /// capture as soon as the pane becomes active again.
+    pub(crate) fn is_current_tmux_pane_active() -> bool {
+        // Outside tmux, always treat the pane as active.
+        if std::env::var_os("TMUX").is_none() {
+            return true;
+        }
+
+        let pane_id = match std::env::var("TMUX_PANE") {
+            Ok(id) => id,
+            Err(_) => return true,
+        };
+
+        let output = Self::tmux_command()
+            .args(["display-message", "-pt", &pane_id, "#{pane_active}"])
+            .output();
+
+        match output {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "1",
+            _ => true, // best-effort fallback
+        }
+    }
+
     fn list_tmux_windows() -> Vec<(String, String)> {
         let output =
             match Self::tmux_command().args(["list-windows", "-a", "-F", "#S:#I:#W"]).output() {
@@ -4539,6 +4566,7 @@ pub struct ViewModel {
         ratatui::layout::Rect,
     )>,
     dashboard_mouse_handoff_suspended: bool, // Temporary draft-action suspension after handing control to tmux task panes
+    dashboard_mouse_handoff_suspended_at: Option<std::time::Instant>,
 
     pub needs_redraw: bool,     // Flag to indicate when UI needs to be redrawn
     pub needs_full_clear: bool, // Flag to indicate when terminal buffer needs complete clearing (e.g., after closing modal)
@@ -4878,6 +4906,7 @@ impl ViewModel {
             last_rendered_task_card_areas: Vec::new(),
             last_arena_output_areas: Vec::new(),
             dashboard_mouse_handoff_suspended: false,
+            dashboard_mouse_handoff_suspended_at: None,
             active_modal: active_modal.clone(),
             repository_selector: None,
             branch_selector: None,
@@ -4975,14 +5004,38 @@ impl ViewModel {
         self.dashboard_mouse_handoff_suspended
     }
 
+    /// Returns true if the dashboard mouse handoff has been suspended longer than the given duration.
+    pub fn dashboard_mouse_handoff_elapsed(&self, dur: std::time::Duration) -> bool {
+        self.dashboard_mouse_handoff_suspended_at
+            .map(|t| t.elapsed() >= dur)
+            .unwrap_or(false)
+    }
+
     /// Clear temporary dashboard mouse handoff suspension.
+    ///
+    /// Besides re-enabling crossterm mouse capture, this restores focus to the
+    /// draft card (or filter bar when no drafts exist) so that draft-only mouse
+    /// actions (Repo, Go, Settings, Branch, Model, etc.) are clickable
+    /// immediately on the very first click after returning from an agent pane.
     pub fn clear_dashboard_mouse_handoff_suspension(&mut self) -> bool {
         if self.dashboard_mouse_handoff_suspended {
             self.dashboard_mouse_handoff_suspended = false;
+            self.dashboard_mouse_handoff_suspended_at = None;
             // Re-enable crossterm mouse capture so the dashboard receives mouse events again.
             // The dashboard loop's `sync_mouse_capture_setting` applies this on the next
             // tick/event, or immediately if called from the F2 handler.
             self.settings.mouse_enabled = Some(true);
+
+            // Restore focus to the draft card so draft-only actions are allowed.
+            // Without this, focus_element stays on ExistingTask (set when the
+            // agent pane was opened) and draft_mouse_actions_allowed() returns
+            // false, silently blocking clicks on Repo/Go/Settings/etc.
+            if !self.draft_cards.is_empty() {
+                self.change_focus(DashboardFocusState::DraftTask(0));
+            } else {
+                self.change_focus(DashboardFocusState::FilterBarLine);
+            }
+
             true
         } else {
             false
@@ -4992,6 +5045,11 @@ impl ViewModel {
     /// Set temporary dashboard mouse handoff suspension.
     pub fn set_dashboard_mouse_handoff_suspended(&mut self, suspended: bool) {
         self.dashboard_mouse_handoff_suspended = suspended;
+        if suspended {
+            self.dashboard_mouse_handoff_suspended_at = Some(std::time::Instant::now());
+        } else {
+            self.dashboard_mouse_handoff_suspended_at = None;
+        }
     }
 
     /// While dashboard mouse capture is intentionally suspended for tmux task focus handoff,
