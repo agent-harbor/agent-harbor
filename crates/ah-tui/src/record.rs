@@ -932,16 +932,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let mut config = TerminalConfig::minimal();
         config.install_signal_handlers = true;
         config.running_flag = Some(running.clone());
+        // Keep native scrollback/selection in agent panes: avoid alt-screen and mouse capture.
+        config.alternate_screen = false;
+        config.mouse_capture = false;
         // Enable bracketed paste so crossterm aggregates pasted text into
         // Event::Paste instead of delivering individual character key events.
         // Without this, tmux paste-buffer content bypasses the Event::Paste
         // handler and arrives character-by-character, breaking bulk paste
         // forwarding to the agent PTY.
         config.bracketed_paste = true;
-        // Disable alternate screen in tmux to preserve scrollback for auto-scroll
-        if in_tmux {
-            config.alternate_screen = false;
-        }
         terminal::setup_terminal(config)
             .map_err(|e| anyhow::anyhow!("Failed to setup terminal: {}", e))?;
     }
@@ -1297,28 +1296,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
         // Set up terminal for rendering.
         //
-        // Mouse capture is conditionally enabled:
-        //
-        // **Inside tmux** ($TMUX set): mouse capture is OFF. Enabling it
-        // sends \x1b[?1003h which makes tmux set mouse_any_flag=1 and
-        // forward ALL mouse events to the application. This completely
-        // breaks tmux copy-mode (drag-to-select, word/line selection).
-        //
-        // With mouse capture OFF, tmux handles mouse events via its own
-        // bindings. Scroll works because the WheelUpPane/WheelDownPane
-        // bindings detect alternate_on=1 (crossterm enters alternate screen)
-        // and send C-Up/C-Down, which the session viewer's key handler
-        // converts to 3-line scroll (see resolves_key / handle_key_event).
-        //
-        // **Outside tmux** (standalone `ah record`): mouse capture is ON
-        // so crossterm receives scroll events directly for the session
-        // viewer's virtual frame scrollback. Text selection uses Shift+drag
-        // to bypass application mouse tracking (standard in Ghostty,
-        // Alacritty, iTerm2, etc.).
+        // Keyboard-first agent panes: keep mouse capture off so the terminal/mux
+        // owns selection and scrollback. We also stay on the primary screen to
+        // preserve native scrollback.
         let mut config = TerminalConfig::minimal();
         debug!(in_tmux, "Setting up terminal");
         config.install_signal_handlers = false; // We already set up signal handlers above
-        config.mouse_capture = !in_tmux;
+        config.mouse_capture = false;
+        config.alternate_screen = false;
         // Bracketed paste must remain enabled for the viewer terminal so that
         // crossterm continues to aggregate paste input into Event::Paste.
         // The initial setup_terminal above already sent EnableBracketedPaste
@@ -2150,7 +2135,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             autocomplete: Some(autocomplete_dependencies.clone()),
             settings: deps.settings.clone(),
             theme: theme.clone(),
-            terminal_config: TerminalConfig::minimal(),
+            // Agent Activity playback should also keep native scrollback/selection.
+            terminal_config: TerminalConfig {
+                alternate_screen: false,
+                mouse_capture: false,
+                bracketed_paste: true,
+                ..TerminalConfig::minimal()
+            },
             ui_mode: AgentSessionUiMode::AgentActivity,
             activity_entries,
             live_activity_rx: None,
