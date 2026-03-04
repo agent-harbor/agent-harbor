@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test dashboard_grid_render completed_task_uses_success_color -- --exact --nocapture
-cargo test -p ah-tui --test dashboard_grid_render test_dashboard_completed_task_has_done_visual_cue -- --exact --nocapture

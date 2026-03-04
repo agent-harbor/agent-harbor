@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test dashboard_grid_render dashboard_grid_uses_two_columns_when_width_allows -- --exact --nocapture
-cargo test -p ah-tui --test dashboard_grid_render test_dashboard_grid_renders_as_2x2 -- --exact --nocapture

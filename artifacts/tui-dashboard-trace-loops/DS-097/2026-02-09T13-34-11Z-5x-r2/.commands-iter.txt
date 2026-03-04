@@ -1,2 +1,0 @@
-cargo test -p ah-cli --lib selects_socket_fallback_when_default_socket_is_unhealthy_but_isolated_probe_succeeds -- --nocapture
-cargo test -p ah-cli --lib tmux_binary::tests -- --nocapture

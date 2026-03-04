@@ -1,2 +1,0 @@
-cargo test -p ah-core --lib pty_classifier_codex_login_prompt_marks_paused -- --nocapture
-cargo test -p ah-core --lib pty_classifier_login_prompt_marks_paused -- --nocapture

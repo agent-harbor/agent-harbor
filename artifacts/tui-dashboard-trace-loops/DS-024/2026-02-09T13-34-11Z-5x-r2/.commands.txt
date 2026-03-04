@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test arena_opponent_defaults_tests arena_opponent_prefers_claude_opus_when_available -- --exact --nocapture
-cargo test -p ah-tui --test arena_opponent_defaults_tests arena_opponent_prefers_gpt_5_2_codex_for_claude_primary -- --exact --nocapture

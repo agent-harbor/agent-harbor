@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test session_viewer_model_tests live_recording_down_arrow_passes_through_to_agent -- --nocapture
-cargo test -p ah-tui --test session_viewer_model_tests live_recording_up_arrow_passes_through_to_agent -- --nocapture

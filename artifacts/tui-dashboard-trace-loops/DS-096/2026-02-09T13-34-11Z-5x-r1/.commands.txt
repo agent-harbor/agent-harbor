@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test scenario_render test_tui_initial_screen_golden -- --ignored --exact --nocapture
-cargo test -p ah-tui --test scenario_render test_tui_interaction_scenario -- --ignored --exact --nocapture

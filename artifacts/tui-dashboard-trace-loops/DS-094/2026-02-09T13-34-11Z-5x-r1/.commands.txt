@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test task_window_focus_keyboard_tests enter_on_existing_task_focuses_task_window_like_open_button -- --nocapture
-cargo test -p ah-cli --lib install_tmux_dashboard_shortcut_sets_global_fallback_and_f1_binding -- --nocapture

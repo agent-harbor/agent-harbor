@@ -1,2 +1,0 @@
-cargo test -p ah-tui --test session_viewer_model_tests test_mouse_scrolling -- --nocapture
-cargo test -p ah-tui --test session_viewer_model_tests live_recording_scroll_keys_still_claimed -- --nocapture

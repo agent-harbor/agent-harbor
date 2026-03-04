@@ -1,2 +1,0 @@
-cargo test -p ah-core --lib tmux_single_launch_succeeds_after_arena_launch -- --nocapture
-cargo test -p ah-core --lib tmux_repeated_single_launches_succeed_without_arena -- --nocapture
