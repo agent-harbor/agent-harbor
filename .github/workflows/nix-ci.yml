@@ -41,13 +41,20 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: [self-hosted, nix-darwin]
+            runner: ghcr.io/cirruslabs/macos-runner:tahoe
             system: aarch64-darwin
 
     name: Build devshell | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
 
     steps:
+      - name: List Installed Xcodes
+        if: runner.os == 'macOS'
+        run: xcodes installed
+      - name: Select Xcode 26.3
+        if: runner.os == 'macOS'
+        run: sudo xcodes select 26.3
+
       - uses: actions/checkout@v5
 
       - name: Setup Nix
@@ -78,13 +85,20 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: [self-hosted, nix-darwin]
+            runner: ghcr.io/cirruslabs/macos-runner:tahoe
             system: aarch64-darwin
 
     name: Build package | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
 
     steps:
+      - name: List Installed Xcodes
+        if: runner.os == 'macOS'
+        run: xcodes installed
+      - name: Select Xcode 26.3
+        if: runner.os == 'macOS'
+        run: sudo xcodes select 26.3
+
       - uses: actions/checkout@v5
 
       - name: Setup Nix
