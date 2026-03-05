@@ -349,7 +349,62 @@ jobs:
           retention-days: 7
 
   # ============================================================================
-  # Job 6: Summary
+  # Job 6: Test install script on macOS
+  # Tests the macOS installation path natively (no Docker available on macOS).
+  # Uses the same Cirrus macOS runner as the build-package job.
+  # ============================================================================
+  test-macos:
+    if: github.event_name != 'push'
+    needs:
+      - build-install-script
+    runs-on: ghcr.io/cirruslabs/macos-runner:tahoe
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: List Installed Xcodes
+        run: xcodes installed
+      - name: Select Xcode 26.3
+        run: sudo xcodes select 26.3
+
+      - uses: actions/checkout@v5
+
+      - name: Test install script on macOS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
+          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
+        run: ./tests/nix-install-test/macos-test.sh
+
+  # ============================================================================
+  # Job 7: Test install script with non-root user in Docker
+  # Verifies that --extra-conf trusted-users setup works correctly when
+  # the installer runs as a non-root user that needs sudo for Nix installation.
+  # This catches regressions in $USER resolution and trusted-users configuration.
+  # ============================================================================
+  test-docker-non-root:
+    if: github.event_name != 'push'
+    needs:
+      - build-install-script
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Test Nix installation as non-root user
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
+          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
+        run: ./tests/nix-install-test/docker-test.sh --ci-nonroot
+
+  # ============================================================================
+  # Job 8: Summary
   # ============================================================================
   summary:
     if: github.event_name != 'push' && always()
@@ -358,6 +413,8 @@ jobs:
       - build-package
       - build-install-script
       - test-distro
+      - test-macos
+      - test-docker-non-root
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
       - uses: actions/checkout@v5
@@ -379,10 +436,17 @@ jobs:
 
       - name: Generate Summary
         run: |
+          JOB_STATUS="Build Devshells=${{ needs.build-devshell.result }}"
+          JOB_STATUS+=",Build Packages=${{ needs.build-package.result }}"
+          JOB_STATUS+=",Build Install Script=${{ needs.build-install-script.result }}"
+          JOB_STATUS+=",Distro Tests=${{ needs.test-distro.result }}"
+          JOB_STATUS+=",macOS Test=${{ needs.test-macos.result }}"
+          JOB_STATUS+=",Non-Root Docker Test=${{ needs.test-docker-non-root.result }}"
+
           ./scripts/nix-pkg-build.sh comment \
             --format summary \
             --deployment-url "${{ needs.build-install-script.outputs.deployment-url }}" \
-            --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }},Distro Tests=${{ needs.test-distro.result }}" \
+            --job-status "$JOB_STATUS" \
             ./build-metadata/x86_64-linux.json \
             ./build-metadata/aarch64-darwin.json \
             >> "$GITHUB_STEP_SUMMARY"

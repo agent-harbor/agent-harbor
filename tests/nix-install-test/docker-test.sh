@@ -467,6 +467,97 @@ SH
 }
 
 # ============================================================================
+# Non-root user test
+# Builds a Docker image with a non-root user (passwordless sudo) and runs the
+# install script to verify --extra-conf trusted-users setup, $USER resolution
+# in containers, and non-root Nix installation with sudo.
+# ============================================================================
+
+NONROOT_IMAGE_NAME="${CONTAINER_PREFIX}nonroot"
+
+# Build the Docker image for non-root testing.
+# Uses ubuntu:24.04 with a non-root "testuser" that has passwordless sudo,
+# mirroring a typical developer workstation setup.
+build_nonroot_image() {
+  info "Building non-root test image: $NONROOT_IMAGE_NAME"
+  docker build -t "$NONROOT_IMAGE_NAME" - <<'DOCKERFILE'
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl git xz-utils ca-certificates sudo \
+    && rm -rf /var/lib/apt/lists/*
+RUN useradd -m -s /bin/bash testuser \
+    && echo "testuser ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+USER testuser
+WORKDIR /home/testuser
+DOCKERFILE
+}
+
+# CI mode: run non-root user install test.
+# Follows the same structure as run_ci_test() — tmpdir, copy scripts,
+# docker run, report results.
+run_ci_nonroot_test() {
+  info "Starting CI non-root user test"
+
+  build_nonroot_image
+
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  info "Using temp dir: $tmpdir"
+
+  # Copy install scripts and the inner test script into tmpdir for mounting
+  copy_install_scripts "$tmpdir"
+  cp "$SCRIPT_DIR/nonroot-test-inner.sh" "$tmpdir/test.sh"
+  chmod +x "$tmpdir/test.sh"
+  touch "$tmpdir/test.log"
+
+  local start_time end_time duration
+  start_time=$(date +%s)
+
+  echo "::group::Docker Run (non-root)"
+  info "Starting container as non-root user..."
+
+  local container_name="${CONTAINER_PREFIX}ci-nonroot-$(date +%s)"
+  local exit_code=0
+
+  if ! docker run --rm \
+    --name "$container_name" \
+    --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
+    --env "STORE_PATH_x86_64_linux=${STORE_PATH_x86_64_linux:-}" \
+    --env "STORE_PATH_aarch64_darwin=${STORE_PATH_aarch64_darwin:-}" \
+    -v "$tmpdir:/test:rw" \
+    "$NONROOT_IMAGE_NAME" \
+    /test/test.sh /test/test.log 2>&1; then
+    exit_code=1
+  fi
+
+  end_time=$(date +%s)
+  duration=$((end_time - start_time))
+
+  echo "::endgroup::"
+
+  # Output logs
+  echo "::group::Test Logs (non-root)"
+  if [ -f "$tmpdir/test.log" ]; then
+    cat "$tmpdir/test.log"
+  fi
+  echo "::endgroup::"
+
+  # Cleanup
+  rm -rf "$tmpdir"
+  docker rmi "$NONROOT_IMAGE_NAME" 2>/dev/null || true
+
+  if [ "$exit_code" -eq 0 ]; then
+    echo "::notice::✓ non-root user test passed (${duration}s)"
+    success "non-root user test - ${duration}s"
+    return 0
+  else
+    echo "::error::✗ non-root user test failed (${duration}s)"
+    fail "non-root user test - ${duration}s"
+    return 1
+  fi
+}
+
+# ============================================================================
 # Package caching - build base images with packages pre-installed
 # ============================================================================
 
@@ -1446,6 +1537,7 @@ main() {
     echo "Options:"
     echo "  --watch           Run in watch mode with real-time status updates"
     echo "  --ci              Run in CI mode (non-interactive, plain output, single distro)"
+    echo "  --ci-nonroot      Run non-root user install test in CI mode (Docker, ubuntu:24.04)"
     echo "  --ci-matrix       Output distros as JSON matrix for GitHub Actions"
     echo "  --cache-packages  Cache system packages in base images (speeds up subsequent runs)"
     echo "  --build-cache     Build cache images only, don't run tests (for CI)"
@@ -1472,6 +1564,7 @@ main() {
     echo ""
     echo "  # CI/GitHub Actions modes"
     echo "  $0 --ci ubuntu:24.04                 # Single distro, non-interactive"
+    echo "  $0 --ci-nonroot                      # Non-root user test (CI)"
     echo "  $0 --ci --cache-packages fedora:41 # CI mode with cache"
     echo "  $0 --ci-matrix all                   # Output JSON matrix for GHA"
     echo ""
@@ -1496,6 +1589,11 @@ main() {
     --ci)
       ci_mode="1"
       mode="ci"
+      shift
+      ;;
+    --ci-nonroot)
+      ci_mode="1"
+      mode="ci-nonroot"
       shift
       ;;
     --ci-matrix)
@@ -1549,6 +1647,18 @@ main() {
       ;;
     esac
   done
+
+  # Handle ci-nonroot mode (self-contained, no distro args needed)
+  if [ "$mode" = "ci-nonroot" ]; then
+    if ! command -v docker >/dev/null 2>&1; then
+      die "Docker is required but not installed"
+    fi
+    info "Mode: ci-nonroot"
+    if [ -n "${GITHUB_TOKEN:-}" ]; then info "GitHub token: provided"; else info "GitHub token: not provided"; fi
+    echo ""
+    run_ci_nonroot_test
+    exit $?
+  fi
 
   # Handle CI matrix mode (output JSON and exit)
   if [ "$mode" = "ci-matrix" ]; then
