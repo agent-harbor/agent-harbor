@@ -322,7 +322,7 @@ echo "Date: \$(date -Iseconds)"
 echo ""
 
 # Detect package manager and install dependencies
-echo "[0/2] Installing native dependencies..."
+echo "[0/3] Installing native dependencies..."
 if command -v apt-get >/dev/null 2>&1; then
   echo "  -> Using apt-get (Debian/Ubuntu)"
   export DEBIAN_FRONTEND=noninteractive
@@ -385,7 +385,7 @@ fi
 echo "  -> Native dependencies installed"
 
 echo ""
-echo "[1/2] Installing Agent Harbor via Nix (using install-nix.sh)..."
+echo "[1/3] Installing Agent Harbor via Nix (using install-nix.sh)..."
 echo "  -> Running install-nix.sh with NO_CONFIRM=true..."
 
 # Use our new modular install script
@@ -397,7 +397,38 @@ NO_CONFIRM=true GITHUB_TOKEN="\${GITHUB_TOKEN:-}" /test/install/install-nix.sh 2
 echo "  -> Agent Harbor installation complete"
 
 echo ""
-echo "[2/2] Running health check..."
+echo "[2/3] Verifying snapshot daemon systemd unit..."
+DAEMON_BIN=""
+if [ -x "\$HOME/.nix-profile/bin/ah-fs-snapshots-daemon" ]; then
+  DAEMON_BIN="\$HOME/.nix-profile/bin/ah-fs-snapshots-daemon"
+elif [ -x "/nix/var/nix/profiles/default/bin/ah-fs-snapshots-daemon" ]; then
+  DAEMON_BIN="/nix/var/nix/profiles/default/bin/ah-fs-snapshots-daemon"
+fi
+
+if [ -z "\$DAEMON_BIN" ]; then
+  echo "  -> SKIPPED: ah-fs-snapshots-daemon binary not present in this build"
+else
+  UNIT_FILE="/etc/systemd/system/ah-fs-snapshots-daemon.service"
+  if [ ! -f "\$UNIT_FILE" ]; then
+    echo "ERROR: Snapshot daemon unit not found: \$UNIT_FILE"
+    exit 1
+  fi
+
+  EXEC_START=\$(sed -n 's/^ExecStart=//p' "\$UNIT_FILE" | head -1)
+  if [ -z "\$EXEC_START" ]; then
+    echo "ERROR: ExecStart entry missing from \$UNIT_FILE"
+    exit 1
+  fi
+
+  if [ ! -x "\$EXEC_START" ]; then
+    echo "ERROR: ExecStart target is not executable: \$EXEC_START"
+    exit 1
+  fi
+  echo "  -> Unit found with executable ExecStart: \$EXEC_START"
+fi
+
+echo ""
+echo "[3/3] Running health check..."
 echo "  -> Ensuring Nix profile is in PATH..."
 
 # Add Nix profile directories to PATH (needed because install-nix.sh runs in subshell)

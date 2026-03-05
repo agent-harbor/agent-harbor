@@ -232,6 +232,7 @@ try_nix_install() {
     warn "Store path installation failed"
     return 1
   fi
+  setup_snapshot_daemon_systemd_unit_for_nix_profile "$store_path"
 
   # tmux is required for dashboard/session management.
   if ! ensure_tmux_installed; then
