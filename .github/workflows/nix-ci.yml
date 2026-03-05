@@ -273,7 +273,7 @@ jobs:
       - name: Generate test matrix
         id: generate
         run: |
-          MATRIX=$(./tests/nix-install-test/docker-test.sh --ci-matrix ${{ github.event.inputs.distros }})
+          MATRIX=$(./tests/nix-install-test/docker-test.sh matrix ${{ github.event.inputs.distros }})
           # Output for debugging
           echo "Generated matrix:"
           echo "$MATRIX" | jq .
@@ -284,7 +284,9 @@ jobs:
           echo "${delimiter}" >> "$GITHUB_OUTPUT"
 
   # ============================================================================
-  # Job 5: Test each distro in parallel using the matrix
+  # Job 5: Test each mode/distro combination in parallel using the matrix
+  # The matrix includes all modes (docker-root, docker-nonroot, podman-systemd)
+  # with all supported distros for each mode.
   # ============================================================================
   test-distro:
     if: github.event_name != 'push'
@@ -301,32 +303,41 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Install Podman (for podman-systemd mode)
+        if: matrix.mode == 'podman-systemd'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman
+
       # Cache the base images with native dependencies
       - name: Cache Docker layers
         uses: actions/cache@v4
         if: ${{ github.event.inputs.cache_packages != 'false' }}
         with:
           path: /tmp/.docker-cache
-          key: docker-cache-${{ matrix.safe_name }}-${{ github.sha }}
+          key: docker-cache-${{ matrix.mode }}-${{ matrix.distro }}-${{ github.sha }}
           restore-keys: |
-            docker-cache-${{ matrix.safe_name }}-
+            docker-cache-${{ matrix.mode }}-${{ matrix.distro }}-
 
       - name: Load cached images
         if: ${{ github.event.inputs.cache_packages != 'false' }}
-        run: ./scripts/ci-docker-cache.sh load -n "${{ matrix.safe_name }}" -v || true
+        run: ./scripts/ci-docker-cache.sh load -n "${{ matrix.mode }}-${{ matrix.distro }}" -v || true
 
       - name: Pre-build cached base image
         if: ${{ github.event.inputs.cache_packages != 'false' }}
         run: |
-          # Build the cached base image for this distro
-          ./tests/nix-install-test/docker-test.sh --build-cache ${{ matrix.distro }}
-          echo "::group::After build-cache - Docker images"
-          docker images | grep ah-test-base || echo "No ah-test-base images found"
+          # Build the cached base image for this mode/distro
+          ./tests/nix-install-test/docker-test.sh build --mode=${{ matrix.mode }} ${{ matrix.distro }}
+          echo "::group::After build - Docker/Podman images"
+          docker images | grep ah-test-base || echo "No ah-test-base Docker images found"
+          if command -v podman >/dev/null 2>&1; then
+            podman images | grep ah-test-base || echo "No ah-test-base Podman images found"
+          fi
           echo "::endgroup::"
 
       - name: Save cached images
         if: ${{ github.event.inputs.cache_packages != 'false' }}
-        run: ./scripts/ci-docker-cache.sh save -n "${{ matrix.safe_name }}" -i "ah-test-base-${{ matrix.safe_name }}" -v
+        run: ./scripts/ci-docker-cache.sh save -n "${{ matrix.mode }}-${{ matrix.distro }}" -i "ah-test-base-${{ matrix.mode }}-${{ matrix.distro }}" -v
 
       - name: Test Nix installation
         env:
@@ -336,15 +347,15 @@ jobs:
         run: |
           CACHE_FLAG=""
           if [[ "${{ github.event.inputs.cache_packages }}" != "false" ]]; then
-            CACHE_FLAG="--cache-packages"
+            CACHE_FLAG="--cache"
           fi
-          ./tests/nix-install-test/docker-test.sh --ci $CACHE_FLAG ${{ matrix.distro }}
+          ./tests/nix-install-test/docker-test.sh ci --mode=${{ matrix.mode }} $CACHE_FLAG ${{ matrix.distro }}
 
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-logs-${{ matrix.safe_name }}
+          name: test-logs-${{ matrix.mode }}-${{ matrix.distro }}
           path: /tmp/tmp.*/test.log
           retention-days: 7
 
@@ -377,63 +388,9 @@ jobs:
         run: ./tests/nix-install-test/macos-test.sh
 
   # ============================================================================
-  # Job 7: Test install script with non-root user in Docker
-  # Verifies that --extra-conf trusted-users setup works correctly when
-  # the installer runs as a non-root user that needs sudo for Nix installation.
-  # This catches regressions in $USER resolution and trusted-users configuration.
-  # ============================================================================
-  test-docker-non-root:
-    if: github.event_name != 'push'
-    needs:
-      - build-install-script
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Test Nix installation as non-root user
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
-          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
-        run: ./tests/nix-install-test/docker-test.sh --ci-nonroot
-
-  # ============================================================================
-  # Job 8: Test install script with Podman + systemd init
-  # Tests the Nix installation in a container environment using Podman with
-  # systemd as the init system (PID 1). This verifies compatibility with
-  # systemd-based container setups commonly used in production environments.
-  # ============================================================================
-  test-podman-systemd:
-    if: github.event_name != 'push'
-    needs:
-      - build-install-script
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install Podman
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y podman
-
-      - name: Test Nix installation with Podman + systemd
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
-          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
-        run: ./tests/nix-install-test/docker-test.sh --ci-podman-systemd
-
-  # ============================================================================
-  # Job 9: Summary
+  # Job 7: Summary
+  # Note: docker-nonroot and podman-systemd tests are now part of test-distro
+  # matrix which tests all modes with all supported distros.
   # ============================================================================
   summary:
     if: github.event_name != 'push' && always()
@@ -443,8 +400,6 @@ jobs:
       - build-install-script
       - test-distro
       - test-macos
-      - test-docker-non-root
-      - test-podman-systemd
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
       - uses: actions/checkout@v5
@@ -469,10 +424,8 @@ jobs:
           JOB_STATUS="Build Devshells=${{ needs.build-devshell.result }}"
           JOB_STATUS+=",Build Packages=${{ needs.build-package.result }}"
           JOB_STATUS+=",Build Install Script=${{ needs.build-install-script.result }}"
-          JOB_STATUS+=",Distro Tests=${{ needs.test-distro.result }}"
+          JOB_STATUS+=",Distro Tests (all modes)=${{ needs.test-distro.result }}"
           JOB_STATUS+=",macOS Test=${{ needs.test-macos.result }}"
-          JOB_STATUS+=",Non-Root Docker Test=${{ needs.test-docker-non-root.result }}"
-          JOB_STATUS+=",Podman Systemd Test=${{ needs.test-podman-systemd.result }}"
 
           ./scripts/nix-pkg-build.sh comment \
             --format summary \
