@@ -938,21 +938,38 @@ batch_mode() {
   echo ""
 
   for distro in "${distros[@]}"; do
-    info "Testing $mode/$distro..."
+    local image_to_use
+    image_to_use=$(get_image_tag "$mode" "$distro")
+
+    local image_status="building"
+    if has_image "$mode" "$distro"; then
+      image_status="cached"
+    fi
+
+    local gh_token_status="not provided"
+    [ -n "${GITHUB_TOKEN:-}" ] && gh_token_status="provided"
+
+    local tmpdir
+    tmpdir=$(mktemp -d)
+
+    info "┌───────────────────────────────────────────────────────────────"
+    info "│ mode:         $mode"
+    info "│ distro:       $distro"
+    info "│ image:        $image_to_use ($image_status)"
+    info "│ tmpdir:       $tmpdir"
+    info "│ github_token: $gh_token_status"
+    info "└───────────────────────────────────────────────────────────────"
 
     # Build image if needed
-    if ! has_image "$mode" "$distro"; then
-      info "Building image for $mode/$distro..."
+    if [ "$image_status" != "cached" ]; then
       if ! build_distro_image "$mode" "$distro"; then
         fail "$mode/$distro - failed to build image"
         ((failed++)) || true
         results+=("✗ $distro (build failed)")
+        rm -rf "$tmpdir"
         continue
       fi
     fi
-
-    local tmpdir
-    tmpdir=$(mktemp -d)
 
     copy_install_scripts "$tmpdir"
     cp "$SCRIPT_DIR/docker-test.sh" "$tmpdir/docker-test.sh"
@@ -962,27 +979,28 @@ batch_mode() {
     local start_time end_time duration
     start_time=$(date +%s)
 
-    local image_to_use
-    image_to_use=$(get_image_tag "$mode" "$distro")
-
     local env_args
     mapfile -t env_args < <(get_env_args)
 
-    if docker run --rm -i \
+    docker run --rm -i \
       "${env_args[@]}" \
       -v "$tmpdir:/test:rw" \
       "$image_to_use" \
-      /test/docker-test.sh perform-test /test/test.log 2>&1 | tee "$tmpdir/output.log"; then
+      /test/docker-test.sh perform-test /test/test.log 2>&1 |
+      add_log_prefix "$distro" "$mode"
+    local container_exit=${PIPESTATUS[0]}
 
-      end_time=$(date +%s)
-      duration=$((end_time - start_time))
-      success "$distro - ${duration}s"
+    end_time=$(date +%s)
+    duration=$((end_time - start_time))
+
+    if [ "$container_exit" -eq 0 ]; then
+      success "$mode/$distro - ${duration}s"
       ((passed++)) || true
       results+=("✓ $distro")
     else
-      end_time=$(date +%s)
-      duration=$((end_time - start_time))
-      fail "$distro - ${duration}s (log: $tmpdir/test.log)"
+      fail "$mode/$distro - ${duration}s (log: $tmpdir/test.log)"
+      ((failed++)) || true
+      results+=("✗ $distro")
       rm -rf "$tmpdir"
       return 1
     fi
@@ -998,7 +1016,7 @@ batch_mode() {
     echo "  $result"
   done
   echo ""
-  info "Passed: $passed"
+  info "Passed: $passed, Failed: $failed"
 }
 
 # ============================================================================
@@ -1170,10 +1188,8 @@ main() {
       fi
     done
 
-    info "Mode: batch"
-    info "Testing: ${distros_to_test[*]}"
+    info "Mode: batch | Distros: ${distros_to_test[*]}"
     [ -n "$cache_packages" ] && info "Image caching enabled"
-    log_env_status
     echo ""
 
     batch_mode "${distros_to_test[@]}"
@@ -1201,8 +1217,7 @@ main() {
       fi
     done
 
-    info "Mode: watch"
-    info "Testing: ${distros_to_test[*]}"
+    info "Mode: watch | Distros: ${distros_to_test[*]}"
     [ -n "$cache_packages" ] && info "Image caching enabled"
     log_env_status
     echo ""
