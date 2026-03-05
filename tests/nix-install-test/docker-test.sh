@@ -1327,8 +1327,9 @@ main() {
     local clean_images=""
 
     if [ "$#" -eq 0 ]; then
-      # Default: clean containers only
+      # Default: clean all (containers and images)
       clean_containers="1"
+      clean_images="1"
     fi
 
     while [ "$#" -gt 0 ]; do
@@ -1354,6 +1355,7 @@ main() {
 
     [ -n "$clean_containers" ] && cleanup_all_containers
     [ -n "$clean_images" ] && cleanup_cached_images
+    exit 0
     ;;
 
   # -------------------------------------------------------------------------
