@@ -215,6 +215,9 @@ try_nix_install() {
     debug "Nix already installed"
   fi
 
+  # Offer to self-heal daemon trust before store-path install.
+  maybe_offer_nix_trust_self_heal
+
   # Get embedded store path for current platform
   debug "Getting embedded store path..."
   local store_path=""
