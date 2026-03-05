@@ -1,10 +1,17 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# openSUSE Leap 15.6 container configured for systemd init.
+# openSUSE Leap 16.0 container configured for systemd init.
 # For use with: podman run --systemd=always --privileged
 
-FROM opensuse/leap:15.6
+FROM opensuse/leap:16.0
+
+# The default cdn.opensuse.org mirror is unreliable in CI/Docker environments.
+# Switch to download.opensuse.org (the official mirror redirector) for stability.
+# Must patch both the service index (which regenerates repos) and the repo files.
+RUN sed -i 's|cdn.opensuse.org|download.opensuse.org|g' \
+        /usr/share/zypp/local/service/openSUSE/repo/repoindex.xml \
+        /etc/zypp/repos.d/*.repo
 
 RUN zypper --non-interactive install \
         bash \
