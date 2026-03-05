@@ -884,6 +884,36 @@ After installation, Nix will:
     if [[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]]; then
       . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
     fi
+
+    # In Docker containers (or other environments without systemd/init), the
+    # nix-installer configures the daemon service but can't actually start it.
+    # Detect this by checking the daemon socket and start it manually if needed.
+    # See: https://github.com/DeterminateSystems/nix-installer/issues/324
+    local daemon_socket="/nix/var/nix/daemon-socket/socket"
+    if [[ ! -S "$daemon_socket" ]]; then
+      debug "Nix daemon socket not found at $daemon_socket, starting daemon manually..."
+      local nix_daemon_bin="/nix/var/nix/profiles/default/bin/nix-daemon"
+      if [[ -x "$nix_daemon_bin" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+          "$nix_daemon_bin" &
+        elif sudo -n true 2>/dev/null; then
+          sudo "$nix_daemon_bin" &
+        else
+          warn "Cannot start nix-daemon: sudo requires a password. Run 'sudo nix-daemon &' manually."
+        fi
+        # Wait for the socket to appear (up to 10 seconds)
+        local wait_count=0
+        while [[ ! -S "$daemon_socket" ]] && [[ $wait_count -lt 20 ]]; do
+          sleep 0.5
+          wait_count=$((wait_count + 1))
+        done
+        if [[ -S "$daemon_socket" ]]; then
+          debug "Nix daemon started successfully"
+        else
+          warn "Nix daemon socket did not appear after 10s"
+        fi
+      fi
+    fi
   fi
 
   info "Nix installed and configured"

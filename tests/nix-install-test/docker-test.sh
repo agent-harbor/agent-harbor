@@ -502,6 +502,8 @@ run_ci_nonroot_test() {
 
   local tmpdir
   tmpdir=$(mktemp -d)
+  # Make tmpdir world-readable so the non-root container user can access it
+  chmod 755 "$tmpdir"
   info "Using temp dir: $tmpdir"
 
   # Copy install scripts and the inner test script into tmpdir for mounting
@@ -509,6 +511,9 @@ run_ci_nonroot_test() {
   cp "$SCRIPT_DIR/nonroot-test-inner.sh" "$tmpdir/test.sh"
   chmod +x "$tmpdir/test.sh"
   touch "$tmpdir/test.log"
+  # Ensure all files and subdirs are readable by the non-root container user
+  chmod -R a+rX "$tmpdir"
+  chmod a+rw "$tmpdir/test.log"
 
   local start_time end_time duration
   start_time=$(date +%s)
