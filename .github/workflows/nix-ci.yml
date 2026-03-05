@@ -117,10 +117,17 @@ jobs:
           CACHIX_URL: https://${{ vars.CACHIX_CACHE }}.cachix.org
         run: |
           mkdir -p /tmp/build-metadata
-          # Build main ah CLI package
+          # Build install-script payload package.
+          # Linux must use agent-harbor-cli so installers include
+          # ah-fs-snapshots-daemon (required for snapshot daemon unit setup).
+          MAIN_PKG=".#packages.${{ matrix.system }}.default"
+          if [[ "${{ matrix.system }}" == "x86_64-linux" ]]; then
+            MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor-cli"
+          fi
+
           ./scripts/nix-pkg-build.sh metadata \
             --output /tmp/build-metadata/${{ matrix.system }}.json \
-            ".#packages.${{ matrix.system }}.default"
+            "$MAIN_PKG"
           # Build ah-agents bundle (for --with-agents install option)
           ./scripts/nix-pkg-build.sh metadata \
             --output /tmp/build-metadata/${{ matrix.system }}-agents.json \
