@@ -915,31 +915,308 @@ nix_profile_install() {
   nix-env -i "$target"
 }
 
+# Track whether we've already offered the Nix trust self-heal during this run.
+NIX_TRUST_PREFLIGHT_DONE="${NIX_TRUST_PREFLIGHT_DONE:-false}"
+
+# Run a command with sudo when needed.
+run_maybe_sudo() {
+  if is_root; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+# Return 0 if current user appears in effective Nix trusted-users.
+nix_current_user_is_trusted() {
+  local current_user trusted_users token group_name
+  current_user="$(id -un 2>/dev/null || true)"
+  if [[ -z "$current_user" ]]; then
+    return 1
+  fi
+
+  trusted_users="$(nix show-config trusted-users 2>/dev/null | sed -n 's/^trusted-users = //p' || true)"
+  if [[ -z "$trusted_users" ]]; then
+    return 1
+  fi
+
+  for token in $trusted_users; do
+    case "$token" in
+    "*")
+      return 0
+      ;;
+    "$current_user")
+      return 0
+      ;;
+    @*)
+      group_name="${token#@}"
+      if id -nG "$current_user" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$group_name"; then
+        return 0
+      fi
+      ;;
+    esac
+  done
+
+  return 1
+}
+
+# Choose the system-level Nix config file to update.
+nix_system_config_file() {
+  if [[ -f /etc/nix/nix.custom.conf ]]; then
+    echo "/etc/nix/nix.custom.conf"
+    return 0
+  fi
+
+  echo "/etc/nix/nix.conf"
+}
+
+# Return 0 if a Nix config file already trusts the specified user.
+nix_config_trusts_user() {
+  local config_file="$1"
+  local user_name="$2"
+
+  # shellcheck disable=SC2016
+  run_maybe_sudo awk -F '=' -v user_name="$user_name" '
+    /^[[:space:]]*(trusted-users|extra-trusted-users)[[:space:]]*=/ {
+      value = $2
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      n = split(value, parts, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) {
+        if (parts[i] == user_name) {
+          found = 1
+          exit
+        }
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$config_file"
+}
+
+# Restart the Nix daemon after system-level config changes.
+restart_nix_daemon() {
+  local os
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+
+  case "$os" in
+  darwin)
+    run_maybe_sudo launchctl kickstart -k system/org.nixos.nix-daemon
+    ;;
+  linux)
+    if has_cmd systemctl; then
+      run_maybe_sudo systemctl restart nix-daemon || run_maybe_sudo systemctl restart nix-daemon.service
+    elif has_cmd service; then
+      run_maybe_sudo service nix-daemon restart
+    else
+      warn "Could not find a service manager to restart nix-daemon"
+      return 1
+    fi
+    ;;
+  *)
+    warn "Unsupported platform for automatic nix-daemon restart: $os"
+    return 1
+    ;;
+  esac
+}
+
+# Try to self-heal Nix trusted-user config and daemon restart.
+configure_nix_trusted_user() {
+  local current_user config_file
+  current_user="$(id -un 2>/dev/null || true)"
+  if [[ -z "$current_user" ]]; then
+    warn "Could not determine current user for Nix trust configuration"
+    return 1
+  fi
+
+  if ! ensure_privileges; then
+    return 1
+  fi
+
+  config_file="$(nix_system_config_file)"
+  info "Using Nix system config: $config_file"
+
+  if ! run_maybe_sudo mkdir -p /etc/nix; then
+    warn "Failed to create /etc/nix"
+    return 1
+  fi
+
+  if ! run_maybe_sudo touch "$config_file"; then
+    warn "Failed to create Nix config file: $config_file"
+    return 1
+  fi
+
+  if nix_config_trusts_user "$config_file" "$current_user"; then
+    info "Nix config already trusts '$current_user'"
+  else
+    if ! printf '\nextra-trusted-users = %s\n' "$current_user" | run_maybe_sudo tee -a "$config_file" >/dev/null; then
+      warn "Failed to update Nix trusted users in $config_file"
+      return 1
+    fi
+    info "Added '$current_user' to extra-trusted-users in $config_file"
+  fi
+
+  info "Restarting nix-daemon..."
+  if ! restart_nix_daemon; then
+    warn "Failed to restart nix-daemon automatically"
+    return 1
+  fi
+
+  # Give launchd/systemd a moment to apply the updated daemon config.
+  sleep 1
+  if nix_current_user_is_trusted; then
+    info "Nix daemon now trusts '$current_user'"
+    return 0
+  fi
+
+  warn "Nix daemon trust check still failing after automatic configuration"
+  return 1
+}
+
+# Offer an interactive self-heal when Nix daemon trust is missing.
+maybe_offer_nix_trust_self_heal() {
+  local current_user os restart_cmd prompt_cmd prompt_intent config_file
+
+  if [[ "${NIX_TRUST_PREFLIGHT_DONE}" == "true" ]]; then
+    return 0
+  fi
+
+  if ! check_nix_installed; then
+    return 0
+  fi
+  if is_root; then
+    return 0
+  fi
+  if nix_current_user_is_trusted; then
+    return 0
+  fi
+  NIX_TRUST_PREFLIGHT_DONE="true"
+
+  current_user="$(id -un 2>/dev/null || echo "<your-user>")"
+  config_file="$(nix_system_config_file)"
+  warn "Nix daemon does not trust user '$current_user'."
+  warn "This can block Cachix and fail installation."
+
+  if [[ "${NO_CONFIRM:-false}" == "true" ]]; then
+    warn "Skipping automatic trust fix in --yes/--no-confirm mode."
+    print_nix_untrusted_user_fix
+    return 0
+  fi
+
+  # Only attempt interactive self-heal when we can reliably access /dev/tty.
+  if ! [[ -t 1 ]] || ! (: </dev/tty) 2>/dev/null; then
+    warn "Skipping automatic trust fix: no interactive terminal available."
+    print_nix_untrusted_user_fix
+    return 0
+  fi
+
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  case "$os" in
+  darwin)
+    restart_cmd="sudo launchctl kickstart -k system/org.nixos.nix-daemon"
+    ;;
+  linux)
+    restart_cmd="sudo systemctl restart nix-daemon"
+    ;;
+  *)
+    restart_cmd="# restart nix-daemon for your platform"
+    ;;
+  esac
+
+  prompt_cmd="sudo sh -c 'echo \"extra-trusted-users = $current_user\" >> $config_file'
+$restart_cmd"
+  prompt_intent="Enable Nix trusted-user access for this installer run
+This updates Nix daemon config to trust '$current_user' and restarts nix-daemon.
+Without this, binary-cache installation can fail on this machine."
+
+  if ! confirm_danger "$prompt_intent" "$prompt_cmd" "y"; then
+    warn "Skipped automatic Nix trust configuration by user choice."
+    return 0
+  fi
+
+  if ! configure_nix_trusted_user; then
+    print_nix_untrusted_user_fix
+  fi
+
+  return 0
+}
+
+# Detect Nix permission errors caused by untrusted users.
+nix_output_indicates_untrusted_user() {
+  local output="$1"
+
+  case "$output" in
+  *"restricted setting and you are not a trusted user"* | *"ignoring untrusted substituter"* | *"you are not a trusted user"*)
+    return 0
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
+# Print remediation steps for non-trusted-user Nix daemon setups.
+print_nix_untrusted_user_fix() {
+  local current_user config_file
+  current_user="$(id -un 2>/dev/null || echo "<your-user>")"
+  config_file="$(nix_system_config_file)"
+
+  error "Nix rejected Cachix cache settings because '$current_user' is not a trusted user."
+  error "Fix this once, then rerun the installer:"
+  error "  sudo sh -c 'echo \"extra-trusted-users = $current_user\" >> $config_file'"
+  case "$(uname -s | tr '[:upper:]' '[:lower:]')" in
+  darwin)
+    error "  sudo launchctl kickstart -k system/org.nixos.nix-daemon"
+    ;;
+  linux)
+    error "  sudo systemctl restart nix-daemon"
+    ;;
+  *)
+    error "  Restart the Nix daemon for your platform"
+    ;;
+  esac
+  error "If needed, adjust your Nix daemon config file manually before rerunning."
+}
+
 # Install from a store path using nix-store -r + nix profile add
 # Returns 0 on success, 1 on failure.
 install_from_store_path() {
   local store_path="$1"
+  local nix_err_file=""
+  local nix_output=""
 
   info "Installing from store path: $store_path"
   debug "Cachix URL: $CACHIX_URL"
 
   # Fetch from binary cache
   debug "Fetching from binary cache with nix-store -r..."
+  nix_err_file="$(mktemp)"
   if ! nix-store -r "$store_path" \
     --option extra-substituters "$CACHIX_URL" \
     --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
-    --option narinfo-cache-negative-ttl 0; then
+    --option narinfo-cache-negative-ttl 0 2> >(tee "$nix_err_file" >&2); then
+    nix_output="$(cat "$nix_err_file")"
+    rm -f "$nix_err_file"
+    if nix_output_indicates_untrusted_user "$nix_output"; then
+      print_nix_untrusted_user_fix
+    fi
     warn "Failed to fetch from binary cache"
     return 1
   fi
+  rm -f "$nix_err_file"
 
   # Add to user profile
+  nix_err_file="$(mktemp)"
   if ! nix_profile_install "$store_path" \
     --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
+    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" 2> >(tee "$nix_err_file" >&2); then
+    nix_output="$(cat "$nix_err_file")"
+    rm -f "$nix_err_file"
+    if nix_output_indicates_untrusted_user "$nix_output"; then
+      print_nix_untrusted_user_fix
+    fi
     warn "Profile install failed, binary available at: $store_path/bin"
     return 1
   fi
+  rm -f "$nix_err_file"
 }
 
 # Note: Git-based flake installation has been removed.
