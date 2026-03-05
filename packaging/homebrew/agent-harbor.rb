@@ -14,6 +14,7 @@
 class AgentHarbor < Formula
   desc "AI coding agent orchestration platform"
   homepage "https://github.com/blocksense-network/agent-harbor"
+  depends_on "tmux"
 
   # The URL and sha256 are updated automatically by the release pipeline.
   # The placeholder values below allow `brew audit` to parse the formula.
