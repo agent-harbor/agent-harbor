@@ -852,6 +852,12 @@ mod tests {
     /// Verifies that component log paths use platform-specific directories.
     #[test]
     fn test_standard_log_path_for_component() {
+        // Isolate this test from dashboard/session env vars set in parent shells.
+        let prev_instance = std::env::var("AH_INSTANCE_NAME").ok();
+        let prev_log_file = std::env::var(AH_LOG_FILE_ENV).ok();
+        std::env::remove_var("AH_INSTANCE_NAME");
+        std::env::remove_var(AH_LOG_FILE_ENV);
+
         // Test that component-specific log paths are generated correctly
         let path = get_standard_log_path_for_component("test-component");
         let path_str = path.to_string_lossy();
@@ -868,6 +874,15 @@ mod tests {
 
         #[cfg(target_os = "windows")]
         assert!(path_str.contains("AppData"));
+
+        match prev_instance {
+            Some(val) => std::env::set_var("AH_INSTANCE_NAME", val),
+            None => std::env::remove_var("AH_INSTANCE_NAME"),
+        }
+        match prev_log_file {
+            Some(val) => std::env::set_var(AH_LOG_FILE_ENV, val),
+            None => std::env::remove_var(AH_LOG_FILE_ENV),
+        }
     }
 
     /// Verifies that AH_INSTANCE_NAME appends the instance name to log filenames.
