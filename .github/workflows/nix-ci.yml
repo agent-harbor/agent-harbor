@@ -346,7 +346,171 @@ jobs:
           retention-days: 7
 
   # ============================================================================
-  # Job 6: Summary
+  # Job 6: Test install script on macOS
+  # Tests macOS installation path (can't use Docker on macOS)
+  # ============================================================================
+  test-macos:
+    if: github.event_name != 'push'
+    needs:
+      - build-install-script
+    runs-on: ghcr.io/cirruslabs/macos-runner:tahoe
+    timeout-minutes: 30
+    steps:
+      - name: List Installed Xcodes
+        run: xcodes installed
+      - name: Select Xcode 26.3
+        run: sudo xcodes select 26.3
+
+      - uses: actions/checkout@v5
+
+      - name: Test install script on macOS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
+          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
+        run: |
+          set -e
+          echo "=== Testing Agent Harbor install script on macOS ==="
+          echo "Architecture: $(uname -m)"
+          echo "macOS version: $(sw_vers -productVersion)"
+          echo ""
+
+          # Run the install script in non-interactive mode
+          NO_CONFIRM=true ./install/install-nix.sh
+
+          # Verify installation
+          echo ""
+          echo "=== Verifying installation ==="
+          # Add Nix profile to PATH
+          if [ -d "$HOME/.nix-profile/bin" ]; then
+            export PATH="$HOME/.nix-profile/bin:$PATH"
+          fi
+          if [ -d "/nix/var/nix/profiles/default/bin" ]; then
+            export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+          fi
+
+          # Verify ah command
+          command -v ah || { echo "ERROR: ah not found in PATH"; exit 1; }
+          ah --version
+          ah health --json
+          echo ""
+          echo "=== macOS install test passed ==="
+
+  # ============================================================================
+  # Job 7: Test install script with non-root user (requires sudo)
+  # Tests that the --extra-conf trusted-users setup works when sudo is required
+  # ============================================================================
+  test-non-root-user:
+    if: github.event_name != 'push'
+    needs:
+      - build-install-script
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Test Nix installation as non-root user
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
+          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
+        run: |
+          # Create a test script that runs as non-root user with sudo available
+          cat > /tmp/test-non-root.sh << 'TESTSCRIPT'
+          #!/bin/bash
+          set -e
+
+          echo "=== Testing Agent Harbor install as non-root user ==="
+          echo "Running as: $(whoami) (UID: $(id -u))"
+          echo "Groups: $(groups)"
+          echo ""
+
+          # Verify we are NOT root
+          if [ "$(id -u)" = "0" ]; then
+            echo "ERROR: This test must run as non-root user"
+            exit 1
+          fi
+
+          # Verify sudo is available
+          if ! command -v sudo >/dev/null 2>&1; then
+            echo "ERROR: sudo not available"
+            exit 1
+          fi
+
+          # Run the install script
+          echo "[1/3] Running install script..."
+          NO_CONFIRM=true /test/install/install-nix.sh
+
+          # Add Nix profile to PATH
+          echo "[2/3] Setting up PATH..."
+          if [ -d "$HOME/.nix-profile/bin" ]; then
+            export PATH="$HOME/.nix-profile/bin:$PATH"
+          fi
+          if [ -d "/nix/var/nix/profiles/default/bin" ]; then
+            export PATH="/nix/var/nix/profiles/default/bin:$PATH"
+          fi
+
+          # Verify installation
+          echo "[3/3] Verifying installation..."
+          command -v ah || { echo "ERROR: ah not found in PATH"; exit 1; }
+          ah --version
+          ah health --json
+
+          echo ""
+          echo "=== Non-root user install test passed ==="
+          TESTSCRIPT
+          chmod +x /tmp/test-non-root.sh
+
+          # Create Dockerfile that sets up non-root user with sudo
+          cat > /tmp/Dockerfile << 'DOCKERFILE'
+          FROM ubuntu:24.04
+
+          # Install dependencies
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+              curl git xz-utils ca-certificates sudo \
+              && rm -rf /var/lib/apt/lists/*
+
+          # Create non-root user with sudo access (no password)
+          RUN useradd -m -s /bin/bash testuser \
+              && echo "testuser ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers
+
+          # Switch to non-root user
+          USER testuser
+          WORKDIR /home/testuser
+          DOCKERFILE
+
+          # Build the test image
+          echo "Building Docker image with non-root user..."
+          docker build -t ah-test-nonroot -f /tmp/Dockerfile /tmp
+
+          # Copy install scripts to temp directory
+          mkdir -p /tmp/install-test/install/lib
+          cp ./install/install-nix.sh /tmp/install-test/install/
+          cp ./install/lib/common.sh /tmp/install-test/install/lib/
+
+          # Run the test
+          echo ""
+          echo "Running install test as non-root user..."
+          docker run --rm \
+            -e "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
+            -e "STORE_PATH_x86_64_linux=${STORE_PATH_x86_64_linux:-}" \
+            -e "STORE_PATH_aarch64_darwin=${STORE_PATH_aarch64_darwin:-}" \
+            -v /tmp/install-test:/test:ro \
+            -v /tmp/test-non-root.sh:/test-non-root.sh:ro \
+            ah-test-nonroot \
+            /test-non-root.sh
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rmi ah-test-nonroot || true
+          rm -rf /tmp/install-test /tmp/test-non-root.sh /tmp/Dockerfile || true
+
+  # ============================================================================
+  # Job 8: Summary
   # ============================================================================
   summary:
     if: github.event_name != 'push' && always()
@@ -355,6 +519,8 @@ jobs:
       - build-package
       - build-install-script
       - test-distro
+      - test-macos
+      - test-non-root-user
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
       - uses: actions/checkout@v5
@@ -379,7 +545,7 @@ jobs:
           ./scripts/nix-pkg-build.sh comment \
             --format summary \
             --deployment-url "${{ needs.build-install-script.outputs.deployment-url }}" \
-            --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }},Distro Tests=${{ needs.test-distro.result }}" \
+            --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }},Distro Tests=${{ needs.test-distro.result }},macOS Test=${{ needs.test-macos.result }},Non-Root Test=${{ needs.test-non-root-user.result }}" \
             ./build-metadata/x86_64-linux.json \
             ./build-metadata/aarch64-darwin.json \
             >> "$GITHUB_STEP_SUMMARY"
