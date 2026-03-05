@@ -15,6 +15,28 @@ use std::path::PathBuf;
 use std::process::Command;
 use tempfile::TempDir;
 
+struct EnvVarSnapshot {
+    key: &'static str,
+    value: Option<String>,
+}
+
+impl EnvVarSnapshot {
+    fn clear(key: &'static str) -> Self {
+        let value = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self { key, value }
+    }
+}
+
+impl Drop for EnvVarSnapshot {
+    fn drop(&mut self) {
+        match &self.value {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 /// Build the test binaries if they don't exist
 fn ensure_test_binaries_built() {
     let status = Command::new("cargo")
@@ -103,6 +125,8 @@ fn test_exec_logging_both_processes_log_to_same_file() {
 #[test]
 fn test_exec_logging_with_changed_home_env() {
     ensure_test_binaries_built();
+    let _ah_log_file = EnvVarSnapshot::clear(ah_logging::AH_LOG_FILE_ENV);
+    let _instance_name = EnvVarSnapshot::clear("AH_INSTANCE_NAME");
 
     let parent_binary = test_binary_path("exec-test-parent-cli");
     let child_binary = test_binary_path("exec-test-child-cli");
@@ -113,7 +137,7 @@ fn test_exec_logging_with_changed_home_env() {
     // Get the standard log path BEFORE running (this is where parent logs).
     // Use the logging library's own path resolution to stay consistent across
     // platforms (macOS uses ~/Library/Logs/, Linux uses ~/.local/share/).
-    let parent_log = ah_logging::get_standard_log_path();
+    let parent_log = ah_logging::get_standard_log_path_for_component("agent-harbor");
 
     // Ensure the parent log directory exists
     if let Some(parent_dir) = parent_log.parent() {
@@ -129,6 +153,8 @@ fn test_exec_logging_with_changed_home_env() {
         .env("TEST_CHANGE_HOME", "1")
         // Override the temp session home path
         .env("TEST_SESSION_HOME", session_home.path().to_str().unwrap())
+        .env_remove(ah_logging::AH_LOG_FILE_ENV)
+        .env_remove("AH_INSTANCE_NAME")
         .status()
         .expect("Failed to run parent binary");
 
