@@ -233,6 +233,12 @@ try_nix_install() {
     return 1
   fi
 
+  # tmux is required for dashboard/session management.
+  if ! ensure_tmux_installed; then
+    warn "tmux installation failed"
+    return 1
+  fi
+
   info "Nix installation completed successfully"
   return 0
 }

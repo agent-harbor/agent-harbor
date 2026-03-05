@@ -67,6 +67,11 @@ run_nix_install_internal() {
       error "Store path installation failed"
       return 1
     fi
+    # tmux is required for dashboard/session management.
+    if ! ensure_tmux_installed; then
+      error "tmux installation failed"
+      return 1
+    fi
   else
     error "No store path available for installation"
     return 1
