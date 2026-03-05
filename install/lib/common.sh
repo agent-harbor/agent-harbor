@@ -1020,7 +1020,7 @@ restart_nix_daemon() {
 
 # Try to self-heal Nix trusted-user config and daemon restart.
 configure_nix_trusted_user() {
-  local current_user config_file
+  local current_user config_file attempt max_attempts
   current_user="$(id -un 2>/dev/null || true)"
   if [[ -z "$current_user" ]]; then
     warn "Could not determine current user for Nix trust configuration"
@@ -1060,12 +1060,18 @@ configure_nix_trusted_user() {
     return 1
   fi
 
-  # Give launchd/systemd a moment to apply the updated daemon config.
-  sleep 1
-  if nix_current_user_is_trusted; then
-    info "Nix daemon now trusts '$current_user'"
-    return 0
-  fi
+  # launchd/systemd reload can be asynchronous on some hosts.
+  # Poll briefly instead of using a single fixed sleep.
+  max_attempts=10
+  attempt=1
+  while [[ $attempt -le $max_attempts ]]; do
+    if nix_current_user_is_trusted; then
+      info "Nix daemon now trusts '$current_user'"
+      return 0
+    fi
+    sleep 1
+    attempt=$((attempt + 1))
+  done
 
   warn "Nix daemon trust check still failing after automatic configuration"
   return 1
@@ -1133,7 +1139,7 @@ Without this, binary-cache installation can fail on this machine."
   fi
 
   if ! configure_nix_trusted_user; then
-    print_nix_untrusted_user_fix
+    print_nix_untrusted_user_fix_warning
   fi
 
   return 0
@@ -1210,26 +1216,39 @@ nix_output_indicates_untrusted_user() {
 }
 
 # Print remediation steps for non-trusted-user Nix daemon setups.
-print_nix_untrusted_user_fix() {
+print_nix_untrusted_user_fix_inner() {
+  local log_fn="${1:-error}"
   local current_user config_file
   current_user="$(id -un 2>/dev/null || echo "<your-user>")"
   config_file="$(nix_system_config_file)"
 
-  error "Nix rejected Cachix cache settings because '$current_user' is not a trusted user."
-  error "Fix this once, then rerun the installer:"
-  error "  sudo sh -c 'echo \"extra-trusted-users = $current_user\" >> $config_file'"
+  "$log_fn" "Nix rejected Cachix cache settings because '$current_user' is not a trusted user."
+  "$log_fn" "Fix this once, then rerun the installer:"
+  "$log_fn" "  sudo sh -c 'echo \"extra-trusted-users = $current_user\" >> $config_file'"
   case "$(uname -s | tr '[:upper:]' '[:lower:]')" in
   darwin)
-    error "  sudo launchctl kickstart -k system/org.nixos.nix-daemon"
+    "$log_fn" "  sudo launchctl kickstart -k system/org.nixos.nix-daemon"
     ;;
   linux)
-    error "  sudo systemctl restart nix-daemon"
+    "$log_fn" "  sudo systemctl restart nix-daemon"
     ;;
   *)
-    error "  Restart the Nix daemon for your platform"
+    "$log_fn" "  Restart the Nix daemon for your platform"
     ;;
   esac
-  error "If needed, adjust your Nix daemon config file manually before rerunning."
+  "$log_fn" "If needed, adjust your Nix daemon config file manually before rerunning."
+}
+
+# Print hard remediation errors after an actual Nix command fails due to trust.
+print_nix_untrusted_user_fix() {
+  print_nix_untrusted_user_fix_inner error
+}
+
+# Print softer remediation guidance when preflight self-heal cannot be verified yet.
+print_nix_untrusted_user_fix_warning() {
+  warn "Nix trust self-heal could not be verified immediately after restarting nix-daemon."
+  warn "Continuing installation. If a later Nix command reports an untrusted user, run:"
+  print_nix_untrusted_user_fix_inner warn
 }
 
 # Install from a store path using nix-store -r + nix profile add
