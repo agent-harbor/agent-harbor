@@ -1294,6 +1294,130 @@ install_from_store_path() {
   rm -f "$nix_err_file"
 }
 
+# Install/refresh the systemd unit for ah-fs-snapshots-daemon when using
+# non-package Linux installs (Nix profile/store-path). Native packages already
+# ship this unit via package metadata.
+setup_snapshot_daemon_systemd_unit_for_nix_profile() {
+  local store_path="${1:-}"
+  local os
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+
+  if [[ "$os" != "linux" ]]; then
+    return 0
+  fi
+
+  local daemon_bin=""
+  if [[ -n "$store_path" ]] && [[ -x "$store_path/bin/ah-fs-snapshots-daemon" ]]; then
+    daemon_bin="$store_path/bin/ah-fs-snapshots-daemon"
+  elif has_cmd ah-fs-snapshots-daemon; then
+    daemon_bin="$(command -v ah-fs-snapshots-daemon)"
+  else
+    warn "Skipping snapshot daemon systemd setup: ah-fs-snapshots-daemon not found"
+    return 0
+  fi
+
+  local unit_path="/etc/systemd/system/ah-fs-snapshots-daemon.service"
+  local tmp_unit
+  if ! tmp_unit="$(mktemp)"; then
+    warn "Skipping snapshot daemon systemd setup: failed to create temporary file"
+    return 0
+  fi
+
+  cat >"$tmp_unit" <<EOF
+[Unit]
+Description=Agent Harbor Filesystem Snapshots Daemon
+Documentation=https://github.com/agent-harbor/agent-harbor
+Documentation=man:ah-fs-snapshots-daemon(1)
+After=network.target local-fs.target
+Wants=zfs.target
+
+[Service]
+Type=simple
+ExecStart=$daemon_bin
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=no
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=/mnt /var/lib/agent-harbor /run/agent-harbor
+RestrictAddressFamilies=AF_UNIX AF_LOCAL
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ah-fs-snapshots-daemon
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  if is_root; then
+    if ! mkdir -p /etc/systemd/system; then
+      warn "Failed to create /etc/systemd/system for snapshot daemon unit"
+      rm -f "$tmp_unit"
+      return 0
+    fi
+    if ! cp "$tmp_unit" "$unit_path"; then
+      warn "Failed to install snapshot daemon unit at $unit_path"
+      rm -f "$tmp_unit"
+      return 0
+    fi
+    if ! chmod 0644 "$unit_path"; then
+      warn "Failed to set permissions on $unit_path"
+      rm -f "$tmp_unit"
+      return 0
+    fi
+  else
+    if ! has_cmd sudo; then
+      warn "Skipping snapshot daemon systemd setup: sudo is required"
+      rm -f "$tmp_unit"
+      return 0
+    fi
+    if ! sudo -v >/dev/null 2>&1; then
+      warn "Skipping snapshot daemon systemd setup: sudo authentication failed"
+      rm -f "$tmp_unit"
+      return 0
+    fi
+    if ! sudo mkdir -p /etc/systemd/system; then
+      warn "Failed to create /etc/systemd/system for snapshot daemon unit"
+      rm -f "$tmp_unit"
+      return 0
+    fi
+    if ! sudo cp "$tmp_unit" "$unit_path"; then
+      warn "Failed to install snapshot daemon unit at $unit_path"
+      rm -f "$tmp_unit"
+      return 0
+    fi
+    if ! sudo chmod 0644 "$unit_path"; then
+      warn "Failed to set permissions on $unit_path"
+      rm -f "$tmp_unit"
+      return 0
+    fi
+  fi
+  rm -f "$tmp_unit"
+
+  info "Installed snapshot daemon systemd unit: $unit_path"
+  info "Configured ExecStart=$daemon_bin"
+
+  if has_cmd systemctl; then
+    if is_root; then
+      if ! systemctl daemon-reload; then
+        warn "Failed to reload systemd daemon (unit file was still installed)"
+      fi
+      info "Enable and start it with: systemctl enable --now ah-fs-snapshots-daemon"
+    else
+      if ! sudo systemctl daemon-reload; then
+        warn "Failed to reload systemd daemon (unit file was still installed)"
+      fi
+      info "Enable and start it with: sudo systemctl enable --now ah-fs-snapshots-daemon"
+    fi
+  else
+    warn "systemctl not found; installed unit but could not run daemon-reload"
+  fi
+
+  return 0
+}
+
 # Note: Git-based flake installation has been removed.
 # The installer only supports binary cache installation via nix-store.
 # This ensures fast, reproducible installs without requiring source builds.
