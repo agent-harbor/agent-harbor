@@ -319,24 +319,22 @@ jobs:
           restore-keys: |
             docker-cache-${{ matrix.mode }}-${{ matrix.distro }}-
 
+      # Docker image caching (only for docker-based modes, not podman-systemd)
       - name: Load cached images
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        if: ${{ github.event.inputs.cache_packages != 'false' && matrix.mode != 'podman-systemd' }}
         run: ./scripts/ci-docker-cache.sh load -n "${{ matrix.mode }}-${{ matrix.distro }}" -v || true
 
       - name: Pre-build cached base image
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        if: ${{ github.event.inputs.cache_packages != 'false' && matrix.mode != 'podman-systemd' }}
         run: |
           # Build the cached base image for this mode/distro
           ./tests/nix-install-test/docker-test.sh build --mode=${{ matrix.mode }} ${{ matrix.distro }}
           echo "::group::After build - Docker/Podman images"
           docker images | grep ah-test-base || echo "No ah-test-base Docker images found"
-          if command -v podman >/dev/null 2>&1; then
-            podman images | grep ah-test-base || echo "No ah-test-base Podman images found"
-          fi
           echo "::endgroup::"
 
       - name: Save cached images
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        if: ${{ github.event.inputs.cache_packages != 'false' && matrix.mode != 'podman-systemd' }}
         run: ./scripts/ci-docker-cache.sh save -n "${{ matrix.mode }}-${{ matrix.distro }}" -i "ah-test-base-${{ matrix.mode }}-${{ matrix.distro }}" -v
 
       - name: Test Nix installation

@@ -110,7 +110,8 @@ get_image_tag() {
   echo "${IMAGE_PREFIX}${mode}-${distro}"
 }
 
-# Build the Docker image for a mode and distro from its Dockerfile.
+# Build the container image for a mode and distro from its Dockerfile.
+# Uses podman for podman-systemd mode, docker for others.
 # Usage: build_distro_image "docker-root" "ubuntu-24.04" [--no-cache] [--pull]
 build_distro_image() {
   local mode="$1"
@@ -128,21 +129,36 @@ build_distro_image() {
   tag=$(get_image_tag "$mode" "$distro")
 
   info "Building image $tag from $dockerfile..."
-  docker build \
-    "${extra_args[@]}" \
-    -f "$dockerfile" \
-    -t "$tag" \
-    "$DOCKERFILES_DIR/$mode"
+
+  # Use podman for podman-systemd mode, docker for others
+  if [ "$mode" = "podman-systemd" ]; then
+    podman build \
+      "${extra_args[@]}" \
+      -f "$dockerfile" \
+      -t "$tag" \
+      "$DOCKERFILES_DIR/$mode"
+  else
+    docker build \
+      "${extra_args[@]}" \
+      -f "$dockerfile" \
+      -t "$tag" \
+      "$DOCKERFILES_DIR/$mode"
+  fi
 }
 
 # Check if an image exists for the given mode and distro.
+# Uses podman for podman-systemd mode, docker for others.
 # Usage: has_image "docker-root" "ubuntu-24.04"
 has_image() {
   local mode="$1"
   local distro="$2"
   local tag
   tag=$(get_image_tag "$mode" "$distro")
-  docker image inspect "$tag" >/dev/null 2>&1
+  if [ "$mode" = "podman-systemd" ]; then
+    podman image inspect "$tag" >/dev/null 2>&1
+  else
+    docker image inspect "$tag" >/dev/null 2>&1
+  fi
 }
 
 # ============================================================================
