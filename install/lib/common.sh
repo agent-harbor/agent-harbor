@@ -822,6 +822,12 @@ install_nix() {
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
   current_user="$(id -un 2>/dev/null || echo "")"
 
+  # Warn if we couldn't determine current user - this is critical for trusted-users setup
+  if [[ -z "$current_user" ]]; then
+    warn "Could not determine current username. Cachix cache access may fail."
+    warn "You may need to manually add yourself to trusted-users in /etc/nix/nix.conf"
+  fi
+
   # Build --extra-conf content for /etc/nix/nix.conf
   # This configures the system-level Nix settings at install time,
   # ensuring the user is trusted before any post-install commands run.
@@ -836,16 +842,17 @@ install_nix() {
   fi
 
   # Build the command description based on platform
+  # Note: We show a simplified command for confirmation; actual command includes
+  # --extra-conf with Nix configuration that's an implementation detail.
   local nix_installer_cmd
   local intent="Install Nix package manager"
-  local planner_args="--no-confirm --extra-conf \"...\""
 
   case "$os" in
   linux)
-    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install linux $planner_args --init none"
+    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install linux --no-confirm --init none"
     ;;
   darwin)
-    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install macos $planner_args"
+    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install macos --no-confirm"
     ;;
   *)
     error "Unsupported platform for Nix installation: $os"

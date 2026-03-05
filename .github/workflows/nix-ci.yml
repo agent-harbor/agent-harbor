@@ -348,6 +348,8 @@ jobs:
   # ============================================================================
   # Job 6: Test install script on macOS
   # Tests macOS installation path (can't use Docker on macOS)
+  # Note: Uses ghcr.io/cirruslabs/macos-runner for consistency with build-package
+  # job, which also uses this runner for macOS builds.
   # ============================================================================
   test-macos:
     if: github.event_name != 'push'
@@ -542,10 +544,18 @@ jobs:
 
       - name: Generate Summary
         run: |
+          # Build job status string
+          JOB_STATUS="Build Devshells=${{ needs.build-devshell.result }}"
+          JOB_STATUS+=",Build Packages=${{ needs.build-package.result }}"
+          JOB_STATUS+=",Build Install Script=${{ needs.build-install-script.result }}"
+          JOB_STATUS+=",Distro Tests=${{ needs.test-distro.result }}"
+          JOB_STATUS+=",macOS Test=${{ needs.test-macos.result }}"
+          JOB_STATUS+=",Non-Root Test=${{ needs.test-non-root-user.result }}"
+
           ./scripts/nix-pkg-build.sh comment \
             --format summary \
             --deployment-url "${{ needs.build-install-script.outputs.deployment-url }}" \
-            --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }},Distro Tests=${{ needs.test-distro.result }},macOS Test=${{ needs.test-macos.result }},Non-Root Test=${{ needs.test-non-root-user.result }}" \
+            --job-status "$JOB_STATUS" \
             ./build-metadata/x86_64-linux.json \
             ./build-metadata/aarch64-darwin.json \
             >> "$GITHUB_STEP_SUMMARY"
