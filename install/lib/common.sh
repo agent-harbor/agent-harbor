@@ -872,8 +872,14 @@ After installation, Nix will:
 
   info "Installing Nix package manager..."
 
-  # Execute via eval to preserve quoting of the multi-line --extra-conf value
-  if ! eval "$nix_installer_cmd"; then
+  # Execute via eval to preserve quoting of the multi-line --extra-conf value.
+  # Filter out the nix-installer self-test warning about daemon socket.
+  # The self-test runs before the daemon is started (we start it manually below
+  # in Docker containers), producing a scary but harmless warning about not
+  # being able to connect to '/nix/var/nix/daemon-socket/socket'.
+  eval "$nix_installer_cmd" 2>&1 | grep -v 'WARN SelfTest.*daemon-socket/socket'
+  local installer_exit="${PIPESTATUS[0]}"
+  if [[ "$installer_exit" -ne 0 ]]; then
     error "Nix installer failed"
     return 1
   fi
