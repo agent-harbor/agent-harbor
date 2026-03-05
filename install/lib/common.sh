@@ -816,24 +816,41 @@ install_nix() {
   local os
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
 
-  # Build the command description based on platform
-  local nix_installer_cmd
-  local intent="Install Nix package manager"
+  # Build extra-conf with all Nix settings for /etc/nix/nix.conf
+  # The --extra-conf flag appends lines to the system nix.conf during installation.
+  # See: https://github.com/NixOS/nix-installer?tab=readme-ov-file#installation-nix-installer-install
+  # Resolve the current username; fall back to whoami if $USER is unset (e.g. in Docker)
+  local current_user="${USER:-$(whoami)}"
 
+  local extra_conf
+  extra_conf="trusted-users = root $current_user
+experimental-features = nix-command flakes
+extra-substituters = $CACHIX_URL
+extra-trusted-public-keys = $CACHIX_KEY
+narinfo-cache-negative-ttl = 0"
+
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    extra_conf+=$'\n'"access-tokens = github.com=$GITHUB_TOKEN"
+  fi
+
+  # Build the full installer command based on platform
+  local nix_installer_cmd="fetch https://artifacts.nixos.org/nix-installer | sh -s -- install"
   case "$os" in
   linux)
-    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install linux --no-confirm --init none"
+    nix_installer_cmd+=" linux --init none"
     ;;
   darwin)
-    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install macos --no-confirm"
+    nix_installer_cmd+=" macos"
     ;;
   *)
     error "Unsupported platform for Nix installation: $os"
     return 1
     ;;
   esac
+  nix_installer_cmd+=" --no-confirm --extra-conf '$extra_conf'"
 
   # Add context about what Nix is
+  local intent="Install Nix package manager"
   local full_intent
   full_intent="$intent
 This will install the Nix package manager from the official NixOS installer.
@@ -842,6 +859,8 @@ will allow Agent Harbor to be installed from our binary cache.
 After installation, Nix will:
 - Create /nix directory for storing packages
 - Configure the Nix daemon and nixbld users for multi-user builds
+- Set trusted-users to 'root $current_user' in /etc/nix/nix.conf
+- Enable flakes and the nix-command experimental features
 - Add Cachix binary cache for faster Agent Harbor installs"
 
   # Confirm before installing Nix
@@ -853,20 +872,11 @@ After installation, Nix will:
 
   info "Installing Nix package manager..."
 
-  case "$os" in
-  linux)
-    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install linux --no-confirm --init none; then
-      error "Nix installer failed on Linux"
-      return 1
-    fi
-    ;;
-  darwin)
-    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install macos --no-confirm; then
-      error "Nix installer failed on macOS"
-      return 1
-    fi
-    ;;
-  esac
+  # Execute via eval to preserve quoting of the multi-line --extra-conf value
+  if ! eval "$nix_installer_cmd"; then
+    error "Nix installer failed"
+    return 1
+  fi
 
   # Source the Nix environment (Linux only)
   if [[ "$os" == "linux" ]]; then
@@ -875,20 +885,6 @@ After installation, Nix will:
       . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
     fi
   fi
-
-  # Configure Nix
-  mkdir -p ~/.config/nix
-
-  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    echo "access-tokens = github.com=$GITHUB_TOKEN" >>~/.config/nix/nix.conf
-  fi
-
-  cat >>~/.config/nix/nix.conf <<EOF
-experimental-features = nix-command flakes
-extra-substituters = $CACHIX_URL
-extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY
-narinfo-cache-negative-ttl = 0
-EOF
 
   info "Nix installed and configured"
 }
@@ -926,19 +922,16 @@ install_from_store_path() {
   debug "Cachix URL: $CACHIX_URL"
 
   # Fetch from binary cache
+  # Note: extra-substituters, extra-trusted-public-keys, and narinfo-cache-negative-ttl
+  # are already configured in /etc/nix/nix.conf via --extra-conf during Nix installation.
   debug "Fetching from binary cache with nix-store -r..."
-  if ! nix-store -r "$store_path" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
-    --option narinfo-cache-negative-ttl 0; then
+  if ! nix-store -r "$store_path"; then
     warn "Failed to fetch from binary cache"
     return 1
   fi
 
   # Add to user profile
-  if ! nix_profile_install "$store_path" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
+  if ! nix_profile_install "$store_path"; then
     warn "Profile install failed, binary available at: $store_path/bin"
     return 1
   fi
