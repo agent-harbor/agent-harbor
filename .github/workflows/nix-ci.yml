@@ -349,7 +349,7 @@ jobs:
           if [[ "${{ github.event.inputs.cache_packages }}" != "false" ]]; then
             CACHE_FLAG="--cache"
           fi
-          ./tests/nix-install-test/docker-test.sh ci --mode=${{ matrix.mode }} $CACHE_FLAG ${{ matrix.distro }}
+          ./tests/nix-install-test/docker-test.sh run --mode=${{ matrix.mode }} $CACHE_FLAG ${{ matrix.distro }}
 
       - name: Upload test logs
         if: failure()

@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 # Docker-based Nix package installation testing across multiple Linux distributions
-# v5 with command-based CLI, per-mode Dockerfile directories, and watch mode
+# v6 with unified run command supporting all modes
 #
 # Supports three test modes, each with its own Dockerfile directory:
 #   - docker-root:    Standard root user test (dockerfiles/docker-root/)
@@ -14,18 +14,17 @@
 # Each Dockerfile contains the FROM directive and pre-installs native dependencies.
 #
 # Usage:
-#   ./docker-test.sh run [distros...]              # Sequential batch mode (docker-root)
-#   ./docker-test.sh watch [distros...]            # Watch mode with live updates
-#   ./docker-test.sh ci --mode=MODE <distro>       # CI mode with specific mode
-#   ./docker-test.sh matrix [--max=N] [distros...] # Output JSON matrix for GHA
-#   ./docker-test.sh build [distros...]            # Build images only
-#   ./docker-test.sh list                          # List available distros
-#   ./docker-test.sh clean [--all|--images]        # Clean containers/images
+#   ./docker-test.sh run [--mode=MODE] [distros...] # Sequential test (all modes)
+#   ./docker-test.sh watch [distros...]             # Watch mode (docker-root only)
+#   ./docker-test.sh matrix [--max=N] [distros...]  # Output JSON matrix for GHA
+#   ./docker-test.sh build [distros...]             # Build images only
+#   ./docker-test.sh list                           # List available distros
+#   ./docker-test.sh clean [--all|--images]         # Clean containers/images
 #
 # Examples:
 #   GITHUB_TOKEN=$(gh auth token) ./docker-test.sh run
-#   ./docker-test.sh watch ubuntu-24.04 debian-12
-#   ./docker-test.sh ci --mode=docker-nonroot ubuntu-24.04
+#   ./docker-test.sh run --mode=docker-nonroot ubuntu-24.04 debian-12
+#   ./docker-test.sh run --mode=podman-systemd fedora-41
 
 set -euo pipefail
 
@@ -426,175 +425,6 @@ output_ci_matrix() {
   echo "]}"
 }
 
-# CI mode: run single mode+distro test with plain output
-# Usage: run_ci_test MODE DISTRO [USE_CACHE]
-run_ci_test() {
-  local mode="$1"
-  local distro="$2"
-  local use_cache="${3:-}"
-
-  # Validate mode+distro combination
-  if ! distro_supports_mode "$mode" "$distro"; then
-    die "Distro '$distro' does not support mode '$mode' (no Dockerfile at $DOCKERFILES_DIR/$mode/$distro.dockerfile)"
-  fi
-
-  local tmpdir
-  tmpdir=$(mktemp -d)
-
-  # Determine which image to use
-  local image_to_use
-  image_to_use=$(get_image_tag "$mode" "$distro")
-
-  local gh_token_status="not provided"
-  [ -n "${GITHUB_TOKEN:-}" ] && gh_token_status="provided"
-
-  local image_status="building"
-  if [ -n "$use_cache" ] && has_image "$mode" "$distro"; then
-    image_status="cached"
-  fi
-
-  gha_group "Test Setup"
-  info "┌───────────────────────────────────────────────────────────────"
-  info "│ mode:         $mode"
-  info "│ distro:       $distro"
-  info "│ image:        $image_to_use ($image_status)"
-  info "│ tmpdir:       $tmpdir"
-  info "│ use_cache:    ${use_cache:-false}"
-  info "│ github_token: $gh_token_status"
-  info "└───────────────────────────────────────────────────────────────"
-  gha_endgroup
-
-  # Build image if not cached
-  if [ "$image_status" != "cached" ]; then
-    gha_group "Build Image"
-    if ! build_distro_image "$mode" "$distro"; then
-      error "Failed to build image for $mode/$distro"
-      rm -rf "$tmpdir"
-      return 1
-    fi
-    gha_endgroup
-  fi
-
-  copy_install_scripts "$tmpdir"
-
-  # Use mode-specific test script if available
-  case "$mode" in
-  docker-nonroot)
-    cp "$SCRIPT_DIR/nonroot-test-inner.sh" "$tmpdir/test.sh"
-    chmod +x "$tmpdir/test.sh"
-    ;;
-  podman-systemd)
-    cp "$SCRIPT_DIR/podman-systemd-test-inner.sh" "$tmpdir/test.sh"
-    chmod +x "$tmpdir/test.sh"
-    ;;
-  *)
-    cp "$SCRIPT_DIR/docker-test.sh" "$tmpdir/docker-test.sh"
-    chmod +x "$tmpdir/docker-test.sh"
-    ;;
-  esac
-  touch "$tmpdir/test.log"
-  chmod -R a+rX "$tmpdir"
-  chmod a+rw "$tmpdir/test.log"
-
-  local start_time end_time duration
-  start_time=$(date +%s)
-
-  local container_name
-  container_name="${CONTAINER_PREFIX}ci-$mode-$(date +%s)"
-  local exit_code=0
-
-  local env_args
-  mapfile -t env_args < <(get_env_args)
-
-  # Mode-specific container execution
-  case "$mode" in
-  podman-systemd)
-    gha_group "Podman Run (systemd)"
-    info "Starting container with systemd init..."
-
-    if ! podman run -d \
-      --name "$container_name" \
-      --systemd=always \
-      --privileged \
-      "${env_args[@]}" \
-      -v "$tmpdir:/test:rw" \
-      "$image_to_use" 2>&1; then
-      error "Failed to start container"
-      exit_code=1
-    fi
-
-    if [ "$exit_code" -eq 0 ]; then
-      info "Waiting for systemd to initialize..."
-      local wait_count=0
-      while [ "$wait_count" -lt 30 ]; do
-        if podman exec "$container_name" systemctl is-system-running --wait 2>/dev/null; then
-          info "Systemd is ready"
-          break
-        fi
-        local status
-        status=$(podman exec "$container_name" systemctl is-system-running 2>/dev/null || true)
-        if [ "$status" = "running" ] || [ "$status" = "degraded" ]; then
-          info "Systemd is ready (status: $status)"
-          break
-        fi
-        sleep 1
-        wait_count=$((wait_count + 1))
-      done
-
-      if [ "$wait_count" -ge 30 ]; then
-        warn "Timeout waiting for systemd, proceeding anyway..."
-      fi
-
-      info "Running test script..."
-      podman exec "$container_name" /test/test.sh /test/test.log 2>&1 |
-        add_log_prefix "$distro" "$mode"
-      if [ "${PIPESTATUS[0]}" -ne 0 ]; then
-        exit_code=1
-      fi
-    fi
-
-    gha_endgroup
-    ;;
-  *)
-    gha_group "Docker Run ($mode)"
-    info "Starting container..."
-
-    docker run --rm \
-      --name "$container_name" \
-      "${env_args[@]}" \
-      -v "$tmpdir:/test:rw" \
-      "$image_to_use" \
-      /test/docker-test.sh perform-test /test/test.log 2>&1 |
-      add_log_prefix "$distro" "$mode"
-    if [ "${PIPESTATUS[0]}" -ne 0 ]; then
-      exit_code=1
-    fi
-
-    gha_endgroup
-    ;;
-  esac
-
-  end_time=$(date +%s)
-  duration=$((end_time - start_time))
-
-  # Cleanup
-  if [ "$mode" = "podman-systemd" ]; then
-    podman stop "$container_name" 2>/dev/null || true
-    podman rm -f "$container_name" 2>/dev/null || true
-  fi
-  rm -rf "$tmpdir"
-
-  if [ "$exit_code" -eq 0 ]; then
-    gha_notice "✓ $mode/$distro passed (${duration}s)"
-    success "$mode/$distro - ${duration}s"
-    return 0
-  else
-    gha_error "✗ $mode/$distro failed (${duration}s)"
-    fail "$mode/$distro - ${duration}s"
-    return 1
-  fi
-}
-
 # Perform the actual Nix + Agent Harbor installation test.
 # Called when running inside a container with the `perform-test` command.
 # Usage: docker-test.sh perform-test /path/to/log/file
@@ -925,87 +755,219 @@ print_status() {
 }
 
 # ============================================================================
-# Batch mode (sequential)
+# Batch mode (sequential) - runs multiple distros using run_single_test
 # ============================================================================
 
-batch_mode() {
-  local distros=("$@")
-  local mode="docker-root" # Batch mode uses docker-root
-  local passed=0 failed=0
-  local results=()
+# Run a single mode+distro test. This is the core test execution function.
+# Supports all modes: docker-root, docker-nonroot, podman-systemd.
+# Usage: run_single_test MODE DISTRO [USE_CACHE]
+run_single_test() {
+  local mode="$1"
+  local distro="$2"
+  local use_cache="${3:-}"
 
-  info "Testing ${#distros[@]} distributions sequentially (mode: $mode)..."
-  echo ""
+  # Validate mode+distro combination
+  if ! distro_supports_mode "$mode" "$distro"; then
+    die "Distro '$distro' does not support mode '$mode' (no Dockerfile at $DOCKERFILES_DIR/$mode/$distro.dockerfile)"
+  fi
 
-  for distro in "${distros[@]}"; do
-    local image_to_use
-    image_to_use=$(get_image_tag "$mode" "$distro")
+  local tmpdir
+  tmpdir=$(mktemp -d)
 
-    local image_status="building"
-    if has_image "$mode" "$distro"; then
-      image_status="cached"
+  # Determine which image to use
+  local image_to_use
+  image_to_use=$(get_image_tag "$mode" "$distro")
+
+  local gh_token_status="not provided"
+  [ -n "${GITHUB_TOKEN:-}" ] && gh_token_status="provided"
+
+  local image_status="building"
+  if [ -n "$use_cache" ] && has_image "$mode" "$distro"; then
+    image_status="cached"
+  fi
+
+  gha_group "Test Setup: $mode/$distro"
+  info "┌───────────────────────────────────────────────────────────────"
+  info "│ mode:         $mode"
+  info "│ distro:       $distro"
+  info "│ image:        $image_to_use ($image_status)"
+  info "│ tmpdir:       $tmpdir"
+  info "│ use_cache:    ${use_cache:-false}"
+  info "│ github_token: $gh_token_status"
+  info "└───────────────────────────────────────────────────────────────"
+  gha_endgroup
+
+  # Build image if not cached
+  if [ "$image_status" != "cached" ]; then
+    gha_group "Build Image: $mode/$distro"
+    if ! build_distro_image "$mode" "$distro"; then
+      error "Failed to build image for $mode/$distro"
+      rm -rf "$tmpdir"
+      return 1
+    fi
+    gha_endgroup
+  fi
+
+  copy_install_scripts "$tmpdir"
+
+  # Use mode-specific test script if available
+  case "$mode" in
+  docker-nonroot)
+    cp "$SCRIPT_DIR/nonroot-test-inner.sh" "$tmpdir/test.sh"
+    chmod +x "$tmpdir/test.sh"
+    ;;
+  podman-systemd)
+    cp "$SCRIPT_DIR/podman-systemd-test-inner.sh" "$tmpdir/test.sh"
+    chmod +x "$tmpdir/test.sh"
+    ;;
+  *)
+    cp "$SCRIPT_DIR/docker-test.sh" "$tmpdir/docker-test.sh"
+    chmod +x "$tmpdir/docker-test.sh"
+    ;;
+  esac
+  touch "$tmpdir/test.log"
+  chmod -R a+rX "$tmpdir"
+  chmod a+rw "$tmpdir/test.log"
+
+  local start_time end_time duration
+  start_time=$(date +%s)
+
+  local container_name
+  container_name="${CONTAINER_PREFIX}run-$mode-$(date +%s)"
+  local exit_code=0
+
+  local env_args
+  mapfile -t env_args < <(get_env_args)
+
+  # Mode-specific container execution
+  case "$mode" in
+  podman-systemd)
+    gha_group "Podman Run (systemd): $distro"
+    info "Starting container with systemd init..."
+
+    if ! podman run -d \
+      --name "$container_name" \
+      --systemd=always \
+      --privileged \
+      "${env_args[@]}" \
+      -v "$tmpdir:/test:rw" \
+      "$image_to_use" 2>&1; then
+      error "Failed to start container"
+      exit_code=1
     fi
 
-    local gh_token_status="not provided"
-    [ -n "${GITHUB_TOKEN:-}" ] && gh_token_status="provided"
+    if [ "$exit_code" -eq 0 ]; then
+      info "Waiting for systemd to initialize..."
+      local wait_count=0
+      while [ "$wait_count" -lt 30 ]; do
+        if podman exec "$container_name" systemctl is-system-running --wait 2>/dev/null; then
+          info "Systemd is ready"
+          break
+        fi
+        local status
+        status=$(podman exec "$container_name" systemctl is-system-running 2>/dev/null || true)
+        if [ "$status" = "running" ] || [ "$status" = "degraded" ]; then
+          info "Systemd is ready (status: $status)"
+          break
+        fi
+        sleep 1
+        wait_count=$((wait_count + 1))
+      done
 
-    local tmpdir
-    tmpdir=$(mktemp -d)
+      if [ "$wait_count" -ge 30 ]; then
+        warn "Timeout waiting for systemd, proceeding anyway..."
+      fi
 
-    info "┌───────────────────────────────────────────────────────────────"
-    info "│ mode:         $mode"
-    info "│ distro:       $distro"
-    info "│ image:        $image_to_use ($image_status)"
-    info "│ tmpdir:       $tmpdir"
-    info "│ github_token: $gh_token_status"
-    info "└───────────────────────────────────────────────────────────────"
-
-    # Build image if needed
-    if [ "$image_status" != "cached" ]; then
-      if ! build_distro_image "$mode" "$distro"; then
-        fail "$mode/$distro - failed to build image"
-        ((failed++)) || true
-        results+=("✗ $distro (build failed)")
-        rm -rf "$tmpdir"
-        continue
+      info "Running test script..."
+      podman exec "$container_name" /test/test.sh /test/test.log 2>&1 |
+        add_log_prefix "$distro" "$mode"
+      if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+        exit_code=1
       fi
     fi
 
-    copy_install_scripts "$tmpdir"
-    cp "$SCRIPT_DIR/docker-test.sh" "$tmpdir/docker-test.sh"
-    chmod +x "$tmpdir/docker-test.sh"
-    touch "$tmpdir/test.log"
+    gha_endgroup
+    ;;
+  docker-nonroot)
+    gha_group "Docker Run (nonroot): $distro"
+    info "Starting container..."
 
-    local start_time end_time duration
-    start_time=$(date +%s)
+    docker run --rm \
+      --name "$container_name" \
+      "${env_args[@]}" \
+      -v "$tmpdir:/test:rw" \
+      "$image_to_use" \
+      /test/test.sh /test/test.log 2>&1 |
+      add_log_prefix "$distro" "$mode"
+    if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+      exit_code=1
+    fi
 
-    local env_args
-    mapfile -t env_args < <(get_env_args)
+    gha_endgroup
+    ;;
+  *)
+    gha_group "Docker Run ($mode): $distro"
+    info "Starting container..."
 
-    docker run --rm -i \
+    docker run --rm \
+      --name "$container_name" \
       "${env_args[@]}" \
       -v "$tmpdir:/test:rw" \
       "$image_to_use" \
       /test/docker-test.sh perform-test /test/test.log 2>&1 |
       add_log_prefix "$distro" "$mode"
-    local container_exit=${PIPESTATUS[0]}
-
-    end_time=$(date +%s)
-    duration=$((end_time - start_time))
-
-    if [ "$container_exit" -eq 0 ]; then
-      success "$mode/$distro - ${duration}s"
-      ((passed++)) || true
-      results+=("✓ $distro")
-    else
-      fail "$mode/$distro - ${duration}s (log: $tmpdir/test.log)"
-      ((failed++)) || true
-      results+=("✗ $distro")
-      rm -rf "$tmpdir"
-      return 1
+    if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+      exit_code=1
     fi
 
-    rm -rf "$tmpdir"
+    gha_endgroup
+    ;;
+  esac
+
+  end_time=$(date +%s)
+  duration=$((end_time - start_time))
+
+  # Cleanup
+  if [ "$mode" = "podman-systemd" ]; then
+    podman stop "$container_name" 2>/dev/null || true
+    podman rm -f "$container_name" 2>/dev/null || true
+  fi
+  rm -rf "$tmpdir"
+
+  if [ "$exit_code" -eq 0 ]; then
+    gha_notice "✓ $mode/$distro passed (${duration}s)"
+    success "$mode/$distro - ${duration}s"
+    return 0
+  else
+    gha_error "✗ $mode/$distro failed (${duration}s)"
+    fail "$mode/$distro - ${duration}s"
+    return 1
+  fi
+}
+
+# Run tests for multiple distros sequentially.
+# Supports all modes and uses run_single_test for each distro.
+# Usage: run_batch MODE USE_CACHE distro1 distro2 ...
+run_batch() {
+  local mode="$1"
+  local use_cache="$2"
+  shift 2
+  local distros=("$@")
+  local passed=0 failed=0
+  local results=()
+
+  info "Testing ${#distros[@]} distribution(s) sequentially (mode: $mode)..."
+  echo ""
+
+  for distro in "${distros[@]}"; do
+    if run_single_test "$mode" "$distro" "$use_cache"; then
+      ((passed++)) || true
+      results+=("✓ $mode/$distro")
+    else
+      ((failed++)) || true
+      results+=("✗ $mode/$distro")
+      # Continue testing remaining distros instead of stopping on first failure
+    fi
     echo ""
   done
 
@@ -1017,6 +979,8 @@ batch_mode() {
   done
   echo ""
   info "Passed: $passed, Failed: $failed"
+
+  [ "$failed" -eq 0 ] || return 1
 }
 
 # ============================================================================
@@ -1026,17 +990,14 @@ batch_mode() {
 # Print usage/help information.
 # Usage: print_help
 print_help() {
-  local available_distros
-  available_distros=$(list_available_distros | wc -l)
   cat <<EOF
 Docker-based Nix package installation testing
 
 Usage: $0 <command> [options] [distros...]
 
 Commands:
-  run [distros...]      Run tests sequentially (default: all distros)
-  watch [distros...]    Run tests with real-time status updates
-  ci <distro>           Run single test for CI (non-interactive output)
+  run [distros...]      Run tests sequentially (supports all modes)
+  watch [distros...]    Run tests with real-time status (docker-root only)
   matrix [distros...]   Output JSON matrix for GitHub Actions
   build [distros...]    Build images only, don't run tests
   list                  List available distros and supported modes
@@ -1069,16 +1030,17 @@ Environment Variables:
   STORE_PATH_aarch64_darwin      Override Nix store path for aarch64-darwin
 
 Examples:
-  # Interactive modes
+  # Run tests (supports all modes)
   GITHUB_TOKEN=\$(gh auth token) $0 run
-  $0 watch ubuntu-24.04 debian-12
-  $0 watch --cache
+  $0 run ubuntu-24.04 debian-12
+  $0 run --mode=docker-nonroot ubuntu-24.04
+  $0 run --mode=podman-systemd fedora-41
+  $0 run --cache                              # Use cached images
 
-  # CI/GitHub Actions
-  $0 ci ubuntu-24.04                          # docker-root mode
-  $0 ci --mode=docker-nonroot ubuntu-24.04    # Non-root user test
-  $0 ci --mode=podman-systemd fedora-41       # Podman with systemd
-  $0 ci --cache fedora-41                     # CI mode with cache
+  # Watch mode (docker-root only)
+  $0 watch ubuntu-24.04 debian-12
+
+  # Matrix generation
   $0 matrix                                   # JSON matrix for GHA
   $0 matrix --max=5                           # Limit to 5 entries
   $0 matrix --modes=docker-root               # Only docker-root mode
@@ -1090,7 +1052,7 @@ Examples:
   $0 build ubuntu-24.04       # Pre-build image for caching
 
   # Testing with custom store paths
-  STORE_PATH_x86_64_linux=/nix/store/... $0 ci ubuntu-24.04
+  STORE_PATH_x86_64_linux=/nix/store/... $0 run ubuntu-24.04
 EOF
 }
 
@@ -1167,7 +1129,7 @@ main() {
 
   case "$command" in
   # -------------------------------------------------------------------------
-  # run: Sequential batch mode (default)
+  # run: Sequential test mode (supports all modes and multiple distros)
   # -------------------------------------------------------------------------
   run)
     local remaining
@@ -1175,28 +1137,31 @@ main() {
     mapfile -t distros_to_test < <(parse_distros "${remaining[@]}")
 
     if [ ${#distros_to_test[@]} -eq 0 ]; then
-      mapfile -t distros_to_test < <(list_available_distros)
+      mapfile -t distros_to_test < <(list_distros_for_mode "$container_mode")
     fi
 
-    if ! command -v docker >/dev/null 2>&1; then
-      die "Docker is required but not installed"
+    # Check for required runtime
+    if [ "$container_mode" = "podman-systemd" ]; then
+      if ! command -v podman >/dev/null 2>&1; then
+        die "Podman is required for podman-systemd mode but not installed"
+      fi
+    else
+      if ! command -v docker >/dev/null 2>&1; then
+        die "Docker is required but not installed"
+      fi
     fi
 
     for distro in "${distros_to_test[@]}"; do
-      if ! distro_supports_mode "docker-root" "$distro"; then
-        die "No Dockerfile found for distro: $distro (expected: $DOCKERFILES_DIR/docker-root/$distro.dockerfile)"
+      if ! distro_supports_mode "$container_mode" "$distro"; then
+        die "No Dockerfile found for distro: $distro (expected: $DOCKERFILES_DIR/$container_mode/$distro.dockerfile)"
       fi
     done
 
-    info "Mode: batch | Distros: ${distros_to_test[*]}"
-    [ -n "$cache_packages" ] && info "Image caching enabled"
-    echo ""
-
-    batch_mode "${distros_to_test[@]}"
+    run_batch "$container_mode" "$cache_packages" "${distros_to_test[@]}"
     ;;
 
   # -------------------------------------------------------------------------
-  # watch: Real-time status updates
+  # watch: Real-time status updates (docker-root only)
   # -------------------------------------------------------------------------
   watch)
     local remaining
@@ -1223,34 +1188,6 @@ main() {
     echo ""
 
     watch_mode "${distros_to_test[@]}"
-    ;;
-
-  # -------------------------------------------------------------------------
-  # ci: Single distro test for CI (non-interactive)
-  # -------------------------------------------------------------------------
-  ci)
-    local remaining
-    mapfile -t remaining < <(parse_common_options "$@")
-    mapfile -t distros_to_test < <(parse_distros "${remaining[@]}")
-
-    if [ ${#distros_to_test[@]} -ne 1 ]; then
-      die "ci command requires exactly one distro (got ${#distros_to_test[@]}: ${distros_to_test[*]})"
-    fi
-    local single_distro="${distros_to_test[0]}"
-
-    # Check for required runtime
-    if [ "$container_mode" = "podman-systemd" ]; then
-      if ! command -v podman >/dev/null 2>&1; then
-        die "Podman is required for podman-systemd mode but not installed"
-      fi
-    else
-      if ! command -v docker >/dev/null 2>&1; then
-        die "Docker is required but not installed"
-      fi
-    fi
-
-    run_ci_test "$container_mode" "$single_distro" "$cache_packages"
-    exit $?
     ;;
 
   # -------------------------------------------------------------------------
