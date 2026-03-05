@@ -563,6 +563,160 @@ run_ci_nonroot_test() {
 }
 
 # ============================================================================
+# Podman with systemd init test
+# Tests the Nix installation in a container environment using Podman with
+# systemd as the init system (PID 1). This verifies compatibility with
+# systemd-based container setups commonly used in production environments.
+# ============================================================================
+
+PODMAN_SYSTEMD_IMAGE_NAME="${CONTAINER_PREFIX}podman-systemd"
+
+# Build the Podman image for systemd testing.
+# Uses fedora:41 as it has good systemd support out of the box.
+# The container runs systemd as PID 1 and includes required dependencies.
+build_podman_systemd_image() {
+  info "Building Podman systemd test image: $PODMAN_SYSTEMD_IMAGE_NAME"
+  podman build -t "$PODMAN_SYSTEMD_IMAGE_NAME" - <<'DOCKERFILE'
+FROM fedora:41
+
+# Install systemd and required dependencies for Nix installation
+RUN dnf install -y --allowerasing \
+    systemd \
+    systemd-resolved \
+    curl \
+    git \
+    xz \
+    ca-certificates \
+    sudo \
+    procps-ng \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+# Mask unnecessary systemd units that cause issues in containers
+RUN systemctl mask \
+    systemd-remount-fs.service \
+    dev-hugepages.mount \
+    sys-fs-fuse-connections.mount \
+    systemd-logind.service \
+    getty.target \
+    console-getty.service
+
+# Create test directory
+RUN mkdir -p /test
+
+# Set systemd as the entrypoint
+STOPSIGNAL SIGRTMIN+3
+CMD ["/usr/sbin/init"]
+DOCKERFILE
+}
+
+# CI mode: run Podman with systemd init test.
+# Follows the same structure as run_ci_nonroot_test() — tmpdir, copy scripts,
+# podman run with systemd, report results.
+run_ci_podman_systemd_test() {
+  info "Starting CI Podman systemd test"
+
+  build_podman_systemd_image
+
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  chmod 755 "$tmpdir"
+  info "Using temp dir: $tmpdir"
+
+  # Copy install scripts and the inner test script into tmpdir for mounting
+  copy_install_scripts "$tmpdir"
+  cp "$SCRIPT_DIR/podman-systemd-test-inner.sh" "$tmpdir/test.sh"
+  chmod +x "$tmpdir/test.sh"
+  touch "$tmpdir/test.log"
+  chmod -R a+rX "$tmpdir"
+  chmod a+rw "$tmpdir/test.log"
+
+  local start_time end_time duration
+  start_time=$(date +%s)
+
+  echo "::group::Podman Run (systemd)"
+  info "Starting container with systemd init..."
+
+  local container_name="${CONTAINER_PREFIX}ci-podman-systemd-$(date +%s)"
+  local exit_code=0
+
+  # Start the container with systemd as init (detached)
+  # --systemd=always ensures systemd mounts and settings are applied
+  # --privileged is required for systemd to function properly in container
+  if ! podman run -d \
+    --name "$container_name" \
+    --systemd=always \
+    --privileged \
+    --env "GITHUB_TOKEN=${GITHUB_TOKEN:-}" \
+    --env "STORE_PATH_x86_64_linux=${STORE_PATH_x86_64_linux:-}" \
+    --env "STORE_PATH_aarch64_darwin=${STORE_PATH_aarch64_darwin:-}" \
+    -v "$tmpdir:/test:rw" \
+    "$PODMAN_SYSTEMD_IMAGE_NAME" 2>&1; then
+    error "Failed to start container"
+    exit_code=1
+  fi
+
+  if [ "$exit_code" -eq 0 ]; then
+    # Wait for systemd to be ready (check for systemctl availability)
+    info "Waiting for systemd to initialize..."
+    local wait_count=0
+    while [ "$wait_count" -lt 30 ]; do
+      if podman exec "$container_name" systemctl is-system-running --wait 2>/dev/null; then
+        info "Systemd is ready"
+        break
+      fi
+      # Also accept "degraded" as ready (some units may fail in container)
+      local status
+      status=$(podman exec "$container_name" systemctl is-system-running 2>/dev/null || true)
+      if [ "$status" = "running" ] || [ "$status" = "degraded" ]; then
+        info "Systemd is ready (status: $status)"
+        break
+      fi
+      sleep 1
+      wait_count=$((wait_count + 1))
+    done
+
+    if [ "$wait_count" -ge 30 ]; then
+      warn "Timeout waiting for systemd, proceeding anyway..."
+    fi
+
+    # Execute the test script inside the container
+    info "Running test script..."
+    if ! podman exec "$container_name" /test/test.sh /test/test.log 2>&1; then
+      exit_code=1
+    fi
+  fi
+
+  end_time=$(date +%s)
+  duration=$((end_time - start_time))
+
+  echo "::endgroup::"
+
+  # Output logs
+  echo "::group::Test Logs (podman-systemd)"
+  if [ -f "$tmpdir/test.log" ]; then
+    cat "$tmpdir/test.log"
+  fi
+  echo "::endgroup::"
+
+  # Cleanup - stop and remove container
+  podman stop "$container_name" 2>/dev/null || true
+  podman rm -f "$container_name" 2>/dev/null || true
+  rm -rf "$tmpdir"
+  podman rmi "$PODMAN_SYSTEMD_IMAGE_NAME" 2>/dev/null || true
+
+  if [ "$exit_code" -eq 0 ]; then
+    echo "::notice::✓ podman systemd test passed (${duration}s)"
+    success "podman systemd test - ${duration}s"
+    return 0
+  else
+    echo "::error::✗ podman systemd test failed (${duration}s)"
+    fail "podman systemd test - ${duration}s"
+    return 1
+  fi
+}
+
+# ============================================================================
 # Package caching - build base images with packages pre-installed
 # ============================================================================
 
@@ -1543,6 +1697,7 @@ main() {
     echo "  --watch           Run in watch mode with real-time status updates"
     echo "  --ci              Run in CI mode (non-interactive, plain output, single distro)"
     echo "  --ci-nonroot      Run non-root user install test in CI mode (Docker, ubuntu:24.04)"
+    echo "  --ci-podman-systemd  Run Podman with systemd init test in CI mode"
     echo "  --ci-matrix       Output distros as JSON matrix for GitHub Actions"
     echo "  --cache-packages  Cache system packages in base images (speeds up subsequent runs)"
     echo "  --build-cache     Build cache images only, don't run tests (for CI)"
@@ -1570,6 +1725,7 @@ main() {
     echo "  # CI/GitHub Actions modes"
     echo "  $0 --ci ubuntu:24.04                 # Single distro, non-interactive"
     echo "  $0 --ci-nonroot                      # Non-root user test (CI)"
+    echo "  $0 --ci-podman-systemd               # Podman with systemd init (CI)"
     echo "  $0 --ci --cache-packages fedora:41 # CI mode with cache"
     echo "  $0 --ci-matrix all                   # Output JSON matrix for GHA"
     echo ""
@@ -1599,6 +1755,11 @@ main() {
     --ci-nonroot)
       ci_mode="1"
       mode="ci-nonroot"
+      shift
+      ;;
+    --ci-podman-systemd)
+      ci_mode="1"
+      mode="ci-podman-systemd"
       shift
       ;;
     --ci-matrix)
@@ -1662,6 +1823,18 @@ main() {
     if [ -n "${GITHUB_TOKEN:-}" ]; then info "GitHub token: provided"; else info "GitHub token: not provided"; fi
     echo ""
     run_ci_nonroot_test
+    exit $?
+  fi
+
+  # Handle ci-podman-systemd mode (self-contained, no distro args needed)
+  if [ "$mode" = "ci-podman-systemd" ]; then
+    if ! command -v podman >/dev/null 2>&1; then
+      die "Podman is required but not installed"
+    fi
+    info "Mode: ci-podman-systemd"
+    if [ -n "${GITHUB_TOKEN:-}" ]; then info "GitHub token: provided"; else info "GitHub token: not provided"; fi
+    echo ""
+    run_ci_podman_systemd_test
     exit $?
   fi
 

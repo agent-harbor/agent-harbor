@@ -404,7 +404,36 @@ jobs:
         run: ./tests/nix-install-test/docker-test.sh --ci-nonroot
 
   # ============================================================================
-  # Job 8: Summary
+  # Job 8: Test install script with Podman + systemd init
+  # Tests the Nix installation in a container environment using Podman with
+  # systemd as the init system (PID 1). This verifies compatibility with
+  # systemd-based container setups commonly used in production environments.
+  # ============================================================================
+  test-podman-systemd:
+    if: github.event_name != 'push'
+    needs:
+      - build-install-script
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman
+
+      - name: Test Nix installation with Podman + systemd
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
+          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
+        run: ./tests/nix-install-test/docker-test.sh --ci-podman-systemd
+
+  # ============================================================================
+  # Job 9: Summary
   # ============================================================================
   summary:
     if: github.event_name != 'push' && always()
@@ -415,6 +444,7 @@ jobs:
       - test-distro
       - test-macos
       - test-docker-non-root
+      - test-podman-systemd
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
       - uses: actions/checkout@v5
@@ -442,6 +472,7 @@ jobs:
           JOB_STATUS+=",Distro Tests=${{ needs.test-distro.result }}"
           JOB_STATUS+=",macOS Test=${{ needs.test-macos.result }}"
           JOB_STATUS+=",Non-Root Docker Test=${{ needs.test-docker-non-root.result }}"
+          JOB_STATUS+=",Podman Systemd Test=${{ needs.test-podman-systemd.result }}"
 
           ./scripts/nix-pkg-build.sh comment \
             --format summary \
