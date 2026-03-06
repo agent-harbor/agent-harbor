@@ -1141,62 +1141,6 @@ Without this, binary-cache installation can fail on this machine."
   return 0
 }
 
-# Install tmux for Nix installs when it's missing.
-# Returns 0 on success, 1 on failure.
-ensure_tmux_installed() {
-  local tmux_store_path nix_err_file nix_output
-
-  if has_cmd tmux; then
-    info "tmux already installed"
-    return 0
-  fi
-
-  info "Installing tmux terminal multiplexer..."
-  nix_err_file="$(mktemp)"
-  if ! tmux_store_path="$(
-    nix build \
-      --print-out-paths \
-      --no-link \
-      "nixpkgs#tmux" \
-      --option extra-substituters "$CACHIX_URL" \
-      --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
-      --option narinfo-cache-negative-ttl 0 \
-      --extra-experimental-features "nix-command flakes" \
-      2> >(tee "$nix_err_file" >&2)
-  )"; then
-    nix_output="$(cat "$nix_err_file")"
-    rm -f "$nix_err_file"
-    if nix_output_indicates_untrusted_user "$nix_output"; then
-      print_nix_untrusted_user_fix
-    fi
-    warn "Failed to resolve tmux from nixpkgs"
-    return 1
-  fi
-  rm -f "$nix_err_file"
-
-  tmux_store_path="$(printf '%s\n' "$tmux_store_path" | tail -n1)"
-  if [[ -z "$tmux_store_path" ]]; then
-    warn "Could not determine tmux store path from nix build output"
-    return 1
-  fi
-
-  if ! install_from_store_path "$tmux_store_path"; then
-    warn "Failed to install tmux from store path"
-    return 1
-  fi
-
-  if ! has_cmd tmux; then
-    ensure_nix_profile_in_path
-  fi
-  if has_cmd tmux; then
-    info "tmux installed successfully"
-    return 0
-  fi
-
-  warn "tmux installation finished but command is not in PATH yet"
-  return 1
-}
-
 # Detect Nix permission errors caused by untrusted users.
 nix_output_indicates_untrusted_user() {
   local output="$1"
