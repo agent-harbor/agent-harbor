@@ -119,45 +119,8 @@ fn test_ptrace_in_debug_mode(sbx_helper: &str) -> (bool, bool) {
     // Give the sandbox a moment to start up
     thread::sleep(Duration::from_millis(500));
 
-    // Double-check that the process is still running
-    if let Ok(Some(status)) = target_process.try_wait() {
-        error!(
-            "Target process exited before ptrace test with status: {}",
-            status
-        );
-        return (false, false);
-    }
-
-    // Check if the sandbox process is still running (not exited due to permission error)
-    match target_process.try_wait() {
-        Ok(Some(status)) => {
-            // Process has already exited - likely due to permission error
-            if status.code() == Some(1) {
-                info!(
-                    "⚠️  Sandbox exited with permission error (expected in unprivileged environment)"
-                );
-                info!(
-                    "   This test requires privileges to create namespaces and mount filesystems"
-                );
-                info!("   Skipping ptrace test in debug mode");
-                return (true, true); // (success=true, skipped=true)
-            } else {
-                error!(
-                    "Sandbox process exited unexpectedly with status: {}",
-                    status
-                );
-                return (false, false);
-            }
-        }
-        Ok(None) => {
-            // Process is still running - good, we can test ptrace
-            info!("Sandbox process is running, proceeding with ptrace test");
-        }
-        Err(e) => {
-            error!("Failed to check sandbox process status: {}", e);
-            let _ = target_process.kill();
-            return (false, false);
-        }
+    if let Some(result) = ensure_target_process_ready(&mut target_process, "debug mode") {
+        return result;
     }
 
     // Now try to attach to it using our ptrace tester
@@ -225,45 +188,8 @@ fn test_ptrace_in_normal_mode(sbx_helper: &str) -> (bool, bool) {
     // Give the sandbox a moment to start up
     thread::sleep(Duration::from_millis(500));
 
-    // Double-check that the process is still running
-    if let Ok(Some(status)) = target_process.try_wait() {
-        error!(
-            "Target process exited before ptrace test with status: {}",
-            status
-        );
-        return (false, false);
-    }
-
-    // Check if the sandbox process is still running (not exited due to permission error)
-    match target_process.try_wait() {
-        Ok(Some(status)) => {
-            // Process has already exited - likely due to permission error
-            if status.code() == Some(1) {
-                info!(
-                    "⚠️  Sandbox exited with permission error (expected in unprivileged environment)"
-                );
-                info!(
-                    "   This test requires privileges to create namespaces and mount filesystems"
-                );
-                info!("   Skipping ptrace test in normal mode");
-                return (true, true); // (success=true, skipped=true)
-            } else {
-                error!(
-                    "Sandbox process exited unexpectedly with status: {}",
-                    status
-                );
-                return (false, false);
-            }
-        }
-        Ok(None) => {
-            // Process is still running - good, we can test ptrace
-            info!("Sandbox process is running, proceeding with ptrace test");
-        }
-        Err(e) => {
-            error!("Failed to check sandbox process status: {}", e);
-            let _ = target_process.kill();
-            return (false, false);
-        }
+    if let Some(result) = ensure_target_process_ready(&mut target_process, "normal mode") {
+        return result;
     }
 
     // Now try to attach to it using our ptrace tester
@@ -301,6 +227,38 @@ fn test_ptrace_in_normal_mode(sbx_helper: &str) -> (bool, bool) {
         Err(e) => {
             error!("Failed to run ptrace test in normal mode: {}", e);
             (false, false)
+        }
+    }
+}
+
+fn ensure_target_process_ready(
+    target_process: &mut std::process::Child,
+    mode: &str,
+) -> Option<(bool, bool)> {
+    match target_process.try_wait() {
+        Ok(None) => {
+            info!("Sandbox process is running, proceeding with ptrace test");
+            None
+        }
+        Ok(Some(status)) if status.code() == Some(1) => {
+            info!(
+                "⚠️  Sandbox exited with permission error (expected in unprivileged environment)"
+            );
+            info!("   This test requires privileges to create namespaces and mount filesystems");
+            info!("   Skipping ptrace test in {}", mode);
+            Some((true, true))
+        }
+        Ok(Some(status)) => {
+            error!(
+                "Target process exited before ptrace test in {} with status: {}",
+                mode, status
+            );
+            Some((false, false))
+        }
+        Err(e) => {
+            error!("Failed to check sandbox process status in {}: {}", mode, e);
+            let _ = target_process.kill();
+            Some((false, false))
         }
     }
 }
