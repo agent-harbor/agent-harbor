@@ -1086,6 +1086,9 @@ jobs:
             exit 1
           fi
 
+          # rcodesign rewrites nested binaries in place while signing.
+          chmod -R u+w "$APP"
+
           find_extension_bundle() {
             local app_bundle="$1"
             local candidates=(
