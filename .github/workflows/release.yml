@@ -894,7 +894,7 @@ jobs:
           echo "$IDENTITY_OUTPUT"
           SIGNING_IDENTITY=$(
             printf '%s\n' "$IDENTITY_OUTPUT" \
-              | /usr/bin/sed -n 's/.*"\\([^"]*\\)".*/\\1/p' \
+              | /usr/bin/sed -n 's/.*"\([^"]*\)".*/\1/p' \
               | /usr/bin/head -1
           )
           if [[ -z "$SIGNING_IDENTITY" ]]; then
