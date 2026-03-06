@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1772809013354,
+  "lastUpdate": 1772840496845,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -1564,6 +1564,132 @@ window.BENCHMARK_DATA = {
           {
             "name": "Portable Tarball (x86_64-linux)",
             "value": 20333756,
+            "unit": "bytes",
+            "extra": "19.4 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "ghzlatarev@gmail.com",
+            "name": "Georgi Zlatarev",
+            "username": "ghzlatarev"
+          },
+          "committer": {
+            "email": "ghzlatarev@gmail.com",
+            "name": "Georgi Zlatarev",
+            "username": "ghzlatarev"
+          },
+          "distinct": true,
+          "id": "38b975cf1db97991b771e1ee37219ca5004019ab",
+          "message": "fix(release): make mac app tree writable before signing\n\nThe v0.3.12 macOS build got through app packaging and into rcodesign, then\nfailed with `I/O error: Permission denied (os error 13)` while signing a\nbundled CLI binary inside the app. rcodesign rewrites nested Mach-O files in\nplace, so a read-only file in the packaged app tree aborts the whole signing\nstep.\n\nMake the entire `.app` tree user-writable before signing so rcodesign can\nrewrite bundled binaries and continue through the macOS release path.",
+          "timestamp": "2026-03-07T00:56:25+02:00",
+          "tree_id": "dcbf413b581f95c3259b31487c43c6fe331c2e2e",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/38b975cf1db97991b771e1ee37219ca5004019ab"
+        },
+        "date": 1772840490310,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 17107682,
+            "unit": "bytes",
+            "extra": "16.3 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 182909112,
+            "unit": "bytes",
+            "extra": "174.4 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools_0.3.13-1_amd64.deb",
+            "value": 41729246,
+            "unit": "bytes",
+            "extra": "39.8 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 15989066,
+            "unit": "bytes",
+            "extra": "15.2 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 45681900,
+            "unit": "bytes",
+            "extra": "43.6 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1132014,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 16123914,
+            "unit": "bytes",
+            "extra": "15.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 100064788,
+            "unit": "bytes",
+            "extra": "95.4 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 17111104,
+            "unit": "bytes",
+            "extra": "16.3 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 288150422,
+            "unit": "bytes",
+            "extra": "274.8 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools-0.3.13-1.x86_64.rpm",
+            "value": 42538468,
+            "unit": "bytes",
+            "extra": "40.6 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 15992084,
+            "unit": "bytes",
+            "extra": "15.3 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 78607715,
+            "unit": "bytes",
+            "extra": "75.0 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1133096,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 16261574,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 87173153,
+            "unit": "bytes",
+            "extra": "83.1 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 20334199,
             "unit": "bytes",
             "extra": "19.4 MB"
           }
