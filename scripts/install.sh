@@ -42,7 +42,7 @@
 #     - Fedora, RHEL, CentOS, Rocky, AlmaLinux, Amazon Linux (YUM/DNF)
 #     - Alpine Linux (APK) - experimental
 #   macOS:
-#     - Homebrew (brew install blocksense-network/tap/agent-harbor)
+#     - Homebrew (brew install agent-harbor/tap/agent-harbor)
 #
 # Security:
 #   - All downloads use HTTPS
@@ -69,7 +69,7 @@ APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
 YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
 ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
 APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
-HOMEBREW_TAP="blocksense-network/tap/agent-harbor"
+HOMEBREW_TAP="agent-harbor/tap/agent-harbor"
 
 # Testing options (for CI verification with unsigned test repositories)
 # When SKIP_GPG_CHECK=true, the script will skip GPG verification steps.
@@ -850,12 +850,12 @@ install_macos() {
     log_info "  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
     log_info ""
     log_info "Then run this installer again, or install directly with:"
-    log_info "  brew install blocksense-network/tap/${PACKAGE_VARIANT}"
+    log_info "  brew install agent-harbor/tap/${PACKAGE_VARIANT}"
     return 1
   fi
 
   # Build the list of packages to install
-  BREW_PACKAGE="blocksense-network/tap/${PACKAGE_VARIANT}"
+  BREW_PACKAGE="agent-harbor/tap/${PACKAGE_VARIANT}"
 
   log_info "Installing packages via Homebrew:"
   log_info "  - ${PACKAGE_VARIANT}"
@@ -874,12 +874,12 @@ install_macos() {
 
   # Install AI tools if needed
   if [ "${INSTALL_AI_TOOLS}" = "true" ] && [ "${PACKAGE_VARIANT}" != "agent-harbor" ]; then
-    run_cmd brew install blocksense-network/tap/agent-harbor-ai-tools
+    run_cmd brew install agent-harbor/tap/agent-harbor-ai-tools
   fi
 
   # Install GUI cask if requested
   if [ "${WITH_GUI}" = "true" ]; then
-    run_cmd brew install --cask blocksense-network/tap/agent-harbor-gui
+    run_cmd brew install --cask agent-harbor/tap/agent-harbor-gui
   fi
 
   return 0

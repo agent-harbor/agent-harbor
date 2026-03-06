@@ -45,8 +45,21 @@
 #   GPG_KEY_ID                     - GPG key fingerprint (40 hex characters)
 #   GPG_PASSPHRASE                 - GPG key passphrase (optional, if key requires it)
 #   CLOUDFLARE_ACCOUNT_ID          - Cloudflare account ID for R2 access
+#   CLOUDFLARE_API_TOKEN           - Cloudflare API token with cache purge permission
 #   R2_ACCESS_KEY_ID       - R2 API access key ID
 #   R2_SECRET_ACCESS_KEY       - R2 API secret access key
+#
+# Optional Repository Variables:
+#   CLOUDFLARE_ZONE_ID            - Zone ID for agent-harbor.com (for deterministic purge)
+#   CLOUDFLARE_ZONE_NAME          - Zone name override (default: agent-harbor.com)
+#   MACOS_DOWNLOADS_BUCKET        - R2 bucket for public macOS CLI tarballs
+#                                   (default: downloads-agent-harbor)
+#   MACOS_DOWNLOADS_DOMAIN        - Public domain for macOS CLI tarballs
+#                                   (default: downloads.agent-harbor.com)
+#
+# Homebrew Tap Secret:
+#   HOMEBREW_TAP_SSH_KEY          - Write-enabled SSH deploy key private half for
+#                                   agent-harbor/homebrew-tap
 #
 # See docs/contributors/how-to-set-up-production-code-signing.md for setup guide.
 
@@ -907,7 +920,7 @@ jobs:
 
       # Build the Electron app bundle with all components:
       #   - WebUI (static client build)
-      #   - CLI binaries (ah, ah-fs-snapshots-daemon) for current arch
+      #   - CLI binaries (ah, ah-fs-snapshots-daemon) for both macOS architectures
       #   - AI coding agents (codex, codex-acp, claude-code-acp) for current arch
       #   - Portable sandbox-tools (GNU coreutils, bash, grep, etc.)
       #   - FSKit extension (AgentFSKitExtension.appex, universal)
@@ -925,7 +938,7 @@ jobs:
         run: |
           # Build all prerequisites
           nix develop --accept-flake-config -c just electron-build-webui
-          nix develop --accept-flake-config -c just build-cli-darwin-current-arch
+          nix develop --accept-flake-config -c just build-cli-darwin-universal
           nix develop --accept-flake-config -c just build-ai-agents-darwin
           nix develop --accept-flake-config -c just build-sandbox-tools-darwin
           nix develop --accept-flake-config -c just build-agentfs-extension-universal
@@ -974,24 +987,26 @@ jobs:
               --entitlements-xml-file "electron-app/build-resources/entitlements.mac.plist" \
               "$APP"
 
-      # Build the CLI binaries for a standalone tarball (Homebrew, direct downloads).
-      # The CLI is also bundled inside the Electron .app above, but we provide
-      # a separate tarball for users who only want the CLI without the GUI.
+      # Build standalone CLI tarballs (Homebrew, direct downloads) for both
+      # macOS architectures. The CLI is also bundled inside the Electron .app
+      # above, but we provide separate tarballs for users who only want the CLI.
       - name: Package CLI tarball
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          ARCH="$(uname -m)"
-          case "$ARCH" in
-            arm64) ARCH_NAME="arm64"; TRIPLE="aarch64-apple-darwin" ;;
-            x86_64) ARCH_NAME="x86_64"; TRIPLE="x86_64-apple-darwin" ;;
-            *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
-          esac
-          # CLI binaries were already built by build-cli-darwin-current-arch
-          BUILD_DIR="target/${TRIPLE}/release"
-          mkdir -p "ah-macos-${ARCH_NAME}"
-          cp "${BUILD_DIR}/ah" "ah-macos-${ARCH_NAME}/"
-          cp "${BUILD_DIR}/ah-fs-snapshots-daemon" "ah-macos-${ARCH_NAME}/"
-          tar czf "ah-macos-${ARCH_NAME}.tar.gz" "ah-macos-${ARCH_NAME}/"
+          package_tarball() {
+            local triple="$1"
+            local arch_name="$2"
+            local build_dir="target/${triple}/release"
+            local out_dir="ah-macos-${arch_name}"
+
+            mkdir -p "${out_dir}"
+            cp "${build_dir}/ah" "${out_dir}/"
+            cp "${build_dir}/ah-fs-snapshots-daemon" "${out_dir}/"
+            tar czf "${out_dir}.tar.gz" "${out_dir}/"
+          }
+
+          package_tarball "aarch64-apple-darwin" "arm64"
+          package_tarball "x86_64-apple-darwin" "x86_64"
 
       - name: Upload CLI tarball
         uses: actions/upload-artifact@v4
@@ -1343,6 +1358,9 @@ jobs:
       - name: Upload repositories to Cloudflare R2
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          CLOUDFLARE_ZONE_NAME: ${{ vars.CLOUDFLARE_ZONE_NAME }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: just upload-repos
@@ -1354,6 +1372,132 @@ jobs:
           gpg --batch --yes --delete-secret-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
           gpg --batch --yes --delete-keys "${{ secrets.GPG_KEY_ID }}" 2>/dev/null || true
           rm -rf ~/.gnupg/gpg-agent.conf ~/.gnupg/gpg.conf 2>/dev/null || true
+
+  # --------------------------------------------------------------------------
+  # Upload Public macOS CLI Tarballs
+  #
+  # Publish the standalone macOS CLI tarballs to a public Cloudflare R2-backed
+  # downloads domain so Homebrew formulas can fetch them without depending on
+  # GitHub release assets from the source repository.
+  # --------------------------------------------------------------------------
+  upload-macos-cli-downloads:
+    name: Upload macOS CLI tarballs
+    needs: [build-macos]
+    if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success' }}
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Download macOS CLI tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-cli-tarball
+          path: dist/
+
+      - name: Upload macOS CLI tarballs to Cloudflare R2
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MACOS_DOWNLOADS_BUCKET: ${{ vars.MACOS_DOWNLOADS_BUCKET }}
+          MACOS_DOWNLOADS_DOMAIN: ${{ vars.MACOS_DOWNLOADS_DOMAIN }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          ./scripts/upload-macos-cli-cloudflare.sh \
+            --version "${GITHUB_REF_NAME#v}" \
+            --tarball-dir dist
+
+  # --------------------------------------------------------------------------
+  # Update Homebrew Tap
+  #
+  # After publishing public macOS CLI tarballs, update the tap formula with the
+  # new version and per-architecture checksums.
+  # --------------------------------------------------------------------------
+  update-homebrew-tap:
+    name: Update Homebrew tap
+    needs: [build-macos, upload-macos-cli-downloads]
+    if: >-
+      !inputs.dry_run
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.build-macos.result == 'success'
+      && needs.upload-macos-cli-downloads.result == 'success'
+    runs-on: [self-hosted, nixos, x86-64-v3]
+
+    steps:
+      - name: Download macOS CLI tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-cli-tarball
+          path: dist/
+
+      - name: Update tap formula
+        env:
+          HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${HOMEBREW_TAP_SSH_KEY}" ]]; then
+            echo "HOMEBREW_TAP_SSH_KEY is required to update the Homebrew tap" >&2
+            exit 1
+          fi
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARM64_TARBALL="dist/ah-macos-arm64.tar.gz"
+          X86_64_TARBALL="dist/ah-macos-x86_64.tar.gz"
+          TAP_KEY="${RUNNER_TEMP:-/tmp}/homebrew-tap-deploy-key"
+
+          test -f "${ARM64_TARBALL}"
+          test -f "${X86_64_TARBALL}"
+
+          ARM64_SHA="$(sha256sum "${ARM64_TARBALL}" | awk '{print $1}')"
+          X86_64_SHA="$(sha256sum "${X86_64_TARBALL}" | awk '{print $1}')"
+
+          TAP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TAP_DIR}"; rm -f "${TAP_KEY}"' EXIT
+
+          mkdir -p "${HOME}/.ssh"
+          chmod 700 "${HOME}/.ssh"
+          printf '%s\n' "${HOMEBREW_TAP_SSH_KEY}" > "${TAP_KEY}"
+          chmod 600 "${TAP_KEY}"
+          ssh-keyscan github.com >> "${HOME}/.ssh/known_hosts"
+
+          export GIT_SSH_COMMAND="ssh -i ${TAP_KEY} -o IdentitiesOnly=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o StrictHostKeyChecking=yes"
+
+          git clone git@github.com:agent-harbor/homebrew-tap.git "${TAP_DIR}"
+          git -C "${TAP_DIR}" config user.name "github-actions[bot]"
+          git -C "${TAP_DIR}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          "${TAP_DIR}/scripts/update-formula.sh" \
+            "${VERSION}" \
+            "${ARM64_SHA}" \
+            "${X86_64_SHA}"
+
+          if git -C "${TAP_DIR}" diff --quiet; then
+            echo "Homebrew tap already up to date"
+            exit 0
+          fi
+
+          git -C "${TAP_DIR}" add Formula/agent-harbor.rb
+          git -C "${TAP_DIR}" commit -F - <<EOF
+fix(tap): update formula for v${VERSION}
+
+Publish Homebrew formula metadata for Agent Harbor v${VERSION}.
+
+Update the versioned downloads URL references and per-architecture
+SHA-256 values to match the macOS CLI tarballs uploaded by the
+agent-harbor-2 release workflow.
+EOF
+
+          git -C "${TAP_DIR}" push origin main
 
   # --------------------------------------------------------------------------
   # Generate Install Script
@@ -1405,6 +1549,8 @@ jobs:
         verify-electron-linux,
         build-docker-amd64,
         build-macos,
+        upload-macos-cli-downloads,
+        update-homebrew-tap,
         build-and-upload-repos,
         generate-install-script,
       ]
@@ -1417,6 +1563,8 @@ jobs:
       && needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
+      && (needs.build-macos.result != 'success' || needs.upload-macos-cli-downloads.result == 'success')
+      && (needs.build-macos.result != 'success' || needs.update-homebrew-tap.result == 'success')
     runs-on: [self-hosted, nixos, x86-64-v3]
     permissions:
       contents: write

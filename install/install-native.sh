@@ -27,7 +27,7 @@ APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
 YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
 ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
 APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
-HOMEBREW_TAP="${HOMEBREW_TAP:-blocksense-network/tap}"
+HOMEBREW_TAP="${HOMEBREW_TAP:-agent-harbor/tap}"
 
 # Package variant (agent-harbor, agent-harbor-cli, agent-harbor-fs)
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
