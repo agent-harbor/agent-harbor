@@ -17,6 +17,7 @@
 # Environment variables for build provenance (set by CI):
 #   GIT_COMMIT_SHA      Git commit SHA (short or full)
 #   GIT_PR_URL          URL to the pull request (if applicable)
+#   GIT_IS_PR_BUILD     "true" for pull_request builds, otherwise "false"
 
 set -euo pipefail
 
@@ -77,6 +78,7 @@ set -euo pipefail
 # ============================================================================
 BUILD_COMMIT_SHA="${GIT_COMMIT_SHA:-}"
 BUILD_PR_URL="${GIT_PR_URL:-}"
+BUILD_IS_PR="${GIT_IS_PR_BUILD:-}"
 
 # ============================================================================
 # PART 1: Embedded lib/common.sh

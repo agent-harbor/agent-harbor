@@ -231,6 +231,7 @@ jobs:
           STORE_PATH_AGENTS_aarch64_darwin: ${{ steps.metadata.outputs.aarch64_darwin_agents_path }}
           GIT_COMMIT_SHA: ${{ github.sha }}
           GIT_PR_URL: ${{ github.event.pull_request.html_url }}
+          GIT_IS_PR_BUILD: ${{ github.event_name == 'pull_request' }}
         run: |
           mkdir -p apps/docs.agent-harbor.com/public
           scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
