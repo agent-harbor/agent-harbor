@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+set -euo pipefail
+
+readonly LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/test-macos-binary-utils.XXXXXX.log")"
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEST_ROOT=""
+TEST_STATUS=1
+
+cleanup() {
+  local exit_code=$?
+
+  if [[ -n "$TEST_ROOT" && -d "$TEST_ROOT" ]]; then
+    rm -rf "$TEST_ROOT"
+  fi
+
+  if [[ $TEST_STATUS -eq 0 && $exit_code -eq 0 ]]; then
+    printf 'PASS: macos binary utils\n' >&3
+  else
+    local log_size=0
+    if [[ -f "$LOG_FILE" ]]; then
+      log_size=$(wc -c <"$LOG_FILE")
+    fi
+    printf 'FAIL: macos binary utils (log: %s, size: %s bytes)\n' "$LOG_FILE" "$log_size" >&3
+  fi
+}
+
+exec 3>&1
+exec >"$LOG_FILE" 2>&1
+trap cleanup EXIT
+
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/test-macos-binary-utils.dir.XXXXXX")"
+mkdir -p "$TEST_ROOT/bin"
+
+cat >"$TEST_ROOT/bin/file" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${1:-}" == "-b" ]]; then
+  shift
+fi
+
+case "${1:-}" in
+  *native-arm64)
+    printf 'Mach-O 64-bit executable arm64\n'
+    ;;
+  *universal-tool)
+    printf 'Mach-O universal binary with 2 architectures: [x86_64:Mach-O 64-bit executable x86_64] [arm64]\n'
+    ;;
+  *wrapper-script)
+    printf 'POSIX shell script text executable\n'
+    ;;
+  *)
+    printf 'data\n'
+    ;;
+esac
+EOF
+chmod +x "$TEST_ROOT/bin/file"
+
+touch "$TEST_ROOT/native-arm64" "$TEST_ROOT/universal-tool" "$TEST_ROOT/wrapper-script"
+
+export PATH="$TEST_ROOT/bin:$PATH"
+source "$SCRIPT_DIR/lib/macos-binary-utils.sh"
+
+if ! is_macho_file "$TEST_ROOT/native-arm64"; then
+  echo "Expected native-arm64 to be classified as Mach-O"
+  exit 1
+fi
+
+if ! is_macho_file "$TEST_ROOT/universal-tool"; then
+  echo "Expected universal-tool to be classified as Mach-O"
+  exit 1
+fi
+
+if is_macho_file "$TEST_ROOT/wrapper-script"; then
+  echo "Expected wrapper-script to be rejected as non-Mach-O"
+  exit 1
+fi
+
+if is_macho_file "$TEST_ROOT/missing"; then
+  echo "Expected missing file to be rejected"
+  exit 1
+fi
+
+TEST_STATUS=0

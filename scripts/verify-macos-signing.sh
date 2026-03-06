@@ -36,6 +36,11 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Shared bundle inspection helpers keep wrapper scripts out of native-binary
+# verification. Reference: https://developer.apple.com/documentation/kernel/mach-o
+source "$SCRIPT_DIR/lib/macos-binary-utils.sh"
+
 # Use system paths for macOS tools. The Nix dev shell may not include
 # /usr/sbin on PATH (where spctl lives) and may set SDKROOT to an empty
 # string which breaks xcrun's SDK lookup ("unable to find sdk: 'macosx'").
@@ -320,7 +325,9 @@ test_extension_signature() {
 }
 
 # Test: verify_cli_binary_signatures
-# Verifies the CLI binaries (ah, ah-fs-snapshots-daemon) are properly signed
+# Verifies the native Mach-O CLI binaries are properly signed. Some bundled
+# entries (for example claude-code-acp) are executable wrapper scripts rather
+# than Mach-O code objects and should be skipped here.
 test_cli_binary_signatures() {
   local app_path="$1"
   blue "Checking CLI binary signatures..."
@@ -334,13 +341,21 @@ test_cli_binary_signatures() {
 
   local binary_count=0
   local signed_count=0
+  local skipped_count=0
 
-  # Check each binary in the cli directory
+  # Check each executable in the cli directory.
   for binary in "$cli_dir"/*; do
     if [[ -f "$binary" && -x "$binary" ]]; then
-      binary_count=$((binary_count + 1))
       local binary_name
       binary_name=$(basename "$binary")
+
+      if ! is_macho_file "$binary"; then
+        skipped_count=$((skipped_count + 1))
+        info "Skipping non-Mach-O CLI entry: $binary_name"
+        continue
+      fi
+
+      binary_count=$((binary_count + 1))
 
       local verify_output
       local verify_exit=0
@@ -374,9 +389,16 @@ test_cli_binary_signatures() {
   done
 
   if [[ $binary_count -eq 0 ]]; then
-    warn "No CLI binaries found in $cli_dir"
+    if [[ $skipped_count -gt 0 ]]; then
+      warn "No Mach-O CLI binaries found in $cli_dir ($skipped_count non-Mach-O entries skipped)"
+    else
+      warn "No CLI binaries found in $cli_dir"
+    fi
   elif [[ $signed_count -eq $binary_count ]]; then
-    info "All $binary_count CLI binaries are properly signed"
+    info "All $binary_count Mach-O CLI binaries are properly signed"
+    if [[ $skipped_count -gt 0 ]]; then
+      info "Skipped $skipped_count non-Mach-O CLI entries"
+    fi
   fi
 }
 
