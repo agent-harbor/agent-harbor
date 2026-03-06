@@ -953,6 +953,9 @@ jobs:
           nix develop --accept-flake-config -c just build-sandbox-tools-darwin
           nix develop --accept-flake-config -c just build-agentfs-extension-universal
 
+          # Build the Electron main/preload bundle before packaging.
+          cd electron-app && nix develop --accept-flake-config -c yarn build:dev
+
           # Create the .app bundle (without signing or DMG packaging)
           cd electron-app && nix develop --accept-flake-config -c yarn electron-builder --mac --dir
 

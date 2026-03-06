@@ -4292,6 +4292,7 @@ build-electron-macos: electron-build-webui build-cli-darwin-current-arch build-a
     @echo "Building FSKit extension..."
     just build-agentfs-extension-universal
     @echo "Building Electron app for macOS..."
+    cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --mac
     @echo "macOS packages built in electron-app/release/"
 
@@ -4304,6 +4305,7 @@ build-electron-macos-dmg: electron-build-webui build-cli-darwin-current-arch bui
     @echo "Building FSKit extension..."
     just build-agentfs-extension-universal
     @echo "Building Electron DMG for macOS..."
+    cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --mac dmg
     @echo "DMG built in electron-app/release/"
 
@@ -4316,6 +4318,7 @@ build-electron-macos-pkg: electron-build-webui build-cli-darwin-current-arch bui
     @echo "Building FSKit extension..."
     just build-agentfs-extension-universal
     @echo "Building Electron PKG for macOS..."
+    cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --mac pkg
     @echo "PKG built in electron-app/release/"
 
@@ -4338,6 +4341,7 @@ build-electron-macos-skip-cli: electron-build-webui
     @echo "Checking for FSKit extension..."
     @test -d adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex || (echo "Missing: AgentFSKitExtension.appex - run 'just build-agentfs-extension-release'" && exit 1)
     @echo "Building Electron app for macOS..."
+    cd electron-app && yarn build:dev
     cd electron-app && yarn electron-builder --mac
     @echo "macOS packages built in electron-app/release/"
 
