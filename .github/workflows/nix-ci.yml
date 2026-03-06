@@ -22,6 +22,10 @@ on:
         description: 'Enable package caching'
         type: boolean
         default: true
+      deploy_official_install:
+        description: 'Deploy to install.agent-harbor.com (manual release only)'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.head_ref || github.ref_name }}
@@ -144,7 +148,9 @@ jobs:
 
   # ============================================================================
   # Job 3: Build Install Script
-  # Downloads metadata artifacts from build-package, bundles install script, deploys
+  # Downloads metadata artifacts from build-package, bundles install script, and deploys:
+  # - automatic runs -> install-main.agent-harbor.com (agent-harbor-install-main)
+  # - manual workflow_dispatch with deploy_official_install=true -> install.agent-harbor.com
   # ============================================================================
   build-install-script:
     name: Build install script
@@ -235,13 +241,37 @@ jobs:
           mkdir -p apps/docs.agent-harbor.com/public
           scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
 
+      - name: Select install-script deployment target
+        id: install-target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          DEPLOY_OFFICIAL_INSTALL: ${{ github.event.inputs.deploy_official_install || 'false' }}
+        run: |
+          project="agent-harbor-install-main"
+          branch_name="${HEAD_REF:-$REF_NAME}"
+
+          # Keep install.agent-harbor.com on manual control only.
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$DEPLOY_OFFICIAL_INSTALL" == "true" ]]; then
+            if [[ "$REF_NAME" != "main" ]]; then
+              echo "::error::Official installer deploy is only allowed from main."
+              exit 1
+            fi
+            project="agent-harbor-install"
+            branch_name="main"
+          fi
+
+          echo "cf_project=$project" >> "$GITHUB_OUTPUT"
+          echo "cf_branch=$branch_name" >> "$GITHUB_OUTPUT"
+
       - name: Deploy Install Script to Cloudflare Pages
         id: deploy-site
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+          command: pages deploy apps/docs.agent-harbor.com/public --project-name=${{ steps.install-target.outputs.cf_project }} --branch=${{ steps.install-target.outputs.cf_branch }} --commit-hash=${{ github.sha }}
 
       - name: Generate PR comment
         id: pr-comment
