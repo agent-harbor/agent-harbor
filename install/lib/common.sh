@@ -805,16 +805,45 @@ check_existing_installation() {
 
 # Install Nix package manager
 # Returns 0 on success, 1 on failure.
+#
+# Uses --extra-conf to configure /etc/nix/nix.conf at installation time:
+# - Adds current user to extra-trusted-users (required for Cachix substituter)
+# - Enables flakes and nix-command experimental features
+# - Configures Cachix binary cache for faster Agent Harbor installs
+#
+# See: https://github.com/NixOS/nix-installer?tab=readme-ov-file#installation-nix-installer-install
 install_nix() {
   if check_nix_installed; then
     info "Nix already installed: $(nix --version)"
     return 0
   fi
 
-  local os
+  local os current_user
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
+  current_user="$(id -un 2>/dev/null || echo "")"
+
+  # Warn if we couldn't determine current user - this is critical for trusted-users setup
+  if [[ -z "$current_user" ]]; then
+    warn "Could not determine current username. Cachix cache access may fail."
+    warn "You may need to manually add yourself to trusted-users in /etc/nix/nix.conf"
+  fi
+
+  # Build --extra-conf content for /etc/nix/nix.conf
+  # This configures the system-level Nix settings at install time,
+  # ensuring the user is trusted before any post-install commands run.
+  local extra_conf=""
+  extra_conf+="experimental-features = nix-command flakes"$'\n'
+  extra_conf+="extra-substituters = $CACHIX_URL"$'\n'
+  extra_conf+="extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY"$'\n'
+  extra_conf+="narinfo-cache-negative-ttl = 0"$'\n'
+  # Trust the installing user so they can use substituters without sudo
+  if [[ -n "$current_user" ]]; then
+    extra_conf+="extra-trusted-users = $current_user"$'\n'
+  fi
 
   # Build the command description based on platform
+  # Note: We show a simplified command for confirmation; actual command includes
+  # --extra-conf with Nix configuration that's an implementation detail.
   local nix_installer_cmd
   local intent="Install Nix package manager"
 
@@ -840,7 +869,8 @@ will allow Agent Harbor to be installed from our binary cache.
 After installation, Nix will:
 - Create /nix directory for storing packages
 - Configure the Nix daemon and nixbld users for multi-user builds
-- Add Cachix binary cache for faster Agent Harbor installs"
+- Add Cachix binary cache for faster Agent Harbor installs
+- Trust user '$current_user' for Cachix substituter access"
 
   # Confirm before installing Nix
   if ! confirm_danger "$full_intent" "$nix_installer_cmd" "y"; then
@@ -853,13 +883,13 @@ After installation, Nix will:
 
   case "$os" in
   linux)
-    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install linux --no-confirm --init none; then
+    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install linux --no-confirm --extra-conf "$extra_conf" --init none; then
       error "Nix installer failed on Linux"
       return 1
     fi
     ;;
   darwin)
-    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install macos --no-confirm; then
+    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install macos --no-confirm --extra-conf "$extra_conf"; then
       error "Nix installer failed on macOS"
       return 1
     fi
@@ -874,19 +904,12 @@ After installation, Nix will:
     fi
   fi
 
-  # Configure Nix
-  mkdir -p ~/.config/nix
-
+  # Configure user-level settings (GITHUB_TOKEN must remain in user config
+  # since it's a secret that shouldn't be in the system-wide /etc/nix/nix.conf)
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    mkdir -p ~/.config/nix
     echo "access-tokens = github.com=$GITHUB_TOKEN" >>~/.config/nix/nix.conf
   fi
-
-  cat >>~/.config/nix/nix.conf <<EOF
-experimental-features = nix-command flakes
-extra-substituters = $CACHIX_URL
-extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY
-narinfo-cache-negative-ttl = 0
-EOF
 
   info "Nix installed and configured"
 }
