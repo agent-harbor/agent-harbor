@@ -271,6 +271,13 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | binary(/native_tui/))'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
 
+# Override for ah-core repository catalog proptests. These tests can exceed
+# the default 60s timeout under shard contention in CI.
+[[profile.default.overrides]]
+filter = 'package(ah-core) & binary(/repository_catalog_fuzz_tests/)'
+# Timeout breakdown: 60s period × 2 = 120s total (2 minutes)
+slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }
+
 # Override for proptest-heavy TUI fuzz/soak tests — these need much longer
 # timeouts when PROPTEST_CASES is increased beyond the default (e.g. during
 # QA fuzzing campaigns). Each rendered soak iteration involves full terminal
