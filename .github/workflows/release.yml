@@ -45,8 +45,13 @@
 #   GPG_KEY_ID                     - GPG key fingerprint (40 hex characters)
 #   GPG_PASSPHRASE                 - GPG key passphrase (optional, if key requires it)
 #   CLOUDFLARE_ACCOUNT_ID          - Cloudflare account ID for R2 access
+#   CLOUDFLARE_API_TOKEN           - Cloudflare API token with cache purge permission
 #   R2_ACCESS_KEY_ID       - R2 API access key ID
 #   R2_SECRET_ACCESS_KEY       - R2 API secret access key
+#
+# Optional Repository Variables:
+#   CLOUDFLARE_ZONE_ID            - Zone ID for agent-harbor.com (for deterministic purge)
+#   CLOUDFLARE_ZONE_NAME          - Zone name override (default: agent-harbor.com)
 #
 # See docs/contributors/how-to-set-up-production-code-signing.md for setup guide.
 
@@ -1348,6 +1353,9 @@ jobs:
       - name: Upload repositories to Cloudflare R2
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
+          CLOUDFLARE_ZONE_NAME: ${{ vars.CLOUDFLARE_ZONE_NAME }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: just upload-repos

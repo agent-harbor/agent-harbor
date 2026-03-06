@@ -30,6 +30,11 @@
 #   R2_ACCESS_KEY_ID  R2 access key ID
 #   R2_SECRET_ACCESS_KEY  R2 secret access key
 #
+# Optional environment variables (recommended for cache consistency):
+#   CLOUDFLARE_API_TOKEN      API token with zone cache purge permissions
+#   CLOUDFLARE_ZONE_ID        Zone ID for agent-harbor.com (auto-discovered if omitted)
+#   CLOUDFLARE_ZONE_NAME      Zone name for lookup (default: agent-harbor.com)
+#
 # R2 Bucket Configuration:
 #   APT repository:     apt-agent-harbor  (maps to apt.agent-harbor.com)
 #   YUM repository:     yum-agent-harbor  (maps to yum.agent-harbor.com)
@@ -88,6 +93,18 @@ YUM_BUCKET="yum-agent-harbor"
 APK_BUCKET="apk-agent-harbor"
 ARCH_BUCKET="arch-agent-harbor"
 
+# Public hostnames for each repository
+APT_DOMAIN="apt.agent-harbor.com"
+YUM_DOMAIN="yum.agent-harbor.com"
+APK_DOMAIN="apk.agent-harbor.com"
+ARCH_DOMAIN="arch.agent-harbor.com"
+
+# Cloudflare zone used for metadata cache purges
+CLOUDFLARE_ZONE_NAME="${CLOUDFLARE_ZONE_NAME:-agent-harbor.com}"
+
+# Populated dynamically as repositories are uploaded.
+PURGE_URLS=()
+
 # Color output helpers (disabled in CI or when not a tty)
 if [[ -t 1 ]] && [[ "${CI:-}" != "true" ]]; then
   RED='\033[0;31m'
@@ -130,6 +147,9 @@ Environment Variables:
   CLOUDFLARE_ACCOUNT_ID     Cloudflare account ID
   R2_ACCESS_KEY_ID  R2 access key ID
   R2_SECRET_ACCESS_KEY  R2 secret access key
+  CLOUDFLARE_API_TOKEN      Optional: purge metadata cache after upload
+  CLOUDFLARE_ZONE_ID        Optional: explicit zone ID (auto-discovered otherwise)
+  CLOUDFLARE_ZONE_NAME      Optional: zone name for lookup (default: agent-harbor.com)
 
 Example:
   $0 --dry-run
@@ -251,11 +271,13 @@ EOF
 # Arguments:
 #   $1 - Local directory path
 #   $2 - R2 bucket name
-#   $3 - Repository type (apt/yum) for logging
+#   $3 - Repository type for logging
+#   $4 - Public repository domain
 upload_repo() {
   local local_dir="$1"
   local bucket="$2"
   local repo_type="$3"
+  local domain="$4"
 
   if [[ ! -d "${local_dir}" ]]; then
     log_warn "Repository directory does not exist: ${local_dir}"
@@ -296,8 +318,197 @@ upload_repo() {
     "${rclone_args[@]}"
 
   if [[ "${DRY_RUN}" == "false" ]]; then
-    log_info "${repo_type} repository uploaded successfully to https://${bucket//-/.}.com"
+    log_info "${repo_type} repository uploaded successfully to https://${domain}"
   fi
+}
+
+# Re-upload metadata files with no-cache headers so clients don't observe stale
+# index content while package payloads remain cacheable.
+upload_metadata_no_cache() {
+  local local_dir="$1"
+  local bucket="$2"
+  local repo_type="$3"
+  shift 3
+  local include_patterns=("$@")
+
+  if [[ ! -d "${local_dir}" ]]; then
+    return 0
+  fi
+
+  log_info "Applying no-cache headers to ${repo_type} metadata"
+
+  local rclone_args=(
+    "--config=${RCLONE_CONFIG}"
+    "--progress"
+    "--transfers=4"
+    "--checkers=8"
+    "--ignore-times"
+    "--header-upload=Cache-Control: no-store, max-age=0, must-revalidate"
+    "--header-upload=Pragma: no-cache"
+    "--header-upload=Expires: 0"
+  )
+
+  local pattern
+  for pattern in "${include_patterns[@]}"; do
+    rclone_args+=("--include=${pattern}")
+  done
+
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    rclone_args+=("--dry-run")
+    log_info "[DRY RUN] Would update metadata headers:"
+  fi
+
+  log_cmd "rclone copy ${local_dir}/ r2:${bucket}/ ${rclone_args[*]}"
+
+  rclone copy \
+    "${local_dir}/" \
+    "r2:${bucket}/" \
+    "${rclone_args[@]}"
+}
+
+add_purge_url() {
+  local domain="$1"
+  local rel_path="$2"
+
+  # Normalize path to avoid accidental double slashes.
+  rel_path="${rel_path#/}"
+  PURGE_URLS+=("https://${domain}/${rel_path}")
+}
+
+register_metadata_urls_apt() {
+  local local_dir="$1"
+  local domain="$2"
+  local metadata_dir="${local_dir}/dists"
+
+  if [[ ! -d "${metadata_dir}" ]]; then
+    return 0
+  fi
+
+  while IFS= read -r file; do
+    add_purge_url "${domain}" "${file#"${local_dir}"/}"
+  done < <(find "${metadata_dir}" -type f | sort)
+}
+
+register_metadata_urls_yum() {
+  local local_dir="$1"
+  local domain="$2"
+  local metadata_dir="${local_dir}/repodata"
+
+  if [[ ! -d "${metadata_dir}" ]]; then
+    return 0
+  fi
+
+  while IFS= read -r file; do
+    add_purge_url "${domain}" "${file#"${local_dir}"/}"
+  done < <(find "${metadata_dir}" -type f | sort)
+}
+
+register_metadata_urls_apk() {
+  local local_dir="$1"
+  local domain="$2"
+
+  if [[ ! -d "${local_dir}" ]]; then
+    return 0
+  fi
+
+  while IFS= read -r file; do
+    add_purge_url "${domain}" "${file#"${local_dir}"/}"
+  done < <(find "${local_dir}" -type f -name "APKINDEX.tar.gz" | sort)
+}
+
+register_metadata_urls_arch() {
+  local local_dir="$1"
+  local domain="$2"
+
+  if [[ ! -d "${local_dir}" ]]; then
+    return 0
+  fi
+
+  while IFS= read -r file; do
+    add_purge_url "${domain}" "${file#"${local_dir}"/}"
+  done < <(find "${local_dir}" -type f \( \
+    -name "*.db" -o -name "*.db.tar.gz" -o -name "*.db.tar.gz.sig" \
+    -o -name "*.files" -o -name "*.files.tar.gz" -o -name "*.files.tar.gz.sig" \
+    \) | sort)
+}
+
+resolve_cloudflare_zone_id() {
+  local zone_id="${CLOUDFLARE_ZONE_ID:-}"
+  if [[ -n "${zone_id}" ]]; then
+    echo "${zone_id}"
+    return 0
+  fi
+
+  if ! command -v jq >/dev/null 2>&1; then
+    log_warn "jq not found; cannot auto-discover Cloudflare zone ID"
+    echo ""
+    return 0
+  fi
+
+  local response
+  if ! response=$(curl -fsS \
+    -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+    -H "Content-Type: application/json" \
+    "https://api.cloudflare.com/client/v4/zones?name=${CLOUDFLARE_ZONE_NAME}&status=active&per_page=1"); then
+    log_warn "Failed to query Cloudflare zone for ${CLOUDFLARE_ZONE_NAME}"
+    echo ""
+    return 0
+  fi
+
+  printf '%s' "${response}" | jq -r '.result[0].id // empty'
+}
+
+purge_cloudflare_metadata_cache() {
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    return 0
+  fi
+
+  if [[ "${#PURGE_URLS[@]}" -eq 0 ]]; then
+    log_warn "No metadata URLs collected for cache purge"
+    return 0
+  fi
+
+  if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
+    log_warn "CLOUDFLARE_API_TOKEN not set; skipping metadata cache purge"
+    log_warn "This may allow stale APT/YUM index files to remain cached"
+    return 0
+  fi
+
+  if ! command -v jq >/dev/null 2>&1; then
+    log_warn "jq not found; skipping metadata cache purge"
+    return 0
+  fi
+
+  local zone_id
+  zone_id=$(resolve_cloudflare_zone_id)
+  if [[ -z "${zone_id}" ]]; then
+    log_warn "Cloudflare zone ID unavailable; skipping metadata cache purge"
+    return 0
+  fi
+
+  mapfile -t unique_urls < <(printf '%s\n' "${PURGE_URLS[@]}" | sort -u)
+  log_info "Purging Cloudflare cache for ${#unique_urls[@]} metadata URLs"
+
+  local payload
+  payload=$(printf '%s\n' "${unique_urls[@]}" | jq -R . | jq -s '{files: .}')
+
+  local response
+  if ! response=$(curl -fsS -X POST \
+    -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+    -H "Content-Type: application/json" \
+    --data "${payload}" \
+    "https://api.cloudflare.com/client/v4/zones/${zone_id}/purge_cache"); then
+    log_error "Failed to purge Cloudflare metadata cache"
+    return 1
+  fi
+
+  if [[ "$(printf '%s' "${response}" | jq -r '.success // false')" != "true" ]]; then
+    log_error "Cloudflare metadata purge API returned an error"
+    log_error "Response: ${response}"
+    return 1
+  fi
+
+  log_info "Cloudflare metadata cache purge completed"
 }
 
 # Cleanup function for temporary files
@@ -353,23 +564,33 @@ fi
 
 # Upload APT repository
 if [[ "${UPLOAD_APT}" == "true" ]]; then
-  upload_repo "${APT_REPO_DIR}" "${APT_BUCKET}" "APT"
+  upload_repo "${APT_REPO_DIR}" "${APT_BUCKET}" "APT" "${APT_DOMAIN}"
+  upload_metadata_no_cache "${APT_REPO_DIR}" "${APT_BUCKET}" "APT" "dists/**"
+  register_metadata_urls_apt "${APT_REPO_DIR}" "${APT_DOMAIN}"
 fi
 
 # Upload YUM repository
 if [[ "${UPLOAD_YUM}" == "true" ]]; then
-  upload_repo "${YUM_REPO_DIR}" "${YUM_BUCKET}" "YUM"
+  upload_repo "${YUM_REPO_DIR}" "${YUM_BUCKET}" "YUM" "${YUM_DOMAIN}"
+  upload_metadata_no_cache "${YUM_REPO_DIR}" "${YUM_BUCKET}" "YUM" "repodata/**"
+  register_metadata_urls_yum "${YUM_REPO_DIR}" "${YUM_DOMAIN}"
 fi
 
 # Upload Alpine APK repository
 if [[ "${UPLOAD_APK}" == "true" ]]; then
-  upload_repo "${APK_REPO_DIR}" "${APK_BUCKET}" "Alpine APK"
+  upload_repo "${APK_REPO_DIR}" "${APK_BUCKET}" "Alpine APK" "${APK_DOMAIN}"
+  upload_metadata_no_cache "${APK_REPO_DIR}" "${APK_BUCKET}" "Alpine APK" "**/APKINDEX.tar.gz"
+  register_metadata_urls_apk "${APK_REPO_DIR}" "${APK_DOMAIN}"
 fi
 
 # Upload Arch Linux repository
 if [[ "${UPLOAD_ARCH}" == "true" ]]; then
-  upload_repo "${ARCH_REPO_DIR}" "${ARCH_BUCKET}" "Arch Linux"
+  upload_repo "${ARCH_REPO_DIR}" "${ARCH_BUCKET}" "Arch Linux" "${ARCH_DOMAIN}"
+  upload_metadata_no_cache "${ARCH_REPO_DIR}" "${ARCH_BUCKET}" "Arch Linux" "**/*.db" "**/*.db.tar.gz" "**/*.db.tar.gz.sig" "**/*.files" "**/*.files.tar.gz" "**/*.files.tar.gz.sig"
+  register_metadata_urls_arch "${ARCH_REPO_DIR}" "${ARCH_DOMAIN}"
 fi
+
+purge_cloudflare_metadata_cache
 
 echo ""
 log_info "=== Upload Complete ==="
