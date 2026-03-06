@@ -13,12 +13,13 @@
 use ah_core::repository::{
     RepositoryInfo, RepositoryRegistry, RepositoryRegistryConfig, RepositoryState,
 };
-use ah_local_db::Database;
+use ah_local_db::{Database, PoolConfig};
 use ah_repo::VcsType;
 use proptest::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
+use tempfile::NamedTempFile;
 
 // ---------------------------------------------------------------------------
 // Proptest strategies
@@ -87,10 +88,18 @@ fn arb_repository_info() -> impl Strategy<Value = RepositoryInfo> {
 // Helper: create an in-memory registry inside a tokio runtime
 // ---------------------------------------------------------------------------
 
-fn make_registry() -> Arc<RepositoryRegistry> {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let db = rt.block_on(Database::open_in_memory()).expect("in-memory db");
-    Arc::new(RepositoryRegistry::new(db, RepositoryRegistryConfig::default()).expect("registry"))
+fn make_registry(rt: &tokio::runtime::Runtime) -> (Arc<RepositoryRegistry>, NamedTempFile) {
+    // Use a unique on-disk sqlite file per proptest case to avoid shared
+    // state bleed between cases under heavy parallel CI load.
+    let db_file = NamedTempFile::new().expect("temp sqlite db");
+    let db_url = format!("sqlite:{}", db_file.path().display());
+    let db = rt.block_on(Database::open(&db_url, &PoolConfig::default())).expect("sqlite db");
+    (
+        Arc::new(
+            RepositoryRegistry::new(db, RepositoryRegistryConfig::default()).expect("registry"),
+        ),
+        db_file,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -117,7 +126,7 @@ proptest! {
     #[test]
     fn fuzz_add_then_get_by_path_roundtrip(info in arb_repository_info()) {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let registry = make_registry();
+        let (registry, _db_file) = make_registry(&rt);
 
         rt.block_on(async {
             let expected_id = info.id.clone();
@@ -150,7 +159,7 @@ proptest! {
     #[test]
     fn fuzz_add_then_list_includes_repo(info in arb_repository_info()) {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let registry = make_registry();
+        let (registry, _db_file) = make_registry(&rt);
 
         rt.block_on(async {
             let expected_id = info.id.clone();
@@ -178,7 +187,7 @@ proptest! {
     #[test]
     fn fuzz_duplicate_add_is_rejected(info in arb_repository_info()) {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let registry = make_registry();
+        let (registry, _db_file) = make_registry(&rt);
 
         rt.block_on(async {
             registry.add(info.clone()).await.expect("first add");
@@ -207,7 +216,7 @@ proptest! {
     ) {
         ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let registry = make_registry();
+        let (registry, _db_file) = make_registry(&rt);
 
         rt.block_on(async {
             let id = info.id.clone();
@@ -246,7 +255,7 @@ proptest! {
         repos in prop::collection::vec(arb_repository_info(), 2..=10)
     ) {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let registry = make_registry();
+        let (registry, _db_file) = make_registry(&rt);
 
         rt.block_on(async {
             // Deduplicate by ID and path — proptest may generate collisions.
