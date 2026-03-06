@@ -261,6 +261,10 @@ test-nix-install +ARGS="all":
 test-nix-install-list:
     {{root-dir}}/tests/nix-install-test/docker-test.sh list
 
+# Regression test: ensure PR build detection does not disable native install on main builds
+test-nix-install-pr-build-context:
+    {{root-dir}}/tests/nix-install-test/test-pr-build-context.sh
+
 # Update install.nix with current store path for the local system
 # This updates the default path for the current architecture (or sets to null if not built)
 test-nix-install-update:
