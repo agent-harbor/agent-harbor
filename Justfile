@@ -1493,8 +1493,9 @@ generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
     mkdir -p "{{OUTPUT_DIR}}"
 
     # Evaluate store paths using nix-pkg-build.sh eval (outputs STORE_PATH_* format)
+    # Uses .default which is platform-aware: agent-harbor-cli on Linux, ah on Darwin
     echo "Evaluating ah CLI store paths..."
-    eval "$("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env '.#packages.{system}.ah')"
+    eval "$("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env '.#packages.{system}.default')"
 
     echo "Evaluating ah-agents store paths..."
     # Rename STORE_PATH_* to STORE_PATH_AGENTS_* for agents bundle

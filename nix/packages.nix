@@ -1070,7 +1070,9 @@
             license = licenses.mit;
           };
         };
-        default = ah-binary;
+        # Linux default includes ah-fs-snapshots-daemon for systemd unit setup.
+        # Darwin uses ah-binary directly (no daemon needed on macOS).
+        default = if isLinux then agent-harbor-cli else ah-binary;
       }
       # M13: Linux-only split packages for modular installation
       # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
