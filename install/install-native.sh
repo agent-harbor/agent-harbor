@@ -27,7 +27,7 @@ APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
 YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
 ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
 APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
-AH_RELEASE_REPO="${AH_RELEASE_REPO:-blocksense-network/agent-harbor}"
+MACOS_DOWNLOADS_BASE_URL="${MACOS_DOWNLOADS_BASE_URL:-https://downloads.agent-harbor.com/macos}"
 
 # Package variant (agent-harbor, agent-harbor-cli, agent-harbor-fs)
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
@@ -337,23 +337,24 @@ zypper install -y ${PACKAGE_VARIANT} tmux"
   ${SUDO} zypper install -y "$PACKAGE_VARIANT" tmux
 }
 
-# Build the macOS release tarball URL for the selected architecture.
+# Build the public macOS CLI tarball URL for the selected architecture.
 get_macos_tarball_url() {
   local arch_name="$1"
+  local downloads_base_url="${MACOS_DOWNLOADS_BASE_URL%/}"
 
   if [[ "${VERSION}" == "latest" ]]; then
-    echo "https://github.com/${AH_RELEASE_REPO}/releases/latest/download/ah-macos-${arch_name}.tar.gz"
+    echo "${downloads_base_url}/latest/ah-macos-${arch_name}.tar.gz"
     return 0
   fi
 
   local normalized_version
   normalized_version="${VERSION#v}"
-  echo "https://github.com/${AH_RELEASE_REPO}/releases/download/v${normalized_version}/ah-macos-${arch_name}.tar.gz"
+  echo "${downloads_base_url}/v${normalized_version}/ah-macos-${arch_name}.tar.gz"
 }
 
-# Install on macOS using direct release tarballs (no Homebrew tap required).
+# Install on macOS using public CLI tarballs plus Homebrew for tmux.
 install_brew() {
-  step "Installing on macOS (direct release binary)"
+  step "Installing on macOS (public release binary)"
 
   # Homebrew is still used to install tmux dependency.
   if ! has_cmd brew; then
@@ -385,7 +386,7 @@ curl -fsSL ${tarball_url} -o /tmp/ah-macos-${arch}.tar.gz
 tar -xzf /tmp/ah-macos-${arch}.tar.gz -C /tmp
 install -m 0755 ah and ah-fs-snapshots-daemon to ${install_dir}"
 
-  if ! confirm_package_manager_install "macOS" "macOS native installer (release tarball + Homebrew tmux)" "$commands"; then
+  if ! confirm_package_manager_install "macOS" "macOS native installer (public tarball + Homebrew tmux)" "$commands"; then
     warn "macOS installation declined by user"
     return 1
   fi
@@ -403,7 +404,7 @@ install -m 0755 ah and ah-fs-snapshots-daemon to ${install_dir}"
 
   info "Downloading Agent Harbor CLI tarball..."
   if ! fetch_to "$tarball_url" "${tmpdir}/ah-macos-${arch}.tar.gz"; then
-    warn "Failed to download release tarball: ${tarball_url}"
+    warn "Failed to download public tarball: ${tarball_url}"
     return 1
   fi
 

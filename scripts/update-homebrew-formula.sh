@@ -35,7 +35,7 @@ fi
 sed -i '' "s/version \".*\"/version \"${VERSION}\"/" "$FORMULA"
 
 # Update the main url placeholder
-sed -i '' "s|url \"https://github.com/blocksense-network/agent-harbor/releases/download/v[^\"]*\"|url \"https://github.com/blocksense-network/agent-harbor/releases/download/v${VERSION}/ah-macos-arm64.tar.gz\"|" "$FORMULA"
+sed -i '' "s|url \"https://downloads.agent-harbor.com/macos/v[^\"]*\"|url \"https://downloads.agent-harbor.com/macos/v${VERSION}/ah-macos-arm64.tar.gz\"|" "$FORMULA"
 
 # Update the placeholder sha256
 sed -i '' "s/sha256 \"[0-9a-f]\{64\}\"/sha256 \"${SHA256_ARM64}\"/" "$FORMULA"
