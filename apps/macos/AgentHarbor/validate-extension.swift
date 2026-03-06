@@ -13,13 +13,17 @@ func validateExtension(at appPath: String) -> Int {
     print("AgentHarbor Extension Validator")
     print("===================================")
 
-    let extensionIdentifier = "com.AgentHarbor.AgentFSKitExtension"
+    let extensionIdentifier = "com.agentharbor.AgentHarbor.AgentHarborFS"
     var exitCode = 0
 
     // 1. Check if extension bundle exists
-    let extensionPath = "\(appPath)/Contents/PlugIns/AgentFSKitExtension.appex"
-    guard FileManager.default.fileExists(atPath: extensionPath) else {
-        print("❌ Extension bundle not found at: \(extensionPath)")
+    let extensionCandidates = [
+        "\(appPath)/Contents/Extensions/AgentFSKitExtension.appex",
+        "\(appPath)/Contents/PlugIns/AgentFSKitExtension.appex",
+    ]
+    guard let extensionPath = extensionCandidates.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
+        print("❌ Extension bundle not found in expected locations:")
+        extensionCandidates.forEach { print("   - \($0)") }
         return 1
     }
 
@@ -47,8 +51,7 @@ func validateExtension(at appPath: String) -> Int {
         "CFBundleIdentifier",
         "CFBundleName",
         "CFBundleVersion",
-        "CFBundleShortVersionString",
-        "NSExtension"
+        "CFBundleShortVersionString"
     ]
 
     for key in requiredKeys {
@@ -60,19 +63,26 @@ func validateExtension(at appPath: String) -> Int {
         print("✅ Info.plist key present: \(key)")
     }
 
-    // 5. Validate NSExtension configuration (modern system extensions)
+    // 5. Validate modern extension configuration.
     if let nsExtension = infoDict["NSExtension"] as? [String: Any] {
         if let pointIdentifier = nsExtension["NSExtensionPointIdentifier"] as? String {
-            print("✅ Extension point: \(pointIdentifier)")
-            if pointIdentifier != "com.apple.filesystems" {
-                print("⚠️  Warning: Expected filesystem extension point")
-            }
+            print("✅ NSExtension point: \(pointIdentifier)")
         } else {
             print("❌ NSExtensionPointIdentifier missing")
             exitCode = 1
         }
+    } else if let exAttributes = infoDict["EXAppExtensionAttributes"] as? [String: Any] {
+        if let pointIdentifier = exAttributes["EXExtensionPointIdentifier"] as? String {
+            print("✅ EXAppExtensionAttributes point: \(pointIdentifier)")
+            if pointIdentifier != "com.apple.fskit.fsmodule" {
+                print("⚠️  Warning: Expected FSKit extension point")
+            }
+        } else {
+            print("❌ EXExtensionPointIdentifier missing")
+            exitCode = 1
+        }
     } else {
-        print("❌ NSExtension configuration missing")
+        print("❌ Neither NSExtension nor EXAppExtensionAttributes is present")
         exitCode = 1
     }
 

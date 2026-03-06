@@ -56,10 +56,16 @@ fi
 echo "App bundle created successfully at: $APP_BUNDLE"
 
 # Verify the extension is embedded
-EXTENSION_PATH="$APP_BUNDLE/Contents/PlugIns/AgentFSKitExtension.appex"
+EXTENSION_PATH="$APP_BUNDLE/Contents/Extensions/AgentFSKitExtension.appex"
 if [ ! -d "$EXTENSION_PATH" ]; then
-  echo "Error: Extension not found in app bundle at $EXTENSION_PATH"
-  exit 1
+  LEGACY_EXTENSION_PATH="$APP_BUNDLE/Contents/PlugIns/AgentFSKitExtension.appex"
+  if [ -d "$LEGACY_EXTENSION_PATH" ]; then
+    EXTENSION_PATH="$LEGACY_EXTENSION_PATH"
+  else
+    echo "Error: Extension not found in app bundle at $EXTENSION_PATH"
+    echo "Checked legacy path: $LEGACY_EXTENSION_PATH"
+    exit 1
+  fi
 fi
 
 echo "Extension found at: $EXTENSION_PATH"

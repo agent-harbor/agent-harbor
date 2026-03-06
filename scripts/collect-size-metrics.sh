@@ -41,19 +41,29 @@ EOF
   exit 1
 }
 
-# Format bytes to human-readable string
-# Uses awk for floating point arithmetic (more portable than bc)
+# Format bytes to human-readable string without depending on awk.
 format_bytes() {
   local bytes=$1
+  local unit_divisor=1
+  local unit_suffix="B"
+  local tenths=0
+
   if ((bytes >= 1073741824)); then
-    awk "BEGIN {printf \"%.1f GB\", $bytes / 1073741824}"
+    unit_divisor=1073741824
+    unit_suffix="GB"
   elif ((bytes >= 1048576)); then
-    awk "BEGIN {printf \"%.1f MB\", $bytes / 1048576}"
+    unit_divisor=1048576
+    unit_suffix="MB"
   elif ((bytes >= 1024)); then
-    awk "BEGIN {printf \"%.1f KB\", $bytes / 1024}"
+    unit_divisor=1024
+    unit_suffix="KB"
   else
     printf "%d B" "$bytes"
+    return
   fi
+
+  tenths=$(((bytes * 10 + (unit_divisor / 2)) / unit_divisor))
+  printf "%d.%d %s" "$((tenths / 10))" "$((tenths % 10))" "$unit_suffix"
 }
 
 # Output a single metric in JSON format
