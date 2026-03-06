@@ -1495,14 +1495,14 @@ jobs:
 
           git -C "${TAP_DIR}" add Formula/agent-harbor.rb
           git -C "${TAP_DIR}" commit -F - <<EOF
-fix(tap): update formula for v${VERSION}
+          fix(tap): update formula for v${VERSION}
 
-Publish Homebrew formula metadata for Agent Harbor v${VERSION}.
+          Publish Homebrew formula metadata for Agent Harbor v${VERSION}.
 
-Update the versioned downloads URL references and per-architecture
-SHA-256 values to match the macOS CLI tarballs uploaded by the
-agent-harbor-2 release workflow.
-EOF
+          Update the versioned downloads URL references and per-architecture
+          SHA-256 values to match the macOS CLI tarballs uploaded by the
+          agent-harbor-2 release workflow.
+          EOF
 
           git -C "${TAP_DIR}" push origin main
 
