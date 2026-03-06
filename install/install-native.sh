@@ -27,10 +27,11 @@ APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
 YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
 ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
 APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
-HOMEBREW_TAP="${HOMEBREW_TAP:-blocksense-network/tap}"
+AH_RELEASE_REPO="${AH_RELEASE_REPO:-blocksense-network/agent-harbor}"
 
 # Package variant (agent-harbor, agent-harbor-cli, agent-harbor-fs)
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
+VERSION="${VERSION:-latest}"
 
 # Testing options
 SKIP_GPG_CHECK="${SKIP_GPG_CHECK:-false}"
@@ -336,29 +337,117 @@ zypper install -y ${PACKAGE_VARIANT} tmux"
   ${SUDO} zypper install -y "$PACKAGE_VARIANT" tmux
 }
 
-# Install using Homebrew (macOS)
-install_brew() {
-  step "Installing via Homebrew"
+# Build the macOS release tarball URL for the selected architecture.
+get_macos_tarball_url() {
+  local arch_name="$1"
 
-  # Check if brew is installed
-  if ! has_cmd brew; then
-    die "Homebrew is not installed. Please install it first:\n  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+  if [[ "${VERSION}" == "latest" ]]; then
+    echo "https://github.com/${AH_RELEASE_REPO}/releases/latest/download/ah-macos-${arch_name}.tar.gz"
+    return 0
   fi
 
-  # Build command preview for confirmation
-  local commands="brew tap ${HOMEBREW_TAP}
-brew install ${PACKAGE_VARIANT}"
+  local normalized_version
+  normalized_version="${VERSION#v}"
+  echo "https://github.com/${AH_RELEASE_REPO}/releases/download/v${normalized_version}/ah-macos-${arch_name}.tar.gz"
+}
 
-  if ! confirm_package_manager_install "Homebrew" "macOS package manager" "$commands"; then
-    warn "Homebrew installation declined by user"
+# Install on macOS using direct release tarballs (no Homebrew tap required).
+install_brew() {
+  step "Installing on macOS (direct release binary)"
+
+  # Homebrew is still used to install tmux dependency.
+  if ! has_cmd brew; then
+    die "Homebrew is required to install tmux on macOS. Please install it first:\n  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+  fi
+
+  # Current macOS release tarballs contain CLI binaries.
+  case "$PACKAGE_VARIANT" in
+  agent-harbor | agent-harbor-cli) ;;
+  *)
+    die "Native macOS install currently supports only 'agent-harbor' and 'agent-harbor-cli' variants (requested: ${PACKAGE_VARIANT})."
+    ;;
+  esac
+
+  local arch tarball_url brew_prefix install_dir
+  arch=$(uname -m)
+  case "$arch" in
+  arm64 | aarch64) arch="arm64" ;;
+  x86_64 | amd64) arch="x86_64" ;;
+  *) die "Unsupported macOS architecture: ${arch}" ;;
+  esac
+
+  tarball_url=$(get_macos_tarball_url "$arch")
+  brew_prefix=$(brew --prefix)
+  install_dir="${brew_prefix}/bin"
+
+  local commands="brew install tmux
+curl -fsSL ${tarball_url} -o /tmp/ah-macos-${arch}.tar.gz
+tar -xzf /tmp/ah-macos-${arch}.tar.gz -C /tmp
+install -m 0755 ah and ah-fs-snapshots-daemon to ${install_dir}"
+
+  if ! confirm_package_manager_install "macOS" "macOS native installer (release tarball + Homebrew tmux)" "$commands"; then
+    warn "macOS installation declined by user"
     return 1
   fi
 
-  info "Tapping ${HOMEBREW_TAP}..."
-  brew tap "$HOMEBREW_TAP"
+  if brew list tmux >/dev/null 2>&1; then
+    info "tmux already installed"
+  else
+    info "Installing tmux with Homebrew..."
+    brew install tmux
+  fi
 
-  info "Installing ${PACKAGE_VARIANT}..."
-  brew install "$PACKAGE_VARIANT"
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  trap 'rm -rf "$tmpdir"' RETURN
+
+  info "Downloading Agent Harbor CLI tarball..."
+  if ! fetch_to "$tarball_url" "${tmpdir}/ah-macos-${arch}.tar.gz"; then
+    warn "Failed to download release tarball: ${tarball_url}"
+    return 1
+  fi
+
+  info "Extracting release tarball..."
+  if ! tar -xzf "${tmpdir}/ah-macos-${arch}.tar.gz" -C "$tmpdir"; then
+    warn "Failed to extract tarball"
+    return 1
+  fi
+
+  local extracted_dir
+  extracted_dir="${tmpdir}/ah-macos-${arch}"
+  if [[ ! -d "${extracted_dir}" ]]; then
+    warn "Unexpected tarball layout (missing ${extracted_dir})"
+    return 1
+  fi
+
+  local SUDO
+  SUDO=$(maybe_sudo)
+  if [[ ! -d "${install_dir}" ]]; then
+    if [[ -n "${SUDO}" ]]; then
+      ensure_privileges
+      ${SUDO} mkdir -p "${install_dir}"
+    else
+      mkdir -p "${install_dir}"
+    fi
+  fi
+
+  local bin
+  for bin in ah ah-fs-snapshots-daemon; do
+    if [[ ! -f "${extracted_dir}/${bin}" ]]; then
+      warn "Expected binary not found in tarball: ${bin}"
+      return 1
+    fi
+    chmod +x "${extracted_dir}/${bin}"
+
+    if [[ -w "${install_dir}" ]]; then
+      install -m 0755 "${extracted_dir}/${bin}" "${install_dir}/${bin}"
+    else
+      ensure_privileges
+      ${SUDO} install -m 0755 "${extracted_dir}/${bin}" "${install_dir}/${bin}"
+    fi
+  done
+
+  info "Installed ah binaries to ${install_dir}"
 }
 
 # ============================================================================
