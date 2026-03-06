@@ -524,15 +524,6 @@ $cmd"
 # Interactive installation method selection
 # ============================================================================
 
-# Return 0 when the current bundled installer represents a PR build.
-is_pr_build_context() {
-  if [[ "${BUILD_IS_PR:-}" == "true" ]] || [[ "${BUILD_IS_PR:-}" == "1" ]]; then
-    return 0
-  fi
-
-  [[ -n "${BUILD_PR_URL:-}" ]]
-}
-
 # Display installation method comparison and prompt user for choice.
 # Runs system checks first (OS detection, Nix availability, native package
 # manager detection) and presents results alongside the options so the user
@@ -609,12 +600,10 @@ prompt_install_method() {
   printf "\n"
 
   # ------------------------------------------------------------------
-  # Check if this is a PR build where native packages are intentionally disabled.
-  # Main/release installers still embed BUILD_COMMIT_SHA for provenance, so commit SHA
-  # alone is not a reliable signal for gating native installation.
+  # Check if this is a per-commit (PR) build
   # ------------------------------------------------------------------
   local is_pr_build="no"
-  if is_pr_build_context; then
+  if [[ -n "${BUILD_COMMIT_SHA:-}" ]]; then
     is_pr_build="yes"
   fi
 
