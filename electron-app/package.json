@@ -9,6 +9,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "generate-build-info": "node scripts/generate-build-info.mjs",
     "dev": "vite",
     "build": "tsc && npm run build:native-addon && electron-builder",
     "build:dev": "vite build || true && npm run copy:native-addon",
