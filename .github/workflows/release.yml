@@ -874,6 +874,9 @@ jobs:
           mkdir -p ~/private_keys
           echo "$API_KEY" | base64 --decode > ~/private_keys/AuthKey.p8
 
+      - name: Install dependencies
+        run: yarn install
+
       # Set provisioning profile paths for the build script.
       # The profiles were installed in the "Install Provisioning Profiles" step.
       # If secrets are not configured, paths will point to non-existent files and
