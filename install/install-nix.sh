@@ -46,9 +46,6 @@ run_nix_install_internal() {
     ensure_nix_profile_in_path
   fi
 
-  # Offer to self-heal daemon trust before store-path install.
-  maybe_offer_nix_trust_self_heal
-
   # Get embedded store path for current platform
   local store_path=""
   if ! store_path=$(get_store_path); then
