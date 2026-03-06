@@ -1449,6 +1449,7 @@ main() {
     echo "  --ci-matrix       Output distros as JSON matrix for GitHub Actions"
     echo "  --cache-packages  Cache system packages in base images (speeds up subsequent runs)"
     echo "  --build-cache     Build cache images only, don't run tests (for CI)"
+    echo "  --test-native-option  Test that native install option uses BUILD_PR_URL"
     echo "  --clean-all       Remove ALL cached base images (DANGER: loses Gentoo cache!)"
     echo "  --clean-tests     Remove test containers only (keeps cached base images)"
     echo "  --keep-logs       Preserve log directories after test completion"
@@ -1509,6 +1510,10 @@ main() {
       mode="build-cache"
       shift
       ;;
+    --test-native-option)
+      mode="test-native-option"
+      shift
+      ;;
     --clean-all)
       cleanup_cached_images
       shift
@@ -1553,6 +1558,12 @@ main() {
     fi
     output_ci_matrix "${distros_to_test[@]}"
     exit 0
+  fi
+
+  # Handle native option test mode (no Docker needed)
+  if [ "$mode" = "test-native-option" ]; then
+    test_native_option_availability
+    exit $?
   fi
 
   # CI mode requires exactly one distro
@@ -1614,6 +1625,123 @@ main() {
     build_cache_only "${distros_to_test[@]}"
     ;;
   esac
+}
+
+# ============================================================================
+# Native option availability E2E test
+# ============================================================================
+
+# Test that the bundled install script uses BUILD_PR_URL for PR detection.
+# This verifies that main/release builds (with commit SHA but no PR URL)
+# still allow native installation, while PR builds show the warning.
+#
+# The test generates real install scripts using bundle-install-script.sh
+# and verifies the embedded logic is correct.
+test_native_option_availability() {
+  local bundle_script="${PROJECT_ROOT}/scripts/bundle-install-script.sh"
+  local test_output_dir
+  test_output_dir=$(mktemp -d "${TMPDIR:-/tmp}/ah-native-option-test.XXXXXX")
+  local tests_passed=0
+  local tests_failed=0
+
+  info "Testing native install option availability..."
+  info "Test output dir: ${test_output_dir}"
+
+  if [[ ! -f "${bundle_script}" ]]; then
+    error "Missing bundle script: ${bundle_script}"
+    rm -rf "${test_output_dir}"
+    return 1
+  fi
+
+  # Helper: Generate a bundled install script with specific environment
+  _generate_install_script() {
+    local output_dir="$1"
+    local git_pr_url="$2"
+    local git_commit_sha="$3"
+
+    mkdir -p "${output_dir}"
+    GIT_PR_URL="${git_pr_url}" \
+    GIT_COMMIT_SHA="${git_commit_sha}" \
+      "${bundle_script}" "${output_dir}" >/dev/null 2>&1
+  }
+
+  # Test 1: PR detection uses BUILD_PR_URL variable
+  local test_name="PR detection uses BUILD_PR_URL variable"
+  local output_dir="${test_output_dir}/test1"
+  _generate_install_script "${output_dir}" "" "abc123"
+  local install_script="${output_dir}/install.sh"
+
+  if [[ -f "${install_script}" ]] && \
+     grep -q 'if \[\[ -n "\${BUILD_PR_URL:-}" \]\]; then' "${install_script}"; then
+    success "${test_name}"
+    tests_passed=$((tests_passed + 1))
+  else
+    fail "${test_name}: PR detection should use BUILD_PR_URL"
+    if [[ -f "${install_script}" ]]; then
+      echo "  Found in script:" >&2
+      grep -n "is_pr_build" "${install_script}" 2>/dev/null | head -5 >&2 || true
+    fi
+    tests_failed=$((tests_failed + 1))
+  fi
+
+  # Test 2: BUILD_PR_URL is correctly embedded for PR builds
+  test_name="PR URL is embedded in PR builds"
+  local pr_url="https://github.com/org/repo/pull/123"
+  output_dir="${test_output_dir}/test2"
+  _generate_install_script "${output_dir}" "${pr_url}" "abc123"
+  install_script="${output_dir}/install.sh"
+
+  if [[ -f "${install_script}" ]] && \
+     grep -q "BUILD_PR_URL=\"${pr_url}\"" "${install_script}"; then
+    success "${test_name}"
+    tests_passed=$((tests_passed + 1))
+  else
+    fail "${test_name}: BUILD_PR_URL not correctly embedded"
+    tests_failed=$((tests_failed + 1))
+  fi
+
+  # Test 3: BUILD_PR_URL is empty for main/release builds
+  test_name="PR URL is empty in main/release builds"
+  output_dir="${test_output_dir}/test3"
+  _generate_install_script "${output_dir}" "" "abc123"
+  install_script="${output_dir}/install.sh"
+
+  if [[ -f "${install_script}" ]] && \
+     grep -q 'BUILD_PR_URL=""' "${install_script}"; then
+    success "${test_name}"
+    tests_passed=$((tests_passed + 1))
+  else
+    fail "${test_name}: BUILD_PR_URL should be empty for main builds"
+    tests_failed=$((tests_failed + 1))
+  fi
+
+  # Test 4: Commit SHA presence does not trigger PR mode
+  test_name="Commit SHA presence does not trigger PR mode"
+  output_dir="${test_output_dir}/test4"
+  _generate_install_script "${output_dir}" "" "deadbeef1234"
+  install_script="${output_dir}/install.sh"
+
+  if [[ -f "${install_script}" ]] && \
+     grep -q 'BUILD_COMMIT_SHA="deadbeef1234"' "${install_script}" && \
+     ! grep -q 'if \[\[ -n "\${BUILD_COMMIT_SHA:-}" \]\].*is_pr_build' "${install_script}"; then
+    success "${test_name}"
+    tests_passed=$((tests_passed + 1))
+  else
+    fail "${test_name}: Commit SHA should not trigger PR mode"
+    tests_failed=$((tests_failed + 1))
+  fi
+
+  # Cleanup
+  rm -rf "${test_output_dir}"
+
+  # Summary
+  echo ""
+  info "Native option test summary: ${tests_passed} passed, ${tests_failed} failed"
+
+  if [[ ${tests_failed} -gt 0 ]]; then
+    return 1
+  fi
+  return 0
 }
 
 # Build cache images only (for CI pre-build step)

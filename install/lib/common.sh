@@ -600,10 +600,12 @@ prompt_install_method() {
   printf "\n"
 
   # ------------------------------------------------------------------
-  # Check if this is a per-commit (PR) build
+  # Check if this is a PR build (native packages not available)
+  # BUILD_PR_URL is set only for PR builds; main/release builds may have
+  # BUILD_COMMIT_SHA for provenance but won't have BUILD_PR_URL.
   # ------------------------------------------------------------------
   local is_pr_build="no"
-  if [[ -n "${BUILD_COMMIT_SHA:-}" ]]; then
+  if [[ -n "${BUILD_PR_URL:-}" ]]; then
     is_pr_build="yes"
   fi
 

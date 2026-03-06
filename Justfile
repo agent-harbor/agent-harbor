@@ -261,6 +261,11 @@ test-nix-install +ARGS="all":
 test-nix-install-list:
     {{root-dir}}/tests/nix-install-test/docker-test.sh list
 
+# E2E test: Verify native install option uses BUILD_PR_URL for PR detection
+# Generates real install scripts and verifies the embedded logic
+test-nix-install-native-option:
+    {{root-dir}}/tests/nix-install-test/docker-test.sh --test-native-option
+
 # Update install.nix with current store path for the local system
 # This updates the default path for the current architecture (or sets to null if not built)
 test-nix-install-update:

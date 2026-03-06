@@ -223,6 +223,9 @@ jobs:
             echo "aarch64_darwin_agents_path=$(jq -r '.store_path' "$AARCH_AGENTS_JSON")" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Test native option availability
+        run: ./tests/nix-install-test/docker-test.sh --test-native-option
+
       - name: Generate install script
         env:
           STORE_PATH_x86_64_linux: ${{ steps.metadata.outputs.x86_64_linux_path }}
