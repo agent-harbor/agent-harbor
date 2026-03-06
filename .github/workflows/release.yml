@@ -1027,11 +1027,12 @@ jobs:
           nix develop --accept-flake-config -c just build-sandbox-tools-darwin
           nix develop --accept-flake-config -c just build-agentfs-extension-universal
 
-          # Build the Electron main/preload bundle before packaging.
-          cd electron-app && nix develop --accept-flake-config -c yarn build:dev
-
-          # Create the .app bundle (without signing or DMG packaging)
-          cd electron-app && nix develop --accept-flake-config -c yarn electron-builder --mac --dir
+          # Build the Electron main/preload bundle before packaging, then
+          # create the unsigned .app bundle in one directory scope.
+          pushd electron-app >/dev/null
+          nix develop --accept-flake-config -c yarn build:dev
+          nix develop --accept-flake-config -c yarn electron-builder --mac --dir
+          popd >/dev/null
 
           # Determine the output directory
           ARCH="$(uname -m)"
@@ -1041,7 +1042,13 @@ jobs:
             *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
           esac
           VERSION="${GITHUB_REF_NAME#v}"
-          echo "Built: electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+          APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+          if [[ ! -d "$APP" ]]; then
+            echo "::error::Expected app bundle not found at $APP"
+            /usr/bin/find electron-app/release -maxdepth 3 -name 'Agent Harbor.app' -print || true
+            exit 1
+          fi
+          echo "Built: $APP"
 
       # Sign the Electron app bundle inside-out per Apple TN2206:
       #   1. Sign the ExtensionKit .appex with Apple's codesign.
@@ -1062,6 +1069,11 @@ jobs:
             *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
           esac
           APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
+          if [[ ! -d "$APP" ]]; then
+            echo "::error::Expected app bundle not found at $APP"
+            /usr/bin/find electron-app/release -maxdepth 3 -name 'Agent Harbor.app' -print || true
+            exit 1
+          fi
 
           find_extension_bundle() {
             local app_bundle="$1"
