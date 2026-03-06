@@ -79,7 +79,7 @@ fetch ${APT_REPO_URL}/gpg-key.asc | gpg --dearmor > /etc/apt/keyrings/agent-harb
   commands="${commands}
 echo \"deb ${APT_REPO_URL} stable main\" > /etc/apt/sources.list.d/agent-harbor.list
 apt-get update -qq
-apt-get install -y ${PACKAGE_VARIANT}"
+apt-get install -y ${PACKAGE_VARIANT} tmux"
 
   if ! confirm_package_manager_install "APT" "Debian/Ubuntu package manager" "$commands"; then
     warn "APT installation declined by user"
@@ -114,9 +114,9 @@ apt-get install -y ${PACKAGE_VARIANT}"
     return 1
   fi
 
-  info "Installing ${PACKAGE_VARIANT}..."
-  if ! ${SUDO} apt-get install -y "$PACKAGE_VARIANT"; then
-    warn "Failed to install ${PACKAGE_VARIANT}"
+  info "Installing ${PACKAGE_VARIANT} and tmux..."
+  if ! ${SUDO} apt-get install -y "$PACKAGE_VARIANT" tmux; then
+    warn "Failed to install ${PACKAGE_VARIANT} and tmux"
     return 1
   fi
 }
@@ -145,7 +145,7 @@ gpgkey=${YUM_REPO_URL}/gpg-key.asc
 metadata_expire=1h
 type=rpm-md
 EOF
-${gpg_cmd}dnf install -y ${PACKAGE_VARIANT}"
+${gpg_cmd}dnf install -y ${PACKAGE_VARIANT} tmux"
 
   if ! confirm_package_manager_install "DNF" "Fedora package manager" "$commands"; then
     warn "DNF installation declined by user"
@@ -179,8 +179,8 @@ EOF
     ${SUDO} rpm --import "${YUM_REPO_URL}/gpg-key.asc"
   fi
 
-  info "Installing ${PACKAGE_VARIANT}..."
-  ${SUDO} dnf install -y "$PACKAGE_VARIANT"
+  info "Installing ${PACKAGE_VARIANT} and tmux..."
+  ${SUDO} dnf install -y "$PACKAGE_VARIANT" tmux
 }
 
 # Install using YUM (RHEL, CentOS, Amazon Linux)
@@ -206,7 +206,7 @@ gpgcheck=$([[ "$SKIP_GPG_CHECK" == "true" ]] && echo "0" || echo "1")
 gpgkey=${YUM_REPO_URL}/gpg-key.asc
 metadata_expire=1h
 EOF
-${gpg_cmd}yum install -y ${PACKAGE_VARIANT}"
+${gpg_cmd}yum install -y ${PACKAGE_VARIANT} tmux"
 
   if ! confirm_package_manager_install "YUM" "RHEL/CentOS package manager" "$commands"; then
     warn "YUM installation declined by user"
@@ -236,8 +236,8 @@ EOF
     ${SUDO} rpm --import "${YUM_REPO_URL}/gpg-key.asc"
   fi
 
-  info "Installing ${PACKAGE_VARIANT}..."
-  ${SUDO} yum install -y "$PACKAGE_VARIANT"
+  info "Installing ${PACKAGE_VARIANT} and tmux..."
+  ${SUDO} yum install -y "$PACKAGE_VARIANT" tmux
 }
 
 # Install using APK (Alpine Linux)
@@ -255,7 +255,7 @@ fetch ${APK_REPO_URL}/gpg-key.asc > /etc/apk/keys/agent-harbor@gpg-key.asc"
   fi
   commands="${commands}
 apk update
-apk add ${PACKAGE_VARIANT}"
+apk add ${PACKAGE_VARIANT} tmux"
 
   if ! confirm_package_manager_install "APK" "Alpine Linux package manager" "$commands"; then
     warn "APK installation declined by user"
@@ -273,8 +273,8 @@ apk add ${PACKAGE_VARIANT}"
   info "Updating package index..."
   ${SUDO} apk update
 
-  info "Installing ${PACKAGE_VARIANT}..."
-  ${SUDO} apk add "$PACKAGE_VARIANT"
+  info "Installing ${PACKAGE_VARIANT} and tmux..."
+  ${SUDO} apk add "$PACKAGE_VARIANT" tmux
 }
 
 # Install using Pacman (Arch Linux)
@@ -288,7 +288,7 @@ install_pacman() {
   # Note: -Syu performs full system upgrade to avoid partial upgrade conflicts
   local commands="echo \"[agent-harbor]\\nSigLevel = Optional TrustAll\\nServer = ${ARCH_REPO_URL}/\$arch/\$repo\" >> /etc/pacman.conf
 pacman -Syu
-pacman -S --noconfirm ${PACKAGE_VARIANT}"
+pacman -S --noconfirm ${PACKAGE_VARIANT} tmux"
 
   if ! confirm_package_manager_install "Pacman" "Arch Linux package manager" "$commands"; then
     warn "Pacman installation declined by user"
@@ -305,8 +305,8 @@ pacman -S --noconfirm ${PACKAGE_VARIANT}"
   # Use -Syu to avoid partial upgrade conflicts (libgcc/libstdc++ vs gcc-libs)
   ${SUDO} pacman -Syu --noconfirm
 
-  info "Installing ${PACKAGE_VARIANT}..."
-  ${SUDO} pacman -S --noconfirm "$PACKAGE_VARIANT"
+  info "Installing ${PACKAGE_VARIANT} and tmux..."
+  ${SUDO} pacman -S --noconfirm "$PACKAGE_VARIANT" tmux
 }
 
 # Install using Zypper (openSUSE)
@@ -319,7 +319,7 @@ install_zypper() {
   # Build command preview for confirmation
   local commands="zypper addrepo -f ${YUM_REPO_URL} agent-harbor
 zypper refresh
-zypper install -y ${PACKAGE_VARIANT}"
+zypper install -y ${PACKAGE_VARIANT} tmux"
 
   if ! confirm_package_manager_install "Zypper" "openSUSE package manager" "$commands"; then
     warn "Zypper installation declined by user"
@@ -332,8 +332,8 @@ zypper install -y ${PACKAGE_VARIANT}"
   info "Refreshing repositories..."
   ${SUDO} zypper refresh
 
-  info "Installing ${PACKAGE_VARIANT}..."
-  ${SUDO} zypper install -y "$PACKAGE_VARIANT"
+  info "Installing ${PACKAGE_VARIANT} and tmux..."
+  ${SUDO} zypper install -y "$PACKAGE_VARIANT" tmux
 }
 
 # Install using Homebrew (macOS)
