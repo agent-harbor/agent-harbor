@@ -399,9 +399,10 @@ install -m 0755 ah and ah-fs-snapshots-daemon to ${install_dir}"
     brew install tmux
   fi
 
-  local tmpdir
+  local tmpdir cleanup_cmd
   tmpdir=$(mktemp -d)
-  trap 'rm -rf "$tmpdir"' RETURN
+  cleanup_cmd=$(printf 'rm -rf %q' "$tmpdir")
+  trap "$cleanup_cmd" RETURN
 
   info "Downloading Agent Harbor CLI tarball..."
   if ! fetch_to "$tarball_url" "${tmpdir}/ah-macos-${arch}.tar.gz"; then

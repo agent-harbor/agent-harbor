@@ -1129,21 +1129,13 @@ jobs:
       # above, but we provide separate tarballs for users who only want the CLI.
       - name: Package CLI tarball
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          package_tarball() {
-            local triple="$1"
-            local arch_name="$2"
-            local build_dir="target/${triple}/release"
-            local out_dir="ah-macos-${arch_name}"
+          ./scripts/package-macos-cli-tarball.sh --triple aarch64-apple-darwin --arch arm64
+          ./scripts/package-macos-cli-tarball.sh --triple x86_64-apple-darwin --arch x86_64
 
-            mkdir -p "${out_dir}"
-            cp "${build_dir}/ah" "${out_dir}/"
-            cp "${build_dir}/ah-fs-snapshots-daemon" "${out_dir}/"
-            tar czf "${out_dir}.tar.gz" "${out_dir}/"
-          }
-
-          package_tarball "aarch64-apple-darwin" "arm64"
-          package_tarball "x86_64-apple-darwin" "x86_64"
+      - name: Verify CLI tarball portability
+        run: |
+          ./scripts/verify-macos-cli-tarball-deps.sh ah-macos-arm64.tar.gz
+          ./scripts/verify-macos-cli-tarball-deps.sh ah-macos-x86_64.tar.gz
 
       - name: Upload CLI tarball
         uses: actions/upload-artifact@v4

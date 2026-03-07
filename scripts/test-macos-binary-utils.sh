@@ -105,4 +105,42 @@ if should_verify_cli_code_object "$TEST_ROOT/plain-file"; then
   exit 1
 fi
 
+cat >"$TEST_ROOT/bin/list-dylibs" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+case "${1:-}" in
+  *native-arm64)
+    printf '/nix/store/test-libiconv/lib/libiconv.2.dylib\n'
+    printf '/usr/lib/libSystem.B.dylib\n'
+    ;;
+  *universal-tool)
+    printf '/usr/lib/libSystem.B.dylib\n'
+    ;;
+  *)
+    printf '/usr/lib/libSystem.B.dylib\n'
+    ;;
+esac
+EOF
+chmod +x "$TEST_ROOT/bin/list-dylibs"
+
+export AH_MACOS_DYLIB_LISTER="$TEST_ROOT/bin/list-dylibs"
+
+NATIVE_DYLIBS="$(list_macho_dylibs "$TEST_ROOT/native-arm64")"
+if [[ "$NATIVE_DYLIBS" != $'/nix/store/test-libiconv/lib/libiconv.2.dylib\n/usr/lib/libSystem.B.dylib' ]]; then
+  echo "Unexpected dylib list for native-arm64: $NATIVE_DYLIBS"
+  exit 1
+fi
+
+NIX_DYLIBS="$(list_nix_store_dylibs "$TEST_ROOT/native-arm64")"
+if [[ "$NIX_DYLIBS" != '/nix/store/test-libiconv/lib/libiconv.2.dylib' ]]; then
+  echo "Expected native-arm64 to report the mocked Nix dylib"
+  exit 1
+fi
+
+if [[ -n "$(list_nix_store_dylibs "$TEST_ROOT/universal-tool")" ]]; then
+  echo "Expected universal-tool to have no Nix dylibs"
+  exit 1
+fi
+
 TEST_STATUS=0
