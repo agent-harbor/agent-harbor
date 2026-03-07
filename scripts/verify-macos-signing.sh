@@ -349,7 +349,7 @@ test_cli_binary_signatures() {
       local binary_name
       binary_name=$(basename "$binary")
 
-      if ! is_macho_file "$binary"; then
+      if ! should_verify_cli_code_object "$binary"; then
         skipped_count=$((skipped_count + 1))
         info "Skipping non-Mach-O CLI entry: $binary_name"
         continue
@@ -715,6 +715,11 @@ test_consistent_signing() {
   if [[ -d "$cli_dir" ]]; then
     for binary in "$cli_dir"/*; do
       if [[ -f "$binary" && -x "$binary" ]]; then
+        if ! should_verify_cli_code_object "$binary"; then
+          info "Skipping non-Mach-O Team ID check: $(basename "$binary")"
+          continue
+        fi
+
         local binary_team
         binary_team=$(codesign -dvv "$binary" 2>&1 | grep "^TeamIdentifier=" | cut -d= -f2-)
         if [[ "$binary_team" != "$app_team" ]]; then

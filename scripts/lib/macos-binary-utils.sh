@@ -18,3 +18,10 @@ is_macho_file() {
 
   [[ "$file_type" == *"Mach-O"* ]]
 }
+
+should_verify_cli_code_object() {
+  local candidate="$1"
+
+  [[ -f "$candidate" && -x "$candidate" ]] || return 1
+  is_macho_file "$candidate"
+}

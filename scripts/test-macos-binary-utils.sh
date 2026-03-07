@@ -59,7 +59,8 @@ esac
 EOF
 chmod +x "$TEST_ROOT/bin/file"
 
-touch "$TEST_ROOT/native-arm64" "$TEST_ROOT/universal-tool" "$TEST_ROOT/wrapper-script"
+touch "$TEST_ROOT/native-arm64" "$TEST_ROOT/universal-tool" "$TEST_ROOT/wrapper-script" "$TEST_ROOT/plain-file"
+chmod +x "$TEST_ROOT/native-arm64" "$TEST_ROOT/universal-tool" "$TEST_ROOT/wrapper-script"
 
 export PATH="$TEST_ROOT/bin:$PATH"
 source "$SCRIPT_DIR/lib/macos-binary-utils.sh"
@@ -81,6 +82,26 @@ fi
 
 if is_macho_file "$TEST_ROOT/missing"; then
   echo "Expected missing file to be rejected"
+  exit 1
+fi
+
+if ! should_verify_cli_code_object "$TEST_ROOT/native-arm64"; then
+  echo "Expected executable Mach-O file to require signature verification"
+  exit 1
+fi
+
+if ! should_verify_cli_code_object "$TEST_ROOT/universal-tool"; then
+  echo "Expected executable universal Mach-O file to require signature verification"
+  exit 1
+fi
+
+if should_verify_cli_code_object "$TEST_ROOT/wrapper-script"; then
+  echo "Expected wrapper-script to be skipped for CLI signature verification"
+  exit 1
+fi
+
+if should_verify_cli_code_object "$TEST_ROOT/plain-file"; then
+  echo "Expected non-executable plain-file to be skipped for CLI signature verification"
   exit 1
 fi
 
