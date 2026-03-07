@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Stage macOS CLI tarballs into the public homebrew-tap repository on a
+# temporary release-assets branch. A workflow in that repository publishes the
+# tarballs as GitHub release assets using its own GITHUB_TOKEN.
+
+set -euo pipefail
+
+VERSION=""
+TARBALL_DIR="dist"
+TAP_REPO="git@github.com:agent-harbor/homebrew-tap.git"
+BRANCH_PREFIX="release-assets"
+DRY_RUN=false
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./scripts/stage-homebrew-tap-release-assets.sh --version VERSION [OPTIONS]
+
+Options:
+  --version VERSION      Release version (accepts 1.2.3 or v1.2.3)
+  --tarball-dir DIR      Directory containing ah-macos-*.tar.gz (default: dist)
+  --tap-repo REPO        Homebrew tap remote or local path
+                         (default: git@github.com:agent-harbor/homebrew-tap.git)
+  --branch-prefix NAME   Prefix for staging branches (default: release-assets)
+  --dry-run              Build the staged checkout without pushing
+  -h, --help             Show this help message
+
+Environment:
+  HOMEBREW_TAP_SSH_KEY   Required when --tap-repo uses SSH
+EOF
+}
+
+log_info() {
+  printf '[INFO] %s\n' "$*"
+}
+
+log_error() {
+  printf '[ERROR] %s\n' "$*" >&2
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --version)
+    VERSION="${2:-}"
+    shift 2
+    ;;
+  --tarball-dir)
+    TARBALL_DIR="${2:-}"
+    shift 2
+    ;;
+  --tap-repo)
+    TAP_REPO="${2:-}"
+    shift 2
+    ;;
+  --branch-prefix)
+    BRANCH_PREFIX="${2:-}"
+    shift 2
+    ;;
+  --dry-run)
+    DRY_RUN=true
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    log_error "Unknown option: $1"
+    usage >&2
+    exit 1
+    ;;
+  esac
+done
+
+if [[ -z "$VERSION" ]]; then
+  log_error "--version is required"
+  usage >&2
+  exit 1
+fi
+
+VERSION="${VERSION#v}"
+RELEASE_TAG="v${VERSION}"
+BRANCH_NAME="${BRANCH_PREFIX}/${RELEASE_TAG}"
+ARM64_TARBALL="${TARBALL_DIR}/ah-macos-arm64.tar.gz"
+X86_64_TARBALL="${TARBALL_DIR}/ah-macos-x86_64.tar.gz"
+WORKTREE=""
+SSH_KEY_PATH=""
+KNOWN_HOSTS_PATH=""
+
+cleanup() {
+  if [[ -n "$WORKTREE" && -d "$WORKTREE" ]]; then
+    rm -rf "$WORKTREE"
+  fi
+  if [[ -n "$SSH_KEY_PATH" && -f "$SSH_KEY_PATH" ]]; then
+    rm -f "$SSH_KEY_PATH"
+  fi
+}
+trap cleanup EXIT
+
+detect_sha256_cmd() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    echo "sha256sum"
+    return 0
+  fi
+
+  if command -v shasum >/dev/null 2>&1; then
+    echo "shasum -a 256"
+    return 0
+  fi
+
+  log_error "Neither sha256sum nor shasum is available"
+  exit 1
+}
+
+uses_ssh_remote() {
+  [[ "$1" == git@* || "$1" == ssh://* ]]
+}
+
+setup_ssh() {
+  if [[ -z "${HOMEBREW_TAP_SSH_KEY:-}" ]]; then
+    log_error "HOMEBREW_TAP_SSH_KEY is required for SSH tap remotes"
+    exit 1
+  fi
+
+  mkdir -p "${HOME}/.ssh"
+  chmod 700 "${HOME}/.ssh"
+
+  SSH_KEY_PATH="${RUNNER_TEMP:-/tmp}/homebrew-tap-stage-key"
+  KNOWN_HOSTS_PATH="${HOME}/.ssh/known_hosts"
+
+  printf '%s\n' "${HOMEBREW_TAP_SSH_KEY}" >"${SSH_KEY_PATH}"
+  chmod 600 "${SSH_KEY_PATH}"
+  touch "${KNOWN_HOSTS_PATH}"
+  ssh-keyscan github.com >>"${KNOWN_HOSTS_PATH}" 2>/dev/null
+
+  export GIT_SSH_COMMAND="ssh -i ${SSH_KEY_PATH} -o IdentitiesOnly=yes -o UserKnownHostsFile=${KNOWN_HOSTS_PATH} -o StrictHostKeyChecking=yes"
+}
+
+for tarball in "$ARM64_TARBALL" "$X86_64_TARBALL"; do
+  if [[ ! -f "$tarball" ]]; then
+    log_error "Missing tarball: $tarball"
+    exit 1
+  fi
+done
+
+SHA256_CMD="$(detect_sha256_cmd)"
+ARM64_SHA="$(${SHA256_CMD} "${ARM64_TARBALL}" | awk '{print $1}')"
+X86_64_SHA="$(${SHA256_CMD} "${X86_64_TARBALL}" | awk '{print $1}')"
+
+if uses_ssh_remote "$TAP_REPO"; then
+  setup_ssh
+fi
+
+WORKTREE="$(mktemp -d "${TMPDIR:-/tmp}/homebrew-tap-stage.XXXXXX")"
+
+log_info "Cloning ${TAP_REPO}"
+git clone --branch main --single-branch "$TAP_REPO" "$WORKTREE"
+
+git -C "$WORKTREE" checkout -B "$BRANCH_NAME" origin/main
+rm -rf "$WORKTREE/.release-staging"
+mkdir -p "$WORKTREE/.release-staging"
+
+cp "$ARM64_TARBALL" "$WORKTREE/.release-staging/"
+cp "$X86_64_TARBALL" "$WORKTREE/.release-staging/"
+cat >"$WORKTREE/.release-staging/release.env" <<EOF
+VERSION=${VERSION}
+RELEASE_TAG=${RELEASE_TAG}
+ARM64_SHA256=${ARM64_SHA}
+X86_64_SHA256=${X86_64_SHA}
+EOF
+
+git -C "$WORKTREE" config user.name "github-actions[bot]"
+git -C "$WORKTREE" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+git -C "$WORKTREE" add .release-staging
+git -C "$WORKTREE" commit -F - <<EOF
+chore(release): stage macOS tarballs for ${RELEASE_TAG}
+
+Stage the standalone macOS CLI tarballs and release metadata for ${RELEASE_TAG}
+so the public homebrew-tap workflow can publish GitHub release assets and
+update the Homebrew formula without using a personal access token.
+EOF
+
+log_info "Prepared branch ${BRANCH_NAME}"
+log_info "  arm64 sha256: ${ARM64_SHA}"
+log_info "  x86_64 sha256: ${X86_64_SHA}"
+
+if [[ "$DRY_RUN" == "true" ]]; then
+  log_info "Dry run complete; branch was not pushed"
+  exit 0
+fi
+
+git -C "$WORKTREE" push --force origin "HEAD:${BRANCH_NAME}"
+log_info "Pushed ${BRANCH_NAME} to ${TAP_REPO}"

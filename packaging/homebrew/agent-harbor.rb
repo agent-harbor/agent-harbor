@@ -18,19 +18,19 @@ class AgentHarbor < Formula
 
   # The URL and sha256 are updated automatically by the release pipeline.
   # The placeholder values below allow `brew audit` to parse the formula.
-  url "https://downloads.agent-harbor.com/macos/v0.0.0/ah-macos-arm64.tar.gz"
+  url "https://github.com/agent-harbor/homebrew-tap/releases/download/v0.0.0/ah-macos-arm64.tar.gz"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "AGPL-3.0-only"
   version "0.0.0"
 
   # Support both Apple Silicon and Intel Macs.
   on_arm do
-    url "https://downloads.agent-harbor.com/macos/v#{version}/ah-macos-arm64.tar.gz"
+    url "https://github.com/agent-harbor/homebrew-tap/releases/download/v#{version}/ah-macos-arm64.tar.gz"
     # sha256 is updated by the release pipeline
   end
 
   on_intel do
-    url "https://downloads.agent-harbor.com/macos/v#{version}/ah-macos-x86_64.tar.gz"
+    url "https://github.com/agent-harbor/homebrew-tap/releases/download/v#{version}/ah-macos-x86_64.tar.gz"
     # sha256 is updated by the release pipeline
   end
 

@@ -3502,14 +3502,14 @@ verify-arch-repo repo="dist/arch-repo":
 upload-repos *args="":
     ./scripts/upload-repo-cloudflare.sh {{args}}
 
-# Upload versioned macOS CLI tarballs to Cloudflare R2.
-# Requires: CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
-upload-macos-cli-downloads version tarball_dir="dist" *args="":
-    ./scripts/upload-macos-cli-cloudflare.sh --version "{{version}}" --tarball-dir "{{tarball_dir}}" {{args}}
+# Stage versioned macOS CLI tarballs in the public Homebrew tap repository.
+# Requires: HOMEBREW_TAP_SSH_KEY for SSH remotes.
+stage-homebrew-tap-release-assets version tarball_dir="dist" *args="":
+    ./scripts/stage-homebrew-tap-release-assets.sh --version "{{version}}" --tarball-dir "{{tarball_dir}}" {{args}}
 
-# Dry run of macOS CLI tarball upload.
-upload-macos-cli-downloads-dry-run version tarball_dir="dist":
-    ./scripts/upload-macos-cli-cloudflare.sh --version "{{version}}" --tarball-dir "{{tarball_dir}}" --dry-run
+# Dry run of Homebrew tap release asset staging.
+stage-homebrew-tap-release-assets-dry-run version tarball_dir="dist":
+    ./scripts/stage-homebrew-tap-release-assets.sh --version "{{version}}" --tarball-dir "{{tarball_dir}}" --dry-run
 
 # Upload APT repository only
 upload-apt-repo:

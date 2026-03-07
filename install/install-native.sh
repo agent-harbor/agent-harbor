@@ -27,7 +27,7 @@ APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
 YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
 ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
 APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
-MACOS_DOWNLOADS_BASE_URL="${MACOS_DOWNLOADS_BASE_URL:-https://downloads.agent-harbor.com/macos}"
+MACOS_DOWNLOADS_BASE_URL="${MACOS_DOWNLOADS_BASE_URL:-https://github.com/agent-harbor/homebrew-tap/releases}"
 
 # Package variant (agent-harbor, agent-harbor-cli, agent-harbor-fs)
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
@@ -337,19 +337,20 @@ zypper install -y ${PACKAGE_VARIANT} tmux"
   ${SUDO} zypper install -y "$PACKAGE_VARIANT" tmux
 }
 
-# Build the public macOS CLI tarball URL for the selected architecture.
+# Build the public macOS CLI tarball URL for the selected architecture from the
+# public Homebrew tap GitHub release assets.
 get_macos_tarball_url() {
   local arch_name="$1"
   local downloads_base_url="${MACOS_DOWNLOADS_BASE_URL%/}"
 
   if [[ "${VERSION}" == "latest" ]]; then
-    echo "${downloads_base_url}/latest/ah-macos-${arch_name}.tar.gz"
+    echo "${downloads_base_url}/latest/download/ah-macos-${arch_name}.tar.gz"
     return 0
   fi
 
   local normalized_version
   normalized_version="${VERSION#v}"
-  echo "${downloads_base_url}/v${normalized_version}/ah-macos-${arch_name}.tar.gz"
+  echo "${downloads_base_url}/download/v${normalized_version}/ah-macos-${arch_name}.tar.gz"
 }
 
 # Install on macOS using public CLI tarballs plus Homebrew for tmux.

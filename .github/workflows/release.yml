@@ -9,9 +9,10 @@
 # - Linux: Docker image via Nix dockerTools
 # - macOS: AgentHarbor.app signed with Developer ID, notarized, packaged as DMG
 #
-# Release artifacts are uploaded to GitHub Releases, with public macOS CLI
-# tarballs additionally mirrored to downloads.agent-harbor.com for installers
-# and Homebrew.
+# Release artifacts are uploaded to GitHub Releases. The standalone macOS CLI
+# tarballs are staged into the public agent-harbor/homebrew-tap repository,
+# whose own workflow publishes them as public release assets for installers and
+# Homebrew.
 #
 # Prerequisites (GitHub Secrets):
 #   CACHIX_AUTH_TOKEN              - Nix binary cache authentication
@@ -54,10 +55,6 @@
 # Optional Repository Variables:
 #   CLOUDFLARE_ZONE_ID            - Zone ID for agent-harbor.com (for deterministic purge)
 #   CLOUDFLARE_ZONE_NAME          - Zone name override (default: agent-harbor.com)
-#   MACOS_DOWNLOADS_BUCKET        - R2 bucket for public macOS CLI tarballs
-#                                   (default: downloads-agent-harbor)
-#   MACOS_DOWNLOADS_DOMAIN        - Public domain for macOS CLI tarballs
-#                                   (default: downloads.agent-harbor.com)
 #
 # Homebrew Tap Secret:
 #   HOMEBREW_TAP_SSH_KEY          - Write-enabled SSH deploy key private half for
@@ -1514,14 +1511,15 @@ jobs:
           rm -rf ~/.gnupg/gpg-agent.conf ~/.gnupg/gpg.conf 2>/dev/null || true
 
   # --------------------------------------------------------------------------
-  # Upload Public macOS CLI Tarballs
+  # Stage Public macOS CLI Tarballs in the Homebrew Tap
   #
-  # Publish the standalone macOS CLI tarballs to a public Cloudflare R2-backed
-  # downloads domain so Homebrew formulas can fetch them without depending on
-  # GitHub release assets from the source repository.
+  # Push the standalone macOS CLI tarballs onto a temporary branch in the
+  # public agent-harbor/homebrew-tap repository. A workflow in that repository
+  # turns the staged files into public GitHub release assets and updates the
+  # Homebrew formula using its own GITHUB_TOKEN.
   # --------------------------------------------------------------------------
-  upload-macos-cli-downloads:
-    name: Upload macOS CLI tarballs
+  stage-homebrew-tap-release-assets:
+    name: Stage macOS CLI tarballs in Homebrew tap
     needs: [build-macos]
     if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success' }}
     runs-on: [self-hosted, nixos, x86-64-v3]
@@ -1529,115 +1527,19 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          devshell: default
-
       - name: Download macOS CLI tarball
         uses: actions/download-artifact@v4
         with:
           name: macos-cli-tarball
           path: dist/
 
-      - name: Upload macOS CLI tarballs to Cloudflare R2
-        env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          MACOS_DOWNLOADS_BUCKET: ${{ vars.MACOS_DOWNLOADS_BUCKET }}
-          MACOS_DOWNLOADS_DOMAIN: ${{ vars.MACOS_DOWNLOADS_DOMAIN }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-        run: |
-          ./scripts/upload-macos-cli-cloudflare.sh \
-            --version "${GITHUB_REF_NAME#v}" \
-            --tarball-dir dist
-
-  # --------------------------------------------------------------------------
-  # Update Homebrew Tap
-  #
-  # After publishing public macOS CLI tarballs, update the tap formula with the
-  # new version and per-architecture checksums.
-  # --------------------------------------------------------------------------
-  update-homebrew-tap:
-    name: Update Homebrew tap
-    needs: [build-macos, upload-macos-cli-downloads]
-    if: >-
-      !inputs.dry_run
-      && startsWith(github.ref, 'refs/tags/v')
-      && needs.build-macos.result == 'success'
-      && needs.upload-macos-cli-downloads.result == 'success'
-    runs-on: [self-hosted, nixos, x86-64-v3]
-
-    steps:
-      - name: Download macOS CLI tarball
-        uses: actions/download-artifact@v4
-        with:
-          name: macos-cli-tarball
-          path: dist/
-
-      - name: Update tap formula
+      - name: Stage macOS CLI tarballs in homebrew-tap
         env:
           HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
         run: |
-          set -euo pipefail
-
-          if [[ -z "${HOMEBREW_TAP_SSH_KEY}" ]]; then
-            echo "HOMEBREW_TAP_SSH_KEY is required to update the Homebrew tap" >&2
-            exit 1
-          fi
-
-          VERSION="${GITHUB_REF_NAME#v}"
-          ARM64_TARBALL="dist/ah-macos-arm64.tar.gz"
-          X86_64_TARBALL="dist/ah-macos-x86_64.tar.gz"
-          TAP_KEY="${RUNNER_TEMP:-/tmp}/homebrew-tap-deploy-key"
-
-          test -f "${ARM64_TARBALL}"
-          test -f "${X86_64_TARBALL}"
-
-          ARM64_SHA="$(sha256sum "${ARM64_TARBALL}" | awk '{print $1}')"
-          X86_64_SHA="$(sha256sum "${X86_64_TARBALL}" | awk '{print $1}')"
-
-          TAP_DIR="$(mktemp -d)"
-          trap 'rm -rf "${TAP_DIR}"; rm -f "${TAP_KEY}"' EXIT
-
-          mkdir -p "${HOME}/.ssh"
-          chmod 700 "${HOME}/.ssh"
-          printf '%s\n' "${HOMEBREW_TAP_SSH_KEY}" > "${TAP_KEY}"
-          chmod 600 "${TAP_KEY}"
-          ssh-keyscan github.com >> "${HOME}/.ssh/known_hosts"
-
-          export GIT_SSH_COMMAND="ssh -i ${TAP_KEY} -o IdentitiesOnly=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts -o StrictHostKeyChecking=yes"
-
-          git clone git@github.com:agent-harbor/homebrew-tap.git "${TAP_DIR}"
-          git -C "${TAP_DIR}" config user.name "github-actions[bot]"
-          git -C "${TAP_DIR}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          "${TAP_DIR}/scripts/update-formula.sh" \
-            "${VERSION}" \
-            "${ARM64_SHA}" \
-            "${X86_64_SHA}"
-
-          if git -C "${TAP_DIR}" diff --quiet; then
-            echo "Homebrew tap already up to date"
-            exit 0
-          fi
-
-          git -C "${TAP_DIR}" add Formula/agent-harbor.rb
-          git -C "${TAP_DIR}" commit -F - <<EOF
-          fix(tap): update formula for v${VERSION}
-
-          Publish Homebrew formula metadata for Agent Harbor v${VERSION}.
-
-          Update the versioned downloads URL references and per-architecture
-          SHA-256 values to match the macOS CLI tarballs uploaded by the
-          agent-harbor-2 release workflow.
-          EOF
-
-          git -C "${TAP_DIR}" push origin main
+          ./scripts/stage-homebrew-tap-release-assets.sh \
+            --version "${GITHUB_REF_NAME#v}" \
+            --tarball-dir dist
 
   # --------------------------------------------------------------------------
   # Generate Install Script
@@ -1689,8 +1591,7 @@ jobs:
         verify-electron-linux,
         build-docker-amd64,
         build-macos,
-        upload-macos-cli-downloads,
-        update-homebrew-tap,
+        stage-homebrew-tap-release-assets,
         build-and-upload-repos,
         generate-install-script,
       ]
@@ -1703,8 +1604,7 @@ jobs:
       && needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
-      && (needs.build-macos.result != 'success' || needs.upload-macos-cli-downloads.result == 'success')
-      && (needs.build-macos.result != 'success' || needs.update-homebrew-tap.result == 'success')
+      && (needs.build-macos.result != 'success' || needs.stage-homebrew-tap-release-assets.result == 'success')
     runs-on: [self-hosted, nixos, x86-64-v3]
     permissions:
       contents: write
