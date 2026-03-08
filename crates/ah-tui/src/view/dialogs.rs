@@ -1658,6 +1658,7 @@ mod tests {
         // Create options for the modal
         let options = vec![AgentSelectionViewModel {
             name: "test-model".to_string(),
+            group_label: "Test".to_string(),
             count: 0,
             is_selected: false,
             original_index: 0,
@@ -1676,13 +1677,11 @@ mod tests {
             modal_type: ModalType::AgentSelection {
                 options: options.clone(),
                 // In tests, keep all groups expanded by default. Group key
-                // matches the production logic: first token of the name.
+                // matches the production logic: provider/group label.
                 group_states: {
                     let mut m = std::collections::HashMap::new();
                     for opt in &options {
-                        let label =
-                            opt.name.split_whitespace().next().unwrap_or("Other").to_string();
-                        m.entry(label).or_insert(true);
+                        m.entry(opt.group_label.clone()).or_insert(true);
                     }
                     m
                 },
@@ -1747,6 +1746,7 @@ mod tests {
         // Create options for the modal
         let options = vec![AgentSelectionViewModel {
             name: "claude-model".to_string(),
+            group_label: "Claude Code".to_string(),
             count: 0,
             is_selected: false,
             original_index: 0,
@@ -1767,9 +1767,7 @@ mod tests {
                 group_states: {
                     let mut m = std::collections::HashMap::new();
                     for opt in &options {
-                        let label =
-                            opt.name.split_whitespace().next().unwrap_or("Other").to_string();
-                        m.entry(label).or_insert(true);
+                        m.entry(opt.group_label.clone()).or_insert(true);
                     }
                     m
                 },

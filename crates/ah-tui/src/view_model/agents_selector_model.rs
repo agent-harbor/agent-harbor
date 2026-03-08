@@ -661,16 +661,6 @@ impl ViewModel {
         true
     }
 
-    /// Derive a group label for a model name used in the tree view header.
-    ///
-    /// Currently we group by the first whitespace-delimited token of the
-    /// display name, which corresponds to the agent family (e.g. "Claude",
-    /// "GPT-5"). This keeps the grouping logic UI-focused and avoids
-    /// depending on internal enum formatting.
-    fn group_label_for_model_name(name: &str) -> String {
-        name.split_whitespace().next().unwrap_or("Other").to_string()
-    }
-
     /// Update filtered options for model selection, preserving the current filter
     /// and honoring the tree-style expand/collapse state.
     fn update_model_selection_filtered_options(modal: &mut ModalViewModel) {
@@ -695,16 +685,14 @@ impl ViewModel {
                     !query.is_empty() && !matches_query && opt.count > 0;
 
                 if matches_query || include_non_matching_selected {
-                    let group_label = ViewModel::group_label_for_model_name(&opt.name);
-                    grouped.entry(group_label).or_default().push((i, opt));
+                    grouped.entry(opt.group_label.clone()).or_default().push((i, opt));
                 }
             }
 
             // If nothing matched and there is no selection, fall back to showing all models
             if grouped.is_empty() && query.is_empty() {
                 for (i, opt) in options.iter().enumerate() {
-                    let group_label = ViewModel::group_label_for_model_name(&opt.name);
-                    grouped.entry(group_label).or_default().push((i, opt));
+                    grouped.entry(opt.group_label.clone()).or_default().push((i, opt));
                 }
             }
 
@@ -4357,6 +4345,7 @@ pub enum ModalType {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSelectionViewModel {
     pub name: String,
+    pub group_label: String,
     pub count: usize,
     pub is_selected: bool,
     /// Index into the available_models vector for reliable lookup
@@ -12340,6 +12329,7 @@ fn create_modal_view_model(
                         .unwrap_or(0);
                     AgentSelectionViewModel {
                         name: model_info.display_name(),
+                        group_label: model_info.agent.software.display_name().to_string(),
                         count,
                         is_selected: count > 0,
                         // Keep original_index pointing into the global available_models
@@ -12354,8 +12344,7 @@ fn create_modal_view_model(
             // Initialize all groups as expanded by default
             let mut group_states = std::collections::HashMap::new();
             for opt in &model_options {
-                let label = ViewModel::group_label_for_model_name(&opt.name);
-                group_states.entry(label).or_insert(true);
+                group_states.entry(opt.group_label.clone()).or_insert(true);
             }
 
             let mut modal_vm = ModalViewModel {

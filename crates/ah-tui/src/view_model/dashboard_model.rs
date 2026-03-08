@@ -2240,6 +2240,7 @@ pub enum ModalType {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSelectionViewModel {
     pub name: String,
+    pub group_label: String,
     pub count: usize,
     pub is_selected: bool,
     /// Index into the available_models vector for reliable lookup
@@ -7714,6 +7715,7 @@ fn create_modal_view_model(
                         .unwrap_or(0);
                     AgentSelectionViewModel {
                         name: model_info.display_name(),
+                        group_label: model_info.agent.software.display_name().to_string(),
                         count,
                         is_selected: count > 0,
                         original_index: idx,

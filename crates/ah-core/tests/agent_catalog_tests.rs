@@ -474,7 +474,7 @@ async fn test_default_catalog_per_model_entries() {
         .expect("Claude catalog should have a Haiku 3.5 entry");
     assert_eq!(haiku35.display_name, "Claude Haiku 3.5");
 
-    // Codex should have 8 per-model entries (5 base + 3 reasoning efforts)
+    // Codex should have 9 per-model entries (6 base + 3 reasoning efforts)
     let codex_entries: Vec<_> = catalog
         .agents
         .iter()
@@ -482,11 +482,17 @@ async fn test_default_catalog_per_model_entries() {
         .collect();
     assert_eq!(
         codex_entries.len(),
-        8,
-        "Default catalog should have 8 Codex entries (5 base + 3 reasoning efforts)"
+        9,
+        "Default catalog should have 9 Codex entries (6 base + 3 reasoning efforts)"
     );
 
     let codex_models: Vec<&str> = codex_entries.iter().map(|a| a.default_model.as_str()).collect();
+    assert_eq!(
+        codex_models[..3],
+        ["gpt-5.4-codex", "gpt-5.3-codex", "gpt-5.2-codex"],
+        "Codex base models should be ordered newest-to-oldest"
+    );
+    assert!(codex_models.contains(&"gpt-5.4-codex"));
     assert!(codex_models.contains(&"gpt-5.3-codex"));
     assert!(codex_models.contains(&"gpt-5.2-codex"));
     assert!(codex_models.contains(&"gpt-5.2-codex/high"));

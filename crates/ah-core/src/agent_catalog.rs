@@ -182,6 +182,76 @@ impl AgentsEnumerator for RemoteAgentCatalog {
 }
 
 impl RemoteAgentCatalog {
+    fn sort_agent_metadata(mut agents: Vec<AgentMetadata>) -> Vec<AgentMetadata> {
+        let mut indexed_agents: Vec<(usize, AgentMetadata)> =
+            agents.drain(..).enumerate().collect();
+        indexed_agents.sort_by(|(left_idx, left), (right_idx, right)| {
+            let provider_cmp = left
+                .agent
+                .software
+                .display_name()
+                .to_ascii_lowercase()
+                .cmp(&right.agent.software.display_name().to_ascii_lowercase());
+            if provider_cmp != std::cmp::Ordering::Equal {
+                return provider_cmp;
+            }
+
+            if let (Some(left_key), Some(right_key)) = (
+                Self::numeric_model_sort_key(&left.default_model),
+                Self::numeric_model_sort_key(&right.default_model),
+            ) {
+                let version_cmp = Self::compare_numeric_model_keys_desc(&left_key, &right_key);
+                if version_cmp != std::cmp::Ordering::Equal {
+                    return version_cmp;
+                }
+            }
+
+            left_idx.cmp(right_idx)
+        });
+
+        indexed_agents.into_iter().map(|(_, agent)| agent).collect()
+    }
+
+    fn numeric_model_sort_key(model: &str) -> Option<Vec<u32>> {
+        let base = model.split('/').next().unwrap_or(model);
+        let mut numbers = Vec::new();
+        let mut current = String::new();
+
+        for ch in base.chars() {
+            if ch.is_ascii_digit() {
+                current.push(ch);
+            } else if !current.is_empty() {
+                if let Ok(value) = current.parse::<u32>() {
+                    numbers.push(value);
+                }
+                current.clear();
+            }
+        }
+
+        if !current.is_empty() {
+            if let Ok(value) = current.parse::<u32>() {
+                numbers.push(value);
+            }
+        }
+
+        if numbers.is_empty() {
+            None
+        } else {
+            Some(numbers)
+        }
+    }
+
+    fn compare_numeric_model_keys_desc(left: &[u32], right: &[u32]) -> std::cmp::Ordering {
+        for (left_part, right_part) in left.iter().zip(right.iter()) {
+            let cmp = right_part.cmp(left_part);
+            if cmp != std::cmp::Ordering::Equal {
+                return cmp;
+            }
+        }
+
+        right.len().cmp(&left.len())
+    }
+
     /// Create a new remote agent catalog
     pub fn new(config: RemoteAgentCatalogConfig) -> Self {
         let url = url::Url::parse(&config.rest_server_url).expect("Invalid REST server URL");
@@ -231,8 +301,10 @@ impl RemoteAgentCatalog {
             merged = merged.merge(catalog);
         }
 
-        // In remote mode, the server provides the catalog as-is
-        // Client experimental flags do not filter the server's catalog
+        // In remote mode, the server provides the catalog as-is.
+        // Client experimental flags do not filter the server's catalog.
+        merged.agents = Self::sort_agent_metadata(merged.agents);
+
         Ok(merged)
     }
 
@@ -352,7 +424,7 @@ impl RemoteAgentCatalog {
         // Create per-model entries so each model appears as a distinct choice in the
         // agent selector. The display names match what build_local_catalog() produces
         // via discover_models(), ensuring a consistent UI before and after ACP probing.
-        let agents = vec![
+        let agents = Self::sort_agent_metadata(vec![
             // Claude Opus 4.6
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
@@ -443,7 +515,25 @@ impl RemoteAgentCatalog {
                 default_model: "claude-3-5-haiku-20241022".to_string(),
                 acp_stdio_launch_command: claude_acp_cmd,
             },
-            // GPT-5.3 Codex (default reasoning)
+            // GPT-5.4 Codex (latest)
+            ah_domain_types::AgentMetadata {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                display_name: "GPT-5.4 Codex".to_string(),
+                description: "OpenAI's Codex CLI agent for code assistance".to_string(),
+                experimental: false,
+                capabilities: ah_domain_types::AgentCapabilities {
+                    supported_models: vec!["gpt-5.4-codex".to_string()],
+                    supports_multi_instance: true,
+                    supports_custom_settings: true,
+                    capabilities: codex_capabilities.clone(),
+                },
+                default_model: "gpt-5.4-codex".to_string(),
+                acp_stdio_launch_command: codex_acp_cmd.clone(),
+            },
+            // GPT-5.3 Codex
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Codex,
@@ -742,7 +832,7 @@ impl RemoteAgentCatalog {
                 default_model: "default".to_string(),
                 acp_stdio_launch_command: None,
             },
-        ];
+        ]);
 
         ah_domain_types::AgentCatalog {
             agents,
@@ -840,8 +930,18 @@ fn _default_catalog() -> AgentCatalog {
     }
 
     // Codex models
-    for model in &["gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1"] {
+    for model in &[
+        "gpt-5.4-codex",
+        "gpt-5.3-codex",
+        "gpt-5.2-codex",
+        "gpt-5.1-codex",
+        "gpt-5.1-codex-mini",
+        "gpt-5.1",
+    ] {
         let display_name = match *model {
+            "gpt-5.4-codex" => "GPT-5.4 Codex".to_string(),
+            "gpt-5.3-codex" => "GPT-5.3 Codex".to_string(),
+            "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
             "gpt-5.1" => "GPT-5.1".to_string(),
             "gpt-5.1-codex" => "GPT-5.1 Codex".to_string(),
             "gpt-5.1-codex-mini" => "GPT-5.1 Codex (Mini)".to_string(),
@@ -1007,7 +1107,7 @@ fn _default_catalog() -> AgentCatalog {
     });
 
     AgentCatalog {
-        agents,
+        agents: RemoteAgentCatalog::sort_agent_metadata(agents),
         last_updated: Some(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1183,9 +1283,14 @@ impl LocalAgentCatalog {
                 vec![
                     // Base models
                     ModelInfo {
+                        model_id: "gpt-5.4-codex".to_string(),
+                        name: "GPT-5.4 Codex".to_string(),
+                        description: Some("GPT-5.4 Codex — latest".to_string()),
+                    },
+                    ModelInfo {
                         model_id: "gpt-5.3-codex".to_string(),
                         name: "GPT-5.3 Codex".to_string(),
-                        description: Some("GPT-5.3 Codex — latest".to_string()),
+                        description: Some("GPT-5.3 Codex".to_string()),
                     },
                     ModelInfo {
                         model_id: "gpt-5.2-codex".to_string(),
@@ -1420,7 +1525,7 @@ impl LocalAgentCatalog {
         // to get the actual model list.
 
         Ok(AgentCatalog {
-            agents,
+            agents: RemoteAgentCatalog::sort_agent_metadata(agents),
             last_updated: Some(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1567,6 +1672,7 @@ impl LocalAgentCatalog {
                     .unwrap_or((model.as_str(), None));
 
                 let base_display = match base {
+                    "gpt-5.4-codex" => "GPT-5.4 Codex".to_string(),
                     "gpt-5.3-codex" => "GPT-5.3 Codex".to_string(),
                     "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
                     "gpt-5.1-codex-max" => "GPT-5.1 Codex (Max)".to_string(),
