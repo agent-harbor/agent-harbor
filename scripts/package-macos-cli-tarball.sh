@@ -50,10 +50,10 @@ rewrite_system_libiconv() {
     [[ -n "$dep" ]] || continue
 
     case "$dep" in
-      /nix/store/*/lib/libiconv.2.dylib)
-        "$install_name_tool_bin" -change "$dep" /usr/lib/libiconv.2.dylib "$binary"
-        needs_resign=true
-        ;;
+    /nix/store/*/lib/libiconv.2.dylib)
+      "$install_name_tool_bin" -change "$dep" /usr/lib/libiconv.2.dylib "$binary"
+      needs_resign=true
+      ;;
     esac
   done < <(list_nix_store_dylibs "$binary")
 
@@ -81,31 +81,31 @@ main() {
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --triple)
-        triple="${2:-}"
-        shift 2
-        ;;
-      --arch)
-        arch_name="${2:-}"
-        shift 2
-        ;;
-      --build-dir)
-        build_dir="${2:-}"
-        shift 2
-        ;;
-      --out-dir)
-        out_dir="${2:-}"
-        shift 2
-        ;;
-      -h|--help)
-        usage
-        exit 0
-        ;;
-      *)
-        printf 'Unknown argument: %s\n' "$1" >&2
-        usage >&2
-        exit 1
-        ;;
+    --triple)
+      triple="${2:-}"
+      shift 2
+      ;;
+    --arch)
+      arch_name="${2:-}"
+      shift 2
+      ;;
+    --build-dir)
+      build_dir="${2:-}"
+      shift 2
+      ;;
+    --out-dir)
+      out_dir="${2:-}"
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'Unknown argument: %s\n' "$1" >&2
+      usage >&2
+      exit 1
+      ;;
     esac
   done
 

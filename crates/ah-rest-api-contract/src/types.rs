@@ -2024,12 +2024,14 @@ impl TaskExecutorRequest {
         let mut warnings = Vec::new();
 
         // Warn if nodejs_interpreter is set but engine is native
-        if self.engine == TaskExecutorEngineConfig::Native && self.nodejs_interpreter.is_some() {
-            warnings.push(format!(
-                "The 'nodejsInterpreter' setting ({}) is ignored when 'engine' is 'native'. \
-                 It only applies when using the 'agent-harbor' executor.",
-                self.nodejs_interpreter.as_ref().unwrap()
-            ));
+        if self.engine == TaskExecutorEngineConfig::Native {
+            if let Some(nodejs_interpreter) = self.nodejs_interpreter.as_ref() {
+                warnings.push(format!(
+                    "The 'nodejsInterpreter' setting ({}) is ignored when 'engine' is 'native'. \
+                     It only applies when using the 'agent-harbor' executor.",
+                    nodejs_interpreter
+                ));
+            }
         }
 
         // Validate that custom path is provided if Path variant is used
