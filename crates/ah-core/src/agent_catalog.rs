@@ -525,12 +525,12 @@ impl RemoteAgentCatalog {
                 description: "OpenAI's Codex CLI agent for code assistance".to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.4-codex".to_string()],
+                    supported_models: vec!["gpt-5.4".to_string()],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
                     capabilities: codex_capabilities.clone(),
                 },
-                default_model: "gpt-5.4-codex".to_string(),
+                default_model: "gpt-5.4".to_string(),
                 acp_stdio_launch_command: codex_acp_cmd.clone(),
             },
             // GPT-5.3 Codex
@@ -931,7 +931,7 @@ fn _default_catalog() -> AgentCatalog {
 
     // Codex models
     for model in &[
-        "gpt-5.4-codex",
+        "gpt-5.4",
         "gpt-5.3-codex",
         "gpt-5.2-codex",
         "gpt-5.1-codex",
@@ -939,7 +939,7 @@ fn _default_catalog() -> AgentCatalog {
         "gpt-5.1",
     ] {
         let display_name = match *model {
-            "gpt-5.4-codex" => "GPT-5.4 Codex".to_string(),
+            "gpt-5.4" => "GPT-5.4".to_string(),
             "gpt-5.3-codex" => "GPT-5.3 Codex".to_string(),
             "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
             "gpt-5.1" => "GPT-5.1".to_string(),
@@ -1283,9 +1283,9 @@ impl LocalAgentCatalog {
                 vec![
                     // Base models
                     ModelInfo {
-                        model_id: "gpt-5.4-codex".to_string(),
-                        name: "GPT-5.4 Codex".to_string(),
-                        description: Some("GPT-5.4 Codex — latest".to_string()),
+                        model_id: "gpt-5.4".to_string(),
+                        name: "GPT-5.4".to_string(),
+                        description: Some("GPT-5.4 — latest".to_string()),
                     },
                     ModelInfo {
                         model_id: "gpt-5.3-codex".to_string(),
@@ -1672,7 +1672,7 @@ impl LocalAgentCatalog {
                     .unwrap_or((model.as_str(), None));
 
                 let base_display = match base {
-                    "gpt-5.4-codex" => "GPT-5.4 Codex".to_string(),
+                    "gpt-5.4" => "GPT-5.4".to_string(),
                     "gpt-5.3-codex" => "GPT-5.3 Codex".to_string(),
                     "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
                     "gpt-5.1-codex-max" => "GPT-5.1 Codex (Max)".to_string(),
