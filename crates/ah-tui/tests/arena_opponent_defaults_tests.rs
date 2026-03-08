@@ -211,12 +211,14 @@ fn arena_opponent_selection_rejects_same_provider_as_primary() {
             options: vec![
                 AgentSelectionViewModel {
                     name: codex.display_name(),
+                    group_label: codex.agent.software.display_name().to_string(),
                     count: 1,
                     is_selected: true,
                     original_index: 0,
                 },
                 AgentSelectionViewModel {
                     name: claude.display_name(),
+                    group_label: claude.agent.software.display_name().to_string(),
                     count: 0,
                     is_selected: false,
                     original_index: 1,

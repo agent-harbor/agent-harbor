@@ -1293,8 +1293,8 @@ mod viewmodel_tests {
                 ModalType::AgentSelection { options, .. } => {
                     // Should have all available agents from the catalog.
                     // The catalog has per-model entries for Claude (5 variants) and Codex
-                    // (8 variants), plus Copilot, Gemini, OpenCode, Cursor CLI, Goose, Amp.
-                    assert_eq!(options.len(), 19);
+                    // (9 variants), plus Copilot, Gemini, OpenCode, Cursor CLI, Goose, Amp.
+                    assert_eq!(options.len(), 20);
                     // Find the "Claude Opus 4.6" that was selected
                     let test_model =
                         options.iter().find(|opt| opt.name == "Claude Opus 4.6").unwrap();
@@ -1304,6 +1304,52 @@ mod viewmodel_tests {
                 _ => panic!("Expected AgentSelection modal type"),
             }
         }
+    }
+
+    #[test]
+    fn test_model_selection_groups_codex_models_under_provider_in_descending_order() {
+        let mut vm = create_test_view_model();
+
+        let catalog = ah_core::agent_catalog::RemoteAgentCatalog::default_catalog();
+        vm.available_models =
+            catalog.agents.into_iter().map(|metadata| metadata.to_agent_choice()).collect();
+
+        vm.open_modal(ModalState::ModelSearch);
+
+        let modal = vm.active_modal.as_ref().expect("model selection modal should open");
+        let codex_header_index = modal
+            .filtered_options
+            .iter()
+            .position(|option| {
+                matches!(
+                    option,
+                    FilteredOption::Separator {
+                        label: Some(label)
+                    } if label == "▾ Codex"
+                )
+            })
+            .expect("modal should contain a Codex group header");
+
+        let codex_rows: Vec<String> = modal
+            .filtered_options
+            .iter()
+            .skip(codex_header_index + 1)
+            .take_while(|option| matches!(option, FilteredOption::Option { .. }))
+            .map(|option| match option {
+                FilteredOption::Option { text, .. } => text.trim().to_string(),
+                _ => unreachable!("Codex rows should be selectable options"),
+            })
+            .collect();
+
+        assert!(
+            codex_rows.starts_with(&[
+                "GPT-5.4 Codex".to_string(),
+                "GPT-5.3 Codex".to_string(),
+                "GPT-5.2 Codex".to_string(),
+            ]),
+            "Codex rows should start with descending model versions, got {:?}",
+            codex_rows
+        );
     }
 
     /// Test that Ctrl+R opens the repository switcher modal from dashboard
