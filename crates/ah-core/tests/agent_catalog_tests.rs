@@ -489,10 +489,10 @@ async fn test_default_catalog_per_model_entries() {
     let codex_models: Vec<&str> = codex_entries.iter().map(|a| a.default_model.as_str()).collect();
     assert_eq!(
         codex_models[..3],
-        ["gpt-5.4-codex", "gpt-5.3-codex", "gpt-5.2-codex"],
+        ["gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex"],
         "Codex base models should be ordered newest-to-oldest"
     );
-    assert!(codex_models.contains(&"gpt-5.4-codex"));
+    assert!(codex_models.contains(&"gpt-5.4"));
     assert!(codex_models.contains(&"gpt-5.3-codex"));
     assert!(codex_models.contains(&"gpt-5.2-codex"));
     assert!(codex_models.contains(&"gpt-5.2-codex/high"));
