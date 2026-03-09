@@ -26,20 +26,20 @@
 //
 // See docs/contributors/how-to-set-up-production-code-signing.md
 
-const { execSync } = require("child_process");
-const path = require("path");
-const fs = require("fs");
-const os = require("os");
+const { execSync } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
 
 // Locate the Azure.CodeSigning.Dlib.dll
 function findDlib() {
   // Check WinGet install location first
   const wingetPath = path.join(
-    process.env.LOCALAPPDATA || "",
-    "Microsoft",
-    "MicrosoftTrustedSigningClientTools",
-    "x64",
-    "Azure.CodeSigning.Dlib.dll"
+    process.env.LOCALAPPDATA || '',
+    'Microsoft',
+    'MicrosoftTrustedSigningClientTools',
+    'x64',
+    'Azure.CodeSigning.Dlib.dll',
   );
   if (fs.existsSync(wingetPath)) return wingetPath;
 
@@ -53,18 +53,16 @@ function findDlib() {
 
 exports.default = async function (configuration) {
   if (!process.env.AZURE_CODE_SIGNING_ENDPOINT) {
-    console.log(
-      `Skipping signing (no AZURE_CODE_SIGNING_ENDPOINT): ${configuration.path}`
-    );
+    console.log(`Skipping signing (no AZURE_CODE_SIGNING_ENDPOINT): ${configuration.path}`);
     return;
   }
 
   const dlib = findDlib();
   if (!dlib) {
     throw new Error(
-      "Azure.CodeSigning.Dlib.dll not found. " +
-        "Install via: winget install -e --id Microsoft.Azure.ArtifactSigningClientTools " +
-        "or set AZURE_DLIB_PATH to the dll location."
+      'Azure.CodeSigning.Dlib.dll not found. ' +
+        'Install via: winget install -e --id Microsoft.Azure.ArtifactSigningClientTools ' +
+        'or set AZURE_DLIB_PATH to the dll location.',
     );
   }
 
@@ -74,7 +72,7 @@ exports.default = async function (configuration) {
     CodeSigningAccountName: process.env.AZURE_CODE_SIGNING_NAME,
     CertificateProfileName: process.env.AZURE_CERT_PROFILE_NAME,
   };
-  const metadataPath = path.join(os.tmpdir(), "ah-signing-metadata.json");
+  const metadataPath = path.join(os.tmpdir(), 'ah-signing-metadata.json');
   fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2));
 
   console.log(`Signing: ${configuration.path}`);
@@ -85,6 +83,6 @@ exports.default = async function (configuration) {
       `/dlib "${dlib}" ` +
       `/dmdf "${metadataPath}" ` +
       `"${configuration.path}"`,
-    { stdio: "inherit" }
+    { stdio: 'inherit' },
   );
 };

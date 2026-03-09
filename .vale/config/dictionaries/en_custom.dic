@@ -1,4 +1,4 @@
-1985
+2018
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -75,6 +75,7 @@ Charmbracelet
 Chatbox
 Checkpointing
 Chuniversiteit
+Clickability
 Cloudflare
 ConPTY
 Conformances
@@ -83,11 +84,13 @@ Crossterm
 Crossterm's
 Crowdsourced
 Csaba
+Czaplicki's
 DACL
 DALL
 DATAGRAM
 DDTHHMMSS
 DEBUGTEST
+DECCKM
 DEEPSEARCH
 DEVNULL
 DGRAM
@@ -364,6 +367,7 @@ Ratatui
 Reentrancy
 Replit
 Repomix
+Reprompted
 Respawn
 Rootfs
 Rubo
@@ -383,6 +387,7 @@ SETFL
 SETLK
 SETPCAP
 SHOWNORMAL
+SIGABRT
 SIGCHLD
 SIGCONT
 SIGKILL
@@ -477,6 +482,7 @@ Userlist
 Userspace
 VAAPI
 VCROOT
+VDOM
 VFIO
 VFORK
 VKMS
@@ -500,6 +506,7 @@ WXYZ
 Wayland
 Weaveworks
 Winspool
+Workstream
 Workstreams
 Worktrees
 XFAIL
@@ -560,6 +567,7 @@ auditd
 autocompletions
 autodetection
 autoenv
+autofollow
 automatable
 automations
 autopep
@@ -579,6 +587,7 @@ backoffs
 backpressure
 backstore
 backstores
+backtab
 baprs
 basebackup
 basenames
@@ -707,6 +716,7 @@ copyfile
 copyto
 copyup
 coreutils
+cout
 cpio
 cppwinrt
 cpuid
@@ -751,6 +761,7 @@ defscrollback
 defun
 delaycompress
 dentry
+descheduled
 deserialize
 destructured
 desynchronization
@@ -777,6 +788,7 @@ distroless
 distros
 dists
 dladdr
+dlib
 dlopen
 dlsym
 dmabuf
@@ -809,6 +821,7 @@ dydl
 dylib
 dylibs
 dynamiclib
+eastus
 ecdh
 eclecticlight
 egid
@@ -937,10 +950,12 @@ futimes
 gbac
 gdbus
 geoip
+georgizlatarev
 getattr
 getattrlist
 getattrlistbulk
 getcwd
+getent
 getenv
 getfattr
 getfd
@@ -967,7 +982,9 @@ gldqv
 glitchier
 glpat
 glxgears
+gnugrep
 gnused
+gnutar
 gofmt
 goldens
 googlecode
@@ -1077,6 +1094,7 @@ keymap
 keypair
 keypresses
 keyrings
+keyspace
 keyup
 keyutils
 kholia
@@ -1094,6 +1112,7 @@ kvmtool
 kwargs
 kybf
 lackeyjb
+laggy
 landlock
 last_line
 launchbadge
@@ -1110,6 +1129,7 @@ libc
 libcrypto
 libfuse
 libgcc
+libgmp
 libiconv
 libmyfs
 libproc
@@ -1284,6 +1304,7 @@ noexec
 nographic
 nogroup
 nohup
+nologo
 nomount
 nonblocking
 noninteractive
@@ -1336,6 +1357,7 @@ openhands
 openpt
 openpty
 operstate
+optdepends
 optparse
 organises
 orhun
@@ -1347,6 +1369,7 @@ otherapp
 otool
 outputlines
 overlayfs
+overscroll
 pacman
 parallelizable
 paramiko
@@ -1453,6 +1476,7 @@ pton
 ptrace
 ptys
 pubin
+publickey
 pushd
 pwait
 pwauth
@@ -1490,6 +1514,7 @@ rawvideo
 rcapture
 rcfgijxcjgaa
 rclone
+rcodesign
 rdbg
 rdev
 readahead
@@ -1530,6 +1555,10 @@ repodata
 repomd
 repr
 reprepro
+reprompt
+repromptable
+reprompted
+reprompting
 reqeusts
 reqwest
 rescan
@@ -1788,6 +1817,7 @@ tmuxinator
 toml
 tonumber
 toolu
+tooluse
 topk
 topnav
 touchpoints
@@ -1796,6 +1826,7 @@ tpmstate
 tqdm
 tracee
 tracepoint
+trackpad
 treefmt
 triager
 tsvector
@@ -1839,6 +1870,8 @@ unsanitized
 unshares
 unsynchronized
 unvalidated
+unzoom
+unzoomed
 updateable
 uppercased
 upperdir

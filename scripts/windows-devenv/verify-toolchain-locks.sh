@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -86,4 +89,4 @@ while IFS= read -r line; do
     echo "Python tools lockfile entry missing --hash=: $line" >&2
     exit 1
   fi
-done < "$python_tools_lock"
+done <"$python_tools_lock"
