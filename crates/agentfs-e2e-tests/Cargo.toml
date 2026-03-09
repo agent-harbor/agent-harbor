@@ -37,9 +37,9 @@ core-foundation = { workspace = true }
 core-foundation-sys = { workspace = true }
 fsevent-sys = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-agentfs-test-helper = { workspace = true }
-
 # Windows also needs agentfs-test-helper for WinFSP E2E tests
 [target.'cfg(target_os = "windows")'.dependencies]
+agentfs-test-helper = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
 agentfs-test-helper = { workspace = true }
