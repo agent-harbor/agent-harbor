@@ -1,8 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Custom signing hook for electron-builder that uses AzureSignTool
-// to sign Windows executables with a certificate stored in Azure Key Vault.
+// Custom signing hook for electron-builder that uses Azure Artifact Signing
+// (formerly Azure Trusted Signing) to sign Windows executables.
 //
 // This file is NOT referenced in electron-builder.yml by default.
 // It is activated only in CI via a CLI override:
@@ -14,34 +14,76 @@
 // WIN_CSC_KEY_PASSWORD directly (no custom hook needed).
 //
 // Required environment variables (set as GitHub Actions secrets):
-//   AZURE_KEY_VAULT_URI    - Key Vault URL (https://xxx.vault.azure.net)
-//   AZURE_CLIENT_ID        - Service principal application (client) ID
-//   AZURE_CLIENT_SECRET    - Service principal client secret
-//   AZURE_TENANT_ID        - Azure AD tenant ID
-//   AZURE_CERT_NAME        - Certificate name in Key Vault
+//   AZURE_CODE_SIGNING_ENDPOINT  - e.g. https://eus.codesigning.azure.net
+//   AZURE_CODE_SIGNING_NAME      - Artifact Signing Account name
+//   AZURE_CERT_PROFILE_NAME      - Certificate Profile name
+//   AZURE_TENANT_ID              - Microsoft Entra tenant ID
+//   AZURE_CLIENT_ID              - App registration client ID
+//   AZURE_CLIENT_SECRET          - App registration client secret
+//
+// The dlib (Azure.CodeSigning.Dlib.dll) must be installed via:
+//   winget install -e --id Microsoft.Azure.ArtifactSigningClientTools
+//
+// See docs/contributors/how-to-set-up-production-code-signing.md
 
 const { execSync } = require("child_process");
+const path = require("path");
+const fs = require("fs");
+const os = require("os");
+
+// Locate the Azure.CodeSigning.Dlib.dll
+function findDlib() {
+  // Check WinGet install location first
+  const wingetPath = path.join(
+    process.env.LOCALAPPDATA || "",
+    "Microsoft",
+    "MicrosoftTrustedSigningClientTools",
+    "x64",
+    "Azure.CodeSigning.Dlib.dll"
+  );
+  if (fs.existsSync(wingetPath)) return wingetPath;
+
+  // Check AZURE_DLIB_PATH override
+  if (process.env.AZURE_DLIB_PATH && fs.existsSync(process.env.AZURE_DLIB_PATH)) {
+    return process.env.AZURE_DLIB_PATH;
+  }
+
+  return null;
+}
 
 exports.default = async function (configuration) {
-  if (!process.env.AZURE_KEY_VAULT_URI) {
+  if (!process.env.AZURE_CODE_SIGNING_ENDPOINT) {
     console.log(
-      `Skipping signing (no AZURE_KEY_VAULT_URI): ${configuration.path}`
+      `Skipping signing (no AZURE_CODE_SIGNING_ENDPOINT): ${configuration.path}`
     );
     return;
   }
 
+  const dlib = findDlib();
+  if (!dlib) {
+    throw new Error(
+      "Azure.CodeSigning.Dlib.dll not found. " +
+        "Install via: winget install -e --id Microsoft.Azure.ArtifactSigningClientTools " +
+        "or set AZURE_DLIB_PATH to the dll location."
+    );
+  }
+
+  // Write a temporary metadata.json for this signing session
+  const metadata = {
+    Endpoint: process.env.AZURE_CODE_SIGNING_ENDPOINT,
+    CodeSigningAccountName: process.env.AZURE_CODE_SIGNING_NAME,
+    CertificateProfileName: process.env.AZURE_CERT_PROFILE_NAME,
+  };
+  const metadataPath = path.join(os.tmpdir(), "ah-signing-metadata.json");
+  fs.writeFileSync(metadataPath, JSON.stringify(metadata, null, 2));
+
   console.log(`Signing: ${configuration.path}`);
 
   execSync(
-    `AzureSignTool sign ` +
-      `-kvu "${process.env.AZURE_KEY_VAULT_URI}" ` +
-      `-kvi "${process.env.AZURE_CLIENT_ID}" ` +
-      `-kvt "${process.env.AZURE_TENANT_ID}" ` +
-      `-kvs "${process.env.AZURE_CLIENT_SECRET}" ` +
-      `-kvc "${process.env.AZURE_CERT_NAME}" ` +
-      `-tr http://timestamp.digicert.com ` +
-      `-td sha256 ` +
-      `-fd sha256 ` +
+    `signtool.exe sign /v /fd SHA256 ` +
+      `/tr "http://timestamp.acs.microsoft.com" /td SHA256 ` +
+      `/dlib "${dlib}" ` +
+      `/dmdf "${metadataPath}" ` +
       `"${configuration.path}"`,
     { stdio: "inherit" }
   );
