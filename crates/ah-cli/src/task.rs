@@ -1591,10 +1591,17 @@ fn get_workspace_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
-/// Helper function to get the AH binary path for tests
+/// Helper function to get the AH binary path for tests.
+/// Uses the workspace root and appends the platform-correct binary name.
 #[cfg(test)]
-fn get_ah_binary_path() -> std::path::PathBuf {
-    get_workspace_root().join("target/debug/ah")
+pub(crate) fn get_ah_binary_path() -> std::path::PathBuf {
+    get_workspace_root().join("target/debug").join(ah_binary_name())
+}
+
+/// Returns the platform-correct binary name for the `ah` executable.
+#[cfg(test)]
+pub(crate) fn ah_binary_name() -> &'static str {
+    if cfg!(windows) { "ah.exe" } else { "ah" }
 }
 
 impl TaskGetArgs {
@@ -2895,40 +2902,59 @@ Ensure MFA is enforced
 
         if prompt.is_none() && prompt_file.is_none() {
             _editor_dir = Some(tempfile::TempDir::new()?);
-            let script_path = _editor_dir.as_ref().unwrap().path().join("fake_editor.sh");
             let marker_path = _editor_dir.as_ref().unwrap().path().join("called");
 
-            let script_content = format!(
-                r#"#!/bin/bash
+            #[cfg(unix)]
+            {
+                let script_path = _editor_dir.as_ref().unwrap().path().join("fake_editor.sh");
+                let script_content = format!(
+                    r#"#!/bin/bash
 echo "yes" > "{}"
 cat > "$1" << 'EOF'
 {}
 EOF
 exit {}
 "#,
-                marker_path.to_string_lossy(),
-                editor_lines.join("\n"),
-                editor_exit_code
-            );
+                    marker_path.to_string_lossy(),
+                    editor_lines.join("\n"),
+                    editor_exit_code
+                );
 
-            fs::write(&script_path, script_content)?;
-            Command::new("chmod").args(["+x", &script_path.to_string_lossy()]).output()?;
+                fs::write(&script_path, &script_content)?;
+                Command::new("chmod").args(["+x", &script_path.to_string_lossy()]).output()?;
+                editor_script = Some(script_path);
+            }
 
-            editor_script = Some(script_path);
+            #[cfg(windows)]
+            {
+                let script_path = _editor_dir.as_ref().unwrap().path().join("fake_editor.cmd");
+                // On Windows, %~1 is the first argument with surrounding quotes removed.
+                // We write the marker file and the editor content using cmd.exe builtins.
+                let content_to_write = editor_lines.join("\r\n");
+                let script_content = format!(
+                    "@echo off\r\necho yes > \"{marker}\"\r\n(\r\n{echoes}\r\n) > \"%~1\"\r\nexit /b {exit_code}\r\n",
+                    marker = marker_path.to_string_lossy(),
+                    echoes = if content_to_write.is_empty() {
+                        // Write an empty file by redirecting empty input
+                        "type nul".to_string()
+                    } else {
+                        editor_lines
+                            .iter()
+                            .map(|line| format!("echo {}", line))
+                            .collect::<Vec<_>>()
+                            .join("\r\n")
+                    },
+                    exit_code = editor_exit_code,
+                );
+                fs::write(&script_path, &script_content)?;
+                editor_script = Some(script_path);
+            }
+
             marker_file = Some(marker_path);
         }
 
-        // Build command
-        let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-        // CARGO_MANIFEST_DIR is the crate directory when running individual crate tests,
-        // but workspace root when running --workspace
-        let binary_path = if cargo_manifest_dir.contains("/crates/") {
-            // Running individual crate test - go up to workspace root then to target
-            std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah")
-        } else {
-            // Running workspace test - target is directly under workspace
-            std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
-        };
+        // Build command using the shared helper for cross-platform binary path
+        let binary_path = get_ah_binary_path();
 
         let mut cmd = Command::new(&binary_path);
         cmd.args(["task", "create", branch])

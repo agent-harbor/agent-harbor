@@ -3465,13 +3465,10 @@ mod tests {
         // This tests that the sandbox command accepts parameters and attempts execution
         use std::process::Command;
 
-        // Build path to the ah binary (similar to the task integration tests)
-        let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-        let binary_path = if cargo_manifest_dir.contains("/crates/") {
-            std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah")
-        } else {
-            std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
-        };
+        // Build path to the ah binary using the workspace root.
+        // CARGO_MANIFEST_DIR is the crate directory (e.g., .../crates/ah-cli);
+        // navigate up to the workspace root for the target directory.
+        let binary_path = crate::task::get_ah_binary_path();
 
         // Test 1: Basic sandbox command parsing and execution attempt
         let mut cmd = Command::new(&binary_path);
