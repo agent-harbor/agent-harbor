@@ -39,18 +39,30 @@ In all cases, starting points are **filesystem snapshots** (ZFS, Btrfs, AgentFS,
 
 #### Clean Starting Points
 
-A **clean starting point** is created from:
+Clean mode maintains **two snapshots per commit**:
 
-1. A clean checkout of a repository at a specific commit
-2. Running the configured build command
-3. A snapshot captured after the build completes successfully
+1. **Clean clone snapshot** — A pristine VCS checkout at commit X with no build artifacts, editor configs, or developer state. Created by branching from the current filesystem state (snapshot + writable clone), then running an aggressive VCS cleanup command (e.g., `git clean -fdx && git checkout .`) to strip everything not tracked by the VCS.
+
+2. **Clean build snapshot** — The result of running the configured `build-command` on top of the clean clone. This is the snapshot that agent sessions actually start from.
+
+**Bootstrap flow** (creating clean snapshots for commit X from the current workspace):
+
+1. Snapshot the current filesystem state
+2. Create a writable branch from that snapshot
+3. Run VCS cleanup to produce a pristine checkout → snapshot as **clean clone @ X**
+4. Run `build-command` on the clean clone → snapshot as **clean build @ X**
+
+**Advancing to commit X+N**:
+
+- **Default (incremental build)**: Start from the **clean build** at commit X, check out commit X+N, run `build-command` (incremental build benefits from warm caches), snapshot as **clean build @ X+N**. The clean clone at X+N is created lazily if a clean rebuild is later requested.
+- **Clean rebuild** (`--rebuild`): Start from the **clean clone** at commit X, perform VCS operations to reach commit X+N, run VCS cleanup again → snapshot as **clean clone @ X+N**, then run `build-command` → snapshot as **clean build @ X+N**.
 
 Properties:
 
 - **Reproducible**: Same commit always produces equivalent starting point
-- **Space-efficient**: Multiple tasks from the same commit share the baseline
+- **Space-efficient**: Multiple tasks from the same commit share the baseline; CoW snapshots mean the two snapshots share most data
 - **Predictable**: Known state, no developer-specific modifications
-- **Creation cost**: Requires compute time for checkout + build
+- **Creation cost**: Initial bootstrap requires checkout + build; advancing is usually just an incremental build
 
 Use cases:
 
@@ -84,41 +96,49 @@ Use cases:
 ### Starting Point Lifecycle
 
 ```
-┌─────────────────────────────────────────────────────────────────────────┐
-│                        Starting Point Lifecycle                          │
-├─────────────────────────────────────────────────────────────────────────┤
-│                                                                          │
-│  [Repository @ Commit]                                                   │
-│         │                                                                │
-│         ├──────────────────────────────────────────┐                     │
-│         │                                          │                     │
-│         ▼                                          ▼                     │
-│  ┌─────────────┐                           ┌─────────────┐               │
-│  │ Clean Build │                           │ Development │               │
-│  │  Pipeline   │                           │   Session   │               │
-│  └──────┬──────┘                           └──────┬──────┘               │
-│         │                                          │                     │
-│         ▼                                          ▼                     │
-│  ┌─────────────┐                           ┌─────────────┐               │
-│  │    Clean    │                           │    Dirty    │               │
-│  │  Snapshot   │                           │  Snapshot   │               │
-│  └──────┬──────┘                           └──────┬──────┘               │
-│         │                                          │                     │
-│         └──────────────────┬───────────────────────┘                     │
-│                            │                                             │
-│                            ▼                                             │
-│                   ┌─────────────────┐                                    │
-│                   │ Starting Point  │                                    │
-│                   │    Selection    │                                    │
-│                   └────────┬────────┘                                    │
-│                            │                                             │
-│                            ▼                                             │
-│                   ┌─────────────────┐                                    │
-│                   │  Agent Session  │                                    │
-│                   │   (new branch)  │                                    │
-│                   └─────────────────┘                                    │
-│                                                                          │
-└─────────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                          Starting Point Lifecycle                            │
+├──────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│  [Current Workspace]                                                         │
+│         │                                                                    │
+│         ├────────────── Clean Path ──────────────┐                           │
+│         │                                         │                          │
+│         ▼                                         ▼                          │
+│  Snapshot + Branch                         ┌─────────────┐                   │
+│         │                                  │ Development │                   │
+│         ▼                                  │   Session   │                   │
+│  VCS Cleanup                               └──────┬──────┘                   │
+│         │                                          │                         │
+│         ▼                                          ▼                         │
+│  ┌──────────────┐                          ┌─────────────┐                   │
+│  │ Clean Clone  │                          │    Dirty    │                   │
+│  │  Snapshot    │                          │  Snapshot   │                   │
+│  └──────┬───────┘                          └──────┬──────┘                   │
+│         │                                          │                         │
+│         ▼                                          │                         │
+│  Run build-command                                 │                         │
+│         │                                          │                         │
+│         ▼                                          │                         │
+│  ┌──────────────┐                                  │                         │
+│  │ Clean Build  │                                  │                         │
+│  │  Snapshot    │                                  │                         │
+│  └──────┬───────┘                                  │                         │
+│         │                                          │                         │
+│         └──────────────────┬───────────────────────┘                         │
+│                            │                                                 │
+│                            ▼                                                 │
+│                   ┌─────────────────┐                                        │
+│                   │ Starting Point  │                                        │
+│                   │    Selection    │                                        │
+│                   └────────┬────────┘                                        │
+│                            │                                                 │
+│                            ▼                                                 │
+│                   ┌─────────────────┐                                        │
+│                   │  Agent Session  │                                        │
+│                   │   (new branch)  │                                        │
+│                   └─────────────────┘                                        │
+└──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Execution Environment Models
@@ -332,23 +352,23 @@ function select_starting_point(task):
     available = list_available_starting_points(task.repo, task.target_commit)
 
     if user_preference == "clean":
-        return find_or_create_clean(task.target_commit)
+        return find_or_create_clean_build(task.target_commit)
 
     if user_preference == "dirty":
         dirty = find_dirty_starting_point(task.working_copy)
         if dirty:
             return dirty
-        # Fall back to clean if no dirty available
-        return find_or_create_clean(task.target_commit)
+        # Fall back to clean build if no dirty available
+        return find_or_create_clean_build(task.target_commit)
 
     # Auto mode: use cost function
     candidates = []
     for sp in available:
         candidates.append((sp, compute_cost(sp)))
 
-    # Include option to create new clean if none cached
-    if not has_clean_for_commit(task.target_commit):
-        estimated_clean = estimate_clean_creation(task.target_commit)
+    # Include option to create new clean build if none cached
+    if not has_clean_build_for_commit(task.target_commit):
+        estimated_clean = estimate_clean_build_creation(task.target_commit)
         candidates.append((estimated_clean, compute_cost(estimated_clean)))
 
     return min(candidates, key=lambda x: x[1])[0]
@@ -502,8 +522,13 @@ pub struct StartingPoint {
 }
 
 pub enum StartingPointKind {
-    /// Clean checkout + full build at a specific commit.
-    Clean,
+    /// Pristine VCS checkout at a specific commit — no build artifacts,
+    /// no editor configs, no developer state. Created by branching from
+    /// the workspace and running an aggressive VCS cleanup.
+    CleanClone,
+    /// Clean clone + successful build-command execution. This is the
+    /// snapshot that agent sessions typically start from.
+    CleanBuild,
     /// Captured from in-progress development (may include uncommitted changes).
     Dirty,
 }
@@ -532,8 +557,18 @@ pub trait StartingPointProvider: Send + Sync {
         kind: Option<StartingPointKind>,
     ) -> Result<Option<StartingPoint>>;
 
-    /// Create a clean starting point by building at a commit.
-    async fn create_clean(
+    /// Create a clean clone starting point: branch from current workspace,
+    /// run VCS cleanup to produce a pristine checkout, snapshot the result.
+    async fn create_clean_clone(
+        &self,
+        repo_url: &str,
+        commit: &str,
+    ) -> Result<StartingPoint>;
+
+    /// Create a clean build starting point: start from a clean clone (or
+    /// a previous clean build for incremental builds), run build-command,
+    /// snapshot the result.
+    async fn create_clean_build(
         &self,
         repo_url: &str,
         commit: &str,
@@ -577,10 +612,13 @@ impl TaskExecutor {
 
         let starting_point = match mode {
             StartingPointMode::Clean => {
-                provider.find_or_create_clean(&session.repo_url, &session.commit).await?
+                // Find existing clean build, or create one (clone + build)
+                provider.find(&session.repo_url, &session.commit, Some(StartingPointKind::CleanBuild))
+                    .await?
+                    .unwrap_or(provider.create_clean_build(&session.repo_url, &session.commit, &build_config).await?)
             }
             StartingPointMode::Dirty => {
-                provider.find_dirty(&session.repo_url)
+                provider.find(&session.repo_url, &session.commit, Some(StartingPointKind::Dirty))
                     .await?
                     .ok_or_else(|| anyhow!("No dirty starting point available"))?
             }

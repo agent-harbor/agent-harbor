@@ -68,7 +68,7 @@
 
 *** Deliverables
      - [ ] Define StartingPointId type (newtype over String/Ulid)
-     - [ ] Define StartingPointKind enum (Clean, Dirty)
+     - [ ] Define StartingPointKind enum (CleanClone, CleanBuild, Dirty)
      - [ ] Define StartingPoint struct with metadata fields
      - [ ] Define StartingPointRef struct (lightweight reference)
      - [ ] Define StorageStats struct
@@ -196,15 +196,20 @@
     Extend the trait with mutating operations (create, delete, capture).
 
 *** Deliverables
-     - [ ] Add create_clean() to trait
+     - [ ] Add create_clean_clone() to trait (branch + VCS cleanup + snapshot)
+     - [ ] Add create_clean_build() to trait (from clone or prev build + build-command + snapshot)
      - [ ] Add capture_dirty() to trait
      - [ ] Add delete() to trait
      - [ ] Add prepare_workspace() to trait
      - [ ] Implement in in-memory test provider (ah-starting-point)
 
 *** Verification
-     - test_name: test_in_memory_provider_create_clean
-       description: Provider creates clean starting point with correct metadata
+     - test_name: test_in_memory_provider_create_clean_clone
+       description: Provider creates clean clone with no build artifacts
+       status: pending
+
+     - test_name: test_in_memory_provider_create_clean_build
+       description: Provider creates clean build from clean clone
        status: pending
 
      - test_name: test_in_memory_provider_capture_dirty
@@ -289,9 +294,14 @@
        description: Provider lists starting points with Git backend
        status: pending
 
-     - test_name: test_host_fs_provider_create_clean_git
+     - test_name: test_host_fs_provider_create_clean_clone_git
        file: crates/ah-starting-point/tests/host_fs.rs
-       description: Provider creates clean starting point with Git backend
+       description: Provider creates clean clone (no build artifacts) with Git backend
+       status: pending
+
+     - test_name: test_host_fs_provider_create_clean_build_git
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Provider creates clean build from clean clone with Git backend
        status: pending
 
      - test_name: test_host_fs_provider_prepare_workspace_git
@@ -329,9 +339,9 @@
        description: Provider lists starting points on ZFS (conditional)
        status: pending
 
-     - test_name: test_host_fs_provider_create_clean_btrfs
+     - test_name: test_host_fs_provider_create_clean_clone_btrfs
        file: crates/ah-starting-point/tests/host_fs.rs
-       description: Provider creates clean starting point on Btrfs (conditional)
+       description: Provider creates clean clone on Btrfs (conditional)
        status: pending
 
      - test_name: test_host_fs_provider_agentfs
@@ -548,23 +558,37 @@
     :platforms: all
     :END:
 
-    Create a clean starting point from a commit.
+    Create clean starting points (clone + build) from a commit.
+    By default creates both a clean clone snapshot and a clean build
+    snapshot. With --clone-only, creates only the clean clone.
 
 *** Deliverables
      - [ ] Implement ah starting-points create subcommand
+     - [ ] Create clean clone snapshot (branch + VCS cleanup)
+     - [ ] Create clean build snapshot (run build-command on clone)
      - [ ] Support --commit flag (default: HEAD)
      - [ ] Support --build-command flag (default: from config)
+     - [ ] Support --clone-only flag (skip build, only create clean clone)
+     - [ ] Support --rebuild flag (start from clean clone, not prev build)
      - [ ] Support --label flag for human-readable name
-     - [ ] Show progress during build
+     - [ ] Show progress during clone cleanup and build steps
      - [ ] Update specs/Public/CLI.md
 
 *** Verification
      - test_name: test_cli_starting_points_create_head
-       description: Creates starting point from HEAD commit
+       description: Creates clean clone and build snapshots from HEAD
        status: pending
 
      - test_name: test_cli_starting_points_create_specific_commit
        description: Creates starting point from specific commit
+       status: pending
+
+     - test_name: test_cli_starting_points_create_clone_only
+       description: --clone-only creates clean clone without building
+       status: pending
+
+     - test_name: test_cli_starting_points_create_rebuild
+       description: --rebuild creates clean clone then builds from it
        status: pending
 
      - test_name: test_cli_starting_points_create_with_build
