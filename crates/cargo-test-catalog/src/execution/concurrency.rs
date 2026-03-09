@@ -89,6 +89,27 @@ use fs2::FileExt;
 
 use crate::yaml::ExternalTestDefinition;
 
+/// Check if an I/O error indicates that a lock is contended (held by another process/thread).
+///
+/// On Unix, `try_lock_exclusive` returns `ErrorKind::WouldBlock` when the lock is held.
+/// On Windows, the `fs2` crate returns `ERROR_LOCK_VIOLATION` (OS error code 33), which
+/// Rust maps to `ErrorKind::Uncategorized` rather than `WouldBlock`.
+/// This helper abstracts away the platform difference.
+fn is_lock_contended(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        return true;
+    }
+    // On Windows, ERROR_LOCK_VIOLATION (code 33) is the lock-contention error
+    // returned by LockFileEx with LOCKFILE_FAIL_IMMEDIATELY.
+    #[cfg(windows)]
+    {
+        if err.raw_os_error() == Some(33) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Default timeout for acquiring locks (5 minutes).
 ///
 /// Tests waiting for a lock longer than this will fail with a timeout error.
@@ -365,7 +386,7 @@ fn acquire_exclusive_with_timeout(
         // Try non-blocking lock first
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(e) if is_lock_contended(&e) => {
                 // Lock is held by another process, wait and retry
                 if start.elapsed() >= config.timeout {
                     return Err(LockError::timeout(lock_name, config.timeout));
@@ -517,7 +538,7 @@ pub fn acquire_parallel_lock(
                         ),
                     });
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err(e) if is_lock_contended(&e) => {
                     // Slot is taken, try next
                     continue;
                 }
