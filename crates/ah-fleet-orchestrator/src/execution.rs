@@ -303,7 +303,7 @@ mod tests {
 
         assert_eq!(host.name, "linux-vm");
         assert_eq!(host.os, OperatingSystem::Linux);
-        assert_eq!(host.ssh_address(), "192.168.1.100");
+        assert!(!host.transports.is_empty());
     }
 
     #[test]
@@ -341,20 +341,12 @@ mod tests {
                 os: OperatingSystem::Linux,
                 tags: vec![],
                 transports: TransportMethod::preference_order(),
-                address: None,
-                ssh_user: None,
-                ssh_port: None,
-                ssh_identity: None,
             },
             FleetHost {
                 name: "host2".to_string(),
                 os: OperatingSystem::Macos,
                 tags: vec![],
                 transports: TransportMethod::preference_order(),
-                address: None,
-                ssh_user: None,
-                ssh_port: None,
-                ssh_identity: None,
             },
         ];
 
@@ -379,10 +371,6 @@ mod tests {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-            address: None,
-            ssh_user: None,
-            ssh_port: None,
-            ssh_identity: None,
         }];
 
         let selector = TargetSelector {
@@ -406,20 +394,12 @@ mod tests {
                 os: OperatingSystem::Linux,
                 tags: vec![],
                 transports: TransportMethod::preference_order(),
-                address: None,
-                ssh_user: None,
-                ssh_port: None,
-                ssh_identity: None,
             },
             FleetHost {
                 name: "host2".to_string(),
                 os: OperatingSystem::Macos,
                 tags: vec![],
                 transports: TransportMethod::preference_order(),
-                address: None,
-                ssh_user: None,
-                ssh_port: None,
-                ssh_identity: None,
             },
         ];
 
@@ -444,10 +424,6 @@ mod tests {
             os: OperatingSystem::Linux,
             tags: vec![],
             transports: TransportMethod::preference_order(),
-            address: None,
-            ssh_user: None,
-            ssh_port: None,
-            ssh_identity: None,
         }];
 
         let selector = TargetSelector {

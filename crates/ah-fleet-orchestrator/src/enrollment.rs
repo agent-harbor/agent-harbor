@@ -218,9 +218,8 @@ mod tests {
 
         assert_eq!(host.name, "linux-vm");
         assert_eq!(host.os, OperatingSystem::Linux);
-        assert_eq!(host.ssh_address(), "192.168.1.100");
-        assert_eq!(host.ssh_user, Some("testuser".to_string()));
-        assert!(host.ssh_port.is_none()); // Default port (22) is not stored
+        // FleetHost no longer carries SSH details - those remain in VmConfig
+        assert!(!host.transports.is_empty());
     }
 
     #[test]
@@ -228,8 +227,9 @@ mod tests {
         let vm = test_vm("linux-vm", OperatingSystem::Linux).with_port(2222);
         let host = vm_to_fleet_host(&vm);
 
-        assert_eq!(host.ssh_port, Some(2222));
-        assert_eq!(host.effective_ssh_port(), 2222);
+        // FleetHost no longer has SSH port - verify basic conversion works
+        assert_eq!(host.name, "linux-vm");
+        assert_eq!(host.os, OperatingSystem::Linux);
     }
 
     #[test]
@@ -338,11 +338,8 @@ mod tests {
         let vm = test_vm_with_tags("complex-vm", vec!["env=prod".to_string()]).with_port(2222);
         let record = enroll_vm_default_tenant(&vm);
 
-        // Verify host details are preserved
+        // Verify host details are preserved (FleetHost carries name, os, tags, transports)
         assert_eq!(record.host.name, "complex-vm");
-        assert_eq!(record.host.ssh_address(), "192.168.1.100");
-        assert_eq!(record.host.ssh_user, Some("testuser".to_string()));
-        assert_eq!(record.host.ssh_port, Some(2222));
         assert_eq!(record.host.tags.len(), 1);
         assert!(record.host.tags.iter().any(|t| t.key == "env" && t.value == "prod"));
     }

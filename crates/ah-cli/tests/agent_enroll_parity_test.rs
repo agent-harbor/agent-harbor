@@ -119,8 +119,7 @@ fn test_parity_name_arg() {
 #[test]
 fn test_parity_os_arg() {
     // Test linux
-    let followerd_args =
-        FollowerdArgs::try_parse_from(["ah-followerd", "--os", "linux"]).unwrap();
+    let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "linux"]).unwrap();
     let cli = Cli::try_parse_from([
         "ah",
         "agent",
@@ -137,8 +136,7 @@ fn test_parity_os_arg() {
     assert_eq!(enroll_args.os, Some(OperatingSystem::Linux));
 
     // Test macos
-    let followerd_args =
-        FollowerdArgs::try_parse_from(["ah-followerd", "--os", "macos"]).unwrap();
+    let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "macos"]).unwrap();
     let cli = Cli::try_parse_from([
         "ah",
         "agent",
@@ -177,8 +175,7 @@ fn test_parity_os_arg() {
 #[test]
 fn test_parity_os_aliases() {
     // Test "darwin" alias for macos
-    let followerd_args =
-        FollowerdArgs::try_parse_from(["ah-followerd", "--os", "darwin"]).unwrap();
+    let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "darwin"]).unwrap();
     let cli = Cli::try_parse_from([
         "ah",
         "agent",
@@ -195,8 +192,7 @@ fn test_parity_os_aliases() {
     assert_eq!(enroll_args.os, Some(OperatingSystem::Macos));
 
     // Test "osx" alias for macos
-    let followerd_args =
-        FollowerdArgs::try_parse_from(["ah-followerd", "--os", "osx"]).unwrap();
+    let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "osx"]).unwrap();
     let cli = Cli::try_parse_from([
         "ah",
         "agent",
@@ -213,8 +209,7 @@ fn test_parity_os_aliases() {
     assert_eq!(enroll_args.os, Some(OperatingSystem::Macos));
 
     // Test "win" alias for windows
-    let followerd_args =
-        FollowerdArgs::try_parse_from(["ah-followerd", "--os", "win"]).unwrap();
+    let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "win"]).unwrap();
     let cli = Cli::try_parse_from([
         "ah",
         "agent",
@@ -302,8 +297,7 @@ fn test_parity_fleet_arg() {
 #[test]
 fn test_parity_real_exec_arg() {
     // Test with flag present
-    let followerd_args =
-        FollowerdArgs::try_parse_from(["ah-followerd", "--real-exec"]).unwrap();
+    let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--real-exec"]).unwrap();
 
     let cli = Cli::try_parse_from([
         "ah",
@@ -990,7 +984,7 @@ fn test_parity_host_from_config() {
 /// to create enrollment records.
 #[test]
 fn test_parity_enrollment_record_generation() {
-    use ah_followerd::{enroll, enroll_default_tenant, DEFAULT_TENANT_ID};
+    use ah_followerd::{DEFAULT_TENANT_ID, enroll, enroll_default_tenant};
 
     let host = ah_domain_types::FleetHost {
         name: "test-node".to_string(),

@@ -337,10 +337,7 @@ fn test_parity_combined_selectors() {
     assert_eq!(run_args.selectors.tags.len(), 1);
 
     assert_eq!(fleetctl_args.transports, vec![TransportMethod::Direct]);
-    assert_eq!(
-        run_args.selectors.transports,
-        vec![TransportMethod::Direct]
-    );
+    assert_eq!(run_args.selectors.transports, vec![TransportMethod::Direct]);
 }
 
 // =============================================================================
@@ -476,15 +473,24 @@ fn test_parity_malformed_tag_rejected() {
         "--",
         "echo",
     ]);
-    assert!(cli_result.is_err(), "followers run should reject malformed tag");
+    assert!(
+        cli_result.is_err(),
+        "followers run should reject malformed tag"
+    );
 }
 
 /// Test that both paths reject invalid transport values.
 #[test]
 fn test_parity_invalid_transport_rejected() {
     // ah-fleetctl exec --transport invalid -- echo
-    let fleetctl_result =
-        FleetctlCli::try_parse_from(["ah-fleetctl", "exec", "--transport", "invalid", "--", "echo"]);
+    let fleetctl_result = FleetctlCli::try_parse_from([
+        "ah-fleetctl",
+        "exec",
+        "--transport",
+        "invalid",
+        "--",
+        "echo",
+    ]);
     assert!(
         fleetctl_result.is_err(),
         "fleetctl should reject invalid transport"
@@ -735,14 +741,7 @@ fn test_selector_args_to_target_selector() {
 #[test]
 fn test_followers_subcommands_available() {
     // run subcommand
-    let cli = Cli::try_parse_from([
-        "ah",
-        "agent",
-        "followers",
-        "run",
-        "--",
-        "echo",
-    ]);
+    let cli = Cli::try_parse_from(["ah", "agent", "followers", "run", "--", "echo"]);
     assert!(cli.is_ok(), "run subcommand should be available");
 
     // sync-fence subcommand
@@ -754,14 +753,7 @@ fn test_followers_subcommands_available() {
     assert!(cli.is_ok(), "list subcommand should be available");
 
     // slurp subcommand (requires --path)
-    let cli = Cli::try_parse_from([
-        "ah",
-        "agent",
-        "followers",
-        "slurp",
-        "--path",
-        "/tmp/test",
-    ]);
+    let cli = Cli::try_parse_from(["ah", "agent", "followers", "slurp", "--path", "/tmp/test"]);
     assert!(cli.is_ok(), "slurp subcommand should be available");
 }
 

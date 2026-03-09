@@ -142,6 +142,7 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
             commit: None,
         },
         sandbox: None,
+        llm_provider: None,
         status: SessionStatus::Queued,
         started_at: None,
         ended_at: None,
@@ -297,7 +298,7 @@ async fn test_sse_fence_events_in_order() {
         ];
 
         // Push events to the session
-        if let Some(tenant) = mock_control_clone.get_tenant(&tenant_key_clone) {
+        if let Some(mut tenant) = mock_control_clone.get_tenant_mut(&tenant_key_clone) {
             for event in &fence_events {
                 tenant.push_event(&session_id_clone, event.clone());
             }
@@ -424,7 +425,7 @@ async fn test_sse_path_fixation_events() {
             ),
         ];
 
-        if let Some(tenant) = mock_control_clone.get_tenant(&tenant_key_clone) {
+        if let Some(mut tenant) = mock_control_clone.get_tenant_mut(&tenant_key_clone) {
             for event in &path_events {
                 tenant.push_event(&session_id_clone, event.clone());
             }
@@ -587,7 +588,7 @@ async fn test_sse_mixed_event_stream() {
             SessionEvent::status(SessionStatus::Completed, base_ts + 700),
         ];
 
-        if let Some(tenant) = mock_control_clone.get_tenant(&tenant_key_clone) {
+        if let Some(mut tenant) = mock_control_clone.get_tenant_mut(&tenant_key_clone) {
             for event in &mixed_events {
                 tenant.push_event(&session_id_clone, event.clone());
             }
@@ -682,7 +683,7 @@ async fn test_sse_reconnect_continues_stream() {
     let event_pusher1 = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let base_ts = Utc::now().timestamp_millis() as u64;
-        if let Some(tenant) = mock_control_clone.get_tenant(&tenant_key_clone) {
+        if let Some(mut tenant) = mock_control_clone.get_tenant_mut(&tenant_key_clone) {
             tenant.push_event(
                 &session_id_clone,
                 SessionEvent::status(SessionStatus::Running, base_ts),
@@ -717,7 +718,7 @@ async fn test_sse_reconnect_continues_stream() {
     let event_pusher2 = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let final_ts = Utc::now().timestamp_millis() as u64;
-        if let Some(tenant) = mock_control_clone.get_tenant(&tenant_key_clone) {
+        if let Some(mut tenant) = mock_control_clone.get_tenant_mut(&tenant_key_clone) {
             tenant.push_event(
                 &session_id_clone,
                 SessionEvent::status(SessionStatus::Completed, final_ts),
@@ -788,7 +789,7 @@ async fn test_sse_timestamp_monotonicity_under_load() {
 
         // Push many events rapidly
         let base_ts = Utc::now().timestamp_millis() as u64;
-        if let Some(tenant) = mock_control_clone.get_tenant(&tenant_key_clone) {
+        if let Some(mut tenant) = mock_control_clone.get_tenant_mut(&tenant_key_clone) {
             for i in 0..50 {
                 tenant.push_event(
                     &session_id_clone,
@@ -869,7 +870,7 @@ async fn test_sse_event_payload_integrity() {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let base_ts = Utc::now().timestamp_millis() as u64;
 
-        if let Some(tenant) = mock_control_clone.get_tenant(&tenant_key_clone) {
+        if let Some(mut tenant) = mock_control_clone.get_tenant_mut(&tenant_key_clone) {
             tenant.push_event(
                 &session_id_clone,
                 SessionEvent::tool_use(
