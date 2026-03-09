@@ -55,6 +55,11 @@ fn ensure_test_binaries_built() {
 /// Get the path to a test binary
 fn test_binary_path(name: &str) -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let binary_name = if cfg!(windows) {
+        format!("{}.exe", name)
+    } else {
+        name.to_string()
+    };
     manifest_dir
         .parent()
         .unwrap()
@@ -62,7 +67,7 @@ fn test_binary_path(name: &str) -> PathBuf {
         .unwrap()
         .join("target")
         .join("debug")
-        .join(name)
+        .join(binary_name)
 }
 
 /// Verifies that parent and exec'd child both log to same shared file.
