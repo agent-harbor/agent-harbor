@@ -683,8 +683,19 @@ mod tests {
             .await
             .expect("Failed to bind server");
 
-        // Socket file should exist
+        // On Unix, the domain socket appears as a file on disk.
+        // On Windows, named pipes live in a virtual namespace so there is no
+        // file to check. Instead verify the pipe is connectable.
+        #[cfg(unix)]
         assert!(socket_path.exists(), "Socket file should exist after bind");
+        #[cfg(windows)]
+        {
+            // Verify the named pipe was created by attempting to open it.
+            let pipe_name = ah_ipc::to_pipe_name(&socket_path);
+            tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(&pipe_name)
+                .expect("Named pipe should be connectable after bind");
+        }
 
         // Get a sender - should work
         let _sender = server.event_sender();
