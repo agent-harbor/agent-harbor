@@ -417,7 +417,7 @@ fn format_timestamp(dt: DateTime<Utc>) -> String {
 fn encode_project_path(path: &Path) -> String {
     // Convert path to string and replace path separators and drive letter colons with -
     let path_str = path.to_string_lossy();
-    path_str.replace('\\', "-").replace('/', "-").replace(':', "-")
+    path_str.replace(['\\', '/', ':'], "-")
 }
 
 /// Generate a tool use ID in the Claude format.

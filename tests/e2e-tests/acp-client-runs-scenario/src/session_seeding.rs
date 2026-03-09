@@ -133,12 +133,7 @@ impl SessionSeeder {
         // Claude Code replaces '/' with '-', keeping the leading dash
         // On Windows, also replace '\' and ':' with '-' so the encoded path
         // is not treated as having a drive prefix by PathBuf::join
-        let encoded_path = self
-            .working_dir
-            .to_string_lossy()
-            .replace('\\', "-")
-            .replace('/', "-")
-            .replace(':', "-");
+        let encoded_path = self.working_dir.to_string_lossy().replace(['\\', '/', ':'], "-");
 
         let session_dir = PathBuf::from(&home).join(".claude").join("projects").join(&encoded_path);
 

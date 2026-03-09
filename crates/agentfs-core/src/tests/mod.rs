@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};
 

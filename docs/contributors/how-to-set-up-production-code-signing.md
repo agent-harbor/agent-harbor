@@ -505,19 +505,19 @@ generate a self-signed Authenticode certificate. See
 
 ## Prerequisites
 
-| Requirement                        | Notes                                                      |
-| ---------------------------------- | ---------------------------------------------------------- |
-| Azure subscription (paid)          | Free/Trial subscriptions cannot register the provider      |
-| Microsoft Entra tenant             | For identity and app registrations                         |
-| GitHub repository admin access     | For managing repository secrets                            |
-| Verifiable business (3+ years)     | Required for Public Trust certificates (US/CA/EU/UK)       |
+| Requirement                    | Notes                                                 |
+| ------------------------------ | ----------------------------------------------------- |
+| Azure subscription (paid)      | Free/Trial subscriptions cannot register the provider |
+| Microsoft Entra tenant         | For identity and app registrations                    |
+| GitHub repository admin access | For managing repository secrets                       |
+| Verifiable business (3+ years) | Required for Public Trust certificates (US/CA/EU/UK)  |
 
 ## Pricing
 
-| Tier        | Monthly Cost | Signatures/month | Overage      |
-| ----------- | ------------ | ----------------- | ------------ |
-| **Basic**   | $9.99        | 5,000             | $0.005/each  |
-| **Premium** | $99.99       | 100,000           | $0.005/each  |
+| Tier        | Monthly Cost | Signatures/month | Overage     |
+| ----------- | ------------ | ---------------- | ----------- |
+| **Basic**   | $9.99        | 5,000            | $0.005/each |
+| **Premium** | $99.99       | 100,000          | $0.005/each |
 
 ## Step 1 — Register the Resource Provider
 
@@ -609,6 +609,7 @@ The status transitions: In Progress → Action Required → Completed.
    registration
 
 For OpenID Connect (OIDC) authentication from GitHub Actions (recommended):
+
 1. In the app registration, go to **Certificates & secrets** →
    **Federated credentials** → **Add credential**
 2. Select **GitHub Actions deploying Azure resources**
@@ -619,15 +620,15 @@ For OpenID Connect (OIDC) authentication from GitHub Actions (recommended):
 Add these secrets to the GitHub repository (Settings → Secrets and variables →
 Actions):
 
-| Secret                          | Value                                                    |
-| ------------------------------- | -------------------------------------------------------- |
-| `AZURE_TENANT_ID`               | Microsoft Entra tenant ID                                |
-| `AZURE_CLIENT_ID`               | App registration client ID                               |
-| `AZURE_CLIENT_SECRET`           | App registration client secret                           |
-| `AZURE_SUBSCRIPTION_ID`         | Azure subscription ID (needed for OIDC login)            |
-| `AZURE_CODE_SIGNING_ENDPOINT`   | `https://eus.codesigning.azure.net` (match your region)  |
-| `AZURE_CODE_SIGNING_NAME`       | Artifact Signing Account name (e.g. `ah-code-signing`)   |
-| `AZURE_CERT_PROFILE_NAME`       | Certificate Profile name (e.g. `agent-harbor-release`)   |
+| Secret                        | Value                                                   |
+| ----------------------------- | ------------------------------------------------------- |
+| `AZURE_TENANT_ID`             | Microsoft Entra tenant ID                               |
+| `AZURE_CLIENT_ID`             | App registration client ID                              |
+| `AZURE_CLIENT_SECRET`         | App registration client secret                          |
+| `AZURE_SUBSCRIPTION_ID`       | Azure subscription ID (needed for OIDC login)           |
+| `AZURE_CODE_SIGNING_ENDPOINT` | `https://eus.codesigning.azure.net` (match your region) |
+| `AZURE_CODE_SIGNING_NAME`     | Artifact Signing Account name (e.g. `ah-code-signing`)  |
+| `AZURE_CERT_PROFILE_NAME`     | Certificate Profile name (e.g. `agent-harbor-release`)  |
 
 ## Step 8 — GitHub Actions Release Workflow
 
@@ -636,7 +637,7 @@ Actions):
 build-windows:
   runs-on: windows-latest
   permissions:
-    id-token: write    # Required for OIDC
+    id-token: write # Required for OIDC
     contents: read
   steps:
     - uses: actions/checkout@v4

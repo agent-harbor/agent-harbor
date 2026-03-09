@@ -79,22 +79,40 @@ detect_windows_arch() {
   if ps_arch="$(run_powershell_command "(Get-CimInstance Win32_ComputerSystem).SystemType" 2>/dev/null)"; then
     ps_arch="$(echo "$ps_arch" | tr '[:upper:]' '[:lower:]' | tr -d '\r')"
     case "$ps_arch" in
-    *arm64*) echo "arm64" ; return ;;
-    *x64* | *x86_64*) echo "x64" ; return ;;
+    *arm64*)
+      echo "arm64"
+      return
+      ;;
+    *x64* | *x86_64*)
+      echo "x64"
+      return
+      ;;
     esac
   fi
   local uname_arch
   uname_arch="$(uname -m 2>/dev/null | tr '[:upper:]' '[:lower:]')"
   case "$uname_arch" in
-  *aarch64* | *arm64*) echo "arm64" ; return ;;
-  *x86_64* | *amd64*) echo "x64" ; return ;;
+  *aarch64* | *arm64*)
+    echo "arm64"
+    return
+    ;;
+  *x86_64* | *amd64*)
+    echo "x64"
+    return
+    ;;
   esac
 
   local proc_arch="${PROCESSOR_ARCHITECTURE:-} ${PROCESSOR_ARCHITEW6432:-}"
   proc_arch="$(echo "$proc_arch" | tr '[:upper:]' '[:lower:]')"
   case "$proc_arch" in
-  *arm64*) echo "arm64" ; return ;;
-  *amd64* | *x86_64*) echo "x64" ; return ;;
+  *arm64*)
+    echo "arm64"
+    return
+    ;;
+  *amd64* | *x86_64*)
+    echo "x64"
+    return
+    ;;
   esac
 
   echo "Unsupported Windows architecture: $uname_arch / $proc_arch" >&2
@@ -322,7 +340,10 @@ activate_env() {
     "$wt_bin"
   )
   local path_prefix
-  path_prefix="$(IFS=':'; echo "${path_entries[*]}")"
+  path_prefix="$(
+    IFS=':'
+    echo "${path_entries[*]}"
+  )"
   export PATH="$path_prefix:$PATH"
   if ! run_powershell_file "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null 2>&1; then
     echo "Skipping windows-diy usage marker: PowerShell runtime unavailable" >&2

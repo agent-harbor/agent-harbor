@@ -91,7 +91,7 @@ EOF
 # -----------------------------------------------------------------------------
 
 SKIP_BUILD=false
-BUILD_TARGET="x64"  # default: both NSIS + MSI
+BUILD_TARGET="x64" # default: both NSIS + MSI
 
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -126,11 +126,11 @@ preflight() {
   blue "Running pre-flight checks..."
 
   case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) ;;
-    *)
-      red "Error: This script must be run on Windows (Git Bash / MSYS2)."
-      exit 1
-      ;;
+  MINGW* | MSYS* | CYGWIN*) ;;
+  *)
+    red "Error: This script must be run on Windows (Git Bash / MSYS2)."
+    exit 1
+    ;;
   esac
 
   # Determine signing mode
@@ -225,15 +225,15 @@ step_build() {
 
   cd "$PROJECT_ROOT"
   case "$BUILD_TARGET" in
-    nsis)
-      just build-electron-windows-nsis
-      ;;
-    msi)
-      just build-electron-windows-msi
-      ;;
-    x64)
-      just build-electron-windows-x64
-      ;;
+  nsis)
+    just build-electron-windows-nsis
+    ;;
+  msi)
+    just build-electron-windows-msi
+    ;;
+  x64)
+    just build-electron-windows-x64
+    ;;
   esac
 
   green "  Build complete"
@@ -276,7 +276,7 @@ step_sign() {
           \$pfxPassword = ConvertTo-SecureString -String '${WIN_CSC_KEY_PASSWORD}' -Force -AsPlainText
           \$cert = Get-PfxCertificate -FilePath '${WIN_CSC_LINK}' -Password \$pfxPassword
           Set-AuthenticodeSignature -FilePath '$(cygpath -w "$file")' -Certificate \$cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
-        " > /dev/null
+        " >/dev/null
       done < <(find "$cli_dir" -type f -name "*.exe" -print0 2>/dev/null)
     fi
 
@@ -303,7 +303,7 @@ step_sign() {
   # Write temporary metadata.json for signtool dlib
   local metadata_path
   metadata_path="$(mktemp -t ah-signing-metadata-XXXXXX.json)"
-  cat > "$metadata_path" <<METADATA
+  cat >"$metadata_path" <<METADATA
 {
   "Endpoint": "${AZURE_CODE_SIGNING_ENDPOINT}",
   "CodeSigningAccountName": "${AZURE_CODE_SIGNING_NAME}",

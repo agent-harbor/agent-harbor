@@ -277,7 +277,7 @@ fn test_absolute_path_outside_allowed_dirs_blocked() {
         "/sbin",
     ]
     .into_iter()
-    .map(|p| abs(p))
+    .map(abs)
     .collect();
 
     for path in &sensitive_paths {
@@ -480,7 +480,7 @@ fn test_valid_workspace_path_accepted() {
         "/var/lib/ah/data",
     ]
     .into_iter()
-    .map(|p| abs(p))
+    .map(abs)
     .collect();
 
     for path in &valid_paths {
@@ -619,7 +619,7 @@ fn test_no_prefix_config_allows_all() {
         "/tmp/test",
     ]
     .into_iter()
-    .map(|p| abs(p))
+    .map(abs)
     .collect();
 
     for path in &paths {
@@ -911,7 +911,7 @@ fn test_trailing_slash_handling() {
         "/allowed/workspace/project/",
     ]
     .into_iter()
-    .map(|p| abs(p))
+    .map(abs)
     .collect();
 
     for path in &matching_paths {
@@ -938,7 +938,7 @@ fn test_trailing_slash_handling() {
         "/allowed/workspace/project/", // normalizes to prefix + sep + "project"
     ]
     .into_iter()
-    .map(|p| abs(p))
+    .map(abs)
     .collect();
 
     for path in &paths_with_subdir {
