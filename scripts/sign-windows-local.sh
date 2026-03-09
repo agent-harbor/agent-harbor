@@ -15,10 +15,11 @@
 #      WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD. Run `just user-setup` to
 #      generate the self-signed certificate.
 #
-#   2. Production (Azure Key Vault): AzureSignTool post-signs the built
-#      artifacts using a CA-issued certificate in Azure Key Vault.
-#      Set AZURE_KEY_VAULT_URI plus AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
-#      AZURE_TENANT_ID, and AZURE_CERT_NAME.
+#   2. Production (Azure Artifact Signing): signtool.exe post-signs the
+#      built artifacts using Azure Artifact Signing (managed HSM certs).
+#      Set AZURE_CODE_SIGNING_ENDPOINT, AZURE_CODE_SIGNING_NAME,
+#      AZURE_CERT_PROFILE_NAME, plus AZURE_TENANT_ID, AZURE_CLIENT_ID,
+#      AZURE_CLIENT_SECRET.
 #
 # Usage:
 #   ./scripts/sign-windows-local.sh [OPTIONS]
@@ -33,10 +34,11 @@
 #   - Windows with DIY dev environment sourced
 #   - For local signing: WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD set
 #     (via `just user-setup` or ~/.config/agent-harbor-dev/env)
-#   - For production signing: AzureSignTool installed
-#     (`dotnet tool install --global AzureSignTool`)
-#     plus AZURE_KEY_VAULT_URI, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
-#     AZURE_TENANT_ID, AZURE_CERT_NAME
+#   - For production signing: Azure Artifact Signing client tools installed
+#     (`winget install -e --id Microsoft.Azure.ArtifactSigningClientTools`)
+#     plus AZURE_CODE_SIGNING_ENDPOINT, AZURE_CODE_SIGNING_NAME,
+#     AZURE_CERT_PROFILE_NAME, AZURE_TENANT_ID, AZURE_CLIENT_ID,
+#     AZURE_CLIENT_SECRET
 #
 # =============================================================================
 
@@ -69,7 +71,7 @@ Options:
 
 Signing modes (determined by environment variables):
   Local dev:    WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD (run `just user-setup`)
-  Production:   AZURE_KEY_VAULT_URI + Azure AD credentials
+  Production:   AZURE_CODE_SIGNING_ENDPOINT + Azure credentials
 
 Examples:
   # Full pipeline (NSIS + MSI), local signing
@@ -78,8 +80,8 @@ Examples:
   # NSIS only, skip build (sign existing artifacts)
   ./scripts/sign-windows-local.sh --nsis-only --skip-build
 
-  # Production signing with Azure Key Vault
-  AZURE_KEY_VAULT_URI=https://... ./scripts/sign-windows-local.sh
+  # Production signing with Azure Artifact Signing
+  AZURE_CODE_SIGNING_ENDPOINT=https://eus.codesigning.azure.net ./scripts/sign-windows-local.sh
 EOF
   exit 0
 }
@@ -132,29 +134,47 @@ preflight() {
   esac
 
   # Determine signing mode
-  if [[ -n "${AZURE_KEY_VAULT_URI:-}" ]]; then
+  if [[ -n "${AZURE_CODE_SIGNING_ENDPOINT:-}" ]]; then
     SIGNING_MODE="azure"
-    echo "  Signing mode: Azure Key Vault (production)" >&2
+    echo "  Signing mode: Azure Artifact Signing (production)" >&2
 
-    # Verify Azure credentials
-    for var in AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_TENANT_ID AZURE_CERT_NAME; do
+    # Verify Azure Artifact Signing credentials
+    for var in AZURE_CODE_SIGNING_NAME AZURE_CERT_PROFILE_NAME AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET; do
       if [[ -z "${!var:-}" ]]; then
-        red "Error: $var is not set (required for Azure Key Vault signing)."
+        red "Error: $var is not set (required for Azure Artifact Signing)."
         red "  Set it in ~/.config/agent-harbor-dev/env or .env"
         exit 1
       fi
     done
 
-    # Verify AzureSignTool is available
-    if ! command -v AzureSignTool &>/dev/null; then
-      red "Error: AzureSignTool not found on PATH."
-      red "  Install with: dotnet tool install --global AzureSignTool"
+    # Verify signtool.exe is available
+    if ! command -v signtool.exe &>/dev/null; then
+      red "Error: signtool.exe not found on PATH."
+      red "  Install Windows SDK or add it to PATH via env.sh."
       exit 1
     fi
 
-    echo "  AzureSignTool: $(command -v AzureSignTool)" >&2
-    echo "  Key Vault: ${AZURE_KEY_VAULT_URI}" >&2
-    echo "  Certificate: ${AZURE_CERT_NAME}" >&2
+    # Locate the Azure.CodeSigning.Dlib.dll
+    DLIB_PATH=""
+    local winget_dlib
+    winget_dlib="$(cygpath "${LOCALAPPDATA:-}/Microsoft/MicrosoftTrustedSigningClientTools/x64/Azure.CodeSigning.Dlib.dll" 2>/dev/null)"
+    if [[ -f "$winget_dlib" ]]; then
+      DLIB_PATH="$winget_dlib"
+    elif [[ -n "${AZURE_DLIB_PATH:-}" ]] && [[ -f "$(cygpath "${AZURE_DLIB_PATH}")" ]]; then
+      DLIB_PATH="$(cygpath "${AZURE_DLIB_PATH}")"
+    fi
+    if [[ -z "$DLIB_PATH" ]]; then
+      red "Error: Azure.CodeSigning.Dlib.dll not found."
+      red "  Install via: winget install -e --id Microsoft.Azure.ArtifactSigningClientTools"
+      red "  Or set AZURE_DLIB_PATH to the dll location."
+      exit 1
+    fi
+
+    echo "  signtool: $(command -v signtool.exe)" >&2
+    echo "  dlib: $DLIB_PATH" >&2
+    echo "  Endpoint: ${AZURE_CODE_SIGNING_ENDPOINT}" >&2
+    echo "  Account: ${AZURE_CODE_SIGNING_NAME}" >&2
+    echo "  Profile: ${AZURE_CERT_PROFILE_NAME}" >&2
 
   elif [[ -n "${WIN_CSC_LINK:-}" ]]; then
     SIGNING_MODE="local"
@@ -181,7 +201,7 @@ preflight() {
     red "    Run 'just user-setup' to generate a self-signed certificate."
     red ""
     red "  For production signing:"
-    red "    Set AZURE_KEY_VAULT_URI and related Azure credentials."
+    red "    Set AZURE_CODE_SIGNING_ENDPOINT and related Azure credentials."
     red "    See docs/contributors/how-to-set-up-production-code-signing.md"
     exit 1
   fi
@@ -265,7 +285,7 @@ step_sign() {
     return 0
   fi
 
-  blue "Step 2/3: Signing with AzureSignTool..."
+  blue "Step 2/3: Signing with Azure Artifact Signing..."
 
   local files_to_sign=()
 
@@ -280,19 +300,30 @@ step_sign() {
     exit 1
   fi
 
+  # Write temporary metadata.json for signtool dlib
+  local metadata_path
+  metadata_path="$(mktemp -t ah-signing-metadata-XXXXXX.json)"
+  cat > "$metadata_path" <<METADATA
+{
+  "Endpoint": "${AZURE_CODE_SIGNING_ENDPOINT}",
+  "CodeSigningAccountName": "${AZURE_CODE_SIGNING_NAME}",
+  "CertificateProfileName": "${AZURE_CERT_PROFILE_NAME}"
+}
+METADATA
+
+  local dlib_win
+  dlib_win="$(cygpath -w "$DLIB_PATH")"
+
   for file in "${files_to_sign[@]}"; do
     echo "  Signing: $(basename "$file")" >&2
-    AzureSignTool sign \
-      -kvu "${AZURE_KEY_VAULT_URI}" \
-      -kvi "${AZURE_CLIENT_ID}" \
-      -kvt "${AZURE_TENANT_ID}" \
-      -kvs "${AZURE_CLIENT_SECRET}" \
-      -kvc "${AZURE_CERT_NAME}" \
-      -tr http://timestamp.digicert.com \
-      -td sha256 \
-      -fd sha256 \
+    signtool.exe sign /v /fd SHA256 \
+      /tr "http://timestamp.acs.microsoft.com" /td SHA256 \
+      /dlib "$dlib_win" \
+      /dmdf "$(cygpath -w "$metadata_path")" \
       "$(cygpath -w "$file")"
   done
+
+  rm -f "$metadata_path"
 
   green "  All files signed"
   echo "" >&2

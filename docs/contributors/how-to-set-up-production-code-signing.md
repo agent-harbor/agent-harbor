@@ -477,7 +477,7 @@ xcrun stapler validate /Volumes/AgentHarbor/AgentHarbor.app
 
 ---
 
-# Part 2 — Windows Code Signing (Authenticode)
+# Part 2 — Windows Code Signing (Authenticode via Azure Artifact Signing)
 
 ## Overview
 
@@ -485,217 +485,226 @@ Windows uses **Microsoft Authenticode** to sign executables (.exe), DLLs,
 and installers (.msi, NSIS .exe). Unsigned installers trigger **Windows
 SmartScreen** warnings that most users will not bypass.
 
-The Windows signing pipeline runs in GitHub Actions using **AzureSignTool**
-with a certificate stored in **Azure Key Vault** (HSM-backed):
+We use **Azure Artifact Signing** (formerly Azure Trusted Signing) —
+Microsoft's managed code signing service. It provides FIPS 140-2 Level 3
+HSM-backed signing at $9.99/month (Basic tier, 5,000 signatures) with
+**immediate SmartScreen base reputation** — no waiting period for new
+certificates to be trusted.
 
 ```
  GitHub Actions Windows runner
 ┌───────────────────────────────────────────────────────────────────────────┐
-│ Build Rust CLI  →  Build Electron (NSIS+MSI)  →  Sign with AzureSignTool │
-│                    electron-builder signs via      (Azure Key Vault HSM)  │
-│                    customSign.js hook                                     │
+│ Build Rust CLI  →  Build Electron  →  Sign with azure/artifact-signing   │
+│                    (NSIS + MSI)       -action (Azure Artifact Signing)    │
 └───────────────────────────────────────────────────────────────────────────┘
 ```
 
+For **local development** signing, developers use `just user-setup` to
+generate a self-signed Authenticode certificate. See
+[getting-started-on-windows.md](getting-started-on-windows.md).
+
 ## Prerequisites
 
-| Requirement                      | Notes                                                           |
-| -------------------------------- | --------------------------------------------------------------- |
-| Code signing certificate         | OV or EV Authenticode certificate from a trusted CA             |
-| Azure Key Vault (Premium tier)   | HSM-backed key storage; ~$5/month                               |
-| Azure AD service principal       | For authenticating AzureSignTool in CI                          |
-| GitHub repository admin access   | For managing repository secrets                                 |
+| Requirement                        | Notes                                                      |
+| ---------------------------------- | ---------------------------------------------------------- |
+| Azure subscription (paid)          | Free/Trial subscriptions cannot register the provider      |
+| Microsoft Entra tenant             | For identity and app registrations                         |
+| GitHub repository admin access     | For managing repository secrets                            |
+| Verifiable business (3+ years)     | Required for Public Trust certificates (US/CA/EU/UK)       |
 
-## Certificate Types: OV vs EV
+## Pricing
 
-| Property              | OV (Organization Validation)       | EV (Extended Validation)                        |
-| --------------------- | ---------------------------------- | ----------------------------------------------- |
-| Validation            | Organization identity              | Rigorous: legal, operational, physical, phone   |
-| SmartScreen trust     | Must build through user downloads  | Builds reputation faster (no longer instant)    |
-| Price (typical/year)  | $65–420                            | $250–620                                        |
-| Recommended for       | Internal tools, low-profile apps   | Public-facing software distribution             |
+| Tier        | Monthly Cost | Signatures/month | Overage      |
+| ----------- | ------------ | ----------------- | ------------ |
+| **Basic**   | $9.99        | 5,000             | $0.005/each  |
+| **Premium** | $99.99       | 100,000           | $0.005/each  |
 
-> **Important (March 2024 change):** EV certificates no longer provide
-> _instant_ SmartScreen bypass. Reputation still builds faster with EV than
-> OV, but warnings may appear for the first few weeks of a new certificate.
-
-## Certificate Providers
-
-| Provider       | OV/year     | EV/year     | Cloud Signing Option                  |
-| -------------- | ----------- | ----------- | ------------------------------------- |
-| DigiCert       | ~$409–420   | ~$560–620   | KeyLocker (cloud HSM)                 |
-| Sectigo        | ~$226–290   | ~$280–380   | —                                     |
-| GlobalSign     | ~$329–449   | ~$459–709   | —                                     |
-| SSL.com        | ~$65–250    | ~$250–380   | eSigner (bundled cloud signing)       |
-| Certum         | ~$55–100    | ~$150–250   | SimplySign (cloud signing)            |
-
-**Alternative — Azure Trusted Signing:** Microsoft's own signing service.
-$9.99/month for 5,000 signatures. Provides native SmartScreen trust. Limited
-to US/Canadian businesses with 3+ years of history.
-
-## Step 1 — Hardware Key Storage Requirement
-
-Since **June 1, 2023**, the CA/Browser Forum requires all code signing
-certificates (OV and EV) to store private keys on hardware meeting at least
-**FIPS 140-2 Level 2** or **Common Criteria EAL 4+**.
-
-You can **no longer** receive a `.pfx` file by email and import it to your
-machine's certificate store. The private key must reside on certified hardware.
-
-### Option A: USB Hardware Tokens
-
-CAs typically ship a **Thales SafeNet eToken 5110** or offer a YubiKey:
-
-- Physical USB device; requires PIN entry for signing
-- **Not usable in cloud CI** (no USB port on GitHub Actions runners)
-- Suitable for local/manual signing only
-
-### Option B: Azure Key Vault (Recommended for CI)
-
-Azure Key Vault Premium tier provides HSM-backed key storage that is accessible
-from CI runners:
-
-1. Create a Key Vault (Premium tier for HSM):
-   ```bash
-   az keyvault create \
-     --name "ah-signing-vault" \
-     --resource-group "agent-harbor-rg" \
-     --location "eastus" \
-     --sku "premium"
-   ```
-
-2. Generate a certificate signing request (CSR) in Key Vault:
-   - Azure Portal → Key Vault → Certificates → Generate/Import
-   - Key type: RSA-HSM, key size: 4096, exportable: No
-
-3. Submit the CSR to your CA (DigiCert, Sectigo, SSL.com, etc.).
-
-4. After the CA issues the certificate, merge it back:
-   ```bash
-   az keyvault certificate pending merge \
-     --vault-name "ah-signing-vault" \
-     --name "agent-harbor-code-signing" \
-     --file "signed-cert-from-ca.cer"
-   ```
-
-## Step 2 — Create an Azure AD Service Principal
-
-The service principal authenticates AzureSignTool from CI:
+## Step 1 — Register the Resource Provider
 
 ```bash
-# Create service principal
-az ad sp create-for-rbac --name "github-ah-signing"
-# Note the output: appId (client_id), password (client_secret), tenant
-
-# Grant Key Vault permissions
-az keyvault set-policy \
-  -n "ah-signing-vault" \
-  --spn "<client-id>" \
-  --key-permissions sign \
-  --certificate-permissions get
+az provider register --namespace "Microsoft.CodeSigning"
+az provider show --namespace "Microsoft.CodeSigning" --query "registrationState"
 ```
 
-## Step 3 — Configure electron-builder for Custom Signing
+Wait until `registrationState` shows `"Registered"`.
 
-Agent Harbor uses electron-builder's custom `sign` hook to call AzureSignTool
-instead of the default signtool.
+## Step 2 — Create an Artifact Signing Account
 
-Create `electron-app/build-resources/customSign.js`:
+**Azure Portal:**
 
-```javascript
-const { execSync } = require("child_process");
+1. Search for **Artifact Signing Accounts** in the portal
+2. Select **Create**
+3. Choose subscription, resource group, region, and pricing tier (Basic)
+4. Enter a unique account name (3–24 alphanumeric chars)
+5. **Review + Create**
 
-exports.default = async function (configuration) {
-  if (!process.env.AZURE_KEY_VAULT_URI) {
-    console.log(`Skipping signing (no AZURE_KEY_VAULT_URI): ${configuration.path}`);
-    return;
-  }
+**Azure CLI:**
 
-  console.log(`Signing: ${configuration.path}`);
+```bash
+az extension add --name artifact-signing
 
-  execSync(
-    `AzureSignTool sign ` +
-      `-kvu "${process.env.AZURE_KEY_VAULT_URI}" ` +
-      `-kvi "${process.env.AZURE_CLIENT_ID}" ` +
-      `-kvt "${process.env.AZURE_TENANT_ID}" ` +
-      `-kvs "${process.env.AZURE_CLIENT_SECRET}" ` +
-      `-kvc "${process.env.AZURE_CERT_NAME}" ` +
-      `-tr http://timestamp.digicert.com ` +
-      `-td sha256 ` +
-      `-fd sha256 ` +
-      `"${configuration.path}"`,
-    { stdio: "inherit" }
-  );
-};
+az group create --name agent-harbor-rg --location eastus
+
+az artifact-signing create \
+  -n ah-code-signing \
+  -l eastus \
+  -g agent-harbor-rg \
+  --sku Basic
 ```
 
-Reference this in `electron-builder.yml` under the `win` section:
+Note the **region** — it determines the signing endpoint. For East US:
+`https://eus.codesigning.azure.net`
 
-```yaml
-win:
-  signtoolOptions:
-    sign: build-resources/customSign.js
-    certificateSubjectName: "Schelling Point Labs Inc"
-```
+## Step 3 — Assign Required Roles
 
-> **Note:** electron-builder calls the sign function multiple times (~8 calls)
-> for the main `.exe`, uninstaller, updater, DLLs, etc. This is expected.
-> The `customSign.js` script gracefully skips signing when `AZURE_KEY_VAULT_URI`
-> is not set, allowing unsigned local development builds.
+On the Artifact Signing Account, go to **Access Control (IAM)** and assign:
 
-## Step 4 — Configure GitHub Secrets
+1. **Artifact Signing Identity Verifier** — to the person who will create
+   identity validations (Step 4)
+2. **Artifact Signing Certificate Profile Signer** — to the app registration
+   that will sign in CI (Step 5)
+
+> Without the Identity Verifier role, the "New identity" button will be
+> grayed out. This is the most common setup mistake.
+
+## Step 4 — Create an Identity Validation
+
+1. In the Artifact Signing Account, go to **Identity validations**
+2. Select **New identity** → **Public** (for publicly distributed software)
+3. Fill in the required fields:
+   - **Organization Name**: Legal business entity name (will appear in
+     certificate CN/O)
+   - **Website URL**: Business entity's website
+   - **Primary Email**: Individual's email (receives verification link,
+     expires in 7 days)
+   - **Secondary Email**: Must be a different email, domain must match
+     primary for organizations
+   - **Business Identifier**: Tax ID (EIN) or DUNS number
+   - **Address**: Legal business address
+   - **Name**: First/last name of the representative (must match
+     government ID exactly)
+4. Submit and wait for verification — typically **1–7 business days**
+
+The status transitions: In Progress → Action Required → Completed.
+
+## Step 5 — Create a Certificate Profile
+
+1. Go to **Certificate profiles** → **Create**
+2. Select **Public Trust** (for production releases)
+3. Enter a profile name (e.g., `agent-harbor-release`)
+4. Link the completed identity validation from Step 4
+5. Optionally include street address and/or postal code
+
+> CN and O values are set automatically from the validated identity and
+> cannot be customized (CA/Browser Forum requirement).
+
+## Step 6 — Create an App Registration (for CI)
+
+1. In **Microsoft Entra ID** → **App registrations** → **New registration**
+2. Record the **Client ID** (Application ID) and **Tenant ID**
+3. Under **Certificates & secrets**, create a **Client Secret** and record
+   the **secret value**
+4. Go back to the Artifact Signing Account's **Access Control (IAM)** and
+   assign **Artifact Signing Certificate Profile Signer** to this app
+   registration
+
+For OpenID Connect (OIDC) authentication from GitHub Actions (recommended):
+1. In the app registration, go to **Certificates & secrets** →
+   **Federated credentials** → **Add credential**
+2. Select **GitHub Actions deploying Azure resources**
+3. Set the organization, repository, and entity type (branch or tag)
+
+## Step 7 — Configure GitHub Secrets
 
 Add these secrets to the GitHub repository (Settings → Secrets and variables →
 Actions):
 
-| Secret                 | Value                                                       |
-| ---------------------- | ----------------------------------------------------------- |
-| `AZURE_KEY_VAULT_URI`  | `https://ah-signing-vault.vault.azure.net`                  |
-| `AZURE_CLIENT_ID`      | Application (client) ID of the service principal            |
-| `AZURE_CLIENT_SECRET`  | Client secret from the service principal                    |
-| `AZURE_TENANT_ID`      | Azure AD tenant ID                                          |
-| `AZURE_CERT_NAME`      | Certificate name in Key Vault (e.g. `agent-harbor-code-signing`) |
+| Secret                          | Value                                                    |
+| ------------------------------- | -------------------------------------------------------- |
+| `AZURE_TENANT_ID`               | Microsoft Entra tenant ID                                |
+| `AZURE_CLIENT_ID`               | App registration client ID                               |
+| `AZURE_CLIENT_SECRET`           | App registration client secret                           |
+| `AZURE_SUBSCRIPTION_ID`         | Azure subscription ID (needed for OIDC login)            |
+| `AZURE_CODE_SIGNING_ENDPOINT`   | `https://eus.codesigning.azure.net` (match your region)  |
+| `AZURE_CODE_SIGNING_NAME`       | Artifact Signing Account name (e.g. `ah-code-signing`)   |
+| `AZURE_CERT_PROFILE_NAME`       | Certificate Profile name (e.g. `agent-harbor-release`)   |
 
-## Step 5 — GitHub Actions Release Workflow
+## Step 8 — GitHub Actions Release Workflow
 
 ```yaml
 # .github/workflows/release.yml (Windows job excerpt)
 build-windows:
   runs-on: windows-latest
+  permissions:
+    id-token: write    # Required for OIDC
+    contents: read
   steps:
     - uses: actions/checkout@v4
 
     - name: Bootstrap Windows DIY environment
+      shell: pwsh
       run: |
         & powershell -NoProfile -ExecutionPolicy Bypass `
           -File .\scripts\bootstrap-windows-diy.ps1
 
-    - name: Install AzureSignTool
-      run: dotnet tool install --global AzureSignTool
-
     - name: Install JS dependencies
+      shell: pwsh
       run: |
-        & powershell -NoProfile -ExecutionPolicy Bypass `
-          -File .\scripts\env.ps1 "yarn install --immutable"
+        & .\scripts\env.ps1 "yarn install --immutable"
 
-    - name: Build Windows Electron installers (NSIS + MSI)
-      env:
-        AZURE_KEY_VAULT_URI: ${{ secrets.AZURE_KEY_VAULT_URI }}
-        AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-        AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-        AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-        AZURE_CERT_NAME: ${{ secrets.AZURE_CERT_NAME }}
+    - name: Build Rust CLI binaries
+      shell: pwsh
       run: |
-        & powershell -NoProfile -ExecutionPolicy Bypass `
-          -File .\scripts\env.ps1 "just build-electron-windows-x64"
+        & .\scripts\env.ps1 "just build-cli-windows-x64"
+
+    - name: Sign Rust CLI binaries
+      uses: azure/artifact-signing-action@v1
+      with:
+        azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+        azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+        azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+        endpoint: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+        signing-account-name: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+        certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+        files-folder: target\x86_64-pc-windows-msvc\release
+        files-folder-filter: exe
+        file-digest: SHA256
+        timestamp-rfc3161: http://timestamp.acs.microsoft.com
+        timestamp-digest: SHA256
+
+    - name: Build Electron app (NSIS + MSI)
+      shell: pwsh
+      run: |
+        & .\scripts\env.ps1 "just electron-build-webui"
+        cd electron-app
+        & ..\scripts\env.ps1 "yarn build:dev"
+        & ..\scripts\env.ps1 "yarn electron-builder --win --x64"
+
+    - name: Sign Electron installers
+      uses: azure/artifact-signing-action@v1
+      with:
+        azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+        azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+        azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+        endpoint: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+        signing-account-name: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+        certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+        files-folder: electron-app\release
+        files-folder-filter: exe,msi
+        files-folder-recurse: true
+        file-digest: SHA256
+        timestamp-rfc3161: http://timestamp.acs.microsoft.com
+        timestamp-digest: SHA256
 
     - name: Verify signatures
+      shell: pwsh
       run: |
-        $exe = Get-ChildItem -Path electron-app\release -Filter "*.exe" -Recurse |
-          Where-Object { $_.Name -match "Setup" } | Select-Object -First 1
-        if ($exe) {
-          signtool.exe verify /pa /v $exe.FullName
-        }
+        Get-ChildItem -Path electron-app\release -Recurse -Include *.exe,*.msi |
+          ForEach-Object {
+            $sig = Get-AuthenticodeSignature $_.FullName
+            Write-Host "$($sig.Status): $($_.Name)"
+            if ($sig.Status -ne 'Valid') { exit 1 }
+          }
 
     - name: Upload Windows artifacts
       uses: actions/upload-artifact@v4
@@ -707,37 +716,58 @@ build-windows:
         retention-days: 7
 ```
 
+> **Note:** We sign CLI binaries _before_ the electron-builder step so they
+> are already signed when bundled as extra resources. The second signing step
+> covers the Electron-generated installers and executables.
+
+## Step 9 — Local Production Signing (Optional)
+
+To test the production signing pipeline locally (without self-signed certs),
+set these environment variables in `~/.config/agent-harbor-dev/env` or `.env`:
+
+```bash
+AZURE_TENANT_ID='<your-tenant-id>'
+AZURE_CLIENT_ID='<your-client-id>'
+AZURE_CLIENT_SECRET='<your-client-secret>'
+AZURE_CODE_SIGNING_ENDPOINT='https://eus.codesigning.azure.net'
+AZURE_CODE_SIGNING_NAME='ah-code-signing'
+AZURE_CERT_PROFILE_NAME='agent-harbor-release'
+```
+
+Then run:
+
+```bash
+just sign-windows-local --nsis-only
+```
+
+The signing script detects `AZURE_CODE_SIGNING_ENDPOINT` and uses
+`signtool.exe` with the Azure.CodeSigning.Dlib to sign artifacts via the
+Artifact Signing service.
+
 ## Timestamping
 
-**Always timestamp every signature.** Without a timestamp, the signature
-becomes invalid when the certificate expires.
+**Always timestamp every signature.** Artifact Signing certificates rotate
+daily (3-day validity). Without a timestamp, the signature becomes invalid
+when the certificate expires.
 
-electron-builder defaults to `http://timestamp.digicert.com` (RFC 3161). This
-is configured in the `customSign.js` script above via the `-tr` and `-td`
-parameters.
+The `azure/artifact-signing-action` timestamps by default. For manual
+signing, use Microsoft's timestamp server:
 
-| Provider   | RFC 3161 URL                                          |
-| ---------- | ----------------------------------------------------- |
-| DigiCert   | `http://timestamp.digicert.com`                       |
-| Sectigo    | `http://timestamp.sectigo.com`                        |
-| GlobalSign | `http://timestamp.globalsign.com/tsa/r6advanced1`     |
-| SSL.com    | `http://ts.ssl.com`                                   |
+```
+http://timestamp.acs.microsoft.com
+```
 
 ## SmartScreen Reputation
 
-SmartScreen reputation is tied to the **certificate thumbprint**, not the
-organization name. When you get a new certificate (or renew with a new key
-pair), reputation resets.
+Azure Artifact Signing provides **immediate base reputation** on Windows
+SmartScreen. Unlike traditional OV/EV certificates that require weeks of
+download history to build trust:
 
-Tips to accelerate reputation:
-
-1. **Do not change certificates unnecessarily** — reputation is per-thumbprint
-2. **Timestamp all signatures** — reputation persists after certificate expiry
-3. **Submit your signed app** to Microsoft via the
-   [SmartScreen reporting page](https://www.microsoft.com/en-us/wdsi/filesubmission)
-4. **Use EV** — builds reputation faster than OV in practice
-5. **Distribute through known channels** — GitHub Releases, your verified
-   website
+- Signed binaries are trusted immediately (no SmartScreen warning)
+- Reputation is tied to publisher identity, not certificate thumbprint
+- Daily certificate rotation does not reset reputation
+- All signatures chain to the **Microsoft Identity Verification Root
+  Certificate Authority 2020**
 
 ## Verifying a Signed Windows Build
 
@@ -757,33 +787,29 @@ Expected output for a properly signed build:
 
 ## Troubleshooting
 
-### "Windows protected your PC" (SmartScreen)
+### "New identity" button is grayed out
 
-This is expected for new certificates. Options:
+The user needs the **Artifact Signing Identity Verifier** role on the
+Artifact Signing Account. Assign it via Access Control (IAM).
 
-- Wait for reputation to build through user downloads
-- Submit the file to Microsoft for analysis
-- Consider Azure Trusted Signing for native SmartScreen trust
+### Signing fails with 403 Forbidden
 
-### AzureSignTool fails with "Access denied"
+The signing endpoint in your metadata/config must match the region of
+your Artifact Signing Account. East US = `eus.codesigning.azure.net`.
 
-Verify the service principal has the correct Key Vault permissions:
+### "No certificates found" with signtool
 
-```bash
-az keyvault set-policy -n "ah-signing-vault" \
-  --spn "<client-id>" \
-  --key-permissions sign \
-  --certificate-permissions get
-```
+Make sure the architecture of signtool.exe and Azure.CodeSigning.Dlib.dll
+match (both x64 or both x86). This is the most common signtool integration
+issue.
 
 ### electron-builder signs some files but not others
 
-electron-builder calls the sign function for each file individually. If some
-files are skipped, check the `customSign.js` script for errors in the console
-output. Common causes:
+electron-builder calls the sign function for each file individually. If
+some files are skipped, check the console output for errors. Common causes:
 
-- AzureSignTool not found on PATH (`dotnet tool install --global AzureSignTool`)
-- Network timeout reaching Key Vault or timestamp server
+- Missing dlib or metadata.json
+- Network timeout reaching the signing endpoint or timestamp server
 
 ---
 
@@ -804,13 +830,14 @@ output. Common causes:
 
 ## Windows
 
+- [Azure Artifact Signing — Product Page](https://azure.microsoft.com/en-us/products/artifact-signing)
+- [Azure Artifact Signing — Documentation](https://learn.microsoft.com/en-us/azure/artifact-signing/)
+- [Azure Artifact Signing — Quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)
+- [Azure Artifact Signing — Pricing](https://azure.microsoft.com/en-us/pricing/details/artifact-signing/)
+- [Azure Artifact Signing — FAQ](https://learn.microsoft.com/en-us/azure/artifact-signing/faq)
+- [azure/artifact-signing-action — GitHub Action](https://github.com/Azure/artifact-signing-action)
 - [Microsoft — Authenticode Code Signing](https://learn.microsoft.com/en-us/windows/win32/seccrypto/cryptography-tools)
 - [Microsoft — signtool.exe Reference](https://learn.microsoft.com/en-us/dotnet/framework/tools/signtool-exe)
-- [AzureSignTool — GitHub](https://github.com/vcsjones/AzureSignTool)
-- [Azure Key Vault — Certificate Management](https://learn.microsoft.com/en-us/azure/key-vault/certificates/about-certificates)
-- [Azure Trusted Signing](https://azure.microsoft.com/en-us/products/artifact-signing)
 - [electron-builder — Windows Signing Configuration](https://www.electron.build/win.html)
-- [electron-builder — WindowsSigntoolConfiguration](https://www.electron.build/app-builder-lib.interface.windowssigntoolconfiguration)
-- [CA/B Forum — Code Signing Key Protection Requirements (June 2023)](https://cabforum.org/working-groups/code-signing/requirements/)
-- [DigiCert — SmartScreen FAQ](https://www.digicert.com/blog/ms-smartscreen-application-reputation)
-- [Melatonin Blog — EV Code Signing on GitHub Actions](https://melatonin.dev/blog/how-to-code-sign-windows-installers-with-an-ev-cert-on-github-actions/)
+- [electron-builder — Code Signing Windows](https://www.electron.build/code-signing-win.html)
+- [Melatonin Blog — Azure Trusted Signing](https://melatonin.dev/blog/code-signing-on-windows-with-azure-trusted-signing/)

@@ -119,7 +119,7 @@ pkg:
 #
 #   Production: CI passes a custom sign hook via CLI override:
 #               --config.win.signtoolOptions.sign=build-resources/customSign.js
-#               This hook calls AzureSignTool with Azure Key Vault credentials.
+#               This hook uses signtool.exe + Azure Artifact Signing dlib.
 #               See docs/contributors/how-to-set-up-production-code-signing.md.
 #
 win:
