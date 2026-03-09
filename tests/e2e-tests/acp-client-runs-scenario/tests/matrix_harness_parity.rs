@@ -111,6 +111,9 @@ fn scenarios_dir() -> PathBuf {
 /// 3. Event parity check passes across all successful harnesses
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_simple_text() -> Result<()> {
+    if cfg!(windows) {
+        skip!("LocalTaskHarness/RestTaskHarness tests not supported on Windows");
+    }
     init_logging();
     info!("Test: matrix_harness_parity_simple_text");
 
@@ -226,6 +229,9 @@ async fn matrix_harness_parity_simple_text() -> Result<()> {
 /// 4. All harnesses report the same tool calls in the same order
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_tool_call() -> Result<()> {
+    if cfg!(windows) {
+        skip!("LocalTaskHarness/RestTaskHarness tests not supported on Windows");
+    }
     init_logging();
     info!("Test: matrix_harness_parity_tool_call");
 
@@ -374,11 +380,11 @@ impl FilesystemState {
             if path.is_dir() {
                 Self::collect_files(base_dir, &path, files)?;
             } else if path.is_file() {
-                // Get relative path
+                // Get relative path (normalize to forward slashes for cross-platform consistency)
                 let rel_path = path
                     .strip_prefix(base_dir)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| path.to_string_lossy().to_string());
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"));
 
                 // Read file content (assuming text files for test scenarios)
                 match std::fs::read_to_string(&path) {
@@ -731,6 +737,9 @@ fn check_event_parity(
 /// - Tool execution should produce same side-effects
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
+    if cfg!(windows) {
+        skip!("LocalTaskHarness/RestTaskHarness tests not supported on Windows");
+    }
     init_logging();
     info!("Test: matrix_harness_parity_with_tool_execution (M5)");
 
@@ -835,6 +844,9 @@ async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
 /// - Both harnesses should produce identical files
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_terminal_execution() -> Result<()> {
+    if cfg!(windows) {
+        skip!("LocalTaskHarness/RestTaskHarness tests not supported on Windows");
+    }
     init_logging();
     info!("Test: matrix_harness_parity_terminal_execution (M5)");
 

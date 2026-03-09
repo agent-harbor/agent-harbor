@@ -23,7 +23,7 @@ use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
 use acp_client_runs_scenario::test_harness::TestHarness;
 use ah_scenario_format::Scenario;
 use anyhow::Result;
-use ci_skip_tracker::skip_if_path_missing;
+use ci_skip_tracker::{skip, skip_if_path_missing};
 use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -61,6 +61,9 @@ fn scenarios_dir() -> PathBuf {
 #[tokio::test]
 #[serial]
 async fn test_llm_response_text_via_local_harness() -> Result<()> {
+    if cfg!(windows) {
+        skip!("LocalTaskHarness/mock-agent tests not supported on Windows");
+    }
     init_logging();
     info!("Test: test_llm_response_text_via_local_harness");
 
@@ -138,6 +141,9 @@ async fn test_llm_response_text_via_local_harness() -> Result<()> {
 #[tokio::test]
 #[serial]
 async fn test_llm_response_thinking_via_local_harness() -> Result<()> {
+    if cfg!(windows) {
+        skip!("LocalTaskHarness/mock-agent tests not supported on Windows");
+    }
     init_logging();
     info!("Test: test_llm_response_thinking_via_local_harness");
 
@@ -229,6 +235,9 @@ async fn test_llm_response_thinking_via_local_harness() -> Result<()> {
 #[tokio::test]
 #[serial]
 async fn test_llm_response_combined_events() -> Result<()> {
+    if cfg!(windows) {
+        skip!("LocalTaskHarness/mock-agent tests not supported on Windows");
+    }
     init_logging();
     info!("Test: test_llm_response_combined_events");
 

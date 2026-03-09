@@ -82,6 +82,9 @@ fn scenarios_dir() -> PathBuf {
 #[serial]
 async fn test_rest_harness_file_read_execution() -> Result<()> {
     init_logging();
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server tests not supported on Windows");
+    }
     info!("Test: test_rest_harness_file_read_execution (M4)");
 
     // Check if mock-agent is available
@@ -221,6 +224,9 @@ async fn test_rest_harness_file_read_execution() -> Result<()> {
 #[serial]
 async fn test_rest_harness_file_write_execution() -> Result<()> {
     init_logging();
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server tests not supported on Windows");
+    }
     info!("Test: test_rest_harness_file_write_execution (M4)");
 
     // Check if mock-agent is available
@@ -359,6 +365,9 @@ async fn test_rest_harness_file_write_execution() -> Result<()> {
 #[serial]
 async fn test_rest_harness_terminal_execution() -> Result<()> {
     init_logging();
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server tests not supported on Windows");
+    }
     info!("Test: test_rest_harness_terminal_execution (M4)");
 
     // Check if mock-agent is available
@@ -495,6 +504,9 @@ async fn test_rest_harness_terminal_execution() -> Result<()> {
 #[serial]
 async fn test_rest_harness_event_content() -> Result<()> {
     init_logging();
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server tests not supported on Windows");
+    }
     info!("Test: test_rest_harness_event_content (M4)");
 
     // Check if mock-agent is available

@@ -963,7 +963,8 @@ fn e2e_opencode_storage_path_pattern() {
     let writer = OpenCodeSessionWriter::new();
 
     let pattern = writer.storage_pattern(Path::new("/home/user/project"));
-    let pattern_str = pattern.to_string_lossy();
+    // Use forward-slash normalization for cross-platform comparison
+    let pattern_str = pattern.to_string_lossy().replace('\\', "/");
 
     assert!(
         pattern_str.ends_with(".local/share/opencode/sessions"),

@@ -73,6 +73,10 @@ async fn e2e_acp_client_single() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_single");
 
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
+
     // Create temporary directory for test artifacts
     let tmpdir = short_tmpdir()?;
     let socket_path = tmpdir.path().join(format!("sg-{}.sock", short_socket_id()));
@@ -218,6 +222,10 @@ async fn e2e_acp_client_single() -> Result<()> {
 async fn e2e_acp_client_session_persistence() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_session_persistence");
+
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
 
     let tmpdir = short_tmpdir()?;
     let socket_path = tmpdir.path().join(format!("ps-{}.sock", short_socket_id()));
@@ -409,6 +417,10 @@ async fn e2e_acp_client_multi_concurrent() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_multi_concurrent");
 
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
+
     let tmpdir = short_tmpdir()?;
     let socket_path = tmpdir.path().join(format!("ml-{}.sock", short_socket_id()));
     let scenario_path = scenarios_dir().join("ap_session_pooling.yaml");
@@ -599,6 +611,10 @@ async fn e2e_acp_client_multi_concurrent() -> Result<()> {
 async fn e2e_acp_client_daemonize_never_failure() -> Result<()> {
     init();
     info!("Test: e2e_acp_client_daemonize_never_failure");
+
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
 
     let tmpdir = short_tmpdir()?;
     let socket_path = tmpdir.path().join(format!("ne-{}.sock", short_socket_id()));

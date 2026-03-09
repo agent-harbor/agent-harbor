@@ -131,7 +131,14 @@ impl SessionSeeder {
 
         // Encode the working directory path
         // Claude Code replaces '/' with '-', keeping the leading dash
-        let encoded_path = self.working_dir.to_string_lossy().replace('/', "-");
+        // On Windows, also replace '\' and ':' with '-' so the encoded path
+        // is not treated as having a drive prefix by PathBuf::join
+        let encoded_path = self
+            .working_dir
+            .to_string_lossy()
+            .replace('\\', "-")
+            .replace('/', "-")
+            .replace(':', "-");
 
         let session_dir = PathBuf::from(&home).join(".claude").join("projects").join(&encoded_path);
 
@@ -477,8 +484,13 @@ mod tests {
         let path = seeder.claude_code_session_path("test-session-123")?;
 
         // Verify path structure
-        let path_str = path.to_string_lossy();
-        assert!(path_str.contains(".claude/projects/"));
+        // Use forward-slash normalization for cross-platform comparison
+        let path_str = path.to_string_lossy().replace('\\', "/");
+        assert!(
+            path_str.contains(".claude/projects/"),
+            "Expected path to contain '.claude/projects/', got: {}",
+            path_str
+        );
         assert!(path_str.ends_with("test-session-123.jsonl"));
 
         Ok(())
