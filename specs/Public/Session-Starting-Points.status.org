@@ -1702,11 +1702,14 @@
 
 *** Outstanding Tasks
 
-   ---- Phase 6: Cross-Architecture Delta Application ----
+   ---- Phase 6: Cross-Environment Delta Application ----
 
 
-   Goal: Handle scenarios where execution environment has different
-   architecture than host (e.g., ARM Mac with x86 Linux VM).
+   Goal: Handle scenarios where the execution environment differs
+   significantly from the host in architecture, OS, or distribution
+   (e.g., ARM Mac with x86 Linux VM, macOS host with Linux devcontainer,
+   Ubuntu host with Alpine guest). In these cases, dirty mode cannot be
+   used — only VCS-tracked files are transferred via delta application.
 
 ** M42: Implement Ancestor Commit Search
     :PROPERTIES:
@@ -1842,8 +1845,8 @@
        description: Delta applies inside Lima VM
        status: pending
 
-     - test_name: test_cross_arch_delta_application
-       description: Delta from ARM Mac applies in x86 Linux VM
+     - test_name: test_cross_env_delta_application
+       description: Delta from host applies in environment with different OS/arch
        status: pending
 
 *** Implementation Details
@@ -2087,32 +2090,34 @@
 
 *** Outstanding Tasks
 
-** M54: E2E Test - Cross-Architecture Workflow
+** M54: E2E Test - Cross-Environment Workflow
     :PROPERTIES:
     :status: planned
     :platforms: all
     :END:
 
-    End-to-end test for cross-architecture delta application.
+    End-to-end test for cross-environment delta application (dirty mode
+    disabled, only VCS-tracked files transferred).
 
 *** Deliverables
-     - [ ] Test runs on ARM host with x86 VM (or vice versa)
-     - [ ] Test computes delta on host
-     - [ ] Test applies delta inside VM
+     - [ ] Test runs with host and guest that differ in OS or arch
+     - [ ] Test verifies dirty mode is rejected for cross-environment scenario
+     - [ ] Test computes delta on host (VCS-tracked files only)
+     - [ ] Test applies delta inside target environment
      - [ ] Test verifies build command runs after delta application
 
 *** Verification
-     - test_name: e2e_starting_points_cross_arch_workflow
-       description: Complete cross-architecture starting point workflow
+     - test_name: e2e_starting_points_cross_env_workflow
+       description: Complete cross-environment starting point workflow
        status: pending
 
 *** Implementation Details
 
 *** Key Source Files
-     - tests/integration/starting_points_cross_arch.rs
+     - tests/integration/starting_points_cross_env.rs
 
 *** Outstanding Tasks
-     - [ ] Set up CI environment for cross-architecture testing
+     - [ ] Set up CI environment for cross-environment testing
 
 * Test Strategy & Tooling
 

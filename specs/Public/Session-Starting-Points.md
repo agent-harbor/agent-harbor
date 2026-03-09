@@ -25,7 +25,7 @@ In all cases, starting points are **filesystem snapshots** (ZFS, Btrfs, AgentFS,
 2. **Space efficiency**: Enable sharing of common baseline states across tasks via copy-on-write semantics.
 3. **User control**: Allow users to choose between predictable clean starting points and their actual development state.
 4. **Cross-context consistency**: Provide uniform abstractions that work across host filesystems, containers, and VMs.
-5. **Cross-architecture support**: Handle scenarios where the execution environment has a different architecture than the host.
+5. **Cross-environment support**: Handle scenarios where the execution environment differs from the host in architecture, OS, or distribution (dirty mode is not usable; delta application transfers only VCS-tracked files).
 
 ## Non-Goals
 
@@ -226,15 +226,15 @@ If per-task ephemeral environments are enabled, additional backends apply:
 
 These are not the default model but may be implemented for CI/CD isolation requirements.
 
-## Cross-Architecture Handling
+## Cross-Environment Handling
 
-When the execution environment has a different architecture than the development host (e.g., ARM Mac developing for x86 Linux microVM, or x86 Windows with ARM devcontainer), build artifacts cannot be directly copied.
+When the execution environment differs significantly from the development host — whether in CPU architecture (e.g., ARM Mac → x86 Linux microVM), operating system (e.g., macOS → Linux devcontainer), or distribution (e.g., Ubuntu host → Alpine guest) — the standard **dirty mode cannot be used**. Dirty starting points snapshot the entire workspace including build artifacts, tool state, and OS-specific files; these are not portable across environments and would produce broken or misleading results.
 
-### Strategy: Ancestor Commit + Delta Application
+Instead, cross-environment scenarios use **delta application**, which operates exclusively on version-controlled files:
 
-1. **Find closest cached ancestor**: Search for the nearest ancestor commit that has a cached starting point in the target architecture.
+1. **Find closest cached ancestor**: Search for the nearest ancestor commit that has a cached starting point **in the target environment**.
 
-2. **Compute working copy delta**: Calculate the diff between the ancestor commit and the desired starting state (which may include uncommitted changes).
+2. **Compute working copy delta**: Calculate the VCS diff between the ancestor commit and the desired starting state (committed and uncommitted changes — source files only, no build artifacts).
 
 3. **Apply delta in target environment**:
    - Start from the cached ancestor starting point
@@ -242,6 +242,8 @@ When the execution environment has a different architecture than the development
    - Apply any uncommitted changes as a patch
    - Optionally: run the configured build command to warm caches
    - Snapshot the result as the task's starting point
+
+This is the only safe strategy because it transfers only source code (VCS-tracked files), letting the target environment's own toolchain produce correct build artifacts. The delta is computed on the host side and applied inside the target environment via its REST API.
 
 ```
 Host (ARM Mac)                    Target (x86 Linux MicroVM)
