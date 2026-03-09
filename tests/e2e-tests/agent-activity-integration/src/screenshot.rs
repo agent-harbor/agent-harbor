@@ -336,11 +336,11 @@ pub fn screenshot_path(
     label: &str,
 ) -> PathBuf {
     let profile = format!("{}x{}", resolution.0, resolution.1);
-    PathBuf::from(base_dir)
-        .join(scenario_name)
-        .join(profile)
-        .join("screenshots")
-        .join(format!("{}.golden", label))
+    // Use forward slashes explicitly for consistent cross-platform golden file paths
+    PathBuf::from(format!(
+        "{}/{}/{}/screenshots/{}.golden",
+        base_dir, scenario_name, profile, label
+    ))
 }
 
 /// Constructs a screenshot file path using a resolution profile name.
@@ -361,11 +361,11 @@ pub fn screenshot_path_named(
     profile_name: &str,
     label: &str,
 ) -> PathBuf {
-    PathBuf::from(base_dir)
-        .join(scenario_name)
-        .join(profile_name)
-        .join("screenshots")
-        .join(format!("{}.golden", label))
+    // Use forward slashes explicitly for consistent cross-platform golden file paths
+    PathBuf::from(format!(
+        "{}/{}/{}/screenshots/{}.golden",
+        base_dir, scenario_name, profile_name, label
+    ))
 }
 
 /// Generates a snapshot name for insta that includes resolution information.
