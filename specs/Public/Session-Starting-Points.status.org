@@ -77,14 +77,20 @@
 *** Verification
      - test_name: test_starting_point_id_serialization
        description: StartingPointId serializes/deserializes correctly
+       test_type: unit
+       mocks: none
        status: pending
 
      - test_name: test_starting_point_kind_variants
        description: StartingPointKind enum has expected variants
+       test_type: unit
+       mocks: none
        status: pending
 
      - test_name: just test-rust
        description: All existing tests pass (no regressions)
+       test_type: meta (regression gate)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -125,10 +131,14 @@
 *** Verification
      - test_name: test_starting_point_provider_trait_compiles
        description: Trait definition compiles with all required bounds
+       test_type: unit (compile-time check)
+       mocks: none
        status: pending
 
      - test_name: just test-rust
        description: All existing tests pass (no regressions)
+       test_type: meta (regression gate)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -166,14 +176,20 @@
 *** Verification
      - test_name: test_in_memory_provider_list_empty
        description: Empty provider returns empty list
+       test_type: integration (real in-memory AgentFS FsCore, no disk)
+       mocks: none — uses real AgentFS in-memory mode, not a mock
        status: pending
 
      - test_name: test_in_memory_provider_create_and_find
        description: Creates a starting point and finds it by commit
+       test_type: integration (real in-memory AgentFS FsCore)
+       mocks: none
        status: pending
 
      - test_name: test_in_memory_provider_snapshot_round_trip
        description: Full snapshot → branch → workspace cycle works in memory
+       test_type: integration (real in-memory AgentFS FsCore)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -206,22 +222,32 @@
 *** Verification
      - test_name: test_in_memory_provider_create_clean_clone
        description: Provider creates clean clone with no build artifacts
+       test_type: integration (in-memory AgentFS + temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_in_memory_provider_create_clean_build
        description: Provider creates clean build from clean clone
+       test_type: integration (in-memory AgentFS + temp git repo)
+       mocks: simulated build-command (trivial shell command, e.g. "echo built > flag")
        status: pending
 
      - test_name: test_in_memory_provider_capture_dirty
        description: Provider captures dirty starting point
+       test_type: integration (in-memory AgentFS + temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_in_memory_provider_delete
        description: Provider deletes starting point and frees resources
+       test_type: integration (in-memory AgentFS)
+       mocks: none
        status: pending
 
      - test_name: test_in_memory_provider_prepare_workspace
        description: Provider prepares workspace from starting point
+       test_type: integration (in-memory AgentFS)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -256,15 +282,21 @@
 
 *** Verification
      - test_name: test_host_fs_provider_constructs
-       description: Provider can be constructed with mock FsSnapshotProvider
+       description: Provider can be constructed with in-memory FsSnapshotProvider (via AgentFS FsCore)
+       test_type: integration (real in-memory AgentFS FsCore)
+       mocks: none — uses real AgentFS in-memory mode
        status: pending
 
      - test_name: test_host_fs_provider_type_mapping
        description: Type mapping functions work correctly
+       test_type: unit
+       mocks: none
        status: pending
 
      - test_name: just test-rust
        description: All existing tests pass (no regressions)
+       test_type: meta (regression gate)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -292,26 +324,36 @@
      - test_name: test_host_fs_provider_list_git
        file: crates/ah-starting-point/tests/host_fs.rs
        description: Provider lists starting points with Git backend
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: none
        status: pending
 
      - test_name: test_host_fs_provider_create_clean_clone_git
        file: crates/ah-starting-point/tests/host_fs.rs
        description: Provider creates clean clone (no build artifacts) with Git backend
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: simulated build-command ("echo built > flag")
        status: pending
 
      - test_name: test_host_fs_provider_create_clean_build_git
        file: crates/ah-starting-point/tests/host_fs.rs
        description: Provider creates clean build from clean clone with Git backend
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: simulated build-command ("echo built > flag")
        status: pending
 
      - test_name: test_host_fs_provider_clean_clone_pristine_git
        file: crates/ah-starting-point/tests/host_fs.rs
        description: Clean clone contains only VCS-tracked files (no build artifacts, editor configs, untracked files)
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: none
        status: pending
 
      - test_name: test_host_fs_provider_prepare_workspace_git
        file: crates/ah-starting-point/tests/host_fs.rs
        description: Provider prepares writable workspace with Git backend
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -342,16 +384,22 @@
      - test_name: test_host_fs_provider_list_zfs
        file: crates/ah-starting-point/tests/host_fs.rs
        description: Provider lists starting points on ZFS (conditional)
+       test_type: platform-conditional integration (requires ZFS test pool)
+       mocks: none
        status: pending
 
      - test_name: test_host_fs_provider_create_clean_clone_btrfs
        file: crates/ah-starting-point/tests/host_fs.rs
        description: Provider creates clean clone on Btrfs (conditional)
+       test_type: platform-conditional integration (requires Btrfs loopback)
+       mocks: none
        status: pending
 
      - test_name: test_host_fs_provider_agentfs
        file: crates/ah-starting-point/tests/host_fs.rs
        description: Provider works with AgentFS backend (conditional)
+       test_type: platform-conditional integration (requires FUSE)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -402,36 +450,50 @@
      - test_name: test_db_starting_point_insert
        file: crates/ah-state/src/starting_points.rs
        description: Insert and retrieve starting point from database
+       test_type: integration (SQLite in-memory DB)
+       mocks: none
        status: pending
 
      - test_name: test_db_starting_point_find_by_commit
        file: crates/ah-state/src/starting_points.rs
        description: Find starting points by repository and commit
+       test_type: integration (SQLite in-memory DB)
+       mocks: none
        status: pending
 
      - test_name: test_db_starting_point_delete
        file: crates/ah-state/src/starting_points.rs
        description: Delete starting point removes record
+       test_type: integration (SQLite in-memory DB)
+       mocks: none
        status: pending
 
      - test_name: test_db_starting_point_tombstone_on_missing_snapshot
        file: crates/ah-state/src/starting_points.rs
        description: Reading a starting point whose backing snapshot is missing sets tombstone
+       test_type: integration (SQLite in-memory DB + FsSnapshotProvider)
+       mocks: FsSnapshotProvider stub returning "not found" for specific snapshot IDs — needed to simulate missing backing snapshots without real filesystem
        status: pending
 
      - test_name: test_db_starting_point_tombstone_excluded_from_queries
        file: crates/ah-state/src/starting_points.rs
        description: Tombstoned records are excluded from list/find operations
+       test_type: integration (SQLite in-memory DB)
+       mocks: none — uses tombstoned records created directly in-test via SQL
        status: pending
 
      - test_name: test_db_starting_point_purge_expired_tombstones
        file: crates/ah-state/src/starting_points.rs
        description: Tombstoned records older than retention period are purged
+       test_type: integration (SQLite in-memory DB)
+       mocks: none — uses artificially backdated tombstoned_at timestamps
        status: pending
 
      - test_name: test_db_migration_starting_points
        file: crates/ah-state/tests/migrations.rs
        description: Migration adds starting_points table correctly
+       test_type: integration (SQLite in-memory DB + migration runner)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -483,10 +545,14 @@
 *** Verification
      - test_name: just test-rest-server
        description: All existing REST server tests pass with provider-based path
+       test_type: meta (regression gate)
+       mocks: none
        status: pending
 
      - test_name: test_rest_executor_provision_via_provider
        description: TaskExecutor delegates workspace provisioning to StartingPointProvider
+       test_type: integration (REST server + in-memory StartingPointProvider)
+       mocks: none — uses real in-memory StartingPointProvider (via AgentFS FsCore)
        status: pending
 
 *** Implementation Details
@@ -514,10 +580,14 @@
 *** Verification
      - test_name: test_rest_no_snapshot_cache_references
        description: No references to old SnapshotCache remain in production code
+       test_type: unit (codebase grep/search check)
+       mocks: none
        status: pending
 
      - test_name: e2e_rest_task_creation_with_starting_point
        description: End-to-end task creation works correctly through provider
+       test_type: e2e (full REST server + real filesystem)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -552,14 +622,20 @@
 *** Verification
      - test_name: test_cli_starting_points_list_empty
        description: Command handles empty cache gracefully
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
        status: pending
 
      - test_name: test_cli_starting_points_list_json
        description: JSON output is valid and contains expected fields
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
        status: pending
 
      - test_name: test_cli_starting_points_list_filter_repo
        description: --repo filter works correctly
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -587,10 +663,14 @@
 *** Verification
      - test_name: test_cli_starting_points_show
        description: Command displays starting point details
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
        status: pending
 
      - test_name: test_cli_starting_points_show_not_found
        description: Command handles missing starting point gracefully
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -625,34 +705,50 @@
 *** Verification
      - test_name: test_cli_starting_points_create_head
        description: Creates clean clone and build snapshots from HEAD
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command ("echo built > flag")
        status: pending
 
      - test_name: test_cli_starting_points_create_specific_commit
        description: Creates starting point from specific commit
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command
        status: pending
 
      - test_name: test_cli_starting_points_create_clone_only
        description: --clone-only creates clean clone without building
+       test_type: integration (CLI + temp git repo)
+       mocks: none (no build step)
        status: pending
 
      - test_name: test_cli_starting_points_create_rebuild
        description: --rebuild creates clean clone then builds from it
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command
        status: pending
 
      - test_name: test_cli_starting_points_create_with_build
        description: Runs build command during creation
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command
        status: pending
 
      - test_name: test_cli_starting_points_create_advance_incremental
        description: Advancing from commit X to X+N uses incremental build on previous clean build
+       test_type: integration (CLI + temp git repo with multiple commits)
+       mocks: simulated build-command
        status: pending
 
      - test_name: test_cli_starting_points_create_advance_clean_rebuild
        description: --rebuild flag advances via clean clone path (VCS cleanup + fresh build)
+       test_type: integration (CLI + temp git repo with multiple commits)
+       mocks: simulated build-command
        status: pending
 
      - test_name: test_cli_starting_points_create_build_failure
        description: Build-command failure during clean build creation reports error without leaving partial state
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command ("exit 1" — intentional failure)
        status: pending
 
 *** Implementation Details
@@ -680,10 +776,14 @@
 *** Verification
      - test_name: test_cli_starting_points_delete
        description: Deletes starting point and reports space reclaimed
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
        status: pending
 
      - test_name: test_cli_starting_points_delete_in_use
        description: Refuses to delete starting point in use by active session
+       test_type: integration (CLI + in-memory provider with active session)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -711,14 +811,20 @@
 *** Verification
      - test_name: test_cli_starting_points_capture
        description: Captures current workspace as dirty starting point
+       test_type: integration (CLI + temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_cli_starting_points_capture_includes_uncommitted
        description: Captured starting point includes uncommitted changes
+       test_type: integration (CLI + temp git repo with uncommitted changes)
+       mocks: none
        status: pending
 
      - test_name: test_cli_starting_points_capture_excludes_configured_paths
        description: Dirty capture respects exclude config paths (for copy-based providers like Git)
+       test_type: integration (CLI + Git provider — only Git is affected by excludes)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -746,18 +852,26 @@
 *** Verification
      - test_name: test_cli_task_starting_point_clean
        description: Task launches from clean starting point
+       test_type: integration (CLI + temp git repo + REST server)
+       mocks: simulated build-command
        status: pending
 
      - test_name: test_cli_task_starting_point_dirty
        description: Task launches from dirty starting point
+       test_type: integration (CLI + temp git repo + REST server)
+       mocks: none
        status: pending
 
      - test_name: test_cli_task_starting_point_specific
        description: Task launches from specific starting point ID
+       test_type: integration (CLI + temp git repo + REST server)
+       mocks: none
        status: pending
 
      - test_name: test_cli_task_from_snapshot
        description: --from-snapshot flag launches task from a specific snapshot by ID
+       test_type: integration (CLI + temp git repo + REST server)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -790,14 +904,20 @@
 *** Verification
      - test_name: test_cli_agent_start_starting_point_clean
        description: Agent session starts from clean starting point
+       test_type: integration (CLI + temp git repo + local provider)
+       mocks: simulated build-command
        status: pending
 
      - test_name: test_cli_agent_start_starting_point_dirty
        description: Agent session starts from dirty starting point
+       test_type: integration (CLI + temp git repo + local provider)
+       mocks: none
        status: pending
 
      - test_name: test_cli_agent_start_starting_point_auto
        description: Agent session auto-selects starting point by default
+       test_type: integration (CLI + temp git repo + local provider)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -830,10 +950,14 @@
 *** Verification
      - test_name: test_tui_launch_options_starting_point_default
        description: Starting point defaults to auto in launch options
+       test_type: unit (TUI view model state)
+       mocks: none
        status: pending
 
      - test_name: test_tui_launch_options_starting_point_selection
        description: User can select starting point mode in launch options
+       test_type: unit (TUI view model state transitions)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -863,10 +987,14 @@
 *** Verification
      - test_name: test_cli_starting_points_status
        description: Displays cache statistics
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
        status: pending
 
      - test_name: test_cli_starting_points_status_warnings
        description: Shows warnings for stale or oversized cache
+       test_type: integration (CLI + provider with old/large entries)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -899,10 +1027,14 @@
 *** Verification
      - test_name: test_starting_point_usage_tracking
        description: Usage statistics are updated on each use
+       test_type: integration (SQLite in-memory DB)
+       mocks: none
        status: pending
 
      - test_name: test_db_migration_usage_stats
        description: Migration adds usage columns correctly
+       test_type: integration (SQLite in-memory DB + migration runner)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -929,18 +1061,26 @@
 *** Verification
      - test_name: test_cost_function_time_sensitive
        description: High time weight prefers existing starting points
+       test_type: unit (pure function, no I/O)
+       mocks: none
        status: pending
 
      - test_name: test_cost_function_space_sensitive
        description: High space weight prefers smaller starting points
+       test_type: unit (pure function)
+       mocks: none
        status: pending
 
      - test_name: test_cost_function_predictability_sensitive
        description: High predictability weight prefers clean starting points
+       test_type: unit (pure function)
+       mocks: none
        status: pending
 
      - test_name: test_cost_function_weights_normalized
        description: Cost function handles various weight combinations
+       test_type: unit (pure function)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -966,14 +1106,20 @@
 *** Verification
      - test_name: test_auto_select_uses_existing_clean
        description: Auto selects existing clean when cost is lowest
+       test_type: unit (algorithm testing)
+       mocks: StartingPointProvider stub — returns pre-configured list of starting points to test selection logic without real snapshots
        status: pending
 
      - test_name: test_auto_select_uses_dirty
        description: Auto selects dirty when time weight is high and dirty exists
+       test_type: unit (algorithm testing)
+       mocks: StartingPointProvider stub
        status: pending
 
      - test_name: test_auto_select_creates_new
        description: Auto triggers clean creation when no good options exist
+       test_type: unit (algorithm testing)
+       mocks: StartingPointProvider stub (returns empty list)
        status: pending
 
 *** Implementation Details
@@ -1000,14 +1146,32 @@
 *** Verification
      - test_name: test_config_cost_weights_from_file
        description: Cost weights loaded from config file
+       test_type: unit (config parsing)
+       mocks: none
        status: pending
 
      - test_name: test_config_cost_weights_from_env
        description: Environment variables override config file
+       test_type: unit (config parsing)
+       mocks: none
        status: pending
 
      - test_name: test_config_cost_weights_from_cli
        description: CLI flags override environment variables
+       test_type: unit (config parsing)
+       mocks: none
+       status: pending
+
+     - test_name: test_config_starting_point_layering
+       description: Full config layering for starting-point section (mode, build-command, max-age, include-untracked, exclude) — config file < env var < CLI flag
+       test_type: unit (config parsing + layering)
+       mocks: none
+       status: pending
+
+     - test_name: test_repo_init_populates_build_command
+       description: ah repo init detects common build systems and populates [starting-point] build-command in the config file
+       test_type: integration (CLI + temp git repo with Makefile/Justfile/package.json)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1034,10 +1198,14 @@
 *** Verification
      - test_name: test_task_auto_selection_integration
        description: Task execution uses auto selection by default
+       test_type: integration (full task flow + provider)
+       mocks: none
        status: pending
 
      - test_name: test_task_auto_selection_logs_decision
        description: Selection decision is logged with reasoning
+       test_type: integration (task flow + log capture)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1096,6 +1264,8 @@
 *** Verification
      - test_name: test_container_lifecycle_trait_compiles
        description: Trait definition compiles with required bounds
+       test_type: unit (compile-time check)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1128,10 +1298,14 @@
 *** Verification
      - test_name: test_docker_container_manager_lifecycle
        description: Container start/stop works correctly
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: test_docker_container_pause_resume
        description: CRIU-based pause/resume works
+       test_type: platform-conditional integration (requires Docker + CRIU)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1165,22 +1339,32 @@
 *** Verification
      - test_name: test_devcontainer_parse_config
        description: Parses devcontainer.json fields (unit test, no Docker needed)
+       test_type: unit (pure JSON parsing)
+       mocks: none
        status: pending
 
      - test_name: test_devcontainer_runtime_detection
        description: Detects Docker/Podman correctly
+       test_type: integration (checks system binaries)
+       mocks: none
        status: pending
 
      - test_name: test_devcontainer_exec
        description: Commands execute inside container
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: test_devcontainer_lifecycle
        description: Container can be started, stopped, and cleaned up
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: test_devcontainer_file_transfer
        description: Files copied to/from container correctly
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1218,14 +1402,20 @@
 *** Verification
      - test_name: test_reference_devcontainer_opens
        description: devcontainer up succeeds
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: test_ah_available_in_container
        description: ah binary available and functional
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: test_ah_health_in_container
        description: ah health --self-check passes
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1260,14 +1450,20 @@
 *** Verification
      - test_name: test_devcontainer_access_point_starts
        description: REST access point starts inside devcontainer
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: test_devcontainer_task_via_rest
        description: Host can create tasks via container's REST API
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: test_devcontainer_starting_point_lifecycle
        description: Starting points work inside container filesystem
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1298,14 +1494,20 @@
 *** Verification
      - test_name: test_agent_start_devcontainer
        description: Agent starts inside devcontainer
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: test_agent_start_devcontainer_with_starting_point
        description: Agent uses starting point inside container
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: e2e_devcontainer_task_execution
        description: Full task execution in devcontainer
+       test_type: platform-conditional e2e (requires Docker or Podman)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1332,14 +1534,20 @@
 *** Verification
      - test_name: test_devcontainer_macos
        description: Devcontainer works on macOS
+       test_type: platform-conditional e2e (macOS + Docker Desktop)
+       mocks: none
        status: pending
 
      - test_name: test_devcontainer_windows
        description: Devcontainer works on Windows WSL2
+       test_type: platform-conditional e2e (Windows + WSL2/Docker Desktop)
+       mocks: none
        status: pending
 
      - test_name: test_devcontainer_linux
        description: Devcontainer works on Linux
+       test_type: platform-conditional e2e (Linux + Docker/Podman)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1388,10 +1596,14 @@
 *** Verification
      - test_name: test_vm_orchestrator_trait_compiles
        description: Trait definition compiles with required bounds
+       test_type: unit (compile-time check)
+       mocks: none
        status: pending
 
      - test_name: just test-rust
        description: All existing tests pass (no regressions)
+       test_type: meta (regression gate)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1421,10 +1633,14 @@
 *** Verification
      - test_name: test_mock_vm_orchestrator_lifecycle
        description: Mock handles VM lifecycle correctly
+       test_type: unit
+       mocks: MockVmOrchestrator — purpose-built test double that simulates VM state transitions in memory; needed because real VM operations are slow and platform-dependent
        status: pending
 
      - test_name: test_mock_vm_orchestrator_exec
        description: Mock exec returns configured responses
+       test_type: unit
+       mocks: MockVmOrchestrator
        status: pending
 
 *** Implementation Details
@@ -1453,14 +1669,20 @@
 *** Verification
      - test_name: test_vm_manual_provision_alpine
        description: Manual provisioning works on Alpine
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
        status: pending
 
      - test_name: test_vm_manual_provision_ubuntu
        description: Manual provisioning works on Ubuntu
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
        status: pending
 
      - test_name: test_vm_ah_health_passes
        description: ah health --self-check passes in VM
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1497,18 +1719,26 @@
 *** Verification
      - test_name: test_lima_orchestrator_available
        description: LimaOrchestrator detects Lima installation
+       test_type: platform-conditional unit (macOS only — checks for limactl binary)
+       mocks: none
        status: pending
 
      - test_name: test_lima_orchestrator_lifecycle
        description: VM lifecycle (create, start, stop, delete) works
+       test_type: platform-conditional integration (macOS + Lima)
+       mocks: none
        status: pending
 
      - test_name: test_lima_orchestrator_exec
        description: Commands execute inside Lima VM
+       test_type: platform-conditional integration (macOS + Lima)
+       mocks: none
        status: pending
 
      - test_name: test_lima_orchestrator_file_transfer
        description: Files copied to/from VM correctly
+       test_type: platform-conditional integration (macOS + Lima)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1538,10 +1768,14 @@
 *** Verification
      - test_name: test_vm_access_point_starts
        description: REST access point starts inside VM
+       test_type: platform-conditional integration (requires VM orchestrator)
+       mocks: none
        status: pending
 
      - test_name: test_vm_task_via_rest
        description: Host can create tasks via VM's REST API
+       test_type: platform-conditional integration (requires VM orchestrator)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1571,14 +1805,20 @@
 *** Verification
      - test_name: test_agent_start_vm
        description: Agent starts inside VM
+       test_type: platform-conditional integration (requires VM orchestrator)
+       mocks: none
        status: pending
 
      - test_name: test_agent_start_vm_with_starting_point
        description: Agent uses starting point inside VM
+       test_type: platform-conditional integration (requires VM orchestrator)
+       mocks: none
        status: pending
 
      - test_name: e2e_vm_task_execution
        description: Full task execution in VM
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1608,14 +1848,20 @@
 *** Verification
      - test_name: test_qemu_orchestrator_available
        description: QemuKvmOrchestrator detects QEMU/KVM
+       test_type: platform-conditional unit (Linux only — checks for qemu-system-* and /dev/kvm)
+       mocks: none
        status: pending
 
      - test_name: test_qemu_orchestrator_lifecycle
        description: VM lifecycle works
+       test_type: platform-conditional integration (Linux + QEMU/KVM)
+       mocks: none
        status: pending
 
      - test_name: test_qemu_orchestrator_exec
        description: Commands execute inside QEMU VM
+       test_type: platform-conditional integration (Linux + QEMU/KVM)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1646,14 +1892,20 @@
 *** Verification
      - test_name: test_hyperv_orchestrator_available
        description: HyperVOrchestrator detects Hyper-V
+       test_type: platform-conditional unit (Windows only — checks for Hyper-V cmdlets)
+       mocks: none
        status: pending
 
      - test_name: test_hyperv_orchestrator_lifecycle
        description: VM lifecycle works
+       test_type: platform-conditional integration (Windows + Hyper-V)
+       mocks: none
        status: pending
 
      - test_name: test_hyperv_orchestrator_exec
        description: Commands execute inside Hyper-V VM
+       test_type: platform-conditional integration (Windows + Hyper-V)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1685,10 +1937,14 @@
 *** Verification
      - test_name: test_cli_vm_list
        description: Lists VMs across orchestrators
+       test_type: integration (CLI + MockVmOrchestrator)
+       mocks: MockVmOrchestrator — verifies CLI output format and orchestrator aggregation without real VMs
        status: pending
 
      - test_name: test_cli_vm_lifecycle
        description: VM lifecycle commands work
+       test_type: integration (CLI + MockVmOrchestrator)
+       mocks: MockVmOrchestrator
        status: pending
 
 *** Implementation Details
@@ -1716,14 +1972,20 @@
 *** Verification
      - test_name: test_vm_macos_lima
        description: VM sandbox works on macOS with Lima
+       test_type: platform-conditional e2e (macOS + Lima)
+       mocks: none
        status: pending
 
      - test_name: test_vm_linux_qemu
        description: VM sandbox works on Linux with QEMU/KVM
+       test_type: platform-conditional e2e (Linux + QEMU/KVM)
+       mocks: none
        status: pending
 
      - test_name: test_vm_windows_hyperv
        description: VM sandbox works on Windows with Hyper-V
+       test_type: platform-conditional e2e (Windows + Hyper-V)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1758,22 +2020,32 @@
 *** Verification
      - test_name: test_provision_linux_ssh
        description: Provisions Linux machine via SSH
+       test_type: platform-conditional e2e (requires accessible Linux target)
+       mocks: none
        status: pending
 
      - test_name: test_provision_macos_ssh
        description: Provisions macOS machine via SSH
+       test_type: platform-conditional e2e (requires accessible macOS target)
+       mocks: none
        status: pending
 
      - test_name: test_provision_windows_ssh
        description: Provisions Windows machine via SSH (OpenSSH)
+       test_type: platform-conditional e2e (requires accessible Windows target with OpenSSH)
+       mocks: none
        status: pending
 
      - test_name: test_provision_windows_winrm
        description: Provisions Windows machine via WinRM
+       test_type: platform-conditional e2e (requires accessible Windows target with WinRM)
+       mocks: none
        status: pending
 
      - test_name: test_provision_with_enrollment
        description: Provisions and enrolls as executor
+       test_type: platform-conditional e2e (requires accessible target + REST access point)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1807,14 +2079,20 @@
 *** Verification
      - test_name: test_packer_build_alpine
        description: Packer builds Alpine ZFS image
+       test_type: platform-conditional e2e (requires Packer + VM orchestrator)
+       mocks: none
        status: pending
 
      - test_name: test_packer_build_ubuntu
        description: Packer builds Ubuntu ZFS image
+       test_type: platform-conditional e2e (requires Packer + VM orchestrator)
+       mocks: none
        status: pending
 
      - test_name: test_image_boots_and_ah_works
        description: Built image boots and ah health passes
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1864,18 +2142,26 @@
 *** Verification
      - test_name: test_ancestor_search_linear_history
        description: Finds ancestor in linear git history
+       test_type: integration (temp git repo with known history)
+       mocks: StartingPointProvider stub — returns pre-configured starting points for specific commits to test ancestor traversal without real snapshots
        status: pending
 
      - test_name: test_ancestor_search_with_merges
        description: Handles merge commits correctly
+       test_type: integration (temp git repo with merge history)
+       mocks: StartingPointProvider stub
        status: pending
 
      - test_name: test_ancestor_search_no_match
        description: Returns None when no ancestor has starting point
+       test_type: integration (temp git repo)
+       mocks: StartingPointProvider stub (returns empty for all commits)
        status: pending
 
      - test_name: test_cross_env_dirty_mode_rejected
        description: Dirty mode is rejected when host and target environment differ in arch/OS/distro
+       test_type: unit (environment comparison logic)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1919,38 +2205,56 @@
 *** Verification
      - test_name: test_delta_computation_commits_only
        description: Computes delta for committed changes only (no working copy modifications)
+       test_type: integration (temp git repo via ah-repo VCS abstractions)
+       mocks: none
        status: pending
 
      - test_name: test_delta_computation_staged_changes
        description: Staged changes are captured as a separate delta layer
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_delta_computation_unstaged_changes
        description: Unstaged tracked file changes are captured as a separate delta layer
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_delta_computation_staged_and_unstaged
        description: Both staged and unstaged changes are captured correctly when present simultaneously
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_delta_computation_with_untracked_enabled
        description: Untracked non-ignored files are included when include-untracked is true
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_delta_computation_with_untracked_disabled
        description: Untracked files are excluded when include-untracked is false (default)
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_delta_computation_multi_commit_gap
        description: Delta correctly spans multiple commits between ancestor and HEAD
+       test_type: integration (temp git repo with multiple commits)
+       mocks: none
        status: pending
 
      - test_name: test_delta_round_trip
        description: Applying delta to ancestor produces working copy state
+       test_type: integration (temp git repo — compute delta, apply to clone, verify match)
+       mocks: none
        status: pending
 
      - test_name: test_delta_round_trip_staged_unstaged
        description: Round-trip preserves staged vs unstaged distinction
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -1986,26 +2290,38 @@
 *** Verification
      - test_name: test_delta_application_clean
        description: Delta applies cleanly to ancestor starting point
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_delta_application_multi_commit
        description: Delta spanning multiple commits applies correctly
+       test_type: integration (temp git repo with multiple commits)
+       mocks: none
        status: pending
 
      - test_name: test_delta_application_staged_changes
        description: Staged changes layer applies after committed changes
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_delta_application_unstaged_changes
        description: Unstaged changes layer applies after staged changes
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_delta_application_untracked_files
        description: Untracked files are copied when included in delta
+       test_type: integration (temp git repo)
+       mocks: none
        status: pending
 
      - test_name: test_delta_application_conflict
        description: Conflict is reported with useful message indicating which layer failed
+       test_type: integration (temp git repo with conflicting changes)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -2036,14 +2352,20 @@
 *** Verification
      - test_name: test_delta_application_in_container
        description: Delta applies inside devcontainer
+       test_type: platform-conditional e2e (requires Docker or Podman)
+       mocks: none
        status: pending
 
      - test_name: test_delta_application_in_vm
        description: Delta applies inside Lima VM
+       test_type: platform-conditional e2e (macOS + Lima)
+       mocks: none
        status: pending
 
      - test_name: test_cross_env_delta_application
        description: Delta from host applies in environment with different OS/arch
+       test_type: platform-conditional e2e (requires cross-architecture VM or container)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -2077,14 +2399,20 @@
 *** Verification
      - test_name: test_delta_then_build_command_runs
        description: Configured build command runs after delta application
+       test_type: integration (temp git repo + delta apply)
+       mocks: simulated build-command ("echo built > flag")
        status: pending
 
      - test_name: test_delta_no_build_command_skips
        description: No build command configured means delta-only, no error
+       test_type: integration (temp git repo + delta apply)
+       mocks: none (no build-command configured)
        status: pending
 
      - test_name: test_delta_build_failure_keeps_workspace
        description: Build failure does not discard the delta-applied workspace
+       test_type: integration (temp git repo + delta apply)
+       mocks: simulated build-command ("exit 1" — intentional failure)
        status: pending
 
 *** Implementation Details
@@ -2120,14 +2448,32 @@
 *** Verification
      - test_name: test_cli_gc_starting_points
        description: Garbage collection removes old starting points
+       test_type: integration (CLI + in-memory provider with expired entries)
+       mocks: none
        status: pending
 
      - test_name: test_lru_eviction_enforces_cache_limits
        description: LRU eviction triggers when cache exceeds eviction-threshold, evicts least-recently-used entries
+       test_type: integration (provider with entries exceeding threshold)
+       mocks: none
        status: pending
 
      - test_name: test_gc_skips_in_use_starting_points
        description: GC and eviction never remove starting points currently in use by active sessions
+       test_type: integration (provider with active session references)
+       mocks: none
+       status: pending
+
+     - test_name: test_gc_removes_stale_by_max_age
+       description: GC removes starting points older than the configured max-age threshold
+       test_type: integration (provider with artificially backdated entries)
+       mocks: none
+       status: pending
+
+     - test_name: test_gc_enforces_per_repo_quota
+       description: Eviction triggers when a single repository's starting points exceed per-repo-quota, evicts oldest entries for that repo
+       test_type: integration (provider with entries exceeding per-repo-quota)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -2157,6 +2503,14 @@
 *** Verification
      - test_name: test_cli_health_starting_points
        description: Health command reports starting point diagnostics correctly
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_health_starting_points_tombstone_report
+       description: Health check reports count of tombstoned starting points (backing snapshots missing) as a warning
+       test_type: integration (CLI + provider with tombstoned records in DB)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -2182,6 +2536,8 @@
 *** Verification
      - test_name: verify_docs_links_valid
        description: All documentation links are valid
+       test_type: unit (link validation — no network, checks relative paths exist)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -2208,14 +2564,20 @@
 *** Verification
      - test_name: e2e_starting_points_local_workflow
        description: Complete local mode starting point workflow
+       test_type: e2e (full CLI + real filesystem)
+       mocks: simulated build-command
        status: pending
 
      - test_name: e2e_multi_agent_starting_point_sharing
        description: Multiple agents launched from the same starting point each get isolated workspace branches
+       test_type: e2e (full CLI + real filesystem + multiple agent processes)
+       mocks: simulated build-command
        status: pending
 
      - test_name: e2e_concurrent_starting_point_access
        description: Concurrent task launches from the same starting point do not corrupt shared state
+       test_type: e2e (full CLI + real filesystem + concurrent processes)
+       mocks: simulated build-command
        status: pending
 
 *** Implementation Details
@@ -2242,6 +2604,8 @@
 *** Verification
      - test_name: e2e_starting_points_rest_workflow
        description: Complete REST server starting point workflow
+       test_type: e2e (full REST server + real filesystem)
+       mocks: simulated build-command
        status: pending
 
 *** Implementation Details
@@ -2268,6 +2632,8 @@
 *** Verification
      - test_name: e2e_starting_points_devcontainer_workflow
        description: Complete devcontainer starting point workflow
+       test_type: platform-conditional e2e (requires Docker or Podman)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -2294,6 +2660,8 @@
 *** Verification
      - test_name: e2e_starting_points_vm_workflow
        description: Complete Lima VM starting point workflow
+       test_type: platform-conditional e2e (macOS + Lima)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -2322,6 +2690,8 @@
 *** Verification
      - test_name: e2e_starting_points_cross_env_workflow
        description: Complete cross-environment starting point workflow
+       test_type: platform-conditional e2e (requires cross-architecture VM or container)
+       mocks: none
        status: pending
 
 *** Implementation Details
@@ -2333,6 +2703,41 @@
      - [ ] Set up CI environment for cross-environment testing
 
 * Test Strategy & Tooling
+
+** Test Type Classification
+
+   Every test in this status file is classified with a test_type and mocks field:
+
+   - *unit*: Pure logic, no I/O, no external dependencies. Fast and deterministic.
+   - *integration*: Exercises real components together (DB, filesystem, git repos)
+     but contained within a single process or temp directory.
+   - *e2e*: Full system exercise — CLI → REST server → provider → filesystem.
+   - *platform-conditional*: Requires specific platform resources (Docker, Lima,
+     ZFS, Hyper-V, etc.). Skipped gracefully when unavailable.
+   - *meta*: Regression gates (e.g. "just test-rust") rather than functional tests.
+
+** Mock and Test Double Strategy
+
+   We use three categories of test doubles (prefer real implementations where feasible):
+
+   1. *In-memory AgentFS FsCore*: Real implementation, not a mock. AgentFS's FsCore
+      supports a fully in-memory mode providing real CoW snapshot semantics without
+      requiring ZFS, Btrfs, or disk access. Used throughout M2-M5 for the full
+      Layer 2 → Layer 1 integration path.
+
+   2. *Simulated build-commands*: Trivial shell commands that stand in for real build
+      systems. E.g. "echo built > flag" (success) or "exit 1" (failure). Used to
+      test build-command integration without real compilers.
+
+   3. *Purpose-built stubs/mocks*:
+      - *StartingPointProvider stub*: Returns pre-configured starting point lists
+        for algorithm testing (M21 auto-selection, M43 ancestor search). Needed
+        because these tests verify selection/traversal logic, not snapshot operations.
+      - *MockVmOrchestrator*: Simulates VM state transitions in memory for VM CLI
+        tests (M39). Needed because real VM operations are slow and platform-dependent.
+      - *FsSnapshotProvider stub*: Returns "not found" for specific snapshot IDs
+        to test tombstone self-healing (M7). Needed to simulate missing backing
+        snapshots without deleting real filesystem snapshots.
 
 ** Unit Tests
    - Rust unit tests with cargo test for all core abstractions
@@ -2430,9 +2835,13 @@
 
 ** Critical Path
 
-   M0 → M1 → M3 → M5 → M8 → M9
+   M0 → M1 → M3 → M4 → M5 → M7 → M8 → M9
 
    This is the minimum path to get the REST server migrated to the new abstraction.
+   M2 (in-memory test provider) enables testing but is not on the critical path —
+   it can proceed in parallel with M3/M4. M4 (HostFsStartingPointProvider struct)
+   must precede M5 (Git integration). M7 (persistence) must precede M8 because the
+   REST server requires persisted starting point metadata.
 
 * References
 
