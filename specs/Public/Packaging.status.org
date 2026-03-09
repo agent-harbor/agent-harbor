@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M20: Separate AI coding agents package; M21: Linux system dependencies and systemd service; M24: install.sh AI tools and package selection; M25: Binary portability verification (Linux portion remaining); M19: Expand install.sh E2E matrix to Debian/Rocky and enable non-skipped webui checks; M19A: Keep production/preview installer path boundaries explicit (Nix in both, native in production only); OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
+  :next_steps: M21: Separate AI coding agents package; M22: Linux system dependencies and systemd service; M25: install.sh AI tools and package selection; M26: Binary portability verification (Linux portion remaining); M19: Expand install.sh E2E matrix to Debian/Rocky and enable non-skipped webui checks; M20: Keep production/preview installer path boundaries explicit (Nix in both, native in production only); OPERATIONAL: Complete first release setup per docs/Release-Checklist.md
   :last_updated: 2026-02-28
-  :current_milestone: M20
+  :current_milestone: M21
   :operational_checklist: [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] - First Release Setup (One-Time)
   :END:
 
@@ -457,7 +457,7 @@
     - .github/workflows/release.yml - CI integration (~build-and-upload-repos~ job)
     - Justfile - Build, verify, and upload targets
 
-*** Outstanding Tasks (Operational - See Release Checklist)
+    *Outstanding Tasks (Operational - See Release Checklist)*
     These operational tasks are documented in detail in [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] under
     "First Release Setup (One-Time)":
 
@@ -591,7 +591,7 @@
     - docs/Linux-Repository-Setup.md - User documentation with one-liner install
     - Justfile - Build targets for testing
 
-*** Outstanding Tasks (Operational - See Release Checklist)
+    *Outstanding Tasks (Operational - See Release Checklist)*
     The following operational task is documented in [[file:../../docs/Release-Checklist.md][docs/Release-Checklist.md]] under
     "First Release Setup (One-Time)" > "Install Script Hosting (Cloudflare Pages)":
 
@@ -1338,7 +1338,8 @@
 
    *Addresses:* REQ-PC1, REQ-PC6, REQ-IM3, REQ-IM4
 
-*** Package Model (Nix Bundler Approach)
+*** Implementation Details
+    *Package Model (Nix Bundler Approach)*
 
     With NixOS bundlers creating self-contained packages, the traditional "meta package"
     concept (an empty package with just ~Depends~) doesn't apply. Instead, we use a
@@ -1601,7 +1602,7 @@
     - scripts/verify-deb-install.sh - Container-based .deb verification with per-package tests
     - scripts/verify-rpm-install.sh - Container-based .rpm verification with per-package tests
 
-*** Verification Script Usage
+    *Verification Script Usage*
 
     The verification scripts support multiple modes for testing package variants:
 
@@ -1790,7 +1791,8 @@
    *Prior art:* The ~ah-followerd~ binary uses this approach to run in Ubuntu VMs
    for multi-OS fleet testing (see ~nix/packages.nix~).
 
-*** Background
+*** Implementation Details
+    *Background*
 
     *Why portability matters:*
 
@@ -2275,7 +2277,7 @@
     - docs/Linux-Repository-Setup.md - Update with Alpine and Arch instructions
     - .github/workflows/release.yml - Extend build-and-upload-repos job
 
-*** Outstanding Tasks (Operational)
+    *Outstanding Tasks (Operational)*
     - [x] Generate RSA key pair for Alpine APK signing
     - [x] Add Alpine signing key to GitHub Secrets
     - [x] Create Cloudflare R2 bucket: apk-agent-harbor
@@ -2429,7 +2431,7 @@
     - [ ] Enable at least one non-skipped webui smoke run in CI (current job uses ~--skip-webui~)
     - [ ] Add install.sh testing documentation (~docs/Install-Script-Testing.md~)
 
-** M19A: Nix Install Script Preview Pipeline
+** M20: Nix Install Script Preview Pipeline
    :PROPERTIES:
    :status: completed
    :END:
@@ -2478,7 +2480,7 @@
     - scripts/bundle-install-script.sh - Installer bundling and store-path injection
     - tests/nix-install-test/docker-test.sh - Distro matrix generation and execution
 
-** M20: Separate AI Coding Agents Linux Package
+** M21: Separate AI Coding Agents Linux Package
    :PROPERTIES:
    :status: planned
    :END:
@@ -2551,7 +2553,7 @@
     - .github/workflows/release.yml - Build and publish new package
     - Justfile - New build/verify targets
 
-** M21: Linux System Dependencies and systemd Service
+** M22: Linux System Dependencies and systemd Service
    :PROPERTIES:
    :status: planned
    :END:
@@ -2628,7 +2630,7 @@
     - packaging/nfpm/scripts/postinstall.sh - Add systemctl daemon-reload
     - packaging/nfpm/scripts/preremove.sh - Add service stop/disable logic
 
-** M22: Refine macOS Electron Bundle Contents
+** M23: Refine macOS Electron Bundle Contents
    :PROPERTIES:
    :status: partially_completed
    :END:
@@ -2757,7 +2759,7 @@
     - electron-app/src/main/ah-webui-subprocess.ts - Existing binary resolution (reference)
     - apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift - SwiftUI reference implementation
 
-** M23: macOS Sandbox Tools Bundling
+** M24: macOS Sandbox Tools Bundling
    :PROPERTIES:
    :status: partially_completed
    :END:
@@ -2768,7 +2770,7 @@
 
    See [[file:Packaging.md][Packaging.md]] §macOS Packaging > Sandbox Tools Rationale for background.
 
-   *Depends on:* M22 (refine Electron bundle contents)
+   *Depends on:* M23 (refine Electron bundle contents)
 
    *Current state:*
    - ~sandbox-tools~ defined in ~nix/packages.nix~ as a ~symlinkJoin~ of GNU packages
@@ -2779,7 +2781,7 @@
    - ~ah~ binary supports ~AH_SANDBOX_TOOLS_DIR~ env var but has no relative-path discovery
 
    *Key challenge:* Sandbox-tools binaries come from Nix and may have ~/nix/store~ dylib
-   references. They need to be portable (see M25 portability requirements). This may require
+   references. They need to be portable (see M26 portability requirements). This may require
    building them as static binaries or using ~install_name_tool~ to fix dylib paths.
 
 *** Deliverables
@@ -2802,7 +2804,7 @@
       status: pending
 
     - test_name: verify_sandbox_tools_portable
-      description: No sandbox-tools binary has /nix/store in otool -L output (M25 requirement)
+      description: No sandbox-tools binary has /nix/store in otool -L output (M26 requirement)
       status: pending
 
     - test_name: verify_sandbox_tools_signed
@@ -2871,7 +2873,7 @@
     - electron-app/electron-builder.yml - Add sandbox-tools to extraResources
     - scripts/verify-macos-bundle.sh - Add sandbox-tools verification
 
-** M24: install.sh AI Tools Package Selection
+** M25: install.sh AI Tools Package Selection
    :PROPERTIES:
    :status: planned
    :END:
@@ -2881,12 +2883,12 @@
 
    See [[file:Packaging.md][Packaging.md]] §Installation Methods Summary.
 
-   *Depends on:* M20 (separate AI tools package)
+   *Depends on:* M21 (separate AI tools package)
 
    *Current state:*
    - install.sh supports ~--full~, ~--cli-only~, ~--fs-only~, ~--with-gui~
    - No ~--with-ai-tools~ or ~--no-ai-tools~ option
-   - The full (~agent-harbor~) package currently bundles AI tools; after M20 it will
+   - The full (~agent-harbor~) package currently bundles AI tools; after M21 it will
      depend on the separate ~agent-harbor-ai-tools~ package instead
 
 *** Deliverables
@@ -2949,7 +2951,7 @@
     - scripts/verify-install-script.sh - Add AI tools flag tests
     - scripts/verify-install-script-e2e.sh - Add AI tools e2e tests
 
-** M25: Binary Portability Verification for All Shipped Artifacts
+** M26: Binary Portability Verification for All Shipped Artifacts
    :PROPERTIES:
    :status: in_progress
    :END:
@@ -2967,7 +2969,7 @@
    - macOS bundle: **no** dynamic library dependency checks — ~verify-macos-signing.sh~ and
      ~verify-macos-bundle.sh~ check code signatures and entitlements but NOT ~otool -L~ output
    - AI coding agent binaries: Linux portable variant verified; macOS variant not checked
-   - sandbox-tools: not yet bundled in macOS (M23), but will need verification when added
+   - sandbox-tools: not yet bundled in macOS (M24), but will need verification when added
 
 *** Deliverables
 
@@ -2976,7 +2978,7 @@
      - [ ] Check ~Contents/MacOS/*~ (Electron main process)
      - [ ] Check ~Contents/Resources/cli/*~ (ah, codex, codex-acp, claude-code-acp)
      - [ ] Check ~Contents/Extensions/AgentFSKitExtension.appex/Contents/MacOS/*~
-     - [ ] Check ~Contents/Resources/sandbox-tools/**~ (once bundled via M23)
+     - [ ] Check ~Contents/Resources/sandbox-tools/**~ (once bundled via M24)
      - [ ] For universal (fat) binaries, verify each architecture slice via ~lipo -thin~ + ~otool -L~
      - [ ] Integrate into ~just verify-macos-bundle~ and CI release pipeline
      - [ ] Add ~just verify-macos-bundle-deps~ Justfile target

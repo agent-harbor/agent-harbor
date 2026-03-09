@@ -203,7 +203,8 @@
    Before implementing fixes, we need to understand the current state of the
    REST Server's ACP Client implementation.
 
-*** Investigation Questions
+*** Implementation Details
+    *Investigation Questions*
 
     1. *Does the REST Server have an ACP Client implementation?*
        - Where is the code that handles agent requests (terminal/create, etc.)?
@@ -231,7 +232,7 @@
     - [ ] Identify blockers for real agent spawning in REST context
     - [ ] Create implementation plan based on findings
 
-*** Key Files to Investigate
+    *Key Files to Investigate*
 
     *REST Server*:
     - crates/ah-rest-server/src/services/session_service.rs - Session creation
@@ -268,7 +269,8 @@
 
    Ensure the REST Server can act as a proper ACP Client that executes tools.
 
-*** Requirements
+*** Implementation Details
+    *Requirements*
 
     The REST Server must implement the ACP Client trait methods:
 
@@ -289,7 +291,7 @@
     }
     #+end_src
 
-*** Implementation Approach
+    *Implementation Approach*
 
     1. *Reuse existing infrastructure*:
        - =TestAcpClient= in the test crate already implements these methods
@@ -305,7 +307,7 @@
        - Stream output via terminal/output polling
        - Track exit status for waitForExit
 
-*** Potential Pipeline Fixes Required
+    *Potential Pipeline Fixes Required*
 
     *NOTE*: Implementing the ACP Client may reveal issues in other components.
     All of the following may need fixes to achieve proper E2E testing:
@@ -369,7 +371,8 @@
    Modify REST Server to spawn mock-agent when =acp_stdio_launch_command= is provided,
    instead of using ScenarioPlayback.
 
-*** Current Flow (to be modified)
+*** Implementation Details
+    *Current Flow (to be modified)*
 
     #+begin_src rust
     // Current: ScenarioPlaybackOptions bypasses agent spawning
@@ -377,7 +380,7 @@
     let deps = MockServerDependencies::with_options(config, scenario_options);
     #+end_src
 
-*** Target Flow
+    *Target Flow*
 
     #+begin_src rust
     // Target: Real agent spawning when acp_stdio_launch_command is provided
@@ -390,7 +393,7 @@
     };
     #+end_src
 
-*** Implementation Tasks
+    *Implementation Tasks*
 
     1. *Agent process spawning*:
        - Parse =acp_stdio_launch_command= (e.g., "mock-agent --scenario X.yaml")
@@ -407,7 +410,7 @@
        - Timeout handling for hung agents
        - Error propagation to SSE stream
 
-*** Potential Pipeline Fixes Required
+    *Potential Pipeline Fixes Required*
 
     *NOTE*: Wiring the ACP protocol may reveal issues throughout the stack.
     Expect to fix issues in:
@@ -475,7 +478,8 @@
    Modify RestTaskHarness to use the real agent spawning path instead of
    ScenarioPlaybackOptions.
 
-*** Current Code (to be changed)
+*** Implementation Details
+    *Current Code (to be changed)*
 
     #+begin_src rust
     // rest_task_harness.rs lines 156-163
@@ -489,7 +493,7 @@
         .context("Failed to create mock dependencies with scenario")?;
     #+end_src
 
-*** Target Code
+    *Target Code*
 
     #+begin_src rust
     // rest_task_harness.rs - use real agent mode
@@ -545,7 +549,8 @@
 
    Create tests that verify actual tool execution through the REST→ACP pipeline.
 
-*** Test Scenarios Required
+*** Implementation Details
+    *Test Scenarios Required*
 
     1. *File Read Test*:
        - Pre-create a file in test working directory
@@ -570,7 +575,7 @@
        - Verify correct ordering of execution
        - Verify all side-effects are present
 
-*** Test Structure
+    *Test Structure*
 
     #+begin_src rust
     #[tokio::test]
@@ -673,7 +678,8 @@
    Update the harness parity tests to verify that all three harnesses produce
    equivalent events AND equivalent side-effects when using real tool execution.
 
-*** Enhanced Parity Verification
+*** Implementation Details
+    *Enhanced Parity Verification*
 
     Current parity tests only compare TestEvent sequences. With real tool execution,
     we should also verify:

@@ -59,13 +59,14 @@
 *** Verification
     N/A - Research and documentation milestone, no automated tests required.
 
-*** Notes
+*** Implementation Details
+    *Notes*
     - *IMPORTANT*: OpenCode 1.1.x changed session storage format significantly (see below)
     - ACP mode uses JSON-RPC 2.0 over stdin/stdout
     - Provider configuration via =opencode.jsonc= files
     - Credentials stored at =~/.local/share/opencode/auth.json=
 
-*** OpenCode 1.1.x Session Format Change (2026-02-02)
+    *OpenCode 1.1.x Session Format Change (2026-02-02)*
     OpenCode 1.1.x completely changed its session storage structure:
 
     *Old format (pre-1.1.x)*:
@@ -101,7 +102,8 @@
 *** Verification
     N/A - PoC experimentation milestone, no automated tests required.
 
-*** Notes
+*** Implementation Details
+    *Notes*
     - Session files documented in =specs/Public/3rd-Party-Agents/OpenCode.md=
     - ACP mode configuration documented for LLM API Proxy integration
     - Provider configuration uses =@ai-sdk/openai-compatible= or =@ai-sdk/anthropic=
@@ -125,7 +127,8 @@
 *** Verification
     N/A - Configuration and documentation milestone, no automated tests required.
 
-*** Notes
+*** Implementation Details
+    *Notes*
     - Configuration via =opencode.jsonc= in project directory
     - =OPENCODE_CONFIG_CONTENT= env var for inline config (highest priority)
     - No interactive onboarding when config is pre-populated
@@ -148,7 +151,8 @@
 *** Verification
     N/A - Credential documentation milestone, no automated tests required.
 
-*** Implementation
+*** Implementation Details
+    *Implementation*
     - =crates/ah-agents/src/opencode.rs= contains:
       - =credential_paths()= - returns =.local/share/opencode/auth.json=
       - =config_paths()= - returns config file locations
@@ -175,7 +179,8 @@
 *** Verification
     N/A - Session format documentation milestone, no automated tests required.
 
-*** Notes
+*** Implementation Details
+    *Notes*
     - OpenCode uses single JSON file (not JSONL) per session
     - Messages array with role: user/assistant/tool
     - Tool calls use OpenAI-style format with =call_= prefix IDs
@@ -201,7 +206,8 @@
     - [X] Add feature flag to =crates/ah-agents/Cargo.toml= - =opencode = []=
     - [X] Wire into agent registry in =crates/ah-agents/src/lib.rs=
 
-*** Implementation
+*** Implementation Details
+    *Implementation*
     - =OpenCode= struct implements =AgentExecutor= trait
     - =pub fn opencode() -> OpenCode= convenience function in lib.rs
     - =agent_by_name("opencode")= returns =Box::new(opencode())=
@@ -245,7 +251,8 @@
     - [X] Add to =build_home_dir()= naming - returns "opencode"
     - [X] Removed from =run_legacy_agent()= fallback
 
-*** Implementation
+*** Implementation Details
+    *Implementation*
     - =crates/ah-cli/src/agent/start.rs=:
       - Line 269: =AgentSoftware::Opencode => Box::new(ah_agents::opencode())=
       - Line 777: =AgentSoftware::Opencode => "opencode"= in build_home_dir()
@@ -289,7 +296,8 @@
       status: passing
       file: crates/ah-agents/src/output_matchers/mod.rs
 
-*** Notes
+*** Implementation Details
+    *Notes*
     - Complements ACP mode with Native TUI fallback capability
     - Full pipeline: scenario → terminal output → matcher → events
 
@@ -310,7 +318,8 @@
     - [X] Support start_from_end for joining sessions in progress
     - [X] Add to =create_watcher_for_path= factory in mod.rs
 
-*** Implementation
+*** Implementation Details
+    *Implementation*
     - =OpenCodeSessionWatcher= struct implements =SessionFileWatcher= trait
     - Uses polling-based file monitoring (checks modification time)
     - Handles OpenCode's file rewrite pattern (not append like JSONL)
@@ -343,7 +352,7 @@
       status: passing
       file: tests/e2e-tests/native-tui-mode/tests/session_file_monitoring.rs
 
-*** Notes
+    *Notes*
     - OpenCode uses single JSON file, rewritten on each update
     - Watcher tracks =messages_seen= count to detect new entries
     - File modification time used for change detection
@@ -366,7 +375,8 @@
     - [X] Tool name mapping (Bash->shell, Read->read_file, etc.)
     - [X] Re-export in =crates/ah-agents/src/lib.rs=
 
-*** Implementation Files
+*** Implementation Details
+    *Implementation Files*
     - =crates/ah-agents/src/opencode_session/mod.rs= - Module documentation
     - =crates/ah-agents/src/opencode_session/session_writer.rs= - Full implementation (~1000 lines)
 
@@ -396,7 +406,7 @@
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs
 
-*** Notes
+    *Notes*
     - 30+ E2E tests covering all session writer functionality
     - JSON format validation, timestamp validation, tool call pairing
     - Round-trip and error handling tests included
@@ -416,7 +426,8 @@
     - [X] Scenario files for OpenCode-specific behavior (uses basic/ scenarios)
     - [X] ACP mode E2E tests
 
-*** Implementation Files
+*** Implementation Details
+    *Implementation Files*
     - =tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs= - 7 E2E tests
     - =tests/e2e-tests/acp-client-runs-scenario/tests/opencode_session_writer.rs= - Session writer tests
 
@@ -456,7 +467,7 @@
       status: passing
       file: tests/e2e-tests/acp-client-runs-scenario/tests/opencode_integration.rs
 
-*** Notes
+    *Notes*
     - Tests gracefully skip if opencode-local or llm-api-proxy binaries are not available
     - Uses existing basic/ scenarios (simple_text_short.yaml, multi_tool_sequential.yaml)
     - OpenCode agent-requests directory already exists at agent-requests/opencode/

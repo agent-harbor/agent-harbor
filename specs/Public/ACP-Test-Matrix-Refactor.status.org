@@ -406,7 +406,8 @@
    - Events flow: mock-agent → LocalTaskManager → TaskEvent → TestEvent
    - Already validated via =test_file_reads_via_local_harness=, =test_agent_file_edit_via_local_harness=
 
-*** Current State
+*** Implementation Details
+    *Current State*
 
     The =run_scenario_with_harness()= function in =harness_matrix.rs= currently returns
     =bail!("LocalTask harness execution not yet implemented")=. The LocalTaskHarness
@@ -441,7 +442,7 @@
     - tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs - Existing implementation
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs - Parity tests
 
-*** Potential Issues to Address
+    *Potential Issues to Address*
     - [ ] Scenario path handling: LocalTaskHarness expects scenario path, matrix provides it
     - [ ] Working directory: Need temp dir creation and cleanup
     - [ ] Timeout configuration: Propagate from matrix config to harness
@@ -466,7 +467,8 @@
    - Events flow: Agent → ACP stdio → TestEvent conversion
    - Requires agent binaries in PATH (graceful skip if unavailable)
 
-*** Current State
+*** Implementation Details
+    *Current State*
 
     The =run_scenario_with_harness()= function returns =bail!("AcpClient harness execution
     not yet implemented")=. The AcpClientHarness exists with full implementation but needs
@@ -501,7 +503,7 @@
     - tests/e2e-tests/acp-client-runs-scenario/src/acp_harness.rs - Existing implementation
     - tests/e2e-tests/acp-client-runs-scenario/tests/acp_harness_tests.rs - Existing tests
 
-*** Potential Issues to Address
+    *Potential Issues to Address*
     - [ ] AgentType propagation: Matrix currently doesn't specify agent type for ACP harness
     - [ ] Proxy lifecycle: Ensure proxy is started before agent and cleaned up after
     - [ ] Thread safety: AcpClientHarness is !Send due to ACP protocol limitations
@@ -526,7 +528,8 @@
    - Events flow: mock-agent → REST Server → SSE → RestTaskManager → TestEvent
    - Network-based (localhost HTTP) vs Unix socket
 
-*** Current State
+*** Implementation Details
+    *Current State*
 
     The =run_scenario_with_harness()= function returns =bail!("RestTask harness execution
     not yet implemented")=. RestTaskHarness exists with partial implementation.
@@ -560,7 +563,7 @@
     - tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs - Existing implementation
     - tests/e2e-tests/acp-client-runs-scenario/tests/rest_task_harness_tests.rs - Existing tests
 
-*** Potential Issues to Address
+    *Potential Issues to Address*
     - [ ] Server startup time: REST server may be slow to start
     - [ ] Port binding: Need dynamic port allocation for parallel tests
     - [ ] SSE event ordering: Ensure events arrive in correct order
@@ -620,7 +623,8 @@
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs - Parity tests
     - tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs - Parity checking logic
 
-*** Expected Parity Differences
+*** Implementation Details
+    *Expected Parity Differences*
 
     Some differences between harnesses are expected and acceptable:
     - *Event timing*: Different harnesses may timestamp differently
@@ -633,7 +637,7 @@
     - Different content in Text events (text chunking varies)
     - Same presence/absence of event types (ToolUse, Thinking, etc.)
 
-*** Success Criteria
+    *Success Criteria*
 
     The harness matrix is considered complete when:
     1. All three harnesses run through =run_harness_matrix_test()=

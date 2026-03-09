@@ -360,7 +360,7 @@
     - [ ] Generate ~REVIEW_THIS.md~ with auto-verification results
     - [ ] Create test repository template (AGENTS.md, tests/, status file)
 
-*** Development Environment Setup
+    *Development Environment Setup*
 
     **** Prerequisites
     1. Test filesystem exists at ~/AH_test_zfs/test_dataset/~ (created via ~just create-test-filesystems~)

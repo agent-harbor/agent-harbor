@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones (M0-M12) completed
+  :next_steps: All milestones (M0-M13) completed
   :last_updated: 2026-01-16
-  :current_milestone: M12
+  :current_milestone: M13
   :END:
 
 * Introduction
@@ -137,7 +137,7 @@
             test_kitty_comprehensive -- --ignored
     #+end_src
 
-*** GL/GPU Considerations
+    *GL/GPU Considerations*
     Kitty is GPU-accelerated and uses OpenGL. When running in Xvfb, it will fall back
     to software rendering if hardware GL is unavailable. Xvfb's GLX support depends on
     Mesa's software rasterizer.
@@ -187,7 +187,7 @@
             test_wezterm_comprehensive -- --ignored
     #+end_src
 
-*** GL/GPU Considerations
+    *GL/GPU Considerations*
     WezTerm also uses GPU acceleration (WebGPU/OpenGL). Same software rendering
     considerations apply as for Kitty (see M1).
 
@@ -251,7 +251,7 @@
     sessions. They should work with just a PTY (provided by expectrl). Need to
     investigate what "infrastructure issues" the ignore message refers to.
 
-*** Environment Requirements
+    *Environment Requirements*
     *Important:* These tests should run with ~DISPLAY~ unset to ensure they work in
     pure TTY/CI environments without any X11 dependency.
 
@@ -300,7 +300,7 @@
     - crates/ah-mux/src/zellij.rs
     - crates/ah-mux/tests/integration_tests.rs
 
-** M5.5: Combined Test Targets
+** M6: Combined Test Targets
    :PROPERTIES:
    :status: completed
    :END:
@@ -309,7 +309,8 @@
    tests together. This solves the architecture problem where running individual test targets
    (test-mux-kitty, test-mux-wezterm, test-mux-tilix) would each launch separate Xvfb instances.
 
-*** Motivation
+*** Implementation Details
+    *Motivation*
     Running individual GUI test targets creates multiple problems:
     - Each test launches its own Xvfb instance (3 servers for 3 tests)
     - Each test creates its own recording file (if recording enabled)
@@ -327,7 +328,7 @@
     - [X] Support ~--record~ flag passthrough to ~test-mux-gui-all~
     - [X] Consistent Wayland suppression across all GUI tests
 
-*** Target Descriptions
+    *Target Descriptions*
 
     *test-mux-gui-all [--record]*
     - Runs kitty, WezTerm, and Tilix tests in ONE Xvfb session
@@ -352,7 +353,7 @@
     - GUI tests in Xvfb, PTY tests without display
     - Passes --record to GUI tests if specified
 
-*** Individual Test Targets
+    *Individual Test Targets*
 
     The individual targets (test-mux-kitty, test-mux-wezterm, test-mux-tilix) remain
     available for:
@@ -409,7 +410,7 @@
     - Justfile (lines 771-807)
     - scripts/xvfb-run-test.sh
 
-** M6: X11 Video Recording
+** M7: X11 Video Recording
    :PROPERTIES:
    :status: completed
    :END:
@@ -454,7 +455,7 @@
 *** Key Source Files
     - scripts/xvfb-run-test.sh
 
-** M7: X11 Video Streaming
+** M8: X11 Video Streaming
    :PROPERTIES:
    :status: completed
    :END:
@@ -493,7 +494,7 @@
 *** Key Source Files
     - scripts/xvfb-run-test.sh
 
-** M8: Wayland Infrastructure
+** M9: Wayland Infrastructure
    :PROPERTIES:
    :status: completed
    :END:
@@ -562,7 +563,7 @@
     - [ ] Evaluate Weston vs cage vs sway for simplicity
     - [ ] Research ~WLR_BACKENDS=headless~ for wlroots compositors
 
-** M9: WezTerm in Wayland
+** M10: WezTerm in Wayland
    :PROPERTIES:
    :status: completed
    :END:
@@ -581,7 +582,7 @@
 *** Key Source Files
     - crates/ah-mux/src/wezterm.rs
 
-** M10: Wayland Video Recording
+** M11: Wayland Video Recording
    :PROPERTIES:
    :status: completed
    :END:
@@ -624,7 +625,7 @@
 *** Key Source Files
     - scripts/wayland-run-test.sh
 
-** M11: Wayland Video Streaming
+** M12: Wayland Video Streaming
    :PROPERTIES:
    :status: completed
    :END:
@@ -643,7 +644,7 @@
 *** Key Source Files
     - scripts/wayland-run-test.sh
 
-** M12: CI Integration
+** M13: CI Integration
    :PROPERTIES:
    :status: completed
    :END:

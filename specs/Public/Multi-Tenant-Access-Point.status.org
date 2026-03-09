@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :current_milestone: M18
+  :current_milestone: M34
   :next_steps: Deploy to production using Kubernetes Helm chart
   :last_updated: 2026-02-10
   :security_reviews: Every milestone has a security review checkpoint
@@ -361,7 +361,7 @@
     - [ ] Prototype sqlx migration for one table
     - [ ] Benchmark sqlx vs rusqlite performance
 
-** M0-SEC: Security Review of Architecture Decisions
+** M1: Security Review of Architecture Decisions
    :PROPERTIES:
    :status: completed
    :depends_on: M0
@@ -395,7 +395,8 @@
          - [X] Verify single-user mode only allows access to tenant zero
          - [X] Verify deployment mode detection is secure
 
-*** Findings Summary
+*** Implementation Details
+    *Findings Summary*
 
 **** Critical Issues: NONE
      All security requirements PASSED. No blocking issues identified.
@@ -425,7 +426,7 @@
 
      **APPROVED FOR M1 IMPLEMENTATION**
 
-*** Gate Criteria
+    *Gate Criteria*
     This milestone MUST pass before M1 implementation begins. Any findings
     must be addressed by updating the architecture documents.
 
@@ -435,7 +436,7 @@
     - Non-blocking recommendations documented for future milestones
     - Safe to proceed to M1 (Database Abstraction Layer)
 
-** M1: Database Abstraction Layer
+** M2: Database Abstraction Layer
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-08
@@ -525,10 +526,10 @@
     - [ ] Document PostgreSQL version requirements (14+)
     - [ ] Create docker-compose for local PostgreSQL testing
 
-** M1-SEC: Security Review of Database Abstraction
+** M3: Security Review of Database Abstraction
    :PROPERTIES:
    :status: completed
-   :depends_on: M1
+   :depends_on: M2
    :completed: 2026-02-08
    :END:
 
@@ -557,7 +558,8 @@
          - [X] Review sqlx query macro usage for type safety
          - [X] Verify error messages don't expose internal database details
 
-*** Findings Summary
+*** Implementation Details
+    *Findings Summary*
 
 **** Critical Issues: NONE
      All security requirements PASSED. No blocking issues identified.
@@ -587,7 +589,7 @@
 
      **APPROVED FOR M2 IMPLEMENTATION**
 
-*** Gate Criteria
+    *Gate Criteria*
     This milestone MUST pass before M2 implementation begins.
 
     **GATE STATUS: PASSED ✅**
@@ -596,7 +598,7 @@
     - Test suite confirms no regressions
     - Safe to proceed to M2 (Unified Schema with Tenant Columns)
 
-** M2: Unified Schema with Tenant Columns
+** M4: Unified Schema with Tenant Columns
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-08
@@ -678,10 +680,10 @@
     - [ ] Create SQLite-specific schema variant for development
     - [ ] Validate all index names follow consistent convention
 
-** M2-SEC: Security Review of Schema Design
+** M5: Security Review of Schema Design
    :PROPERTIES:
    :status: completed
-   :depends_on: M2
+   :depends_on: M4
    :completed: 2026-02-08
    :END:
 
@@ -718,7 +720,8 @@
      - test_default_tenant_bootstrap: PASSED (verifies tenant zero exists)
      - test_tenant_id_indexes_exist: PASSED (verifies composite indexes)
 
-*** Findings Summary
+*** Implementation Details
+    *Findings Summary*
 
 **** Critical Issues: NONE
      All security requirements PASSED. No blocking issues identified.
@@ -745,11 +748,11 @@
      level with comprehensive coverage across all tenant-sensitive tables. All
      11 tables have tenant_id NOT NULL columns with proper indexes for efficient
      tenant-scoped queries. The default tenant bootstrap is secure and matches
-     the M0-SEC architecture design.
+     the M1 architecture design.
 
-     **APPROVED FOR M3 IMPLEMENTATION**
+     **APPROVED FOR M6 IMPLEMENTATION**
 
-*** Gate Criteria
+    *Gate Criteria*
     This milestone MUST pass before M3 implementation begins.
 
     **GATE STATUS: PASSED**
@@ -759,7 +762,7 @@
     - All integration tests pass
     - Safe to proceed to M3 (Tenant-Scoped Store Layer)
 
-** M3: Tenant-Scoped Store Layer
+** M6: Tenant-Scoped Store Layer
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-08
@@ -892,10 +895,10 @@
     - [ ] Design TenantId type (newtype over String/UUID)
     - [ ] Decide on SystemContext permissions model
 
-** M3-SEC: Security Review of Store Layer
+** M7: Security Review of Store Layer
    :PROPERTIES:
    :status: completed
-   :depends_on: M3
+   :depends_on: M6
    :completed: 2026-02-08
    :END:
 
@@ -935,7 +938,8 @@
      - test_insert_uses_tenant_from_context: PASSED (verifies automatic tenant_id)
      - test_default_tenant_context: PASSED (verifies single-user mode)
 
-*** Findings Summary
+*** Implementation Details
+    *Findings Summary*
 
 **** Critical Issues: NONE
      All security requirements PASSED. No blocking issues identified.
@@ -958,7 +962,7 @@
 
      **APPROVED FOR M4 IMPLEMENTATION**
 
-*** Gate Criteria
+    *Gate Criteria*
     This milestone MUST pass before M4 implementation begins. This is a
     critical security gate as it validates the core tenant isolation mechanism.
 
@@ -969,7 +973,7 @@
     - No raw database access bypassing TenantContext
     - Safe to proceed to M4 (REST API Tenant Enforcement)
 
-** M4: REST API Tenant Enforcement
+** M8: REST API Tenant Enforcement
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-08
@@ -1114,10 +1118,10 @@
     - [ ] Define which endpoints are tenant-scoped vs global (health, version)
     - [ ] Design admin endpoints for cross-tenant management
 
-** M4-SEC: Security Review of REST API
+** M9: Security Review of REST API
    :PROPERTIES:
    :status: completed
-   :depends_on: M4
+   :depends_on: M8
    :completed: 2026-02-08
    :END:
 
@@ -1160,7 +1164,8 @@
      - test_api_key_auth_uses_default_tenant_in_multi_tenant_mode: PASSED
      - test_invalid_api_key_returns_401: PASSED
 
-*** Findings Summary
+*** Implementation Details
+    *Findings Summary*
 
 **** Critical Issues: NONE
      All security requirements PASSED. No blocking issues identified.
@@ -1181,7 +1186,7 @@
 
      **APPROVED FOR M5 IMPLEMENTATION**
 
-*** Gate Criteria
+    *Gate Criteria*
     This milestone MUST pass before M5 implementation begins. External
     penetration testing is recommended for this milestone.
 
@@ -1192,7 +1197,7 @@
     - Single-user mode properly restricted to tenant zero
     - Safe to proceed to M5 (Executor Tenant Binding)
 
-** M5: Executor Tenant Binding
+** M10: Executor Tenant Binding
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-08
@@ -1267,10 +1272,10 @@
     - [ ] Design tenant-to-executor binding in enrollment flow
     - [ ] Consider multi-tenant executor pools (if needed)
 
-** M5-SEC: Security Review of Executor Binding
+** M11: Security Review of Executor Binding
    :PROPERTIES:
    :status: completed
-   :depends_on: M5
+   :depends_on: M10
    :completed: 2026-02-08
    :END:
 
@@ -1311,7 +1316,8 @@
      - test_fleet_followers_default_tenant_id: PASSED
      - test_enrollment_record_includes_tenant: PASSED
 
-*** Findings Summary
+*** Implementation Details
+    *Findings Summary*
 
 **** Critical Issues: NONE
      All security requirements PASSED. No blocking issues identified.
@@ -1337,7 +1343,7 @@
 
      **APPROVED FOR M6 IMPLEMENTATION**
 
-*** Gate Criteria
+    *Gate Criteria*
     This milestone MUST pass before M6 implementation begins.
 
     **GATE STATUS: PASSED**
@@ -1348,7 +1354,7 @@
     - All integration tests pass
     - Safe to proceed to M6 (Production PostgreSQL Deployment)
 
-** M6: Production PostgreSQL Deployment
+** M12: Production PostgreSQL Deployment
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-08
@@ -1424,10 +1430,10 @@
     - [ ] Define SLA requirements (uptime, latency)
     - [ ] Plan database monitoring and alerting
 
-** M6-SEC: Security Review of PostgreSQL Deployment
+** M13: Security Review of PostgreSQL Deployment
    :PROPERTIES:
    :status: completed
-   :depends_on: M6
+   :depends_on: M12
    :completed: 2026-02-08
    :END:
 
@@ -1456,7 +1462,8 @@
          - [X] Verify backup encryption at rest and in transit
          - [X] Verify statement logging does not include sensitive tenant data
 
-*** Findings Summary
+*** Implementation Details
+    *Findings Summary*
 
 **** Critical Issues: NONE
      All security requirements PASSED. No blocking issues identified.
@@ -1500,7 +1507,7 @@
 
      **APPROVED FOR M7 IMPLEMENTATION**
 
-*** Gate Criteria
+    *Gate Criteria*
     This milestone MUST pass before M7 implementation begins.
 
     **GATE STATUS: PASSED**
@@ -1508,7 +1515,7 @@
     - No blocking issues found
     - Safe to proceed to M7 (Security Audit and Hardening)
 
-** M7: Security Audit and Hardening
+** M14: Security Audit and Hardening
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-09
@@ -1672,7 +1679,7 @@
     - [ ] Engage external security review
     - [ ] Define incident response procedures
 
-** M8: NixOS Access Point Service Module
+** M15: NixOS Access Point Service Module
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-09
@@ -1794,12 +1801,12 @@
     - [ ] Define minimum NixOS version requirements
     - [ ] Create example configuration for ~/metacraft/infra
 
-** M8-SEC: Security Review of Access Point Service Module
+** M16: Security Review of Access Point Service Module
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-09
    :commit: 845acc73b
-   :depends_on: M8
+   :depends_on: M15
    :END:
 
    Security review of NixOS access point service module configuration.
@@ -1826,10 +1833,11 @@
          - Verify TLS certificate permissions and renewal
          - Verify firewall rules restrict access to necessary ports only
 
-*** Gate Criteria
+*** Implementation Details
+    *Gate Criteria*
     This milestone MUST pass before M9 implementation begins.
 
-** M9: NixOS PostgreSQL Module
+** M17: NixOS PostgreSQL Module
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-09
@@ -1932,12 +1940,12 @@
     - [ ] Define retention policy for backups
     - [ ] Plan point-in-time recovery testing
 
-** M9-SEC: Security Review of PostgreSQL Module
+** M18: Security Review of PostgreSQL Module
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-09
    :commit: bcb70351d
-   :depends_on: M9
+   :depends_on: M17
    :END:
 
    Security review of NixOS PostgreSQL module configuration.
@@ -1966,10 +1974,11 @@
          - Verify WAL archiving encryption
          - Verify monitoring endpoints don't expose sensitive data
 
-*** Gate Criteria
+*** Implementation Details
+    *Gate Criteria*
     This milestone MUST pass before M10 implementation begins.
 
-** M10: NixOS Reverse Proxy and Load Balancer Module
+** M19: NixOS Reverse Proxy and Load Balancer Module
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-09
@@ -2081,12 +2090,12 @@
     - [ ] Define rate limiting thresholds
     - [ ] Plan CDN integration (Cloudflare, etc.)
 
-** M10-SEC: Security Review of Load Balancer Module
+** M20: Security Review of Load Balancer Module
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-09
    :commit: 084c9be92
-   :depends_on: M10
+   :depends_on: M19
    :END:
 
    Security review of reverse proxy and load balancer configuration.
@@ -2115,10 +2124,11 @@
          - Verify access logs don't contain sensitive data
          - Verify ACME challenge path security
 
-*** Gate Criteria
+*** Implementation Details
+    *Gate Criteria*
     This milestone MUST pass before M11 implementation begins.
 
-** M11: Auto-Scaling Infrastructure
+** M21: Auto-Scaling Infrastructure
    :PROPERTIES:
    :status: completed
    :completed: 2026-02-09
@@ -2227,10 +2237,10 @@
     - [ ] Define scaling thresholds based on load testing
     - [ ] Implement warm-up period for new instances
 
-** M11-SEC: Security Review of Auto-Scaling
+** M22: Security Review of Auto-Scaling
    :PROPERTIES:
    :status: completed
-   :depends_on: M11
+   :depends_on: M21
    :END:
 
    Security review of auto-scaling infrastructure.
@@ -2256,10 +2266,11 @@
          - Verify instance images are signed/verified
          - Verify cloud credentials have minimal scope (if applicable)
 
-*** Gate Criteria
+*** Implementation Details
+    *Gate Criteria*
     This milestone MUST pass before M12 implementation begins.
 
-** M12: Observability Stack
+** M23: Observability Stack
    :PROPERTIES:
    :status: completed
    :END:
@@ -2338,10 +2349,10 @@
     - [ ] Define alert thresholds
     - [ ] Set up on-call rotation
 
-** M12-SEC: Security Review of Observability Stack
+** M24: Security Review of Observability Stack
    :PROPERTIES:
    :status: completed
-   :depends_on: M12
+   :depends_on: M23
    :END:
 
    Security review of observability stack configuration.
@@ -2368,10 +2379,11 @@
          - Verify Prometheus/Grafana credentials stored securely
          - Verify dashboards are read-only for non-admins
 
-*** Gate Criteria
+*** Implementation Details
+    *Gate Criteria*
     This milestone MUST pass before M13 implementation begins.
 
-** M13: Database Partitioning and Scaling
+** M25: Database Partitioning and Scaling
    :PROPERTIES:
    :status: completed
    :END:
@@ -2504,10 +2516,10 @@
     - [ ] Plan partition maintenance windows
     - [ ] Implement read-your-write consistency if needed
 
-** M13-SEC: Security Review of Database Partitioning
+** M26: Security Review of Database Partitioning
    :PROPERTIES:
    :status: completed
-   :depends_on: M13
+   :depends_on: M25
    :END:
 
    Security review of database partitioning and sharding implementation.
@@ -2534,7 +2546,8 @@
          - Verify replication doesn't leak data between shards
          - Test: tenant trying to access another tenant's partition
 
-*** Gate Criteria
+*** Implementation Details
+    *Gate Criteria*
     This is the final security review milestone. Passing this milestone
     indicates the multi-tenant system is ready for production deployment.
 
@@ -2544,10 +2557,10 @@
   provides a web interface for managing tenants (third-party users), their
   quotas, API keys, and usage analytics.
 
-** M14: Admin Dashboard Backend API
+** M27: Admin Dashboard Backend API
    :PROPERTIES:
    :status: planned
-   :depends_on: M13-SEC
+   :depends_on: M26
    :END:
 
    Implement REST API endpoints for tenant administration, including CRUD
@@ -2622,10 +2635,10 @@
     - [ ] Design audit log retention policy
     - [ ] Determine API versioning approach
 
-** M14-SEC: Security Review of Admin API
+** M28: Security Review of Admin API
    :PROPERTIES:
    :status: planned
-   :depends_on: M14
+   :depends_on: M27
    :END:
 
    Security review of admin dashboard backend API.
@@ -2653,13 +2666,14 @@
          - Test privilege escalation attempts
          - Verify CSRF protection on state-changing endpoints
 
-*** Gate Criteria
+*** Implementation Details
+    *Gate Criteria*
     This milestone MUST pass before M15 implementation begins.
 
-** M15: Admin Dashboard Frontend
+** M29: Admin Dashboard Frontend
    :PROPERTIES:
    :status: planned
-   :depends_on: M14-SEC
+   :depends_on: M28
    :END:
 
    Implement web-based admin dashboard UI for tenant management with
@@ -2730,10 +2744,10 @@
     - [ ] Choose charting library
     - [ ] Define color scheme and branding
 
-** M15-SEC: Security Review of Admin Frontend
+** M30: Security Review of Admin Frontend
    :PROPERTIES:
    :status: planned
-   :depends_on: M15
+   :depends_on: M29
    :END:
 
    Security review of admin dashboard frontend.
@@ -2760,13 +2774,14 @@
          - Test for DOM-based XSS vulnerabilities
          - Verify secure cookie flags (Secure, SameSite)
 
-*** Gate Criteria
+*** Implementation Details
+    *Gate Criteria*
     This milestone MUST pass before M16 implementation begins.
 
-** M16: Tenant Self-Service Portal
+** M31: Tenant Self-Service Portal
    :PROPERTIES:
    :status: planned
-   :depends_on: M15-SEC
+   :depends_on: M30
    :END:
 
    Provide tenant users with a self-service portal for managing their own
@@ -2820,10 +2835,10 @@
     - [ ] Design support ticket workflow
     - [ ] Integrate with billing system (if needed)
 
-** M16-SEC: Security Review of Tenant Portal
+** M32: Security Review of Tenant Portal
    :PROPERTIES:
    :status: planned
-   :depends_on: M16
+   :depends_on: M31
    :END:
 
    Security review of tenant self-service portal.
@@ -2850,14 +2865,15 @@
          - Test for IDOR vulnerabilities in portal endpoints
          - Verify tenant cannot elevate to admin privileges
 
-*** Gate Criteria
+*** Implementation Details
+    *Gate Criteria*
     This is the final admin dashboard security review milestone. Passing
     this milestone indicates the admin dashboard is ready for production.
 
-** M17: NixOS Deployment Modules
+** M33: NixOS Deployment Modules
    :PROPERTIES:
    :status: completed
-   :depends_on: M16-SEC
+   :depends_on: M32
    :completed_date: 2026-02-10
    :END:
 
@@ -2880,7 +2896,8 @@
     - nix/nixos-modules/tests/ah-webui-test.nix - WebUI integration tests
     - nix/packages.nix - Package definitions including ah-admin-api
 
-*** Module Features
+*** Implementation Details
+    *Module Features*
 
 **** ah-admin-api.nix
 
@@ -2900,7 +2917,7 @@
      - Health check endpoints for load balancers
      - Prometheus metrics via nginx status
 
-*** Example Configuration
+    *Example Configuration*
 
     #+BEGIN_SRC nix
     {
@@ -2931,7 +2948,7 @@
     }
     #+END_SRC
 
-*** Integration with ~/blocksense/infra
+    *Integration with ~/blocksense/infra*
 
     The created modules are designed to be easily integrated into the
     ~/blocksense/infra repository:
@@ -2956,10 +2973,10 @@
     - Systemd hardening (PrivateTmp, NoNewPrivileges, etc.)
     - Optional nginx integration with ACME
 
-** M18: Kubernetes Helm Chart with Auto-scaling
+** M34: Kubernetes Helm Chart with Auto-scaling
    :PROPERTIES:
    :status: completed
-   :depends_on: M17
+   :depends_on: M33
    :completed_date: 2026-02-10
    :END:
 
@@ -2967,7 +2984,8 @@
    native Horizontal Pod Autoscaler (HPA) support. This replaces the deprecated
    single-machine autoscaler with proper cluster-level scaling.
 
-*** Rationale
+*** Implementation Details
+    *Rationale*
 
     The previous autoscaler design (~ah-autoscaler.nix~) only scaled processes on
     a single NixOS host, which is not suitable for production workloads requiring
@@ -3000,7 +3018,7 @@
     - deploy/helm/agent-harbor/templates/pdb.yaml - Pod Disruption Budgets
     - deploy/helm/agent-harbor/templates/servicemonitor.yaml - Prometheus integration
 
-*** Autoscaling Configuration
+    *Autoscaling Configuration*
 
     The Helm chart provides configurable autoscaling for each service:
 
@@ -3025,7 +3043,7 @@
     - Support for custom metrics via Prometheus Adapter or KEDA
     - Pod Disruption Budgets ensure availability during scaling
 
-*** Deployment Options
+    *Deployment Options*
 
     The chart supports both managed and self-hosted Kubernetes:
 
@@ -3052,7 +3070,7 @@
        --set secrets.existingSecret=my-secrets
      #+END_SRC
 
-*** Security Considerations
+    *Security Considerations*
 
     - Secrets should use external secret management (Vault, AWS Secrets Manager)
     - Pod security contexts enforce non-root execution
@@ -3060,7 +3078,7 @@
     - Ingress TLS should be configured with cert-manager
     - Resource limits prevent resource exhaustion attacks
 
-*** Migration from NixOS Autoscaler
+    *Migration from NixOS Autoscaler*
 
     The NixOS modules (~ah-access-point.nix~, ~ah-admin-api.nix~, ~ah-webui.nix~)
     remain for single-host deployments. For production deployments requiring
