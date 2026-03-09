@@ -220,7 +220,7 @@ impl DatabaseManager {
             .map_err(|e| crate::Error::generic(format!("Failed to create registry: {e}")))?;
 
         let root = repo.root();
-        let canonical_path = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canonical_path = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
 
         // If the repo is already in the catalog, just touch its last_accessed timestamp.
         if let Ok(Some(existing)) = registry.get_by_path(&canonical_path).await {
