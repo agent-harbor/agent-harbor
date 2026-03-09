@@ -3327,6 +3327,69 @@ test-m12-basic-execution:
     ./scripts/test-m12-basic-execution.sh
 
 # ============================================================================
+# Identity Services (M3: Vault PKI, M6: SPIRE)
+# ============================================================================
+# Provides HashiCorp Vault and SPIFFE/SPIRE for testing identity providers.
+# Each git worktree gets its own isolated services and data directories.
+
+# Start Vault and SPIRE identity services for testing
+# Use AH_VAULT_TESTS=1 to enable Vault integration tests after starting.
+# Note: We save the Nix PATH to a file so child processes can access it.
+identity-services-start:
+    @echo "Setting up identity services development environment..."
+    @source ./scripts/dev-identity-setup.sh && \
+        echo "export PATH=\"$PATH\"" > "$AH_IDENTITY_DATA/.nix-path" && \
+        process-compose -f process-compose.identity.yaml up -d --tui=false
+    @echo ""
+    @echo "Identity services started. Use 'just identity-services-logs' to view logs."
+    @echo "To run Vault PKI tests: AH_VAULT_TESTS=1 just test-rust-single test_vault_provider_issues_cert"
+
+# Stop Vault and SPIRE identity services
+identity-services-stop:
+    @source ./scripts/dev-identity-setup.sh && \
+        process-compose -f process-compose.identity.yaml down
+    @echo "Identity services stopped."
+
+# View identity services logs
+identity-services-logs:
+    @source ./scripts/dev-identity-setup.sh && \
+        process-compose -f process-compose.identity.yaml logs -f
+
+# Show identity services status
+identity-services-status:
+    @source ./scripts/dev-identity-setup.sh && \
+        process-compose -f process-compose.identity.yaml ps
+
+# Print Vault connection information for this worktree
+identity-vault-info:
+    @source ./scripts/dev-identity-setup.sh && \
+        echo "Vault Address: $AH_VAULT_ADDR" && \
+        echo "Root Token: $AH_VAULT_DEV_ROOT_TOKEN" && \
+        echo "PKI Role: pki_int/issue/executor" && \
+        echo "" && \
+        echo "Test with:" && \
+        echo "  export VAULT_ADDR=$AH_VAULT_ADDR" && \
+        echo "  export VAULT_TOKEN=$AH_VAULT_DEV_ROOT_TOKEN" && \
+        echo "  vault write pki_int/issue/executor common_name=test.agent-harbor.local"
+
+# Print SPIRE Workload API socket path for this worktree
+identity-spire-info:
+    @source ./scripts/dev-identity-setup.sh && \
+        echo "SPIRE Agent Socket: $AH_SPIRE_SOCKET" && \
+        echo "SPIFFE Endpoint: $SPIFFE_ENDPOINT_SOCKET" && \
+        echo "Trust Domain: $AH_SPIRE_TRUST_DOMAIN" && \
+        echo "" && \
+        echo "Test with:" && \
+        echo "  spire-agent api fetch x509 -socketPath $AH_SPIRE_SOCKET"
+
+# Run Vault PKI integration tests with dev services
+test-vault-pki: identity-services-start
+    @echo "Running Vault PKI integration tests..."
+    @source ./scripts/dev-identity-setup.sh && \
+        AH_VAULT_TESTS=1 cargo nextest run -p ah-identity-provider --test '*vault*' --no-fail-fast
+    @echo "Vault PKI tests completed."
+
+# ============================================================================
 # TypeScript Loop Driver Targets (M13+)
 # ============================================================================
 

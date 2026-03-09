@@ -424,7 +424,15 @@ References (specs + key source files):
     VaultIdentityProvider is implemented in crates/ah-identity-provider with
     gated integration tests that spin up a dev Vault server when enabled.
     Vault provider tests require the vault feature; integration/e2e tests are gated
-    behind AH_VAULT_TESTS=1 and remain pending.
+    behind AH_VAULT_TESTS=1.
+
+    2026-03-09: Added development infrastructure for Vault integration testing:
+    - Added `vault` and `spire` packages to nix devshell (nix/devshell.nix)
+    - Created process-compose.identity.yaml with Vault dev server + PKI setup
+    - Added Justfile targets: `identity-services-start`, `test-vault-pki`, etc.
+    - Vault dev mode auto-configures PKI secrets engine with executor/access-point roles
+    - AppRole auth pre-configured for automated testing
+    - Run `just identity-services-start` then `AH_VAULT_TESTS=1 just test-vault-pki`
 
 *** Key Source Files
     - crates/ah-identity-provider/src/vault_provider.rs - VaultIdentityProvider implementation and tests
@@ -737,17 +745,28 @@ References (specs + key source files):
       status: pending
 
 *** Implementation Details
-    (To be populated when work begins)
+    2026-03-09: Added development infrastructure for SPIRE integration testing:
+    - Added `spire` package (v1.14.1) to nix devshell (nix/devshell.nix)
+    - Created process-compose.identity.yaml with SPIRE server/agent services
+    - SPIRE auto-configures trust domain "agent-harbor.local"
+    - Join token attestation for local development
+    - Registration entries for ah/serve and ah/agent/* workloads
+    - Workload API socket at $AH_IDENTITY_DATA/spire-agent.sock
+    - Run `just identity-services-start` to start SPIRE alongside Vault
 
 *** Key Source Files
+    - nix/devshell.nix - SPIRE packages in devShell
+    - process-compose.identity.yaml - SPIRE server/agent service definitions
+    - scripts/dev-identity-setup.sh - Environment setup for worktree isolation
     - nix/nixos-modules/ah-access-point.nix - Existing access point module (to extend)
-    - nix/nixos-modules/spire-server.nix - (to create)
-    - nix/nixos-modules/spire-agent.nix - (to create)
+    - nix/nixos-modules/spire-server.nix - (to create for NixOS deployments)
+    - nix/nixos-modules/spire-agent.nix - (to create for NixOS deployments)
 
 *** Outstanding Tasks
     - [ ] Research existing SPIRE NixOS modules in nixpkgs
     - [ ] Design registration entry management approach (declarative vs imperative)
     - [ ] Create example configurations for common deployment patterns
+    - [x] Add SPIRE to development environment (process-compose)
 
 ** M7: Operator Documentation
    :PROPERTIES:

@@ -112,6 +112,10 @@
           # PostgreSQL for multi-tenant development mode
           pkgs.postgresql_16 # PostgreSQL server and client tools
 
+          # Identity provider testing services (M3: Vault, M6: SPIRE)
+          pkgs.vault # HashiCorp Vault for PKI secrets engine tests
+          pkgs.spire # SPIFFE Runtime Environment for SVID provisioning
+
           # ASCII art tools for logo conversion
           pkgs.chafa
 
