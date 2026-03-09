@@ -71,7 +71,7 @@ Properties:
 
 - **Zero setup time**: Already exists from ongoing work
 - **Reflects actual state**: Matches what the developer sees locally
-- **May be bloated**: Accumulated build artifacts, temporary files
+- **May be bloated**: Accumulated build artifacts, temporary files (only a concern for copy-based providers like Git worktrees; CoW providers snapshot instantly regardless of size)
 - **Unpredictable**: State depends on developer's workflow
 
 Use cases:
@@ -374,7 +374,10 @@ targets = ["all"]
 max-age = "7d"
 # Maximum size before suggesting cleanup for dirty starting points
 max-dirty-size = "10GB"
-# Paths to exclude from dirty snapshots (reduce bloat)
+# Paths to exclude from dirty snapshots (reduce bloat).
+# Only relevant for providers that copy files (e.g. Git worktrees);
+# CoW providers (ZFS, Btrfs, AgentFS) snapshot the entire filesystem
+# instantly and ignore this setting.
 exclude = [
     "**/node_modules/.cache",
     "**/target/debug/incremental",
