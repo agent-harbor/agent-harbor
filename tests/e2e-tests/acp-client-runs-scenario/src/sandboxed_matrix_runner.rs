@@ -74,11 +74,11 @@ use tracing::{debug, info, warn};
 
 use crate::agent_types::AgentType;
 use crate::config_gen;
-use crate::fs_verification::{CleanupVerifier, FsVerificationResult, FsVerifier};
+use crate::fs_verification::{FsVerificationResult, FsVerifier};
 use crate::native_tui_harness::NativeTuiHarnessBuilder;
 use crate::orchestrator::TestOrchestrator;
 use crate::rest_task_harness::RestTaskHarnessBuilder;
-use crate::sandbox_verification::{ProfileBasedVerifier, SandboxVerificationResult};
+use crate::sandbox_verification::{SandboxVerificationResult, SandboxVerifier};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
 use crate::test_harness::{TestEvent, TestHarness};
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
@@ -954,12 +954,7 @@ async fn run_matrix_cell(
     // For REST API mode, actual_workspace will be updated after server provisioning
     let fs_verifier = FsVerifier::new(source_dir.path(), &actual_workspace_path, working_copy_mode);
 
-    let sandbox_verifier = ProfileBasedVerifier::from_profile(sandbox_profile);
-
-    // Capture cleanup state BEFORE scenario execution (T16.10-12)
-    // This tracks mount counts and worktrees so we can verify no resources leak
-    let cleanup_verifier =
-        CleanupVerifier::capture_before(Some(source_dir.path()), working_copy_mode);
+    let sandbox_verifier = SandboxVerifier::from_profile(sandbox_profile);
 
     // Build and run the harness based on execution mode
     let harness_result = match execution_mode {
@@ -1057,7 +1052,7 @@ async fn run_matrix_cell(
                     marker.display()
                 );
                 // Perform full filesystem verification (write isolation + read-through)
-                match fs_verifier.verify_without_cleanup(".fs_test_marker", &[".seed_file"]) {
+                match fs_verifier.verify_all(".fs_test_marker", &[".seed_file"]) {
                     Ok(result) => Some(result),
                     Err(e) => {
                         warn!("Filesystem verification error: {}", e);
@@ -1260,11 +1255,10 @@ async fn run_matrix_cell(
     }
 
     // Verify cleanup AFTER all resources should be released (T16.10-12)
-    // This checks that mount counts and worktrees return to baseline
-    let cleanup_result = cleanup_verifier.verify_after();
-    let (outcome, fs_verification) = match cleanup_result {
+    // This checks for stale mounts and worktrees
+    let (outcome, fs_verification) = match fs_verifier.verify_cleanup() {
         Ok(cleanup_verification) => {
-            if !cleanup_verification.all_clean() && working_copy_mode != "in_place" {
+            if !cleanup_verification.all_passed() && working_copy_mode != "in_place" {
                 // Cleanup failure - update outcome
                 warn!(
                     "Cleanup verification failed: {}",
@@ -1823,7 +1817,7 @@ async fn run_scenario_via_rest_api(
         }
 
         let harness = builder.build().await.context("Failed to build REST task harness")?;
-        (harness, None)
+        (harness, None::<crate::proxy_handle::ProxyHandle>)
     };
 
     // Use send_prompt which internally:
