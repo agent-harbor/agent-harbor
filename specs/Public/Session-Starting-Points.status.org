@@ -304,6 +304,11 @@
        description: Provider creates clean build from clean clone with Git backend
        status: pending
 
+     - test_name: test_host_fs_provider_clean_clone_pristine_git
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Clean clone contains only VCS-tracked files (no build artifacts, editor configs, untracked files)
+       status: pending
+
      - test_name: test_host_fs_provider_prepare_workspace_git
        file: crates/ah-starting-point/tests/host_fs.rs
        description: Provider prepares writable workspace with Git backend
@@ -595,6 +600,18 @@
        description: Runs build command during creation
        status: pending
 
+     - test_name: test_cli_starting_points_create_advance_incremental
+       description: Advancing from commit X to X+N uses incremental build on previous clean build
+       status: pending
+
+     - test_name: test_cli_starting_points_create_advance_clean_rebuild
+       description: --rebuild flag advances via clean clone path (VCS cleanup + fresh build)
+       status: pending
+
+     - test_name: test_cli_starting_points_create_build_failure
+       description: Build-command failure during clean build creation reports error without leaving partial state
+       status: pending
+
 *** Implementation Details
 
 *** Key Source Files
@@ -657,6 +674,10 @@
        description: Captured starting point includes uncommitted changes
        status: pending
 
+     - test_name: test_cli_starting_points_capture_excludes_configured_paths
+       description: Dirty capture respects exclude config paths (for copy-based providers like Git)
+       status: pending
+
 *** Implementation Details
 
 *** Key Source Files
@@ -690,6 +711,10 @@
 
      - test_name: test_cli_task_starting_point_specific
        description: Task launches from specific starting point ID
+       status: pending
+
+     - test_name: test_cli_task_from_snapshot
+       description: --from-snapshot flag launches task from a specific snapshot by ID
        status: pending
 
 *** Implementation Details
@@ -1806,6 +1831,10 @@
        description: Returns None when no ancestor has starting point
        status: pending
 
+     - test_name: test_cross_env_dirty_mode_rejected
+       description: Dirty mode is rejected when host and target environment differ in arch/OS/distro
+       status: pending
+
 *** Implementation Details
      The ah-workspace-delta crate is designed for standalone integration
      testing: tests create temporary git repos with known commit histories,
@@ -1957,7 +1986,7 @@
 
 *** Deliverables
      - [ ] REST API endpoint for receiving and applying deltas
-     - [ ] Apply delta via git commands inside the environment
+     - [ ] Apply delta via ah-repo VCS abstractions inside the environment
      - [ ] Handle conflicts and report back via REST response
      - [ ] Clean up after application
 
@@ -2050,6 +2079,14 @@
        description: Garbage collection removes old starting points
        status: pending
 
+     - test_name: test_lru_eviction_enforces_cache_limits
+       description: LRU eviction triggers when cache exceeds eviction-threshold, evicts least-recently-used entries
+       status: pending
+
+     - test_name: test_gc_skips_in_use_starting_points
+       description: GC and eviction never remove starting points currently in use by active sessions
+       status: pending
+
 *** Implementation Details
 
 *** Key Source Files
@@ -2128,6 +2165,14 @@
 *** Verification
      - test_name: e2e_starting_points_local_workflow
        description: Complete local mode starting point workflow
+       status: pending
+
+     - test_name: e2e_multi_agent_starting_point_sharing
+       description: Multiple agents launched from the same starting point each get isolated workspace branches
+       status: pending
+
+     - test_name: e2e_concurrent_starting_point_access
+       description: Concurrent task launches from the same starting point do not corrupt shared state
        status: pending
 
 *** Implementation Details
@@ -2328,17 +2373,17 @@
    - Phase 1 (Extract & Generalize): Foundation work, no external dependencies
    - Phase 2 (CLI Support): Can start after M5 completes
    - Phase 3 (Cost Selection): Can proceed independently after M3
-   - Phase 4 (Devcontainer): Requires M23-M24 (container lifecycle trait)
-   - Phase 5 (VM Sandbox): Requires M30 (VmOrchestrator trait)
+   - Phase 4 (Devcontainer): Requires Phase 1 complete (M0-M9); starts with M24 (container lifecycle trait)
+   - Phase 5 (VM Sandbox): Requires Phase 1 complete; starts with M31 (VmOrchestrator trait)
 
 ** Within-Phase Parallelization
 
    - M4-M6 can be parallelized with M7 (DB persistence)
-   - Lima (M33), QEMU (M36), Hyper-V (M37) backends can proceed in parallel
+   - Lima (M34), QEMU (M37), Hyper-V (M38) backends can proceed in parallel
    - Alpine and Ubuntu image work can proceed in parallel
-   - CLI commands (M10-M17) are mostly independent and can be parallelized
+   - CLI commands and TUI (M10-M18) are mostly independent and can be parallelized
      (M15 and M16 depend on M8-M9 for provider integration)
-   - E2E tests (M50-M54) are independent and can run in parallel
+   - E2E tests (M51-M55) are independent and can run in parallel
 
 ** Critical Path
 

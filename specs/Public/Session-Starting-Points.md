@@ -228,10 +228,11 @@ The devcontainer image build process should configure the appropriate filesystem
 
 ### VM Filesystem Requirements
 
-Lima VM images must include CoW filesystem support:
+VM images must include CoW filesystem support:
 
-1. **ZFS**: VM image includes ZFS kernel modules and userspace tools
-2. **Btrfs**: VM root or data partition formatted as Btrfs
+1. **AgentFS inside VM**: Preferred option — pure userspace FUSE filesystem, no kernel modules beyond FUSE
+2. **ZFS**: VM image includes ZFS kernel modules and userspace tools
+3. **Btrfs**: VM root or data partition formatted as Btrfs
 
 See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning. VMs are provisioned with standard Agent Harbor installation, and ZFS/Btrfs/AgentFS can be optionally configured for optimal snapshot performance.
 
@@ -321,7 +322,7 @@ cost(starting_point) = setup_time_weight * setup_time
 
 Where:
 
-- `setup_time`: Time to prepare the starting point for use (0 for dirty, build_time for clean if not cached)
+- `setup_time`: Time to prepare the starting point for use (0 for dirty, build_time for CleanBuild if not cached, cleanup_time for CleanClone)
 - `disk_usage`: Incremental disk space consumed by this starting point
 - `unpredictability_score`: 0 for clean, estimated based on age/divergence for dirty
 
@@ -463,7 +464,7 @@ The design separates concerns into two layers that must not be conflated:
 - **Existing precursor code**: `SnapshotCache` and `TaskExecutor::provision_workspace()` in `crates/ah-rest-server/src/executor.rs` (lines 40-118 for cache, lines 1286-1416 for provisioning)
 - **Existing auto-snapshot logic**: `crates/ah-rest-server/src/auto_snapshot.rs`
 - **Scope**: Repository-aware build caching, LRU eviction, clean/dirty selection, cost-based selection, workspace provisioning orchestration. Delegates to `FsSnapshotProvider` for actual snapshot operations.
-- **Key operations**: List/find starting points by repo+commit, create clean starting points (checkout + build + snapshot), capture dirty starting points, select best starting point, prepare workspace for agent execution.
+- **Key operations**: List/find starting points by repo+commit, create clean clone (branch + VCS cleanup + snapshot) and clean build (build-command + snapshot) starting points, capture dirty starting points, select best starting point, prepare workspace for agent execution.
 
 The `StartingPointProvider` trait proposed below generalizes the existing REST server code into a reusable abstraction. Its `HostFsStartingPointProvider` implementation wraps a `FsSnapshotProvider` and adds the repository/build/cache semantics.
 
@@ -495,7 +496,7 @@ pub struct StartingPoint {
     /// Unique identifier for this starting point.
     pub id: StartingPointId,
 
-    /// The type of starting point (clean or dirty).
+    /// The type of starting point (CleanClone, CleanBuild, or Dirty).
     pub kind: StartingPointKind,
 
     /// Repository URL this starting point is associated with.
