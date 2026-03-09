@@ -361,6 +361,10 @@ ah task --from-snapshot snap-abc123 "Review the changes"
 ah task --starting-point clean --rebuild "Test from scratch"
 ```
 
+### TUI Dashboard
+
+The TUI dashboard's Advanced Launch Options dialog includes a starting point selector (in the "Sandbox & Environment" section of `AdvancedLaunchOptions`). Users can choose between auto/clean/dirty modes or select a specific starting point by ID. The selector shows available starting points for the currently selected repository and branch. Defaults to "auto" when not explicitly set.
+
 ### Configuration File
 
 Configuration follows the project's layered config convention (see [Configuration.md](Configuration.md)). Keys use kebab-case and match CLI flag names. The `[starting-point]` section follows the same pattern as `[sandbox]`:
