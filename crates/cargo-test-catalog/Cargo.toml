@@ -9,6 +9,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+default-run = "cargo-test-catalog"
 
 # Named cargo-test-catalog to allow invocation as `cargo test-catalog`
 [[bin]]
