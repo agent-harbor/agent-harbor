@@ -14,7 +14,6 @@
 
 use ah_logging::{Level, LogFormat, init_to_file};
 use std::env;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use tracing::{debug, info};
@@ -64,9 +63,21 @@ fn main() {
 
     info!("PARENT_EXEC - About to exec into child");
 
-    let err = cmd.exec();
+    // On Unix, use exec() to replace the current process with the child.
+    // On Windows, there is no exec() syscall, so we spawn the child and
+    // forward its exit status instead.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        // exec() should not return on success
+        tracing::error!("exec() failed: {}", err);
+        std::process::exit(1);
+    }
 
-    // exec() should not return on success
-    tracing::error!("exec() failed: {}", err);
-    std::process::exit(1);
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status().expect("Failed to spawn child process");
+        std::process::exit(status.code().unwrap_or(1));
+    }
 }
