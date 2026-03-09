@@ -124,6 +124,9 @@ test_output*.txt
 *.profraw
 coverage/
 
+# MSVC debug symbol files (stale build artifacts)
+*.pdb
+
 # Local Windows DIY toolchain caches
 .tools/
 cargo/
