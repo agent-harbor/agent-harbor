@@ -592,8 +592,14 @@ mod bridge_mode_tests {
         init_logging();
 
         // Skip gracefully if required binaries are not available (cross-platform compat)
-        ci_skip_tracker::skip_if_binary_unavailable!("ah", "Bridge mode tests require the 'ah' CLI binary");
-        ci_skip_tracker::skip_if_binary_unavailable!("mock-agent", "Bridge mode tests require mock-agent");
+        ci_skip_tracker::skip_if_binary_unavailable!(
+            "ah",
+            "Bridge mode tests require the 'ah' CLI binary"
+        );
+        ci_skip_tracker::skip_if_binary_unavailable!(
+            "mock-agent",
+            "Bridge mode tests require mock-agent"
+        );
 
         // Fail-fast if prerequisites not met
         verify_ah_acp_available()?;

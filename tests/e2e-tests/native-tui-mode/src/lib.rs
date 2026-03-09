@@ -135,8 +135,7 @@ mod tests {
     #[test]
     fn test_platform_detection() {
         // At least one of the supported platforms should be detected.
-        let is_supported =
-            platform::is_linux() || platform::is_macos() || platform::is_windows();
+        let is_supported = platform::is_linux() || platform::is_macos() || platform::is_windows();
         assert!(
             is_supported,
             "Expected to be running on Linux, macOS, or Windows"

@@ -407,10 +407,7 @@ fn test_symlink_escape_detection() {
     // Strip the \\?\ verbatim prefix that Windows canonicalize adds, since
     // the production code also strips it during validation.
     #[cfg(windows)]
-    let canonical_str = canonical_str
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&canonical_str)
-        .to_string();
+    let canonical_str = canonical_str.strip_prefix(r"\\?\").unwrap_or(&canonical_str).to_string();
     let config = config_with_prefixes(vec![&canonical_str]);
 
     // Test 1: Direct symlink path should be rejected after canonicalization
@@ -469,7 +466,8 @@ fn test_symlink_escape_detection() {
 /// @tag integration
 #[test]
 fn test_valid_workspace_path_accepted() {
-    let config = config_with_abs_prefixes(vec!["/home/user/workspace", "/tmp/ah-test", "/var/lib/ah"]);
+    let config =
+        config_with_abs_prefixes(vec!["/home/user/workspace", "/tmp/ah-test", "/var/lib/ah"]);
 
     // Valid paths that should be accepted
     let valid_paths: Vec<String> = vec![
@@ -565,12 +563,12 @@ fn test_unicode_normalization_attacks_blocked() {
         // Zero-width characters that might be ignored
         format!("{}/allowed/\u{200B}workspace", prefix), // Zero-width space
         format!("{}/allowed/\u{FEFF}workspace", prefix), // Byte order mark
-        format!("{}/allowed/work\u{200C}space", prefix),  // Zero-width non-joiner
+        format!("{}/allowed/work\u{200C}space", prefix), // Zero-width non-joiner
         // Right-to-left override (could visually reverse path display)
         format!("{}/allowed/\u{202E}ecapskrow", prefix), // RLO character
         // Unicode normalization: combining characters
         // 'e' can be: U+00E9 (precomposed) or U+0065 U+0301 (combining)
-        format!("{}/allowed/workspace/caf\u{00E9}", prefix),  // Precomposed e
+        format!("{}/allowed/workspace/caf\u{00E9}", prefix), // Precomposed e
         format!("{}/allowed/workspace/cafe\u{0301}", prefix), // Combining acute accent
         // Fullwidth characters
         format!("{}/\u{FF41}llowed/workspace", prefix), // Fullwidth 'a'
@@ -614,10 +612,15 @@ fn test_unicode_normalization_attacks_blocked() {
 fn test_no_prefix_config_allows_all() {
     let config = config_allow_all();
 
-    let paths: Vec<String> = vec!["/any/path", "/etc/passwd", "/home/user/workspace", "/tmp/test"]
-        .into_iter()
-        .map(|p| abs(p))
-        .collect();
+    let paths: Vec<String> = vec![
+        "/any/path",
+        "/etc/passwd",
+        "/home/user/workspace",
+        "/tmp/test",
+    ]
+    .into_iter()
+    .map(|p| abs(p))
+    .collect();
 
     for path in &paths {
         let result = validate_workspace_path(path, &config);
@@ -757,7 +760,12 @@ async fn test_api_valid_workspace_path_accepted() {
     let tmp_str = tmp.to_string_lossy().to_string();
     // Strip trailing separators for consistent prefix matching
     let tmp_prefix = tmp_str.trim_end_matches(std::path::MAIN_SEPARATOR);
-    let workspace_path = format!("{}{}{}", tmp_prefix, std::path::MAIN_SEPARATOR, "ah-test-workspace");
+    let workspace_path = format!(
+        "{}{}{}",
+        tmp_prefix,
+        std::path::MAIN_SEPARATOR,
+        "ah-test-workspace"
+    );
 
     let execution_config = ExecutionConfig {
         allowed_workspace_prefixes: Some(vec![PathBuf::from(tmp_prefix)]),

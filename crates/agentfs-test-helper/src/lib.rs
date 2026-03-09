@@ -235,10 +235,8 @@ pub mod attr_ops {
         // Test truncate
         println!("Testing truncate...");
         {
-            let file = std::fs::File::options()
-                .write(true)
-                .open(&test_file_path)
-                .unwrap_or_else(|e| {
+            let file =
+                std::fs::File::options().write(true).open(&test_file_path).unwrap_or_else(|e| {
                     eprintln!("Failed to open file for truncate: {}", e);
                     std::process::exit(1);
                 });

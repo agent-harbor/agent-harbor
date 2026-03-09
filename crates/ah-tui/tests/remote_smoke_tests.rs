@@ -74,11 +74,15 @@ fn find_python_command() -> Option<&'static str> {
 #[test]
 fn manual_remote_smoke_rest() {
     if cfg!(windows) {
-        ci_skip_tracker::skip_void!("manual-test-remote.py binary paths not yet Windows-compatible");
+        ci_skip_tracker::skip_void!(
+            "manual-test-remote.py binary paths not yet Windows-compatible"
+        );
     }
 
     let Some(python) = find_python_command() else {
-        eprintln!("SKIPPED: Python is not available on this system; cannot run manual-test-remote.py");
+        eprintln!(
+            "SKIPPED: Python is not available on this system; cannot run manual-test-remote.py"
+        );
         return;
     };
 

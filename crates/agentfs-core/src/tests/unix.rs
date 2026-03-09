@@ -1,3 +1,6 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 
 fn test_core_posix() -> (FsCore, PID) {
@@ -716,7 +719,7 @@ fn test_u18_fd_open_control_plane_logic() {
             interpose: InterposeConfig {
                 enabled: true,
                 max_copy_bytes: 64 * 1024 * 1024, // 64MB
-                require_reflink: true, // Require reflink (which HostFs doesn't support)
+                require_reflink: true,            // Require reflink (which HostFs doesn't support)
                 allow_windows_reparse: false,
             },
         };
@@ -1239,8 +1242,7 @@ fn test_fd_open_create_new_file_with_write() {
     // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
     let raw_fd = fd as libc::c_int;
     let content = b"brand new file content";
-    let bytes_written =
-        unsafe { libc::write(raw_fd, content.as_ptr() as *const _, content.len()) };
+    let bytes_written = unsafe { libc::write(raw_fd, content.as_ptr() as *const _, content.len()) };
     assert_eq!(bytes_written as usize, content.len());
     unsafe { libc::close(raw_fd) };
 

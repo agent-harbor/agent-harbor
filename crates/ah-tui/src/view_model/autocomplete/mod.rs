@@ -2025,9 +2025,7 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
             Some((_idx, byte_idx, ch))
                 if cfg!(windows)
                     && ch.is_ascii_alphabetic()
-                    && looks_like_windows_drive_path(
-                        &prefix[*byte_idx..],
-                    ) =>
+                    && looks_like_windows_drive_path(&prefix[*byte_idx..]) =>
             {
                 (Trigger::Slash, *byte_idx, 0)
             }
