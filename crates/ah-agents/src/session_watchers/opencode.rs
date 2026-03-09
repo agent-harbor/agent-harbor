@@ -1098,8 +1098,10 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let running = self.running.clone();
         let events_seen = self.events_seen.clone();
 
-        // Detect format: 1.1.x uses storage/session/{projectID}/ses_*.json path structure
-        let is_11x_format = session_path.to_string_lossy().contains("/storage/session/");
+        // Detect format: 1.1.x uses storage/session/{projectID}/ses_*.json path structure.
+        // Normalize to forward slashes for cross-platform comparison (Windows uses backslashes).
+        let session_path_normalized = session_path.to_string_lossy().replace('\\', "/");
+        let is_11x_format = session_path_normalized.contains("/storage/session/");
 
         if is_11x_format {
             debug!(

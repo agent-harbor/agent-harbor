@@ -914,8 +914,13 @@ mod tests {
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
 
         // Should end with .local/share/opencode/sessions
-        let pattern_str = pattern.to_string_lossy();
-        assert!(pattern_str.ends_with(".local/share/opencode/sessions"));
+        // Use forward-slash normalization for cross-platform comparison
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        assert!(
+            pattern_str.ends_with(".local/share/opencode/sessions"),
+            "Expected pattern ending with .local/share/opencode/sessions, got: {}",
+            pattern_str,
+        );
     }
 
     /// Test agent type.
