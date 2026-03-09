@@ -12,6 +12,28 @@ use ah_tui::view_model::task_entry::CardFocusElement;
 use ah_tui::view_model::{DashboardFocusState, ModalState, ModalType};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::io::Write;
+use tempfile::TempDir;
+
+struct PathFixture {
+    _tmp: TempDir,
+    root: std::path::PathBuf,
+}
+
+impl PathFixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir(root.join("test-dir")).expect("create test-dir");
+        std::fs::write(root.join("test-file"), b"").expect("create test-file");
+        Self { _tmp: tmp, root }
+    }
+
+    /// Returns an absolute path prefix ending with `/<suffix>`, using forward slashes.
+    fn typed_prefix(&self, suffix: &str) -> String {
+        let root = self.root.display().to_string().replace('\\', "/");
+        format!("{}/{}", root, suffix.trim_start_matches('/'))
+    }
+}
 
 /// Verifies modal navigation wraps from last to first and vice versa.
 ///
@@ -126,21 +148,20 @@ async fn dismiss_overlay_behaviour_follows_priority_and_exit_rules() {
         "closing modal should not arm exit (log: {log_hint})"
     );
 
-    // Set up autocomplete
+    // Set up autocomplete using a real temp directory so entries are guaranteed to exist.
+    let fixture = PathFixture::new();
+    let typed = fixture.typed_prefix("t");
     vm.draft_cards[0].focus_element = CardFocusElement::TaskDescription;
     let card = vm.draft_cards.get_mut(0).expect("draft card");
     card.description = tui_textarea::TextArea::default();
 
-    // Input trigger character and some text
-    let key_event = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::empty());
-    vm.autocomplete.notify_text_input();
-    card.description.input(key_event);
-    vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
-
-    let key_event = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::empty());
-    vm.autocomplete.notify_text_input();
-    card.description.input(key_event);
-    vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    // Input the path characters to trigger autocomplete
+    for ch in typed.chars() {
+        let key_event = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty());
+        vm.autocomplete.notify_text_input();
+        card.description.input(key_event);
+        vm.autocomplete.after_textarea_change(&card.description, &mut vm.needs_redraw);
+    }
 
     assert!(
         vm.autocomplete.is_open(),

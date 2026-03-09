@@ -42,16 +42,42 @@ fn get_mockup_script_path() -> PathBuf {
         .join("tui_mockup.py")
 }
 
+/// Returns the platform-appropriate Python command name, or `None` if Python is
+/// not available on this system.
+fn find_python_command() -> Option<&'static str> {
+    // Try `python3` first (Unix convention), then `python` (Windows / py-launcher).
+    // Check both that the command can be executed AND that it exits successfully,
+    // since on Windows the Store stub for `python3` executes but returns a non-zero
+    // exit code.
+    for candidate in &["python3", "python"] {
+        if Command::new(candidate)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .is_some_and(|s| s.success())
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Execute the Python mockup with `--dump-colors` and parse the JSON output.
-fn get_mockup_colors() -> HashMap<String, RgbColor> {
+///
+/// Returns `None` when Python is not available on this system (the caller
+/// should skip the test gracefully).
+fn get_mockup_colors() -> Option<HashMap<String, RgbColor>> {
+    let python = find_python_command()?;
     let script_path = get_mockup_script_path();
 
     // Execute the Python script with --dump-colors flag
-    let output = Command::new("python3")
+    let output = Command::new(python)
         .arg(&script_path)
         .arg("--dump-colors")
         .output()
-        .expect("Failed to execute tui_mockup.py. Is python3 available?");
+        .expect("Failed to execute tui_mockup.py");
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -63,7 +89,7 @@ fn get_mockup_colors() -> HashMap<String, RgbColor> {
 
     let stdout = String::from_utf8(output.stdout).expect("Invalid UTF-8 in mockup output");
 
-    serde_json::from_str(&stdout).expect("Failed to parse mockup colors JSON")
+    Some(serde_json::from_str(&stdout).expect("Failed to parse mockup colors JSON"))
 }
 
 /// Mapping between Python COLORS dict keys and Rust Theme field names.
@@ -197,7 +223,10 @@ fn format_color(color: Color) -> String {
 /// 3. Add a `ColorMapping` entry in `get_color_mappings()` above
 #[test]
 fn test_theme_colors_match_mockup_reference() {
-    let mockup_colors = get_mockup_colors();
+    let Some(mockup_colors) = get_mockup_colors() else {
+        eprintln!("SKIPPED: Python is not available on this system; cannot run tui_mockup.py");
+        return;
+    };
     let theme = Theme::default();
     let mappings = get_color_mappings();
 

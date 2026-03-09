@@ -49,9 +49,35 @@ fn extract_path(label: &str, output: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("expected '{}' line in script output:\n{}", label, output))
 }
 
+/// Returns the platform-appropriate Python command name, or `None` if Python is
+/// not available on this system.
+fn find_python_command() -> Option<&'static str> {
+    // Check both that the command can be executed AND that it exits successfully,
+    // since on Windows the Store stub for `python3` executes but returns a non-zero
+    // exit code.
+    for candidate in &["python3", "python"] {
+        if Command::new(candidate)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .is_some_and(|s| s.success())
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Verifies manual-test-remote.py runs successfully in REST mode.
 #[test]
 fn manual_remote_smoke_rest() {
+    let Some(python) = find_python_command() else {
+        eprintln!("SKIPPED: Python is not available on this system; cannot run manual-test-remote.py");
+        return;
+    };
+
     let root = project_root();
     let script = root.join("scripts/manual-test-remote.py");
     assert!(script.exists(), "expected script at {}", script.display());
@@ -59,7 +85,7 @@ fn manual_remote_smoke_rest() {
     // Use a dedicated port to avoid collisions with developer machines.
     let port = pick_free_port();
 
-    let output = Command::new("python3")
+    let output = Command::new(python)
         .arg(&script)
         .arg("--mode")
         .arg("rest")
@@ -120,7 +146,9 @@ fn manual_remote_smoke_mock() {
 
     let port = pick_free_port();
 
-    let output = Command::new("python3")
+    let python = find_python_command().expect("Python is required for manual_remote_smoke_mock");
+
+    let output = Command::new(python)
         .arg(&script)
         .arg("--mode")
         .arg("mock")

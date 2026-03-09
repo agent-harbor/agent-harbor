@@ -36,7 +36,10 @@ impl PathFixture {
 
     fn typed_prefix(&self, suffix: &str) -> String {
         // We type absolute paths to exercise the `/` provider.
-        format!("{}/{}", self.root.display(), suffix.trim_start_matches('/'))
+        // On Windows, normalize backslashes to forward slashes so the path trigger works
+        // consistently across platforms.
+        let root = self.root.display().to_string().replace('\\', "/");
+        format!("{}/{}", root, suffix.trim_start_matches('/'))
     }
 }
 
@@ -703,8 +706,10 @@ async fn mouse_selection_commits_autocomplete_entry() {
         "the selected autocomplete item should replace the typed trigger and query"
     );
 
+    // Normalize both to forward slashes for cross-platform comparison.
+    let root_normalized = fixture.root.to_string_lossy().replace('\\', "/");
     assert!(
-        actual_text.starts_with(fixture.root.to_string_lossy().as_ref()),
+        actual_text.starts_with(&root_normalized),
         "the replacement should be an absolute path under the fixture root: {actual_text}"
     );
 }
