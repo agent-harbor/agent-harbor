@@ -131,19 +131,22 @@
 
 *** Outstanding Tasks
 
-** M2: Implement InMemoryStartingPointProvider (Test Helper)
+** M2: In-Memory Test Provider via AgentFS FsCore
     :PROPERTIES:
     :status: planned
     :END:
 
-    Implement a simple in-memory provider for testing purposes. This is NOT
-    mocking - it's a real implementation suitable for unit tests that don't
-    need filesystem operations.
+    Create a test helper that wires HostFsStartingPointProvider to an
+    AgentFS FsSnapshotProvider backed by AgentFS's in-memory FsCore mode.
+    This is a real integration — not a mock — exercising the full
+    Layer 2 → Layer 1 path with actual snapshot operations, but without
+    touching disk. Fast, deterministic, and runnable anywhere.
 
 *** Deliverables
-     - [ ] Implement InMemoryStartingPointProvider
-     - [ ] Store StartingPoints in HashMap
-     - [ ] Implement all read-only trait methods
+     - [ ] Instantiate AgentFS FsCore in memory-backed mode
+     - [ ] Wire AgentFsProvider as the FsSnapshotProvider
+     - [ ] Wire HostFsStartingPointProvider on top
+     - [ ] Expose a test constructor (e.g. StartingPointProvider::in_memory())
      - [ ] Add to ah-core as test utility
 
 *** Verification
@@ -151,15 +154,18 @@
        description: Empty provider returns empty list
        status: pending
 
-     - test_name: test_in_memory_provider_find_by_commit
-       description: Provider finds starting point by commit hash
+     - test_name: test_in_memory_provider_create_and_find
+       description: Creates a starting point and finds it by commit
        status: pending
 
-     - test_name: test_in_memory_provider_storage_stats
-       description: Provider returns correct storage statistics
+     - test_name: test_in_memory_provider_snapshot_round_trip
+       description: Full snapshot → branch → workspace cycle works in memory
        status: pending
 
 *** Implementation Details
+     AgentFS's FsCore supports a fully in-memory mode where all data lives
+     in RAM. This gives real CoW snapshot semantics without requiring ZFS,
+     Btrfs, or even Git on the test host.
 
 *** Key Source Files
 
