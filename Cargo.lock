@@ -1461,6 +1461,7 @@ dependencies = [
 name = "ah-mux"
 version = "0.2.0"
 dependencies = [
+ "ah-mux-ah",
  "ah-mux-core",
  "anyhow",
  "async-trait",
@@ -1482,6 +1483,25 @@ dependencies = [
  "tracing-subscriber",
  "vt100",
  "which 7.0.3",
+]
+
+[[package]]
+name = "ah-mux-ah"
+version = "0.1.0"
+dependencies = [
+ "ah-mux-core",
+ "crossterm 0.28.1",
+ "insta",
+ "libc",
+ "nix 0.30.1",
+ "ratatui 0.29.0",
+ "serde",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-test",
+ "tracing",
+ "uuid",
+ "vt100",
 ]
 
 [[package]]
