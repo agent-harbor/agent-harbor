@@ -516,8 +516,8 @@ fn test_arb_path_generator() {
 
     let config = fast_config();
     proptest!(config, |(path in arb_path())| {
-        // Path should be absolute
-        prop_assert!(path.is_absolute(), "Generated path should be absolute");
+        // Path should be rooted. On Windows, "\foo" is rooted but not absolute.
+        prop_assert!(path.has_root(), "Generated path should be rooted");
 
         // Path should have at least one component
         prop_assert!(path.components().count() > 0, "Path should not be empty");
