@@ -1877,8 +1877,9 @@ mod tests {
 
         let auth_source = test_agent.detect_auth_source().await;
 
-        // Should return credentials file path
-        assert!(auth_source.contains(".claude/.credentials.json"));
+        // Should return credentials file path (use platform separator for cross-platform compat)
+        let expected_fragment = format!(".claude{}.credentials.json", std::path::MAIN_SEPARATOR);
+        assert!(auth_source.contains(&expected_fragment));
     }
 
     /// Verifies "Unknown" returned when no auth sources available.
