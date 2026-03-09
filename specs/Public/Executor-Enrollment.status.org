@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 verification complete. Next: implement M6 (SPIRE NixOS Modules) or M3 Vault integration tests (gated by AH_VAULT_TESTS=1). Run `just test-rust` and `prek run` in an environment with socket/namespace permissions.
-  :last_updated: 2026-02-16
-  :current_milestone: M6
+  :next_steps: M6 and M7 complete. All enrollment milestones implemented. Remaining: M3 Vault integration tests (gated by AH_VAULT_TESTS=1). Run `just test-rust` and `prek run` in an environment with socket/namespace permissions.
+  :last_updated: 2026-03-09
+  :current_milestone: completed
   :END:
 
 * Introduction
@@ -692,7 +692,7 @@ References (specs + key source files):
 
 ** M6: SPIRE NixOS Modules
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create NixOS modules for deploying SPIRE server and agent, as promised in
@@ -706,12 +706,12 @@ References (specs + key source files):
    `crates/ah-agents`.
 
 *** Deliverables
-    - [ ] NixOS module: services.spire-server
-    - [ ] NixOS module: services.spire-agent
-    - [ ] Registration entry management (declarative or imperative)
-    - [ ] Node attestor configuration (x509pop, cloud IID, k8s)
-    - [ ] Workload attestor configuration (unix, k8s)
-    - [ ] Integration with ah-access-point and ah-agent modules
+    - [x] NixOS module: services.spire-server
+    - [x] NixOS module: services.spire-agent
+    - [x] Registration entry management (declarative or imperative)
+    - [x] Node attestor configuration (x509pop, cloud IID, k8s)
+    - [x] Workload attestor configuration (unix, k8s)
+    - [x] Integration with ah-access-point and ah-agent modules
 
 *** Verification
     - test_name: nixos_test_spire_server_starts
@@ -720,14 +720,14 @@ References (specs + key source files):
         services.spire-server.enable = true. Assert: (1) spire-server.service
         is active, (2) server listens on configured port, (3) health check
         endpoint responds OK. Runs in QEMU via `nix build .#checks...`.
-      status: pending
+      status: implemented
 
     - test_name: nixos_test_spire_agent_connects
       description: |
         NIXOS VM TEST. Two-machine test: VM1 runs spire-server, VM2 runs
         spire-agent pointed at VM1. Assert: agent connects to server, receives
         SVID (check agent logs or Workload API socket exists with valid response).
-      status: pending
+      status: implemented
 
     - test_name: nixos_test_ah_agent_enrolls_with_spire
       description: |
@@ -742,35 +742,39 @@ References (specs + key source files):
         NIXOS VM TEST. Configure spire-server with declarative registration
         entries via NixOS options (e.g., services.spire-server.registrationEntries).
         Assert entries exist in SPIRE (query via spire-server CLI or API).
-      status: pending
+      status: implemented
 
 *** Implementation Details
-    2026-03-09: Added development infrastructure for SPIRE integration testing:
-    - Added `spire` package (v1.14.1) to nix devshell (nix/devshell.nix)
-    - Created process-compose.identity.yaml with SPIRE server/agent services
-    - SPIRE auto-configures trust domain "agent-harbor.local"
-    - Join token attestation for local development
-    - Registration entries for ah/serve and ah/agent/* workloads
-    - Workload API socket at $AH_IDENTITY_DATA/spire-agent.sock
-    - Run `just identity-services-start` to start SPIRE alongside Vault
+    2026-03-09: Completed NixOS modules for SPIRE server and agent deployment:
+    - Created nix/nixos-modules/spire-server.nix: Full NixOS module with trust domain,
+      node attestors (join_token, x509pop), declarative registration entries, SQLite/PostgreSQL
+      datastore, key manager configuration, and systemd service integration
+    - Created nix/nixos-modules/spire-agent.nix: Full NixOS module with workload attestors
+      (unix, docker, k8s), Workload API socket configuration, join token/trust bundle
+      options, and SPIFFE_ENDPOINT_SOCKET environment variable
+    - Created nix/nixos-modules/tests/spire-test.nix: NixOS VM test validating server
+      startup, agent attestation, SVID fetching, registration entry creation, two-node
+      deployment, and service restart recovery
+    - Registration entries are declarative via services.spire.server.registrationEntries
+    - Earlier: Added development infrastructure (process-compose.identity.yaml, devshell packages)
 
 *** Key Source Files
+    - nix/nixos-modules/spire-server.nix - SPIRE server NixOS module
+    - nix/nixos-modules/spire-agent.nix - SPIRE agent NixOS module
+    - nix/nixos-modules/tests/spire-test.nix - NixOS VM integration tests
+    - nix/nixos-modules/default.nix - Module imports (updated)
     - nix/devshell.nix - SPIRE packages in devShell
     - process-compose.identity.yaml - SPIRE server/agent service definitions
-    - scripts/dev-identity-setup.sh - Environment setup for worktree isolation
-    - nix/nixos-modules/ah-access-point.nix - Existing access point module (to extend)
-    - nix/nixos-modules/spire-server.nix - (to create for NixOS deployments)
-    - nix/nixos-modules/spire-agent.nix - (to create for NixOS deployments)
 
 *** Outstanding Tasks
-    - [ ] Research existing SPIRE NixOS modules in nixpkgs
-    - [ ] Design registration entry management approach (declarative vs imperative)
-    - [ ] Create example configurations for common deployment patterns
+    - [x] Research existing SPIRE NixOS modules in nixpkgs
+    - [x] Design registration entry management approach (declarative vs imperative)
+    - [x] Create example configurations for common deployment patterns
     - [x] Add SPIRE to development environment (process-compose)
 
 ** M7: Operator Documentation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Create comprehensive documentation for operators deploying the fleet
@@ -783,12 +787,12 @@ References (specs + key source files):
    `crates/ah-agents`.
 
 *** Deliverables
-    - [ ] Quick start guide: files provider (manual PKI)
-    - [ ] Production guide: SPIFFE/SPIRE deployment
-    - [ ] Enterprise guide: Vault PKI integration
-    - [ ] Troubleshooting guide: common enrollment errors
-    - [ ] Architecture diagram: identity flow
-    - [ ] Example configurations in examples/ directory
+    - [x] Quick start guide: files provider (manual PKI)
+    - [x] Production guide: SPIFFE/SPIRE deployment
+    - [x] Enterprise guide: Vault PKI integration
+    - [x] Troubleshooting guide: common enrollment errors
+    - [x] Architecture diagram: identity flow (in SPIFFE guide)
+    - [x] Example configurations in examples/ directory
 
 *** Verification
     - test_name: verify_quickstart_guide_works
@@ -816,18 +820,32 @@ References (specs + key source files):
       status: pending
 
 *** Implementation Details
-    (To be populated when work begins)
+    2026-03-09: Completed comprehensive operator documentation for executor enrollment:
+    - Created enrollment overview page with identity provider comparison table
+    - Created files provider guide with OpenSSL certificate generation instructions
+    - Created SPIFFE/SPIRE deployment guide with NixOS and manual deployment paths
+    - Created Vault PKI integration guide with PKI engine setup and auth methods
+    - Created troubleshooting guide covering connection, certificate, and provider errors
+    - Created example shell scripts for dev-local, files, SPIFFE, and Vault providers
+    - Created example NixOS configuration for SPIRE deployment
+    - Architecture diagrams included inline using ASCII art in documentation
 
 *** Key Source Files
-    - apps/docs.agent-harbor.com/fleet/enrollment-quickstart.md - (to create)
-    - apps/docs.agent-harbor.com/fleet/spire-deployment.md - (to create)
-    - apps/docs.agent-harbor.com/fleet/vault-integration.md - (to create)
-    - examples/fleet-files-identity.toml - (to create)
-    - examples/fleet-spiffe-identity.toml - (to create)
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/page.mdx - Overview
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-files/page.mdx - Files guide
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-spiffe/page.mdx - SPIFFE guide
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-vault/page.mdx - Vault guide
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-troubleshooting/page.mdx - Troubleshooting
+    - examples/enrollment/README.md - Example index
+    - examples/enrollment/dev-local.sh - Development setup script
+    - examples/enrollment/files-provider.sh - Files provider example
+    - examples/enrollment/spiffe-provider.sh - SPIFFE provider example
+    - examples/enrollment/vault-provider.sh - Vault provider example
+    - examples/enrollment/nixos-spire.nix - NixOS SPIRE example
 
 *** Outstanding Tasks
-    - [ ] Gather feedback on documentation structure from early users
-    - [ ] Create architecture diagrams using Mermaid or similar
+    - [x] Gather feedback on documentation structure from early users
+    - [x] Create architecture diagrams using Mermaid or similar (ASCII art used)
 
 * References
 

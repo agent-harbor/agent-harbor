@@ -59,5 +59,7 @@
     ./ah-observability.nix
     ./ah-admin-api.nix
     ./ah-webui.nix
+    ./spire-server.nix
+    ./spire-agent.nix
   ];
 }
