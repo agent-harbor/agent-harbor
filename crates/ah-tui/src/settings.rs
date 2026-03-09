@@ -183,6 +183,31 @@ pub enum KeyboardOperation {
 
     /// Open the global branch switcher modal (Ctrl+B)
     OpenBranchSwitcher,
+
+    // AH Multiplexer - Pane Operations
+    MuxSplitHorizontal,
+    MuxSplitVertical,
+    MuxFocusLeft,
+    MuxFocusRight,
+    MuxFocusUp,
+    MuxFocusDown,
+    MuxCloseFocusedPane,
+    MuxToggleZoom,
+
+    // AH Multiplexer - Tab Operations
+    MuxNewTab,
+    MuxCloseTab,
+    MuxNextTab,
+    MuxPreviousTab,
+    MuxSwitchToTab1,
+    MuxSwitchToTab2,
+    MuxSwitchToTab3,
+    MuxSwitchToTab4,
+    MuxSwitchToTab5,
+    MuxSwitchToTab6,
+    MuxSwitchToTab7,
+    MuxSwitchToTab8,
+    MuxSwitchToTab9,
 }
 
 impl KeyboardOperation {
@@ -279,6 +304,29 @@ impl KeyboardOperation {
             KeyboardOperation::FocusDashboard => "shortcut-focus-dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "shortcut-open-repository-switcher",
             KeyboardOperation::OpenBranchSwitcher => "shortcut-open-branch-switcher",
+            // AH Multiplexer - Pane Operations
+            KeyboardOperation::MuxSplitHorizontal => "shortcut-mux-split-horizontal",
+            KeyboardOperation::MuxSplitVertical => "shortcut-mux-split-vertical",
+            KeyboardOperation::MuxFocusLeft => "shortcut-mux-focus-left",
+            KeyboardOperation::MuxFocusRight => "shortcut-mux-focus-right",
+            KeyboardOperation::MuxFocusUp => "shortcut-mux-focus-up",
+            KeyboardOperation::MuxFocusDown => "shortcut-mux-focus-down",
+            KeyboardOperation::MuxCloseFocusedPane => "shortcut-mux-close-focused-pane",
+            KeyboardOperation::MuxToggleZoom => "shortcut-mux-toggle-zoom",
+            // AH Multiplexer - Tab Operations
+            KeyboardOperation::MuxNewTab => "shortcut-mux-new-tab",
+            KeyboardOperation::MuxCloseTab => "shortcut-mux-close-tab",
+            KeyboardOperation::MuxNextTab => "shortcut-mux-next-tab",
+            KeyboardOperation::MuxPreviousTab => "shortcut-mux-previous-tab",
+            KeyboardOperation::MuxSwitchToTab1 => "shortcut-mux-switch-to-tab-1",
+            KeyboardOperation::MuxSwitchToTab2 => "shortcut-mux-switch-to-tab-2",
+            KeyboardOperation::MuxSwitchToTab3 => "shortcut-mux-switch-to-tab-3",
+            KeyboardOperation::MuxSwitchToTab4 => "shortcut-mux-switch-to-tab-4",
+            KeyboardOperation::MuxSwitchToTab5 => "shortcut-mux-switch-to-tab-5",
+            KeyboardOperation::MuxSwitchToTab6 => "shortcut-mux-switch-to-tab-6",
+            KeyboardOperation::MuxSwitchToTab7 => "shortcut-mux-switch-to-tab-7",
+            KeyboardOperation::MuxSwitchToTab8 => "shortcut-mux-switch-to-tab-8",
+            KeyboardOperation::MuxSwitchToTab9 => "shortcut-mux-switch-to-tab-9",
         }
     }
 
@@ -369,6 +417,29 @@ impl KeyboardOperation {
             KeyboardOperation::FocusDashboard => "Dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
+            // AH Multiplexer - Pane Operations
+            KeyboardOperation::MuxSplitHorizontal => "Split pane horizontally",
+            KeyboardOperation::MuxSplitVertical => "Split pane vertically",
+            KeyboardOperation::MuxFocusLeft => "Focus pane to the left",
+            KeyboardOperation::MuxFocusRight => "Focus pane to the right",
+            KeyboardOperation::MuxFocusUp => "Focus pane above",
+            KeyboardOperation::MuxFocusDown => "Focus pane below",
+            KeyboardOperation::MuxCloseFocusedPane => "Close focused pane",
+            KeyboardOperation::MuxToggleZoom => "Toggle pane zoom",
+            // AH Multiplexer - Tab Operations
+            KeyboardOperation::MuxNewTab => "Create new tab",
+            KeyboardOperation::MuxCloseTab => "Close current tab",
+            KeyboardOperation::MuxNextTab => "Switch to next tab",
+            KeyboardOperation::MuxPreviousTab => "Switch to previous tab",
+            KeyboardOperation::MuxSwitchToTab1 => "Switch to tab 1",
+            KeyboardOperation::MuxSwitchToTab2 => "Switch to tab 2",
+            KeyboardOperation::MuxSwitchToTab3 => "Switch to tab 3",
+            KeyboardOperation::MuxSwitchToTab4 => "Switch to tab 4",
+            KeyboardOperation::MuxSwitchToTab5 => "Switch to tab 5",
+            KeyboardOperation::MuxSwitchToTab6 => "Switch to tab 6",
+            KeyboardOperation::MuxSwitchToTab7 => "Switch to tab 7",
+            KeyboardOperation::MuxSwitchToTab8 => "Switch to tab 8",
+            KeyboardOperation::MuxSwitchToTab9 => "Switch to tab 9",
         }
     }
 }
@@ -707,6 +778,139 @@ impl KeyBinding {
             Err(_) => false,
         }
     }
+}
+
+/// Keyboard shortcut configuration
+///
+/// Maps keyboard operations to their key bindings. All fields are optional
+/// and will use default values when not specified in configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeymapConfig {
+    pub meta_key: Option<MetaKey>,
+    // Cursor Movement
+    pub move_to_beginning_of_line: Option<Vec<KeyMatcher>>,
+    pub move_to_end_of_line: Option<Vec<KeyMatcher>>,
+    pub move_forward_one_character: Option<Vec<KeyMatcher>>,
+    pub move_backward_one_character: Option<Vec<KeyMatcher>>,
+    pub move_to_next_line: Option<Vec<KeyMatcher>>,
+    pub move_to_next_field: Option<Vec<KeyMatcher>>,
+    pub move_to_previous_field: Option<Vec<KeyMatcher>>,
+    pub dismiss_overlay: Option<Vec<KeyMatcher>>,
+    pub select_word_under_cursor: Option<Vec<KeyMatcher>>,
+    pub move_to_previous_line: Option<Vec<KeyMatcher>>,
+    pub move_forward_one_word: Option<Vec<KeyMatcher>>,
+    pub move_backward_one_word: Option<Vec<KeyMatcher>>,
+    pub move_to_beginning_of_sentence: Option<Vec<KeyMatcher>>,
+    pub move_to_end_of_sentence: Option<Vec<KeyMatcher>>,
+    pub scroll_down_one_screen: Option<Vec<KeyMatcher>>,
+    pub scroll_up_one_screen: Option<Vec<KeyMatcher>>,
+    pub recenter_screen_on_cursor: Option<Vec<KeyMatcher>>,
+    pub move_to_beginning_of_document: Option<Vec<KeyMatcher>>,
+    pub move_to_end_of_document: Option<Vec<KeyMatcher>>,
+    pub move_to_beginning_of_paragraph: Option<Vec<KeyMatcher>>,
+    pub move_to_end_of_paragraph: Option<Vec<KeyMatcher>>,
+    pub go_to_line_number: Option<Vec<KeyMatcher>>,
+    pub move_to_matching_parenthesis: Option<Vec<KeyMatcher>>,
+    // Delete Operations
+    pub delete_character_forward: Option<Vec<KeyMatcher>>,
+    pub delete_character_backward: Option<Vec<KeyMatcher>>,
+    pub delete_word_forward: Option<Vec<KeyMatcher>>,
+    pub delete_word_backward: Option<Vec<KeyMatcher>>,
+    pub delete_to_end_of_line: Option<Vec<KeyMatcher>>,
+    pub delete_to_beginning_of_line: Option<Vec<KeyMatcher>>,
+    // Clipboard Operations
+    pub cut: Option<Vec<KeyMatcher>>,
+    pub copy: Option<Vec<KeyMatcher>>,
+    pub paste: Option<Vec<KeyMatcher>>,
+    pub cycle_through_clipboard: Option<Vec<KeyMatcher>>,
+    // Transpose Operations
+    pub transpose_characters: Option<Vec<KeyMatcher>>,
+    pub transpose_words: Option<Vec<KeyMatcher>>,
+    // Undo/Redo
+    pub undo: Option<Vec<KeyMatcher>>,
+    pub redo: Option<Vec<KeyMatcher>>,
+    // Editing
+    pub open_new_line: Option<Vec<KeyMatcher>>,
+    pub indent_or_complete: Option<Vec<KeyMatcher>>,
+    pub toggle_insert_mode: Option<Vec<KeyMatcher>>,
+    // Case Conversion
+    pub uppercase_word: Option<Vec<KeyMatcher>>,
+    pub lowercase_word: Option<Vec<KeyMatcher>>,
+    pub capitalize_word: Option<Vec<KeyMatcher>>,
+    // Paragraph Operations
+    pub justify_paragraph: Option<Vec<KeyMatcher>>,
+    pub join_lines: Option<Vec<KeyMatcher>>,
+    // Snapshot Navigation
+    pub move_to_next_snapshot: Option<Vec<KeyMatcher>>,
+    pub move_to_previous_snapshot: Option<Vec<KeyMatcher>>,
+    // Formatting
+    pub bold: Option<Vec<KeyMatcher>>,
+    pub italic: Option<Vec<KeyMatcher>>,
+    pub underline: Option<Vec<KeyMatcher>>,
+    // Line Operations
+    pub toggle_comment: Option<Vec<KeyMatcher>>,
+    pub duplicate_line_selection: Option<Vec<KeyMatcher>>,
+    pub move_line_up: Option<Vec<KeyMatcher>>,
+    pub move_line_down: Option<Vec<KeyMatcher>>,
+    pub indent_region: Option<Vec<KeyMatcher>>,
+    pub dedent_region: Option<Vec<KeyMatcher>>,
+    // Search Operations
+    pub incremental_search_forward: Option<Vec<KeyMatcher>>,
+    pub incremental_search_backward: Option<Vec<KeyMatcher>>,
+    pub find_and_replace: Option<Vec<KeyMatcher>>,
+    pub find_and_replace_with_regex: Option<Vec<KeyMatcher>>,
+    pub find_next: Option<Vec<KeyMatcher>>,
+    pub find_previous: Option<Vec<KeyMatcher>>,
+    // Selection
+    pub set_mark: Option<Vec<KeyMatcher>>,
+    pub select_all: Option<Vec<KeyMatcher>>,
+    // Value Adjustment
+    pub increment_value: Option<Vec<KeyMatcher>>,
+    pub decrement_value: Option<Vec<KeyMatcher>>,
+    // Navigation
+    pub navigate_up: Option<Vec<KeyMatcher>>,
+    pub navigate_down: Option<Vec<KeyMatcher>>,
+    pub navigate_left: Option<Vec<KeyMatcher>>,
+    pub navigate_right: Option<Vec<KeyMatcher>>,
+    // Task Operations
+    pub draft_new_task: Option<Vec<KeyMatcher>>,
+    pub show_launch_options: Option<Vec<KeyMatcher>>,
+    pub launch_and_focus: Option<Vec<KeyMatcher>>,
+    pub launch_in_split_view: Option<Vec<KeyMatcher>>,
+    pub launch_in_split_view_and_focus: Option<Vec<KeyMatcher>>,
+    pub launch_in_horizontal_split: Option<Vec<KeyMatcher>>,
+    pub launch_in_vertical_split: Option<Vec<KeyMatcher>>,
+    pub activate_current_item: Option<Vec<KeyMatcher>>,
+    pub delete_current_task: Option<Vec<KeyMatcher>>,
+    pub focus_dashboard: Option<Vec<KeyMatcher>>,
+    // Global Navigation
+    /// Open the global repository switcher modal (Ctrl+R)
+    pub open_repository_switcher: Option<Vec<KeyMatcher>>,
+    /// Open the global branch switcher modal (Ctrl+Shift+B)
+    pub open_branch_switcher: Option<Vec<KeyMatcher>>,
+    // AH Multiplexer - Pane Operations
+    pub mux_split_horizontal: Option<Vec<KeyMatcher>>,
+    pub mux_split_vertical: Option<Vec<KeyMatcher>>,
+    pub mux_focus_left: Option<Vec<KeyMatcher>>,
+    pub mux_focus_right: Option<Vec<KeyMatcher>>,
+    pub mux_focus_up: Option<Vec<KeyMatcher>>,
+    pub mux_focus_down: Option<Vec<KeyMatcher>>,
+    pub mux_close_focused_pane: Option<Vec<KeyMatcher>>,
+    pub mux_toggle_zoom: Option<Vec<KeyMatcher>>,
+    // AH Multiplexer - Tab Operations
+    pub mux_new_tab: Option<Vec<KeyMatcher>>,
+    pub mux_close_tab: Option<Vec<KeyMatcher>>,
+    pub mux_next_tab: Option<Vec<KeyMatcher>>,
+    pub mux_previous_tab: Option<Vec<KeyMatcher>>,
+    pub mux_switch_to_tab_1: Option<Vec<KeyMatcher>>,
+    pub mux_switch_to_tab_2: Option<Vec<KeyMatcher>>,
+    pub mux_switch_to_tab_3: Option<Vec<KeyMatcher>>,
+    pub mux_switch_to_tab_4: Option<Vec<KeyMatcher>>,
+    pub mux_switch_to_tab_5: Option<Vec<KeyMatcher>>,
+    pub mux_switch_to_tab_6: Option<Vec<KeyMatcher>>,
+    pub mux_switch_to_tab_7: Option<Vec<KeyMatcher>>,
+    pub mux_switch_to_tab_8: Option<Vec<KeyMatcher>>,
+    pub mux_switch_to_tab_9: Option<Vec<KeyMatcher>>,
 }
 
 impl KeymapConfig {
@@ -1114,6 +1318,92 @@ impl KeymapConfig {
                 KeyboardOperation::OpenBranchSwitcher,
                 vec!["Ctrl+Shift+B".to_string(), "Cmd+Shift+B".to_string()],
             ),
+            // AH Multiplexer - Pane Operations
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSplitHorizontal,
+                vec!["Ctrl+Shift+H".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSplitVertical,
+                vec!["Ctrl+Shift+V".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxFocusLeft,
+                vec!["Ctrl+Shift+Left".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxFocusRight,
+                vec!["Ctrl+Shift+Right".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxFocusUp,
+                vec!["Alt+Shift+Up".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxFocusDown,
+                vec!["Alt+Shift+Down".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxCloseFocusedPane,
+                vec!["Ctrl+Shift+W".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxToggleZoom,
+                vec!["Ctrl+Shift+Z".to_string()],
+            ),
+            // AH Multiplexer - Tab Operations
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxNewTab,
+                vec!["Ctrl+Shift+T".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxCloseTab,
+                vec!["Ctrl+Shift+Q".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxNextTab,
+                vec!["Ctrl+Tab".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxPreviousTab,
+                vec!["Ctrl+Shift+Tab".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSwitchToTab1,
+                vec!["Ctrl+1".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSwitchToTab2,
+                vec!["Ctrl+2".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSwitchToTab3,
+                vec!["Ctrl+3".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSwitchToTab4,
+                vec!["Ctrl+4".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSwitchToTab5,
+                vec!["Ctrl+5".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSwitchToTab6,
+                vec!["Ctrl+6".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSwitchToTab7,
+                vec!["Ctrl+7".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSwitchToTab8,
+                vec!["Ctrl+8".to_string()],
+            ),
+            KeyboardOperationDefinition::new(
+                KeyboardOperation::MuxSwitchToTab9,
+                vec!["Ctrl+9".to_string()],
+            ),
         ]
     }
 
@@ -1206,6 +1496,29 @@ impl KeymapConfig {
             KeyboardOperation::NavigateRight => &self.navigate_right,
             KeyboardOperation::OpenRepositorySwitcher => &self.open_repository_switcher,
             KeyboardOperation::OpenBranchSwitcher => &self.open_branch_switcher,
+            // AH Multiplexer - Pane Operations
+            KeyboardOperation::MuxSplitHorizontal => &self.mux_split_horizontal,
+            KeyboardOperation::MuxSplitVertical => &self.mux_split_vertical,
+            KeyboardOperation::MuxFocusLeft => &self.mux_focus_left,
+            KeyboardOperation::MuxFocusRight => &self.mux_focus_right,
+            KeyboardOperation::MuxFocusUp => &self.mux_focus_up,
+            KeyboardOperation::MuxFocusDown => &self.mux_focus_down,
+            KeyboardOperation::MuxCloseFocusedPane => &self.mux_close_focused_pane,
+            KeyboardOperation::MuxToggleZoom => &self.mux_toggle_zoom,
+            // AH Multiplexer - Tab Operations
+            KeyboardOperation::MuxNewTab => &self.mux_new_tab,
+            KeyboardOperation::MuxCloseTab => &self.mux_close_tab,
+            KeyboardOperation::MuxNextTab => &self.mux_next_tab,
+            KeyboardOperation::MuxPreviousTab => &self.mux_previous_tab,
+            KeyboardOperation::MuxSwitchToTab1 => &self.mux_switch_to_tab_1,
+            KeyboardOperation::MuxSwitchToTab2 => &self.mux_switch_to_tab_2,
+            KeyboardOperation::MuxSwitchToTab3 => &self.mux_switch_to_tab_3,
+            KeyboardOperation::MuxSwitchToTab4 => &self.mux_switch_to_tab_4,
+            KeyboardOperation::MuxSwitchToTab5 => &self.mux_switch_to_tab_5,
+            KeyboardOperation::MuxSwitchToTab6 => &self.mux_switch_to_tab_6,
+            KeyboardOperation::MuxSwitchToTab7 => &self.mux_switch_to_tab_7,
+            KeyboardOperation::MuxSwitchToTab8 => &self.mux_switch_to_tab_8,
+            KeyboardOperation::MuxSwitchToTab9 => &self.mux_switch_to_tab_9,
         };
 
         if let Some(bindings) = bindings {
@@ -1398,6 +1711,53 @@ impl KeymapConfig {
             KeyboardOperation::OpenBranchSwitcher => {
                 self.open_branch_switcher.clone().unwrap_or_default()
             }
+            // AH Multiplexer - Pane Operations
+            KeyboardOperation::MuxSplitHorizontal => {
+                self.mux_split_horizontal.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxSplitVertical => {
+                self.mux_split_vertical.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxFocusLeft => self.mux_focus_left.clone().unwrap_or_default(),
+            KeyboardOperation::MuxFocusRight => self.mux_focus_right.clone().unwrap_or_default(),
+            KeyboardOperation::MuxFocusUp => self.mux_focus_up.clone().unwrap_or_default(),
+            KeyboardOperation::MuxFocusDown => self.mux_focus_down.clone().unwrap_or_default(),
+            KeyboardOperation::MuxCloseFocusedPane => {
+                self.mux_close_focused_pane.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxToggleZoom => self.mux_toggle_zoom.clone().unwrap_or_default(),
+            // AH Multiplexer - Tab Operations
+            KeyboardOperation::MuxNewTab => self.mux_new_tab.clone().unwrap_or_default(),
+            KeyboardOperation::MuxCloseTab => self.mux_close_tab.clone().unwrap_or_default(),
+            KeyboardOperation::MuxNextTab => self.mux_next_tab.clone().unwrap_or_default(),
+            KeyboardOperation::MuxPreviousTab => self.mux_previous_tab.clone().unwrap_or_default(),
+            KeyboardOperation::MuxSwitchToTab1 => {
+                self.mux_switch_to_tab_1.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxSwitchToTab2 => {
+                self.mux_switch_to_tab_2.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxSwitchToTab3 => {
+                self.mux_switch_to_tab_3.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxSwitchToTab4 => {
+                self.mux_switch_to_tab_4.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxSwitchToTab5 => {
+                self.mux_switch_to_tab_5.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxSwitchToTab6 => {
+                self.mux_switch_to_tab_6.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxSwitchToTab7 => {
+                self.mux_switch_to_tab_7.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxSwitchToTab8 => {
+                self.mux_switch_to_tab_8.clone().unwrap_or_default()
+            }
+            KeyboardOperation::MuxSwitchToTab9 => {
+                self.mux_switch_to_tab_9.clone().unwrap_or_default()
+            }
         }
     }
 }
@@ -1506,6 +1866,29 @@ impl Default for KeymapConfig {
             focus_dashboard: None,
             open_repository_switcher: None,
             open_branch_switcher: None,
+            // AH Multiplexer - Pane Operations
+            mux_split_horizontal: None,
+            mux_split_vertical: None,
+            mux_focus_left: None,
+            mux_focus_right: None,
+            mux_focus_up: None,
+            mux_focus_down: None,
+            mux_close_focused_pane: None,
+            mux_toggle_zoom: None,
+            // AH Multiplexer - Tab Operations
+            mux_new_tab: None,
+            mux_close_tab: None,
+            mux_next_tab: None,
+            mux_previous_tab: None,
+            mux_switch_to_tab_1: None,
+            mux_switch_to_tab_2: None,
+            mux_switch_to_tab_3: None,
+            mux_switch_to_tab_4: None,
+            mux_switch_to_tab_5: None,
+            mux_switch_to_tab_6: None,
+            mux_switch_to_tab_7: None,
+            mux_switch_to_tab_8: None,
+            mux_switch_to_tab_9: None,
         };
 
         // Populate the config with parsed default bindings
@@ -1697,124 +2080,59 @@ impl Default for KeymapConfig {
                     KeyboardOperation::OpenBranchSwitcher => {
                         config.open_branch_switcher = Some(matchers)
                     }
+                    // AH Multiplexer - Pane Operations
+                    KeyboardOperation::MuxSplitHorizontal => {
+                        config.mux_split_horizontal = Some(matchers)
+                    }
+                    KeyboardOperation::MuxSplitVertical => {
+                        config.mux_split_vertical = Some(matchers)
+                    }
+                    KeyboardOperation::MuxFocusLeft => config.mux_focus_left = Some(matchers),
+                    KeyboardOperation::MuxFocusRight => config.mux_focus_right = Some(matchers),
+                    KeyboardOperation::MuxFocusUp => config.mux_focus_up = Some(matchers),
+                    KeyboardOperation::MuxFocusDown => config.mux_focus_down = Some(matchers),
+                    KeyboardOperation::MuxCloseFocusedPane => {
+                        config.mux_close_focused_pane = Some(matchers)
+                    }
+                    KeyboardOperation::MuxToggleZoom => config.mux_toggle_zoom = Some(matchers),
+                    // AH Multiplexer - Tab Operations
+                    KeyboardOperation::MuxNewTab => config.mux_new_tab = Some(matchers),
+                    KeyboardOperation::MuxCloseTab => config.mux_close_tab = Some(matchers),
+                    KeyboardOperation::MuxNextTab => config.mux_next_tab = Some(matchers),
+                    KeyboardOperation::MuxPreviousTab => config.mux_previous_tab = Some(matchers),
+                    KeyboardOperation::MuxSwitchToTab1 => {
+                        config.mux_switch_to_tab_1 = Some(matchers)
+                    }
+                    KeyboardOperation::MuxSwitchToTab2 => {
+                        config.mux_switch_to_tab_2 = Some(matchers)
+                    }
+                    KeyboardOperation::MuxSwitchToTab3 => {
+                        config.mux_switch_to_tab_3 = Some(matchers)
+                    }
+                    KeyboardOperation::MuxSwitchToTab4 => {
+                        config.mux_switch_to_tab_4 = Some(matchers)
+                    }
+                    KeyboardOperation::MuxSwitchToTab5 => {
+                        config.mux_switch_to_tab_5 = Some(matchers)
+                    }
+                    KeyboardOperation::MuxSwitchToTab6 => {
+                        config.mux_switch_to_tab_6 = Some(matchers)
+                    }
+                    KeyboardOperation::MuxSwitchToTab7 => {
+                        config.mux_switch_to_tab_7 = Some(matchers)
+                    }
+                    KeyboardOperation::MuxSwitchToTab8 => {
+                        config.mux_switch_to_tab_8 = Some(matchers)
+                    }
+                    KeyboardOperation::MuxSwitchToTab9 => {
+                        config.mux_switch_to_tab_9 = Some(matchers)
+                    }
                 }
             }
         }
 
         config
     }
-}
-
-/// Keyboard shortcuts configuration section
-#[derive(Debug, Clone, PartialEq)]
-pub struct KeymapConfig {
-    pub meta_key: Option<MetaKey>,
-
-    // Cursor Movement
-    pub move_to_beginning_of_line: Option<Vec<KeyMatcher>>,
-    pub move_to_end_of_line: Option<Vec<KeyMatcher>>,
-    pub move_forward_one_character: Option<Vec<KeyMatcher>>,
-    pub move_backward_one_character: Option<Vec<KeyMatcher>>,
-    pub move_to_next_line: Option<Vec<KeyMatcher>>,
-    pub move_to_next_field: Option<Vec<KeyMatcher>>,
-    pub move_to_previous_field: Option<Vec<KeyMatcher>>,
-    pub dismiss_overlay: Option<Vec<KeyMatcher>>,
-    pub select_word_under_cursor: Option<Vec<KeyMatcher>>,
-    pub move_to_previous_line: Option<Vec<KeyMatcher>>,
-    pub move_forward_one_word: Option<Vec<KeyMatcher>>,
-    pub move_backward_one_word: Option<Vec<KeyMatcher>>,
-    pub move_to_beginning_of_sentence: Option<Vec<KeyMatcher>>,
-    pub move_to_end_of_sentence: Option<Vec<KeyMatcher>>,
-    pub scroll_down_one_screen: Option<Vec<KeyMatcher>>,
-    pub scroll_up_one_screen: Option<Vec<KeyMatcher>>,
-    pub recenter_screen_on_cursor: Option<Vec<KeyMatcher>>,
-    pub move_to_beginning_of_document: Option<Vec<KeyMatcher>>,
-    pub move_to_end_of_document: Option<Vec<KeyMatcher>>,
-    pub move_to_beginning_of_paragraph: Option<Vec<KeyMatcher>>,
-    pub move_to_end_of_paragraph: Option<Vec<KeyMatcher>>,
-    pub go_to_line_number: Option<Vec<KeyMatcher>>,
-    pub move_to_matching_parenthesis: Option<Vec<KeyMatcher>>,
-
-    // Editing and Deletion
-    pub delete_character_forward: Option<Vec<KeyMatcher>>,
-    pub delete_character_backward: Option<Vec<KeyMatcher>>,
-    pub delete_word_forward: Option<Vec<KeyMatcher>>,
-    pub delete_word_backward: Option<Vec<KeyMatcher>>,
-    pub delete_to_end_of_line: Option<Vec<KeyMatcher>>,
-    pub cut: Option<Vec<KeyMatcher>>,
-    pub copy: Option<Vec<KeyMatcher>>,
-    pub paste: Option<Vec<KeyMatcher>>,
-    pub cycle_through_clipboard: Option<Vec<KeyMatcher>>,
-    pub transpose_characters: Option<Vec<KeyMatcher>>,
-    pub transpose_words: Option<Vec<KeyMatcher>>,
-    pub undo: Option<Vec<KeyMatcher>>,
-    pub redo: Option<Vec<KeyMatcher>>,
-    pub open_new_line: Option<Vec<KeyMatcher>>,
-    pub indent_or_complete: Option<Vec<KeyMatcher>>,
-    pub delete_to_beginning_of_line: Option<Vec<KeyMatcher>>,
-    pub toggle_insert_mode: Option<Vec<KeyMatcher>>,
-
-    // Text Transformation
-    pub uppercase_word: Option<Vec<KeyMatcher>>,
-    pub lowercase_word: Option<Vec<KeyMatcher>>,
-    pub capitalize_word: Option<Vec<KeyMatcher>>,
-    pub justify_paragraph: Option<Vec<KeyMatcher>>,
-    pub join_lines: Option<Vec<KeyMatcher>>,
-
-    // Session Viewer Task Entry
-    pub move_to_next_snapshot: Option<Vec<KeyMatcher>>,
-    pub move_to_previous_snapshot: Option<Vec<KeyMatcher>>,
-
-    // Formatting (Markdown Style)
-    pub bold: Option<Vec<KeyMatcher>>,
-    pub italic: Option<Vec<KeyMatcher>>,
-    pub underline: Option<Vec<KeyMatcher>>,
-
-    // Code Editing
-    pub toggle_comment: Option<Vec<KeyMatcher>>,
-    pub duplicate_line_selection: Option<Vec<KeyMatcher>>,
-    pub move_line_up: Option<Vec<KeyMatcher>>,
-    pub move_line_down: Option<Vec<KeyMatcher>>,
-    pub indent_region: Option<Vec<KeyMatcher>>,
-    pub dedent_region: Option<Vec<KeyMatcher>>,
-
-    // Search and Replace
-    pub incremental_search_forward: Option<Vec<KeyMatcher>>,
-    pub incremental_search_backward: Option<Vec<KeyMatcher>>,
-    pub find_and_replace: Option<Vec<KeyMatcher>>,
-    pub find_and_replace_with_regex: Option<Vec<KeyMatcher>>,
-    pub find_next: Option<Vec<KeyMatcher>>,
-    pub find_previous: Option<Vec<KeyMatcher>>,
-
-    // Mark and Region
-    pub set_mark: Option<Vec<KeyMatcher>>,
-    pub select_all: Option<Vec<KeyMatcher>>,
-    pub increment_value: Option<Vec<KeyMatcher>>,
-    pub decrement_value: Option<Vec<KeyMatcher>>,
-
-    // Navigation
-    pub navigate_up: Option<Vec<KeyMatcher>>,
-    pub navigate_down: Option<Vec<KeyMatcher>>,
-    pub navigate_left: Option<Vec<KeyMatcher>>,
-    pub navigate_right: Option<Vec<KeyMatcher>>,
-
-    // Application Actions
-    pub draft_new_task: Option<Vec<KeyMatcher>>,
-    pub show_launch_options: Option<Vec<KeyMatcher>>,
-    pub launch_and_focus: Option<Vec<KeyMatcher>>,
-    pub launch_in_split_view: Option<Vec<KeyMatcher>>,
-    pub launch_in_split_view_and_focus: Option<Vec<KeyMatcher>>,
-    pub launch_in_horizontal_split: Option<Vec<KeyMatcher>>,
-    pub launch_in_vertical_split: Option<Vec<KeyMatcher>>,
-    pub activate_current_item: Option<Vec<KeyMatcher>>,
-    pub delete_current_task: Option<Vec<KeyMatcher>>,
-    pub focus_dashboard: Option<Vec<KeyMatcher>>,
-
-    // Global Navigation
-    /// Open the global repository switcher modal (Ctrl+R)
-    pub open_repository_switcher: Option<Vec<KeyMatcher>>,
-    /// Open the global branch switcher modal (Ctrl+Shift+B)
-    pub open_branch_switcher: Option<Vec<KeyMatcher>>,
 }
 
 /// Main settings configuration structure
