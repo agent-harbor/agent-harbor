@@ -371,13 +371,32 @@
     :END:
 
     Store StartingPoint metadata in the local SQLite database for persistence
-    across process restarts.
+    across process restarts. The database is a secondary index over the
+    filesystem provider (ZFS/Btrfs/AgentFS/Git) which remains the source of
+    truth for actual snapshot data. Backing snapshots may disappear at any
+    time (manual deletion, crash, external ZFS destroy, disk failure), so
+    all code that reads starting point records MUST handle missing backing
+    snapshots gracefully.
+
+    Self-healing: When any code path discovers that a starting point's
+    backing snapshot no longer exists, it sets a tombstone on the record
+    (status = 'tombstone', tombstoned_at = now). Tombstoned records are
+    excluded from normal queries but retained for diagnostics and audit.
+    A background retention policy (configurable, default 30 days) purges
+    tombstoned records after their retention period expires.
 
 *** Deliverables
-     - [ ] Add starting_points table to ah-state schema
+     - [ ] Add starting_points table to ah-state schema with tombstone support
+           (status column: 'active' | 'tombstone', tombstoned_at nullable timestamp)
      - [ ] Implement CRUD operations for StartingPoint records
+     - [ ] All read paths must verify backing snapshot exists via FsSnapshotProvider;
+           set tombstone if missing (self-healing)
      - [ ] Add indexes for efficient lookup by repo_url, commit
+     - [ ] Add retention_days config option (default: 30) for tombstoned records
+     - [ ] Implement purge_tombstoned_records(retention_days) for GC
      - [ ] Migration script for existing databases
+     - [ ] Update specs/Public/State-Persistence.md with starting_points table
+     - [ ] Update specs/Public/Proposed-Database-Schema.md with starting_points table
 
 *** Verification
      - test_name: test_db_starting_point_insert
@@ -395,18 +414,42 @@
        description: Delete starting point removes record
        status: pending
 
+     - test_name: test_db_starting_point_tombstone_on_missing_snapshot
+       file: crates/ah-state/src/starting_points.rs
+       description: Reading a starting point whose backing snapshot is missing sets tombstone
+       status: pending
+
+     - test_name: test_db_starting_point_tombstone_excluded_from_queries
+       file: crates/ah-state/src/starting_points.rs
+       description: Tombstoned records are excluded from list/find operations
+       status: pending
+
+     - test_name: test_db_starting_point_purge_expired_tombstones
+       file: crates/ah-state/src/starting_points.rs
+       description: Tombstoned records older than retention period are purged
+       status: pending
+
      - test_name: test_db_migration_starting_points
        file: crates/ah-state/tests/migrations.rs
        description: Migration adds starting_points table correctly
        status: pending
 
 *** Implementation Details
+     The starting_points table is a secondary index over the filesystem
+     provider. The provider owns the actual snapshot data; the database
+     stores metadata for fast queries. All read paths (list, find, get,
+     prepare_workspace) must verify the backing snapshot still exists and
+     tombstone the record if it doesn't. This self-healing approach avoids
+     the need for a separate reconciliation process, though ah gc also
+     performs a full reconciliation sweep.
 
 *** Key Source Files
      - crates/ah-state/src/starting_points.rs
      - crates/ah-state/migrations/
 
 *** Outstanding Tasks
+     - [ ] Update specs/Public/State-Persistence.md with starting_points table and tombstone semantics
+     - [ ] Update specs/Public/Proposed-Database-Schema.md with starting_points table
 
 ** M8: Replace SnapshotCache with StartingPointProvider in REST Server
     :PROPERTIES:
