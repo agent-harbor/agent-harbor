@@ -336,6 +336,15 @@ impl AgentStatusArgs {
                 let truncated = if e.truncated { " (truncated)" } else { "" };
                 println!("[{}] DIFF: {}{}", timestamp, path, truncated);
             }
+            SessionEvent::Workspace(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let mount_path = e
+                    .mount_path
+                    .as_ref()
+                    .map(|p| String::from_utf8_lossy(p).to_string())
+                    .unwrap_or_else(|| "N/A".to_string());
+                println!("[{}] WORKSPACE: {} ({:?})", timestamp, mount_path, e.status);
+            }
         }
     }
 }
