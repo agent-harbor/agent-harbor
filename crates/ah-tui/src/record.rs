@@ -1442,12 +1442,19 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // that we can log the event before exiting — without a handler the kernel
     // would kill the recorder silently, making post-mortem analysis very hard.
     // (See DS-160: tmux pane closure sends SIGHUP to the session leader.)
+    #[cfg(unix)]
     let _sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
         .context("Failed to set up SIGINT handler")?;
+    #[cfg(unix)]
     let _sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
         .context("Failed to set up SIGTERM handler")?;
+    #[cfg(unix)]
     let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
         .context("Failed to set up SIGHUP handler")?;
+    // On Windows, SIGHUP doesn't exist. Use a channel that never sends
+    // so the select! branch compiles but never fires.
+    #[cfg(windows)]
+    let (_sighup_tx, mut sighup) = tokio::sync::mpsc::channel::<()>(1);
 
     debug!("Signal handling set up");
 
