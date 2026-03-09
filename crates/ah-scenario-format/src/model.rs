@@ -1072,6 +1072,16 @@ pub fn extract_text_from_content_block_value(value: &Value) -> Option<String> {
 pub mod validation {
     use super::*;
 
+    /// Check if a path string is absolute in a cross-platform way.
+    ///
+    /// On Windows, `std::path::Path::is_absolute()` returns `false` for Unix-style
+    /// paths like `/workspace/config.json` because it requires a drive letter or UNC
+    /// prefix. Scenario files use Unix-style absolute paths, so we accept a leading
+    /// `/` as absolute on all platforms.
+    fn is_absolute_path_cross_platform(path: &str) -> bool {
+        path.starts_with('/') || Path::new(path).is_absolute()
+    }
+
     /// Validate a rich content block against ACP specification
     pub fn validate_rich_content_block(
         block: &RichContentBlock,
@@ -1158,7 +1168,7 @@ pub mod validation {
                 if path.is_empty() {
                     return Err("Diff path cannot be empty".to_string());
                 }
-                if !Path::new(path).is_absolute() {
+                if !is_absolute_path_cross_platform(path) {
                     return Err("Diff path must be absolute to avoid ambiguity".to_string());
                 }
                 if new_text.is_empty() {
