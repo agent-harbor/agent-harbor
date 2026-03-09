@@ -545,7 +545,7 @@ pub trait StartingPointProvider: Send + Sync {
 
 ### REST Server Integration
 
-The REST server's `TaskExecutor` (`crates/ah-rest-server/src/executor.rs`) currently manages workspace provisioning via `SnapshotCache` (LRU cache keyed by `(repo_url, commit)`, lines 40-118) and `provision_workspace()` (lines 1286-1416, which shells out to `ah agent workspace prepare`). The migration plan (Phase 1 milestones M8-M9) replaces `SnapshotCache` directly with `StartingPointProvider` — no dual-write or shadow validation is needed since both paths create real filesystem snapshots and the existing test suite validates correct behavior after the switch.
+The REST server's `TaskExecutor` (`crates/ah-rest-server/src/executor.rs`) currently manages workspace provisioning via `SnapshotCache` (LRU cache keyed by `(repo_url, commit)`, lines 40-118) and `provision_workspace()` (lines 1286-1416, which shells out to `ah agent workspace prepare`). The migration plan (Phase 1 milestones M8-M9) replaces `SnapshotCache` directly with `StartingPointProvider`. The existing test suite validates correct behavior after the switch.
 
 After migration, `TaskExecutor` will use `StartingPointProvider` for workspace provisioning:
 
