@@ -9,15 +9,18 @@
 //! - `InterposeMode`: DYLD_INSERT_LIBRARIES injection on macOS
 //! - `FuseMode`: FUSE filesystem mount
 //! - `FSKitMode`: Apple FSKit filesystem (macOS 15.4+)
+//! - `WinFspMode`: WinFSP filesystem on Windows
 //!
 //! # Platform Support
 //!
 //! - **macOS**: Interpose, FUSE, and FSKit modes are supported
 //! - **Linux**: Only FUSE mode is supported
+//! - **Windows**: Only WinFSP mode is supported
 
 mod fskit;
 mod fuse;
 mod interpose;
+mod winfsp;
 
 pub use fskit::FSKitMode;
 pub use fskit::is_fskit_extension_active;
@@ -25,6 +28,7 @@ pub use fskit::is_macos_15_4_or_later;
 pub use fskit::supports_fskit;
 pub use fuse::FuseMode;
 pub use interpose::InterposeMode;
+pub use winfsp::WinFspMode;
 
 // Re-export utility functions for macOS interpose mode
 #[cfg(target_os = "macos")]
@@ -33,3 +37,7 @@ pub use interpose::{find_daemon_path, find_dylib_path};
 // Re-export FUSE host path finder for tests
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fuse::find_fuse_host_path;
+
+// Re-export WinFSP host path finder for tests
+#[cfg(target_os = "windows")]
+pub use winfsp::find_winfsp_host_path;

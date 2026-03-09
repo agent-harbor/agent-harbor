@@ -77,6 +77,6 @@ pub use capability::Capability;
 pub use config::{BackstoreSpec, ModeConfig};
 pub use error::AgentFsError;
 pub use mode::AgentFsMode;
-pub use modes::{FSKitMode, FuseMode, InterposeMode};
+pub use modes::{FSKitMode, FuseMode, InterposeMode, WinFspMode};
 pub use output::{CommandOutput, SetupResult};
 pub use transport::{ENV_TRANSPORT, Transport, requested_transport};
