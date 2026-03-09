@@ -26,6 +26,7 @@
         "vt100-0.16.2" = "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=";
         "agent-client-protocol-0.4.7" = "sha256-KL9+U1xbyfPHu7yrTi5KrCu/dLwZdqg/N27tpeFndVE=";
         "winfsp-sys-0.12.1+winfsp-2.1" = "sha256-wy9KqHHrMPFZwC2stBNuOqTSXeVWMzPgJ7LUlyg4s24=";
+        "detours-rs-0.2.0" = "sha256-q3imMpjXKVRw17mzYB4s0lBtZpFwfoU5GobQdGNZJRs=";
       };
 
       # Import AI coding agents musl builds (for cross-distro compatibility)
