@@ -97,10 +97,6 @@ pub fn vm_to_fleet_host(vm: &VmConfig) -> FleetHost {
         os: vm.os,
         tags,
         transports: TransportMethod::preference_order(),
-        address: Some(vm.hostname.clone()),
-        ssh_user: Some(vm.username.clone()),
-        ssh_port: if vm.port != 22 { Some(vm.port) } else { None },
-        ssh_identity: None, // Identity is handled by auth config, not stored in FleetHost
     }
 }
 

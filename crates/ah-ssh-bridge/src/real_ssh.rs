@@ -108,7 +108,7 @@ pub struct HostConfig {
 impl Default for RealSshBridgeConfig {
     fn default() -> Self {
         Self {
-            default_username: whoami::username(),
+            default_username: whoami::username().unwrap_or_else(|_| "unknown".to_string()),
             default_os: OperatingSystem::Linux,
             default_auth: AuthMethod::Agent,
             ssh_config: SshConfig::for_testing(),
