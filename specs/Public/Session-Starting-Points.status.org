@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review spec with stakeholders; begin M0.1 type extraction from ah-domain-types
+  :next_steps: Review spec with stakeholders; begin M0 type extraction from ah-domain-types
   :last_updated: 2026-02-20
   :current_milestone: M0
   :milestone_count: 56
@@ -21,9 +21,22 @@
   SnapshotCache, then extend to new contexts. Each milestone is designed to
   leave the system in a working state with all existing tests passing.
 
+  Two distinct layers (do not conflate):
+  - Layer 1 (low-level FS snapshots): FsSnapshotProvider trait in
+    crates/ah-fs-snapshots-traits/src/lib.rs with implementations in
+    crates/ah-fs-snapshots/src/ (ZFS, Btrfs, Git, AgentFS). Pure filesystem
+    operations, no knowledge of repos/commits/builds.
+  - Layer 2 (high-level starting points): Currently SnapshotCache +
+    TaskExecutor::provision_workspace() in crates/ah-rest-server/src/executor.rs
+    (lines 40-118 for cache, 1286-1416 for provisioning) and auto-snapshot
+    logic in crates/ah-rest-server/src/auto_snapshot.rs. This is the code
+    being generalized into the new StartingPointProvider trait.
+
   Key insight: With the long-lived environment model (VMs and containers stay
   alive during development), starting points are always filesystem snapshots
-  inside the environment, using the same FsSnapshotProvider abstractions.
+  inside the environment. The low-level FsSnapshotProvider handles the actual
+  snapshot operations; the new StartingPointProvider manages the higher-level
+  repo-aware build caching, selection, and lifecycle.
 
 * Milestones
 
@@ -41,6 +54,14 @@
 
     Extract the data types currently embedded in REST server's executor.rs
     into ah-domain-types. Pure refactoring, no behavior change.
+
+    Existing code to study:
+    - crates/ah-rest-server/src/executor.rs: SnapshotCache struct (lines 40-118)
+      contains the (repo_url, commit) -> (path, timestamp, size) mapping that
+      informs the StartingPoint data model.
+    - crates/ah-fs-snapshots-traits/src/lib.rs: SnapshotRef and SnapshotInfo
+      types (lines 55-76) are the low-level counterparts; StartingPoint adds
+      repo/commit/build awareness on top.
 
 *** Deliverables
      - [ ] Define StartingPointId type (newtype over String/Ulid)
@@ -76,11 +97,22 @@
     Define the trait interface based on what SnapshotCache already does.
     Start with read-only operations only to minimize risk.
 
+    This is a Layer 2 trait (repo/build-aware), NOT a Layer 1 trait.
+    It does NOT duplicate FsSnapshotProvider. Instead it wraps
+    FsSnapshotProvider and adds repo+commit+build lifecycle semantics.
+
+    Existing code to study:
+    - crates/ah-rest-server/src/executor.rs: SnapshotCache::get_snapshot()
+      (line 67) and add_snapshot() (line 75) show the current query patterns.
+    - crates/ah-fs-snapshots-traits/src/lib.rs: FsSnapshotProvider trait
+      (lines 92-157) is the low-level layer this builds on.
+
 *** Deliverables
      - [ ] Define StartingPointProvider trait in ah-core
      - [ ] Include: list(), find(), get(), storage_stats()
      - [ ] Do NOT include mutating operations yet
      - [ ] Document trait methods with expected semantics
+     - [ ] Document the relationship to FsSnapshotProvider (Layer 1 vs Layer 2)
 
 *** Verification
      - test_name: test_starting_point_provider_trait_compiles
@@ -174,7 +206,15 @@
     :END:
 
     Define the struct and basic delegation pattern without full implementation.
-    This establishes the bridge structure between abstractions.
+    This establishes the bridge between Layer 2 (StartingPointProvider) and
+    Layer 1 (FsSnapshotProvider).
+
+    Existing code to study:
+    - crates/ah-fs-snapshots-traits/src/lib.rs: FsSnapshotProvider trait,
+      SnapshotRef type, PreparedWorkspace type — these are the Layer 1
+      types that HostFsStartingPointProvider wraps.
+    - crates/ah-fs-snapshots/src/lib.rs: provider_for() auto-detection
+      function that selects the best FsSnapshotProvider for a given path.
 
 *** Deliverables
      - [ ] Define HostFsStartingPointProvider struct in ah-core
@@ -323,6 +363,14 @@
 
     Add the injection point for StartingPointProvider without changing any
     behavior. The old code path continues to work unchanged.
+
+    Existing code to modify:
+    - crates/ah-rest-server/src/executor.rs: TaskExecutor struct (line 251)
+      and constructors new()/with_options() (lines 300, 321). Add an
+      optional StartingPointProvider field alongside existing snapshot_cache.
+    - crates/ah-rest-server/src/executor.rs: provision_workspace()
+      (lines 1286-1416) — this method continues to use the old path when
+      provider is None.
 
 *** Deliverables
      - [ ] Add StartingPointProvider field to TaskExecutor (Option type)
@@ -759,7 +807,7 @@
     Add configuration options for cost weights.
 
 *** Deliverables
-     - [ ] Add [session.starting-points.cost-weights] to config schema
+     - [ ] Add [starting-point.cost-weights] to config schema
      - [ ] Add AH_STARTING_POINT_* environment variables
      - [ ] Add --cost-weights CLI flag for override
      - [ ] Document configuration options
@@ -1929,7 +1977,7 @@
 
 *** REST Server Migration Risk
     - Risk: Refactoring SnapshotCache could break existing functionality
-    - Mitigation: Dual-write pattern (M0.7b) validates consistency before switching
+    - Mitigation: Dual-write pattern (M9) validates consistency before switching
     - Mitigation: Feature flag allows quick rollback if issues found
 
 *** Lima/QEMU Compatibility
@@ -1967,22 +2015,22 @@
    The following tracks can proceed in parallel:
 
    - Phase 1 (Extract & Generalize): Foundation work, no external dependencies
-   - Phase 2 (CLI Support): Can start after M0.5b completes
-   - Phase 3 (Cost Selection): Can proceed independently after M0.4
-   - Phase 4 (Devcontainer): Requires M3.1-M3.2 (SandboxExecutor trait)
-   - Phase 5 (VM Sandbox): Requires M4.0a (VmOrchestrator trait)
+   - Phase 2 (CLI Support): Can start after M5 completes
+   - Phase 3 (Cost Selection): Can proceed independently after M3
+   - Phase 4 (Devcontainer): Requires M24-M25 (SandboxExecutor trait)
+   - Phase 5 (VM Sandbox): Requires M31 (VmOrchestrator trait)
 
 ** Within-Phase Parallelization
 
-   - M0.5a-c can be parallelized with M0.6 (DB persistence)
-   - Lima (M4.1a-c), QEMU (M4.2a-b), Hyper-V (M4.3a-b) backends can proceed in parallel
+   - M4-M6 can be parallelized with M7 (DB persistence)
+   - Lima (M34), QEMU (M37), Hyper-V (M38) backends can proceed in parallel
    - Alpine and Ubuntu image work can proceed in parallel
-   - CLI commands (M1.1-M1.7) are independent and can be parallelized
-   - E2E tests (M6.4a-e) are independent and can run in parallel
+   - CLI commands (M12-M18) are independent and can be parallelized
+   - E2E tests (M51-M55) are independent and can run in parallel
 
 ** Critical Path
 
-   M0.1 → M0.2 → M0.4 → M0.5b → M0.7a → M0.7b → M0.7c → M0.7d
+   M0 → M1 → M3 → M5 → M8 → M9 → M10 → M11
 
    This is the minimum path to get the REST server migrated to the new abstraction.
 
