@@ -220,29 +220,62 @@ step_build() {
   echo "" >&2
 }
 
+# Detect the version subdirectory created by electron-builder
+detect_release_version_dir() {
+  local release_dir="$PROJECT_ROOT/electron-app/release"
+  # Find the most recently modified version directory
+  RELEASE_VERSION_DIR=$(find "$release_dir" -mindepth 1 -maxdepth 1 -type d \
+    ! -name '.*' -printf '%T+ %p\n' 2>/dev/null | sort -r | head -1 | cut -d' ' -f2-)
+  if [[ -z "$RELEASE_VERSION_DIR" || ! -d "$RELEASE_VERSION_DIR" ]]; then
+    red "Error: No version directory found in electron-app/release/"
+    exit 1
+  fi
+  echo "  Release dir: $RELEASE_VERSION_DIR" >&2
+}
+
 # -----------------------------------------------------------------------------
 # Step 2: Sign (Azure Key Vault mode only — local mode signs during build)
 # -----------------------------------------------------------------------------
 
 step_sign() {
+  detect_release_version_dir
+
   if [[ "$SIGNING_MODE" == "local" ]]; then
-    blue "Step 2/3: Signing (handled by electron-builder via WIN_CSC_LINK)"
+    blue "Step 2/3: Signing extra resources with signtool (local cert)..."
+
+    # electron-builder signs the main exe and installer, but NOT extra resources
+    # (the bundled Rust CLI binaries). Sign them now.
+    local cli_dir="$RELEASE_VERSION_DIR/win-unpacked/resources/cli"
+    if [[ -d "$cli_dir" ]]; then
+      local pwsh
+      pwsh=$(command -v pwsh.exe 2>/dev/null || command -v powershell.exe)
+
+      while IFS= read -r -d '' file; do
+        echo "  Signing extra resource: $(basename "$file")" >&2
+        "$pwsh" -NoProfile -Command "
+          \$pfxPassword = ConvertTo-SecureString -String '${WIN_CSC_KEY_PASSWORD}' -Force -AsPlainText
+          \$cert = Get-PfxCertificate -FilePath '${WIN_CSC_LINK}' -Password \$pfxPassword
+          Set-AuthenticodeSignature -FilePath '$(cygpath -w "$file")' -Certificate \$cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+        " > /dev/null
+      done < <(find "$cli_dir" -type f -name "*.exe" -print0 2>/dev/null)
+    fi
+
+    green "  Extra resources signed"
     echo "" >&2
     return 0
   fi
 
   blue "Step 2/3: Signing with AzureSignTool..."
 
-  local release_dir="$PROJECT_ROOT/electron-app/release"
   local files_to_sign=()
 
-  # Find all .exe and .msi files in the release directory
+  # Find all .exe and .msi files in the current version's release directory
   while IFS= read -r -d '' file; do
     files_to_sign+=("$file")
-  done < <(find "$release_dir" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
+  done < <(find "$RELEASE_VERSION_DIR" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
 
   if [[ ${#files_to_sign[@]} -eq 0 ]]; then
-    red "Error: No .exe or .msi files found in $release_dir"
+    red "Error: No .exe or .msi files found in $RELEASE_VERSION_DIR"
     red "  Run without --skip-build to build first."
     exit 1
   fi
@@ -273,13 +306,13 @@ step_verify() {
   blue "Step 3/3: Verifying signatures..."
   echo "" >&2
 
-  local release_dir="$PROJECT_ROOT/electron-app/release"
+  # Use the version dir detected in step_sign
   local files_to_verify=()
   local all_valid=true
 
   while IFS= read -r -d '' file; do
     files_to_verify+=("$file")
-  done < <(find "$release_dir" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
+  done < <(find "$RELEASE_VERSION_DIR" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
 
   if [[ ${#files_to_verify[@]} -eq 0 ]]; then
     yellow "No .exe or .msi files found to verify."
@@ -292,8 +325,11 @@ step_verify() {
     local basename
     basename=$(basename "$file")
 
+    local pwsh
+    pwsh=$(command -v pwsh.exe 2>/dev/null || command -v powershell.exe)
+
     local status
-    status=$(powershell.exe -NoProfile -Command "
+    status=$("$pwsh" -NoProfile -Command "
       \$sig = Get-AuthenticodeSignature '${win_path}'
       Write-Output \$sig.Status
     " | tr -d '\r')
@@ -330,15 +366,15 @@ print_summary() {
   green "=========================================="
   echo "" >&2
   echo "Signing mode: $SIGNING_MODE" >&2
-  echo "Release dir:  electron-app/release/" >&2
+  echo "Release dir:  $RELEASE_VERSION_DIR" >&2
   echo "" >&2
 
-  local release_dir="$PROJECT_ROOT/electron-app/release"
+  # Show only the installer files (Setup .exe, .msi)
   while IFS= read -r -d '' file; do
     local size
     size=$(du -h "$file" | cut -f1)
     echo "  $size  $(basename "$file")" >&2
-  done < <(find "$release_dir" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
+  done < <(find "$RELEASE_VERSION_DIR" -maxdepth 1 -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
 
   echo "" >&2
 }
