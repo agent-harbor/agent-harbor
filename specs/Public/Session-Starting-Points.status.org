@@ -72,6 +72,8 @@
      - [ ] Define StartingPoint struct with metadata fields
      - [ ] Define StartingPointRef struct (lightweight reference)
      - [ ] Define StorageStats struct
+     - [ ] Define BuildConfig struct (build-command, env vars, timeout)
+     - [ ] Define StartingPointMode enum (Auto, Clean, Dirty, Specific(StartingPointId))
      - [ ] Add types to crates/ah-domain-types/
 
 *** Verification
@@ -2440,9 +2442,15 @@
 
 *** Deliverables
      - [ ] Implement ah gc --starting-points subcommand
-     - [ ] Remove orphaned starting points
+     - [ ] Full reconciliation sweep: verify all records against backing snapshots
+           via FsSnapshotProvider, tombstone any with missing snapshots
+     - [ ] Purge tombstoned records past their retention period (calls M7's
+           purge_tombstoned_records with configured tombstone-retention)
+     - [ ] Remove orphaned starting points (no associated repository)
      - [ ] Remove starting points older than configured max-age
-     - [ ] Report space reclaimed
+     - [ ] Detect and remove corrupted or incomplete starting points
+           (e.g. partial snapshots from interrupted create operations)
+     - [ ] Report space reclaimed (broken down by category)
      - [ ] Update specs/Public/CLI.md
 
 *** Verification
@@ -2473,6 +2481,24 @@
      - test_name: test_gc_enforces_per_repo_quota
        description: Eviction triggers when a single repository's starting points exceed per-repo-quota, evicts oldest entries for that repo
        test_type: integration (provider with entries exceeding per-repo-quota)
+       mocks: none
+       status: pending
+
+     - test_name: test_gc_purges_expired_tombstones
+       description: GC command purges tombstoned records past the configured tombstone-retention period; records within retention are kept
+       test_type: integration (CLI + provider with tombstoned records at various ages)
+       mocks: none — uses artificially backdated tombstoned_at timestamps
+       status: pending
+
+     - test_name: test_gc_full_sweep_tombstones_missing_snapshots
+       description: GC performs a full reconciliation sweep — checks all active records against backing snapshots via FsSnapshotProvider and tombstones any whose backing snapshot is missing
+       test_type: integration (CLI + provider with records pointing to deleted snapshots)
+       mocks: FsSnapshotProvider stub returning "not found" for specific snapshot IDs — needed to simulate missing backing snapshots without real filesystem deletions
+       status: pending
+
+     - test_name: test_gc_removes_corrupted_starting_points
+       description: GC detects and removes corrupted or incomplete starting points (e.g. partial snapshots from interrupted create operations)
+       test_type: integration (CLI + provider with incomplete snapshot metadata)
        mocks: none
        status: pending
 

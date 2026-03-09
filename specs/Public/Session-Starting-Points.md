@@ -195,7 +195,7 @@ With the long-lived environment model, starting points are always filesystem sna
 | Local (macOS/Linux)     | ZFS/Btrfs/AgentFS/Git                  | See FS-Snapshots-Overview  | Yes         |
 | REST Server             | Same as local + LRU cache              | Delegated to provider      | Yes         |
 | Long-lived devcontainer | ZFS/Btrfs/AgentFS/Git inside container | Container must have CoW FS | Yes         |
-| Long-lived VM (Lima)    | ZFS/Btrfs/AgentFS inside VM            | VM image includes CoW FS   | Yes         |
+| Long-lived VM (Lima)    | ZFS/Btrfs/AgentFS/Git inside VM        | VM image includes CoW FS   | Yes         |
 
 ### Host Filesystem Providers
 
@@ -656,7 +656,7 @@ Long-horizon sessions use dirty starting points for session branching and review
 
 Every execution environment runs its own REST access point with `StartingPointProvider` + `FsSnapshotProvider` internally. The host creates tasks by calling the target environment's REST API:
 
-- **Local (no sandbox)**: The host's own REST access point manages starting points directly.
+- **Local sandbox**: The host's own REST access point manages starting points directly. The agent session runs inside an OS-level sandbox (namespaces/seccomp on Linux, Seatbelt on macOS) — see [Sandboxing-Strategies.md](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md).
 - **Long-lived devcontainer**: A REST access point runs inside the container. The host creates tasks via the container's REST API. Container lifecycle (start/stop/pause/resume via CRIU) is managed by the container runtime, independently of starting point operations.
 - **Long-lived VM**: A REST access point runs inside the VM. The host creates tasks via the VM's REST API. VM lifecycle (boot/stop/pause/resume) is managed by VM orchestrators (Lima, QEMU/KVM, Hyper-V), independently of starting point operations.
 
