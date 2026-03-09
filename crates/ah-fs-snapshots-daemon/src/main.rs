@@ -132,6 +132,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn resolve_daemon_logging_paths(logging: &ah_logging::CliLoggingArgs) -> (PathBuf, PathBuf) {
     let log_dir = logging.log_dir.as_ref().map(PathBuf::from).unwrap_or_else(get_log_directory);
 
