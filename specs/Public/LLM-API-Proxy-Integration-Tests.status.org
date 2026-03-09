@@ -1397,7 +1397,8 @@
     - [X] Add timeout handling for hung processes
     - [X] Create =just test-llm-proxy-e2e= target for running live tests
 
-*** Architecture
+*** Implementation Details
+    *Architecture*
     The test orchestrator manages the full test lifecycle:
 
     #+BEGIN_SRC text
@@ -1412,7 +1413,7 @@
         └── Kill proxy and agent processes
     #+END_SRC
 
-*** Existing ACP Client Code to Reuse
+    *Existing ACP Client Code to Reuse*
 
     The codebase already has ACP client implementations that should be reused:
 
@@ -1439,7 +1440,7 @@
     - =TestAcpClient= for handling agent requests (terminal, filesystem, permissions)
     - =ScenarioAcpMatcher= for validating received events against scenario
 
-*** OpenCode Configuration
+    *OpenCode Configuration*
 
     See [[file:3rd-Party-Agents/OpenCode.md][OpenCode.md § ACP Mode for Integration Testing]] for detailed
     configuration documentation including:
@@ -1547,7 +1548,8 @@
     - [X] Verify PromptResponse with correct StopReason
     - [X] Add comprehensive logging for debugging
 
-*** Test Flow
+*** Implementation Details
+    *Test Flow*
     #+BEGIN_SRC text
     1. Load scenario (tests/scenarios/e2e/simple_text.yaml)
     2. Spawn LLM API Proxy: test-server --port 18081 --scenario-file ...
@@ -1604,7 +1606,8 @@
     - [X] Verify ToolCallUpdate events with correct status progression
     - [X] Test both successful and failed tool executions
 
-*** Tool Call Flow
+*** Implementation Details
+    *Tool Call Flow*
     #+BEGIN_SRC text
     1. Proxy returns response with tool_calls array (OpenAI format)
     2. OpenCode parses tool calls and emits ToolCall events
@@ -1687,7 +1690,8 @@
     - [X] Test thinking blocks appear correctly with Anthropic style
     - [X] Document any API style-specific quirks
 
-*** OpenCode Provider Configuration
+*** Implementation Details
+    *OpenCode Provider Configuration*
     OpenAI-compatible (default):
     #+BEGIN_SRC jsonc
     {
@@ -1785,7 +1789,8 @@
     - [X] Test user follow-up → continuation response flow
     - [X] Verify session_id consistency across turns
 
-*** Multi-Turn Flow
+*** Implementation Details
+    *Multi-Turn Flow*
     #+BEGIN_SRC text
     Turn 1:
       User: "Create a file called test.txt"
@@ -1947,7 +1952,8 @@
    Extend the test infrastructure to support multiple ACP-capable agents beyond OpenCode.
    This enables verifying the LLM API Proxy works correctly with different agent implementations.
 
-*** Available ACP Agents
+*** Implementation Details
+    *Available ACP Agents*
     The following agents support ACP and are available in the nix dev shell:
 
     | Agent         | Binary            | Launch Command          | API Preference | Source               |
@@ -1973,7 +1979,7 @@
     - [ ] Document and handle quirks for each agent (required to pass tests)
     - [ ] Create agent-specific test scenarios where needed
 
-*** Known Agent Quirks
+    *Known Agent Quirks*
 
     Agent quirks must be handled as part of multi-agent support - tests cannot pass
     without proper quirk handling.
@@ -1999,7 +2005,7 @@
     - Configuration via config file vs environment variables
     - May have specific session management behavior
 
-*** AgentBehavior Trait
+    *AgentBehavior Trait*
     #+BEGIN_SRC rust
     pub trait AgentBehavior: Send + Sync {
         /// Expected stop reason when session is cancelled
@@ -2022,7 +2028,7 @@
     }
     #+END_SRC
 
-*** Agent Configuration Requirements
+    *Agent Configuration Requirements*
 
     *Codex (codex-acp)*:
     - Binary: =codex-acp= (from nix-ai-tools)
@@ -2109,7 +2115,8 @@
    against backends expecting another style. This verifies the proxy correctly translates
    between OpenAI and Anthropic formats in both directions.
 
-*** Translation Paths to Test
+*** Implementation Details
+    *Translation Paths to Test*
 
     *Path A: Agent (OpenAI) → Proxy → Backend (Anthropic)*
     - Agent uses OpenAI-compatible API (e.g., Codex, OpenCode with OpenAI config)
@@ -2125,7 +2132,7 @@
     - Proxy translates OpenAI responses back to Anthropic format
     - Agent receives Anthropic-compatible responses
 
-*** Test Matrix
+    *Test Matrix*
     | Agent        | Agent API Style | Backend Mock Style | Path    |
     |--------------|-----------------|-------------------|---------|
     | OpenCode     | OpenAI          | Anthropic         | A       |
@@ -2134,7 +2141,7 @@
     | Claude Code  | Anthropic       | OpenAI            | B       |
     | Goose        | OpenAI          | Anthropic         | A       |
 
-*** Translation Verification Points
+    *Translation Verification Points*
 
     *Request Translation (Agent → Proxy → Backend)*:
     - System message placement (role vs system parameter)
@@ -2299,7 +2306,8 @@
    =ah agent access-point= is started manually and mock-agent is used as downstream.
    This mode bypasses auto-daemonization for predictable test process management.
 
-*** CRITICAL: Process Management - No Auto-Daemonization
+*** Implementation Details
+    *CRITICAL: Process Management - No Auto-Daemonization*
 
     *DO NOT use =ah acp= command in these tests.* The =ah acp= command has auto-daemonization
     which spawns background processes that won't be cleaned up when tests end.
@@ -2342,7 +2350,7 @@
         .spawn()?;
     #+END_SRC
 
-*** Architecture Overview
+    *Architecture Overview*
 
     In direct mode, the test harness manages all processes explicitly:
 
@@ -2367,7 +2375,7 @@
     - Routes messages between client and agent with ID translation
     - Handles session lifecycle (create, load, cancel)
 
-*** Exact CLI Parameters
+    *Exact CLI Parameters*
 
     *Access-Point Launch Command:*
     #+BEGIN_SRC bash
@@ -2400,7 +2408,7 @@
     - [ ] Verify message backlog for session join
     - [ ] Test terminal/create interception
 
-*** Test Scenarios
+    *Test Scenarios*
 
     *Scenario 1: Basic Access-Point Round-Trip*
     - Start access-point with mock-agent as downstream
@@ -2469,7 +2477,8 @@
    Test Agent Harbor's =ah acp= client command which normally auto-spawns daemons.
    This milestone tests the CLIENT behavior, NOT daemon spawning.
 
-*** CRITICAL: Process Management - Test Harness Manages Daemon
+*** Implementation Details
+    *CRITICAL: Process Management - Test Harness Manages Daemon*
 
     *NEVER rely on =ah acp --daemonize auto= in tests.* Auto-daemonization uses
     =setsid()= to detach the daemon, making it impossible to reliably track and kill.
@@ -2521,7 +2530,7 @@
     // Daemon now orphaned - will persist after test ends!
     #+END_SRC
 
-*** What M32 Actually Tests
+    *What M32 Actually Tests*
 
     With the daemon managed by test harness (as access-point), M32 tests:
     - =ah acp --daemonize never=: Client connecting to existing daemon
@@ -2530,7 +2539,7 @@
     - =ah acp= client behavior (stdin/stdout ACP forwarding)
     - Session persistence visible across different =ah acp= client instances
 
-*** Architecture Overview
+    *Architecture Overview*
 
     #+BEGIN_SRC text
     Test Harness (Rust test)
@@ -2545,7 +2554,7 @@
                    (client 2, can join same session)
     #+END_SRC
 
-*** Exact CLI Parameters
+    *Exact CLI Parameters*
 
     *Daemon (test-managed access-point):*
     #+BEGIN_SRC bash
@@ -2566,7 +2575,7 @@
     - =--endpoint=: Socket path to connect to (must already exist)
     - =--daemonize never=: REQUIRED - refuses to spawn daemon if socket missing
 
-*** Daemonization Modes Reference (for understanding, not for use)
+    *Daemonization Modes Reference (for understanding, not for use)*
 
     =--daemonize= option controls =ah acp= behavior:
     - =auto= (default): DANGEROUS in tests - spawns untracked daemon
@@ -2582,7 +2591,7 @@
     - [ ] Test multiple =ah acp= clients connecting to same daemon
     - [ ] Test session visibility across =ah acp= client reconnects
 
-*** Test Scenarios
+    *Test Scenarios*
 
     *Scenario 1: Single Client via ah acp*
     - Start managed access-point (daemon)
@@ -2650,7 +2659,8 @@
    where mock-agent is configured to use the LLM API Proxy for its backend.
    This creates a complete E2E test of the proxy through the Agent Harbor stack.
 
-*** Architecture Overview
+*** Implementation Details
+    *Architecture Overview*
 
     Full integration stack:
 
@@ -2672,7 +2682,7 @@
     - LLM API Proxy translation and response generation
     - End-to-end message flow
 
-*** Test Configuration
+    *Test Configuration*
 
     Process startup order:
     1. Start LLM API Proxy in test-server mode
@@ -2696,7 +2706,7 @@
     - [ ] Verify cross-style translation works through Agent Harbor
     - [ ] Test error propagation through stack
 
-*** Test Scenarios
+    *Test Scenarios*
 
     *Scenario 1: Full Stack Simple Response*
     - Start proxy with simple_text scenario
@@ -2752,7 +2762,8 @@
    common types and helpers that can be selectively used by pair-specific translators,
    without forcing everything through a rigid intermediate representation.
 
-*** Design Philosophy
+*** Implementation Details
+    *Design Philosophy*
 
     Rather than a full IR (which adds complexity without proportional benefit),
     we use a hybrid approach:
@@ -2766,7 +2777,7 @@
     - No forced abstraction tax
     - Each translator remains self-contained and testable
 
-*** Supported API Formats
+    *Supported API Formats*
 
     | Format | Endpoint | Used By |
     |--------|----------|---------|
@@ -2774,7 +2785,7 @@
     | OpenAI Responses | /v1/responses | Codex (GPT-5) |
     | Anthropic Messages | /v1/messages | Claude Code |
 
-*** Translation Matrix
+    *Translation Matrix*
 
     With 3 formats, we need 6 translation directions:
     | From | To | Status | Notes |
@@ -2786,7 +2797,7 @@
     | Anthropic | OpenAI Responses | new | Cross-family |
     | OpenAI Responses | Anthropic | new | Cross-family |
 
-*** Shared Types to Implement
+    *Shared Types to Implement*
 
     #+BEGIN_SRC rust
     // Common vocabulary - not a full IR, just shared types
@@ -2833,7 +2844,7 @@
     }
     #+END_SRC
 
-*** Shared Utility Functions
+    *Shared Utility Functions*
 
     *Extraction helpers* (format → common types):
     - =extract_tools_openai(payload) -> Vec<ToolDef>=
@@ -2863,7 +2874,7 @@
     - [ ] Add comprehensive unit tests for each helper
     - [ ] Document translation limitations and edge cases
 
-*** Unit Test Categories
+    *Unit Test Categories*
 
     *Type Conversion Tests*:
     - ToolDef roundtrip: OpenAI → common → OpenAI
@@ -2917,7 +2928,7 @@
     - crates/llm-api-proxy/src/translation_common/mappings.rs - Mapping tables (new)
     - crates/llm-api-proxy/src/translation_common/tests.rs - Unit tests (new)
 
-*** Implementation References
+    *Implementation References*
 
     *Existing Converter Implementations (study for patterns):*
     - crates/llm-api-proxy/src/converters/openai_to_anthropic.rs - Mature O→A converter
@@ -2953,7 +2964,8 @@
    Unit test request parsing and translation for all format pairs.
    Focus on non-streaming requests first to establish correct structure translation.
 
-*** Request Structure Differences
+*** Implementation Details
+    *Request Structure Differences*
 
     | Aspect | OpenAI Chat | OpenAI Responses | Anthropic |
     |--------|-------------|------------------|-----------|
@@ -2964,7 +2976,7 @@
     | Max tokens | =max_tokens= | =max_output_tokens= | =max_tokens= (required) |
     | Temperature | =temperature= | =temperature= | =temperature= |
 
-*** Message Structure Differences
+    *Message Structure Differences*
 
     *OpenAI Chat*:
     #+BEGIN_SRC json
@@ -2988,7 +3000,7 @@
     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "...", "content": "result"}]}
     #+END_SRC
 
-*** Golden File Test Approach
+    *Golden File Test Approach*
 
     For each translation pair, create:
     1. Input request in source format (=input.json=)
@@ -3007,7 +3019,7 @@
     - [ ] Unit test each translation pair with multiple scenarios
     - [ ] Test edge cases (empty messages, tool-only requests, etc.)
 
-*** Test Scenarios per Pair
+    *Test Scenarios per Pair*
 
     For each of the 6 translation pairs, test:
     1. Simple text message (user only)
@@ -3051,7 +3063,7 @@
     - crates/llm-api-proxy/src/converters/tests/request_translation.rs - Unit tests (new)
     - tests/golden/translation/requests/ - Golden files (new)
 
-*** Implementation References
+    *Implementation References*
 
     *Existing Request Handling:*
     - crates/llm-api-proxy/src/converters/openai_to_anthropic.rs - =convert_request()= function
@@ -3082,7 +3094,8 @@
    Unit test non-streaming response generation and translation for all format pairs.
    Establish correct response structure before tackling streaming complexity.
 
-*** Response Structure Differences
+*** Implementation Details
+    *Response Structure Differences*
 
     | Aspect | OpenAI Chat | OpenAI Responses | Anthropic |
     |--------|-------------|------------------|-----------|
@@ -3092,7 +3105,7 @@
     | Stop reason | =finish_reason= | =status= | =stop_reason= |
     | Usage | =usage.prompt_tokens= | =usage.input_tokens= | =usage.input_tokens= |
 
-*** Stop Reason Mapping
+    *Stop Reason Mapping*
 
     | Semantic | OpenAI Chat | OpenAI Responses | Anthropic |
     |----------|-------------|------------------|-----------|
@@ -3111,7 +3124,7 @@
     - [ ] Test tool call response formatting per format
     - [ ] Test thinking block handling (Anthropic-specific)
 
-*** Test Scenarios per Pair
+    *Test Scenarios per Pair*
 
     1. Simple text response
     2. Response with single tool call
@@ -3152,7 +3165,7 @@
     - crates/llm-api-proxy/src/converters/tests/response_translation.rs - Unit tests (new)
     - tests/golden/translation/responses/ - Golden files (new)
 
-*** Implementation References
+    *Implementation References*
 
     *Existing Response Handling:*
     - crates/llm-api-proxy/src/converters/openai_to_anthropic.rs - =convert_response()= function
@@ -3187,7 +3200,8 @@
    Unit test streaming event generation for all formats. This is the most complex
    translation task due to fundamentally different event models between formats.
 
-*** Streaming Event Model Differences
+*** Implementation Details
+    *Streaming Event Model Differences*
 
     *OpenAI Chat Streaming*:
     #+BEGIN_SRC text
@@ -3234,7 +3248,7 @@
     data: {"type":"message_stop"}
     #+END_SRC
 
-*** Streaming Tool Calls
+    *Streaming Tool Calls*
 
     Tool call streaming is particularly complex:
     - OpenAI: Streams function arguments incrementally in =delta.tool_calls[].function.arguments=
@@ -3246,7 +3260,7 @@
     - Tracking tool call indices
     - Synthesizing start/stop events when format doesn't have them
 
-*** Stateful Streaming Translator
+    *Stateful Streaming Translator*
 
     #+BEGIN_SRC rust
     /// Stateful translator for streaming events
@@ -3277,7 +3291,7 @@
     - [ ] Test SSE formatting correctness per format
     - [ ] Test event ordering and completeness
 
-*** Test Scenarios
+    *Test Scenarios*
 
     1. Simple text streaming (verify delta accumulation)
     2. Multi-chunk tool call arguments
@@ -3323,7 +3337,7 @@
     - crates/llm-api-proxy/src/converters/streaming_translators.rs - Stateful translators (new)
     - crates/llm-api-proxy/src/converters/tests/streaming_translation.rs - Unit tests (new)
 
-*** Implementation References
+    *Implementation References*
 
     *Existing Streaming Implementations:*
     - crates/llm-api-proxy/src/proxy/sse.rs - SSE parsing and event handling
@@ -3361,7 +3375,8 @@
    Implement and test the 4 new translation pairs involving OpenAI Responses API.
    The existing OpenAI Chat ↔ Anthropic translation is covered by M28.
 
-*** New Translation Pairs
+*** Implementation Details
+    *New Translation Pairs*
 
     | Pair | Complexity | Notes |
     |------|------------|-------|
@@ -3370,7 +3385,7 @@
     | Anthropic → Responses | Medium | Cross-family, different conventions |
     | Responses → Anthropic | Medium | Cross-family, thinking blocks |
 
-*** OpenAI Family Translations (Chat ↔ Responses)
+    *OpenAI Family Translations (Chat ↔ Responses)*
 
     These are relatively straightforward since they're the same family:
     - Message structure: =messages= ↔ =input= with type wrappers
@@ -3378,7 +3393,7 @@
     - Tool calls: =tool_calls= array ↔ =function_call= items
     - Streaming: Different event names but similar semantics
 
-*** Cross-Family Translations (Responses ↔ Anthropic)
+    *Cross-Family Translations (Responses ↔ Anthropic)*
 
     More complex due to different philosophies:
     - Content structure: Typed items vs content blocks
@@ -3434,7 +3449,7 @@
     - crates/llm-api-proxy/src/converters/responses_to_anthropic.rs - Responses→Anthropic (new)
     - tests/e2e-tests/acp-client-runs-scenario/tests/live_translation_responses.rs - E2E tests (new)
 
-*** Implementation References
+    *Implementation References*
 
     *OpenAI Responses API (Primary Reference):*
     - vendor/codex/codex-rs/core/src/client.rs - Complete Responses API client implementation
@@ -3471,7 +3486,8 @@
    Comprehensive E2E testing of all 6 translation direction pairs with full feature
    coverage: tool calls, streaming, thinking blocks, and edge cases.
 
-*** Full Translation Matrix
+*** Implementation Details
+    *Full Translation Matrix*
 
     #+BEGIN_SRC text
                         Target Format
@@ -3484,7 +3500,7 @@
     └──────────────┴───────────────┴─────────────┴───────────┘
     #+END_SRC
 
-*** Test Coverage Requirements
+    *Test Coverage Requirements*
 
     For EACH of the 6 translation pairs, verify:
 
@@ -3511,7 +3527,7 @@
     - [ ] Large payloads handled
     - [ ] Concurrent requests don't interfere
 
-*** Thinking Block Matrix
+    *Thinking Block Matrix*
 
     | Source | Target | Behavior |
     |--------|--------|----------|
@@ -3520,7 +3536,7 @@
     | Responses (has reasoning) | Anthropic | Reasoning dropped (encrypted) |
     | Responses (has reasoning) | OpenAI Chat | Reasoning dropped |
 
-*** Performance Baseline
+    *Performance Baseline*
 
     Establish baseline metrics for translation overhead:
     - Request translation latency (p50, p95, p99)
@@ -3575,7 +3591,7 @@
     - tests/scenarios/e2e/translation_matrix/ - Scenarios for each pair (new)
     - docs/translation-compatibility-matrix.md - Documentation (new)
 
-*** Implementation References
+    *Implementation References*
 
     *Translation Matrix Overview:*
     #+BEGIN_SRC text

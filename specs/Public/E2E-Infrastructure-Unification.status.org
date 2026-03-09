@@ -83,7 +83,8 @@
    but it is never instantiated in the REST server. This milestone connects the bridge
    to the task execution flow.
 
-*** Problem Analysis
+*** Implementation Details
+    *Problem Analysis*
 
     Current state (=crates/ah-rest-server/src/executor.rs= lines 440-511):
     - =spawn_agent_process()= is called with task_manager_socket_path and session_socket_path
@@ -102,7 +103,7 @@
     - [ ] Wire CommandTraceBridge event stream to session store broadcast channel
     - [ ] Add configuration option to enable/disable command tracing per task
 
-*** Files to Modify
+    *Files to Modify*
     - =crates/ah-rest-server/Cargo.toml= - Add ah-agents dependency
     - =crates/ah-rest-server/src/executor.rs= - Instantiate bridge, create socket, wire events
     - =crates/ah-core/src/agent_executor.rs= - Accept command trace socket path parameter
@@ -122,7 +123,8 @@
    The shim cannot currently send FileWrite events because FileWrite is not in the
    Request enum that the protocol uses.
 
-*** Problem Analysis
+*** Implementation Details
+    *Problem Analysis*
 
     Current protocol (=crates/ah-command-trace-proto/src/messages.rs=):
     #+BEGIN_SRC rust
@@ -154,7 +156,7 @@
     - [ ] Create =convert_file_write()= function to produce =SessionEvent::FileModification=
     - [ ] Update protocol version if needed for backward compatibility
 
-*** Files to Modify
+    *Files to Modify*
     - =crates/ah-command-trace-proto/src/messages.rs= - Add FileWrite to Request enum
     - =crates/ah-command-trace-shim/src/= - Send FileWrite through Request
     - =crates/ah-agents/src/command_trace_bridge.rs= - Handle Request::FileWrite
@@ -175,7 +177,8 @@
    for session forking). It exists and works in unit tests but is never instantiated
    in production.
 
-*** Problem Analysis
+*** Implementation Details
+    *Problem Analysis*
 
     ShimEventAdapter (=crates/ah-core/src/shim_event_adapter.rs= lines 104-382):
     - Fully implemented with =on_file_write()=, =on_command_start()=, =on_command_end()=
@@ -192,7 +195,7 @@
     - [ ] Store ObservedEventTimeline in session state for session forking
     - [ ] Configure workspace root for path filtering
 
-*** Files to Modify
+    *Files to Modify*
     - =crates/ah-rest-server/src/executor.rs= - Create ShimEventAdapter, wire to bridge
     - =crates/ah-rest-server/src/models.rs= - Store ObservedEventTimeline in session
 
@@ -211,7 +214,8 @@
    FilteredSnapshotPolicy decides when to create snapshots based on matching observed
    events to expected events. It exists but is never instantiated or receives events.
 
-*** Problem Analysis
+*** Implementation Details
+    *Problem Analysis*
 
     FilteredSnapshotPolicy (=crates/ah-core/src/filtered_snapshot_policy.rs=):
     - Fully implemented with =should_snapshot()= method
@@ -229,7 +233,7 @@
     - [ ] Trigger snapshot via =ah-snapshot-service::take_snapshot()=
     - [ ] Associate snapshot with event in AHR recording
 
-*** Files to Modify
+    *Files to Modify*
     - =crates/ah-rest-server/src/executor.rs= - Instantiate policy, wire to events
     - =crates/ah-rest-server/src/auto_snapshot.rs= - Extend to handle shim events
 
@@ -251,7 +255,8 @@
 
    CommandEnd is defined but has similar integration gaps to FileWrite.
 
-*** Problem Analysis
+*** Implementation Details
+    *Problem Analysis*
 
     From =command_trace_bridge.rs= lines 335-337:
     #+BEGIN_SRC rust
@@ -284,7 +289,8 @@
    Create comprehensive E2E tests that verify the complete Native TUI mode pipeline
    from shim injection to SSE events to automatic snapshots.
 
-*** Current Test Coverage
+*** Implementation Details
+    *Current Test Coverage*
 
     Existing tests (=crates/ah-command-trace-e2e-tests/tests/=):
     - =shim_injection_smoke.rs= - Shim injection works with LD_PRELOAD
@@ -301,7 +307,7 @@
     - [ ] Test: FilteredSnapshotPolicy filters spurious events
     - [ ] Test: Session forking works with shim-captured events
 
-*** Files to Create
+    *Files to Create*
     - =tests/e2e-tests/native-tui-mode/tests/shim_to_sse_pipeline.rs=
     - =tests/e2e-tests/native-tui-mode/tests/auto_snapshot_from_shim.rs=
     - =tests/e2e-tests/native-tui-mode/tests/session_forking_shim_events.rs=
@@ -325,7 +331,8 @@
    tool executions but misses the agent's explanations. This makes forked sessions
    feel incomplete - the user sees tool results but not why the agent did them.
 
-*** Agent Message Patterns by Agent
+*** Implementation Details
+    *Agent Message Patterns by Agent*
 
     *Claude Code*:
     - Messages start with =⏺= (thinking indicator) or appear after tool completion
@@ -351,13 +358,13 @@
     - [ ] Handle ANSI escape codes (colors, cursor movement)
     - [ ] Handle partial lines (streaming output)
 
-*** Files to Modify
+    *Files to Modify*
     - =crates/ah-agents/src/output_matchers/mod.rs= - Extend trait
     - =crates/ah-agents/src/output_matchers/claude_code.rs= - Claude implementation
     - =crates/ah-agents/src/output_matchers/codex.rs= - Codex implementation
     - =crates/ah-agents/src/output_matchers/goose.rs= - Goose implementation
 
-*** Testing Strategy
+    *Testing Strategy*
 
     The key challenge is that agent output formats are complex, version-specific,
     and may change. We use scenario-based testing with LLM API Proxy, following
@@ -493,7 +500,8 @@
    emulation (=TerminalState=). We need to add a parallel path that feeds the same
    data through the =AgentOutputMatcher= to detect messages.
 
-*** Event Flow
+*** Implementation Details
+    *Event Flow*
 
     #+BEGIN_SRC
     PTY Master (agent output)
@@ -525,13 +533,13 @@
     - [ ] Handle streaming (don't emit partial messages)
     - [ ] Ensure correct ordering with command events (message before its tool)
 
-*** Files to Create/Modify
+    *Files to Create/Modify*
     - =crates/ah-agents/src/message_detector.rs= (NEW) - AgentMessageDetector
     - =crates/ah-recorder/src/recording_session.rs= (MODIFY) - Wire detector
     - =crates/ah-core/src/task_manager.rs= (MODIFY) - Add SessionEvent::AgentMessage
     - =crates/ah-core/src/observed_events.rs= (MODIFY) - Verify AgentMessage kind exists
 
-*** Testing Strategy
+    *Testing Strategy*
 
     Real-time processing adds complexity: we need to verify not just correctness
     but also timing (low latency) and ordering (messages before their tools).
@@ -650,7 +658,8 @@
    - Session file provides structured backup and validation
    - Cross-check for consistency
 
-*** Session File Locations
+*** Implementation Details
+    *Session File Locations*
 
     | Agent | Session File Pattern |
     |-------+----------------------|
@@ -670,14 +679,14 @@
     - [ ] Implement deduplication with PTY-detected messages
     - [ ] Handle file rotation/truncation edge cases
 
-*** Files to Create/Modify
+    *Files to Create/Modify*
     - =crates/ah-agents/src/session_watchers/mod.rs= (NEW) - Trait and utilities
     - =crates/ah-agents/src/session_watchers/claude_code.rs= (NEW)
     - =crates/ah-agents/src/session_watchers/codex.rs= (NEW)
     - =crates/ah-agents/src/session_watchers/goose.rs= (NEW)
     - =crates/ah-core/src/lib.rs= - Re-export watcher types
 
-*** Testing Strategy
+    *Testing Strategy*
 
     Session file monitoring provides structured message data that can be
     correlated with PTY-detected messages. Tests use scenario files to
