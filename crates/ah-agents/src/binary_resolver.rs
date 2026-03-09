@@ -325,10 +325,10 @@ mod tests {
         let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
-        let expected = home.path().join("bin").join("codex-custom").to_string_lossy().to_string();
+        let expected = home.path().join("bin").join("codex-custom");
         assert_eq!(
-            resolved.path,
-            expected,
+            std::path::Path::new(&resolved.path),
+            expected.as_path(),
             "expected tilde expansion; log: {}",
             format_log_hint(&log_path, &mut log)
         );
