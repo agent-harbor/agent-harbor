@@ -5855,6 +5855,7 @@ mod tests {
     /// home being writable — on NixOS CI runners, the passwd home may live
     /// on a read-only filesystem (error code 30, EROFS).
     #[test]
+    #[cfg(unix)]
     fn prefer_user_bin_dirs_in_path_promotes_local_bin() {
         let mut log = TestLog::new("prefer_user_bin_dirs_in_path_promotes_local_bin");
 
