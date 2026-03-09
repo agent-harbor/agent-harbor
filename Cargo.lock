@@ -1489,7 +1489,7 @@ dependencies = [
 
 [[package]]
 name = "ah-mux-ah"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-mux-core",
  "crossterm 0.28.1",
@@ -10334,14 +10334,14 @@ dependencies = [
 
 [[package]]
 name = "session-browser"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ah-agents",
  "ah-core",
  "anyhow",
  "chrono",
  "crossterm 0.28.1",
- "dirs",
+ "dirs 5.0.1",
  "ratatui 0.29.0",
  "serde",
  "serde_json",

@@ -482,6 +482,46 @@ pub mod minor_modes {
         &[KeyboardOperation::IndentOrComplete],
         &[KeyboardOperation::IndentOrComplete],
     );
+
+    /// AH multiplexer mode for native terminal multiplexer operations
+    ///
+    /// This mode handles pane and tab management operations when using the
+    /// built-in "ah" multiplexer instead of external multiplexers like tmux.
+    pub static AH_MUX_MODE: InputMinorMode = InputMinorMode::with_prominent_operations(
+        &[
+            // Pane operations
+            KeyboardOperation::MuxSplitHorizontal,
+            KeyboardOperation::MuxSplitVertical,
+            KeyboardOperation::MuxFocusLeft,
+            KeyboardOperation::MuxFocusRight,
+            KeyboardOperation::MuxFocusUp,
+            KeyboardOperation::MuxFocusDown,
+            KeyboardOperation::MuxCloseFocusedPane,
+            KeyboardOperation::MuxToggleZoom,
+            // Tab operations
+            KeyboardOperation::MuxNewTab,
+            KeyboardOperation::MuxCloseTab,
+            KeyboardOperation::MuxNextTab,
+            KeyboardOperation::MuxPreviousTab,
+            // Tab switching by number
+            KeyboardOperation::MuxSwitchToTab1,
+            KeyboardOperation::MuxSwitchToTab2,
+            KeyboardOperation::MuxSwitchToTab3,
+            KeyboardOperation::MuxSwitchToTab4,
+            KeyboardOperation::MuxSwitchToTab5,
+            KeyboardOperation::MuxSwitchToTab6,
+            KeyboardOperation::MuxSwitchToTab7,
+            KeyboardOperation::MuxSwitchToTab8,
+            KeyboardOperation::MuxSwitchToTab9,
+        ],
+        &[
+            // Most commonly used operations shown in status bar
+            KeyboardOperation::MuxSplitHorizontal,
+            KeyboardOperation::MuxSplitVertical,
+            KeyboardOperation::MuxNewTab,
+            KeyboardOperation::MuxNextTab,
+        ],
+    );
 }
 
 /// Input minor mode defining a set of keyboard operations for a UI context
