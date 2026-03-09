@@ -2496,6 +2496,12 @@
        mocks: FsSnapshotProvider stub returning "not found" for specific snapshot IDs — needed to simulate missing backing snapshots without real filesystem deletions
        status: pending
 
+     - test_name: test_gc_removes_orphaned_starting_points
+       description: GC removes starting points whose associated repository no longer exists in the configuration
+       test_type: integration (CLI + provider with starting points referencing a removed repo)
+       mocks: none
+       status: pending
+
      - test_name: test_gc_removes_corrupted_starting_points
        description: GC detects and removes corrupted or incomplete starting points (e.g. partial snapshots from interrupted create operations)
        test_type: integration (CLI + provider with incomplete snapshot metadata)
