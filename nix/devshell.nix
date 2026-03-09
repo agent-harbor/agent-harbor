@@ -460,6 +460,15 @@
         shellHook = mkDevShellHook "lean development environment";
       };
 
+      # Azure devShell: default environment plus the Azure CLI.
+      # Used by release engineers for one-time Azure Artifact Signing setup
+      # (see docs/contributors/how-to-set-up-production-code-signing.md, Part 2).
+      # Usage: nix develop .#azure
+      devShells.azure = pkgs.mkShell {
+        buildInputs = allPackages ++ [ pkgs.azure-cli ];
+        shellHook = mkDevShellHook "development environment (with Azure CLI)";
+      };
+
       devShells.hooks = pkgs.mkShell {
         buildInputs = hooksPackages;
 
