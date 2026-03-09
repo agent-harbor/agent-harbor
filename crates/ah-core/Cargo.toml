@@ -57,6 +57,7 @@ async-stream = "0.3"
 async-trait = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = { workspace = true }
+dunce = "1.0"
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 fst = "0.4"

@@ -905,6 +905,7 @@ dependencies = [
  "chrono",
  "ci-skip-tracker",
  "dirs 5.0.1",
+ "dunce",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "fst",
