@@ -2842,6 +2842,26 @@ repomix-anti-halting-specs *args:
         --include "{{REPOMIX_ANTI_HALTING_PATTERNS}}" \
         {{args}}
 
+# Sandbox specs include patterns (Public specs only, excludes Research)
+REPOMIX_SANDBOX_PATTERNS := replace("""
+specs/Public/Sandbox-Profiles.md
+specs/Public/Sandboxing/**
+specs/Public/ACP-Sandbox-Integration-Gaps.status.org
+specs/Public/Local-Sandboxing-on-macOS.status.md
+""", "\n", ",")
+
+# Create repomix bundle of sandbox-related specs
+repomix-sandbox *args:
+    @echo "📦 Creating Sandbox specs repomix snapshot..."
+    mkdir -p {{REPOMIX_OUT_DIR}}
+    repomix \
+        . \
+        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-Sandbox-Specs.md \
+        --style markdown \
+        --header-text "Agent Harbor Sandboxing - Specifications and Status" \
+        --include "{{REPOMIX_SANDBOX_PATTERNS}}" \
+        {{args}}
+
 # Inspect AHR recording files
 # Usage: just inspect-ahr <path/to/recording.ahr>
 run-raw-acp-client-opencode:
