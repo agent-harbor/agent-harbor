@@ -360,8 +360,7 @@ function select_starting_point(task):
         dirty = find_dirty_starting_point(task.working_copy)
         if dirty:
             return dirty
-        # Fall back to clean build if no dirty available
-        return find_or_create_clean_build(task.target_commit)
+        error("No dirty starting point available for this workspace")
 
     # Auto mode: use cost function
     candidates = []
