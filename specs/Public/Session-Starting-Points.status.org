@@ -5,7 +5,7 @@
   :next_steps: Review spec with stakeholders; begin M0 type extraction from ah-domain-types
   :last_updated: 2026-02-20
   :current_milestone: M0
-  :milestone_count: 55
+  :milestone_count: 56
   :END:
 
 * Introduction
@@ -715,7 +715,45 @@
 
 *** Outstanding Tasks
 
-** M17: CLI Command - ah starting-points status
+** M17: TUI Dashboard - Starting Point Option in Launch Options
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Add a starting point selector to the TUI dashboard's Advanced Launch
+    Options dialog (AdvancedLaunchOptions in ah-tui). When creating a task
+    from the dashboard, users should be able to choose which starting point
+    mode to use (auto/clean/dirty) or select a specific starting point by ID.
+    This is the TUI counterpart to the CLI flags in M15 and M16.
+
+*** Deliverables
+     - [ ] Add starting_point field to AdvancedLaunchOptions struct
+     - [ ] Add starting point selector to launch options modal UI
+     - [ ] Support modes: auto (default), clean, dirty, specific ID
+     - [ ] Wire selected starting point into task launch parameters
+     - [ ] Show available starting points for the selected repo/branch
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_tui_launch_options_starting_point_default
+       description: Starting point defaults to auto in launch options
+       status: pending
+
+     - test_name: test_tui_launch_options_starting_point_selection
+       description: User can select starting point mode in launch options
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-tui/src/view_model/agents_selector_model.rs
+     - crates/ah-tui/src/view/launch_options_modal.rs
+     - crates/ah-tui/src/view_model/dashboard_model.rs
+
+*** Outstanding Tasks
+
+** M18: CLI Command - ah starting-points status
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -752,7 +790,7 @@
    Goal: Implement automatic starting point selection based on configurable
    cost function. This phase can proceed in parallel with Phase 4/5.
 
-** M18: Track Starting Point Usage Statistics
+** M19: Track Starting Point Usage Statistics
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -783,7 +821,7 @@
 
 *** Outstanding Tasks
 
-** M19: Implement Cost Function (Pure)
+** M20: Implement Cost Function (Pure)
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -820,7 +858,7 @@
 
 *** Outstanding Tasks
 
-** M20: Implement Auto Selection Algorithm
+** M21: Implement Auto Selection Algorithm
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -853,7 +891,7 @@
 
 *** Outstanding Tasks
 
-** M21: Add Cost Weight Configuration
+** M22: Add Cost Weight Configuration
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -888,7 +926,7 @@
 
 *** Outstanding Tasks
 
-** M22: Integrate Auto Selection with Task Flow
+** M23: Integrate Auto Selection with Task Flow
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -945,7 +983,7 @@
    - infra/devcontainer/: Reference devcontainer.json and install script
    - tests/devcontainer-validation/: Integration tests
 
-** M23: Define Container Lifecycle Interface
+** M24: Define Container Lifecycle Interface
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -978,7 +1016,7 @@
 
 *** Outstanding Tasks
 
-** M24: Implement DockerContainerManager (Baseline)
+** M25: Implement DockerContainerManager (Baseline)
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1012,7 +1050,7 @@
 
 *** Outstanding Tasks
 
-** M25: Devcontainer Lifecycle Manager
+** M26: Devcontainer Lifecycle Manager
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1068,7 +1106,7 @@
 *** Outstanding Tasks
      - [ ] Update specs/Public/Repository-Layout.md with ah-devcontainer crate
 
-** M26: Reference Devcontainer Configuration
+** M27: Reference Devcontainer Configuration
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1110,7 +1148,7 @@
 
 *** Outstanding Tasks
 
-** M27: Devcontainer REST Access Point Bootstrap
+** M28: Devcontainer REST Access Point Bootstrap
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1150,7 +1188,7 @@
 
 *** Outstanding Tasks
 
-** M28: Integrate Devcontainer with ah agent start
+** M29: Integrate Devcontainer with ah agent start
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1185,7 +1223,7 @@
 
 *** Outstanding Tasks
 
-** M29: Cross-Platform Devcontainer Validation
+** M30: Cross-Platform Devcontainer Validation
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1238,7 +1276,7 @@
    - crates/ah-cli/src/vm/: ah vm commands
    - tests/vm-validation/: Integration tests
 
-** M30: Define VmOrchestrator Trait
+** M31: Define VmOrchestrator Trait
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1273,7 +1311,7 @@
 *** Outstanding Tasks
      - [ ] Update specs/Public/Repository-Layout.md with ah-vm crate
 
-** M31: Implement MockVmOrchestrator (Test Helper)
+** M32: Implement MockVmOrchestrator (Test Helper)
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1304,7 +1342,7 @@
 
 *** Outstanding Tasks
 
-** M32: VM Provisioning via Standard Install
+** M33: VM Provisioning via Standard Install
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1346,7 +1384,7 @@
 
 *** Lima Backend (macOS)
 
-** M33: Implement LimaOrchestrator
+** M34: Implement LimaOrchestrator
     :PROPERTIES:
     :status: planned
     :platforms: macOS
@@ -1388,7 +1426,7 @@
 
 *** Outstanding Tasks
 
-** M34: VM REST Access Point Bootstrap
+** M35: VM REST Access Point Bootstrap
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1421,7 +1459,7 @@
 
 *** Outstanding Tasks
 
-** M35: Integrate VM with ah agent start
+** M36: Integrate VM with ah agent start
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1460,7 +1498,7 @@
 
 *** QEMU/KVM Backend (Linux)
 
-** M36: Implement QemuKvmOrchestrator
+** M37: Implement QemuKvmOrchestrator
     :PROPERTIES:
     :status: planned
     :platforms: linux
@@ -1498,7 +1536,7 @@
 
 *** Hyper-V Backend (Windows)
 
-** M37: Implement HyperVOrchestrator
+** M38: Implement HyperVOrchestrator
     :PROPERTIES:
     :status: planned
     :platforms: windows
@@ -1536,7 +1574,7 @@
 
 *** CLI and Validation
 
-** M38: ah vm CLI Commands
+** M39: ah vm CLI Commands
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1568,7 +1606,7 @@
 
 *** Outstanding Tasks
 
-** M39: Cross-Platform VM Validation
+** M40: Cross-Platform VM Validation
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1605,7 +1643,7 @@
 
 *** Remote Provisioning and Pre-built Images
 
-** M40: Remote Provisioning Command
+** M41: Remote Provisioning Command
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1655,7 +1693,7 @@
 
 *** Outstanding Tasks
 
-** M41: Pre-built ZFS Images with Packer
+** M42: Pre-built ZFS Images with Packer
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1708,7 +1746,7 @@
    Ubuntu host with Alpine guest). In these cases, dirty mode cannot be
    used — only VCS-tracked files are transferred via delta application.
 
-** M42: Implement Ancestor Commit Search
+** M43: Implement Ancestor Commit Search
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1753,7 +1791,7 @@
 *** Outstanding Tasks
      - [ ] Update specs/Public/Repository-Layout.md with ah-workspace-delta crate
 
-** M43: Implement Working Copy Delta Computation
+** M44: Implement Working Copy Delta Computation
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1787,7 +1825,7 @@
 
 *** Outstanding Tasks
 
-** M44: Implement Delta Application (Local)
+** M45: Implement Delta Application (Local)
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1817,7 +1855,7 @@
 
 *** Outstanding Tasks
 
-** M45: Implement Delta Application (Remote)
+** M46: Implement Delta Application (Remote)
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1854,7 +1892,7 @@
 
 *** Outstanding Tasks
 
-** M46: Run Build Command After Delta Application
+** M47: Run Build Command After Delta Application
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1904,7 +1942,7 @@
 
    Goal: Final polish, comprehensive documentation, and diagnostics.
 
-** M47: CLI Command - ah gc --starting-points
+** M48: CLI Command - ah gc --starting-points
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1929,7 +1967,7 @@
 
 *** Outstanding Tasks
 
-** M48: Extend ah health with --starting-points
+** M49: Extend ah health with --starting-points
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1959,7 +1997,7 @@
 
 *** Outstanding Tasks
 
-** M49: Comprehensive Documentation
+** M50: Comprehensive Documentation
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -1983,7 +2021,7 @@
 
 *** Outstanding Tasks
 
-** M50: E2E Test - Local Mode Workflow
+** M51: E2E Test - Local Mode Workflow
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -2009,7 +2047,7 @@
 
 *** Outstanding Tasks
 
-** M51: E2E Test - REST Server Workflow
+** M52: E2E Test - REST Server Workflow
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -2035,7 +2073,7 @@
 
 *** Outstanding Tasks
 
-** M52: E2E Test - Devcontainer Workflow
+** M53: E2E Test - Devcontainer Workflow
     :PROPERTIES:
     :status: planned
     :platforms: all
@@ -2061,7 +2099,7 @@
 
 *** Outstanding Tasks
 
-** M53: E2E Test - Lima VM Workflow
+** M54: E2E Test - Lima VM Workflow
     :PROPERTIES:
     :status: planned
     :platforms: macOS
@@ -2087,7 +2125,7 @@
 
 *** Outstanding Tasks
 
-** M54: E2E Test - Cross-Environment Workflow
+** M55: E2E Test - Cross-Environment Workflow
     :PROPERTIES:
     :status: planned
     :platforms: all
