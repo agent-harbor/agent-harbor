@@ -819,6 +819,8 @@ mod tests {
     }
 
     /// Verifies exit code 0 captured correctly.
+    /// Requires Unix PTY support (PassthroughRecorder uses Unix domain sockets and PTY).
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_terminal_executor_exit_code_capture() {
         use std::fs;
@@ -867,6 +869,8 @@ mod tests {
     }
 
     /// Verifies non-zero exit code captured correctly.
+    /// Requires Unix PTY support (PassthroughRecorder uses Unix domain sockets and PTY).
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_terminal_executor_get_exit_status() {
         use std::fs;
@@ -937,6 +941,8 @@ mod tests {
     // Sandbox Integration Tests
     // =========================================================================
 
+    /// Requires Unix PTY support (PassthroughRecorder uses Unix domain sockets and PTY).
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_terminal_executor_no_sandbox_when_none() {
         // Test that commands execute without modification when sandbox_config is None

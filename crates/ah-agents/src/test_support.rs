@@ -51,21 +51,39 @@ impl EnvVarGuard {
     /// tests that create files under a temp HOME will never be found by code
     /// that uses `resolve_real_user_home()` for credential / binary discovery.
     pub fn set_home(path: impl AsRef<OsStr>) -> HomeGuard {
-        let home_guard = Self::set("HOME", &path);
-        let test_home_guard = Self::set("_AH_TEST_HOME", path);
-        HomeGuard {
-            _home: home_guard,
-            _test_home: test_home_guard,
-        }
+        HomeGuard::new(path)
     }
 }
 
-/// RAII guard returned by [`EnvVarGuard::set_home()`].
+/// RAII guard that sets HOME and `_AH_TEST_HOME` on all platforms.
 ///
-/// Holds guards for both `HOME` and `_AH_TEST_HOME`, restoring both on drop.
+/// `_AH_TEST_HOME` overrides `ah_core::resolve_real_user_home()`, which
+/// normally reads the passwd database and ignores `$HOME`. Without this,
+/// tests that create files under a temp HOME will never be found by code
+/// that uses `resolve_real_user_home()` for credential / binary discovery.
+///
+/// On Windows, `dirs::home_dir()` reads `USERPROFILE` (not `HOME`), so tests
+/// that rely on `dirs::home_dir()` pointing to a temp directory must set both
+/// `HOME` and `USERPROFILE`. This guard handles that transparently.
 pub struct HomeGuard {
     _home: EnvVarGuard,
     _test_home: EnvVarGuard,
+    #[cfg(windows)]
+    _userprofile: EnvVarGuard,
+}
+
+impl HomeGuard {
+    /// Set the home directory for the duration of the guard.
+    ///
+    /// Sets `HOME`, `_AH_TEST_HOME`, and on Windows also `USERPROFILE`.
+    pub fn new(path: impl AsRef<OsStr>) -> Self {
+        Self {
+            _home: EnvVarGuard::set("HOME", path.as_ref()),
+            _test_home: EnvVarGuard::set("_AH_TEST_HOME", path.as_ref()),
+            #[cfg(windows)]
+            _userprofile: EnvVarGuard::set("USERPROFILE", path.as_ref()),
+        }
+    }
 }
 
 impl Drop for EnvVarGuard {

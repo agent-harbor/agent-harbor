@@ -635,21 +635,56 @@ mod tests {
     use tokio::io::{duplex, split};
     use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
-    /// Verifies ACP client initializes with custom binary and detects version.
-    #[tokio::test(flavor = "current_thread")]
-    async fn acp_client_initialization() {
-        let temp = TempDir::new().expect("tempdir");
-        let binary_path = temp.path().join("fake-acp-agent");
-
-        // Lightweight script returning version string
-        std::fs::write(&binary_path, "#!/bin/sh\necho 0.1.0\n").unwrap();
+    /// Create a platform-appropriate mock executable that outputs a fixed string.
+    ///
+    /// On Unix, this creates a shell script with the shebang `#!/bin/sh`.
+    /// On Windows, this creates a `.cmd` batch file.
+    /// Returns the path to the created executable.
+    fn create_mock_executable(dir: &Path, name: &str, script_body: &str) -> PathBuf {
         #[cfg(unix)]
         {
+            let binary_path = dir.join(name);
+            std::fs::write(&binary_path, script_body).unwrap();
             use std::os::unix::fs::PermissionsExt;
             let mut perms = std::fs::metadata(&binary_path).unwrap().permissions();
             perms.set_mode(0o755);
             std::fs::set_permissions(&binary_path, perms).unwrap();
+            binary_path
         }
+        #[cfg(windows)]
+        {
+            // On Windows, translate simple shell scripts to batch equivalents.
+            // Supported patterns:
+            //   "#!/bin/sh\necho <text>\n"
+            //   "#!/bin/sh\nif [ \"$1\" = \"acp\" ]; ..."  (subcommand dispatch)
+            let binary_path = dir.join(format!("{}.cmd", name));
+            let batch = if script_body.contains("if [") {
+                // Subcommand-style: accept "acp --version" -> emit version
+                // The original shell script shifts past "acp" then checks --version
+                "@echo off\r\nif \"%1\"==\"acp\" (\r\n  if \"%2\"==\"--version\" (\r\n    echo mock-agent version v0.2.3\r\n    exit /b 0\r\n  )\r\n)\r\nif \"%1\"==\"--version\" (\r\n  echo mock-agent version v0.2.3\r\n  exit /b 0\r\n)\r\necho missing args\r\nexit /b 1\r\n".to_string()
+            } else {
+                // Simple echo: extract the text after "echo "
+                let echo_text = script_body
+                    .lines()
+                    .find(|l| l.starts_with("echo "))
+                    .map(|l| l.trim_start_matches("echo ").trim())
+                    .unwrap_or("0.0.0");
+                format!("@echo off\r\necho {}\r\n", echo_text)
+            };
+            std::fs::write(&binary_path, batch).unwrap();
+            binary_path
+        }
+    }
+
+    /// Verifies ACP client initializes with custom binary and detects version.
+    #[tokio::test(flavor = "current_thread")]
+    async fn acp_client_initialization() {
+        let temp = TempDir::new().expect("tempdir");
+        let binary_path = create_mock_executable(
+            temp.path(),
+            "fake-acp-agent",
+            "#!/bin/sh\necho 0.1.0\n",
+        );
 
         let agent = AcpAgent::with_binary(&binary_path);
         let config = AgentLaunchConfig::new(temp.path()).acp_binary(binary_path.clone());
@@ -699,21 +734,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn acp_version_parses_noisy_output_with_args() {
         let temp = TempDir::new().expect("tempdir");
-        let binary_path = temp.path().join("fake-acp-agent-args");
-
-        // Script accepts optional subcommand before --version
-        std::fs::write(
-            &binary_path,
+        let binary_path = create_mock_executable(
+            temp.path(),
+            "fake-acp-agent-args",
             "#!/bin/sh\nif [ \"$1\" = \"acp\" ]; then shift; fi\nif [ \"$1\" = \"--version\" ]; then echo \"mock-agent version v0.2.3\"; exit 0; fi\necho \"missing args\"; exit 1\n",
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&binary_path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&binary_path, perms).unwrap();
-        }
+        );
 
         let agent = AcpAgent::with_stdio_command(AcpLaunchCommand {
             binary: binary_path.clone(),
@@ -728,16 +753,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn acp_version_honors_launch_config_command() {
         let temp = TempDir::new().expect("tempdir");
-        let binary_path = temp.path().join("fake-acp-from-config");
-
-        std::fs::write(&binary_path, "#!/bin/sh\necho acp client v0.3.4\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&binary_path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&binary_path, perms).unwrap();
-        }
+        let binary_path = create_mock_executable(
+            temp.path(),
+            "fake-acp-from-config",
+            "#!/bin/sh\necho acp client v0.3.4\n",
+        );
 
         // Default command would fail (acp-agent likely absent), so this exercises config override.
         let agent = AcpAgent::new();

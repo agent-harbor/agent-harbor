@@ -1517,7 +1517,13 @@ mod tests {
 
         // Should return OAuth credentials path
         assert!(auth_source.starts_with("OAuth credentials:"));
-        assert!(auth_source.contains(".codex/auth.json"));
+        // Use platform-agnostic check: on Windows the path separator is backslash
+        let normalized = auth_source.replace('\\', "/");
+        assert!(
+            normalized.contains(".codex/auth.json"),
+            "Expected auth source to contain .codex/auth.json, got: {}",
+            auth_source,
+        );
     }
 
     /// Verifies "Unknown" returned when no auth sources available.

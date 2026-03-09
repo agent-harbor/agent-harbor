@@ -26,6 +26,7 @@
 //! just test-rust-single test_sandboxed_terminal_network_isolation
 //! ```
 
+#[cfg(unix)]
 use std::time::Duration;
 
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
@@ -74,6 +75,8 @@ async fn test_terminal_executor_sandbox_state_reporting() {
 }
 
 /// Test backward compatibility: commands execute normally when sandbox_config is None.
+/// Requires Unix PTY support (PassthroughRecorder uses Unix domain sockets and PTY).
+#[cfg(unix)]
 #[tokio::test]
 async fn test_backward_compatibility_no_sandbox() {
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

@@ -1240,19 +1240,32 @@ mod tests {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
 
         // Test typical project path
+        // Use forward-slash normalization for cross-platform comparison
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
-        let pattern_str = pattern.to_string_lossy();
-        assert!(pattern_str.ends_with(".claude/projects/-home-user-project"));
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        assert!(
+            pattern_str.ends_with(".claude/projects/-home-user-project"),
+            "Expected pattern ending with .claude/projects/-home-user-project, got: {}",
+            pattern_str,
+        );
 
         // Test root path
         let pattern = writer.storage_pattern(Path::new("/"));
-        let pattern_str = pattern.to_string_lossy();
-        assert!(pattern_str.ends_with(".claude/projects/-"));
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        assert!(
+            pattern_str.ends_with(".claude/projects/-"),
+            "Expected pattern ending with .claude/projects/-, got: {}",
+            pattern_str,
+        );
 
         // Test path with multiple levels
         let pattern = writer.storage_pattern(Path::new("/home/user/code/my-project"));
-        let pattern_str = pattern.to_string_lossy();
-        assert!(pattern_str.ends_with(".claude/projects/-home-user-code-my-project"));
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        assert!(
+            pattern_str.ends_with(".claude/projects/-home-user-code-my-project"),
+            "Expected pattern ending with .claude/projects/-home-user-code-my-project, got: {}",
+            pattern_str,
+        );
     }
 
     /// Test agent type.
