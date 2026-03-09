@@ -332,33 +332,53 @@ impl E2ETestHarness {
             "Running command under shim"
         );
 
-        // Build the command with shim environment
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args);
-
-        // Set up shim environment variables
-        #[cfg(target_os = "linux")]
-        {
-            cmd.env("LD_PRELOAD", shim_path.to_string_lossy().as_ref());
-        }
-        #[cfg(target_os = "macos")]
-        {
-            cmd.env(
-                "DYLD_INSERT_LIBRARIES",
-                shim_path.to_string_lossy().as_ref(),
-            );
-        }
-        cmd.env("AH_CMDTRACE_ENABLED", "1");
-        cmd.env("AH_CMDTRACE_SOCKET", socket_path.to_string_lossy().as_ref());
-        cmd.env("AH_CMDTRACE_LOG", "1");
-
-        // Run the command with timeout
-        let output = tokio::time::timeout(self.timeout, cmd.output())
+        // On Windows, use Detours-based DLL injection
+        #[cfg(target_os = "windows")]
+        let result = {
+            let output = tokio::time::timeout(
+                self.timeout,
+                ah_command_trace_e2e_tests::inject_shim_and_run(
+                    shim_path,
+                    &socket_path.to_string_lossy(),
+                    program,
+                    args,
+                ),
+            )
             .await
             .map_err(|_| anyhow::anyhow!("Command timed out after {:?}", self.timeout))?
-            .context("Failed to execute command")?;
+            .map_err(|e| anyhow::anyhow!("Shim injection failed: {}", e))?;
 
-        let result = CommandResult::from(output);
+            CommandResult::from(output)
+        };
+
+        // On Linux/macOS, use LD_PRELOAD/DYLD_INSERT_LIBRARIES env var injection
+        #[cfg(not(target_os = "windows"))]
+        let result = {
+            let mut cmd = tokio::process::Command::new(program);
+            cmd.args(args);
+
+            #[cfg(target_os = "linux")]
+            {
+                cmd.env("LD_PRELOAD", shim_path.to_string_lossy().as_ref());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                cmd.env(
+                    "DYLD_INSERT_LIBRARIES",
+                    shim_path.to_string_lossy().as_ref(),
+                );
+            }
+            cmd.env("AH_CMDTRACE_ENABLED", "1");
+            cmd.env("AH_CMDTRACE_SOCKET", socket_path.to_string_lossy().as_ref());
+            cmd.env("AH_CMDTRACE_LOG", "1");
+
+            let output = tokio::time::timeout(self.timeout, cmd.output())
+                .await
+                .map_err(|_| anyhow::anyhow!("Command timed out after {:?}", self.timeout))?
+                .context("Failed to execute command")?;
+
+            CommandResult::from(output)
+        };
 
         // Wait for events to drain from the bridge
         tokio::time::sleep(self.event_drain_time).await;

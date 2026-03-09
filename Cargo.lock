@@ -105,7 +105,6 @@ dependencies = [
  "anyhow",
  "assert_cmd",
  "chrono",
- "ci-skip-tracker",
  "clap",
  "insta",
  "libc",
