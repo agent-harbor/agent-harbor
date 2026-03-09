@@ -6,13 +6,18 @@ use std::sync::Arc;
 
 use agent_client_protocol::Agent;
 use agent_client_protocol_schema::{
-    ClientCapabilities, ContentBlock, CreateTerminalRequest, InitializeRequest, NewSessionRequest,
-    PromptRequest, ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId, TerminalOutputRequest,
-    TerminalOutputResponse, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
+    ClientCapabilities, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
+    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SessionId,
+};
+#[cfg(unix)]
+use agent_client_protocol_schema::{
+    CreateTerminalRequest, TerminalOutputRequest, TerminalOutputResponse,
+    WaitForTerminalExitRequest, WaitForTerminalExitResponse,
 };
 use ah_scenario_format::{InputContent, Scenario, TimelineEvent, UserInputEntry};
 use mock_agent::executor::{ScenarioAgent, ScenarioExecutor};
+#[cfg(unix)]
 use portable_pty::{CommandBuilder, PtySize};
 use tokio::sync::mpsc;
 
@@ -237,6 +242,7 @@ impl agent_client_protocol::Client for ExpectingClient {
 /// When another developer picks this up, please wire this harness to parse the payload from
 /// `ah show-sandbox-execution "<cmd>" --id <tool_id>` reliably and assert that stdout is
 /// reflected in ACP updates.
+#[cfg(unix)]
 struct PtyHarness {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     reader: Box<dyn std::io::Read + Send>,
@@ -244,6 +250,7 @@ struct PtyHarness {
     buf: Vec<u8>,
 }
 
+#[cfg(unix)]
 impl PtyHarness {
     fn spawn(cmdline: &str) -> anyhow::Result<Self> {
         let pty_system = portable_pty::native_pty_system();
@@ -459,6 +466,61 @@ async fn permission_and_file_reads_are_forwarded() {
         .await;
 }
 
+/// Extract the payload command from a follower invocation of the form:
+/// `ah show-sandbox-execution "<cmd>" --id <tool_id>`.
+/// This is intentionally defensive; uses token parsing with a regex fallback.
+fn extract_follower_payload(command: &str) -> Option<String> {
+    // Preferred path: tokenize and find the first non-flag argument after
+    // `show-sandbox-execution`, skipping paired flag values.
+    if let Ok(parts) = shell_words::split(command) {
+        if let Some(payload) = extract_from_parts(&parts) {
+            return Some(payload);
+        }
+    }
+
+    // Fallback: slice the raw string between the follower prefix and the first
+    // `--id`/`--session` flag, then trim surrounding quotes.
+    if let Some(idx) = command.find("show-sandbox-execution") {
+        let after = &command[idx + "show-sandbox-execution".len()..];
+        let before_flag = after
+            .split_once("--id")
+            .map(|(head, _)| head)
+            .or_else(|| after.split_once("--session").map(|(head, _)| head))
+            .unwrap_or(after);
+        let candidate = before_flag.trim().trim_matches('"');
+        if !candidate.is_empty() {
+            return Some(candidate.to_string());
+        }
+    }
+
+    // Regex fallback disabled for compilation - would require regex crate dependency
+    // If needed, the simpler string-based fallback above should handle most cases
+    None
+}
+
+fn extract_from_parts(parts: &[String]) -> Option<String> {
+    let pos = parts.iter().position(|p| p.contains("show-sandbox-execution"))?;
+    let mut iter = parts.iter().skip(pos + 1).peekable();
+    while let Some(part) = iter.next() {
+        if part.starts_with("--") {
+            if flag_takes_value(part) {
+                iter.next();
+            }
+            continue;
+        }
+        return Some(part.to_string());
+    }
+    None
+}
+
+fn flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--id" | "--session" | "--cwd" | "--output" | "--tool" | "--step" | "--exec" | "--env"
+    ) || flag.contains('=')
+}
+
+#[cfg(unix)]
 #[derive(Clone, Default)]
 struct TerminalClient {
     creates: Arc<tokio::sync::Mutex<Vec<CreateTerminalRequest>>>,
@@ -469,94 +531,7 @@ struct TerminalClient {
     spawn_failures: Arc<tokio::sync::Mutex<Vec<String>>>,
 }
 
-impl TerminalClient {
-    /// Extract the payload command from a follower invocation of the form:
-    /// `ah show-sandbox-execution "<cmd>" --id <tool_id>`.
-    /// This is intentionally defensive; uses token parsing with a regex fallback.
-    fn extract_follower_payload(command: &str) -> Option<String> {
-        // Preferred path: tokenize and find the first non-flag argument after
-        // `show-sandbox-execution`, skipping paired flag values.
-        if let Ok(parts) = shell_words::split(command) {
-            if let Some(payload) = Self::extract_from_parts(&parts) {
-                return Some(payload);
-            }
-        }
-
-        // Fallback: slice the raw string between the follower prefix and the first
-        // `--id`/`--session` flag, then trim surrounding quotes.
-        if let Some(idx) = command.find("show-sandbox-execution") {
-            let after = &command[idx + "show-sandbox-execution".len()..];
-            let before_flag = after
-                .split_once("--id")
-                .map(|(head, _)| head)
-                .or_else(|| after.split_once("--session").map(|(head, _)| head))
-                .unwrap_or(after);
-            let candidate = before_flag.trim().trim_matches('"');
-            if !candidate.is_empty() {
-                return Some(candidate.to_string());
-            }
-        }
-
-        // Regex fallback disabled for compilation - would require regex crate dependency
-        // If needed, the simpler string-based fallback above should handle most cases
-        None
-    }
-
-    fn extract_from_parts(parts: &[String]) -> Option<String> {
-        let pos = parts.iter().position(|p| p.contains("show-sandbox-execution"))?;
-        let mut iter = parts.iter().skip(pos + 1).peekable();
-        while let Some(part) = iter.next() {
-            if part.starts_with("--") {
-                if Self::flag_takes_value(part) {
-                    iter.next();
-                }
-                continue;
-            }
-            return Some(part.to_string());
-        }
-        None
-    }
-
-    fn flag_takes_value(flag: &str) -> bool {
-        matches!(
-            flag,
-            "--id" | "--session" | "--cwd" | "--output" | "--tool" | "--step" | "--exec" | "--env"
-        ) || flag.contains('=')
-    }
-
-    #[cfg(test)]
-    fn assert_extract_payloads() {
-        let cases = vec![
-            (
-                r#"ah show-sandbox-execution "python script.py" --id abc"#,
-                "python script.py",
-            ),
-            (
-                r#"ah show-sandbox-execution python.sh --session s1 --id abc"#,
-                "python.sh",
-            ),
-            (
-                r#"ah show-sandbox-execution "echo spaced arg" --cwd /tmp --id t1"#,
-                "echo spaced arg",
-            ),
-        ];
-        for (cmd, expected) in cases {
-            let got = Self::extract_follower_payload(cmd);
-            assert_eq!(got.as_deref(), Some(expected), "cmd: {}", cmd);
-        }
-    }
-
-    #[cfg(test)]
-    fn assert_progress_expectation() {
-        let step = ah_scenario_format::ProgressStep {
-            relative_time: 0,
-            message: "out".into(),
-            expect_output: Some("out".into()),
-        };
-        assert_eq!(step.expect_output.as_deref(), Some("out"));
-    }
-}
-
+#[cfg(unix)]
 #[async_trait::async_trait(?Send)]
 impl agent_client_protocol::Client for TerminalClient {
     async fn create_terminal(
@@ -567,7 +542,7 @@ impl agent_client_protocol::Client for TerminalClient {
         agent_client_protocol_schema::Error,
     > {
         self.creates.lock().await.push(args.clone());
-        if let Some(cmd) = Self::extract_follower_payload(&args.command) {
+        if let Some(cmd) = extract_follower_payload(&args.command) {
             match PtyHarness::spawn(&cmd) {
                 Ok(h) => {
                     *self.pty.lock().await = Some(h);
@@ -702,6 +677,7 @@ impl agent_client_protocol::Client for TerminalClient {
 /// 1) Parse `args.command` robustly to extract the payload after `ah show-sandbox-execution`.
 /// 2) Ensure `TerminalClient` spawns `PtyHarness` and streams stdout into terminal/output.
 /// 3) Assert tool updates reflect real PTY output and exit status.
+#[cfg(unix)]
 #[tokio::test]
 async fn run_cmd_triggers_follower_terminal() {
     use ah_scenario_format::{ProgressStep, ToolUseData};
@@ -829,7 +805,7 @@ sys.exit(0)
                 "unexpected follower command: {}",
                 cmd
             );
-            let extracted = TerminalClient::extract_follower_payload(&cmd)
+            let extracted = extract_follower_payload(&cmd)
                 .expect("failed to extract follower payload");
             assert_eq!(extracted, script_cmd, "follower payload mismatch");
 
@@ -911,11 +887,33 @@ sys.exit(0)
 /// Verifies follower payload extraction handles quoted command arguments.
 #[test]
 fn follower_payload_parsing_handles_quotes() {
-    TerminalClient::assert_extract_payloads();
+    let cases = vec![
+        (
+            r#"ah show-sandbox-execution "python script.py" --id abc"#,
+            "python script.py",
+        ),
+        (
+            r#"ah show-sandbox-execution python.sh --session s1 --id abc"#,
+            "python.sh",
+        ),
+        (
+            r#"ah show-sandbox-execution "echo spaced arg" --cwd /tmp --id t1"#,
+            "echo spaced arg",
+        ),
+    ];
+    for (cmd, expected) in cases {
+        let got = extract_follower_payload(cmd);
+        assert_eq!(got.as_deref(), Some(expected), "cmd: {}", cmd);
+    }
 }
 
 /// Verifies ProgressStep expect_output field is accessible and functional.
 #[test]
 fn progress_expectation_field_exists() {
-    TerminalClient::assert_progress_expectation();
+    let step = ah_scenario_format::ProgressStep {
+        relative_time: 0,
+        message: "out".into(),
+        expect_output: Some("out".into()),
+    };
+    assert_eq!(step.expect_output.as_deref(), Some("out"));
 }
