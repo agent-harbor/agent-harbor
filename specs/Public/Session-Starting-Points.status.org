@@ -400,11 +400,8 @@
     :END:
 
     Direct migration: replace the REST server's SnapshotCache with the new
-    StartingPointProvider abstraction. No dual-write or shadow validation —
-    both paths create real filesystem snapshots, so running them in parallel
-    would be either expensive (real backends) or non-representative (mocked
-    backends). The existing test suite validates correct behavior after the
-    switch.
+    StartingPointProvider abstraction. The existing test suite validates
+    correct behavior after the switch.
 
     Existing code to modify:
     - crates/ah-rest-server/src/executor.rs: TaskExecutor struct (line 251)
