@@ -1,76 +1,88 @@
-# Windows Release Status (Future Milestone)
+# Windows Release Status
 
 ## Overview
 
-- Goal: capture the preparatory work required to deliver a Windows build of Agent Harbor after the initial cross-platform (Linux/macOS) launch. The early focus is establishing a reproducible Windows development environment, followed by packaging/distribution readiness (including Electron app considerations) and automated + manual validation.
+- Goal: deliver a Windows build of Agent Harbor (CLI, AgentFS via WinFSP, Electron app).
 - Methodology: mirror the status file structure used elsewhere in `specs/Public/`, emphasizing concrete deliverables, automated verification, and companion manual testing utilities so engineers can iteratively validate Windows behavior.
 
 ### Outstanding Windows Tasks
 
-- [ ] W1. Windows development environment bootstrap
-- [ ] W2. Cross-compilation and toolchain feasibility study
+- [x] W1. Windows development environment bootstrap
+- [x] W2. Native build toolchain
 - [ ] W3. Windows packaging (CLI, AgentFS, Electron)
 - [ ] W4. End-to-end validation (automated + manual)
 
 ## W1. Windows development environment bootstrap
 
-**Status:** Not started — we need a consistent way to provision Windows dev boxes/VMs with all prerequisites.
+**Status:** Done — DIY project-local toolchain is the selected approach.
+
+The DIY toolchain (`scripts/windows-devenv/`) installs pinned versions of
+Rust, Node, Python, LLVM/Clang, and supporting tools from GitHub releases.
+Versions are pinned in `scripts/windows-devenv/toolchain-versions.env`.
+Two shell entrypoints are provided (PowerShell `scripts/env.ps1` and Git Bash
+`scripts/windows-devenv/env.sh`). An autoenv hook (`ah-env`) is available
+for Git Bash.
 
 **Deliverables:**
 
-- [ ] Define a Windows-specific dev environment script (PowerShell + winget/choco) that installs Rust toolchain, Node.js (for Electron), Git, WinFsp, and other dependencies described in `docs/Component-Architecture.md`.
-- [ ] Provide a `docs/` guide and `just bootstrap-windows-dev` helper that configures environment variables, required PATH entries, and checks prerequisite versions.
-- [ ] Create a manual checklist (`just manual-test-windows-env`) for engineers to confirm the environment (compilation of a sample crate, running mock TUI tools, validating WinFsp install).
+- [x] DIY toolchain bootstrap scripts (`bootstrap-windows-devenv.sh`, `bootstrap-windows-diy.ps1`)
+- [x] Shell environment entrypoints (`env.ps1`, `env.sh`)
+- [x] Autoenv hook for Git Bash (`ah-env`)
+- [x] `docs/contributors/getting-started-on-windows.md` guide
+- [x] `just user-setup` creates a self-signed Authenticode certificate for local dev signing
 
-**Verification (automated):**
+**Verification:**
 
-- [ ] CI job (or scheduled workflow) running the bootstrap script inside a Windows runner to detect install regressions.
-- [ ] Smoke test ensuring cargo builds `ah-cli` on Windows after bootstrap completes.
+- [x] Smoke test: `cargo build --workspace` completes on Windows ARM64 after bootstrap
+- [x] `just test-rust` passes (5130 tests, 55 platform-skipped)
 
-## W2. Cross-compilation and toolchain feasibility study
+## W2. Native build toolchain
 
-**Status:** Not started — assess whether we can produce Windows binaries from Linux/macOS hosts and identify gaps.
+**Status:** Done — resolved as native builds (no cross-compilation needed).
+
+The project builds natively on Windows using MSVC + LLVM/Clang from the DIY
+toolchain. Cross-compilation from Linux/macOS was evaluated and deemed
+unnecessary since native Windows builds work and CI can use Windows runners.
 
 **Deliverables:**
 
-- [ ] Document Rust/Cargo cross-compilation requirements (linkers, target triplets), including ARM vs x86 considerations.
-- [ ] Prototype cross-building `ah-cli` and `ah-agent-start` crates from Linux using `cargo build --target x86_64-pc-windows-msvc` (or GNU) and capture blockers.
-- [ ] Evaluate Electron packaging cross-platform limitations (especially around native dependencies and code signing).
-- [ ] Produce a summary report with recommendations (continue cross-compilation or rely on native Windows builds).
-- [ ] Manual experiment script (`just manual-test-windows-cross-build`) guiding developers through the cross-build attempt, highlighting expected outcomes/failures.
-
-**Verification (automated):**
-
-- [ ] CI experiment matrix job attempting cross-builds and reporting success/failure (non-blocking initially).
-- [ ] Unit tests ensuring Windows-specific features (e.g., WinFsp integration) compile behind feature flags even when cross-building (using `--target` + conditional compilation).
+- [x] Native Rust compilation on Windows ARM64/x64 via MSVC + Clang
+- [x] Electron packaging targets: `build-electron-windows-x64`, `build-electron-windows-nsis`, `build-electron-windows-msi`
+- [x] CLI and AgentFS WinFSP host binaries build natively
 
 ## W3. Windows packaging (CLI, AgentFS, Electron)
 
-**Status:** Not started — once environment and toolchain are viable, package deliverables for Windows users.
+**Status:** In progress — electron-builder config done, code signing partially wired.
 
 **Deliverables:**
 
-- [ ] Define packaging strategy for CLI binaries (MSI/Zip) and AgentFS components (WinFsp hosts, services).
-- [ ] Build/distribute Electron app with Windows-specific installers (handling code signing, auto-update prerequisites).
-- [ ] Update `docs/Component-Architecture.md` with Windows packaging workflows and requirements (services, drivers, permissions).
-- [ ] Create manual installer validation (`just manual-test-windows-packaging`) that guides QA through installation, verifying CLI commands, AgentFS mounting, and Electron launch.
+- [x] `electron-builder.yml` Windows section with NSIS and MSI targets
+- [x] CLI binary (`ah.exe`) and AgentFS WinFSP host bundled as extra resources
+- [ ] Local dev signing via `just user-setup` + `WIN_CSC_LINK`
+- [ ] Production signing via Azure Key Vault + `customSign.js`
+- [ ] `scripts/sign-windows-local.sh` for local signing pipeline
+- [ ] CI workflow `build-windows` job in `.github/workflows/release.yml`
+- [ ] Auto-update configuration for Windows
 
-**Verification (automated):**
+**Verification:**
 
-- [ ] CI pipeline producing Windows artifacts and publishing them to staging storage.
-- [ ] Automated smoke tests on Windows runners installing artifacts and launching key commands (`ah --help`, `ah tui`, AgentFS mount checks).
+- [ ] `just sign-windows-local` builds and signs installer locally
+- [ ] `just verify-windows-signing` confirms valid Authenticode signature
+- [ ] CI produces signed Windows artifacts on tag push
 
 ## W4. End-to-end validation (automated + manual)
 
-**Status:** Not started — once packaging exists, validate the full Windows experience mirrors existing platforms.
+**Status:** Partially done — Rust tests pass, Electron e2e not yet ported.
 
 **Deliverables:**
 
-- [ ] Port core automated test suites to Windows (TUI scenarios, recorder integration, AgentFS tests with WinFsp).
-- [ ] Ensure manual testing utilities described in earlier sections (multiplexer exerciser, command log viewer, docs site checks) have Windows-compatible variants or clear guidance when Windows support diverges.
-- [ ] Update release documentation with Windows-specific troubleshooting, known limitations, and contribution guidelines.
+- [x] Rust test suite passes on Windows (`just test-rust`)
+- [ ] Port TUI snapshot tests to Windows
+- [ ] Port recorder integration tests to Windows
+- [ ] Electron e2e tests on Windows
+- [ ] Manual smoke checklist for Windows release
 
-**Verification (automated):**
+**Verification:**
 
-- [ ] Windows CI matrix covering CLI/unit/integration suites and recording/TUI scenario tests.
-- [ ] Manual smoke checklist (`just manual-test-windows-release`) combining environment, packaging, and workflow validation for human reviewers before shipping.
+- [x] `just test-rust` — 5130 tests pass, 55 skipped (platform-gated)
+- [ ] Windows CI matrix covering CLI/unit/integration suites
