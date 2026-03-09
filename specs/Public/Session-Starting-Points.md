@@ -234,27 +234,37 @@ Instead, cross-environment scenarios use **delta application**, which operates e
 
 1. **Find closest cached ancestor**: Search for the nearest ancestor commit that has a cached starting point **in the target environment**.
 
-2. **Compute working copy delta**: Calculate the VCS diff between the ancestor commit and the desired starting state (committed and uncommitted changes — source files only, no build artifacts).
+2. **Compute working copy delta**: Calculate the VCS diff between the ancestor commit and the desired starting state. The delta consists of three layers, each computed separately:
+   - **Committed changes**: All commits between the ancestor and HEAD (`ancestor..HEAD`)
+   - **Staged changes**: Changes in the VCS staging area (index)
+   - **Unstaged changes**: Modified tracked files not yet staged
+   - **Untracked files** (optional): Files not ignored by the VCS but not yet tracked — controlled by the `include-untracked` config option (default: false)
+
+   The delta contains only VCS-managed files (no build artifacts, no OS-specific state).
 
 3. **Apply delta in target environment**:
    - Start from the cached ancestor starting point
-   - Apply the commit delta (cherry-pick or rebase equivalent)
-   - Apply any uncommitted changes as a patch
+   - Apply committed changes (cherry-pick or rebase equivalent)
+   - Apply staged and unstaged changes as patches
+   - Optionally copy untracked files (if `include-untracked` is enabled)
    - Optionally: run the configured build command to warm caches
    - Snapshot the result as the task's starting point
 
 This is the only safe strategy because it transfers only source code (VCS-tracked files), letting the target environment's own toolchain produce correct build artifacts. The delta is computed on the host side and applied inside the target environment via its REST API.
+
+**Important**: All VCS operations (diff computation, staging area inspection, untracked file enumeration, patch creation/application) must be implemented through the `ah-repo` crate's VCS abstractions (`crates/ah-repo/`), not by calling git commands directly. This ensures multi-VCS support and testability. The `ah-workspace-delta` crate depends on `ah-repo` for all VCS interactions.
 
 ```
 Host (ARM Mac)                    Target (x86 Linux MicroVM)
 ──────────────────                ─────────────────────────────
 Working copy @ HEAD~3             Cached starting point @ HEAD~5
   + commits HEAD~3..HEAD            │
-  + uncommitted changes             ▼
-         │                        Apply commits HEAD~5..HEAD~3
-         │                          │
-         ▼                          ▼
-  Compute delta ─────────────────► Apply delta
+  + staged changes                  ▼
+  + unstaged changes              Apply commits HEAD~5..HEAD~3
+  + untracked files (optional)      │
+         │                          ▼
+         ▼                        Apply staged + unstaged patches
+  Compute delta ─────────────────► Copy untracked files (if enabled)
                                     │
                                     ▼
                                   Run build-command (once)
@@ -379,6 +389,9 @@ mode = "auto"
 build-command = "just build"
 # Maximum age before considering a clean starting point stale
 max-age = "7d"
+# Include untracked files (not ignored by VCS) in cross-environment deltas.
+# Default false — only committed, staged, and unstaged tracked files are transferred.
+include-untracked = false
 # Paths to exclude from dirty snapshots (reduce bloat).
 # Only relevant for providers that copy files (e.g. Git worktrees);
 # CoW providers (ZFS, Btrfs, AgentFS) snapshot the entire filesystem
@@ -436,7 +449,7 @@ The `StartingPointProvider` trait proposed below generalizes the existing REST s
 
 **Related new crates**:
 
-- `crates/ah-workspace-delta/` — Delta computation and application (ancestor search, working copy diff, delta apply, build command execution). Standalone-testable with temporary git repos.
+- `crates/ah-workspace-delta/` — Delta computation and application (ancestor search, working copy diff, delta apply, build command execution). Depends on `ah-repo` for all VCS operations. Standalone-testable with temporary git repos.
 - `crates/ah-vm/` — VM orchestration trait and backends (Lima, QEMU/KVM, Hyper-V).
 - `crates/ah-devcontainer/` — Devcontainer lifecycle management (devcontainer.json parsing, image building, REST access point bootstrap). Depends on `ah-container-runtime`.
 
@@ -471,7 +484,8 @@ pub struct StartingPoint {
     /// The base commit this starting point was created from.
     pub base_commit: String,
 
-    /// For dirty starting points: the working copy state (uncommitted changes).
+    /// For dirty starting points: the working copy state (staged + unstaged changes,
+    /// and optionally untracked files not ignored by the VCS).
     pub working_copy_patch: Option<Vec<u8>>,
 
     /// Storage backend metadata.
