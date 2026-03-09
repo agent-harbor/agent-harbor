@@ -1977,9 +1977,16 @@ controlling TTY is available for tmux.",
             .find_map(|cause| {
                 cause.downcast_ref::<std::io::Error>().filter(|io_err| {
                     io_err.kind() == std::io::ErrorKind::PermissionDenied
-                        || io_err.raw_os_error() == Some(libc::EPERM)
-                        || io_err.raw_os_error() == Some(libc::ENOTTY)
-                        || io_err.raw_os_error() == Some(libc::EIO)
+                        || {
+                            #[cfg(unix)]
+                            {
+                                io_err.raw_os_error() == Some(libc::EPERM)
+                                    || io_err.raw_os_error() == Some(libc::ENOTTY)
+                                    || io_err.raw_os_error() == Some(libc::EIO)
+                            }
+                            #[cfg(not(unix))]
+                            false
+                        }
                 })
             })
             .is_some()
