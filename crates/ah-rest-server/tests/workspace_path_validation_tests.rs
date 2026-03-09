@@ -49,10 +49,37 @@ use tokio::task::JoinHandle;
 // Test Helpers
 // =============================================================================
 
+/// Return a platform-appropriate absolute path prefix for tests.
+///
+/// On Unix this returns the path as-is (e.g. "/allowed/workspace").
+/// On Windows this prepends "C:" so the path is recognised as absolute
+/// (e.g. "C:\\allowed\\workspace").
+fn abs(unix_path: &str) -> String {
+    if cfg!(windows) {
+        // Convert forward slashes to backslashes and prepend drive letter
+        format!("C:{}", unix_path.replace('/', "\\"))
+    } else {
+        unix_path.to_string()
+    }
+}
+
 /// Create an ExecutionConfig with specified allowed workspace prefixes.
 fn config_with_prefixes(prefixes: Vec<&str>) -> ExecutionConfig {
     ExecutionConfig {
         allowed_workspace_prefixes: Some(prefixes.into_iter().map(PathBuf::from).collect()),
+        ..Default::default()
+    }
+}
+
+/// Create an ExecutionConfig with platform-appropriate allowed workspace prefixes.
+///
+/// The prefixes are given in Unix notation and automatically converted
+/// to the current platform format via [`abs`].
+fn config_with_abs_prefixes(prefixes: Vec<&str>) -> ExecutionConfig {
+    ExecutionConfig {
+        allowed_workspace_prefixes: Some(
+            prefixes.into_iter().map(|p| PathBuf::from(abs(p))).collect(),
+        ),
         ..Default::default()
     }
 }
@@ -233,10 +260,10 @@ fn test_path_traversal_attack_blocked() {
 /// @tag integration
 #[test]
 fn test_absolute_path_outside_allowed_dirs_blocked() {
-    let config = config_with_prefixes(vec!["/home/testuser/workspace", "/tmp/ah-test"]);
+    let config = config_with_abs_prefixes(vec!["/home/testuser/workspace", "/tmp/ah-test"]);
 
     // Sensitive system paths that should never be allowed
-    let sensitive_paths = vec![
+    let sensitive_paths: Vec<String> = vec![
         "/etc/passwd",
         "/etc/shadow",
         "/etc/ssh/sshd_config",
@@ -248,7 +275,10 @@ fn test_absolute_path_outside_allowed_dirs_blocked() {
         "/boot/grub/grub.cfg",
         "/usr/bin",
         "/sbin",
-    ];
+    ]
+    .into_iter()
+    .map(|p| abs(p))
+    .collect();
 
     for path in &sensitive_paths {
         let result = validate_workspace_path(path, &config);
@@ -284,18 +314,19 @@ fn test_absolute_path_outside_allowed_dirs_blocked() {
 /// @tag integration
 #[test]
 fn test_null_byte_injection_blocked() {
-    let config = config_with_prefixes(vec!["/allowed/workspace"]);
+    let config = config_with_abs_prefixes(vec!["/allowed/workspace"]);
 
+    let prefix = abs("/allowed/workspace");
     // Null byte injection patterns
     let null_byte_attacks = vec![
         // Null byte to truncate validation
-        "/allowed/workspace\0/../../../etc/passwd",
+        format!("{}\0/../../../etc/passwd", prefix),
         // Null byte in middle of path
-        "/allowed/workspace/safe\0/../../etc/passwd",
+        format!("{}/safe\0/../../etc/passwd", prefix),
         // Multiple null bytes
-        "/allowed/workspace\0\0\0.txt",
+        format!("{}\0\0\0.txt", prefix),
         // Null byte after extension
-        "/allowed/workspace/file.txt\0.exe",
+        format!("{}/file.txt\0.exe", prefix),
     ];
 
     for attack_path in &null_byte_attacks {
@@ -319,8 +350,8 @@ fn test_null_byte_injection_blocked() {
     }
 
     // Verify that a legitimate path works
-    let valid_path = "/allowed/workspace/project/src";
-    let result = validate_workspace_path(valid_path, &config);
+    let valid_path = abs("/allowed/workspace/project/src");
+    let result = validate_workspace_path(&valid_path, &config);
     assert!(
         result.is_ok(),
         "Valid path '{}' should be accepted",
@@ -368,8 +399,19 @@ fn test_symlink_escape_detection() {
         panic!("create symlink: {}", err);
     }
 
-    // Configure allowed prefix
-    let config = config_with_prefixes(vec![workspace.to_str().unwrap()]);
+    // Configure allowed prefix — canonicalize the workspace path so that
+    // on Windows the prefix uses the same long-name form that canonicalize()
+    // will produce when resolving symlinks inside it.
+    let canonical_workspace = fs::canonicalize(&workspace).expect("canonicalize workspace");
+    let canonical_str = canonical_workspace.to_string_lossy().to_string();
+    // Strip the \\?\ verbatim prefix that Windows canonicalize adds, since
+    // the production code also strips it during validation.
+    #[cfg(windows)]
+    let canonical_str = canonical_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&canonical_str)
+        .to_string();
+    let config = config_with_prefixes(vec![&canonical_str]);
 
     // Test 1: Direct symlink path should be rejected after canonicalization
     let symlink_path = symlink.to_str().unwrap();
@@ -427,10 +469,10 @@ fn test_symlink_escape_detection() {
 /// @tag integration
 #[test]
 fn test_valid_workspace_path_accepted() {
-    let config = config_with_prefixes(vec!["/home/user/workspace", "/tmp/ah-test", "/var/lib/ah"]);
+    let config = config_with_abs_prefixes(vec!["/home/user/workspace", "/tmp/ah-test", "/var/lib/ah"]);
 
     // Valid paths that should be accepted
-    let valid_paths = vec![
+    let valid_paths: Vec<String> = vec![
         "/home/user/workspace",
         "/home/user/workspace/project",
         "/home/user/workspace/project/src/main.rs",
@@ -438,7 +480,10 @@ fn test_valid_workspace_path_accepted() {
         "/tmp/ah-test/session-123",
         "/tmp/ah-test/session-123/deep/nested/path",
         "/var/lib/ah/data",
-    ];
+    ]
+    .into_iter()
+    .map(|p| abs(p))
+    .collect();
 
     for path in &valid_paths {
         let result = validate_workspace_path(path, &config);
@@ -510,26 +555,27 @@ fn test_relative_path_rejected() {
 /// @tag integration
 #[test]
 fn test_unicode_normalization_attacks_blocked() {
-    let config = config_with_prefixes(vec!["/allowed/workspace"]);
+    let config = config_with_abs_prefixes(vec!["/allowed/workspace"]);
 
-    // Unicode attack patterns
+    let prefix = abs("");
+    // Unicode attack patterns — prefix with the platform root so paths are absolute
     let unicode_attacks = vec![
         // Homoglyph: Cyrillic 'а' (U+0430) looks like Latin 'a' (U+0061)
-        "/\u{0430}llowed/workspace", // Should not match "/allowed/workspace"
+        format!("{}/\u{0430}llowed/workspace", prefix), // Should not match "/allowed/workspace"
         // Zero-width characters that might be ignored
-        "/allowed/\u{200B}workspace", // Zero-width space
-        "/allowed/\u{FEFF}workspace", // Byte order mark
-        "/allowed/work\u{200C}space", // Zero-width non-joiner
+        format!("{}/allowed/\u{200B}workspace", prefix), // Zero-width space
+        format!("{}/allowed/\u{FEFF}workspace", prefix), // Byte order mark
+        format!("{}/allowed/work\u{200C}space", prefix),  // Zero-width non-joiner
         // Right-to-left override (could visually reverse path display)
-        "/allowed/\u{202E}ecapskrow", // RLO character
+        format!("{}/allowed/\u{202E}ecapskrow", prefix), // RLO character
         // Unicode normalization: combining characters
-        // 'é' can be: U+00E9 (precomposed) or U+0065 U+0301 (combining)
-        "/allowed/workspace/caf\u{00E9}",  // Precomposed é
-        "/allowed/workspace/cafe\u{0301}", // Combining acute accent
+        // 'e' can be: U+00E9 (precomposed) or U+0065 U+0301 (combining)
+        format!("{}/allowed/workspace/caf\u{00E9}", prefix),  // Precomposed e
+        format!("{}/allowed/workspace/cafe\u{0301}", prefix), // Combining acute accent
         // Fullwidth characters
-        "/\u{FF41}llowed/workspace", // Fullwidth 'a'
+        format!("{}/\u{FF41}llowed/workspace", prefix), // Fullwidth 'a'
         // Superscript/subscript
-        "/allowed/workspace/\u{2071}nject", // Superscript 'i'
+        format!("{}/allowed/workspace/\u{2071}nject", prefix), // Superscript 'i'
     ];
 
     for attack_path in &unicode_attacks {
@@ -551,8 +597,8 @@ fn test_unicode_normalization_attacks_blocked() {
     }
 
     // Verify normal path still works
-    let valid_path = "/allowed/workspace/project";
-    let result = validate_workspace_path(valid_path, &config);
+    let valid_path = abs("/allowed/workspace/project");
+    let result = validate_workspace_path(&valid_path, &config);
     assert!(result.is_ok(), "Valid ASCII path should be accepted");
 }
 
@@ -568,12 +614,10 @@ fn test_unicode_normalization_attacks_blocked() {
 fn test_no_prefix_config_allows_all() {
     let config = config_allow_all();
 
-    let paths = vec![
-        "/any/path",
-        "/etc/passwd",
-        "/home/user/workspace",
-        "/tmp/test",
-    ];
+    let paths: Vec<String> = vec!["/any/path", "/etc/passwd", "/home/user/workspace", "/tmp/test"]
+        .into_iter()
+        .map(|p| abs(p))
+        .collect();
 
     for path in &paths {
         let result = validate_workspace_path(path, &config);
@@ -708,9 +752,15 @@ async fn test_api_sensitive_path_blocked() {
 #[tokio::test]
 #[serial(api_test)]
 async fn test_api_valid_workspace_path_accepted() {
-    // Use /tmp which is more likely to exist on test systems
+    // Use a temp directory that exists on all platforms
+    let tmp = std::env::temp_dir();
+    let tmp_str = tmp.to_string_lossy().to_string();
+    // Strip trailing separators for consistent prefix matching
+    let tmp_prefix = tmp_str.trim_end_matches(std::path::MAIN_SEPARATOR);
+    let workspace_path = format!("{}{}{}", tmp_prefix, std::path::MAIN_SEPARATOR, "ah-test-workspace");
+
     let execution_config = ExecutionConfig {
-        allowed_workspace_prefixes: Some(vec![PathBuf::from("/tmp")]),
+        allowed_workspace_prefixes: Some(vec![PathBuf::from(tmp_prefix)]),
         ..Default::default()
     };
 
@@ -719,7 +769,7 @@ async fn test_api_valid_workspace_path_accepted() {
 
     let session_body = json!({
         "prompt": "test prompt for valid workspace",
-        "workspace_path": "/tmp/ah-test-workspace"
+        "workspace_path": workspace_path
     });
 
     let response = client
@@ -841,22 +891,28 @@ fn test_empty_prefix_list_rejects_all() {
 #[test]
 fn test_trailing_slash_handling() {
     // Prefix WITHOUT trailing slash - this is the recommended configuration
-    let config = config_with_prefixes(vec!["/allowed/workspace"]);
+    let config = config_with_abs_prefixes(vec!["/allowed/workspace"]);
 
-    // All these paths normalize to strings starting with "/allowed/workspace"
-    let matching_paths = vec![
+    let sep = std::path::MAIN_SEPARATOR_STR;
+
+    // All these paths normalize to strings starting with the allowed prefix
+    let matching_paths: Vec<String> = vec![
         "/allowed/workspace",
         "/allowed/workspace/",
         "/allowed/workspace/project",
         "/allowed/workspace/project/",
-    ];
+    ]
+    .into_iter()
+    .map(|p| abs(p))
+    .collect();
 
     for path in &matching_paths {
         let result = validate_workspace_path(path, &config);
         assert!(
             result.is_ok(),
-            "Path '{}' should match prefix '/allowed/workspace': {:?}",
+            "Path '{}' should match prefix '{}': {:?}",
             path,
+            abs("/allowed/workspace"),
             result
         );
     }
@@ -866,33 +922,43 @@ fn test_trailing_slash_handling() {
     // which does NOT start with "/allowed/workspace/" (with trailing slash).
     // This is documented here as expected behavior - users should NOT use trailing
     // slashes in their prefix configuration.
-    let config_with_slash = config_with_prefixes(vec!["/allowed/workspace/"]);
+    let config_with_slash = config_with_abs_prefixes(vec!["/allowed/workspace/"]);
 
-    // These paths, after normalization, start with "/allowed/workspace/"
-    let paths_with_subdir = vec![
-        "/allowed/workspace/project", // normalizes to "/allowed/workspace/project"
-        "/allowed/workspace/project/", // normalizes to "/allowed/workspace/project"
-    ];
+    // These paths, after normalization, start with the prefix + separator
+    let paths_with_subdir: Vec<String> = vec![
+        "/allowed/workspace/project",  // normalizes to prefix + sep + "project"
+        "/allowed/workspace/project/", // normalizes to prefix + sep + "project"
+    ]
+    .into_iter()
+    .map(|p| abs(p))
+    .collect();
 
     for path in &paths_with_subdir {
         let result = validate_workspace_path(path, &config_with_slash);
         assert!(
             result.is_ok(),
-            "Path '{}' with subdir should match prefix '/allowed/workspace/': {:?}",
+            "Path '{}' with subdir should match prefix '{}{}': {:?}",
             path,
+            abs("/allowed/workspace"),
+            sep,
             result
         );
     }
 
     // The exact workspace path with trailing slash will NOT match
-    // because "/allowed/workspace" (normalized) doesn't start with "/allowed/workspace/"
+    // because normalized it loses the trailing slash and doesn't start with prefix+sep
     // This is a known quirk - document it rather than change the test
-    let result = validate_workspace_path("/allowed/workspace/", &config_with_slash);
+    let trailing = abs("/allowed/workspace/");
+    let result = validate_workspace_path(&trailing, &config_with_slash);
     // This actually FAILS to match due to normalization - document this edge case
     assert!(
         result.is_err(),
-        "Note: '/allowed/workspace/' normalized to '/allowed/workspace' doesn't match prefix '/allowed/workspace/' - \
-         this is expected behavior. Use prefixes WITHOUT trailing slashes."
+        "Note: '{}' normalized to '{}' doesn't match prefix '{}{}' - \
+         this is expected behavior. Use prefixes WITHOUT trailing slashes.",
+        trailing,
+        abs("/allowed/workspace"),
+        abs("/allowed/workspace"),
+        sep,
     );
 }
 
@@ -904,16 +970,18 @@ fn test_trailing_slash_handling() {
 #[test]
 fn test_root_path_handling() {
     // Allowing root is dangerous but should work if explicitly configured
-    let config = config_with_prefixes(vec!["/"]);
+    let config = config_with_abs_prefixes(vec!["/"]);
 
-    let result = validate_workspace_path("/any/path", &config);
+    let any = abs("/any/path");
+    let result = validate_workspace_path(&any, &config);
     assert!(
         result.is_ok(),
         "Path should be accepted when root is allowed"
     );
 
     // Verify traversal above root is still blocked
-    let result = validate_workspace_path("/../../../outside", &config);
+    let escape = abs("/../../../outside");
+    let result = validate_workspace_path(&escape, &config);
     // This should fail because it's not an absolute path or traverses above root
     assert!(result.is_err(), "Traversal above root should be blocked");
 }

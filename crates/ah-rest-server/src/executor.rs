@@ -2727,7 +2727,10 @@ mod tests {
         // Start the command trace bridge manually (simulating what start_task would do)
         let socket_path = executor.start_command_trace_bridge(&session_id).await?;
 
-        // Verify the socket path was created
+        // On Unix the IPC endpoint is a filesystem socket; on Windows it is
+        // a named pipe that does not appear on the filesystem, so we only
+        // check existence on Unix.
+        #[cfg(unix)]
         assert!(
             socket_path.exists(),
             "Command trace socket should be created at {}",
@@ -2759,13 +2762,17 @@ mod tests {
             );
         }
 
-        // Verify the socket file was cleaned up
-        // Give a brief moment for the cleanup to complete
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            !socket_path.exists(),
-            "Socket file should be removed after cleanup"
-        );
+        // Verify the socket file was cleaned up (Unix only — Windows named
+        // pipes are not filesystem entries).
+        #[cfg(unix)]
+        {
+            // Give a brief moment for the cleanup to complete
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !socket_path.exists(),
+                "Socket file should be removed after cleanup"
+            );
+        }
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);

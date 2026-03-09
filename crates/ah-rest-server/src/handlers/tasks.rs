@@ -93,7 +93,14 @@ fn normalize_workspace_path(workspace_path: &str) -> Result<String, String> {
         normalize_path_components(path)?
     };
 
-    Ok(normalized.to_string_lossy().to_string())
+    let result = normalized.to_string_lossy().to_string();
+    // On Windows, canonicalize() produces a verbatim UNC path (\\?\C:\...).
+    // Strip this prefix so the result can be compared against user-supplied
+    // prefix strings which won't carry the \\?\ prefix.
+    #[cfg(windows)]
+    let result = result.strip_prefix(r"\\?\").unwrap_or(&result).to_string();
+
+    Ok(result)
 }
 
 /// Manually normalize path components when the path doesn't exist.
@@ -103,7 +110,7 @@ fn normalize_path_components(path: &FilePath) -> Result<PathBuf, String> {
     for component in path.components() {
         match component {
             std::path::Component::RootDir => {
-                normalized.push("/");
+                normalized.push(std::path::MAIN_SEPARATOR_STR);
             }
             std::path::Component::Normal(c) => {
                 normalized.push(c);
@@ -117,8 +124,9 @@ fn normalize_path_components(path: &FilePath) -> Result<PathBuf, String> {
             std::path::Component::CurDir => {
                 // Skip . components
             }
-            std::path::Component::Prefix(_) => {
-                // Windows prefix, skip for Unix systems
+            std::path::Component::Prefix(prefix) => {
+                // Windows drive prefix (e.g., C:) — must be preserved
+                normalized.push(prefix.as_os_str());
             }
         }
     }
