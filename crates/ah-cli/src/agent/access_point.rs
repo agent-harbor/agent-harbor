@@ -24,14 +24,21 @@ use ah_connectivity::control_messages::{ControlMessage, Hello, HelloAck, OpenTun
 use ah_connectivity::install_default_crypto_provider;
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, SessionState};
+use ah_identity_provider::spiffe_provider::SpiffeIdentityProvider;
+use ah_identity_provider::{FilesIdentityProvider, IdentityProvider, PeerPolicy, TlsMaterials};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::Utc;
-use clap::Args;
+use clap::{Args, ValueEnum};
 use futures_util::{SinkExt, future::try_join};
 use quinn::{Endpoint, ServerConfig};
 use rcgen::generate_simple_self_signed;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::DigitallySignedStruct;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DistinguishedName, Error as RustlsError};
 
 use ah_core::acp_probing::{ModelInfo, probe_agent_models};
 use serde_json::{Value, json};
@@ -914,8 +921,148 @@ impl ExecutorRegistry {
 }
 
 // =============================================================================
-// QUIC Server Configuration (M11.1)
+// QUIC Server Configuration & Identity
 // =============================================================================
+
+struct FleetServerTls {
+    server_config: ServerConfig,
+    rotator: Option<ServerTlsRotator>,
+}
+
+struct ServerTlsRotator {
+    provider: Arc<dyn IdentityProvider>,
+    peer_policy: PeerPolicy,
+}
+
+impl ServerTlsRotator {
+    fn new(provider: Arc<dyn IdentityProvider>, peer_policy: PeerPolicy) -> Self {
+        Self {
+            provider,
+            peer_policy,
+        }
+    }
+
+    fn spawn(self, endpoint: Endpoint) {
+        tokio::spawn(async move {
+            let mut stream = self.provider.watch();
+            while let Some(update) = stream.next().await {
+                match update {
+                    Ok(materials) => {
+                        match build_quic_server_config(&materials, &self.peer_policy) {
+                            Ok(config) => {
+                                info!(
+                                    component = "ah-access-pointd",
+                                    "server TLS materials rotated successfully"
+                                );
+                                endpoint.set_server_config(Some(config));
+                            }
+                            Err(err) => {
+                                warn!(
+                                    component = "ah-access-pointd",
+                                    error = %err,
+                                    "failed to rebuild server config from rotated TLS materials"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            component = "ah-access-pointd",
+                            error = %err,
+                            "server identity provider watch error"
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn build_quic_server_config(
+    materials: &TlsMaterials,
+    peer_policy: &PeerPolicy,
+) -> Result<ServerConfig> {
+    let roots = Arc::new(materials.ca_roots.clone());
+    let base_verifier = WebPkiClientVerifier::builder(roots)
+        .build()
+        .context("build client certificate verifier from CA roots")?;
+    let verifier = Arc::new(PeerPolicyClientVerifier::new(
+        base_verifier,
+        peer_policy.clone(),
+    ));
+
+    let mut crypto = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(materials.cert_chain.clone(), materials.key.clone_key())
+        .context("construct rustls server config from TLS materials")?;
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+
+    let quic = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
+        .context("convert rustls server config into QUIC config")?;
+
+    Ok(ServerConfig::with_crypto(Arc::new(quic)))
+}
+
+#[derive(Debug)]
+struct PeerPolicyClientVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    policy: PeerPolicy,
+}
+
+impl PeerPolicyClientVerifier {
+    fn new(inner: Arc<dyn ClientCertVerifier>, policy: PeerPolicy) -> Self {
+        Self { inner, policy }
+    }
+}
+
+impl ClientCertVerifier for PeerPolicyClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, RustlsError> {
+        self.inner.verify_client_cert(end_entity, intermediates, now)?;
+        self.policy
+            .validate_peer_cert(end_entity.as_ref())
+            .map_err(|err| RustlsError::General(err.to_string()))?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
 
 /// Generate a self-signed TLS certificate and server configuration for QUIC.
 ///
@@ -961,6 +1108,111 @@ fn gen_fleet_server_config() -> (ServerConfig, CertificateDer<'static>) {
     (server_config, cert_der)
 }
 
+#[derive(Debug, Clone, ValueEnum, PartialEq, Eq)]
+pub enum FleetServerIdentityMode {
+    /// Development mode: generate a self-signed certificate and disable client mTLS.
+    Dev,
+    /// Load TLS identity materials from PEM files (cert, key, CA bundle).
+    Files,
+    /// Fetch TLS identity materials from the SPIFFE Workload API.
+    Spiffe,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct FleetServerIdentityArgs {
+    /// Identity provider used for the fleet QUIC service (dev/files/spiffe).
+    #[arg(
+        long = "server-identity",
+        value_enum,
+        default_value_t = FleetServerIdentityMode::Dev
+    )]
+    pub mode: FleetServerIdentityMode,
+
+    /// Path to the PEM-encoded server certificate (files mode).
+    #[arg(long = "server-cert", requires = "server_key")]
+    pub server_cert: Option<PathBuf>,
+
+    /// Path to the PEM-encoded private key (files mode).
+    #[arg(long = "server-key", requires = "server_cert")]
+    pub server_key: Option<PathBuf>,
+
+    /// Path to the PEM-encoded CA bundle used to verify executors (files mode).
+    #[arg(long = "server-ca")]
+    pub server_ca: Option<PathBuf>,
+
+    /// Path to the SPIFFE Workload API Unix socket (spiffe mode).
+    #[arg(long = "server-spiffe-socket")]
+    pub spiffe_socket: Option<PathBuf>,
+
+    /// Expected SPIFFE ID for the access point's own SVID (spiffe mode).
+    #[arg(long = "server-spiffe-id")]
+    pub spiffe_server_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct ExecutorPolicyArgs {
+    /// DNS names permitted in executor certificates (can include wildcards).
+    #[arg(long = "executor-san-dns", action = clap::ArgAction::Append)]
+    pub san_dns: Vec<String>,
+
+    /// URI SAN entries permitted in executor certificates (supports '*' suffix).
+    #[arg(long = "executor-san-uri", action = clap::ArgAction::Append)]
+    pub san_uris: Vec<String>,
+
+    /// Convenience helper for SPIFFE IDs (appends '/*' automatically).
+    #[arg(long = "executor-spiffe-prefix", action = clap::ArgAction::Append)]
+    pub spiffe_prefixes: Vec<String>,
+}
+
+impl FleetServerIdentityArgs {
+    fn default_executor_spiffe_pattern(&self) -> Option<String> {
+        if self.mode != FleetServerIdentityMode::Spiffe {
+            return None;
+        }
+        let server_id = self.spiffe_server_id.as_deref()?;
+        derive_executor_spiffe_prefix(server_id)
+    }
+}
+
+impl ExecutorPolicyArgs {
+    fn build_peer_policy(&self, default_uri: Option<String>) -> PeerPolicy {
+        let allowed_dns = self.san_dns.clone();
+        let mut allowed_uris = self.san_uris.clone();
+
+        for prefix in &self.spiffe_prefixes {
+            if prefix.ends_with('*') {
+                allowed_uris.push(prefix.clone());
+            } else if prefix.ends_with('/') {
+                allowed_uris.push(format!("{prefix}*"));
+            } else {
+                allowed_uris.push(format!("{prefix}/*"));
+            }
+        }
+
+        if allowed_dns.is_empty() && allowed_uris.is_empty() {
+            if let Some(default) = default_uri {
+                allowed_uris.push(default);
+            }
+        }
+
+        if allowed_dns.is_empty() && allowed_uris.is_empty() {
+            PeerPolicy::WebPki
+        } else {
+            PeerPolicy::SanAllowlist {
+                allowed_dns,
+                allowed_uris,
+            }
+        }
+    }
+}
+
+fn derive_executor_spiffe_prefix(server_id: &str) -> Option<String> {
+    let rest = server_id.strip_prefix("spiffe://")?;
+    let mut parts = rest.splitn(2, '/');
+    let trust_domain = parts.next()?;
+    Some(format!("spiffe://{trust_domain}/ah/agent/*"))
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct AccessPointArgs {
     /// Unix-domain socket path to bind for ACP clients (default: platform path)
@@ -1003,9 +1255,22 @@ pub struct AccessPointArgs {
     ///   ssh -o ProxyCommand="nc -X connect -x <addr> %h %p" executor-hostname
     #[arg(long = "fleet-connect-listen")]
     pub fleet_connect_listen: Option<String>,
+
+    /// Server identity configuration (dev/files/spiffe) for fleet QUIC endpoint.
+    #[command(flatten)]
+    pub fleet_identity: FleetServerIdentityArgs,
+
+    /// Executor identity validation policy for incoming QUIC connections.
+    #[command(flatten)]
+    pub executor_policy: ExecutorPolicyArgs,
 }
 
 impl AccessPointArgs {
+    fn executor_peer_policy(&self) -> PeerPolicy {
+        let default_uri = self.fleet_identity.default_executor_spiffe_pattern();
+        self.executor_policy.build_peer_policy(default_uri)
+    }
+
     pub async fn run(self) -> Result<()> {
         let uds = self.acp_uds.clone().unwrap_or_else(default_uds_path);
         ensure_uds_parent(&uds)?;
@@ -1082,10 +1347,12 @@ impl AccessPointArgs {
 
             // Run ACP and fleet services concurrently
             let acp_future = self.run_acp_loop(listener, agents, idx, registry, agent_pool);
+            let server_tls = self.build_server_tls().await?;
             let fleet_future = self.run_fleet_service(
                 fleet_listen_addr.clone(),
                 fleet_inventory.clone(),
                 executor_registry.clone(),
+                server_tls,
             );
 
             // Optionally start HTTP CONNECT service for SSH tunneling
@@ -1207,6 +1474,7 @@ impl AccessPointArgs {
         listen_addr: String,
         fleet_inventory: Arc<RwLock<FleetInventory>>,
         executor_registry: ExecutorRegistry,
+        server_tls: FleetServerTls,
     ) -> Result<()> {
         // Log the fleet inventory on startup
         let tenant_id = {
@@ -1225,12 +1493,18 @@ impl AccessPointArgs {
             .parse()
             .with_context(|| format!("parse fleet listen address: {}", listen_addr))?;
 
-        // Generate TLS configuration with self-signed certificate
-        let (server_config, _cert) = gen_fleet_server_config();
+        let FleetServerTls {
+            server_config,
+            rotator,
+        } = server_tls;
 
         // Create QUIC server endpoint
         let endpoint = Endpoint::server(server_config, parsed_addr)
             .with_context(|| format!("bind QUIC endpoint at {}", listen_addr))?;
+
+        if let Some(rotator) = rotator {
+            rotator.spawn(endpoint.clone());
+        }
 
         let local_addr = endpoint.local_addr()?;
         info!(
@@ -1343,6 +1617,73 @@ impl AccessPointArgs {
                 Err(err) => {
                     warn!(error = %err, "failed to accept TCP connection");
                 }
+            }
+        }
+    }
+
+    async fn build_server_tls(&self) -> Result<FleetServerTls> {
+        let peer_policy = self.executor_peer_policy();
+        match self.fleet_identity.mode {
+            FleetServerIdentityMode::Dev => {
+                let (server_config, _) = gen_fleet_server_config();
+                Ok(FleetServerTls {
+                    server_config,
+                    rotator: None,
+                })
+            }
+            FleetServerIdentityMode::Files => {
+                let cert_path = self
+                    .fleet_identity
+                    .server_cert
+                    .as_ref()
+                    .context("server identity mode 'files' requires --server-cert")?;
+                let key_path = self
+                    .fleet_identity
+                    .server_key
+                    .as_ref()
+                    .context("server identity mode 'files' requires --server-key")?;
+                let ca_path = self.fleet_identity.server_ca.as_ref().context(
+                    "server identity mode 'files' requires --server-ca for executor validation",
+                )?;
+
+                let provider: Arc<dyn IdentityProvider> = Arc::new(FilesIdentityProvider::new(
+                    cert_path,
+                    key_path,
+                    Some(ca_path.clone()),
+                    PeerPolicy::WebPki,
+                ));
+                let materials = provider
+                    .load()
+                    .await
+                    .context("load TLS materials from --server-cert/--server-key/--server-ca")?;
+                let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                Ok(FleetServerTls {
+                    server_config,
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                })
+            }
+            FleetServerIdentityMode::Spiffe => {
+                let socket = self
+                    .fleet_identity
+                    .spiffe_socket
+                    .as_ref()
+                    .context("server identity mode 'spiffe' requires --server-spiffe-socket")?;
+                let server_id = self
+                    .fleet_identity
+                    .spiffe_server_id
+                    .as_ref()
+                    .context("server identity mode 'spiffe' requires --server-spiffe-id")?
+                    .clone();
+
+                let provider: Arc<dyn IdentityProvider> =
+                    Arc::new(SpiffeIdentityProvider::new(socket, Some(server_id)));
+                let materials =
+                    provider.load().await.context("load SPIFFE TLS materials from Workload API")?;
+                let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                Ok(FleetServerTls {
+                    server_config,
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                })
             }
         }
     }
@@ -2934,6 +3275,15 @@ mod tests {
             fleet_name: None,
             fleet_config: None,
             fleet_connect_listen: None,
+            fleet_identity: FleetServerIdentityArgs {
+                mode: FleetServerIdentityMode::Dev,
+                server_cert: None,
+                server_key: None,
+                server_ca: None,
+                spiffe_socket: None,
+                spiffe_server_id: None,
+            },
+            executor_policy: ExecutorPolicyArgs::default(),
         };
 
         let result = args.load_fleet_config();
@@ -2952,6 +3302,15 @@ mod tests {
             fleet_name: None,
             fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
             fleet_connect_listen: None,
+            fleet_identity: FleetServerIdentityArgs {
+                mode: FleetServerIdentityMode::Dev,
+                server_cert: None,
+                server_key: None,
+                server_ca: None,
+                spiffe_socket: None,
+                spiffe_server_id: None,
+            },
+            executor_policy: ExecutorPolicyArgs::default(),
         };
 
         let result = args.load_fleet_config();
