@@ -112,13 +112,19 @@ fn test_execute_with_args() {
 /// Test that arguments with special characters are handled correctly.
 ///
 /// This tests that arguments are passed as-is without shell interpretation.
+/// Uses the `print-args` helper binary (a Rust binary in this crate) instead of
+/// `printf`, because the system `printf` on Windows (Git for Windows) does not
+/// support format-string recycling or `\n` escape sequences the same way as
+/// the Unix coreutils `printf`.
 #[test]
 fn test_execute_with_special_chars_in_args() {
-    // Use printf to avoid echo's varying behavior with escape sequences
+    // Use print-args helper binary which prints each argument on its own line.
+    // This is cross-platform (Linux, macOS, Windows) unlike printf.
+    let print_args_bin = assert_cmd::cargo::cargo_bin!("print-args");
     let test = test_def_with_args(
         "special_chars",
-        "printf",
-        vec!["%s\n", "hello world", "$HOME", "foo*bar"],
+        print_args_bin.to_str().expect("binary path should be valid UTF-8"),
+        vec!["hello world", "$HOME", "foo*bar"],
     );
 
     let config = ExecutionConfig {
@@ -129,7 +135,7 @@ fn test_execute_with_special_chars_in_args() {
     let result = execute_test(&config).expect("execution should succeed");
 
     assert!(result.success, "test should pass");
-    // printf %s\n prints each arg on its own line
+    // print-args prints each argument on its own line
     let lines: Vec<&str> = result.stdout.trim().lines().collect();
     assert_eq!(lines, vec!["hello world", "$HOME", "foo*bar"]);
 }
