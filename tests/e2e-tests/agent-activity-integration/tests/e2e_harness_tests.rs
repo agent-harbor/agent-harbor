@@ -43,6 +43,10 @@ async fn test_e2e_harness_creation() {
 /// Test that running test-exit with exit code 0 captures CommandStart event.
 #[tokio::test]
 async fn test_e2e_harness_runs_test_exit_success() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!("Shim injection not supported on Windows (requires Detours DLL injection)");
+    }
+
     let harness = E2ETestHarness::new("e2e_test_exit_success").await;
 
     let mut harness = match harness {
@@ -240,6 +244,10 @@ async fn test_e2e_harness_captures_stderr() {
 /// Test that multiple commands can be run sequentially.
 #[tokio::test]
 async fn test_e2e_harness_multiple_commands() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!("Shim injection not supported on Windows (requires Detours DLL injection)");
+    }
+
     let harness = E2ETestHarness::new("e2e_multiple_commands").await;
 
     let mut harness = match harness {
@@ -301,6 +309,10 @@ async fn test_e2e_harness_multiple_commands() {
 /// Test that clear_events works correctly.
 #[tokio::test]
 async fn test_e2e_harness_clear_events() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!("Shim injection not supported on Windows (requires Detours DLL injection)");
+    }
+
     let harness = E2ETestHarness::new("e2e_clear_events").await;
 
     let mut harness = match harness {
