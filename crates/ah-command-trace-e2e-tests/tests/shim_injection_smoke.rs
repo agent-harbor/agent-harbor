@@ -15,6 +15,7 @@ use tempfile::TempDir;
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[cfg(unix)]
 async fn wait_for_socket(socket_path: &Path) {
     let started = std::time::Instant::now();
     while started.elapsed() < SERVER_READY_TIMEOUT {
@@ -31,6 +32,24 @@ async fn wait_for_socket(socket_path: &Path) {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
+    panic!(
+        "Socket did not become ready within {:?}: {}",
+        SERVER_READY_TIMEOUT,
+        socket_path.display()
+    );
+}
+
+#[cfg(not(unix))]
+async fn wait_for_socket(socket_path: &Path) {
+    // All tests using this function are skipped on non-Unix platforms.
+    let started = std::time::Instant::now();
+    while started.elapsed() < SERVER_READY_TIMEOUT {
+        if socket_path.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     panic!(
         "Socket did not become ready within {:?}: {}",
         SERVER_READY_TIMEOUT,
