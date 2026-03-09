@@ -17,7 +17,7 @@ The framework generalizes the snapshot-based workspace provisioning beyond the R
 - Long-lived devcontainer sandboxes (filesystem snapshots inside container)
 - Long-lived VM sandboxes (filesystem snapshots inside VM)
 
-In all cases, starting points are **filesystem snapshots** (ZFS, Btrfs, or Git-based) created inside the execution environment. This unified model means the same `FsSnapshotProvider` abstractions work everywhere.
+In all cases, starting points are **filesystem snapshots** (ZFS, Btrfs, or Git-based) created inside the execution environment. This unified model means the same low-level `FsSnapshotProvider` trait (`crates/ah-fs-snapshots-traits/src/lib.rs`) handles the actual snapshot operations everywhere, while a new higher-level `StartingPointProvider` trait manages the build-caching, selection, and lifecycle logic that currently lives in the REST server's `SnapshotCache` and `TaskExecutor::provision_workspace()` (`crates/ah-rest-server/src/executor.rs`).
 
 ## Goals
 
@@ -149,7 +149,8 @@ A single environment stays alive during development:
 In this model, starting points are **filesystem snapshots inside the environment**:
 
 - The VM/container has ZFS or Btrfs configured on its filesystem
-- The same `FsSnapshotProvider` abstractions apply
+- The same low-level `FsSnapshotProvider` trait handles snapshot operations inside the environment
+- The higher-level `StartingPointProvider` runs on the host and delegates snapshot operations to the environment via `SandboxExecutor`
 - The environment behaves like a remote execution host
 
 **Tradeoffs**: Better resource utilization, faster task launch, but shared state between tasks.
@@ -159,7 +160,7 @@ In this model, starting points are **filesystem snapshots inside the environment
 Agent Harbor adopts the **long-lived environment model** as the default for devcontainers and VMs:
 
 1. **Resource efficiency**: No VM/container startup overhead per task
-2. **Unified abstractions**: Same `FsSnapshotProvider` works everywhere
+2. **Unified abstractions**: Same `FsSnapshotProvider` trait handles low-level snapshot operations in every environment; same `StartingPointProvider` trait manages high-level build caching and selection logic
 3. **Developer experience**: Matches how developers actually work (persistent dev environments)
 4. **Alignment with VM orchestration**: See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning and enrollment
 
@@ -178,11 +179,15 @@ With the long-lived environment model, starting points are always filesystem sna
 
 ### Host Filesystem Providers
 
-See [FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md) for detailed provider specifications. The `FsSnapshotProvider` trait provides:
+See [FS-Snapshots-Overview.md](FS-Snapshots/FS-Snapshots-Overview.md) for detailed provider specifications. The low-level `FsSnapshotProvider` trait (`crates/ah-fs-snapshots-traits/src/lib.rs`) provides the filesystem primitives that `StartingPointProvider` builds upon:
 
 - `prepare_writable_workspace()`: Create isolated workspace from baseline
-- `snapshot_now()`: Capture current state as a starting point
-- `branch_from_snapshot()`: Create new workspace from existing starting point
+- `snapshot_now()`: Capture current state as a snapshot
+- `branch_from_snapshot()`: Create new workspace from existing snapshot
+- `list_snapshots()`: Enumerate existing snapshots
+- `cleanup()`: Release workspace resources
+
+Concrete implementations: `ZfsProvider`, `BtrfsProvider`, `GitProvider`, `AgentFsProvider` (all in `crates/ah-fs-snapshots/src/`).
 
 ### Devcontainer Filesystem Requirements
 
@@ -292,7 +297,7 @@ Where:
 Most users are time-sensitive, so defaults favor fast launch:
 
 ```toml
-[session.starting-points.cost-weights]
+[starting-point.cost-weights]
 setup-time = 1.0      # High weight: prefer fast launch
 disk-space = 0.1      # Low weight: disk is cheap
 predictability = 0.2  # Medium weight: some preference for clean
@@ -301,7 +306,7 @@ predictability = 0.2  # Medium weight: some preference for clean
 Space-conscious profile:
 
 ```toml
-[session.starting-points.cost-weights]
+[starting-point.cost-weights]
 setup-time = 0.3
 disk-space = 1.0      # High weight: minimize disk usage
 predictability = 0.5
@@ -355,32 +360,20 @@ ah task --starting-point clean --rebuild "Test from scratch"
 
 ### Configuration File
 
-In `ah.toml` or `.ah/config.toml`:
+Configuration follows the project's layered config convention (see [Configuration.md](Configuration.md)). Keys use kebab-case and match CLI flag names. The `[starting-point]` section follows the same pattern as `[sandbox]`:
 
 ```toml
-[session.starting-points]
+[starting-point]
 # Default mode: "auto" | "clean" | "dirty"
-default-mode = "auto"
-
-# Cost weights for auto mode
-[session.starting-points.cost-weights]
-setup-time = 1.0
-disk-space = 0.1
-predictability = 0.2
-
-# Clean starting point settings
-[session.starting-points.clean]
+mode = "auto"
 # Build command to run when creating clean starting points
 build-command = "just build"
 # Targets to build (if build system supports selective builds)
 targets = ["all"]
 # Maximum age before considering a clean starting point stale
 max-age = "7d"
-
-# Dirty starting point settings
-[session.starting-points.dirty]
-# Maximum size before suggesting cleanup
-max-size = "10GB"
+# Maximum size before suggesting cleanup for dirty starting points
+max-dirty-size = "10GB"
 # Paths to exclude from dirty snapshots (reduce bloat)
 exclude = [
     "**/node_modules/.cache",
@@ -388,13 +381,16 @@ exclude = [
     "**/.pytest_cache",
 ]
 
+# Cost weights for auto mode
+[starting-point.cost-weights]
+setup-time = 1.0
+disk-space = 0.1
+predictability = 0.2
+
 # Cache management
-[session.starting-points.cache]
-# Maximum total disk space for starting point cache
-max-total-size = "100GB"
-# LRU eviction when cache exceeds this threshold
+[starting-point.cache]
+max-size = "100GB"
 eviction-threshold = "90GB"
-# Per-repository quota (optional)
 per-repo-quota = "20GB"
 ```
 
@@ -402,14 +398,43 @@ per-repo-quota = "20GB"
 
 ```bash
 AH_STARTING_POINT_MODE=clean|dirty|auto
-AH_STARTING_POINT_MAX_CACHE_SIZE=100GB
+AH_STARTING_POINT_BUILD_COMMAND="just build"
+AH_STARTING_POINT_CACHE_MAX_SIZE=100GB
 ```
 
 ## Integration with Existing Systems
 
-### FS-Snapshots Integration
+### Architecture: Two Distinct Layers
 
-The `StartingPointProvider` trait extends the concepts from `FsSnapshotProvider`:
+The design separates concerns into two layers that must not be conflated:
+
+**Layer 1 — Low-level filesystem snapshots** (`FsSnapshotProvider`):
+
+- **Existing trait**: `crates/ah-fs-snapshots-traits/src/lib.rs`
+- **Existing implementations**: `crates/ah-fs-snapshots/src/` (ZFS, Btrfs, Git, AgentFS)
+- **Scope**: Pure filesystem operations — create writable workspaces, take snapshots, branch from snapshots, list/cleanup. No knowledge of repositories, commits, builds, or tasks.
+- **Key methods**: `prepare_writable_workspace()`, `snapshot_now()`, `branch_from_snapshot()`, `list_snapshots()`, `cleanup()`
+
+**Layer 2 — High-level starting point management** (`StartingPointProvider`):
+
+- **Existing precursor code**: `SnapshotCache` and `TaskExecutor::provision_workspace()` in `crates/ah-rest-server/src/executor.rs` (lines 40-118 for cache, lines 1286-1416 for provisioning)
+- **Existing auto-snapshot logic**: `crates/ah-rest-server/src/auto_snapshot.rs`
+- **Scope**: Repository-aware build caching, LRU eviction, clean/dirty selection, cost-based selection, workspace provisioning orchestration. Delegates to `FsSnapshotProvider` for actual snapshot operations.
+- **Key operations**: List/find starting points by repo+commit, create clean starting points (checkout + build + snapshot), capture dirty starting points, select best starting point, prepare workspace for agent execution.
+
+The `StartingPointProvider` trait proposed below generalizes the existing REST server code into a reusable abstraction. Its `HostFsStartingPointProvider` implementation wraps a `FsSnapshotProvider` and adds the repository/build/cache semantics:
+
+```
+StartingPointProvider (Layer 2: repo + build + cache logic)
+    │
+    ├── HostFsStartingPointProvider
+    │       └── delegates to → FsSnapshotProvider (Layer 1: filesystem ops)
+    │
+    └── RemoteStartingPointProvider
+            └── delegates to → SandboxExecutor → FsSnapshotProvider inside container/VM
+```
+
+### StartingPointProvider Trait
 
 ```rust
 /// A starting point that can be used to launch agent sessions.
@@ -507,7 +532,9 @@ pub trait StartingPointProvider: Send + Sync {
 
 ### REST Server Integration
 
-The REST server's `TaskExecutor` uses `StartingPointProvider` for workspace provisioning:
+The REST server's `TaskExecutor` (`crates/ah-rest-server/src/executor.rs`) currently manages workspace provisioning via `SnapshotCache` (LRU cache keyed by `(repo_url, commit)`, lines 40-118) and `provision_workspace()` (lines 1286-1416, which shells out to `ah agent workspace prepare`). The migration plan (Phase 1 milestones M8-M11) replaces this with `StartingPointProvider` using a dual-write strategy.
+
+After migration, `TaskExecutor` will use `StartingPointProvider` for workspace provisioning:
 
 ```rust
 impl TaskExecutor {
@@ -551,13 +578,13 @@ Long-horizon sessions use dirty starting points for session branching and review
 
 ### Sandboxing Integration
 
-All sandbox strategies use `FsSnapshotProvider` for starting points:
+All sandbox strategies use `StartingPointProvider` (Layer 2) for starting point management, which in turn delegates to `FsSnapshotProvider` (Layer 1) for actual snapshot operations:
 
-- **Local sandbox**: Uses host filesystem's `FsSnapshotProvider` directly
-- **Long-lived devcontainer**: Uses `FsSnapshotProvider` inside the container (via `RemoteStartingPointProvider`)
-- **Long-lived VM**: Uses `FsSnapshotProvider` inside the VM (via `RemoteStartingPointProvider`)
+- **Local sandbox**: `HostFsStartingPointProvider` wraps the host's `FsSnapshotProvider` directly
+- **Long-lived devcontainer**: `RemoteStartingPointProvider` delegates to `FsSnapshotProvider` inside the container via `DevcontainerSandboxExecutor`
+- **Long-lived VM**: `RemoteStartingPointProvider` delegates to `FsSnapshotProvider` inside the VM via `VmSandboxExecutor`
 
-The sandbox launcher executes snapshot operations via `SandboxExecutor`, which abstracts local vs. remote execution. This unified model means the same snapshot abstractions work everywhere.
+The `SandboxExecutor` trait abstracts local vs. remote command execution. The `FsSnapshotProvider` runs inside each environment (host, container, or VM), while `StartingPointProvider` orchestrates the higher-level lifecycle from the host.
 
 For future per-task ephemeral environments (opt-in), alternative providers may be implemented:
 
