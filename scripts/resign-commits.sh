@@ -4,19 +4,25 @@
 
 # Rebase commits, GPG sign them, and remove AI agent attribution markers
 #
-# Usage: ./scripts/resign-commits.sh [-n|--dry-run] [base-ref]
+# Usage: ./scripts/resign-commits.sh [-n|--dry-run] [--reset-author] [base-ref]
 #        Default base-ref: merge-base of HEAD and main (where branch diverged)
 #        -n, --dry-run: List commits that would be affected without rebasing
+#        --reset-author: Reset author to current git user.name/user.email
 
 set -euo pipefail
 
 DRY_RUN=false
+RESET_AUTHOR=false
 BASE_REF=""
 
 while [[ $# -gt 0 ]]; do
   case $1 in
   -n | --dry-run)
     DRY_RUN=true
+    shift
+    ;;
+  --reset-author)
+    RESET_AUTHOR=true
     shift
     ;;
   *)
@@ -125,11 +131,24 @@ COMMIT_COUNT=$(git rev-list --count "$BASE_REF"..HEAD)
 # A commit needs work if it is unsigned or contains AI attribution markers.
 # By starting the rebase from this commit's parent, we preserve the hashes
 # of all already-signed, marker-free commits at the start of the branch.
+CURRENT_EMAIL=""
+if [[ "$RESET_AUTHOR" == true ]]; then
+  CURRENT_EMAIL=$(git config user.email)
+fi
+
 FIRST_NEEDS_WORK=""
 while IFS=' ' read -r hash sig_status; do
   if [[ "$sig_status" == "N" ]]; then
     FIRST_NEEDS_WORK="$hash"
     break
+  fi
+  # Check if author email differs from current git config
+  if [[ "$RESET_AUTHOR" == true ]]; then
+    COMMIT_EMAIL=$(git log -1 --format=%ae "$hash")
+    if [[ "$COMMIT_EMAIL" != "$CURRENT_EMAIL" ]]; then
+      FIRST_NEEDS_WORK="$hash"
+      break
+    fi
   fi
   # Check if the commit message contains AI markers that need removal
   MSG=$(git log -1 --format=%B "$hash")
@@ -164,8 +183,17 @@ fi
 if [[ "$SKIPPED_COUNT" -gt 0 ]]; then
   echo "Skipping $SKIPPED_COUNT already signed commits at the start of the branch."
 fi
-echo "Rebasing $REBASE_COUNT commits from $REBASE_BASE, GPG signing and removing AI markers..."
+RESET_AUTHOR_FLAG=""
+if [[ "$RESET_AUTHOR" == true ]]; then
+  RESET_AUTHOR_FLAG="--reset-author"
+fi
+export RESET_AUTHOR_FLAG
 
-git rebase "$REBASE_BASE" --exec 'git commit --amend -S --no-edit --no-verify -m "$(git log -1 --format=%B | sed "$SED_SCRIPT" | cat -s | sed -e :a -e "/^\n*$/{$d;N;ba" -e "}")"'
+echo "Rebasing $REBASE_COUNT commits from $REBASE_BASE, GPG signing and removing AI markers..."
+if [[ "$RESET_AUTHOR" == true ]]; then
+  echo "  (resetting author to: $(git config user.name) <$(git config user.email)>)"
+fi
+
+git rebase "$REBASE_BASE" --exec 'git commit --amend -S --no-edit --no-verify $RESET_AUTHOR_FLAG -m "$(git log -1 --format=%B | sed "$SED_SCRIPT" | cat -s | sed -e :a -e "/^\n*$/{$d;N;ba" -e "}")"'
 
 echo "Done. $REBASE_COUNT commits have been GPG signed and AI attribution markers removed."
