@@ -2352,6 +2352,11 @@ mod tests {
             _ => return,
         };
 
+        // Clear ZELLIJ_SESSION_NAME so start_session takes the "create new session"
+        // path instead of the "already inside a session" shortcut.
+        let saved_session = env::var("ZELLIJ_SESSION_NAME").ok();
+        unsafe { env::remove_var("ZELLIJ_SESSION_NAME") };
+
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2403,6 +2408,11 @@ mod tests {
         kill_zellij_session(&session_name);
 
         let _ = handle.join().expect("start_session thread must not panic");
+
+        // Restore ZELLIJ_SESSION_NAME if it was set before.
+        if let Some(val) = saved_session {
+            unsafe { env::set_var("ZELLIJ_SESSION_NAME", val) };
+        }
     }
 
     /// Verifies that `start_session` does NOT create a duplicate when the

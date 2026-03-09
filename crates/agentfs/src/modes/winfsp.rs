@@ -92,11 +92,7 @@ mod winfsp_impl {
         let poll_interval = Duration::from_millis(100);
 
         while start.elapsed() < timeout_duration {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&control_path)
-            {
+            match std::fs::OpenOptions::new().read(true).write(true).open(&control_path) {
                 Ok(_) => {
                     debug!(
                         "Control file accessible at {} after {:?}",
@@ -142,10 +138,7 @@ mod winfsp_impl {
 
             let drive_root = PathBuf::from(format!("{}\\", drive_letter));
 
-            info!(
-                "Starting agentfs-winfsp-host: drive={}",
-                drive_letter
-            );
+            info!("Starting agentfs-winfsp-host: drive={}", drive_letter);
 
             let mut cmd = Command::new(&winfsp_host_path);
             cmd.arg(&drive_letter);
@@ -196,14 +189,10 @@ mod winfsp_impl {
             std::fs::write(&config_path, &config_json)?;
             cmd.arg("--config").arg(&config_path);
 
-            cmd.stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
+            cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
 
             let mut child = cmd.spawn().map_err(|e| {
-                AgentFsError::DaemonError(format!(
-                    "Failed to spawn agentfs-winfsp-host: {}",
-                    e
-                ))
+                AgentFsError::DaemonError(format!("Failed to spawn agentfs-winfsp-host: {}", e))
             })?;
 
             // Wait for control file to be accessible

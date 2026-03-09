@@ -680,11 +680,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn acp_client_initialization() {
         let temp = TempDir::new().expect("tempdir");
-        let binary_path = create_mock_executable(
-            temp.path(),
-            "fake-acp-agent",
-            "#!/bin/sh\necho 0.1.0\n",
-        );
+        let binary_path =
+            create_mock_executable(temp.path(), "fake-acp-agent", "#!/bin/sh\necho 0.1.0\n");
 
         let agent = AcpAgent::with_binary(&binary_path);
         let config = AgentLaunchConfig::new(temp.path()).acp_binary(binary_path.clone());

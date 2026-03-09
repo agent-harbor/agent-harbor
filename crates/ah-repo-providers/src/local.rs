@@ -700,8 +700,7 @@ mod tests {
         // may contain 8.3 short names (e.g. ZAHARY~1) while canonicalize resolves
         // them to full names (e.g. ZaharyKaradjov), causing a substring mismatch.
         let search_path = dunce::canonicalize(temp_dir.path()).unwrap();
-        let results =
-            provider.search_repositories(&search_path.to_string_lossy()).await.unwrap();
+        let results = provider.search_repositories(&search_path.to_string_lossy()).await.unwrap();
 
         assert!(!results.is_empty());
     }
