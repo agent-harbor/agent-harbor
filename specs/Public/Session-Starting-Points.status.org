@@ -1757,13 +1757,17 @@
     standalone testability — tests create temporary git repos with known
     history and verify round-trip delta application.
 
+    IMPORTANT: All VCS operations in this crate MUST go through the ah-repo
+    crate's VCS abstractions (crates/ah-repo/). Never call git/hg/etc
+    commands directly. This ensures multi-VCS support and testability.
+
 *** Deliverables
      - [ ] Create crates/ah-workspace-delta/ crate
+     - [ ] Depend on ah-repo for ALL VCS operations, ah-starting-point for provider queries
      - [ ] Implement find_nearest_ancestor_with_starting_point()
-     - [ ] Use git rev-list for ancestor traversal
+     - [ ] Use ah-repo's commit traversal for ancestor search
      - [ ] Handle merge commits (multiple parents)
      - [ ] Return None if no ancestor has cached starting point
-     - [ ] Depend on ah-repo for git operations, ah-starting-point for provider queries
 
 *** Verification
      - test_name: test_ancestor_search_linear_history
@@ -1798,30 +1802,67 @@
     :END:
 
     Compute the delta from ancestor commit to current working copy state.
+    The delta has three (optionally four) layers: committed changes
+    (ancestor..HEAD), staged changes, unstaged changes, and optionally
+    untracked files (controlled by include-untracked config).
+
+    All VCS operations (diff, status, staging area inspection, untracked
+    file enumeration) MUST use the ah-repo crate's VCS abstractions
+    (crates/ah-repo/) — never call git commands directly. This ensures
+    multi-VCS support and testability.
 
 *** Deliverables
-     - [ ] Compute commit delta (ancestor..HEAD) as patch
-     - [ ] Capture uncommitted changes as additional patch
-     - [ ] Combine into single applicable delta
+     - [ ] Compute commit delta (ancestor..HEAD) as patch via ah-repo
+     - [ ] Capture staged changes as separate patch layer
+     - [ ] Capture unstaged tracked file changes as separate patch layer
+     - [ ] Optionally enumerate and bundle untracked files (non-VCS-ignored)
+     - [ ] Combine layers into single applicable delta
      - [ ] Handle binary files appropriately
+     - [ ] Respect include-untracked config option
 
 *** Verification
      - test_name: test_delta_computation_commits_only
-       description: Computes delta for committed changes
+       description: Computes delta for committed changes only (no working copy modifications)
        status: pending
 
-     - test_name: test_delta_computation_with_uncommitted
-       description: Includes uncommitted changes in delta
+     - test_name: test_delta_computation_staged_changes
+       description: Staged changes are captured as a separate delta layer
+       status: pending
+
+     - test_name: test_delta_computation_unstaged_changes
+       description: Unstaged tracked file changes are captured as a separate delta layer
+       status: pending
+
+     - test_name: test_delta_computation_staged_and_unstaged
+       description: Both staged and unstaged changes are captured correctly when present simultaneously
+       status: pending
+
+     - test_name: test_delta_computation_with_untracked_enabled
+       description: Untracked non-ignored files are included when include-untracked is true
+       status: pending
+
+     - test_name: test_delta_computation_with_untracked_disabled
+       description: Untracked files are excluded when include-untracked is false (default)
+       status: pending
+
+     - test_name: test_delta_computation_multi_commit_gap
+       description: Delta correctly spans multiple commits between ancestor and HEAD
        status: pending
 
      - test_name: test_delta_round_trip
        description: Applying delta to ancestor produces working copy state
        status: pending
 
+     - test_name: test_delta_round_trip_staged_unstaged
+       description: Round-trip preserves staged vs unstaged distinction
+       status: pending
+
 *** Implementation Details
+     All VCS interactions go through ah-repo VCS abstractions.
 
 *** Key Source Files
      - crates/ah-workspace-delta/src/compute.rs
+     - crates/ah-repo/src/repo.rs
 
 *** Outstanding Tasks
 
@@ -1832,26 +1873,51 @@
     :END:
 
     Apply computed delta to a starting point on the same machine.
+    Application proceeds in order: committed changes first, then staged
+    changes, then unstaged changes, then untracked files.
+
+    All VCS operations (patch application, file operations) MUST use
+    the ah-repo crate's VCS abstractions.
 
 *** Deliverables
      - [ ] Implement apply_delta_to_starting_point()
-     - [ ] Apply commit patches via git apply
-     - [ ] Apply uncommitted changes
-     - [ ] Handle conflicts gracefully
+     - [ ] Apply commit patches via ah-repo VCS abstractions
+     - [ ] Apply staged changes patch
+     - [ ] Apply unstaged changes patch
+     - [ ] Copy untracked files (when included in delta)
+     - [ ] Handle conflicts gracefully with per-layer reporting
 
 *** Verification
      - test_name: test_delta_application_clean
        description: Delta applies cleanly to ancestor starting point
        status: pending
 
+     - test_name: test_delta_application_multi_commit
+       description: Delta spanning multiple commits applies correctly
+       status: pending
+
+     - test_name: test_delta_application_staged_changes
+       description: Staged changes layer applies after committed changes
+       status: pending
+
+     - test_name: test_delta_application_unstaged_changes
+       description: Unstaged changes layer applies after staged changes
+       status: pending
+
+     - test_name: test_delta_application_untracked_files
+       description: Untracked files are copied when included in delta
+       status: pending
+
      - test_name: test_delta_application_conflict
-       description: Conflict is reported with useful message
+       description: Conflict is reported with useful message indicating which layer failed
        status: pending
 
 *** Implementation Details
+     All VCS interactions go through ah-repo VCS abstractions.
 
 *** Key Source Files
      - crates/ah-workspace-delta/src/apply.rs
+     - crates/ah-repo/src/repo.rs
 
 *** Outstanding Tasks
 
