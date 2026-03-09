@@ -54,22 +54,25 @@ ensure_privileges() { :; }
 info() { :; }
 step() { :; }
 warn() { printf '[WARN] %s\n' "$*"; }
-die() { printf '[FAIL] %s\n' "$*" >&2; return 1; }
+die() {
+  printf '[FAIL] %s\n' "$*" >&2
+  return 1
+}
 brew() {
   case "$1" in
-    --prefix)
-      printf '%s\n' "$BREW_PREFIX"
-      ;;
-    list)
-      return 0
-      ;;
-    install)
-      return 0
-      ;;
-    *)
-      printf 'unexpected brew invocation: %s\n' "$*" >&2
-      return 1
-      ;;
+  --prefix)
+    printf '%s\n' "$BREW_PREFIX"
+    ;;
+  list)
+    return 0
+    ;;
+  install)
+    return 0
+    ;;
+  *)
+    printf 'unexpected brew invocation: %s\n' "$*" >&2
+    return 1
+    ;;
   esac
 }
 uname() {
