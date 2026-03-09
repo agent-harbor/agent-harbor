@@ -42,7 +42,7 @@ In all cases, starting points are **filesystem snapshots** (ZFS, Btrfs, AgentFS,
 A **clean starting point** is created from:
 
 1. A clean checkout of a repository at a specific commit
-2. A full build of all targets (or a configured subset)
+2. Running the configured build command
 3. A snapshot captured after the build completes successfully
 
 Properties:
@@ -375,8 +375,6 @@ mode = "auto"
 build-command = "just build"
 # Maximum age before considering a clean starting point stale
 max-age = "7d"
-# Maximum size before suggesting cleanup for dirty starting points
-max-dirty-size = "10GB"
 # Paths to exclude from dirty snapshots (reduce bloat).
 # Only relevant for providers that copy files (e.g. Git worktrees);
 # CoW providers (ZFS, Btrfs, AgentFS) snapshot the entire filesystem
