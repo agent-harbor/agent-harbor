@@ -336,12 +336,32 @@ pub fn is_process_running(pid: u32) -> bool {
         errno == libc::EPERM
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // For non-Unix platforms (Windows, etc.), we use a simpler check by trying to
-        // access /proc-like information, or just assume process is not running and let
-        // the caller retry on the next attempt.
-        // TODO: Implement proper Windows process checking when windows-sys is available.
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // On Windows, we use OpenProcess to check if a process with the given PID exists.
+        // PROCESS_QUERY_LIMITED_INFORMATION is the least-privilege access right that still
+        // lets us probe for existence.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // OpenProcess failed — the process does not exist or we lack access.
+            // For our own PID this will always succeed, and for stale PIDs of a
+            // server we previously launched the call will correctly fail with
+            // ERROR_INVALID_PARAMETER when the process has exited.
+            false
+        } else {
+            unsafe { CloseHandle(handle) };
+            true
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        // For other platforms, we cannot reliably check process existence.
         warn!(
             pid = pid,
             "Cannot reliably check process running status on this platform"
