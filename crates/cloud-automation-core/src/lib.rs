@@ -651,6 +651,16 @@ mod tests {
         }
     }
 
+    /// Returns the platform-appropriate Python command name.
+    /// On Windows the `python3` alias is not available; use `python` instead.
+    fn python_cmd() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from("python")
+        } else {
+            PathBuf::from("python3")
+        }
+    }
+
     fn write_log(test_name: &str) -> PathBuf {
         let timestamp = Utc::now().timestamp_nanos_opt().expect("timestamp within range");
         let path =
@@ -917,7 +927,7 @@ setInterval(() => {}, 1000);
         // Use Python to simulate stdout/stderr lines while accepting arbitrary args.
         let script = "import sys, json; print(json.dumps({'type':'done','ok':True})); sys.stdout.flush(); print('stdout-line'); print('stderr-line', file=sys.stderr)";
         let config = PlaywrightConfig {
-            command: PathBuf::from("python3"),
+            command: python_cmd(),
             override_args: Some(vec!["-c".into(), script.into(), "{start_url}".into()]),
             dry_run: false,
             parse_driver_events: false,
@@ -985,7 +995,7 @@ setInterval(() => {}, 1000);
         // Emit a driver NDJSON line then exit cleanly.
         let script = "import json; print(json.dumps({'type':'done','ok':True,'exitCode':0})); import sys; sys.stdout.flush()";
         let config = PlaywrightConfig {
-            command: PathBuf::from("python3"),
+            command: python_cmd(),
             override_args: Some(vec!["-c".into(), script.into(), "{start_url}".into()]),
             dry_run: false,
             parse_driver_events: true,
@@ -1044,7 +1054,7 @@ print(json.dumps({"type":"done","ok":True,"exitCode":0}))
 "#;
 
         let config = PlaywrightConfig {
-            command: PathBuf::from("python3"),
+            command: python_cmd(),
             override_args: Some(vec!["-c".into(), script.into()]),
             driver_payload: Some(serde_json::json!({
                 "provider": "cloud-codex",
