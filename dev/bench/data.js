@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1772853295008,
+  "lastUpdate": 1773046471287,
   "repoUrl": "https://github.com/blocksense-network/agent-harbor",
   "entries": {
     "Package Sizes": [
@@ -2106,6 +2106,150 @@ window.BENCHMARK_DATA = {
             "value": 18505124,
             "unit": "bytes",
             "extra": "17.6 MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "magnus.ahmad@gmail.com",
+            "name": "Magnus Ahmad",
+            "username": "magnusahmad"
+          },
+          "committer": {
+            "email": "45011053+ghzlatarev@users.noreply.github.com",
+            "name": "Georgi Zlatarev",
+            "username": "ghzlatarev"
+          },
+          "distinct": true,
+          "id": "ae467fdebb4755449277a3fedab8bf49df5aa70e",
+          "message": "style: fix shfmt formatting in macOS install test script\n\nApply hook-generated formatting updates in `scripts/test-install-native-macos.sh`\nso `shfmt` and `spdx-addlicense` checks pass consistently in CI.\n\n- Reformat `die()` as multi-line function body\n- Align `case` arms in `brew()` to shfmt style\n- Keep behavior unchanged",
+          "timestamp": "2026-03-09T14:00:58+08:00",
+          "tree_id": "ce270c9d2c0a81d86c5561067757b29f48eb194f",
+          "url": "https://github.com/blocksense-network/agent-harbor/commit/ae467fdebb4755449277a3fedab8bf49df5aa70e"
+        },
+        "date": 1773046469752,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 17113764,
+            "unit": "bytes",
+            "extra": "16.3 MB"
+          },
+          {
+            "name": "agent-harbor.deb (amd64)",
+            "value": 183862192,
+            "unit": "bytes",
+            "extra": "175.3 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools_0.3.19-1_amd64.deb",
+            "value": 41732470,
+            "unit": "bytes",
+            "extra": "39.8 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 15994990,
+            "unit": "bytes",
+            "extra": "15.3 MB"
+          },
+          {
+            "name": "agent-harbor-cli.deb (amd64)",
+            "value": 44993600,
+            "unit": "bytes",
+            "extra": "42.9 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 1132014,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.deb (amd64)",
+            "value": 16122126,
+            "unit": "bytes",
+            "extra": "15.4 MB"
+          },
+          {
+            "name": "agent-harbor-gui.deb (amd64)",
+            "value": 100070372,
+            "unit": "bytes",
+            "extra": "95.4 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 17117232,
+            "unit": "bytes",
+            "extra": "16.3 MB"
+          },
+          {
+            "name": "agent-harbor.rpm (x86_64)",
+            "value": 288152699,
+            "unit": "bytes",
+            "extra": "274.8 MB"
+          },
+          {
+            "name": "agent-harbor-ai-tools-0.3.19-1.x86_64.rpm",
+            "value": 42541692,
+            "unit": "bytes",
+            "extra": "40.6 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 15998004,
+            "unit": "bytes",
+            "extra": "15.3 MB"
+          },
+          {
+            "name": "agent-harbor-cli.rpm (x86_64)",
+            "value": 78617032,
+            "unit": "bytes",
+            "extra": "75.0 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 1133096,
+            "unit": "bytes",
+            "extra": "1.1 MB"
+          },
+          {
+            "name": "agent-harbor-fs.rpm (x86_64)",
+            "value": 16261265,
+            "unit": "bytes",
+            "extra": "15.5 MB"
+          },
+          {
+            "name": "agent-harbor-gui.rpm (x86_64)",
+            "value": 87192405,
+            "unit": "bytes",
+            "extra": "83.2 MB"
+          },
+          {
+            "name": "Portable Tarball (x86_64-linux)",
+            "value": 20338769,
+            "unit": "bytes",
+            "extra": "19.4 MB"
+          },
+          {
+            "name": "AgentHarbor.dmg (arm64)",
+            "value": 271246707,
+            "unit": "bytes",
+            "extra": "258.7 MB"
+          },
+          {
+            "name": "ah CLI tarball (arm64-darwin)",
+            "value": 16390540,
+            "unit": "bytes",
+            "extra": "15.6 MB"
+          },
+          {
+            "name": "ah CLI tarball (x86_64-darwin)",
+            "value": 18509192,
+            "unit": "bytes",
+            "extra": "17.7 MB"
           }
         ]
       }
