@@ -24,7 +24,7 @@
 //! allowing the test suite to pass even on systems without FUSE or interpose support.
 
 use agentfs::config::{BackstoreSpec, ModeConfig};
-use agentfs::modes::{FSKitMode, FuseMode, InterposeMode};
+use agentfs::modes::{FSKitMode, FuseMode, InterposeMode, WinFspMode};
 use agentfs::{AgentFsError, AgentFsMode};
 use rstest::rstest;
 use serial_test::serial;
@@ -37,6 +37,7 @@ enum Transport {
     Interpose,
     Fuse,
     FSKit,
+    WinFsp,
 }
 
 impl std::fmt::Display for Transport {
@@ -45,6 +46,7 @@ impl std::fmt::Display for Transport {
             Transport::Interpose => write!(f, "interpose"),
             Transport::Fuse => write!(f, "fuse"),
             Transport::FSKit => write!(f, "fskit"),
+            Transport::WinFsp => write!(f, "winfsp"),
         }
     }
 }
@@ -58,7 +60,13 @@ fn find_test_helper_path() -> Result<PathBuf, String> {
         .join("target")
         .join(&profile);
 
-    let helper_path = root.join("agentfs-e2e-test-helper");
+    let helper_name = if cfg!(target_os = "windows") {
+        "agentfs-e2e-test-helper.exe"
+    } else {
+        "agentfs-e2e-test-helper"
+    };
+
+    let helper_path = root.join(helper_name);
     if helper_path.exists() {
         return Ok(helper_path);
     }
@@ -75,6 +83,7 @@ fn create_mode(transport: Transport) -> Box<dyn AgentFsMode> {
         Transport::Interpose => Box::new(InterposeMode::new()),
         Transport::Fuse => Box::new(FuseMode::new()),
         Transport::FSKit => Box::new(FSKitMode::new()),
+        Transport::WinFsp => Box::new(WinFspMode::new()),
     }
 }
 
@@ -104,6 +113,14 @@ fn transport_available(transport: Transport) -> bool {
         }
         #[cfg(not(target_os = "macos"))]
         Transport::FSKit => false,
+
+        #[cfg(target_os = "windows")]
+        Transport::WinFsp => {
+            // Check if WinFSP host binary exists
+            agentfs::modes::find_winfsp_host_path().is_ok()
+        }
+        #[cfg(not(target_os = "windows"))]
+        Transport::WinFsp => false,
     }
 }
 
@@ -190,6 +207,7 @@ async fn setup_mode(mode: &dyn AgentFsMode) -> Result<PathBuf, AgentFsError> {
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
 #[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
 #[tokio::test]
 #[serial(agentfs_shared)]
 async fn test_basic_open(#[case] transport: Transport) {
@@ -244,6 +262,7 @@ async fn test_basic_open(#[case] transport: Transport) {
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
 #[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
 #[tokio::test]
 #[serial(agentfs_shared)]
 async fn test_directory_ops(#[case] transport: Transport) {
@@ -294,6 +313,7 @@ async fn test_directory_ops(#[case] transport: Transport) {
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
 #[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
 #[tokio::test]
 #[serial(agentfs_shared)]
 async fn test_metadata_ops(#[case] transport: Transport) {
@@ -344,6 +364,7 @@ async fn test_metadata_ops(#[case] transport: Transport) {
 #[case::interpose(Transport::Interpose)]
 #[case::fuse(Transport::Fuse)]
 #[case::fskit(Transport::FSKit)]
+#[case::winfsp(Transport::WinFsp)]
 #[tokio::test]
 #[serial(agentfs_shared)]
 async fn test_namespace_ops(#[case] transport: Transport) {
