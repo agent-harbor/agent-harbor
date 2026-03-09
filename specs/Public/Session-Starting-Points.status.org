@@ -33,10 +33,12 @@
     being generalized into the new StartingPointProvider trait.
 
   Key insight: With the long-lived environment model (VMs and containers stay
-  alive during development), starting points are always filesystem snapshots
-  inside the environment. The low-level FsSnapshotProvider handles the actual
-  snapshot operations; the new StartingPointProvider manages the higher-level
-  repo-aware build caching, selection, and lifecycle.
+  alive during development), every environment runs its own REST access point
+  with the same StartingPointProvider + FsSnapshotProvider stack internally.
+  The host creates tasks by calling the target environment's REST API.
+  There is no RemoteStartingPointProvider — each environment is self-contained.
+  Environment lifecycle (boot/pause/resume) is managed separately by VM
+  orchestrators or container runtimes (CRIU for container checkpoint/restore).
 
 * Milestones
 
@@ -875,27 +877,34 @@
    - Runtime config (mounts, env vars, SSH forwarding) via devcontainer.json
    - Health checking via `ah health` and REST API /health endpoints
 
+   Architecture: Each devcontainer runs its own REST access point with the
+   same StartingPointProvider + FsSnapshotProvider stack. The host creates
+   tasks by calling the container's REST API. Container lifecycle
+   (start/stop/pause/resume via CRIU) is managed independently.
+
    Component layout:
-   - crates/ah-sandbox/: SandboxExecutor trait and implementations
    - infra/devcontainer/: Reference devcontainer.json and install script
    - tests/devcontainer-validation/: Integration tests
 
-** M24: Define Sandbox Execution Interface
+** M24: Define Container Lifecycle Interface
     :PROPERTIES:
     :status: planned
     :END:
 
-    Define the abstract interface for executing commands in sandboxed
-    environments (containers, VMs). This trait will be shared.
+    Define the abstract interface for managing container lifecycle
+    (start, stop, pause/resume via CRIU). This does NOT manage
+    starting points — the container's internal REST access point
+    handles that. This trait manages the container itself.
 
 *** Deliverables
-     - [ ] Define SandboxExecutor trait in ah-core
-     - [ ] Include: exec(), copy_to(), copy_from(), is_alive()
-     - [ ] Define SandboxConfig struct with common options
+     - [ ] Define ContainerManager trait in ah-sandbox
+     - [ ] Include: start(), stop(), pause(), resume(), is_running()
+     - [ ] Define ContainerConfig struct (image, mounts, ports, env)
+     - [ ] Support pause/resume via CRIU for checkpoint/restore
      - [ ] Document trait semantics
 
 *** Verification
-     - test_name: test_sandbox_executor_trait_compiles
+     - test_name: test_container_manager_trait_compiles
        description: Trait definition compiles with required bounds
        status: pending
 
@@ -905,27 +914,29 @@
 
 *** Outstanding Tasks
 
-** M25: Implement LocalSandboxExecutor (Baseline)
+** M25: Implement DockerContainerManager (Baseline)
     :PROPERTIES:
     :status: planned
     :END:
 
-    Implement SandboxExecutor for local execution (no container/VM).
-    This serves as baseline and enables testing the interface.
+    Implement ContainerManager for Docker/Podman. This manages container
+    lifecycle only; starting points are handled by the container's
+    internal REST access point.
 
 *** Deliverables
-     - [ ] Implement LocalSandboxExecutor
-     - [ ] exec() runs command locally with sandbox profile
-     - [ ] copy_to/from() are no-ops (same filesystem)
-     - [ ] is_alive() always returns true
+     - [ ] Implement DockerContainerManager struct
+     - [ ] Detect container runtime (Docker vs Podman)
+     - [ ] Implement start(), stop() via docker/podman CLI
+     - [ ] Implement pause(), resume() via CRIU (docker checkpoint/restore)
+     - [ ] Implement is_running() health check
 
 *** Verification
-     - test_name: test_local_sandbox_exec
-       description: LocalSandboxExecutor runs commands successfully
+     - test_name: test_docker_container_manager_lifecycle
+       description: Container start/stop works correctly
        status: pending
 
-     - test_name: test_local_sandbox_exec_captures_output
-       description: Command output is captured correctly
+     - test_name: test_docker_container_pause_resume
+       description: CRIU-based pause/resume works
        status: pending
 
 *** Implementation Details
@@ -934,23 +945,22 @@
 
 *** Outstanding Tasks
 
-** M26: DevcontainerSandboxExecutor
+** M26: Devcontainer Lifecycle Manager
     :PROPERTIES:
     :status: planned
     :END:
 
-    Implement SandboxExecutor for devcontainers. Consolidates container
-    runtime detection, devcontainer.json parsing, exec, lifecycle, and
-    file transfer into a single cohesive implementation.
+    Implement devcontainer-specific lifecycle management. Handles
+    devcontainer.json parsing, image building, and container lifecycle.
+    Starting points are handled by the container's internal REST access
+    point (see M28).
 
 *** Deliverables
-     - [ ] Define ContainerRuntime enum (Docker, Podman)
-     - [ ] Implement detect_runtime() - check binaries and docker/podman info
      - [ ] Parse devcontainer.json (image, build, containerEnv, mounts)
-     - [ ] Implement DevcontainerSandboxExecutor struct
-     - [ ] Implement exec() via docker/podman exec with output capture
-     - [ ] Implement start(), stop(), is_alive() lifecycle methods
-     - [ ] Implement copy_to(), copy_from() file transfer
+     - [ ] Implement DevcontainerManager struct (wraps ContainerManager)
+     - [ ] Build devcontainer image from devcontainer.json spec
+     - [ ] Start container with correct mounts, env, and port forwarding
+     - [ ] Ensure REST access point port is exposed to host
      - [ ] Cleanup on process exit via drop handler
 
 *** Verification
@@ -1022,37 +1032,41 @@
 
 *** Outstanding Tasks
 
-** M28: RemoteStartingPointProvider
+** M28: Devcontainer REST Access Point Bootstrap
     :PROPERTIES:
     :status: planned
     :END:
 
-    Implement StartingPointProvider that operates inside a container/VM
-    by executing FsSnapshotProvider commands via SandboxExecutor.
+    Ensure the REST access point starts automatically inside devcontainers
+    with the same StartingPointProvider + FsSnapshotProvider stack as on
+    bare metal. The host creates tasks by calling this REST API — no
+    RemoteStartingPointProvider is needed.
 
 *** Deliverables
-     - [ ] Implement RemoteStartingPointProvider
-     - [ ] Use SandboxExecutor for command execution
-     - [ ] Serialize/deserialize results across sandbox boundary
-     - [ ] Handle errors from remote execution
+     - [ ] Configure REST access point auto-start in devcontainer entrypoint
+     - [ ] Verify StartingPointProvider works inside container filesystem
+     - [ ] Expose REST API port from container to host
+     - [ ] Health check via ah health --self-check inside container
 
 *** Verification
-     - test_name: test_remote_provider_list
-       description: Lists starting points inside sandbox
+     - test_name: test_devcontainer_access_point_starts
+       description: REST access point starts inside devcontainer
        status: pending
 
-     - test_name: test_remote_provider_create
-       description: Creates starting point inside sandbox
+     - test_name: test_devcontainer_task_via_rest
+       description: Host can create tasks via container's REST API
        status: pending
 
-     - test_name: test_remote_provider_prepare_workspace
-       description: Prepares workspace inside sandbox
+     - test_name: test_devcontainer_starting_point_lifecycle
+       description: Starting points work inside container filesystem
        status: pending
 
 *** Implementation Details
+     The devcontainer runs the same ah binary with the same REST server.
+     No special remote provider is needed — the container is self-contained.
 
 *** Key Source Files
-     - crates/ah-core/src/starting_point/remote.rs
+     - infra/devcontainer/reference/devcontainer.json
 
 *** Outstanding Tasks
 
@@ -1065,9 +1079,9 @@
 
 *** Deliverables
      - [ ] Add --sandbox devcontainer flag to ah agent start
-     - [ ] Launch devcontainer before agent execution
-     - [ ] Run agent inside container via DevcontainerSandboxExecutor
-     - [ ] Use RemoteStartingPointProvider for workspace management
+     - [ ] Ensure devcontainer is running (start if needed)
+     - [ ] Create task via the container's REST access point API
+     - [ ] Container's internal StartingPointProvider handles workspace management
 
 *** Verification
      - test_name: test_agent_start_devcontainer
@@ -1285,33 +1299,35 @@
 
 *** Outstanding Tasks
 
-** M35: VmSandboxExecutor
+** M35: VM REST Access Point Bootstrap
     :PROPERTIES:
     :status: planned
     :END:
 
-    Implement SandboxExecutor that wraps VmOrchestrator for use with
-    RemoteStartingPointProvider. Reuses RemoteStartingPointProvider from M3.5.
+    Ensure the REST access point starts automatically inside VMs with
+    the same StartingPointProvider + FsSnapshotProvider stack. The host
+    creates tasks by calling the VM's REST API via its network endpoint.
 
 *** Deliverables
-     - [ ] Implement VmSandboxExecutor struct wrapping VmOrchestrator
-     - [ ] Implement exec(), copy_to(), copy_from(), is_alive()
-     - [ ] Configure with any VmOrchestrator backend (Lima, QEMU, Hyper-V)
-     - [ ] Verify RemoteStartingPointProvider works with VM sandbox
+     - [ ] Configure REST access point auto-start after VM provisioning
+     - [ ] Verify StartingPointProvider works inside VM filesystem (ZFS/Btrfs)
+     - [ ] Expose REST API port from VM to host (SSH tunnel or direct)
+     - [ ] Health check via ah health --self-check inside VM
+     - [ ] Works with any VmOrchestrator backend (Lima, QEMU, Hyper-V)
 
 *** Verification
-     - test_name: test_vm_sandbox_executor_lima
-       description: VmSandboxExecutor works with LimaOrchestrator
+     - test_name: test_vm_access_point_starts
+       description: REST access point starts inside VM
        status: pending
 
-     - test_name: test_remote_provider_in_vm
-       description: RemoteStartingPointProvider works inside VM
+     - test_name: test_vm_task_via_rest
+       description: Host can create tasks via VM's REST API
        status: pending
 
 *** Implementation Details
 
 *** Key Source Files
-     - crates/ah-sandbox/src/vm.rs
+     - crates/ah-vm/src/backends/lima.rs
 
 *** Outstanding Tasks
 
@@ -1327,8 +1343,8 @@
      - [ ] Add --vm-orchestrator flag (auto-detect or lima/qemu/hyperv)
      - [ ] Add --vm-name flag to select specific VM
      - [ ] Ensure VM is running before agent execution
-     - [ ] Run agent inside VM via VmSandboxExecutor
-     - [ ] Use RemoteStartingPointProvider for workspace
+     - [ ] Create task via the VM's REST access point API
+     - [ ] VM's internal StartingPointProvider handles workspace management
 
 *** Verification
      - test_name: test_agent_start_vm
@@ -1685,12 +1701,14 @@
     :status: planned
     :END:
 
-    Apply delta inside container/VM via SandboxExecutor.
+    Apply delta inside container/VM. The host sends the delta to the
+    environment's REST access point, which applies it locally using
+    the same code path as local delta application.
 
 *** Deliverables
-     - [ ] Transfer delta to remote environment
-     - [ ] Apply delta via remote git commands
-     - [ ] Handle remote conflicts
+     - [ ] REST API endpoint for receiving and applying deltas
+     - [ ] Apply delta via git commands inside the environment
+     - [ ] Handle conflicts and report back via REST response
      - [ ] Clean up after application
 
 *** Verification
@@ -2017,7 +2035,7 @@
    - Phase 1 (Extract & Generalize): Foundation work, no external dependencies
    - Phase 2 (CLI Support): Can start after M5 completes
    - Phase 3 (Cost Selection): Can proceed independently after M3
-   - Phase 4 (Devcontainer): Requires M24-M25 (SandboxExecutor trait)
+   - Phase 4 (Devcontainer): Requires M24-M25 (container lifecycle trait)
    - Phase 5 (VM Sandbox): Requires M31 (VmOrchestrator trait)
 
 ** Within-Phase Parallelization

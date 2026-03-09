@@ -149,9 +149,9 @@ A single environment stays alive during development:
 In this model, starting points are **filesystem snapshots inside the environment**:
 
 - The VM/container has ZFS or Btrfs configured on its filesystem
-- The same low-level `FsSnapshotProvider` trait handles snapshot operations inside the environment
-- The higher-level `StartingPointProvider` runs on the host and delegates snapshot operations to the environment via `SandboxExecutor`
-- The environment behaves like a remote execution host
+- A REST access point runs inside the environment, using `StartingPointProvider` and `FsSnapshotProvider` internally — the same stack as on a bare-metal host
+- The host interacts with the environment's REST API to create tasks; all snapshot operations happen locally inside the environment
+- Environment lifecycle (boot/pause/resume) is managed separately by VM orchestrators or container runtimes (CRIU for container checkpoint/restore)
 
 **Tradeoffs**: Better resource utilization, faster task launch, but shared state between tasks.
 
@@ -160,7 +160,7 @@ In this model, starting points are **filesystem snapshots inside the environment
 Agent Harbor adopts the **long-lived environment model** as the default for devcontainers and VMs:
 
 1. **Resource efficiency**: No VM/container startup overhead per task
-2. **Unified abstractions**: Same `FsSnapshotProvider` trait handles low-level snapshot operations in every environment; same `StartingPointProvider` trait manages high-level build caching and selection logic
+2. **Unified abstractions**: Each environment runs the same `StartingPointProvider` + `FsSnapshotProvider` stack via its own REST access point; the host simply talks to whichever access point manages the target environment
 3. **Developer experience**: Matches how developers actually work (persistent dev environments)
 4. **Alignment with VM orchestration**: See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning and enrollment
 
@@ -425,17 +425,21 @@ The design separates concerns into two layers that must not be conflated:
 - **Scope**: Repository-aware build caching, LRU eviction, clean/dirty selection, cost-based selection, workspace provisioning orchestration. Delegates to `FsSnapshotProvider` for actual snapshot operations.
 - **Key operations**: List/find starting points by repo+commit, create clean starting points (checkout + build + snapshot), capture dirty starting points, select best starting point, prepare workspace for agent execution.
 
-The `StartingPointProvider` trait proposed below generalizes the existing REST server code into a reusable abstraction. Its `HostFsStartingPointProvider` implementation wraps a `FsSnapshotProvider` and adds the repository/build/cache semantics:
+The `StartingPointProvider` trait proposed below generalizes the existing REST server code into a reusable abstraction. Its `HostFsStartingPointProvider` implementation wraps a `FsSnapshotProvider` and adds the repository/build/cache semantics.
+
+Every execution environment — whether the local host, a long-lived VM, or a long-lived container — runs the same REST access point with the same `StartingPointProvider` → `FsSnapshotProvider` stack internally. The host never reaches into a remote environment to manipulate snapshots; it simply creates tasks via the environment's REST API:
 
 ```
-StartingPointProvider (Layer 2: repo + build + cache logic)
-    │
-    ├── HostFsStartingPointProvider
-    │       └── delegates to → FsSnapshotProvider (Layer 1: filesystem ops)
-    │
-    └── RemoteStartingPointProvider
-            └── delegates to → SandboxExecutor → FsSnapshotProvider inside container/VM
+Host                              Long-lived VM / Container
+─────                             ──────────────────────────
+ah CLI / WebUI                    REST access point
+    │                                 │
+    └── REST API call ───────────►    ├── StartingPointProvider (Layer 2)
+                                      │       └── FsSnapshotProvider (Layer 1)
+                                      └── TaskExecutor → agent process
 ```
+
+Environment lifecycle (boot/pause/resume) is managed separately by VM orchestrators (Lima, QEMU/KVM, Hyper-V) or container runtimes (CRIU for checkpoint/restore), not by the starting point layer.
 
 ### StartingPointProvider Trait
 
@@ -479,18 +483,15 @@ pub enum StartingPointKind {
 
 pub enum StorageBackend {
     /// Filesystem snapshot (ZFS, Btrfs, AgentFS, Git).
-    /// Used for all execution contexts: local, long-lived containers, long-lived VMs.
-    /// This is the primary and recommended backend.
+    /// The same backend is used in every execution context (local host,
+    /// long-lived containers, long-lived VMs) because each environment
+    /// runs its own StartingPointProvider + FsSnapshotProvider stack.
     FsSnapshot(FsSnapshotRef),
-
-    /// OCI container image layer (future: per-task ephemeral containers).
-    ContainerImage { image_ref: String, layer_id: String },
-
-    /// VM disk snapshot (future: per-task ephemeral VMs).
-    VmDisk { backing_file: PathBuf, format: VmDiskFormat },
 }
 
-/// Trait for managing starting points across different storage backends.
+/// Trait for managing starting points within a single execution environment.
+/// Each environment (host, container, VM) runs its own instance of this trait
+/// behind a REST access point.
 #[async_trait]
 pub trait StartingPointProvider: Send + Sync {
     /// List available starting points for a repository.
@@ -581,18 +582,15 @@ Long-horizon sessions use dirty starting points for session branching and review
 
 ### Sandboxing Integration
 
-All sandbox strategies use `StartingPointProvider` (Layer 2) for starting point management, which in turn delegates to `FsSnapshotProvider` (Layer 1) for actual snapshot operations:
+Every execution environment runs its own REST access point with `StartingPointProvider` + `FsSnapshotProvider` internally. The host creates tasks by calling the target environment's REST API:
 
-- **Local sandbox**: `HostFsStartingPointProvider` wraps the host's `FsSnapshotProvider` directly
-- **Long-lived devcontainer**: `RemoteStartingPointProvider` delegates to `FsSnapshotProvider` inside the container via `DevcontainerSandboxExecutor`
-- **Long-lived VM**: `RemoteStartingPointProvider` delegates to `FsSnapshotProvider` inside the VM via `VmSandboxExecutor`
+- **Local (no sandbox)**: The host's own REST access point manages starting points directly.
+- **Long-lived devcontainer**: A REST access point runs inside the container. The host creates tasks via the container's REST API. Container lifecycle (start/stop/pause/resume via CRIU) is managed by the container runtime, independently of starting point operations.
+- **Long-lived VM**: A REST access point runs inside the VM. The host creates tasks via the VM's REST API. VM lifecycle (boot/stop/pause/resume) is managed by VM orchestrators (Lima, QEMU/KVM, Hyper-V), independently of starting point operations.
 
-The `SandboxExecutor` trait abstracts local vs. remote command execution. The `FsSnapshotProvider` runs inside each environment (host, container, or VM), while `StartingPointProvider` orchestrates the higher-level lifecycle from the host.
+This means there is no `RemoteStartingPointProvider` — each environment is self-contained. The starting point layer does not need to know whether it runs on bare metal, inside a container, or inside a VM.
 
-For future per-task ephemeral environments (opt-in), alternative providers may be implemented:
-
-- **Per-task container**: `ContainerImageProvider` (OCI layers)
-- **Per-task VM**: `VmDiskProvider` (QCOW2 backing files)
+For future per-task ephemeral environments (opt-in), starting points would be stored differently (QCOW2 backing files for VMs, OCI layers for containers), but this is not the default model.
 
 ## Cache Management
 
