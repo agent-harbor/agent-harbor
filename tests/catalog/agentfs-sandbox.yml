@@ -78,7 +78,7 @@ tests:
     serial_group: agentfs-sandbox
 
   # ===========================================================================
-  # Basic execution tests (cross-platform)
+  # Basic execution tests (Linux + macOS; requires FUSE daemon)
   # ===========================================================================
 
   - id: agentfs_basic_execution
@@ -89,6 +89,7 @@ tests:
       - agentfs
       - sandbox
       - smoke
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -109,6 +110,7 @@ tests:
       - sandbox
       - isolation
       - filesystem
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -125,6 +127,7 @@ tests:
       - sandbox
       - isolation
       - bind-mount
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -141,6 +144,7 @@ tests:
       - sandbox
       - isolation
       - bind-mount
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -157,6 +161,7 @@ tests:
       - sandbox
       - isolation
       - bind-mount
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -196,6 +201,7 @@ tests:
       - sandbox
       - provider
       - git
+    platform: unix
     timeout: 2m
     requires:
       - git
@@ -212,6 +218,7 @@ tests:
       - sandbox
       - provider
       - zfs
+    platform: unix
     timeout: 2m
     requires:
       - zfs
@@ -234,6 +241,7 @@ tests:
       - sandbox
       - persistence
       - branch
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -249,6 +257,7 @@ tests:
       - agentfs
       - sandbox
       - branch
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -328,6 +337,7 @@ tests:
       - sandbox
       - security
       - secrets
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -344,6 +354,7 @@ tests:
       - sandbox
       - filesystem
       - carveout
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -360,6 +371,7 @@ tests:
       - sandbox
       - security
       - readonly
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -379,6 +391,7 @@ tests:
       - agentfs
       - sandbox
       - cleanup
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -395,6 +408,7 @@ tests:
       - sandbox
       - cleanup
       - signal
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -411,6 +425,7 @@ tests:
       - sandbox
       - cleanup
       - signal
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -431,6 +446,7 @@ tests:
       - sandbox
       - process
       - fork
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -447,6 +463,7 @@ tests:
       - sandbox
       - process
       - pipeline
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -463,6 +480,7 @@ tests:
       - sandbox
       - process
       - subshell
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -482,6 +500,7 @@ tests:
       - agentfs
       - sandbox
       - telemetry
+    platform: unix
     timeout: 2m
     requires:
       - agentfs-daemon
@@ -497,6 +516,7 @@ tests:
       - agentfs
       - sandbox
       - harness
+    platform: unix
     timeout: 3m
     requires:
       - agentfs-daemon

@@ -303,8 +303,10 @@ pub struct ExternalTestDefinition {
     ///
     /// Specifies which platforms this test can run on.
     /// If not specified, the test is assumed to run on all platforms.
+    /// The external harness marks tests as ignored when the platform
+    /// does not match the current operating system.
     ///
-    /// Common values: `"linux"`, `"macos"`, `"windows"`
+    /// Common values: `"linux"`, `"macos"`, `"windows"`, `"unix"` (Linux + macOS)
     #[serde(default)]
     pub platform: Option<String>,
 
