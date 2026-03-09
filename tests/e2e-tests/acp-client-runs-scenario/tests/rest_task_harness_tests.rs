@@ -32,6 +32,9 @@ fn init_tracing() {
 #[tokio::test]
 async fn test_rest_task_harness_simple_text() {
     init_tracing();
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!("REST server tests not supported on Windows");
+    }
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
@@ -76,6 +79,9 @@ async fn test_rest_task_harness_simple_text() {
 #[tokio::test]
 async fn test_rest_task_harness_tool_call() {
     init_tracing();
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!("REST server tests not supported on Windows");
+    }
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let scenario_path = PathBuf::from("tests/scenarios/e2e/tool_read_file.yaml");
@@ -120,6 +126,9 @@ async fn test_rest_task_harness_tool_call() {
 #[tokio::test]
 async fn test_rest_server_spawning() {
     init_tracing();
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!("REST server tests not supported on Windows");
+    }
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");

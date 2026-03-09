@@ -884,7 +884,8 @@ fn e2e_claude_session_writer_storage_path_pattern() {
 
     for (project_path, expected_encoded) in &test_cases {
         let pattern = writer.storage_pattern(Path::new(project_path));
-        let pattern_str = pattern.to_string_lossy();
+        // Use forward-slash normalization for cross-platform comparison
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
 
         // Should contain .claude/projects directory
         assert!(

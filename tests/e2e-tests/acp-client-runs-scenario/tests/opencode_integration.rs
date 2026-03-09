@@ -96,6 +96,10 @@ async fn e2e_opencode_acp_initialization() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_acp_initialization");
 
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
+
     // Check if OpenCode is available (with tracked skip if missing)
     skip_if_binary_unavailable!(
         "opencode-local",
@@ -147,6 +151,10 @@ async fn e2e_opencode_acp_initialization() -> Result<()> {
 async fn e2e_opencode_acp_handshake() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_acp_handshake");
+
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!(
@@ -274,6 +282,10 @@ async fn e2e_opencode_acp_handshake() -> Result<()> {
 async fn e2e_opencode_simple_prompt_response() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_simple_prompt_response");
+
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!(
@@ -414,6 +426,10 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_tool_execution");
 
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
+
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!(
         "opencode-local",
@@ -504,7 +520,8 @@ async fn e2e_opencode_session_writer_integration() -> Result<()> {
 
     // Verify storage pattern
     let storage_pattern = writer.storage_pattern(std::path::Path::new("/home/user/project"));
-    let pattern_str = storage_pattern.to_string_lossy();
+    // Use forward-slash normalization for cross-platform comparison
+    let pattern_str = storage_pattern.to_string_lossy().replace('\\', "/");
     assert!(
         pattern_str.contains(".local/share/opencode/sessions"),
         "Storage pattern should contain OpenCode sessions path, got: {}",
@@ -539,6 +556,10 @@ async fn e2e_opencode_session_writer_integration() -> Result<()> {
 async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_real_agent_structural_match");
+
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!(
@@ -634,6 +655,10 @@ async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
 async fn e2e_opencode_acp_event_capture() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_acp_event_capture");
+
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
+    }
 
     // Check required binaries (with tracked skip if missing)
     skip_if_binary_unavailable!(

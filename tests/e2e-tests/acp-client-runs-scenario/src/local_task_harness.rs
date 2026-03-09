@@ -277,13 +277,18 @@ impl LocalTaskHarness {
         // The --scenario argument specifies which scenario file to use.
         // This enables the full M2 event flow:
         //   mock-agent → ah agent start --agent acp → AH_TASK_MANAGER_SOCKET → LocalTaskManager
-        let mock_agent_cmd = format!("mock-agent --scenario {}", self.scenario_path.display());
+        //
+        // Construct AcpLaunchCommand directly instead of using from_command_string()
+        // to avoid shell_words::split treating Windows backslashes as escape characters.
+        let acp_launch_cmd = AcpLaunchCommand {
+            binary: PathBuf::from("mock-agent"),
+            args: vec![
+                "--scenario".to_string(),
+                self.scenario_path.to_string_lossy().to_string(),
+            ],
+        };
 
-        info!("Mock agent command: {}", mock_agent_cmd);
-
-        // Parse the command into AcpLaunchCommand
-        let acp_launch_cmd = AcpLaunchCommand::from_command_string(&mock_agent_cmd)
-            .map_err(|e| anyhow::anyhow!("Failed to parse agent command: {}", e))?;
+        info!("Mock agent command: {}", acp_launch_cmd.to_command_string());
 
         // Build AgentChoice with the ACP launch command
         let agent_choice = AgentChoice {
