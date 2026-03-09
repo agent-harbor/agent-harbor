@@ -99,6 +99,7 @@ windows-sys = { version = "0.60", features = [
 ah-local-db = { workspace = true }
 ah-repo = { path = "../ah-repo" }
 ci-skip-tracker = { path = "../ci-skip-tracker" }
+dunce = "1.0"
 mockall = "0.12"
 proptest = "1.6"
 tempfile = "3"
