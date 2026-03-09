@@ -109,6 +109,19 @@ pkg:
   allowRootDirectory: false
 
 # Windows configuration
+#
+# Code signing — two modes:
+#
+#   Local dev:  `just user-setup` generates a self-signed Authenticode cert
+#               and writes WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD to
+#               ~/.config/agent-harbor-dev/env. electron-builder reads these
+#               natively — no custom hook needed.
+#
+#   Production: CI passes a custom sign hook via CLI override:
+#               --config.win.signtoolOptions.sign=build-resources/customSign.js
+#               This hook calls AzureSignTool with Azure Key Vault credentials.
+#               See docs/contributors/how-to-set-up-production-code-signing.md.
+#
 win:
   target:
     - target: nsis
@@ -118,8 +131,6 @@ win:
       arch:
         - x64
   icon: assets/icon.ico
-  # Code signing via environment variables:
-  # Set WIN_CSC_LINK (path to .pfx) and WIN_CSC_KEY_PASSWORD
   # Bundle CLI binaries for ah webui subprocess and AgentFS WinFSP host
   # Built by: cargo build --release --target x86_64-pc-windows-msvc -p ah-cli -p agentfs-winfsp-host
   extraResources:

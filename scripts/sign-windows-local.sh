@@ -1,0 +1,365 @@
+#!/usr/bin/env bash
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# =============================================================================
+# sign-windows-local.sh - Local Windows Release Pipeline with Signing
+# =============================================================================
+#
+# Orchestrates the local release pipeline:
+#   build → sign → verify
+#
+# Two signing modes are supported:
+#
+#   1. Local dev (self-signed): electron-builder signs during build via
+#      WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD. Run `just user-setup` to
+#      generate the self-signed certificate.
+#
+#   2. Production (Azure Key Vault): AzureSignTool post-signs the built
+#      artifacts using a CA-issued certificate in Azure Key Vault.
+#      Set AZURE_KEY_VAULT_URI plus AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
+#      AZURE_TENANT_ID, and AZURE_CERT_NAME.
+#
+# Usage:
+#   ./scripts/sign-windows-local.sh [OPTIONS]
+#
+# Options:
+#   --skip-build    Skip building (use existing artifacts in electron-app/release)
+#   --nsis-only     Build only the NSIS installer (not MSI)
+#   --msi-only      Build only the MSI installer (not NSIS)
+#   --help          Show this help message
+#
+# Prerequisites:
+#   - Windows with DIY dev environment sourced
+#   - For local signing: WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD set
+#     (via `just user-setup` or ~/.config/agent-harbor-dev/env)
+#   - For production signing: AzureSignTool installed
+#     (`dotnet tool install --global AzureSignTool`)
+#     plus AZURE_KEY_VAULT_URI, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
+#     AZURE_TENANT_ID, AZURE_CERT_NAME
+#
+# =============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# Color output helpers
+red() { printf "\033[0;31m%s\033[0m\n" "$*" >&2; }
+yellow() { printf "\033[1;33m%s\033[0m\n" "$*" >&2; }
+green() { printf "\033[0;32m%s\033[0m\n" "$*" >&2; }
+blue() { printf "\033[0;34m%s\033[0m\n" "$*" >&2; }
+
+# -----------------------------------------------------------------------------
+# Usage
+# -----------------------------------------------------------------------------
+
+usage() {
+  cat <<'EOF'
+Usage: sign-windows-local.sh [OPTIONS]
+
+Local Windows release pipeline: build → sign → verify
+
+Options:
+  --skip-build    Skip building (use existing artifacts)
+  --nsis-only     Build only the NSIS installer
+  --msi-only      Build only the MSI installer
+  --help          Show this help message
+
+Signing modes (determined by environment variables):
+  Local dev:    WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD (run `just user-setup`)
+  Production:   AZURE_KEY_VAULT_URI + Azure AD credentials
+
+Examples:
+  # Full pipeline (NSIS + MSI), local signing
+  ./scripts/sign-windows-local.sh
+
+  # NSIS only, skip build (sign existing artifacts)
+  ./scripts/sign-windows-local.sh --nsis-only --skip-build
+
+  # Production signing with Azure Key Vault
+  AZURE_KEY_VAULT_URI=https://... ./scripts/sign-windows-local.sh
+EOF
+  exit 0
+}
+
+# -----------------------------------------------------------------------------
+# Argument Parsing
+# -----------------------------------------------------------------------------
+
+SKIP_BUILD=false
+BUILD_TARGET="x64"  # default: both NSIS + MSI
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  --skip-build)
+    SKIP_BUILD=true
+    shift
+    ;;
+  --nsis-only)
+    BUILD_TARGET="nsis"
+    shift
+    ;;
+  --msi-only)
+    BUILD_TARGET="msi"
+    shift
+    ;;
+  --help | -h)
+    usage
+    ;;
+  *)
+    red "Error: Unknown option: $1"
+    echo "Run with --help for usage information." >&2
+    exit 1
+    ;;
+  esac
+done
+
+# -----------------------------------------------------------------------------
+# Pre-flight Checks
+# -----------------------------------------------------------------------------
+
+preflight() {
+  blue "Running pre-flight checks..."
+
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+      red "Error: This script must be run on Windows (Git Bash / MSYS2)."
+      exit 1
+      ;;
+  esac
+
+  # Determine signing mode
+  if [[ -n "${AZURE_KEY_VAULT_URI:-}" ]]; then
+    SIGNING_MODE="azure"
+    echo "  Signing mode: Azure Key Vault (production)" >&2
+
+    # Verify Azure credentials
+    for var in AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_TENANT_ID AZURE_CERT_NAME; do
+      if [[ -z "${!var:-}" ]]; then
+        red "Error: $var is not set (required for Azure Key Vault signing)."
+        red "  Set it in ~/.config/agent-harbor-dev/env or .env"
+        exit 1
+      fi
+    done
+
+    # Verify AzureSignTool is available
+    if ! command -v AzureSignTool &>/dev/null; then
+      red "Error: AzureSignTool not found on PATH."
+      red "  Install with: dotnet tool install --global AzureSignTool"
+      exit 1
+    fi
+
+    echo "  AzureSignTool: $(command -v AzureSignTool)" >&2
+    echo "  Key Vault: ${AZURE_KEY_VAULT_URI}" >&2
+    echo "  Certificate: ${AZURE_CERT_NAME}" >&2
+
+  elif [[ -n "${WIN_CSC_LINK:-}" ]]; then
+    SIGNING_MODE="local"
+    echo "  Signing mode: Local dev (WIN_CSC_LINK)" >&2
+
+    if [[ ! -f "$(cygpath "${WIN_CSC_LINK}")" ]]; then
+      red "Error: PFX file not found: ${WIN_CSC_LINK}"
+      red "  Run 'just user-setup' to generate a self-signed certificate."
+      exit 1
+    fi
+
+    if [[ -z "${WIN_CSC_KEY_PASSWORD:-}" ]]; then
+      red "Error: WIN_CSC_KEY_PASSWORD is not set."
+      red "  Run 'just user-setup' to regenerate the certificate and password."
+      exit 1
+    fi
+
+    echo "  PFX: ${WIN_CSC_LINK}" >&2
+
+  else
+    red "Error: No signing credentials found."
+    red ""
+    red "  For local development:"
+    red "    Run 'just user-setup' to generate a self-signed certificate."
+    red ""
+    red "  For production signing:"
+    red "    Set AZURE_KEY_VAULT_URI and related Azure credentials."
+    red "    See docs/contributors/how-to-set-up-production-code-signing.md"
+    exit 1
+  fi
+
+  green "  Pre-flight checks passed"
+  echo "" >&2
+}
+
+# -----------------------------------------------------------------------------
+# Step 1: Build
+# -----------------------------------------------------------------------------
+
+step_build() {
+  if [[ "$SKIP_BUILD" == true ]]; then
+    yellow "Skipping build (--skip-build)"
+    echo "" >&2
+    return 0
+  fi
+
+  blue "Step 1/3: Building Windows Electron installer..."
+
+  cd "$PROJECT_ROOT"
+  case "$BUILD_TARGET" in
+    nsis)
+      just build-electron-windows-nsis
+      ;;
+    msi)
+      just build-electron-windows-msi
+      ;;
+    x64)
+      just build-electron-windows-x64
+      ;;
+  esac
+
+  green "  Build complete"
+  echo "" >&2
+}
+
+# -----------------------------------------------------------------------------
+# Step 2: Sign (Azure Key Vault mode only — local mode signs during build)
+# -----------------------------------------------------------------------------
+
+step_sign() {
+  if [[ "$SIGNING_MODE" == "local" ]]; then
+    blue "Step 2/3: Signing (handled by electron-builder via WIN_CSC_LINK)"
+    echo "" >&2
+    return 0
+  fi
+
+  blue "Step 2/3: Signing with AzureSignTool..."
+
+  local release_dir="$PROJECT_ROOT/electron-app/release"
+  local files_to_sign=()
+
+  # Find all .exe and .msi files in the release directory
+  while IFS= read -r -d '' file; do
+    files_to_sign+=("$file")
+  done < <(find "$release_dir" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
+
+  if [[ ${#files_to_sign[@]} -eq 0 ]]; then
+    red "Error: No .exe or .msi files found in $release_dir"
+    red "  Run without --skip-build to build first."
+    exit 1
+  fi
+
+  for file in "${files_to_sign[@]}"; do
+    echo "  Signing: $(basename "$file")" >&2
+    AzureSignTool sign \
+      -kvu "${AZURE_KEY_VAULT_URI}" \
+      -kvi "${AZURE_CLIENT_ID}" \
+      -kvt "${AZURE_TENANT_ID}" \
+      -kvs "${AZURE_CLIENT_SECRET}" \
+      -kvc "${AZURE_CERT_NAME}" \
+      -tr http://timestamp.digicert.com \
+      -td sha256 \
+      -fd sha256 \
+      "$(cygpath -w "$file")"
+  done
+
+  green "  All files signed"
+  echo "" >&2
+}
+
+# -----------------------------------------------------------------------------
+# Step 3: Verify
+# -----------------------------------------------------------------------------
+
+step_verify() {
+  blue "Step 3/3: Verifying signatures..."
+  echo "" >&2
+
+  local release_dir="$PROJECT_ROOT/electron-app/release"
+  local files_to_verify=()
+  local all_valid=true
+
+  while IFS= read -r -d '' file; do
+    files_to_verify+=("$file")
+  done < <(find "$release_dir" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
+
+  if [[ ${#files_to_verify[@]} -eq 0 ]]; then
+    yellow "No .exe or .msi files found to verify."
+    return 0
+  fi
+
+  for file in "${files_to_verify[@]}"; do
+    local win_path
+    win_path=$(cygpath -w "$file")
+    local basename
+    basename=$(basename "$file")
+
+    local status
+    status=$(powershell.exe -NoProfile -Command "
+      \$sig = Get-AuthenticodeSignature '${win_path}'
+      Write-Output \$sig.Status
+    " | tr -d '\r')
+
+    if [[ "$status" == "Valid" ]]; then
+      green "  VALID:   $basename"
+    elif [[ "$status" == "UnknownError" ]] && [[ "$SIGNING_MODE" == "local" ]]; then
+      # Self-signed certs report UnknownError because they're not in trusted root
+      yellow "  SIGNED (self-signed, not trusted): $basename"
+    else
+      red "  INVALID ($status): $basename"
+      all_valid=false
+    fi
+  done
+
+  echo "" >&2
+
+  if [[ "$all_valid" == false ]]; then
+    red "Some signatures are invalid. Check the output above."
+    exit 1
+  fi
+
+  green "  All signatures verified"
+}
+
+# -----------------------------------------------------------------------------
+# Summary
+# -----------------------------------------------------------------------------
+
+print_summary() {
+  echo "" >&2
+  green "=========================================="
+  green " Windows Signing Complete"
+  green "=========================================="
+  echo "" >&2
+  echo "Signing mode: $SIGNING_MODE" >&2
+  echo "Release dir:  electron-app/release/" >&2
+  echo "" >&2
+
+  local release_dir="$PROJECT_ROOT/electron-app/release"
+  while IFS= read -r -d '' file; do
+    local size
+    size=$(du -h "$file" | cut -f1)
+    echo "  $size  $(basename "$file")" >&2
+  done < <(find "$release_dir" -type f \( -name "*.exe" -o -name "*.msi" \) -print0 2>/dev/null)
+
+  echo "" >&2
+}
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+
+main() {
+  echo "" >&2
+  blue "Windows Local Signing Pipeline"
+  blue "==============================="
+  echo "" >&2
+
+  preflight
+
+  step_build
+  step_sign
+  step_verify
+
+  print_summary
+}
+
+main "$@"
