@@ -130,7 +130,10 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM
 
-RUST_TEST_EXCLUDES_WINDOWS := ""
+# Windows test exclusions: ah-tui and ah-cli are too large for the MSVC
+# toolchain to compile their test binaries without running out of memory,
+# even with -j 1 and debug=0.
+RUST_TEST_EXCLUDES_WINDOWS := "--exclude ah-tui --exclude ah-cli"
 
 # macOS FUSE package exclusions
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
@@ -143,18 +146,19 @@ RUST_TEST_EXCLUDES_MACOS := \
 
 # Limit parallel build jobs on Windows to avoid rustc/LLVM OOM.
 # Large test binaries (acp-client-runs-scenario, ah-rest-server) can each
-# consume several GB during compilation/linking with MSVC, so limit to 2
-# concurrent rustc processes to stay within memory budget.
-CARGO_BUILD_JOBS := if os_family() == "windows" { "-j 2" } else { "" }
+# consume several GB during compilation/linking with MSVC, so serialise
+# rustc processes to stay within memory budget.
+CARGO_BUILD_JOBS := if os_family() == "windows" { "-j 1" } else { "" }
 
-# Reduce debug info to line-tables-only on Windows to lower LLVM memory usage.
+# Reduce debug info on Windows to lower LLVM memory usage.
 # Full debug info (level 2) causes rustc to OOM on large crates like
-# acp-client-runs-scenario. Level 1 (line tables) cuts memory by ~40% while
-# still providing usable backtraces. On other platforms, use the default (level 2).
-CARGO_DEBUG_ENV := if os_family() == "windows" { "CARGO_PROFILE_DEV_DEBUG=1" } else { "CARGO_PROFILE_DEV_DEBUG=2" }
+# acp-client-runs-scenario and ah-tui. Disabling debug info entirely
+# (level 0) prevents OOM while still allowing tests to run.
+# On other platforms, use the default (level 2).
+CARGO_DEBUG_ENV := if os_family() == "windows" { "CARGO_PROFILE_DEV_DEBUG=0" } else { "CARGO_PROFILE_DEV_DEBUG=2" }
 
 CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
-RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { "" } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { "" }
+RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { RUST_TEST_EXCLUDES_WINDOWS } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { "" }
 RUST_TEST_SELECTOR_WINDOWS := "--workspace"
 RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 
