@@ -415,10 +415,11 @@ async fn start_mock_spire_workload_api(
             let connector = service_fn(move |_uri| {
                 let stream = stream.clone();
                 async move {
-                    let stream =
-                        stream.lock().expect("lock connector stream").take().ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::Other, "client stream consumed")
-                        })?;
+                    let stream = stream
+                        .lock()
+                        .expect("lock connector stream")
+                        .take()
+                        .ok_or_else(|| io::Error::other("client stream consumed"))?;
                     Ok::<_, io::Error>(TokioIo::new(stream))
                 }
             });
@@ -486,9 +487,10 @@ async fn test_access_point_presents_server_svid() {
         .expect("read SAN extension")
         .expect("SAN extension present");
     assert!(
-        san.value.general_names.iter().any(
-            |name| matches!(name, GeneralName::URI(uri) if uri.to_string() == server_spiffe_id)
-        ),
+        san.value
+            .general_names
+            .iter()
+            .any(|name| matches!(name, GeneralName::URI(uri) if server_spiffe_id == *uri)),
         "server SAN must contain SPIFFE ID"
     );
     mock_server.shutdown().await;
@@ -719,9 +721,6 @@ async fn test_access_point_validates_executor_spiffe_id() -> Result<()> {
                 &log,
                 &format!("skipping test: UDP bind not permitted in this environment: {err}"),
             );
-            eprintln!(
-                "Skipping test_access_point_validates_executor_spiffe_id: UDP bind not permitted ({err})"
-            );
             return Ok(());
         }
     }
@@ -889,9 +888,6 @@ async fn test_access_point_server_cert_rotation() -> Result<()> {
             log_line(
                 &log,
                 &format!("skipping test: UDP bind not permitted in this environment: {err}"),
-            );
-            eprintln!(
-                "Skipping test_access_point_server_cert_rotation: UDP bind not permitted ({err})"
             );
             return Ok(());
         }
@@ -1118,7 +1114,6 @@ async fn test_access_point_server_cert_rotation() -> Result<()> {
 
     log_line(&log, "test passed");
     log_line(&log, &format!("log captured at {}", log_path.display()));
-    println!("Test log: {}", log_path.display());
     Ok(())
 }
 
@@ -1221,7 +1216,6 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
                 &log,
                 &format!("skipping test: UDP bind not permitted in this environment: {err}"),
             );
-            eprintln!("Skipping e2e_mutual_spiffe_auth: UDP bind not permitted ({err})");
             return Ok(());
         }
     }
@@ -1600,7 +1594,6 @@ async fn e2e_mutual_spiffe_auth() -> Result<()> {
 
     log_line(&log, "e2e_mutual_spiffe_auth test PASSED");
     log_line(&log, &format!("log captured at {}", log_path.display()));
-    println!("e2e_mutual_spiffe_auth: Test log: {}", log_path.display());
     Ok(())
 }
 

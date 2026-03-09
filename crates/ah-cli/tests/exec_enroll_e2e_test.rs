@@ -73,7 +73,7 @@ fn generate_leaf(ca: &CertifiedKey, dns_sans: &[&str]) -> CertifiedKey {
 fn build_server_config(server: &CertifiedKey, ca: &CertifiedKey) -> Result<ServerConfig> {
     ah_connectivity::install_default_crypto_provider();
 
-    let server_der: CertificateDer<'static> = server.cert.der().clone().into();
+    let server_der: CertificateDer<'static> = server.cert.der().clone();
     let server_key =
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server.key_pair.serialize_der()));
 
@@ -211,12 +211,7 @@ async fn handle_connection(
 
     log_line(&log, &format!("received Hello from {}", hello.executor_id));
 
-    loop {
-        match recv.read(&mut [0u8; 128]).await {
-            Ok(Some(_)) => {}
-            _ => break,
-        }
-    }
+    while let Ok(Some(_)) = recv.read(&mut [0u8; 128]).await {}
 
     Ok(())
 }
@@ -320,11 +315,13 @@ async fn e2e_exec_enrollment_with_script() -> Result<()> {
     .await;
 
     if let Err(err) = result {
-        let size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-        eprintln!(
-            "exec enrollment test failed; log file: {} ({} bytes)",
-            log_path.display(),
-            size
+        log_line(
+            &log,
+            &format!(
+                "exec enrollment test failed; log file: {} ({} bytes)",
+                log_path.display(),
+                std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+            ),
         );
         return Err(err);
     }

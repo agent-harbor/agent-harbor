@@ -520,7 +520,8 @@ impl IdentityProvider for SpiffeIdentityProvider {
             }
 
             if let Err(e) =
-                run_spiffe_watch_loop(&endpoint, &socket_path, expected_server_id.as_deref(), &tx).await
+                run_spiffe_watch_loop(&endpoint, &socket_path, expected_server_id.as_deref(), &tx)
+                    .await
             {
                 // If setup fails, send the error and let the stream end.
                 let _ = tx.send(Err(e)).await;
