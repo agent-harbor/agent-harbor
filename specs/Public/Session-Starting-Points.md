@@ -434,6 +434,8 @@ predictability = 0.2
 max-size = "100GB"
 eviction-threshold = "90GB"
 per-repo-quota = "20GB"
+# How long to keep tombstoned records (backing snapshot deleted) before purging.
+tombstone-retention = "30d"
 ```
 
 ### Environment Variables
@@ -669,6 +671,14 @@ Starting points are evicted using LRU (Least Recently Used) when cache limits ar
 3. Evict least-recently-used starting points until under threshold
 4. Never evict starting points currently in use by active sessions
 
+### Database Self-Healing
+
+The local database stores metadata about starting points as a secondary index over the filesystem provider (ZFS/Btrfs/AgentFS/Git), which is the source of truth. Backing snapshots may disappear at any time — manual deletion, crash recovery, external `zfs destroy`, disk failure, etc.
+
+**Tombstone protocol**: All code paths that read starting point records must verify the backing snapshot still exists via `FsSnapshotProvider`. If the snapshot is missing, the record is tombstoned (status set to `tombstone`, `tombstoned_at` set to now). Tombstoned records are excluded from normal queries (list, find, auto-select) but retained for diagnostics. After a configurable retention period (default: 30 days), tombstoned records are purged.
+
+This self-healing approach means no separate reconciliation process is required — inconsistencies are detected and marked lazily as they are encountered. The `ah gc --starting-points` command also performs a full sweep.
+
 ### Garbage Collection
 
 Periodic garbage collection removes:
@@ -676,6 +686,7 @@ Periodic garbage collection removes:
 - Orphaned starting points (no associated repository)
 - Starting points older than `max-age` (if configured)
 - Corrupted or incomplete starting points
+- Tombstoned records past their retention period
 
 ```bash
 # Manual garbage collection
