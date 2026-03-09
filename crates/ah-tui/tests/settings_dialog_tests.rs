@@ -229,13 +229,18 @@ fn test_config_path_resolution_user() {
         "User config path should resolve (log: {log_hint})"
     );
     let path = path.unwrap();
+    // Normalize separators for cross-platform comparison: on Windows, PathBuf
+    // uses backslashes, but the directory names themselves are the same.
+    let normalized = path.to_string_lossy().replace('\\', "/");
     assert!(
-        path.to_string_lossy().contains(".config/agent-harbor"),
-        "Should be in .config/agent-harbor (log: {log_hint})"
+        normalized.contains(".config/agent-harbor"),
+        "Should be in .config/agent-harbor, got: {} (log: {log_hint})",
+        normalized
     );
     assert!(
-        path.to_string_lossy().ends_with("config.toml"),
-        "Should end with config.toml (log: {log_hint})"
+        normalized.ends_with("config.toml"),
+        "Should end with config.toml, got: {} (log: {log_hint})",
+        normalized
     );
 }
 
