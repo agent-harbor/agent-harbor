@@ -210,8 +210,10 @@ impl LocalProvider {
     /// - Current branch (via current_branch)
     /// - Repository state (based on working_copy_status)
     fn extract_metadata(&self, path: &Path, vcs_type: VcsType) -> Result<RepositoryInfo> {
-        // Create unique ID based on canonical path
-        let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // Create unique ID based on canonical path.
+        // Use dunce::canonicalize to avoid the \\?\ prefix on Windows,
+        // which would break path-based string searches.
+        let canonical_path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let id = format!(
             "{:x}",
             md5::compute(canonical_path.to_string_lossy().as_bytes())
@@ -693,8 +695,13 @@ mod tests {
         let provider = LocalProvider::new(vec![temp_dir.path().to_path_buf()]);
         provider.list_repositories().await.unwrap();
 
+        // Use dunce::canonicalize to resolve the search path the same way
+        // extract_metadata resolves cached repo paths. On Windows, temp_dir.path()
+        // may contain 8.3 short names (e.g. ZAHARY~1) while canonicalize resolves
+        // them to full names (e.g. ZaharyKaradjov), causing a substring mismatch.
+        let search_path = dunce::canonicalize(temp_dir.path()).unwrap();
         let results =
-            provider.search_repositories(&temp_dir.path().to_string_lossy()).await.unwrap();
+            provider.search_repositories(&search_path.to_string_lossy()).await.unwrap();
 
         assert!(!results.is_empty());
     }
