@@ -233,6 +233,7 @@ VM images must include CoW filesystem support:
 1. **AgentFS inside VM**: Preferred option — pure userspace FUSE filesystem, no kernel modules beyond FUSE
 2. **ZFS**: VM image includes ZFS kernel modules and userspace tools
 3. **Btrfs**: VM root or data partition formatted as Btrfs
+4. **Git fallback**: Always available, but no true CoW - uses worktrees
 
 See [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md) for VM provisioning. VMs are provisioned with standard Agent Harbor installation, and ZFS/Btrfs/AgentFS can be optionally configured for optimal snapshot performance.
 
@@ -560,6 +561,9 @@ pub trait StartingPointProvider: Send + Sync {
         kind: Option<StartingPointKind>,
     ) -> Result<Option<StartingPoint>>;
 
+    /// Get a specific starting point by ID. Returns an error if not found.
+    async fn get(&self, id: &StartingPointId) -> Result<StartingPoint>;
+
     /// Create a clean clone starting point: branch from current workspace,
     /// run VCS cleanup to produce a pristine checkout, snapshot the result.
     async fn create_clean_clone(
@@ -731,6 +735,7 @@ Checking starting points...
   ✓ Provider available: ZFS (score: 100)
   ✓ 3 starting points in cache
   ⚠ 1 starting point may be stale (older than 7 days)
+  ⚠ 2 tombstoned starting points (backing snapshots missing)
   ✓ No orphaned starting points
   ✓ Total cache size within limits
 ```
