@@ -255,6 +255,16 @@ fn driver_event_to_json(evt: &DriverEvent) -> Value {
     }
 }
 
+/// Returns the platform-appropriate Python command name.
+/// On Windows the `python3` alias is not available; use `python` instead.
+fn python_cmd() -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from("python")
+    } else {
+        PathBuf::from("python3")
+    }
+}
+
 fn mock_playwright_config(payload: Value, headless: bool) -> PlaywrightConfig {
     let script = r#"
 import json, sys
@@ -271,7 +281,7 @@ print(json.dumps({"type":"done","ok":True,"exitCode":0}))
 "#;
 
     PlaywrightConfig {
-        command: PathBuf::from("python3"),
+        command: python_cmd(),
         override_args: Some(vec!["-c".into(), script.into()]),
         driver_payload: Some(payload),
         headless,
