@@ -24,6 +24,8 @@ default = [
   "ghostty",
   "tilix",
   "windows-terminal",
+  # Note: ah-native is not in default due to cyclic dependency through ah-recorder -> ah-core -> ah-mux
+  # Enable explicitly with features = ["ah-native"] when needed
 ]
 # Multiplexer backend features
 tmux = []
@@ -38,11 +40,13 @@ windows-terminal = []
 vim = []
 neovim = []
 emacs = []
+ah-native = ["dep:ah-mux-ah"]
 # Testing feature: relaxes configuration checks for multiplexers
 # This allows tests to run with minimal configuration by starting temporary sessions
 testing = []
 
 [dependencies]
+ah-mux-ah = { workspace = true, optional = true }
 ah-mux-core = { workspace = true }
 async-trait = "0.1"
 crossterm = { workspace = true }

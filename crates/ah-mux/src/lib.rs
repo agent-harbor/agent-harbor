@@ -34,6 +34,10 @@ pub mod windows_terminal;
 #[cfg(feature = "zellij")]
 pub mod zellij;
 
+// Re-export the native AH multiplexer
+#[cfg(feature = "ah-native")]
+pub use ah_mux_ah::AhMultiplexer;
+
 #[cfg(feature = "emacs")]
 pub use emacs::EmacsMultiplexer;
 #[cfg(feature = "ghostty")]
@@ -207,6 +211,15 @@ pub fn multiplexer_by_name(name: &str) -> Result<Box<dyn Multiplexer + Send + Sy
     info!("Creating multiplexer by name");
 
     match name {
+        #[cfg(feature = "ah-native")]
+        "ah" => {
+            let ah = ah_mux_ah::AhMultiplexer::new().map_err(|e| {
+                error!(error = %e, "Failed to create AH multiplexer");
+                MuxError::Other(format!("Failed to create AH multiplexer: {}", e))
+            })?;
+            debug!("Successfully created AH multiplexer");
+            Ok(Box::new(ah))
+        }
         #[cfg(feature = "tmux")]
         "tmux" => {
             let tmux = tmux::TmuxMultiplexer::new().map_err(|e| {
