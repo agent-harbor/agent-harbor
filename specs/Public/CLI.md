@@ -1973,8 +1973,8 @@ The `ah agent start` command orchestrates the complete agent execution workflow,
 **Sandbox Environment Setup:**
 
 4. **Sandbox Profile Selection**: Configures the execution environment based on `--sandbox`:
-   - `local`: Process sandbox with namespaces and resource limits
-   - `devcontainer`: Launches inside VS Code devcontainer
+   - `local`: Process sandbox with namespaces and resource limits (Linux: namespaces + seccomp; macOS: Seatbelt profiles)
+   - `devcontainer`: Launches inside a Docker/Podman devcontainer with full container-based isolation. See **Devcontainer Sandbox** below.
    - `vm`: Executes in lightweight virtual machine
    - `disabled`: Direct host execution (policy-gated)
 
@@ -1983,6 +1983,43 @@ The `ah agent start` command orchestrates the complete agent execution workflow,
    - Nested container/VM permissions via `--allow-containers`/`--allow-vms`
    - Resource limits and device access controls
    - Environment variable injection via `--env`
+
+**Devcontainer Sandbox (`--sandbox devcontainer`):**
+
+When `--sandbox-type devcontainer` is specified together with `--sandbox`, the agent execution follows a container-based isolation path:
+
+1. **Locate devcontainer.json**: Searches for a `devcontainer.json` in the workspace directory and its parent directories, checking these paths in order:
+   - `.devcontainer/devcontainer.json` (recommended by the devcontainer specification)
+   - `.devcontainer.json` (root-level dotfile variant)
+   - `devcontainer.json` (bare filename)
+
+2. **Start devcontainer**: Creates and starts a Docker or Podman container using the devcontainer configuration. The workspace directory is bind-mounted into the container at `/workspace`. The REST access point port (default 9080) is always forwarded from the container to the host.
+
+3. **Bootstrap REST access point**: Starts `ah webui --host 0.0.0.0 --port 9080` inside the container as a background daemon. Polls the health endpoint (`/api/v1/healthz`) until the server is ready, then optionally runs `ah health --self-test` for installation verification.
+
+4. **Create task via REST API**: Sends a task creation request to the container's REST API (`POST /api/v1/tasks`) with the agent type, model, prompt, starting point, and interactive mode. The container's internal `StartingPointProvider` and `FsSnapshotProvider` handle workspace management.
+
+5. **Stream output**: Polls the container's REST API for task status until a terminal state is reached (completed, failed, or cancelled). Status updates are emitted according to the `--output-format` setting.
+
+Requirements:
+
+- Docker or Podman must be installed and accessible on the host
+- A `devcontainer.json` file must exist in the workspace or a parent directory
+- The `ah` binary must be available inside the container (typically via image or volume mount)
+
+Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the container's REST API, where the container-local starting point provider resolves them independently.
+
+Example:
+
+```bash
+# Start Claude in a devcontainer sandbox
+ah agent start --agent claude --sandbox --sandbox-type devcontainer \
+  --prompt "Implement the REST API endpoint"
+
+# With a specific starting point
+ah agent start --agent codex --sandbox --sandbox-type devcontainer \
+  --starting-point clean --prompt "Fix the failing tests"
+```
 
 **Agent Execution:**
 
@@ -2214,7 +2251,7 @@ ah agent start --agent claude --prompt "Implement a REST API for user management
 ah agent start --from-snapshot repo@commit-abc123 --agent codex --non-interactive
 
 # Execute with specific agent and devcontainer sandbox
-ah agent start --agent claude --sandbox devcontainer --devcontainer .devcontainer/devcontainer.json --prompt "Add authentication to the API"
+ah agent start --agent claude --sandbox --sandbox-type devcontainer --prompt "Add authentication to the API"
 
 # Run in-place without isolation (policy-gated)
 ah agent start --working-copy in-place --sandbox disabled --agent openhands --prompt "Fix the bug in the login function"
