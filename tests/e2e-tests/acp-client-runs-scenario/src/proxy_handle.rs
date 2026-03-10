@@ -349,11 +349,12 @@ mod tests {
     }
 
     /// Tests health check URL appends /health to base URL correctly.
+    /// Uses 127.0.0.1 to match the actual implementation which avoids DNS delays.
     #[test]
     fn test_health_check_url_generation() {
-        // Test URL generation logic
+        // Test URL generation logic (uses 127.0.0.1 to avoid DNS resolution delays)
         let port = 18081;
-        let base_url = format!("http://localhost:{}", port);
+        let base_url = format!("http://127.0.0.1:{}", port);
         let health_url = format!("{}/health", base_url);
 
         assert_eq!(base_url, "http://127.0.0.1:18081");

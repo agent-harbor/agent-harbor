@@ -1329,6 +1329,8 @@ mod tests {
         // Must contain a reference to a launcher script.
         // The script is created in the system temp directory, which may vary
         // (e.g., /tmp, /tmp/nix-shell.*/), so we check for the pattern dynamically.
+        // Use Path::join to properly handle trailing slashes in temp_dir (macOS returns
+        // paths like /var/folders/.../T/ with trailing slash).
         let temp_dir = std::env::temp_dir();
         let expected_prefix = format!("sh {}", temp_dir.join("ah-env-").display());
         let last_arg = args.last().expect("args must not be empty");
@@ -1375,6 +1377,7 @@ mod tests {
         );
         // Must NOT contain a launcher script reference.
         // Check for the pattern dynamically using the actual temp directory.
+        // Use Path::join to properly handle trailing slashes in temp_dir.
         let temp_dir = std::env::temp_dir();
         let script_prefix = format!("sh {}", temp_dir.join("ah-env-").display());
         let has_script = args.iter().any(|a| a.starts_with(&script_prefix));
