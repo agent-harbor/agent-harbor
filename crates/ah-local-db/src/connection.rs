@@ -34,6 +34,16 @@ use std::str::FromStr;
 use std::sync::Once;
 use std::time::Duration;
 
+/// Environment variable that overrides the exact local state database file.
+///
+/// This is narrower than `AH_HOME`: it pins SQLite persistence to one file
+/// without changing other Agent Harbor paths such as agent home directories.
+pub const STATE_DB_PATH_ENV_VAR: &str = "AH_STATE_DB_PATH";
+
+fn explicit_state_db_path(value: Option<&str>) -> Option<PathBuf> {
+    value.map(str::trim).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
 // Ensure sqlx drivers are installed exactly once
 static INSTALL_DRIVERS: Once = Once::new();
 
@@ -432,7 +442,16 @@ impl Database {
     ///    - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/state.db`
     ///    - macOS: `~/Library/Application Support/agent-harbor/state.db`
     ///    - Windows: `%LOCALAPPDATA%\agent-harbor\state.db`
+    ///
+    /// If `AH_STATE_DB_PATH` is set, it overrides the exact SQLite file path
+    /// without affecting other Agent Harbor directories.
     pub fn default_path() -> crate::Result<PathBuf> {
+        if let Some(path) =
+            explicit_state_db_path(std::env::var(STATE_DB_PATH_ENV_VAR).ok().as_deref())
+        {
+            return Ok(path);
+        }
+
         Ok(Self::default_base_dir()?.join("state.db"))
     }
 
@@ -1115,5 +1134,15 @@ mod tests {
         };
 
         assert!(!unhealthy_result.is_healthy());
+    }
+
+    #[test]
+    fn test_explicit_state_db_path_parses_trimmed_values() {
+        assert_eq!(
+            explicit_state_db_path(Some(" /tmp/agent-harbor-state.db ")),
+            Some(PathBuf::from("/tmp/agent-harbor-state.db"))
+        );
+        assert_eq!(explicit_state_db_path(Some("   ")), None);
+        assert_eq!(explicit_state_db_path(None), None);
     }
 }

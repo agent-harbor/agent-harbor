@@ -80,6 +80,7 @@ default = []
 acp-raw-log = []
 
 [dev-dependencies]
+ah-local-db = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-test-scenarios = { workspace = true }
 expectrl = "0.3"
