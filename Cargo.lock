@@ -1744,6 +1744,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "fs-snapshots-test-harness",
+ "serde",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
