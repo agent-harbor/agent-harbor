@@ -58,10 +58,7 @@ fn require_daemon_binaries_or_skip() {
         #[cfg(target_os = "linux")]
         panic!("Required daemon binaries not available: {reason}");
         #[cfg(not(target_os = "linux"))]
-        {
-            eprintln!("Skipping test: {reason}");
-            return;
-        }
+        tracing::warn!("Skipping test: {reason}");
     }
 }
 

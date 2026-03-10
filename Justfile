@@ -142,9 +142,18 @@ RUST_TEST_EXCLUDES_WINDOWS := "--exclude ah-tui --exclude ah-cli"
 # macFUSE must be installed separately from https://osxfuse.github.io/ or via Homebrew.
 # If macFUSE is installed, these packages can be tested individually with:
 #   cargo nextest run -p agentfs-fuse
+# IMPORTANT: agentfs-fuse-host must be excluded to prevent nextest from recompiling it
+# without the `fuse` feature, which would overwrite the binary built by build-fuse-test-binaries.
 RUST_TEST_EXCLUDES_MACOS := \
   "--exclude agentfs-fuse " + \
+  "--exclude agentfs-fuse-host " + \
   "--exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
+
+# Linux FUSE package exclusions
+# agentfs-fuse-host must be excluded to prevent nextest from recompiling it without
+# the `fuse` feature, which would overwrite the binary built by build-fuse-test-binaries.
+RUST_TEST_EXCLUDES_LINUX := \
+  "--exclude agentfs-fuse-host"
 
 # Limit parallel build jobs on Windows to avoid rustc/LLVM OOM.
 # Large test binaries (acp-client-runs-scenario, ah-rest-server) can each
@@ -160,7 +169,7 @@ CARGO_BUILD_JOBS := if os_family() == "windows" { "-j 1" } else { "" }
 CARGO_DEBUG_ENV := if os_family() == "windows" { "CARGO_PROFILE_DEV_DEBUG=0" } else { "CARGO_PROFILE_DEV_DEBUG=2" }
 
 CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
-RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { RUST_TEST_EXCLUDES_WINDOWS } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { "" }
+RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { RUST_TEST_EXCLUDES_WINDOWS } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { RUST_TEST_EXCLUDES_LINUX }
 RUST_TEST_SELECTOR_WINDOWS := "--workspace"
 RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 

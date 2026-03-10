@@ -1269,12 +1269,16 @@ impl TaskExecutor {
 
         // Map working copy mode names from API format to CLI format
         // API uses: "git_worktree", "overlay", "snapshot"
-        // CLI expects: "worktree", "cow-overlay", "auto"
+        // CLI expects: "worktree", "cow-overlay"
+        //
+        // The "snapshot" mode explicitly requests ZFS/Btrfs snapshots, which operate via
+        // CoW overlay semantics. The ZFS and Btrfs providers only support CowOverlay mode
+        // (not Auto or Worktree), so we map "snapshot" directly to "cow-overlay".
         let cli_mode = match working_copy_mode.as_str() {
             "git_worktree" => "worktree",
             "overlay" => "cow-overlay",
-            "snapshot" => "auto", // Let CLI auto-detect for snapshot mode
-            other => other,       // Pass through any other values
+            "snapshot" => "cow-overlay", // ZFS/Btrfs use CoW overlay for snapshot isolation
+            other => other,              // Pass through any other values
         };
 
         // Select the appropriate filesystem snapshot provider for the working copy mode.

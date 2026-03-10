@@ -793,19 +793,47 @@ mod tests {
             fuse_impl::find_fuse_host_path().is_ok()
         }
 
-        /// Assert that FUSE infrastructure is available.
+        /// Check if the current process can access the FUSE device.
         ///
-        /// On Linux, FUSE and the agentfs-fuse-host binary are required — missing
-        /// infrastructure is a hard test failure. On macOS, the test is skipped
-        /// gracefully since macFUSE availability is environment-dependent.
-        fn require_fuse_or_skip() {
+        /// On macOS, mounting FUSE filesystems requires elevated privileges or
+        /// special permissions. This check attempts to open the macFUSE device
+        /// to verify we have the necessary permissions.
+        #[cfg(target_os = "macos")]
+        fn fuse_device_accessible() -> bool {
+            use std::fs::OpenOptions;
+            // Try common macFUSE device paths
+            let device_paths = ["/dev/osxfuse0", "/dev/macfuse0"];
+            for path in device_paths {
+                if std::path::Path::new(path).exists() {
+                    // Try to open with read/write
+                    if OpenOptions::new().read(true).write(true).open(path).is_ok() {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        #[cfg(target_os = "linux")]
+        fn fuse_device_accessible() -> bool {
+            use std::fs::OpenOptions;
+            // On Linux, /dev/fuse is typically accessible to the fuse group
+            OpenOptions::new().read(true).write(true).open("/dev/fuse").is_ok()
+        }
+
+        /// Check that FUSE infrastructure is available.
+        ///
+        /// Returns `true` if FUSE is available and tests should run.
+        /// Returns `false` on macOS if FUSE infrastructure is missing (graceful skip).
+        /// Panics on Linux if FUSE infrastructure is missing (hard requirement).
+        fn require_fuse_or_skip() -> bool {
             if !fuse_available() {
                 #[cfg(target_os = "linux")]
                 panic!("FUSE not installed (libfuse). This is required on Linux.");
                 #[cfg(not(target_os = "linux"))]
                 {
                     warn!("Skipping test: FUSE not installed (macFUSE/FUSE-T)");
-                    return;
+                    return false;
                 }
             }
             if !fuse_host_available() {
@@ -816,7 +844,7 @@ mod tests {
                 #[cfg(not(target_os = "linux"))]
                 {
                     warn!("Skipping test: agentfs-fuse-host not built");
-                    return;
+                    return false;
                 }
             }
             #[cfg(target_os = "macos")]
@@ -829,10 +857,25 @@ mod tests {
                 if let Ok(output) = kext_check {
                     if !output.status.success() || output.stdout.is_empty() {
                         warn!("Skipping test: macFUSE kernel extension not loaded");
-                        return;
+                        return false;
                     }
                 }
             }
+
+            // Check if we can access the FUSE device (have permissions to mount)
+            if !fuse_device_accessible() {
+                #[cfg(target_os = "linux")]
+                panic!(
+                    "Cannot access /dev/fuse. Ensure you are in the 'fuse' group or run with sudo."
+                );
+                #[cfg(not(target_os = "linux"))]
+                {
+                    warn!("Skipping test: FUSE device not accessible (permissions issue)");
+                    return false;
+                }
+            }
+
+            true
         }
 
         /// Test that FuseMode can set up and tear down in standalone mode.
@@ -844,7 +887,9 @@ mod tests {
         #[tokio::test]
         async fn test_fuse_mode_standalone_setup_teardown() {
             skip_in_ci_async!("FUSE filesystem not available in CI runners");
-            require_fuse_or_skip();
+            if !require_fuse_or_skip() {
+                return;
+            }
 
             let mode = FuseMode::new();
             let config = ModeConfig {
@@ -901,7 +946,9 @@ mod tests {
         #[tokio::test]
         async fn test_fuse_mode_execute_command() {
             skip_in_ci_async!("FUSE filesystem not available in CI runners");
-            require_fuse_or_skip();
+            if !require_fuse_or_skip() {
+                return;
+            }
 
             let mode = FuseMode::new();
             let config = ModeConfig {
@@ -954,7 +1001,9 @@ mod tests {
         #[tokio::test]
         async fn test_fuse_mode_file_operations() {
             skip_in_ci_async!("FUSE filesystem not available in CI runners");
-            require_fuse_or_skip();
+            if !require_fuse_or_skip() {
+                return;
+            }
 
             let mode = FuseMode::new();
             let config = ModeConfig {
@@ -1022,7 +1071,9 @@ mod tests {
         #[tokio::test]
         async fn test_fuse_mode_teardown_idempotent() {
             skip_in_ci_async!("FUSE filesystem not available in CI runners");
-            require_fuse_or_skip();
+            if !require_fuse_or_skip() {
+                return;
+            }
 
             let mode = FuseMode::new();
             let config = ModeConfig {

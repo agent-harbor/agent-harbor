@@ -1079,7 +1079,11 @@ fn lookup_username(uid: u32) -> Option<CString> {
 }
 
 /// Best-effort chown of `path` to `uid:gid`. Logs a warning on failure.
+///
+/// Note: This function is currently unused but kept for potential future use
+/// when FUSE mounting requires chown operations.
 #[cfg(unix)]
+#[allow(dead_code)]
 fn chown_path(path: &Path, uid: u32, gid: u32) {
     let path_cstr = match CString::new(path.as_os_str().as_bytes()) {
         Ok(c) => c,

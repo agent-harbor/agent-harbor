@@ -118,7 +118,7 @@ fn provider_core_behavior_agentfs() {
             }
 
             // Try to connect to the socket to verify it's actually listening
-            match std::os::unix::net::UnixStream::connect(&socket_file) {
+            match std::os::unix::net::UnixStream::connect(socket_file) {
                 Ok(_) => {
                     // Socket is accepting connections, proceed with test
                 }

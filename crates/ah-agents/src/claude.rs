@@ -531,31 +531,31 @@ impl ClaudeAgent {
                 if std::env::var("AH_DISABLE_KEYCHAIN_FALLBACK").is_ok() {
                     debug!("Keychain fallback disabled via AH_DISABLE_KEYCHAIN_FALLBACK");
                 } else {
-                debug!("No file-based credentials found, trying macOS Keychain fallback");
-                match Command::new("security")
-                    .args([
-                        "find-generic-password",
-                        "-s",
-                        "Claude Code-credentials",
-                        "-w",
-                    ])
-                    .output()
-                    .await
-                {
-                    Ok(output) => {
-                        if output.status.success() {
-                            let json_str =
-                                String::from_utf8_lossy(&output.stdout).trim().to_string();
-                            if is_valid_oauth_credentials_json(&json_str) {
-                                debug!("Retrieved credentials from macOS Keychain");
-                                return Ok(Some(json_str));
+                    debug!("No file-based credentials found, trying macOS Keychain fallback");
+                    match Command::new("security")
+                        .args([
+                            "find-generic-password",
+                            "-s",
+                            "Claude Code-credentials",
+                            "-w",
+                        ])
+                        .output()
+                        .await
+                    {
+                        Ok(output) => {
+                            if output.status.success() {
+                                let json_str =
+                                    String::from_utf8_lossy(&output.stdout).trim().to_string();
+                                if is_valid_oauth_credentials_json(&json_str) {
+                                    debug!("Retrieved credentials from macOS Keychain");
+                                    return Ok(Some(json_str));
+                                }
                             }
                         }
+                        Err(e) => {
+                            debug!("Keychain fallback failed: {}", e);
+                        }
                     }
-                    Err(e) => {
-                        debug!("Keychain fallback failed: {}", e);
-                    }
-                }
                 }
             }
 

@@ -1202,6 +1202,9 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         sandbox: Option<SandboxConfig>,
         /// Whether marker should exist in source after execution
         expect_marker_in_source: bool,
+        /// Override the temp directory for this test (e.g., for ZFS/Btrfs tests that need
+        /// to be on the actual test filesystem, not a regular tempdir).
+        test_root_override: Option<PathBuf>,
     }
 
     // Build configurations dynamically based on available modes
@@ -1209,14 +1212,19 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
 
     // Always available: in_place and git_worktree
     for &mode in &["in_place", "git_worktree"] {
-        let expect_marker_in_source = mode == "in_place";
+        // Without sandbox: in_place writes to source, git_worktree is isolated
+        let expect_marker_in_source_no_sandbox = mode == "in_place";
+        // With sandbox: writes are ALWAYS isolated (sandbox creates overlay)
+        // Even in_place mode is sandboxed when sandbox is enabled
+        let expect_marker_in_source_with_sandbox = false;
 
         // Test without sandbox
         configs.push(TestConfig {
             name: format!("{}_no_sandbox", mode),
             working_copy_mode: mode,
             sandbox: None,
-            expect_marker_in_source,
+            expect_marker_in_source: expect_marker_in_source_no_sandbox,
+            test_root_override: None,
         });
 
         // Test with sandbox (if available)
@@ -1225,7 +1233,8 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 name: format!("{}_with_sandbox", mode),
                 working_copy_mode: mode,
                 sandbox: SandboxProfile::NetworkIsolated.to_config(),
-                expect_marker_in_source,
+                expect_marker_in_source: expect_marker_in_source_with_sandbox,
+                test_root_override: None,
             });
         }
     }
@@ -1237,6 +1246,7 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
             working_copy_mode: "overlay",
             sandbox: None,
             expect_marker_in_source: false, // isolated in overlay
+            test_root_override: None,
         });
 
         if caps.sandbox_ready {
@@ -1245,27 +1255,43 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 working_copy_mode: "overlay",
                 sandbox: SandboxProfile::NetworkIsolated.to_config(),
                 expect_marker_in_source: false,
+                test_root_override: None,
             });
         }
     }
 
     // Add snapshot mode if ZFS or Btrfs is available
+    // IMPORTANT: Snapshot tests MUST run against a repo located on the actual ZFS/Btrfs
+    // test filesystem. The ZFS/Btrfs provider determines the dataset to snapshot from the
+    // repo path, so using a temp directory on a non-ZFS/non-Btrfs filesystem will fail.
     if caps.zfs_ready || caps.btrfs_ready {
         let snapshot_type = if caps.zfs_ready { "zfs" } else { "btrfs" };
-        configs.push(TestConfig {
-            name: format!("snapshot_{}_no_sandbox", snapshot_type),
-            working_copy_mode: "snapshot",
-            sandbox: None,
-            expect_marker_in_source: false, // isolated in snapshot
-        });
+        // Get the appropriate test filesystem root for snapshot mode
+        let snapshot_root = caps.test_root.clone();
 
-        if caps.sandbox_ready {
+        if snapshot_root.is_none() {
+            warn!(
+                "SKIP: Snapshot tests skipped - no test filesystem root configured. \
+                 Run 'just create-test-filesystems' and ensure the ZFS/Btrfs filesystem is mounted."
+            );
+        } else {
             configs.push(TestConfig {
-                name: format!("snapshot_{}_with_sandbox", snapshot_type),
+                name: format!("snapshot_{}_no_sandbox", snapshot_type),
                 working_copy_mode: "snapshot",
-                sandbox: SandboxProfile::NetworkIsolated.to_config(),
-                expect_marker_in_source: false,
+                sandbox: None,
+                expect_marker_in_source: false, // isolated in snapshot
+                test_root_override: snapshot_root.clone(),
             });
+
+            if caps.sandbox_ready {
+                configs.push(TestConfig {
+                    name: format!("snapshot_{}_with_sandbox", snapshot_type),
+                    working_copy_mode: "snapshot",
+                    sandbox: SandboxProfile::NetworkIsolated.to_config(),
+                    expect_marker_in_source: false,
+                    test_root_override: snapshot_root,
+                });
+            }
         }
     }
 
@@ -1288,12 +1314,24 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     }
 
     let mut results: Vec<MatrixTestResult> = vec![];
+    // Track workspaces created in test_root_override for cleanup
+    // (temp_base directories are cleaned up automatically when dropped)
+    let mut test_root_workspaces: Vec<PathBuf> = vec![];
 
     for config in configs {
         info!("Testing configuration: {}", config.name);
 
-        // Create workspace for this config
-        let workspace = temp_base.path().join(&config.name);
+        // Create workspace for this config.
+        // If a test_root_override is specified (e.g., for ZFS/Btrfs snapshot tests),
+        // create the workspace there instead of in the temp directory. This ensures
+        // the repo is on the actual test filesystem where snapshots can be taken.
+        let workspace = if let Some(ref root) = config.test_root_override {
+            let ws = root.join(&config.name);
+            test_root_workspaces.push(ws.clone());
+            ws
+        } else {
+            temp_base.path().join(&config.name)
+        };
         std::fs::create_dir_all(&workspace)?;
         init_git_repo(&workspace)?;
 
@@ -1451,6 +1489,22 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     info!("");
     info!("Summary: {} passed, {} failed", passed, failed);
     info!("=== End Matrix Results ===");
+
+    // Clean up workspaces created in test_root_override directories
+    // (temp_base workspaces are automatically cleaned up when dropped)
+    for workspace in &test_root_workspaces {
+        if workspace.exists() {
+            if let Err(e) = std::fs::remove_dir_all(workspace) {
+                warn!(
+                    "Failed to clean up test workspace {}: {}",
+                    workspace.display(),
+                    e
+                );
+            } else {
+                debug!("Cleaned up test workspace: {}", workspace.display());
+            }
+        }
+    }
 
     // Test passes only if all executed configurations passed
     assert!(

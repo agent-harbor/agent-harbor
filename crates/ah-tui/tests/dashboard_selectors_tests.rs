@@ -76,12 +76,7 @@ fn test_repository_modal_accepts_existing_directory_path() {
     let dir = tempfile::tempdir().expect("tempdir");
     // Canonicalize to resolve symlinks (e.g., /var -> /private/var on macOS).
     // The code under test canonicalizes paths, so we must do the same for comparison.
-    let dir_path = dir
-        .path()
-        .canonicalize()
-        .expect("canonicalize")
-        .to_string_lossy()
-        .to_string();
+    let dir_path = dir.path().canonicalize().expect("canonicalize").to_string_lossy().to_string();
 
     vm.open_modal(ModalState::RepositorySearch);
 

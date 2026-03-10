@@ -966,7 +966,9 @@ async fn test_btrfs_snapshot_isolation() -> Result<()> {
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
-        skip!("btrfs command not available - install btrfs-progs or run `just create-test-filesystems`");
+        skip!(
+            "btrfs command not available - install btrfs-progs or run `just create-test-filesystems`"
+        );
     }
 
     // Use the standard Btrfs test path from create-test-filesystems
