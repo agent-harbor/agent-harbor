@@ -507,6 +507,35 @@ impl<'a> RepoStore<'a> {
         }
     }
 
+    /// Get a repository by its remote URL.
+    ///
+    /// The legacy `repos` table keeps `remote_url` tenant-unique, so callers
+    /// need a stable way to resolve second clones of the same upstream repo.
+    pub async fn get_by_remote_url(&self, remote_url: &str) -> crate::Result<Option<RepoRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, vcs, root_path, remote_url, default_branch, created_at
+            FROM repos WHERE remote_url = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(remote_url)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(RepoRecord {
+                id: row.try_get(0)?,
+                vcs: row.try_get(1)?,
+                root_path: row.try_get(2)?,
+                remote_url: row.try_get(3)?,
+                default_branch: row.try_get(4)?,
+                created_at: row.try_get(5)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
     /// List all repositories for the current tenant.
     pub async fn list(&self) -> crate::Result<Vec<RepoRecord>> {
         let rows = sqlx::query(

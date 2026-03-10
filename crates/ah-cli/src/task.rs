@@ -756,10 +756,17 @@ impl TaskCreateArgs {
                     anyhow::bail!("Failed to launch task via task manager: {}", error);
                 }
             };
-            let effective_session_id = session_ids.first().cloned().unwrap_or_else(|| session_id.clone());
+            let effective_session_id = session_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| session_id.clone());
+            let launched_tmux_pane = discover_launched_tmux_pane(&[
+                effective_session_id.as_str(),
+                session_id.as_str(),
+            ]);
 
             // Create session record
-            let workspace_meta = serde_json::json!({
+            let mut workspace_meta = serde_json::json!({
                 "provider": provider_name,
                 "working_copy": format!("{:?}", prepared_workspace.working_copy),
                 "cleanup_token": prepared_workspace.cleanup_token,
@@ -767,6 +774,22 @@ impl TaskCreateArgs {
                 "multiplexer": "tmux",
                 "tmux_socket": ah_mux::tmux::resolve_tmux_socket(),
             });
+            if let (Some(tmux_meta), Some(meta_obj)) =
+                (launched_tmux_pane.as_ref(), workspace_meta.as_object_mut())
+            {
+                meta_obj.insert(
+                    "tmux_session".to_string(),
+                    serde_json::Value::String(tmux_meta.session_name.clone()),
+                );
+                meta_obj.insert(
+                    "tmux_window".to_string(),
+                    serde_json::Value::Number(tmux_meta.window_index.into()),
+                );
+                meta_obj.insert(
+                    "tmux_pane".to_string(),
+                    serde_json::Value::String(tmux_meta.pane_id.clone()),
+                );
+            }
             let agent_meta = serde_json::json!({
                 "delivery": delivery,
                 "notifications": notifications_enabled,
@@ -782,9 +805,9 @@ impl TaskCreateArgs {
                 agent_id: Some(agent_id),
                 runtime_id: Some(runtime_id),
                 multiplexer_kind: Some("tmux".to_string()),
-                mux_session: None,
-                mux_window: None,
-                pane_left: None,
+                mux_session: launched_tmux_pane.as_ref().map(|meta| meta.session_name.clone()),
+                mux_window: launched_tmux_pane.as_ref().map(|meta| meta.window_index),
+                pane_left: launched_tmux_pane.as_ref().map(|meta| meta.pane_id.clone()),
                 pane_right: None,
                 pid_agent: None,
                 status: "created".to_string(),
@@ -1582,6 +1605,103 @@ impl TaskCreateArgs {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchedTmuxPaneMetadata {
+    session_name: String,
+    window_index: i64,
+    pane_id: String,
+}
+
+fn discover_launched_tmux_pane(match_terms: &[&str]) -> Option<LaunchedTmuxPaneMetadata> {
+    let socket = ah_mux::tmux::resolve_tmux_socket();
+    match list_tmux_panes_for_launch_metadata(&socket) {
+        Ok(panes) => parse_launched_tmux_pane_listing(&panes, match_terms),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                socket = %socket,
+                session_id = match_terms.first().copied().unwrap_or(""),
+                "Failed to inspect tmux panes for launched task metadata"
+            );
+            None
+        }
+    }
+}
+
+fn list_tmux_panes_for_launch_metadata(socket: &str) -> Result<String> {
+    let output = Command::new("tmux")
+        .args([
+            "-L",
+            socket,
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{window_index}\t#{pane_id}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
+        ])
+        .output()
+        .with_context(|| format!("Failed to execute tmux on socket {socket}"))?;
+
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    anyhow::bail!(
+        "tmux list-panes failed on socket {}: {}",
+        socket,
+        if stderr.is_empty() {
+            "unknown error"
+        } else {
+            &stderr
+        }
+    );
+}
+
+fn parse_launched_tmux_pane_listing(
+    panes: &str,
+    match_terms: &[&str],
+) -> Option<LaunchedTmuxPaneMetadata> {
+    for line in panes.lines() {
+        let mut parts = line.splitn(7, '\t');
+        let session_name = parts.next()?.trim();
+        let window_index = parts.next()?.trim();
+        let pane_id = parts.next()?.trim();
+        let pane_title = parts.next().unwrap_or_default();
+        let start_command = parts.next().unwrap_or_default();
+        let tagged_task_id = parts.next().unwrap_or_default().trim();
+        let tagged_session_id = parts.next().unwrap_or_default().trim();
+
+        if session_name.is_empty() || window_index.is_empty() || pane_id.is_empty() {
+            continue;
+        }
+
+        let matches_by_tag = match_terms
+            .iter()
+            .filter(|term| !term.trim().is_empty())
+            .any(|term| *term == tagged_task_id || *term == tagged_session_id);
+        let matches_by_text = match_terms
+            .iter()
+            .filter(|term| !term.trim().is_empty())
+            .any(|term| pane_title.contains(term) || start_command.contains(term));
+
+        if !(matches_by_tag || matches_by_text) {
+            continue;
+        }
+
+        let Ok(window_index) = window_index.parse::<i64>() else {
+            continue;
+        };
+
+        return Some(LaunchedTmuxPaneMetadata {
+            session_name: session_name.to_string(),
+            window_index,
+            pane_id: pane_id.to_string(),
+        });
+    }
+
+    None
+}
+
 /// Helper function to get the workspace root path
 #[cfg(test)]
 fn get_workspace_root() -> std::path::PathBuf {
@@ -1814,6 +1934,43 @@ mod tests {
         assert!(parse_push_to_remote_flag("maybe").is_err());
         assert!(parse_push_to_remote_flag("invalid").is_err());
         assert!(parse_push_to_remote_flag("").is_err());
+    }
+
+    /// Tests tmux pane discovery prefers explicit Agent Harbor tags when task create launches.
+    #[test]
+    fn launched_tmux_pane_listing_matches_agent_harbor_tags() {
+        let panes = concat!(
+            "agents-first\t1\t%11\tbash\tbash\t\t\n",
+            "agents-first\t2\t%17\tah-task-session-123\tcodex\tbase-task-123\tsession-123\n",
+        );
+
+        let pane = parse_launched_tmux_pane_listing(panes, &["session-123"])
+            .expect("pane metadata from tagged listing");
+
+        assert_eq!(
+            pane,
+            LaunchedTmuxPaneMetadata {
+                session_name: "agents-first".to_string(),
+                window_index: 2,
+                pane_id: "%17".to_string(),
+            }
+        );
+    }
+
+    /// Tests tmux pane discovery falls back to pane title/start command text when tags are absent.
+    #[test]
+    fn launched_tmux_pane_listing_matches_title_without_tags() {
+        let panes = concat!(
+            "agents-first\t1\t%11\tbash\tbash\t\t\n",
+            "agents-first\t4\t%22\tah-task-session-456\tah agent session-456\t\t\n",
+        );
+
+        let pane = parse_launched_tmux_pane_listing(panes, &["session-456"])
+            .expect("pane metadata from titled listing");
+
+        assert_eq!(pane.session_name, "agents-first");
+        assert_eq!(pane.window_index, 4);
+        assert_eq!(pane.pane_id, "%22");
     }
 
     /// Tests task create records workspace metadata in database.

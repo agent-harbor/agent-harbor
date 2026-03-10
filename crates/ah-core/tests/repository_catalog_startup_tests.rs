@@ -16,6 +16,7 @@ use ah_core::{DatabaseManager, LocalRepositoriesEnumerator, RepositoriesEnumerat
 use ah_repo::VcsRepo;
 use std::io::Write;
 use std::path::Path;
+use std::process::Command;
 use std::time::SystemTime;
 
 // ---------------------------------------------------------------------------
@@ -81,6 +82,34 @@ async fn setup_repo_and_db(
     let db_manager = DatabaseManager::with_path(&db_url).await.expect("create DatabaseManager");
 
     (vcs_repo, db_manager, tmp)
+}
+
+fn add_origin_remote(
+    log: &mut std::fs::File,
+    repo_path: &Path,
+    remote_url: &str,
+) -> Result<(), String> {
+    let output = Command::new("git")
+        .args(["remote", "add", "origin", remote_url])
+        .current_dir(repo_path)
+        .output()
+        .map_err(|err| format!("failed to run `git remote add origin`: {err}"))?;
+    writeln!(
+        log,
+        "git remote add origin {} in {} => status={}",
+        remote_url,
+        repo_path.display(),
+        output.status
+    )
+    .ok();
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "git remote add origin failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +333,72 @@ async fn test_startup_flow_makes_repo_visible_to_enumerator() {
     assert!(
         !repo.default_branch.is_empty(),
         "branch must not be empty; log: {}",
+        format_log_hint(&log_path, &mut log)
+    );
+}
+
+/// Proves that `get_or_create_repo` is idempotent for multiple local clones of
+/// the same remote, matching the tenant-unique `remote_url` constraint in the
+/// legacy `repos` table.
+#[tokio::test]
+async fn test_get_or_create_repo_reuses_existing_remote_url_record() {
+    let (mut log, log_path) =
+        create_test_log("get_or_create_repo_reuses_existing_remote_url_record");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("ah-test.db");
+    let db_url = format!("sqlite:{}", db_path.display());
+    let db_manager = DatabaseManager::with_path(&db_url).await.expect("create DatabaseManager");
+
+    let remote_url = "https://github.com/example/shared.git";
+
+    let first_repo_dir = tmp.path().join("repo-one");
+    std::fs::create_dir_all(&first_repo_dir).expect("create first repo dir");
+    ah_repo::test_helpers::initialize_git_repo(&first_repo_dir).expect("initialize first repo");
+    add_origin_remote(&mut log, &first_repo_dir, remote_url).expect("add first origin");
+    let first_repo = VcsRepo::new(&first_repo_dir).expect("first VcsRepo::new");
+    writeln!(log, "created first repo {}", first_repo_dir.display()).ok();
+
+    let first_id = db_manager
+        .get_or_create_repo(&first_repo)
+        .await
+        .expect("get_or_create_repo first clone");
+    writeln!(log, "first repo id={}", first_id).ok();
+
+    let second_repo_dir = tmp.path().join("repo-two");
+    std::fs::create_dir_all(&second_repo_dir).expect("create second repo dir");
+    ah_repo::test_helpers::initialize_git_repo(&second_repo_dir).expect("initialize second repo");
+    add_origin_remote(&mut log, &second_repo_dir, remote_url).expect("add second origin");
+    let second_repo = VcsRepo::new(&second_repo_dir).expect("second VcsRepo::new");
+    writeln!(log, "created second repo {}", second_repo_dir.display()).ok();
+
+    let second_id = db_manager
+        .get_or_create_repo(&second_repo)
+        .await
+        .expect("get_or_create_repo second clone");
+    writeln!(log, "second repo id={}", second_id).ok();
+
+    let repos = db_manager.list_repositories().await.expect("list repositories");
+    writeln!(
+        log,
+        "list_repositories => {:?}",
+        repos
+            .iter()
+            .map(|repo| (repo.id, repo.root_path.clone(), repo.remote_url.clone()))
+            .collect::<Vec<_>>()
+    )
+    .ok();
+
+    assert_eq!(
+        first_id,
+        second_id,
+        "same remote URL should resolve to the existing legacy repo row; log: {}",
+        format_log_hint(&log_path, &mut log)
+    );
+    assert_eq!(
+        repos.len(),
+        1,
+        "second clone should not create a duplicate legacy repo row; log: {}",
         format_log_hint(&log_path, &mut log)
     );
 }

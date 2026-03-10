@@ -43,6 +43,7 @@ impl DatabaseManager {
     pub async fn get_or_create_repo(&self, repo: &VcsRepo) -> crate::Result<i64> {
         let root_path = repo.root().to_string_lossy().to_string();
         let default_branch = repo.default_branch();
+        let remote_url = repo.default_remote_http_url().ok().flatten();
 
         let tenant = TenantContext::default();
         let repo_store = RepoStore::new(self.db.pool(), &tenant);
@@ -51,18 +52,38 @@ impl DatabaseManager {
         if let Some(existing) = repo_store.get_by_root_path(&root_path).await? {
             return Ok(existing.id);
         }
+        if let Some(remote_url) = remote_url.as_deref() {
+            if let Some(existing) = repo_store.get_by_remote_url(remote_url).await? {
+                return Ok(existing.id);
+            }
+        }
 
-        // Create new repo record
+        // The legacy `repos` table treats `remote_url` as tenant-unique, so a
+        // second clone of the same upstream repo should reuse the existing row
+        // instead of raising a uniqueness error during task/session creation.
         let record = RepoRecord {
             id: 0, // Will be set by autoincrement
             vcs: repo.vcs_type().to_string(),
-            root_path: Some(root_path),
-            remote_url: repo.default_remote_http_url().ok().flatten(),
+            root_path: Some(root_path.clone()),
+            remote_url: remote_url.clone(),
             default_branch: Some(default_branch.to_string()),
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 
-        Ok(repo_store.insert(&record).await?)
+        match repo_store.insert(&record).await {
+            Ok(id) => Ok(id),
+            Err(insert_error) => {
+                if let Some(existing) = repo_store.get_by_root_path(&root_path).await? {
+                    return Ok(existing.id);
+                }
+                if let Some(remote_url) = remote_url.as_deref() {
+                    if let Some(existing) = repo_store.get_by_remote_url(remote_url).await? {
+                        return Ok(existing.id);
+                    }
+                }
+                Err(insert_error.into())
+            }
+        }
     }
 
     /// List all repositories.

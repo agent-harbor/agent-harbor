@@ -135,6 +135,7 @@ struct SessionDetail {
 struct LocalRuntimeMetadata {
     multiplexer: Option<String>,
     tmux_socket: Option<String>,
+    tmux_pane: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -908,13 +909,22 @@ fn resolve_local_tmux_target(session: &SessionRecord) -> Result<LocalTmuxTarget>
     let metadata = parse_local_runtime_metadata(session.runtime_config.as_deref())?;
     let mut sockets = Vec::new();
 
-    if let Some(socket) = metadata.tmux_socket.filter(|value| !value.trim().is_empty()) {
+    if let Some(socket) = metadata.tmux_socket.clone().filter(|value| !value.trim().is_empty()) {
         sockets.push(socket);
     }
 
     let default_socket = ah_mux::tmux::resolve_tmux_socket();
     if !sockets.iter().any(|socket| socket == &default_socket) {
         sockets.push(default_socket);
+    }
+
+    if let Some(pane_id) = stored_tmux_pane_id(session, &metadata) {
+        if let Some(socket) = sockets.first() {
+            return Ok(LocalTmuxTarget {
+                socket: socket.clone(),
+                pane_id,
+            });
+        }
     }
 
     let match_terms = local_tmux_match_terms(session);
@@ -940,6 +950,16 @@ fn resolve_local_tmux_target(session: &SessionRecord) -> Result<LocalTmuxTarget>
         "Local session {} is not attached to an Agent Harbor tmux pane",
         session.id
     );
+}
+
+fn stored_tmux_pane_id(session: &SessionRecord, metadata: &LocalRuntimeMetadata) -> Option<String> {
+    session
+        .pane_left
+        .as_deref()
+        .or(metadata.tmux_pane.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn local_tmux_match_terms(session: &SessionRecord) -> Vec<String> {
@@ -1420,6 +1440,43 @@ mod tests {
 
         let pane_id = find_tmux_pane_for_terms(panes, &["session-newer".to_string()]);
         assert_eq!(pane_id.as_deref(), Some("%7"));
+    }
+
+    #[test]
+    fn resolve_local_tmux_target_prefers_persisted_pane_metadata() {
+        let session = SessionRecord {
+            id: "session-targeted".to_string(),
+            task_id: None,
+            repo_id: None,
+            workspace_id: None,
+            agent_id: None,
+            runtime_id: None,
+            multiplexer_kind: Some("tmux".to_string()),
+            mux_session: Some("agents-first".to_string()),
+            mux_window: Some(3),
+            pane_left: Some("%17".to_string()),
+            pane_right: None,
+            pid_agent: None,
+            status: "running".to_string(),
+            log_path: None,
+            workspace_path: None,
+            started_at: "2026-03-02T00:00:00Z".to_string(),
+            ended_at: None,
+            agent_config: None,
+            runtime_config: Some(
+                r#"{"multiplexer":"tmux","tmux_socket":"agent-harbor-dev","tmux_pane":"%17"}"#
+                    .to_string(),
+            ),
+        };
+
+        let target = resolve_local_tmux_target(&session).expect("resolve stored pane target");
+        assert_eq!(
+            target,
+            LocalTmuxTarget {
+                socket: "agent-harbor-dev".to_string(),
+                pane_id: "%17".to_string(),
+            }
+        );
     }
 
     #[test]
