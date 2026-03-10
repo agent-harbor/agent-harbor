@@ -33,3 +33,11 @@ tokio = { workspace = true, features = ["full"] }
 [[test]]
 name = "in_memory_provider"
 required-features = ["test-support"]
+
+# Integration test that exercises the HostFsStartingPointProvider
+# backed by a StubFsSnapshotProvider.
+# Requires the `test-support` feature for StubFsSnapshotProvider.
+# Run with: cargo test -p ah-starting-point --features test-support
+[[test]]
+name = "host_fs_provider"
+required-features = ["test-support"]

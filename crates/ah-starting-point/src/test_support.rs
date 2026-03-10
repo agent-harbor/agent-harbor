@@ -1,16 +1,24 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! In-memory test double for `StartingPointProvider`.
+//! Test doubles for `StartingPointProvider` and `FsSnapshotProvider`.
 //!
 //! [`InMemoryStartingPointProvider`] stores starting points in a
 //! `HashMap` in memory. It does NOT exercise real VCS or filesystem
 //! operations — it is purely for verifying CRUD semantics of the
 //! trait contract in unit and integration tests.
 //!
+//! [`StubFsSnapshotProvider`] is a minimal Layer 1 stub that implements
+//! [`FsSnapshotProvider`] with deterministic, in-memory behaviour. It is
+//! used as the backing provider for [`HostFsStartingPointProvider`] in
+//! tests that need to exercise the Layer 2 -> Layer 1 bridge without
+//! requiring a real filesystem.
+//!
 //! For real integration testing with AgentFS `FsCore`, see the M2
 //! test infrastructure.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +27,9 @@ use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{
     BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StorageBackend, StorageStats,
 };
-use ah_fs_snapshots_traits::PreparedWorkspace;
+use ah_fs_snapshots_traits::{
+    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, SnapshotInfo, SnapshotRef,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
@@ -245,6 +255,136 @@ impl StartingPointProvider for InMemoryStartingPointProvider {
     }
 }
 
+// ---------------------------------------------------------------------------
+// StubFsSnapshotProvider — Layer 1 stub for testing Layer 2
+// ---------------------------------------------------------------------------
+
+/// A minimal [`FsSnapshotProvider`] stub for testing [`HostFsStartingPointProvider`].
+///
+/// This stub implements the Layer 1 trait with deterministic, in-memory
+/// behaviour. It does not interact with any real filesystem — all paths
+/// and IDs are synthetic.
+///
+/// Features:
+/// - `kind()` returns [`SnapshotProviderKind::Git`] by default.
+/// - `snapshot_now()` returns a [`SnapshotRef`] with a monotonically
+///   increasing ID (`stub-snap-1`, `stub-snap-2`, ...).
+/// - `branch_from_snapshot()` returns a [`PreparedWorkspace`] with a
+///   synthetic temp path.
+/// - `list_snapshots()` returns an empty vec.
+/// - `mount_readonly()` returns an error (not needed for Layer 2 tests).
+/// - `cleanup()` succeeds silently.
+pub struct StubFsSnapshotProvider {
+    /// Monotonic counter for generating deterministic snapshot IDs.
+    next_snap_id: AtomicU64,
+    /// The provider kind to report. Defaults to `Git`.
+    provider_kind: SnapshotProviderKind,
+}
+
+impl StubFsSnapshotProvider {
+    /// Create a new stub provider that reports as [`SnapshotProviderKind::Git`].
+    pub fn new() -> Self {
+        Self {
+            next_snap_id: AtomicU64::new(1),
+            provider_kind: SnapshotProviderKind::Git,
+        }
+    }
+
+    /// Create a new stub provider that reports as the given provider kind.
+    pub fn with_kind(kind: SnapshotProviderKind) -> Self {
+        Self {
+            next_snap_id: AtomicU64::new(1),
+            provider_kind: kind,
+        }
+    }
+}
+
+impl Default for StubFsSnapshotProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FsSnapshotProvider for StubFsSnapshotProvider {
+    fn kind(&self) -> SnapshotProviderKind {
+        self.provider_kind.clone()
+    }
+
+    fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
+        ProviderCapabilities {
+            kind: self.provider_kind.clone(),
+            score: 50,
+            supports_cow_overlay: false,
+            notes: vec!["Stub provider for testing".to_string()],
+            metadata: HashMap::new(),
+        }
+    }
+
+    fn prepare_writable_workspace(
+        &self,
+        _repo: &Path,
+        mode: WorkingCopyMode,
+    ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
+        let id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
+        Ok(PreparedWorkspace {
+            exec_path: std::env::temp_dir().join(format!("ah-stub-workspace-{id}")),
+            working_copy: mode,
+            provider: self.provider_kind.clone(),
+            cleanup_token: format!("stub-cleanup-{id}"),
+        })
+    }
+
+    fn snapshot_now(
+        &self,
+        _ws: &PreparedWorkspace,
+        label: Option<&str>,
+    ) -> ah_fs_snapshots_traits::Result<SnapshotRef> {
+        let id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
+        Ok(SnapshotRef {
+            id: format!("stub-snap-{id}"),
+            label: label.map(String::from),
+            provider: self.provider_kind.clone(),
+            meta: HashMap::new(),
+        })
+    }
+
+    fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<PathBuf> {
+        // Read-only mounts are not needed for Layer 2 tests.
+        Err(ah_fs_snapshots_traits::Error::provider(
+            "StubFsSnapshotProvider does not support mount_readonly",
+        ))
+    }
+
+    fn branch_from_snapshot(
+        &self,
+        snap: &SnapshotRef,
+        mode: WorkingCopyMode,
+    ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
+        // Return a synthetic workspace derived from the snapshot ID.
+        Ok(PreparedWorkspace {
+            exec_path: std::env::temp_dir().join(format!("ah-stub-branch-{}", snap.id)),
+            working_copy: mode,
+            provider: self.provider_kind.clone(),
+            cleanup_token: format!("stub-branch-cleanup-{}", snap.id),
+        })
+    }
+
+    fn list_snapshots(
+        &self,
+        _directory: &Path,
+    ) -> ah_fs_snapshots_traits::Result<Vec<SnapshotInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn cleanup(&self, _token: &str) -> ah_fs_snapshots_traits::Result<()> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +399,51 @@ mod tests {
         // Verify it compiles as a trait object and is usable.
         let list = provider.list("https://example.com/repo").await.expect("list should succeed");
         assert!(list.is_empty());
+    }
+
+    /// Smoke test: the stub FsSnapshotProvider can be constructed and
+    /// used through the trait interface.
+    #[test]
+    fn test_stub_fs_snapshot_provider_basics() {
+        let stub = StubFsSnapshotProvider::new();
+
+        // Kind should default to Git.
+        assert_eq!(stub.kind(), SnapshotProviderKind::Git);
+
+        // Capabilities should be detectable.
+        let caps = stub.detect_capabilities(Path::new("/tmp/test"));
+        assert_eq!(caps.kind, SnapshotProviderKind::Git);
+        assert_eq!(caps.score, 50);
+
+        // snapshot_now should return unique IDs.
+        let ws = PreparedWorkspace {
+            exec_path: PathBuf::from("/tmp/test-ws"),
+            working_copy: WorkingCopyMode::Worktree,
+            provider: SnapshotProviderKind::Git,
+            cleanup_token: "test-token".to_string(),
+        };
+        let snap1 = stub.snapshot_now(&ws, Some("label-1")).expect("snapshot_now should succeed");
+        let snap2 = stub.snapshot_now(&ws, None).expect("snapshot_now should succeed");
+        assert_ne!(snap1.id, snap2.id, "snapshot IDs should be unique");
+
+        // branch_from_snapshot should succeed.
+        let branched = stub
+            .branch_from_snapshot(&snap1, WorkingCopyMode::Worktree)
+            .expect("branch_from_snapshot should succeed");
+        assert!(
+            branched.exec_path.display().to_string().contains(&snap1.id),
+            "branched workspace path should reference the snapshot ID"
+        );
+
+        // list_snapshots should return empty.
+        let snapshots =
+            stub.list_snapshots(Path::new("/tmp")).expect("list_snapshots should succeed");
+        assert!(snapshots.is_empty());
+
+        // cleanup should succeed silently.
+        stub.cleanup("any-token").expect("cleanup should succeed");
+
+        // mount_readonly should error.
+        assert!(stub.mount_readonly(&snap1).is_err());
     }
 }
