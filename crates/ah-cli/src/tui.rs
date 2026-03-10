@@ -52,6 +52,8 @@ pub enum TerminalMultiplexer {
     Zellij,
     /// GNU screen
     Screen,
+    /// Native Agent Harbor multiplexer (built-in, no external dependency)
+    Ah,
 }
 
 /// Terminal emulators and editors with embedded terminal support.
@@ -154,6 +156,7 @@ impl TerminalMultiplexer {
             TerminalMultiplexer::Tmux => "Tmux",
             TerminalMultiplexer::Zellij => "Zellij",
             TerminalMultiplexer::Screen => "GNU Screen",
+            TerminalMultiplexer::Ah => "AH Native",
         }
     }
 
@@ -173,6 +176,7 @@ impl TerminalMultiplexer {
             TerminalMultiplexer::Tmux => Some(ah_domain_types::MultiplexerType::Tmux),
             TerminalMultiplexer::Zellij => Some(ah_domain_types::MultiplexerType::Zellij),
             TerminalMultiplexer::Screen => Some(ah_domain_types::MultiplexerType::Screen),
+            TerminalMultiplexer::Ah => Some(ah_domain_types::MultiplexerType::Ah),
         }
     }
 }
@@ -358,6 +362,7 @@ impl SubcommandOverrides for TuiArgs {
                 TerminalMultiplexer::Tmux => "tmux",
                 TerminalMultiplexer::Zellij => "zellij",
                 TerminalMultiplexer::Screen => "screen",
+                TerminalMultiplexer::Ah => "ah",
             };
             config.insert(
                 "multiplexer".to_string(),
@@ -844,6 +849,7 @@ impl TuiArgs {
                         "tmux" => Some(TerminalMultiplexer::Tmux),
                         "zellij" => Some(TerminalMultiplexer::Zellij),
                         "screen" => Some(TerminalMultiplexer::Screen),
+                        "ah" => Some(TerminalMultiplexer::Ah),
                         // "auto" and unrecognized values fall through to auto-detection
                         _ => None,
                     }
@@ -858,6 +864,7 @@ impl TuiArgs {
             Some(TerminalMultiplexer::Tmux) => Ok(Box::new(ah_mux::TmuxMultiplexer::default())),
             Some(TerminalMultiplexer::Zellij) => Ok(Box::new(ah_mux::ZellijMultiplexer::new()?)),
             Some(TerminalMultiplexer::Screen) => Ok(Box::new(ah_mux::ScreenMultiplexer::new()?)),
+            Some(TerminalMultiplexer::Ah) => Ok(Box::new(ah_mux::AhMultiplexer::new()?)),
         }
     }
 

@@ -252,6 +252,8 @@ pub enum MultiplexerType {
     Neovim,
     /// Emacs multiplexer
     Emacs,
+    /// Native Agent Harbor multiplexer (built-in, no external dependency)
+    Ah,
 }
 
 impl std::fmt::Display for MultiplexerType {
@@ -269,6 +271,7 @@ impl std::fmt::Display for MultiplexerType {
             MultiplexerType::Vim => "vim",
             MultiplexerType::Neovim => "neovim",
             MultiplexerType::Emacs => "emacs",
+            MultiplexerType::Ah => "ah",
         };
         write!(f, "{}", type_str)
     }
@@ -291,6 +294,7 @@ impl std::str::FromStr for MultiplexerType {
             "vim" => Ok(MultiplexerType::Vim),
             "neovim" => Ok(MultiplexerType::Neovim),
             "emacs" => Ok(MultiplexerType::Emacs),
+            "ah" => Ok(MultiplexerType::Ah),
             _ => Err(format!("Unknown multiplexer type: {}", s)),
         }
     }
@@ -312,6 +316,7 @@ impl MultiplexerType {
             MultiplexerType::Vim => "Vim",
             MultiplexerType::Neovim => "Neovim",
             MultiplexerType::Emacs => "Emacs",
+            MultiplexerType::Ah => "AH Native",
         }
     }
 }

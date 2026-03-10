@@ -359,6 +359,12 @@ fn detect_multiplexer() -> Result<Box<dyn Multiplexer + Send + Sync>, String> {
             MultiplexerType::Neovim => Ok(Box::new(TmuxMultiplexer::default())),
             #[cfg(not(feature = "emacs"))]
             MultiplexerType::Emacs => Ok(Box::new(TmuxMultiplexer::default())),
+            #[cfg(feature = "ah-native")]
+            MultiplexerType::Ah => {
+                build_multiplexer_for!(AhMultiplexer, feature = "ah-native", "AH Native")
+            }
+            #[cfg(not(feature = "ah-native"))]
+            MultiplexerType::Ah => Ok(Box::new(TmuxMultiplexer::default())),
         },
         MultiplexerChoice::InSupportedTerminal => {
             // A supported terminal was detected but its multiplexer feature isn't enabled.
@@ -552,6 +558,19 @@ pub async fn create_local_task_manager_with_multiplexer(
         MultiplexerType::Neovim => Err("Neovim multiplexer feature is not enabled".to_string()),
         #[cfg(not(feature = "emacs"))]
         MultiplexerType::Emacs => Err("Emacs multiplexer feature is not enabled".to_string()),
+        #[cfg(feature = "ah-native")]
+        MultiplexerType::Ah => {
+            build_task_manager_for!(
+                agent_config,
+                AhMultiplexer,
+                feature = "ah-native",
+                "AH Native",
+                tui_user_shell.clone()
+            )
+            .await
+        }
+        #[cfg(not(feature = "ah-native"))]
+        MultiplexerType::Ah => Err("AH native multiplexer feature is not enabled".to_string()),
         MultiplexerType::ITerm2 => {
             // Use iTerm2 - requires feature + macOS
             #[cfg(all(feature = "iterm2", target_os = "macos"))]
@@ -667,6 +686,16 @@ pub async fn create_local_task_manager_with_multiplexer(
                 EmacsMultiplexer,
                 feature = "emacs",
                 "Emacs",
+                tui_user_shell.clone()
+            )
+            .await
+        }
+        MultiplexerType::Ah => {
+            build_task_manager_for!(
+                agent_config,
+                AhMultiplexer,
+                feature = "ah-native",
+                "AH Native",
                 tui_user_shell.clone()
             )
             .await
@@ -838,6 +867,7 @@ mod tests {
             MultiplexerType::Vim,
             MultiplexerType::Neovim,
             MultiplexerType::Emacs,
+            MultiplexerType::Ah,
         ];
 
         for variant in variants {
