@@ -581,63 +581,115 @@ When tasks complete:
 
 ### 3) Sessions
 
+The `session` command group is the canonical automation surface for working with
+an already-created execution. Launch-oriented commands such as `ah agent start`
+and higher-level task creation flows remain responsible for creating new
+executions; `ah session ...` is responsible for inspecting or controlling the
+resulting session after it exists.
+
+Design rationale:
+
+- Keep execution creation separate from execution control. Agents and humans can
+  launch work through the most appropriate surface without changing how they
+  later inspect or control it.
+- Prefer explicit lifecycle verbs (`show`, `tail`, `prompt`, `stop`, `pause`,
+  `resume`) over UI-specific verbs like "attach" or tmux-only workflows.
+- Require an explicit `SESSION_ID` for control commands so agent-driven
+  automation is deterministic and does not depend on an implicit "latest"
+  session heuristic.
+- Keep CLI semantics easy to mirror in REST and ACP so the same workflow can be
+  exposed over multiple transports without redefining the model.
+
 #### ah session list
 
 ```text
 ah session list [OPTIONS]
 
 DESCRIPTION
-  List sessions, optionally filtered by status, workspace, or repository.
+  List sessions, optionally filtered by status. Output is sorted by start time
+  (most recent first) so agents can reliably discover the latest execution and
+  then act on its explicit session ID.
 
 OPTIONS
-  --status <...>              Filter by session status
-  --workspace <...>           Filter by workspace
-  --repo <...>                Filter by repository
-  --remote-server <NAME|URL>  Target remote server
+  --status <STATUS>           Filter by session status
+  --limit <N>                 Limit the number of rows returned
+  --json                      Output JSON for automation
 ```
 
 SESSION IDENTIFIERS:
 
-- Default SESSION_ID is the most recently launched session when omitted.
 - Primary form: `<branch_name>` (branch name on the target repo).
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
 - `ah session list` includes repo name and creation time; output is sorted by creation time (most recent first).
 
-#### ah session attach
+#### ah session show
 
 ```text
-ah session attach <SESSION_ID>
+ah session show <SESSION_ID> [OPTIONS]
 
 DESCRIPTION
-  Attach to the terminal multiplexer started for this session.
-```
-
-#### ah session run
-
-```text
-ah session run <SESSION_ID> <PROCESS> [ARGS...]
-
-DESCRIPTION
-  Launch a process (e.g., VS Code, debugger) inside the session namespace to
-  inspect the filesystem and running processes safely.
-
-ARGS
-  PROCESS   Process to launch (e.g., vscode, debugger)
-  ARGS      Arguments to pass to the process
-```
-
-#### ah session logs
-
-```text
-ah session logs <SESSION_ID> [OPTIONS]
-
-DESCRIPTION
-  Stream or tail session logs.
+  Show metadata for a single session, including status, repository, branch,
+  workspace, timestamps, and prompt details.
 
 OPTIONS
-  -f           Follow log output
-  --tail <N>   Show last N lines
+  --json                      Output JSON for automation
+
+ARGUMENTS
+  SESSION_ID                  Explicit session identifier
+```
+
+#### ah session tail
+
+```text
+ah session tail <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  Show recent session output and optionally continue streaming new output.
+  `ah session logs` may remain as a compatibility alias during migration, but
+  `tail` is the canonical automation verb.
+
+OPTIONS
+  --tail <N>                  Show the last N log lines before streaming (default: 200)
+  --follow                    Continue streaming as new output arrives
+
+ARGUMENTS
+  SESSION_ID                  Explicit session identifier
+```
+
+#### ah session prompt
+
+```text
+ah session prompt <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  Send a follow-up prompt to an existing session. This is the canonical way for
+  an external agent to continue a paused conversation without depending on tmux
+  key injection or dashboard focus state.
+
+OPTIONS
+  --message <TEXT>            Prompt text to inject
+  --message-file <FILE>       Read prompt text from FILE
+
+ARGUMENTS
+  SESSION_ID                  Explicit session identifier
+```
+
+#### ah session stop
+
+```text
+ah session stop <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  Request a controlled stop of a running session. This is the canonical
+  lifecycle-control verb for automation. Legacy `cancel` behavior, if retained,
+  is treated as a compatibility alias rather than the preferred interface.
+
+OPTIONS
+  --reason <TEXT>             Optional stop reason for audit/history
+
+ARGUMENTS
+  SESSION_ID                  Explicit session identifier
 ```
 
 #### ah session pause
@@ -646,25 +698,23 @@ OPTIONS
 ah session pause <SESSION_ID>
 
 DESCRIPTION
-  Pause a running session.
+  Pause a running session without discarding its current state.
+
+ARGUMENTS
+  SESSION_ID                  Explicit session identifier
 ```
 
 #### ah session resume
 
 ```text
-ah session resume <SESSION_ID> [PROMPT]
+ah session resume <SESSION_ID>
 
 DESCRIPTION
-  Resume a paused session; if PROMPT is omitted, uses "Please continue".
-```
+  Resume a paused session without injecting a new prompt. Use `ah session prompt`
+  when a new follow-up message is required.
 
-#### ah session cancel
-
-```text
-ah session cancel <SESSION_ID>
-
-DESCRIPTION
-  Cancel a running session.
+ARGUMENTS
+  SESSION_ID                  Explicit session identifier
 ```
 
 #### ah session files
@@ -736,16 +786,16 @@ BEHAVIOR:
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
 
-Defaults: When `<SESSION_ID>` is omitted from `logs`, `attach`, `pause`, `resume`, `cancel`, `files`, `diff`, and `snapshots`, the CLI targets the most recently launched session.
-
 Behavior:
 
-- Local mode reads session records from the state database; `logs -f` tails the agent log.
-
-Remote sessions:
-
-- When a session runs on another machine (VM or remote host), the REST service returns SSH connection details. `ah attach` uses these to open a remote multiplexer session (e.g., `ssh -t host tmux attach -t <name>`), or zellij/screen equivalents.
-- Connectivity when hosts lack public IPs: SSH over HTTP CONNECT via access points, with optional client‑side relay in hybrid fleets. See [Multi‑OS Testing](Multi-OS-Testing.md) and [Can SSH work over HTTPS?](../Research/Can-SSH-work-over-HTTPS.md).
+- Local mode reads session records from the state database; `ah session tail --follow`
+  follows the recorded log/output stream when available.
+- Remote mode maps the same session verbs onto the REST service so humans and
+  external agents use one consistent lifecycle model across local and remote
+  execution.
+- Interactive multiplexer attachment remains a secondary implementation detail
+  for humans. It is not the primary session-control abstraction and is not
+  required for programmatic use.
 
 ### 5) Repositories and Projects
 

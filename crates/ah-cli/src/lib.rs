@@ -21,6 +21,7 @@ pub mod health;
 pub mod onboard;
 pub mod repo;
 pub mod sandbox;
+pub mod session;
 pub mod show_execution;
 pub mod table_utils;
 pub mod task;
@@ -83,6 +84,10 @@ pub enum Commands {
     Task {
         #[command(subcommand)]
         subcommand: task::TaskCommands,
+    },
+    Session {
+        #[command(subcommand)]
+        subcommand: session::SessionCommands,
     },
     Agent {
         #[command(subcommand)]
@@ -195,6 +200,7 @@ impl Cli {
             Commands::Health(args) => self.merge_subcommand_config(map, args),
             Commands::Acp(_) => {}
             Commands::Task { .. } => {}
+            Commands::Session { .. } => {}
             Commands::Agent { .. } => {}
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}

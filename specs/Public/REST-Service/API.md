@@ -2054,8 +2054,13 @@ curl -X POST "$BASE/api/v1/tasks" \
 ### Alignment with CLI.md (current)
 
 - `ah task` → `POST /api/v1/tasks` (returns `sessionId` usable for polling and SSE).
-- `ah session list|get|logs|events` → `GET /api/v1/sessions[/{id}]`, `GET /api/v1/sessions/{id}/logs`, `GET /api/v1/sessions/{id}/events`.
-- `ah session run <SESSION_ID> <IDE>` → `POST /api/v1/sessions/{id}/open/ide`.
+- `ah session list` → `GET /api/v1/sessions`.
+- `ah session show <SESSION_ID>` → `GET /api/v1/sessions/{id}`.
+- `ah session tail <SESSION_ID>` → `GET /api/v1/sessions/{id}/logs`, with `GET /api/v1/sessions/{id}/events` used for live follow mode. Legacy `ah session logs` may remain as a compatibility alias, but `tail` is the canonical CLI verb.
+- `ah session prompt <SESSION_ID>` → `POST /api/v1/sessions/{id}/prompt`.
+- `ah session stop <SESSION_ID>` → `POST /api/v1/sessions/{id}/stop`.
+- `ah session pause <SESSION_ID>` → `POST /api/v1/sessions/{id}/pause`.
+- `ah session resume <SESSION_ID>` → `POST /api/v1/sessions/{id}/resume`.
 - `ah session files <SESSION_ID>` → `GET /api/v1/sessions/{id}/files` (list modified files).
 - `ah session diff <SESSION_ID> [FILE]` → `GET /api/v1/sessions/{id}/diff` (show file diffs).
 - `ah session timeline <SESSION_ID>` → `GET /api/v1/sessions/{id}/timeline` (get session timeline and snapshots).

@@ -119,6 +119,7 @@ async fn main() -> Result<()> {
             let fs_snapshots = cli.fs_snapshots.clone().unwrap_or_default();
             subcommand.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
         }
+        Commands::Session { subcommand } => subcommand.run(&config_result.config).await,
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {
             AgentCommands::Fs {
                 subcommand: ref cmd,

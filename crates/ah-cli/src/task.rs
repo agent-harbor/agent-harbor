@@ -764,6 +764,8 @@ impl TaskCreateArgs {
                 "working_copy": format!("{:?}", prepared_workspace.working_copy),
                 "cleanup_token": prepared_workspace.cleanup_token,
                 "fs_snapshots_flag": Self::fs_snapshot_flag(fs_snapshots.clone()),
+                "multiplexer": "tmux",
+                "tmux_socket": ah_mux::tmux::resolve_tmux_socket(),
             });
             let agent_meta = serde_json::json!({
                 "delivery": delivery,
@@ -779,7 +781,7 @@ impl TaskCreateArgs {
                 workspace_id: None, // No remote workspaces yet
                 agent_id: Some(agent_id),
                 runtime_id: Some(runtime_id),
-                multiplexer_kind: None, // TODO: Set when multiplexer integration is added
+                multiplexer_kind: Some("tmux".to_string()),
                 mux_session: None,
                 mux_window: None,
                 pane_left: None,
