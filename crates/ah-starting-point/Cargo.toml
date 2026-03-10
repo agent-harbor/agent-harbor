@@ -26,6 +26,8 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+ah-fs-snapshots = { workspace = true, features = ["git"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 
 # Integration test that exercises the InMemoryStartingPointProvider.
@@ -51,3 +53,10 @@ required-features = ["test-support"]
 [[test]]
 name = "host_fs_provider"
 required-features = ["test-support"]
+
+# Integration test that exercises the HostFsStartingPointProvider
+# with a real Git-backed FsSnapshotProvider (GitProvider from ah-fs-snapshots).
+# Uses real temp git repos, exercises the full Layer 2 -> Layer 1 path.
+# Run with: cargo test -p ah-starting-point --test host_fs_git
+[[test]]
+name = "host_fs_git"

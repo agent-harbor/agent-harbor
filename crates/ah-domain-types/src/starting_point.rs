@@ -112,6 +112,20 @@ pub enum StorageBackend {
 
         /// The filesystem snapshot provider that manages this snapshot.
         provider_kind: crate::fs_snapshots::SnapshotProviderKind,
+
+        /// Provider-specific metadata needed to reconstruct a
+        /// [`crate::fs_snapshots::SnapshotRef`] for branching operations.
+        ///
+        /// For example, the Git provider stores `shadow_repo` path and
+        /// `timestamp` here. This field is opaque to Layer 2 — it is
+        /// simply stored when a starting point is created and passed
+        /// through when a workspace is prepared.
+        ///
+        /// The `#[serde(default)]` attribute ensures backward compatibility:
+        /// JSON documents that lack this field deserialize with an empty
+        /// HashMap.
+        #[serde(default)]
+        snapshot_meta: HashMap<String, String>,
     },
 }
 
@@ -525,6 +539,7 @@ mod tests {
             storage: StorageBackend::FsSnapshot {
                 snapshot_id: "snap-1".to_string(),
                 provider_kind: crate::fs_snapshots::SnapshotProviderKind::Zfs,
+                snapshot_meta: HashMap::new(),
             },
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 1024,
@@ -557,6 +572,7 @@ mod tests {
             storage: StorageBackend::FsSnapshot {
                 snapshot_id: "snap-rt".to_string(),
                 provider_kind: crate::fs_snapshots::SnapshotProviderKind::Btrfs,
+                snapshot_meta: HashMap::new(),
             },
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 2048,

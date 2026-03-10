@@ -1,15 +1,20 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Integration tests for `HostFsStartingPointProvider`.
+//! Integration tests for `HostFsStartingPointProvider` with a stub backend.
 //!
-//! These tests verify that the host-filesystem-backed provider correctly
-//! manages starting point metadata through the `StartingPointProvider` trait
-//! when backed by a `StubFsSnapshotProvider`. They exercise the Layer 2
-//! -> Layer 1 bridge without requiring a real filesystem.
+//! These tests verify the metadata-level CRUD operations of the
+//! `StartingPointProvider` trait when backed by a `StubFsSnapshotProvider`.
+//! They exercise the Layer 2 -> Layer 1 bridge for operations that do NOT
+//! require real VCS operations (empty-state queries, `capture_dirty`,
+//! `storage_stats`, `delete`).
+//!
+//! For tests that exercise real git-backed `create_clean_clone` and
+//! `create_clean_build`, see the `host_fs_git` integration test which
+//! uses `GitProvider` with real temp git repos.
 
 use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
-use ah_domain_types::starting_point::{BuildConfig, StartingPointKind, StorageBackend};
+use ah_domain_types::starting_point::StartingPointKind;
 use ah_fs_snapshots_traits::PreparedWorkspace;
 use ah_starting_point::{
     HostFsStartingPointProvider, StartingPointProvider, StubFsSnapshotProvider,
@@ -17,7 +22,6 @@ use ah_starting_point::{
 use std::path::PathBuf;
 
 const TEST_REPO: &str = "https://github.com/example/test-repo";
-const TEST_COMMIT: &str = "abc123def456";
 
 // ---------------------------------------------------------------------------
 // Construction & empty state
@@ -49,7 +53,7 @@ async fn test_host_fs_provider_constructs() {
 
     // find() should return None.
     let found = provider
-        .find(TEST_REPO, TEST_COMMIT, None)
+        .find(TEST_REPO, "abc123def456", None)
         .await
         .expect("find on empty provider should succeed");
     assert!(found.is_none());
@@ -64,82 +68,18 @@ async fn test_host_fs_provider_constructs() {
 }
 
 // ---------------------------------------------------------------------------
-// Type mapping round-trip
+// Dirty capture and metadata operations
 // ---------------------------------------------------------------------------
 
-/// Use the `StubFsSnapshotProvider` to create a `SnapshotRef`, then verify
-/// that creating a starting point through the provider preserves the Layer 1
-/// snapshot information in the Layer 2 `StorageBackend`.
+/// Capture a dirty starting point via `capture_dirty` (which uses
+/// `snapshot_now` and works with the stub) and verify metadata CRUD
+/// operations work correctly.
 #[tokio::test]
-async fn test_host_fs_provider_type_mapping() {
+async fn test_host_fs_provider_capture_dirty_crud() {
     let stub = StubFsSnapshotProvider::new();
     let provider = HostFsStartingPointProvider::new(Box::new(stub));
 
-    // Create a clean clone starting point.
-    let sp = provider
-        .create_clean_clone(TEST_REPO, TEST_COMMIT)
-        .await
-        .expect("create_clean_clone should succeed");
-
-    // Verify Layer 2 fields.
-    assert_eq!(sp.kind, StartingPointKind::CleanClone);
-    assert_eq!(sp.repo_url, TEST_REPO);
-    assert_eq!(sp.base_commit, TEST_COMMIT);
-    assert!(sp.working_copy_patch.is_none());
-
-    // Verify the storage backend is FsSnapshot and contains the expected
-    // provider kind (Git, since StubFsSnapshotProvider defaults to Git).
-    match &sp.storage {
-        StorageBackend::FsSnapshot {
-            snapshot_id,
-            provider_kind,
-        } => {
-            assert!(!snapshot_id.is_empty(), "snapshot_id should be non-empty");
-            assert_eq!(
-                *provider_kind,
-                SnapshotProviderKind::Git,
-                "provider_kind should match the stub's kind"
-            );
-        }
-    }
-
-    // Verify the starting point can be retrieved by ID.
-    let fetched = provider.get(&sp.id).await.expect("get should find the created starting point");
-    assert_eq!(fetched.id, sp.id);
-    assert_eq!(fetched.kind, sp.kind);
-
-    // Verify the starting point appears in list().
-    let listed = provider.list(TEST_REPO).await.expect("list should succeed");
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].id, sp.id);
-}
-
-// ---------------------------------------------------------------------------
-// CRUD operations
-// ---------------------------------------------------------------------------
-
-/// Create starting points of all three kinds and verify they are stored
-/// and retrievable independently.
-#[tokio::test]
-async fn test_host_fs_provider_create_all_kinds() {
-    let stub = StubFsSnapshotProvider::new();
-    let provider = HostFsStartingPointProvider::new(Box::new(stub));
-
-    // Create one of each kind.
-    let clone_sp = provider
-        .create_clean_clone(TEST_REPO, TEST_COMMIT)
-        .await
-        .expect("create_clean_clone should succeed");
-    assert_eq!(clone_sp.kind, StartingPointKind::CleanClone);
-
-    let build_config = BuildConfig::default();
-    let build_sp = provider
-        .create_clean_build(TEST_REPO, TEST_COMMIT, &build_config)
-        .await
-        .expect("create_clean_build should succeed");
-    assert_eq!(build_sp.kind, StartingPointKind::CleanBuild);
-
-    // For capture_dirty, we need a PreparedWorkspace.
+    // Capture a dirty workspace.
     let workspace = PreparedWorkspace {
         exec_path: PathBuf::from("/tmp/test-dirty-workspace"),
         working_copy: WorkingCopyMode::Worktree,
@@ -149,39 +89,89 @@ async fn test_host_fs_provider_create_all_kinds() {
     let dirty_sp = provider.capture_dirty(&workspace).await.expect("capture_dirty should succeed");
     assert_eq!(dirty_sp.kind, StartingPointKind::Dirty);
 
-    // All three IDs should be distinct.
-    assert_ne!(clone_sp.id, build_sp.id);
-    assert_ne!(build_sp.id, dirty_sp.id);
-    assert_ne!(clone_sp.id, dirty_sp.id);
+    // Should be retrievable by ID.
+    let fetched = provider
+        .get(&dirty_sp.id)
+        .await
+        .expect("get should find the dirty starting point");
+    assert_eq!(fetched.id, dirty_sp.id);
 
-    // list() for TEST_REPO should contain the clean clone and clean build.
-    let listed = provider.list(TEST_REPO).await.expect("list should succeed");
-    assert_eq!(
-        listed.len(),
-        2,
-        "list for TEST_REPO should contain clone and build (not dirty, which has a different repo_url)"
-    );
+    // Should appear in list.
+    let repo_url = workspace.exec_path.display().to_string();
+    let listed = provider.list(&repo_url).await.expect("list should succeed");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, dirty_sp.id);
 
-    // find() with kind filter should work.
-    let found_clone = provider
-        .find(TEST_REPO, TEST_COMMIT, Some(StartingPointKind::CleanClone))
+    // Verify storage backend is FsSnapshot with the stub's provider kind.
+    match &dirty_sp.storage {
+        ah_domain_types::starting_point::StorageBackend::FsSnapshot {
+            snapshot_id,
+            provider_kind,
+            ..
+        } => {
+            assert!(!snapshot_id.is_empty(), "snapshot_id should be non-empty");
+            assert_eq!(
+                *provider_kind,
+                SnapshotProviderKind::Git,
+                "provider_kind should match the stub's kind"
+            );
+        }
+    }
+}
+
+/// Create multiple dirty starting points and verify `find()` with kind
+/// filtering and newest-first ordering.
+#[tokio::test]
+async fn test_host_fs_provider_dirty_find_and_order() {
+    let stub = StubFsSnapshotProvider::new();
+    let provider = HostFsStartingPointProvider::new(Box::new(stub));
+
+    let workspace = PreparedWorkspace {
+        exec_path: PathBuf::from("/tmp/test-dirty-workspace"),
+        working_copy: WorkingCopyMode::Worktree,
+        provider: SnapshotProviderKind::Git,
+        cleanup_token: "test-cleanup".to_string(),
+    };
+
+    let repo_url = workspace.exec_path.display().to_string();
+
+    // Capture two dirty starting points.
+    let sp1 = provider
+        .capture_dirty(&workspace)
+        .await
+        .expect("capture_dirty 1 should succeed");
+    let sp2 = provider
+        .capture_dirty(&workspace)
+        .await
+        .expect("capture_dirty 2 should succeed");
+
+    // IDs should be distinct.
+    assert_ne!(sp1.id, sp2.id);
+
+    // list() should show 2 entries, newest first.
+    let listed = provider.list(&repo_url).await.expect("list should succeed");
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, sp2.id, "newest should be first");
+    assert_eq!(listed[1].id, sp1.id, "oldest should be second");
+
+    // find() with Dirty kind should return the newest.
+    let found = provider
+        .find(&repo_url, "dirty-capture", Some(StartingPointKind::Dirty))
         .await
         .expect("find should succeed");
-    assert!(found_clone.is_some());
-    assert_eq!(found_clone.unwrap().id, clone_sp.id);
+    assert!(found.is_some());
+    assert_eq!(found.unwrap().id, sp2.id);
 
-    let found_build = provider
-        .find(TEST_REPO, TEST_COMMIT, Some(StartingPointKind::CleanBuild))
+    // find() with CleanClone kind should return None (no clean clones exist).
+    let not_found = provider
+        .find(
+            &repo_url,
+            "dirty-capture",
+            Some(StartingPointKind::CleanClone),
+        )
         .await
         .expect("find should succeed");
-    assert!(found_build.is_some());
-    assert_eq!(found_build.unwrap().id, build_sp.id);
-
-    // find() without kind filter should return the newest.
-    let found_any = provider.find(TEST_REPO, TEST_COMMIT, None).await.expect("find should succeed");
-    assert!(found_any.is_some());
-    // The build was created after the clone, so it should be newest.
-    assert_eq!(found_any.unwrap().id, build_sp.id);
+    assert!(not_found.is_none());
 }
 
 /// Delete a starting point and verify it is removed from all queries.
@@ -190,10 +180,14 @@ async fn test_host_fs_provider_delete() {
     let stub = StubFsSnapshotProvider::new();
     let provider = HostFsStartingPointProvider::new(Box::new(stub));
 
-    let sp = provider
-        .create_clean_clone(TEST_REPO, TEST_COMMIT)
-        .await
-        .expect("create should succeed");
+    let workspace = PreparedWorkspace {
+        exec_path: PathBuf::from("/tmp/test-dirty-workspace"),
+        working_copy: WorkingCopyMode::Worktree,
+        provider: SnapshotProviderKind::Git,
+        cleanup_token: "test-cleanup".to_string(),
+    };
+
+    let sp = provider.capture_dirty(&workspace).await.expect("capture_dirty should succeed");
 
     // Verify it exists.
     assert!(provider.get(&sp.id).await.is_ok());
@@ -202,7 +196,8 @@ async fn test_host_fs_provider_delete() {
     provider.delete(&sp.id).await.expect("delete should succeed");
 
     // Verify it is gone from all queries.
-    let listed = provider.list(TEST_REPO).await.expect("list should succeed");
+    let repo_url = workspace.exec_path.display().to_string();
+    let listed = provider.list(&repo_url).await.expect("list should succeed");
     assert!(listed.is_empty());
 
     assert!(provider.get(&sp.id).await.is_err());
@@ -211,64 +206,31 @@ async fn test_host_fs_provider_delete() {
     assert!(provider.delete(&sp.id).await.is_err());
 }
 
-/// Prepare a workspace from a starting point and verify the Layer 1
-/// provider's `branch_from_snapshot()` is invoked correctly.
-#[tokio::test]
-async fn test_host_fs_provider_prepare_workspace() {
-    let stub = StubFsSnapshotProvider::new();
-    let provider = HostFsStartingPointProvider::new(Box::new(stub));
-
-    let sp = provider
-        .create_clean_clone(TEST_REPO, TEST_COMMIT)
-        .await
-        .expect("create should succeed");
-
-    let workspace = provider
-        .prepare_workspace(&sp, WorkingCopyMode::Worktree)
-        .await
-        .expect("prepare_workspace should succeed");
-
-    // Verify the workspace has the requested working copy mode.
-    assert_eq!(workspace.working_copy, WorkingCopyMode::Worktree);
-
-    // Verify the provider kind matches the stub.
-    assert_eq!(workspace.provider, SnapshotProviderKind::Git);
-
-    // Verify the exec_path is non-empty.
-    assert!(
-        !workspace.exec_path.as_os_str().is_empty(),
-        "exec_path should be non-empty"
-    );
-
-    // Verify the cleanup token is set.
-    assert!(
-        !workspace.cleanup_token.is_empty(),
-        "cleanup_token should be non-empty"
-    );
-}
-
-/// Verify storage_stats reflect the actual state after creating
-/// multiple starting points.
+/// Verify `storage_stats` reflect the actual state after creating
+/// multiple starting points via `capture_dirty`.
 #[tokio::test]
 async fn test_host_fs_provider_storage_stats() {
     let stub = StubFsSnapshotProvider::new();
     let provider = HostFsStartingPointProvider::new(Box::new(stub));
 
-    // Create two starting points for the same repo.
-    provider
-        .create_clean_clone(TEST_REPO, TEST_COMMIT)
-        .await
-        .expect("create should succeed");
-    provider
-        .create_clean_clone(TEST_REPO, "other-commit")
-        .await
-        .expect("create should succeed");
+    // Create two dirty starting points for the same "repo".
+    let workspace1 = PreparedWorkspace {
+        exec_path: PathBuf::from("/tmp/test-repo-1"),
+        working_copy: WorkingCopyMode::Worktree,
+        provider: SnapshotProviderKind::Git,
+        cleanup_token: "test-cleanup-1".to_string(),
+    };
+    provider.capture_dirty(&workspace1).await.expect("capture should succeed");
+    provider.capture_dirty(&workspace1).await.expect("capture should succeed");
 
-    // Create one for a different repo.
-    provider
-        .create_clean_clone("https://github.com/other/repo", "commit-1")
-        .await
-        .expect("create should succeed");
+    // Create one for a different "repo".
+    let workspace2 = PreparedWorkspace {
+        exec_path: PathBuf::from("/tmp/test-repo-2"),
+        working_copy: WorkingCopyMode::Worktree,
+        provider: SnapshotProviderKind::Git,
+        cleanup_token: "test-cleanup-2".to_string(),
+    };
+    provider.capture_dirty(&workspace2).await.expect("capture should succeed");
 
     let stats = provider.storage_stats().await.expect("storage_stats should succeed");
     assert_eq!(stats.starting_point_count, 3);
@@ -276,21 +238,63 @@ async fn test_host_fs_provider_storage_stats() {
     assert!(stats.oldest_age.is_some());
 }
 
+/// Verify that `prepare_workspace` from a `capture_dirty` starting point
+/// delegates to the stub's `branch_from_snapshot()`.
+#[tokio::test]
+async fn test_host_fs_provider_prepare_workspace_from_dirty() {
+    let stub = StubFsSnapshotProvider::new();
+    let provider = HostFsStartingPointProvider::new(Box::new(stub));
+
+    let workspace = PreparedWorkspace {
+        exec_path: PathBuf::from("/tmp/test-dirty-workspace"),
+        working_copy: WorkingCopyMode::Worktree,
+        provider: SnapshotProviderKind::Git,
+        cleanup_token: "test-cleanup".to_string(),
+    };
+    let sp = provider.capture_dirty(&workspace).await.expect("capture_dirty should succeed");
+
+    let prepared = provider
+        .prepare_workspace(&sp, WorkingCopyMode::Worktree)
+        .await
+        .expect("prepare_workspace should succeed");
+
+    // Verify the workspace has the requested working copy mode.
+    assert_eq!(prepared.working_copy, WorkingCopyMode::Worktree);
+
+    // Verify the provider kind matches the stub.
+    assert_eq!(prepared.provider, SnapshotProviderKind::Git);
+
+    // Verify the exec_path is non-empty.
+    assert!(
+        !prepared.exec_path.as_os_str().is_empty(),
+        "exec_path should be non-empty"
+    );
+
+    // Verify the cleanup token is set.
+    assert!(
+        !prepared.cleanup_token.is_empty(),
+        "cleanup_token should be non-empty"
+    );
+}
+
 /// Verify that the provider correctly uses a custom provider kind
-/// from the stub.
+/// from the stub (e.g. Btrfs).
 #[tokio::test]
 async fn test_host_fs_provider_with_custom_provider_kind() {
     let stub = StubFsSnapshotProvider::with_kind(SnapshotProviderKind::Btrfs);
     let provider = HostFsStartingPointProvider::new(Box::new(stub));
 
-    let sp = provider
-        .create_clean_clone(TEST_REPO, TEST_COMMIT)
-        .await
-        .expect("create should succeed");
+    let workspace = PreparedWorkspace {
+        exec_path: PathBuf::from("/tmp/test-btrfs-workspace"),
+        working_copy: WorkingCopyMode::Worktree,
+        provider: SnapshotProviderKind::Btrfs,
+        cleanup_token: "test-cleanup".to_string(),
+    };
+    let sp = provider.capture_dirty(&workspace).await.expect("capture_dirty should succeed");
 
     // The storage backend should reflect the stub's provider kind.
     match &sp.storage {
-        StorageBackend::FsSnapshot { provider_kind, .. } => {
+        ah_domain_types::starting_point::StorageBackend::FsSnapshot { provider_kind, .. } => {
             assert_eq!(
                 *provider_kind,
                 SnapshotProviderKind::Btrfs,
