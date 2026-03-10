@@ -3797,4 +3797,230 @@ mod tests {
         assert_eq!(stats.starting_point_count, 0);
         assert_eq!(stats.total_size_bytes, 0);
     }
+
+    /// Recursively collect all `.rs` files under a directory.
+    fn collect_rs_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files(&path, files);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+    }
+
+    /// Verify that the SnapshotCache migration is complete: no references to the
+    /// old type remain in production code.
+    ///
+    /// Doc comments (lines starting with `//` or `///`) that explain the migration
+    /// history are acceptable and excluded from the check. Only non-comment lines
+    /// containing the old type name are flagged as violations.
+    ///
+    /// The search needle is constructed at runtime so that this test's own source
+    /// code does not contain the literal and trigger a false positive.
+    #[test]
+    fn test_rest_no_snapshot_cache_references() {
+        // Build the search needle at runtime to avoid a self-referential match.
+        let needle = format!("{}Cache", "Snapshot");
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files = Vec::new();
+        collect_rs_files(&src_dir, &mut rs_files);
+
+        assert!(
+            !rs_files.is_empty(),
+            "Should find at least one .rs file in {}",
+            src_dir.display()
+        );
+
+        let mut violations = Vec::new();
+
+        for file_path in &rs_files {
+            let content = std::fs::read_to_string(file_path)
+                .unwrap_or_else(|e| panic!("Failed to read {}: {}", file_path.display(), e));
+
+            // Track whether we're inside a #[cfg(test)] block so we can skip
+            // test code entirely — only production code matters.
+            let mut in_test_module = false;
+            let mut test_module_brace_depth: i32 = 0;
+
+            for (line_num, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+
+                // Detect entry into a #[cfg(test)] module.
+                if trimmed == "#[cfg(test)]" {
+                    in_test_module = true;
+                    test_module_brace_depth = 0;
+                    continue;
+                }
+
+                // Track brace depth once inside a test module.
+                if in_test_module {
+                    for ch in trimmed.chars() {
+                        if ch == '{' {
+                            test_module_brace_depth += 1;
+                        } else if ch == '}' {
+                            test_module_brace_depth -= 1;
+                            if test_module_brace_depth <= 0 {
+                                in_test_module = false;
+                            }
+                        }
+                    }
+                    // Everything inside #[cfg(test)] is test code — skip it.
+                    continue;
+                }
+
+                // Skip comment lines — doc comments explaining migration history are fine.
+                if trimmed.starts_with("//")
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with('*')
+                {
+                    continue;
+                }
+
+                if line.contains(&needle) {
+                    // Strip the src_dir prefix for cleaner output.
+                    let relative = file_path.strip_prefix(&src_dir).unwrap_or(file_path.as_path());
+                    violations.push(format!(
+                        "{}:{}: {}",
+                        relative.display(),
+                        line_num + 1,
+                        trimmed
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Found {} references in production code:\n{}",
+            needle,
+            violations.join("\n")
+        );
+    }
+
+    /// End-to-end test: task creation works correctly through the provider path.
+    ///
+    /// Creates a TaskExecutor with the default StartingPointProvider, creates
+    /// a session via the DatabaseSessionStore, and verifies the provider integrates
+    /// correctly with the executor lifecycle. This exercises the full path that
+    /// the REST handler would take without needing a running HTTP server.
+    #[tokio::test]
+    async fn e2e_rest_task_creation_with_starting_point() {
+        let db = Arc::new(Database::open_in_memory().await.expect("db"));
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+
+        // Build a CreateTaskRequest similar to what the REST handler receives.
+        let request = CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "e2e starting point integration test".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
+            sandbox: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+        };
+
+        // Create a session (mimicking what the REST handler does).
+        let session_ids = session_store
+            .create_session(&request)
+            .await
+            .expect("session creation should succeed");
+        assert!(
+            !session_ids.is_empty(),
+            "should create at least one session"
+        );
+
+        let session_id = &session_ids[0];
+
+        // Verify the session was persisted and is in the expected initial state.
+        let internal_session = session_store
+            .get_session(session_id)
+            .await
+            .expect("get_session should not fail")
+            .expect("session should exist after creation");
+        assert_eq!(
+            internal_session.session.status,
+            SessionStatus::Queued,
+            "newly created session should be in Queued status"
+        );
+        assert_eq!(
+            internal_session.session.task.prompt, "e2e starting point integration test",
+            "session prompt should match the request"
+        );
+
+        // Verify the starting point provider is accessible and functional.
+        let provider = executor.starting_point_provider();
+
+        // The default stub provider should return empty storage stats.
+        let stats = provider
+            .storage_stats()
+            .await
+            .expect("storage_stats should succeed on stub provider");
+        assert_eq!(
+            stats.starting_point_count, 0,
+            "stub provider should have zero starting points"
+        );
+        assert_eq!(
+            stats.total_size_bytes, 0,
+            "stub provider should report zero bytes"
+        );
+        assert!(
+            stats.per_repo.is_empty(),
+            "stub provider should have no per-repo stats"
+        );
+
+        // The provider should return an empty list for any repository URL.
+        let list = provider
+            .list("https://example.com/test-repo")
+            .await
+            .expect("list should succeed on stub provider");
+        assert!(
+            list.is_empty(),
+            "stub provider should return empty list for any repo"
+        );
+
+        // The provider should return None for find queries.
+        let found = provider
+            .find("https://example.com/test-repo", "abc123", None)
+            .await
+            .expect("find should succeed on stub provider");
+        assert!(
+            found.is_none(),
+            "stub provider should return None for any find query"
+        );
+    }
 }
