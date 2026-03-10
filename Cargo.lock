@@ -652,6 +652,7 @@ dependencies = [
  "ah-core",
  "ah-credentials",
  "ah-credentials-tests",
+ "ah-devcontainer",
  "ah-domain-types",
  "ah-fleetctl",
  "ah-followerd",

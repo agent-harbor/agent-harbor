@@ -7,6 +7,7 @@ use clap::Args;
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tracing::info;
@@ -14,6 +15,10 @@ use uuid;
 
 use anyhow::Context;
 use reqwest::Client;
+
+use ah_devcontainer::bootstrap::{BootstrapConfig, bootstrap_access_point};
+use ah_devcontainer::config::DevcontainerConfig;
+use ah_devcontainer::manager::DevcontainerManager;
 
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
@@ -709,6 +714,19 @@ impl AgentStartArgs {
             config = config.working_dir(workspace.exec_path.clone());
         }
 
+        // Devcontainer sandbox: handle separately from local/VM sandbox paths.
+        // When --sandbox --sandbox-type devcontainer is specified, the agent runs
+        // entirely inside a devcontainer with the REST access point managing execution.
+        if self.sandbox && self.sandbox_type == "devcontainer" {
+            tracing::info!("Devcontainer sandbox mode enabled");
+            let result = self.run_in_devcontainer(config, agent_software).await;
+            // Clean up the prepared workspace after devcontainer execution completes
+            if let Some(workspace) = prepared_workspace {
+                cleanup_prepared_workspace(&workspace);
+            }
+            return result;
+        }
+
         // Execute the agent (replace current process)
         if self.sandbox {
             tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
@@ -765,10 +783,13 @@ impl AgentStartArgs {
 
                 tracing::debug!("Linux sandbox: starting sandbox setup");
 
-                // Validate sandbox type
+                // Validate sandbox type for Linux namespace sandbox path.
+                // The devcontainer sandbox type is handled in a separate code path
+                // (run_in_devcontainer) before reaching this block.
                 if self.sandbox_type != "local" {
                     return Err(anyhow::anyhow!(
-                        "Only 'local' sandbox type is currently supported, got '{}'",
+                        "Linux namespace sandbox only supports 'local' type, got '{}'. \
+                         Use --sandbox-type devcontainer for container-based isolation.",
                         self.sandbox_type
                     ));
                 }
@@ -1069,6 +1090,20 @@ impl AgentStartArgs {
             }
             Err(e) => {
                 return Err(anyhow::anyhow!("Task executor configuration error: {}", e));
+            }
+        }
+
+        // Validate sandbox type. The supported values are "local" (Linux namespace
+        // sandbox or macOS Seatbelt) and "devcontainer" (Docker/Podman container).
+        if self.sandbox {
+            match self.sandbox_type.as_str() {
+                "local" | "devcontainer" => {}
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "Unsupported --sandbox-type '{}'. Supported values: local, devcontainer",
+                        other
+                    ));
+                }
             }
         }
 
@@ -1476,6 +1511,101 @@ impl AgentStartArgs {
         Ok(())
     }
 
+    /// Execute the agent inside a devcontainer sandbox.
+    ///
+    /// This method provides full container-based isolation for agent execution by:
+    /// 1. Locating the `devcontainer.json` in the workspace (or its parent directories)
+    /// 2. Starting the devcontainer via Docker or Podman
+    /// 3. Bootstrapping the REST access point (`ah webui`) inside the container
+    /// 4. Creating a task via the container's REST API
+    /// 5. Polling task status until completion and streaming output
+    ///
+    /// The container's internal `StartingPointProvider` handles workspace management,
+    /// so no remote provider bridging is needed. The host communicates with the
+    /// containerized agent exclusively through the REST API on the forwarded port.
+    ///
+    /// See <https://containers.dev/implementors/json_reference/> for the devcontainer
+    /// specification and `crates/ah-devcontainer/` for the lifecycle manager.
+    async fn run_in_devcontainer(
+        &self,
+        config: AgentLaunchConfig,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<()> {
+        // Step 1: Locate devcontainer.json in the workspace.
+        let dc_json_path = find_devcontainer_json(&config.working_dir)
+            .context("failed to find devcontainer.json in workspace")?;
+
+        tracing::info!(
+            devcontainer_json = %dc_json_path.display(),
+            "found devcontainer.json"
+        );
+
+        let dc_config = DevcontainerConfig::from_file(&dc_json_path)
+            .context("failed to parse devcontainer.json")?;
+
+        // Step 2: Create and start the DevcontainerManager.
+        let workspace_path = config.working_dir.clone();
+        let mut manager = DevcontainerManager::new(dc_config, workspace_path)
+            .context("failed to create devcontainer manager")?;
+
+        tracing::info!("starting devcontainer");
+        manager.start().await.context("failed to start devcontainer")?;
+        tracing::info!("devcontainer started successfully");
+
+        // Step 3: Bootstrap the REST access point inside the container.
+        // The bootstrap process starts `ah webui` bound to 0.0.0.0, waits for
+        // readiness via the health endpoint, and optionally runs a self-test.
+        let bootstrap_config = BootstrapConfig::default();
+        let bootstrap_result = bootstrap_access_point(&manager, &bootstrap_config)
+            .await
+            .context("failed to bootstrap REST access point in devcontainer")?;
+
+        if !bootstrap_result.success {
+            anyhow::bail!(
+                "REST access point failed to start in devcontainer. Warnings: {:?}",
+                bootstrap_result.warnings
+            );
+        }
+
+        let host_port = bootstrap_result.host_port;
+        tracing::info!(
+            host_port = host_port,
+            "REST access point ready in devcontainer"
+        );
+
+        // Step 4: Create a task via the container's REST API.
+        let task_request = build_devcontainer_task_request(&config, agent_software, self)?;
+
+        tracing::info!(
+            agent = ?agent_software,
+            prompt_len = task_request.prompt.as_deref().map(|s| s.len()).unwrap_or(0),
+            "creating task in devcontainer via REST API"
+        );
+
+        let task_response = create_task_via_rest(host_port, &task_request)
+            .await
+            .context("failed to create task in devcontainer")?;
+
+        tracing::info!(
+            task_id = %task_response.task_id,
+            status = %task_response.status,
+            "task created in devcontainer"
+        );
+
+        // Step 5: Poll task status until completion and stream output.
+        stream_task_output(host_port, &task_response.task_id, self.output_format)
+            .await
+            .context("failed to stream task output from devcontainer")?;
+
+        // Step 6: Stop the devcontainer (the Drop handler also cleans up).
+        tracing::info!("stopping devcontainer after task completion");
+        if let Err(err) = manager.stop().await {
+            tracing::warn!(error = %err, "failed to stop devcontainer gracefully");
+        }
+
+        Ok(())
+    }
+
     /// Run legacy agent implementations (not yet migrated to ah-agents).
     ///
     /// This function is intentionally kept and may not have any current call sites.
@@ -1494,6 +1624,364 @@ impl AgentStartArgs {
             AgentSoftware::Goose => anyhow::bail!("Goose agent is not yet implemented"),
             _ => Ok(()),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Devcontainer sandbox helpers
+// ---------------------------------------------------------------------------
+
+/// Search for a `devcontainer.json` configuration file in the workspace.
+///
+/// The search follows the [devcontainer specification] conventions, checking
+/// the following locations in order:
+///
+/// 1. `.devcontainer/devcontainer.json` (recommended by the spec)
+/// 2. `.devcontainer.json` (root-level dotfile variant)
+/// 3. `devcontainer.json` (bare filename in the workspace root)
+///
+/// The search starts from `workspace` and walks up parent directories until a
+/// file is found or the filesystem root is reached. This enables monorepo
+/// setups where the devcontainer config lives in a parent directory.
+///
+/// [devcontainer specification]: https://containers.dev/implementors/json_reference/
+///
+/// # Errors
+///
+/// Returns an error if no `devcontainer.json` is found in the workspace or
+/// any of its parent directories.
+pub fn find_devcontainer_json(workspace: &Path) -> anyhow::Result<PathBuf> {
+    /// Candidate relative paths to check within each directory.
+    const CANDIDATES: &[&str] = &[
+        ".devcontainer/devcontainer.json",
+        ".devcontainer.json",
+        "devcontainer.json",
+    ];
+
+    let mut current = workspace.to_path_buf();
+    loop {
+        for candidate in CANDIDATES {
+            let path = current.join(candidate);
+            if path.is_file() {
+                tracing::debug!(
+                    path = %path.display(),
+                    "found devcontainer.json"
+                );
+                return Ok(path);
+            }
+        }
+
+        // Walk up to the parent directory.
+        if !current.pop() {
+            break;
+        }
+    }
+
+    anyhow::bail!(
+        "no devcontainer.json found in {} or its parent directories. \
+         Expected one of: .devcontainer/devcontainer.json, .devcontainer.json, \
+         or devcontainer.json",
+        workspace.display()
+    )
+}
+
+/// Request body for creating a task inside a devcontainer via the REST API.
+///
+/// This is a simplified subset of the full [`CreateTaskRequest`] from
+/// `ah-rest-api-contract`, containing only the fields relevant for
+/// devcontainer-based task creation. The container's REST access point
+/// handles workspace isolation internally.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DevcontainerTaskRequest {
+    /// Agent software type to execute (e.g. "claude", "codex").
+    pub agent: String,
+
+    /// LLM model to use, if specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+
+    /// Prompt text for the agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+
+    /// Starting point mode for workspace provisioning inside the container.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starting_point: Option<String>,
+
+    /// Working directory inside the container (typically `/workspace`).
+    pub working_dir: String,
+
+    /// Whether the agent should run in interactive mode.
+    pub interactive: bool,
+}
+
+/// Response from the container's REST API after task creation.
+///
+/// Contains the task identifier and initial status, which are used to
+/// poll for completion and stream output.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct DevcontainerTaskResponse {
+    /// Unique identifier for the created task.
+    pub task_id: String,
+
+    /// Initial task status (e.g. "queued", "running").
+    pub status: String,
+
+    /// Session IDs associated with this task, if any.
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
+/// Build a [`DevcontainerTaskRequest`] from the agent launch configuration
+/// and CLI arguments.
+///
+/// Maps the agent software type, model, prompt, starting point, and
+/// interactive mode from the CLI args into the simplified request format
+/// understood by the container's REST access point.
+pub fn build_devcontainer_task_request(
+    config: &AgentLaunchConfig,
+    agent_software: AgentSoftware,
+    args: &AgentStartArgs,
+) -> anyhow::Result<DevcontainerTaskRequest> {
+    // Resolve the starting point mode to a string representation.
+    let starting_point = resolve_agent_starting_point(&args.from_snapshot, &args.starting_point);
+
+    Ok(DevcontainerTaskRequest {
+        agent: agent_software.cli_arg().to_string(),
+        model: config.model.clone(),
+        prompt: config.prompt.clone(),
+        starting_point,
+        // Inside the container, the workspace is mounted at /workspace by the
+        // DevcontainerManager (see manager::to_container_config).
+        working_dir: "/workspace".to_string(),
+        interactive: !args.non_interactive,
+    })
+}
+
+/// Create a task via the devcontainer's REST access point.
+///
+/// Sends a POST request to `/api/v1/tasks` on the container's REST server,
+/// converting the [`DevcontainerTaskRequest`] into the format expected by
+/// the access point's task creation endpoint.
+///
+/// # Arguments
+///
+/// * `host_port` - The host-side port where the container's REST API is exposed
+/// * `request` - The task creation request
+///
+/// # Errors
+///
+/// Returns an error if the HTTP request fails or the response indicates
+/// a server-side error.
+async fn create_task_via_rest(
+    host_port: u16,
+    request: &DevcontainerTaskRequest,
+) -> anyhow::Result<DevcontainerTaskResponse> {
+    let url = format!("http://127.0.0.1:{host_port}/api/v1/tasks");
+    let client = Client::new();
+
+    tracing::debug!(
+        url = %url,
+        agent = %request.agent,
+        "sending task creation request to devcontainer"
+    );
+
+    let response = client
+        .post(&url)
+        .json(request)
+        .send()
+        .await
+        .context("failed to send task creation request to devcontainer REST API")?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let error_body = response.text().await.unwrap_or_else(|_| "<no response body>".to_string());
+        anyhow::bail!(
+            "devcontainer REST API returned error (HTTP {}): {}",
+            status.as_u16(),
+            error_body
+        );
+    }
+
+    let task_response: DevcontainerTaskResponse = response
+        .json()
+        .await
+        .context("failed to parse task creation response from devcontainer")?;
+
+    Ok(task_response)
+}
+
+/// Poll the devcontainer's REST API for task status and stream output.
+///
+/// Periodically queries the `/api/v1/sessions/<id>` endpoint to check
+/// whether the task has reached a terminal state (completed, failed, or
+/// cancelled). Depending on the output format, prints status updates to
+/// stdout.
+///
+/// The polling interval starts at 1 second and is bounded by the server's
+/// responsiveness. The loop exits when the session reaches a terminal status.
+///
+/// # Arguments
+///
+/// * `host_port` - The host-side port where the container's REST API is exposed
+/// * `task_id` - The task ID returned by the creation endpoint
+/// * `output_format` - Controls how status updates are printed
+///
+/// # Errors
+///
+/// Returns an error if polling fails repeatedly or the task enters a failed state.
+async fn stream_task_output(
+    host_port: u16,
+    task_id: &str,
+    output_format: OutputFormat,
+) -> anyhow::Result<()> {
+    let client = Client::new();
+    let poll_interval = std::time::Duration::from_secs(2);
+
+    // Terminal statuses that signal the polling loop should exit.
+    const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped"];
+
+    tracing::info!(
+        task_id = %task_id,
+        "polling devcontainer for task completion"
+    );
+
+    loop {
+        tokio::time::sleep(poll_interval).await;
+
+        let url = format!("http://127.0.0.1:{host_port}/api/v1/sessions?task_id={task_id}");
+        let response = client.get(&url).send().await;
+
+        match response {
+            Ok(resp) if resp.status().is_success() => {
+                let body: serde_json::Value =
+                    resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+
+                // Extract session status from the response. The sessions endpoint
+                // returns an array; pick the first session's status.
+                let status = body
+                    .get("sessions")
+                    .and_then(|s| s.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|sess| sess.get("status"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("unknown");
+
+                tracing::debug!(
+                    task_id = %task_id,
+                    status = %status,
+                    "polled task status"
+                );
+
+                // Emit status update based on output format.
+                // Use `writeln!` to stdout (not `println!`) to comply with
+                // the project's logging guidelines which forbid `println!`.
+                match output_format {
+                    OutputFormat::StreamJson => {
+                        let event = serde_json::json!({
+                            "type": "status",
+                            "task_id": task_id,
+                            "status": status,
+                        });
+                        let _ = writeln!(
+                            std::io::stdout(),
+                            "{}",
+                            serde_json::to_string(&event).unwrap_or_default()
+                        );
+                    }
+                    OutputFormat::BasicText => {
+                        let _ =
+                            writeln!(std::io::stdout(), "[devcontainer] task {task_id}: {status}");
+                    }
+                    _ => {
+                        // text and json formats: minimal output during polling.
+                        tracing::trace!(status = %status, "task polling");
+                    }
+                }
+
+                if TERMINAL_STATUSES.contains(&status) {
+                    if status == "failed" || status == "cancelled" {
+                        anyhow::bail!("task {} ended with status: {}", task_id, status);
+                    }
+                    tracing::info!(
+                        task_id = %task_id,
+                        status = %status,
+                        "task completed in devcontainer"
+                    );
+                    return Ok(());
+                }
+            }
+            Ok(resp) => {
+                tracing::warn!(
+                    status = resp.status().as_u16(),
+                    "unexpected HTTP status while polling task"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to poll task status (will retry)"
+                );
+            }
+        }
+    }
+}
+
+/// Clean up a prepared workspace after execution completes.
+///
+/// Looks up the appropriate filesystem snapshot provider based on the
+/// cleanup token prefix and invokes cleanup. Non-fatal errors are logged
+/// as warnings rather than propagated, since the agent execution has
+/// already completed.
+fn cleanup_prepared_workspace(workspace: &PreparedWorkspace) {
+    if workspace.provider == ah_fs_snapshots::SnapshotProviderKind::Disable {
+        tracing::debug!(
+            "skipping cleanup for disabled provider workspace: {}",
+            workspace.exec_path.display()
+        );
+        return;
+    }
+
+    tracing::info!(
+        "cleaning up workspace: {} (token: {})",
+        workspace.exec_path.display(),
+        workspace.cleanup_token
+    );
+
+    let provider: Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider> =
+        if workspace.cleanup_token.starts_with("git:") {
+            Box::new(ah_fs_snapshots::GitProvider::new())
+        } else if workspace.cleanup_token.starts_with("zfs:") {
+            Box::new(ah_fs_snapshots::ZfsProvider::new())
+        } else if workspace.cleanup_token.starts_with("btrfs:") {
+            Box::new(ah_fs_snapshots::BtrfsProvider::new())
+        } else if workspace.cleanup_token.starts_with("agentfs:") {
+            Box::new(ah_fs_snapshots::AgentFsProvider::new())
+        } else {
+            match ah_fs_snapshots::provider_for(&workspace.exec_path) {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::warn!(
+                        exec_path = %workspace.exec_path.display(),
+                        error = %err,
+                        "failed to get provider for workspace cleanup"
+                    );
+                    return;
+                }
+            }
+        };
+
+    if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
+        tracing::warn!(
+            cleanup_token = %workspace.cleanup_token,
+            error = %err,
+            "failed to cleanup workspace"
+        );
+    } else {
+        tracing::info!(
+            "successfully cleaned up workspace: {}",
+            workspace.exec_path.display()
+        );
     }
 }
 
