@@ -100,6 +100,8 @@ impl InMemoryStartingPointProvider {
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 0,
             creation_duration: Duration::ZERO,
+            last_used_at: None,
+            use_count: 0,
         }
     }
 }

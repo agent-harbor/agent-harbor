@@ -4710,6 +4710,10 @@ pub struct StartingPointRecord {
     pub tombstoned_at: Option<String>,
     /// ISO 8601 timestamp of the last update.
     pub updated_at: String,
+    /// ISO 8601 timestamp of the most recent use, or `None` if never used.
+    pub last_used_at: Option<String>,
+    /// Number of times this starting point has been used to launch sessions.
+    pub use_count: i64,
 }
 
 /// Parameters for creating a new starting point record.
@@ -4813,7 +4817,7 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at
+                   status, tombstoned_at, updated_at, last_used_at, use_count
             FROM starting_points
             WHERE id = ? AND tenant_id = ? AND status = 'active'
             "#,
@@ -4840,7 +4844,7 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at
+                   status, tombstoned_at, updated_at, last_used_at, use_count
             FROM starting_points
             WHERE id = ? AND tenant_id = ?
             "#,
@@ -4868,7 +4872,7 @@ impl<'a> StartingPointStore<'a> {
         let mut sql = String::from(
             "SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json, \
                     created_at, disk_usage_bytes, creation_duration_ms, \
-                    status, tombstoned_at, updated_at \
+                    status, tombstoned_at, updated_at, last_used_at, use_count \
              FROM starting_points \
              WHERE tenant_id = ? AND repo_url = ? AND base_commit = ? AND status = 'active'",
         );
@@ -4912,7 +4916,7 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at
+                   status, tombstoned_at, updated_at, last_used_at, use_count
             FROM starting_points
             WHERE tenant_id = ? AND repo_url = ? AND status = 'active'
             ORDER BY created_at DESC
@@ -4939,7 +4943,7 @@ impl<'a> StartingPointStore<'a> {
             r#"
             SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
                    created_at, disk_usage_bytes, creation_duration_ms,
-                   status, tombstoned_at, updated_at
+                   status, tombstoned_at, updated_at, last_used_at, use_count
             FROM starting_points
             WHERE tenant_id = ? AND status = 'active'
             ORDER BY created_at DESC
@@ -5030,7 +5034,7 @@ impl<'a> StartingPointStore<'a> {
     /// Expects columns in the order returned by the standard SELECT list:
     ///   id(0), kind(1), repo_url(2), base_commit(3), working_copy_patch(4),
     ///   storage_json(5), created_at(6), disk_usage_bytes(7), creation_duration_ms(8),
-    ///   status(9), tombstoned_at(10), updated_at(11)
+    ///   status(9), tombstoned_at(10), updated_at(11), last_used_at(12), use_count(13)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<StartingPointRecord> {
         Ok(StartingPointRecord {
             id: row.try_get(0)?,
@@ -5045,6 +5049,35 @@ impl<'a> StartingPointStore<'a> {
             status: row.try_get(9)?,
             tombstoned_at: row.try_get(10)?,
             updated_at: row.try_get(11)?,
+            last_used_at: row.try_get(12)?,
+            use_count: row.try_get(13)?,
         })
+    }
+
+    /// Record that a starting point was used to launch a session.
+    ///
+    /// This atomically increments `use_count` and updates `last_used_at`
+    /// and `updated_at` to the current time. The operation is idempotent
+    /// with respect to timestamps (calling it twice in quick succession
+    /// simply increments the count twice).
+    ///
+    /// Only active records (not tombstoned) are updated. If the record does
+    /// not exist or is tombstoned, this is a no-op (0 rows affected).
+    pub async fn record_usage(&self, id: &str) -> crate::Result<()> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        sqlx::query(
+            "UPDATE starting_points \
+             SET use_count = use_count + 1, last_used_at = ?, updated_at = ? \
+             WHERE id = ? AND tenant_id = ? AND status = 'active'",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+
+        Ok(())
     }
 }
