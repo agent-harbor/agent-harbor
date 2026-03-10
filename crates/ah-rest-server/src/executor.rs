@@ -26,7 +26,6 @@ use ah_local_db::Database;
 use ah_rest_api_contract::{LlmProviderConfig, Session, SessionEvent, SessionStatus};
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,87 +34,6 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error, info, warn};
 use uuid;
-
-/// Global snapshot cache for workspace snapshots
-#[derive(Debug)]
-struct SnapshotCache {
-    /// Base directory for all snapshots
-    #[allow(dead_code)]
-    base_dir: PathBuf,
-    /// Maximum disk space to use for snapshots (in bytes)
-    #[allow(dead_code)]
-    max_size: u64,
-    /// Current size of all snapshots (in bytes)
-    #[allow(dead_code)]
-    current_size: u64,
-    /// LRU tracking: (repo_url, commit) -> (snapshot_path, last_used, size)
-    entries: HashMap<(String, String), (PathBuf, DateTime<Utc>, u64)>,
-}
-
-impl SnapshotCache {
-    fn new(base_dir: PathBuf, max_size: u64) -> Self {
-        Self {
-            base_dir,
-            max_size,
-            current_size: 0,
-            entries: HashMap::new(),
-        }
-    }
-
-    /// Get snapshot path for a repository and commit, if it exists
-    #[allow(dead_code)]
-    fn get_snapshot(&self, repo_url: &str, commit: &str) -> Option<PathBuf> {
-        self.entries
-            .get(&(repo_url.to_string(), commit.to_string()))
-            .map(|(path, _, _)| path.clone())
-    }
-
-    /// Add or update a snapshot in the cache
-    #[allow(dead_code)]
-    fn add_snapshot(
-        &mut self,
-        repo_url: String,
-        commit: String,
-        snapshot_path: PathBuf,
-        size: u64,
-    ) {
-        let key = (repo_url, commit);
-        let now = Utc::now();
-
-        // Remove old entry if it exists
-        if let Some((_, _, old_size)) = self.entries.remove(&key) {
-            self.current_size = self.current_size.saturating_sub(old_size);
-        }
-
-        // Add new entry
-        self.entries.insert(key, (snapshot_path, now, size));
-        self.current_size += size;
-
-        // Evict old entries if over limit
-        self.evict_if_needed();
-    }
-
-    /// Evict least recently used snapshots if over size limit
-    #[allow(dead_code)]
-    fn evict_if_needed(&mut self) {
-        while self.current_size > self.max_size && !self.entries.is_empty() {
-            // Find the oldest entry
-            let oldest_key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, time, _))| *time)
-                .map(|(key, _)| key.clone());
-
-            if let Some(key) = oldest_key {
-                if let Some((path, _, size)) = self.entries.remove(&key) {
-                    self.current_size = self.current_size.saturating_sub(size);
-                    // TODO: Actually remove the snapshot directory
-                    info!("Evicted snapshot: {:?}", path);
-                }
-            }
-        }
-    }
-}
 
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
@@ -254,7 +172,10 @@ pub struct TaskExecutor {
     session_store: Arc<DatabaseSessionStore>,
     running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
     max_concurrent_tasks: usize,
-    snapshot_cache: Arc<RwLock<SnapshotCache>>,
+    /// The starting point provider for workspace provisioning and snapshot management.
+    /// This replaces the old SnapshotCache and provides a unified API for creating,
+    /// finding, and restoring workspace starting points backed by filesystem snapshots.
+    starting_point_provider: Arc<dyn ah_starting_point::StartingPointProvider>,
     provisioning_lock: Arc<Mutex<()>>,
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
@@ -326,12 +247,13 @@ impl TaskExecutor {
         enable_filtered_snapshot_policy: bool,
         expected_events_socket_path: Option<PathBuf>,
     ) -> Self {
-        // Create snapshot cache
-        let snapshot_base_dir = std::env::temp_dir().join("ah-snapshots");
-        let snapshot_cache = Arc::new(RwLock::new(SnapshotCache::new(
-            snapshot_base_dir,
-            10 * 1024 * 1024 * 1024, // 10GB default limit
-        )));
+        // Create default starting point provider using a stub filesystem snapshot backend.
+        // Production deployments will supply a real provider via a future
+        // `with_starting_point_provider()` builder method.
+        let starting_point_provider: Arc<dyn ah_starting_point::StartingPointProvider> =
+            Arc::new(ah_starting_point::HostFsStartingPointProvider::new(
+                Box::new(ah_starting_point::StubFsSnapshotProvider::new()),
+            ));
 
         // Create agent executor configuration
         let config = AgentExecutionConfig {
@@ -360,7 +282,7 @@ impl TaskExecutor {
             session_store,
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
-            snapshot_cache,
+            starting_point_provider,
             provisioning_lock: Arc::new(Mutex::new(())),
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
@@ -376,6 +298,15 @@ impl TaskExecutor {
             filtered_snapshot_policies: Arc::new(Mutex::new(HashMap::new())),
             expected_events_socket_path,
         }
+    }
+
+    /// Access the starting point provider for workspace snapshot management.
+    ///
+    /// The provider implements the `StartingPointProvider` trait from `ah-starting-point`
+    /// and can be used to list, find, create, and restore workspace starting points.
+    /// The actual integration with `provision_workspace()` is planned for a future milestone.
+    pub fn starting_point_provider(&self) -> &dyn ah_starting_point::StartingPointProvider {
+        self.starting_point_provider.as_ref()
     }
 
     /// Ensure the task manager socket listener is running to receive recorder connections.
@@ -587,7 +518,7 @@ impl TaskExecutor {
             session_store: Arc::clone(&self.session_store),
             running_tasks: Arc::clone(&self.running_tasks),
             max_concurrent_tasks: self.max_concurrent_tasks,
-            snapshot_cache: Arc::clone(&self.snapshot_cache),
+            starting_point_provider: Arc::clone(&self.starting_point_provider),
             provisioning_lock: Arc::clone(&self.provisioning_lock),
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
@@ -3845,5 +3776,25 @@ mod tests {
             !crate::auto_snapshot::should_snapshot(&diff_event),
             "Diff events should not trigger additional snapshots"
         );
+    }
+
+    /// TaskExecutor holds a StartingPointProvider that can be used for workspace provisioning.
+    /// This test verifies the default stub provider is wired correctly and returns empty stats.
+    #[tokio::test]
+    async fn test_rest_executor_provision_via_provider() {
+        let db = Arc::new(Database::open_in_memory().await.expect("db"));
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+
+        // The executor should have a starting point provider.
+        // Verify it works by calling storage_stats() which should return empty stats
+        // from the default stub provider.
+        let stats = executor
+            .starting_point_provider()
+            .storage_stats()
+            .await
+            .expect("storage_stats should succeed on stub provider");
+        assert_eq!(stats.starting_point_count, 0);
+        assert_eq!(stats.total_size_bytes, 0);
     }
 }
