@@ -10,6 +10,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
@@ -22,3 +25,11 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
+
+# Integration test that exercises the InMemoryStartingPointProvider.
+# Requires the `test-support` feature because the provider module is
+# gated behind `#[cfg(any(test, feature = "test-support"))]`.
+# Run with: cargo test -p ah-starting-point --features test-support
+[[test]]
+name = "in_memory_provider"
+required-features = ["test-support"]

@@ -35,4 +35,10 @@
 
 pub mod provider;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 pub use provider::StartingPointProvider;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::InMemoryStartingPointProvider;
