@@ -901,6 +901,7 @@ name = "ah-container-runtime"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "serde",
  "serde_json",
  "serde_yaml",

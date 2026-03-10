@@ -58,6 +58,8 @@
 pub mod cleanup;
 pub mod path_mapping;
 
+pub mod lifecycle;
+
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
