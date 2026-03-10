@@ -27,5 +27,6 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bootstrap;
 pub mod config;
 pub mod manager;
