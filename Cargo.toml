@@ -94,6 +94,7 @@ members = [
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
   "crates/ah-vm-provision",
+  "crates/ah-vm",
   "crates/ah-workflows",
   # Testing tools
   "crates/cargo-test-catalog",
@@ -248,6 +249,7 @@ ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
+ah-vm = { path = "./crates/ah-vm" }
 ah-workflows = { path = "./crates/ah-workflows" }
 anyhow = "1.0"
 ask-expert-integration = { path = "./tests/e2e-tests/ask-expert-integration" }

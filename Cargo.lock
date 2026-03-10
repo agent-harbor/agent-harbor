@@ -1878,6 +1878,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-vm"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-vm-provision"
 version = "0.2.0"
 dependencies = [

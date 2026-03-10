@@ -1,0 +1,616 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Core types and trait definition for VM orchestration.
+//!
+//! This module contains the [`VmOrchestrator`] trait and all supporting types
+//! needed to interact with virtual machine backends.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// Identifiers
+// ---------------------------------------------------------------------------
+
+/// Opaque VM identifier.
+///
+/// Implementations may encode native IDs internally (e.g., Lima instance names,
+/// QEMU process PIDs, VirtualBox UUIDs). Callers should treat this as an opaque
+/// handle returned by [`VmOrchestrator::create_vm`] and passed to subsequent
+/// operations.
+pub type VmId = String;
+
+// ---------------------------------------------------------------------------
+// Data types
+// ---------------------------------------------------------------------------
+
+/// Snapshot of a VM's current metadata and status.
+///
+/// Returned by [`VmOrchestrator::get_vm`] and [`VmOrchestrator::list_vms`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VmInfo {
+    /// The opaque identifier for this VM, as returned by
+    /// [`VmOrchestrator::create_vm`].
+    pub id: VmId,
+
+    /// Human-readable name of the VM.
+    pub name: String,
+
+    /// Current lifecycle state of the VM.
+    pub state: VmState,
+
+    /// CPU architecture of the guest, if known (e.g., `"x86_64"`, `"aarch64"`).
+    pub arch: Option<String>,
+
+    /// Guest operating system, if known (e.g., `"linux"`, `"windows"`).
+    pub os: Option<String>,
+
+    /// SSH endpoint for connecting to the VM, if the VM is running and SSH is
+    /// configured.
+    pub ssh_endpoint: Option<SshEndpoint>,
+}
+
+/// Lifecycle state of a virtual machine.
+///
+/// The valid state transitions depend on the backend, but the general flow is:
+///
+/// ```text
+/// Stopped -> Starting -> Running -> Paused -> Running
+///                            |                   |
+///                            +-> Stopped <-------+
+///                            |
+///                            +-> Error
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VmState {
+    /// The VM exists but is not running.
+    Stopped,
+
+    /// The VM is in the process of booting.
+    Starting,
+
+    /// The VM is running and accepting commands.
+    Running,
+
+    /// The VM is suspended (memory preserved, vCPUs halted).
+    Paused,
+
+    /// The VM is in an error state and may require manual intervention.
+    Error,
+}
+
+impl fmt::Display for VmState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VmState::Stopped => write!(f, "stopped"),
+            VmState::Starting => write!(f, "starting"),
+            VmState::Running => write!(f, "running"),
+            VmState::Paused => write!(f, "paused"),
+            VmState::Error => write!(f, "error"),
+        }
+    }
+}
+
+/// SSH connection details for reaching a VM.
+///
+/// Returned as part of [`VmInfo`] and by [`VmOrchestrator::ssh_endpoint`].
+/// Callers can use these fields to construct an SSH command or configure an SSH
+/// library.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SshEndpoint {
+    /// Hostname or IP address of the SSH server.
+    pub host: String,
+
+    /// TCP port the SSH server listens on (typically 22, or a forwarded port on
+    /// the host for NAT-based setups).
+    pub port: u16,
+
+    /// Username to authenticate as.
+    pub user: String,
+
+    /// Path to a private key file for authentication, if applicable.
+    /// When `None`, the backend may rely on agent forwarding, password auth, or
+    /// a default key location.
+    pub identity_file: Option<PathBuf>,
+}
+
+/// Options for creating a new virtual machine.
+///
+/// Passed to [`VmOrchestrator::create_vm`]. Only `image` is required; all
+/// other fields have sensible defaults determined by the backend.
+///
+/// # Lifetime
+///
+/// The `'a` lifetime allows callers to pass borrowed strings and paths without
+/// allocating, which is convenient for CLI-driven one-shot operations.
+#[derive(Clone, Debug)]
+pub struct VmCreateOptions<'a> {
+    /// Optional human-readable name for the VM. If `None`, the backend will
+    /// generate a unique name.
+    pub name: Option<&'a str>,
+
+    /// Image name, path, or URL to use for the VM's root disk. This is the
+    /// only required field. The interpretation is backend-specific:
+    ///
+    /// - **Lima**: An image alias or URL (e.g., `"ubuntu"`, `"https://..."`)
+    /// - **QEMU**: Path to a QCOW2/raw image
+    /// - **VirtualBox**: OVA/OVF path or import name
+    pub image: &'a str,
+
+    /// Number of virtual CPUs to allocate. `None` means use the backend's
+    /// default.
+    pub cpus: Option<u32>,
+
+    /// Amount of RAM in megabytes. `None` means use the backend's default.
+    pub memory_mb: Option<u32>,
+
+    /// Root disk size in gigabytes. `None` means use the image's default size.
+    pub disk_gb: Option<u32>,
+
+    /// Host-to-guest directory mounts (shared folders / virtio-fs / 9p).
+    pub mounts: Vec<VmMount<'a>>,
+
+    /// Path to a cloud-init user-data file for first-boot provisioning.
+    /// Supports standard cloud-init YAML format.
+    ///
+    /// See <https://cloudinit.readthedocs.io/en/latest/reference/examples.html>
+    pub cloud_init: Option<&'a Path>,
+}
+
+/// A directory mount mapping a host path into the guest filesystem.
+///
+/// Used in [`VmCreateOptions::mounts`] to configure shared directories between
+/// the host and the VM.
+#[derive(Clone, Debug)]
+pub struct VmMount<'a> {
+    /// Path on the host to share with the guest.
+    pub host_path: &'a Path,
+
+    /// Mount point inside the guest (e.g., `"/workspace"`).
+    pub guest_path: &'a str,
+
+    /// Whether the guest can write to this mount. When `false`, the mount is
+    /// read-only inside the guest.
+    pub writable: bool,
+}
+
+/// Options for executing a command inside a running VM.
+///
+/// Passed to [`VmOrchestrator::exec`]. All fields are optional; an empty
+/// `ExecOptions` runs the command in the default working directory as the
+/// default user with no extra environment variables.
+///
+/// # Lifetime
+///
+/// The `'a` lifetime allows callers to pass borrowed strings without
+/// allocating.
+#[derive(Clone, Debug, Default)]
+pub struct ExecOptions<'a> {
+    /// Working directory for the command inside the VM. `None` means use the
+    /// default (typically the user's home directory).
+    pub cwd: Option<&'a str>,
+
+    /// Additional environment variables to set for the command. These are
+    /// merged with the VM's existing environment; they do not replace it.
+    pub env: HashMap<&'a str, &'a str>,
+
+    /// User to run the command as. `None` means use the default SSH user or
+    /// the backend's default.
+    pub user: Option<&'a str>,
+}
+
+/// Result of executing a command inside a VM.
+///
+/// Returned by [`VmOrchestrator::exec`]. Contains the raw stdout and stderr
+/// bytes so callers can handle arbitrary encodings.
+#[derive(Clone, Debug)]
+pub struct ExecResult {
+    /// The exit code of the process. `0` conventionally indicates success.
+    pub exit_code: i32,
+
+    /// Raw standard output bytes captured from the command.
+    pub stdout: Vec<u8>,
+
+    /// Raw standard error bytes captured from the command.
+    pub stderr: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Error type for VM orchestration operations.
+///
+/// Each variant represents a distinct failure mode that callers can match on
+/// for error handling.
+#[derive(thiserror::Error, Debug)]
+pub enum VmError {
+    /// The orchestrator or a specific feature is not available on this system.
+    /// The contained `&'static str` identifies the orchestrator or feature.
+    #[error("orchestrator not available: {0}")]
+    NotAvailable(&'static str),
+
+    /// No VM with the given identifier exists.
+    #[error("VM not found: {0}")]
+    NotFound(String),
+
+    /// A VM with the requested name or identifier already exists.
+    #[error("VM already exists: {0}")]
+    AlreadyExists(String),
+
+    /// A backend operation failed. The contained string provides details from
+    /// the underlying tool (e.g., `limactl` stderr).
+    #[error("operation failed: {0}")]
+    OperationFailed(String),
+
+    /// An SSH connection to the VM could not be established.
+    #[error("SSH connection failed: {0}")]
+    SshFailed(String),
+
+    /// The operation exceeded its timeout.
+    #[error("timeout")]
+    Timeout,
+
+    /// An underlying I/O error occurred.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// A catch-all for errors that don't fit other variants.
+    #[error("other: {0}")]
+    Other(String),
+}
+
+// ---------------------------------------------------------------------------
+// Trait
+// ---------------------------------------------------------------------------
+
+/// Abstraction over a virtual machine backend.
+///
+/// Implementations wrap a specific hypervisor or orchestration tool
+/// (Lima, QEMU/KVM, Hyper-V, VirtualBox, etc.) and expose a uniform
+/// synchronous API for managing virtual machines.
+///
+/// # Object safety
+///
+/// The trait is object-safe and requires `Send + Sync`, so it can be used
+/// behind `Box<dyn VmOrchestrator>` or `Arc<dyn VmOrchestrator>` for runtime
+/// backend selection.
+///
+/// # Synchronous design
+///
+/// All methods are synchronous. Implementations are expected to internally
+/// enforce timeouts and handle non-blocking I/O where necessary, keeping the
+/// caller-facing API straightforward for CLI and TUI consumers.
+///
+/// # References
+///
+/// - [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md)
+pub trait VmOrchestrator: Send + Sync {
+    /// Return a short, machine-friendly identifier for this orchestrator.
+    ///
+    /// Examples: `"lima"`, `"qemu"`, `"hyperv"`, `"virtualbox"`.
+    /// This value is used in configuration files and error messages.
+    fn id(&self) -> &'static str;
+
+    /// Return a human-readable display name for this orchestrator.
+    ///
+    /// Examples: `"Lima"`, `"QEMU/KVM"`, `"Hyper-V"`, `"VirtualBox"`.
+    fn name(&self) -> &'static str;
+
+    /// Return the host platforms this orchestrator supports.
+    ///
+    /// Each entry is a platform identifier such as `"macos"`, `"linux"`, or
+    /// `"windows"`. The caller can compare these against the current platform
+    /// to determine whether the orchestrator is applicable.
+    fn supported_platforms(&self) -> &'static [&'static str];
+
+    /// Check whether the orchestrator is installed and usable on this system.
+    ///
+    /// Implementations should verify that the required CLI tool or library is
+    /// present and functional (e.g., `limactl` is in `$PATH`, the hypervisor
+    /// kernel module is loaded).
+    ///
+    /// Returns `true` if the orchestrator is ready to use, `false` otherwise.
+    fn is_available(&self) -> bool;
+
+    /// List images available for creating VMs.
+    ///
+    /// The meaning of "image" is backend-specific: it may be an alias, a local
+    /// file path, or a registry entry. The returned strings can be passed as
+    /// the `image` field of [`VmCreateOptions`].
+    fn list_images(&self) -> Result<Vec<String>, VmError>;
+
+    /// Create a new VM from an image.
+    ///
+    /// Returns the [`VmId`] of the newly created (but not yet started) VM.
+    /// The caller must call [`start_vm`](VmOrchestrator::start_vm) to boot it.
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::AlreadyExists`] if a VM with the same name already exists.
+    /// - [`VmError::NotFound`] if the specified image is not available.
+    /// - [`VmError::OperationFailed`] for backend-specific creation failures.
+    fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError>;
+
+    /// Start a stopped VM.
+    ///
+    /// This is a no-op if the VM is already running. The method returns when
+    /// the VM has booted sufficiently for SSH access (if applicable).
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    /// - [`VmError::Timeout`] if the VM does not reach a running state within
+    ///   the backend's timeout.
+    fn start_vm(&self, vm: &VmId) -> Result<(), VmError>;
+
+    /// Stop a running VM.
+    ///
+    /// When `force` is `false`, the backend sends an ACPI shutdown signal and
+    /// waits for a graceful poweroff. When `force` is `true`, the VM is
+    /// forcefully terminated (equivalent to pulling the power cord).
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    /// - [`VmError::Timeout`] if a graceful shutdown does not complete in time.
+    fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError>;
+
+    /// Delete a VM and all its associated resources (disks, snapshots, config).
+    ///
+    /// When `force` is `true`, the VM is stopped first if it is running.
+    /// When `force` is `false` and the VM is running, the implementation
+    /// should return an error rather than stopping it implicitly.
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    /// - [`VmError::OperationFailed`] if the VM is running and `force` is
+    ///   `false`.
+    fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError>;
+
+    /// Retrieve metadata and status for a single VM.
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError>;
+
+    /// List all VMs managed by this orchestrator.
+    ///
+    /// Returns an empty vector if no VMs exist. The list includes VMs in all
+    /// states (stopped, running, paused, error).
+    fn list_vms(&self) -> Result<Vec<VmInfo>, VmError>;
+
+    /// Execute a command inside the VM and wait for it to complete.
+    ///
+    /// The `cmd` slice contains the program and its arguments (e.g.,
+    /// `&["ls", "-la", "/"]`). The command is run via the backend's native
+    /// exec mechanism (e.g., `lima shell`, SSH) with the settings from `opts`.
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    /// - [`VmError::SshFailed`] if the exec transport (usually SSH) fails.
+    /// - [`VmError::Timeout`] if the command does not complete in time.
+    fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError>;
+
+    /// Copy one or more files from the host to the VM.
+    ///
+    /// The `host_path` is a file or directory on the host. The `guest_path` is
+    /// the destination path inside the VM. If `host_path` is a directory, its
+    /// contents are copied recursively.
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    /// - [`VmError::SshFailed`] if the file transfer (usually SCP/SFTP) fails.
+    /// - [`VmError::Io`] if a local I/O error occurs reading the source.
+    fn copy_to_vm(&self, vm: &VmId, host_path: &Path, guest_path: &str) -> Result<(), VmError>;
+
+    /// Copy one or more files from the VM to the host.
+    ///
+    /// The `guest_path` is a file or directory inside the VM. The `host_path`
+    /// is the destination on the host. If `guest_path` is a directory, its
+    /// contents are copied recursively.
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    /// - [`VmError::SshFailed`] if the file transfer (usually SCP/SFTP) fails.
+    /// - [`VmError::Io`] if a local I/O error occurs writing the destination.
+    fn copy_from_vm(&self, vm: &VmId, guest_path: &str, host_path: &Path) -> Result<(), VmError>;
+
+    /// Get the SSH endpoint for direct SSH access to the VM.
+    ///
+    /// This is useful when callers need to establish their own SSH sessions
+    /// rather than going through [`exec`](VmOrchestrator::exec).
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    /// - [`VmError::SshFailed`] if SSH is not configured or the VM is not
+    ///   running.
+    fn ssh_endpoint(&self, vm: &VmId) -> Result<SshEndpoint, VmError>;
+
+    /// Take a named snapshot of the VM's current state.
+    ///
+    /// Returns an opaque snapshot identifier that can be passed to
+    /// [`restore_snapshot`](VmOrchestrator::restore_snapshot).
+    ///
+    /// This is an optional capability. The default implementation returns
+    /// [`VmError::NotAvailable`].
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotAvailable`] if the backend does not support snapshots.
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    fn snapshot(&self, vm: &VmId, name: &str) -> Result<String, VmError> {
+        let _ = (vm, name);
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    /// Restore a VM to a previously taken snapshot.
+    ///
+    /// This is an optional capability. The default implementation returns
+    /// [`VmError::NotAvailable`].
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotAvailable`] if the backend does not support snapshots.
+    /// - [`VmError::NotFound`] if no VM or snapshot with the given ID exists.
+    fn restore_snapshot(&self, vm: &VmId, snapshot: &str) -> Result<(), VmError> {
+        let _ = (vm, snapshot);
+        Err(VmError::NotAvailable(self.id()))
+    }
+
+    /// List all snapshots for a VM.
+    ///
+    /// Returns snapshot identifiers that can be passed to
+    /// [`restore_snapshot`](VmOrchestrator::restore_snapshot).
+    ///
+    /// This is an optional capability. The default implementation returns
+    /// [`VmError::NotAvailable`].
+    ///
+    /// # Errors
+    ///
+    /// - [`VmError::NotAvailable`] if the backend does not support snapshots.
+    /// - [`VmError::NotFound`] if no VM with the given ID exists.
+    fn list_snapshots(&self, vm: &VmId) -> Result<Vec<String>, VmError> {
+        let _ = vm;
+        Err(VmError::NotAvailable(self.id()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify that the `VmOrchestrator` trait compiles with the required bounds
+    /// and that all supporting types can be constructed and used correctly.
+    ///
+    /// This test validates:
+    /// - Trait object safety (`dyn VmOrchestrator`)
+    /// - `Send + Sync` bound propagation on trait objects
+    /// - Construction of all public data types
+    /// - All `VmError` variants can be created
+    /// - `VmState` equality comparisons work
+    /// - `Default` impl on `ExecOptions` works
+    /// - `Display` impl on `VmState` works
+    /// - `Serialize`/`Deserialize` on data types work (via serde_json
+    ///   round-trip)
+    #[test]
+    fn test_vm_orchestrator_trait_compiles() {
+        // 1. Trait is object-safe: we can name `dyn VmOrchestrator`.
+        fn _assert_object_safe(_: &dyn VmOrchestrator) {}
+
+        // 2. Send + Sync bounds propagate to trait objects.
+        fn _assert_send_sync<T: Send + Sync>() {}
+        _assert_send_sync::<Box<dyn VmOrchestrator>>();
+
+        // 3. VmState: construction, equality, Display, Copy.
+        let state = VmState::Running;
+        assert_eq!(state, VmState::Running);
+        assert_ne!(state, VmState::Stopped);
+        assert_eq!(format!("{state}"), "running");
+        let _copied: VmState = state; // Copy
+
+        // 4. SshEndpoint: construction.
+        let ssh = SshEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 22,
+            user: "root".to_string(),
+            identity_file: Some(PathBuf::from("/tmp/id_ed25519")),
+        };
+        // Clone works.
+        let _ssh2 = ssh.clone();
+
+        // 5. VmInfo: construction with all fields.
+        let info = VmInfo {
+            id: "vm-1".to_string(),
+            name: "test-vm".to_string(),
+            state: VmState::Stopped,
+            arch: Some("x86_64".to_string()),
+            os: Some("linux".to_string()),
+            ssh_endpoint: Some(ssh),
+        };
+        // Debug works.
+        let _ = format!("{info:?}");
+
+        // 6. VmMount: construction.
+        let mount = VmMount {
+            host_path: Path::new("/host/workspace"),
+            guest_path: "/workspace",
+            writable: true,
+        };
+        let _mount2 = mount.clone();
+
+        // 7. VmCreateOptions: construction (no Default because `image` is required).
+        let _opts = VmCreateOptions {
+            name: Some("my-vm"),
+            image: "ubuntu:24.04",
+            cpus: Some(4),
+            memory_mb: Some(8192),
+            disk_gb: Some(50),
+            mounts: vec![mount],
+            cloud_init: Some(Path::new("/tmp/cloud-init.yaml")),
+        };
+
+        // 8. ExecOptions: Default works because all fields are Option/HashMap.
+        let exec_opts = ExecOptions::default();
+        assert!(exec_opts.cwd.is_none());
+        assert!(exec_opts.env.is_empty());
+        assert!(exec_opts.user.is_none());
+
+        // 9. ExecResult: construction.
+        let result = ExecResult {
+            exit_code: 0,
+            stdout: b"hello\n".to_vec(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, b"hello\n");
+
+        // 10. VmError: all variants can be constructed.
+        let errors: Vec<VmError> = vec![
+            VmError::NotAvailable("test"),
+            VmError::NotFound("vm-999".to_string()),
+            VmError::AlreadyExists("vm-1".to_string()),
+            VmError::OperationFailed("disk full".to_string()),
+            VmError::SshFailed("connection refused".to_string()),
+            VmError::Timeout,
+            VmError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "file not found",
+            )),
+            VmError::Other("something unexpected".to_string()),
+        ];
+        // Each error has a non-empty Display string.
+        for err in &errors {
+            let msg = format!("{err}");
+            assert!(!msg.is_empty(), "VmError variant should have a message");
+        }
+
+        // 11. VmError implements std::error::Error.
+        fn _assert_std_error<T: std::error::Error>() {}
+        _assert_std_error::<VmError>();
+
+        // 12. Serde round-trip on serializable types.
+        let json = serde_json::to_string(&info).expect("VmInfo should serialize");
+        let deser: VmInfo = serde_json::from_str(&json).expect("VmInfo should deserialize");
+        assert_eq!(deser.id, "vm-1");
+        assert_eq!(deser.state, VmState::Stopped);
+
+        let json = serde_json::to_string(&VmState::Paused).expect("VmState should serialize");
+        let deser: VmState = serde_json::from_str(&json).expect("VmState should deserialize");
+        assert_eq!(deser, VmState::Paused);
+    }
+}
