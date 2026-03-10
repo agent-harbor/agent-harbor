@@ -35,6 +35,7 @@
 #![deny(missing_docs)]
 
 pub mod backends;
+pub mod bootstrap;
 pub mod mock;
 pub mod orchestrator;
 pub mod provision;
