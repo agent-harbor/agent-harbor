@@ -4668,3 +4668,357 @@ impl<'a> BranchCatalogStore<'a> {
         })
     }
 }
+
+// =============================================================================
+// Starting Point Types (M7 — Session Starting Points)
+// =============================================================================
+
+/// Database record for a session starting point.
+///
+/// A starting point captures a reproducible workspace state (repository + commit + optional
+/// working-copy patch) together with a reference to the backing filesystem snapshot. The
+/// database record is a *secondary index* — the snapshot provider owns the actual data. All
+/// read paths should verify the backing snapshot still exists and set a tombstone if not
+/// (self-healing). The tombstone/purge lifecycle enables graceful cleanup.
+///
+/// The `storage_json` column stores a JSON-serialized `StorageBackend` value (from
+/// `ah-domain-types`). Conversion between domain types and DB records happens at a higher
+/// layer; the store itself treats it as an opaque JSON string.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartingPointRecord {
+    /// Unique starting point identifier (UUID format).
+    pub id: String,
+    /// The kind of starting point: "clean-clone", "clean-build", or "dirty".
+    pub kind: String,
+    /// Repository URL this starting point is associated with.
+    pub repo_url: String,
+    /// The base commit SHA the starting point was created from.
+    pub base_commit: String,
+    /// Optional binary patch representing working-copy changes on top of `base_commit`.
+    pub working_copy_patch: Option<Vec<u8>>,
+    /// JSON-serialized `StorageBackend` describing where the snapshot lives.
+    pub storage_json: String,
+    /// ISO 8601 timestamp when this starting point was created.
+    pub created_at: String,
+    /// Approximate disk usage in bytes.
+    pub disk_usage_bytes: i64,
+    /// Time it took to create this starting point, in milliseconds.
+    pub creation_duration_ms: i64,
+    /// Record status: "active" or "tombstone".
+    pub status: String,
+    /// ISO 8601 timestamp when this record was tombstoned (None if active).
+    pub tombstoned_at: Option<String>,
+    /// ISO 8601 timestamp of the last update.
+    pub updated_at: String,
+}
+
+/// Parameters for creating a new starting point record.
+#[derive(Debug, Clone)]
+pub struct CreateStartingPointParams {
+    /// Optional ID (if not provided, a UUID will be generated).
+    pub id: Option<String>,
+    /// The kind of starting point: "clean-clone", "clean-build", or "dirty".
+    pub kind: String,
+    /// Repository URL.
+    pub repo_url: String,
+    /// Base commit SHA.
+    pub base_commit: String,
+    /// Optional binary working-copy patch.
+    pub working_copy_patch: Option<Vec<u8>>,
+    /// JSON-serialized `StorageBackend`.
+    pub storage_json: String,
+    /// Approximate disk usage in bytes.
+    pub disk_usage_bytes: i64,
+    /// Creation duration in milliseconds.
+    pub creation_duration_ms: i64,
+}
+
+/// Filter for querying starting points.
+#[derive(Debug, Clone, Default)]
+pub struct StartingPointFilter {
+    /// Filter by starting point kind.
+    pub kind: Option<String>,
+    /// Maximum number of results to return.
+    pub limit: Option<i64>,
+}
+
+// =============================================================================
+// Starting Point Store
+// =============================================================================
+
+/// Database operations for session starting points.
+///
+/// Provides CRUD operations, tombstone management, and garbage-collection for
+/// `StartingPointRecord` entities. All queries are tenant-scoped. Read operations
+/// automatically exclude tombstoned records; use `get_including_tombstoned` when the
+/// caller needs to inspect a record regardless of its status.
+pub struct StartingPointStore<'a> {
+    pool: &'a AnyPool,
+    tenant: &'a crate::tenant::TenantContext,
+}
+
+impl<'a> StartingPointStore<'a> {
+    /// Create a new StartingPointStore with the given database pool and tenant context.
+    ///
+    /// All operations will be automatically scoped to the tenant in the context.
+    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
+        Self { pool, tenant }
+    }
+
+    /// Insert a new starting point record and return it.
+    ///
+    /// The record is automatically assigned to the tenant from the TenantContext and
+    /// created with `status = 'active'`.
+    pub async fn insert(
+        &self,
+        params: &CreateStartingPointParams,
+    ) -> crate::Result<StartingPointRecord> {
+        let id = params.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        sqlx::query(
+            r#"
+            INSERT INTO starting_points
+                (id, tenant_id, kind, repo_url, base_commit, working_copy_patch,
+                 storage_json, created_at, disk_usage_bytes, creation_duration_ms,
+                 status, tombstoned_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?)
+            "#,
+        )
+        .bind(&id)
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(&params.kind)
+        .bind(&params.repo_url)
+        .bind(&params.base_commit)
+        .bind(params.working_copy_patch.as_deref())
+        .bind(&params.storage_json)
+        .bind(&now)
+        .bind(params.disk_usage_bytes)
+        .bind(params.creation_duration_ms)
+        .bind(&now)
+        .execute(self.pool)
+        .await?;
+
+        self.get(&id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Failed to retrieve created starting point"))
+    }
+
+    /// Get an active starting point by its ID.
+    ///
+    /// Only returns the record if it belongs to the current tenant and has
+    /// `status = 'active'`. Returns `None` for tombstoned or non-existent records.
+    pub async fn get(&self, id: &str) -> crate::Result<Option<StartingPointRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
+                   created_at, disk_usage_bytes, creation_duration_ms,
+                   status, tombstoned_at, updated_at
+            FROM starting_points
+            WHERE id = ? AND tenant_id = ? AND status = 'active'
+            "#,
+        )
+        .bind(id)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Get a starting point by ID regardless of its status (active or tombstoned).
+    ///
+    /// Useful for inspecting tombstoned records during diagnostics or self-healing checks.
+    pub async fn get_including_tombstoned(
+        &self,
+        id: &str,
+    ) -> crate::Result<Option<StartingPointRecord>> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
+                   created_at, disk_usage_bytes, creation_duration_ms,
+                   status, tombstoned_at, updated_at
+            FROM starting_points
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(id)
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_optional(self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(Self::map_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Find active starting points by repository URL and commit.
+    ///
+    /// Optionally filters by `kind`. Only returns records with `status = 'active'`.
+    pub async fn find_by_commit(
+        &self,
+        repo_url: &str,
+        base_commit: &str,
+        filter: &StartingPointFilter,
+    ) -> crate::Result<Vec<StartingPointRecord>> {
+        let mut sql = String::from(
+            "SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json, \
+                    created_at, disk_usage_bytes, creation_duration_ms, \
+                    status, tombstoned_at, updated_at \
+             FROM starting_points \
+             WHERE tenant_id = ? AND repo_url = ? AND base_commit = ? AND status = 'active'",
+        );
+
+        if filter.kind.is_some() {
+            sql.push_str(" AND kind = ?");
+        }
+
+        sql.push_str(" ORDER BY created_at DESC");
+
+        if let Some(limit) = filter.limit {
+            if !(0..=10000).contains(&limit) {
+                return Err(crate::Error::generic("Invalid limit value"));
+            }
+            sql.push_str(&format!(" LIMIT {limit}"));
+        }
+
+        let mut query = sqlx::query(&sql);
+        query = query.bind(self.tenant.tenant_id().as_str());
+        query = query.bind(repo_url);
+        query = query.bind(base_commit);
+
+        if let Some(ref kind) = filter.kind {
+            query = query.bind(kind);
+        }
+
+        let rows = query.fetch_all(self.pool).await?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(Self::map_row(&row)?);
+        }
+        Ok(result)
+    }
+
+    /// List active starting points for a given repository URL.
+    ///
+    /// Only returns records with `status = 'active'`, ordered by creation time descending.
+    pub async fn list_by_repo(&self, repo_url: &str) -> crate::Result<Vec<StartingPointRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
+                   created_at, disk_usage_bytes, creation_duration_ms,
+                   status, tombstoned_at, updated_at
+            FROM starting_points
+            WHERE tenant_id = ? AND repo_url = ? AND status = 'active'
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(repo_url)
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(Self::map_row(&row)?);
+        }
+        Ok(result)
+    }
+
+    /// Hard-delete a starting point by ID.
+    ///
+    /// Only deletes the record if it belongs to the current tenant. Silently succeeds
+    /// (0 rows affected) if the record does not exist or belongs to a different tenant.
+    pub async fn delete(&self, id: &str) -> crate::Result<()> {
+        sqlx::query("DELETE FROM starting_points WHERE id = ? AND tenant_id = ?")
+            .bind(id)
+            .bind(self.tenant.tenant_id().as_str())
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Mark a starting point as tombstoned.
+    ///
+    /// This is the self-healing path: when a higher layer discovers that the backing
+    /// snapshot no longer exists, it calls this method to soft-delete the record.
+    /// Tombstoned records are excluded from all normal read operations but retained
+    /// for auditing until `purge_tombstoned` removes them.
+    pub async fn set_tombstone(&self, id: &str) -> crate::Result<()> {
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+        sqlx::query(
+            r#"
+            UPDATE starting_points
+            SET status = 'tombstone', tombstoned_at = ?, updated_at = ?
+            WHERE id = ? AND tenant_id = ?
+            "#,
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Purge tombstoned records older than the given retention period.
+    ///
+    /// Deletes all records in the current tenant where `status = 'tombstone'` and
+    /// `tombstoned_at` is older than `retention_days` days ago. Pass `retention_days = 0`
+    /// to purge *all* tombstoned records regardless of age.
+    ///
+    /// Returns the number of records deleted.
+    pub async fn purge_tombstoned(&self, retention_days: u32) -> crate::Result<u64> {
+        let cutoff = if retention_days == 0 {
+            // A far-future timestamp ensures all tombstoned records match.
+            "9999-12-31T23:59:59.999Z".to_string()
+        } else {
+            let cutoff_time =
+                chrono::Utc::now() - chrono::Duration::days(i64::from(retention_days));
+            cutoff_time.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+        };
+
+        let result = sqlx::query(
+            r#"
+            DELETE FROM starting_points
+            WHERE tenant_id = ? AND status = 'tombstone' AND tombstoned_at <= ?
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .bind(&cutoff)
+        .execute(self.pool)
+        .await?;
+
+        Ok(result.rows_affected())
+    }
+
+    /// Map a database row to a `StartingPointRecord`.
+    ///
+    /// Expects columns in the order returned by the standard SELECT list:
+    ///   id(0), kind(1), repo_url(2), base_commit(3), working_copy_patch(4),
+    ///   storage_json(5), created_at(6), disk_usage_bytes(7), creation_duration_ms(8),
+    ///   status(9), tombstoned_at(10), updated_at(11)
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<StartingPointRecord> {
+        Ok(StartingPointRecord {
+            id: row.try_get(0)?,
+            kind: row.try_get(1)?,
+            repo_url: row.try_get(2)?,
+            base_commit: row.try_get(3)?,
+            working_copy_patch: row.try_get(4)?,
+            storage_json: row.try_get(5)?,
+            created_at: row.try_get(6)?,
+            disk_usage_bytes: row.try_get(7)?,
+            creation_duration_ms: row.try_get(8)?,
+            status: row.try_get(9)?,
+            tombstoned_at: row.try_get(10)?,
+            updated_at: row.try_get(11)?,
+        })
+    }
+}
