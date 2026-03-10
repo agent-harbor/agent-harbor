@@ -124,25 +124,11 @@ pub fn switch_to_dashboard_window_sync() {
 /// Build the shell command string that resolves the dashboard target and
 /// switches the tmux client to it.
 ///
-/// Exposed for testing — the command is self-contained and can be executed
-/// with `sh -c`.
+/// Delegates to [`ah_mux::tmux::build_dashboard_switch_command`] which is the
+/// canonical implementation. Re-exported here for backwards compatibility with
+/// existing call sites and tests.
 pub fn build_dashboard_switch_command(socket: &str) -> String {
-    // 1. Resolve dashboard target (session:window) through three fallbacks.
-    //    Query the GLOBAL option first because `install_tmux_dashboard_shortcut`
-    //    always sets it to the current dashboard's target. Session-scoped options
-    //    can contain stale values from previous dashboard runs in other sessions
-    //    (e.g. an earlier dashboard ran in session "ah", set the option there,
-    //    and the current dashboard now runs in "agent-harbor"). Without `-t`,
-    //    `show-options -v` reads from the current session — which may not be the
-    //    dashboard's session — and would pick up the stale value.
-    // 2. Discover the current client explicitly. Prefer the client currently
-    //    viewing this pane by matching `tty` to `#{pane_tty}`; fallback to
-    //    first client if needed.
-    //    Bare `switch-client` (without `-c`) requires implicit context that a
-    //    pane child process does not reliably inherit.
-    // 3. Switch the discovered client to the dashboard target.
-    r#"target="$(tmux -L AHSOCK show-options -gv @ah_dashboard_window 2>/dev/null)"; if [ -z "$target" ]; then target="$(tmux -L AHSOCK show-options -v @ah_dashboard_window 2>/dev/null)"; fi; if [ -z "$target" ]; then target="$(tmux -L AHSOCK list-windows -a -F '#S:#I:#W' 2>/dev/null | awk -F: '$3=="ah-dashboard"{print $1 ":" $2; exit}')"; fi; if [ -n "$target" ]; then pane_tty="$(tty 2>/dev/null || true)"; client=""; if [ -n "$pane_tty" ]; then client="$(tmux -L AHSOCK list-clients -F '#{pane_tty}:#{client_name}' 2>/dev/null | awk -F: -v pane_tty="$pane_tty" '$1==pane_tty{print $2; exit}')"; fi; if [ -z "$client" ]; then client="$(tmux -L AHSOCK list-clients -F '#{client_name}' 2>/dev/null | head -1)"; fi; if [ -n "$client" ]; then tmux -L AHSOCK switch-client -c "$client" -t "$target" 2>/dev/null; else tmux -L AHSOCK switch-client -t "$target" 2>/dev/null; fi; fi"#
-        .replace("AHSOCK", socket)
+    ah_mux::tmux::build_dashboard_switch_command(socket)
 }
 
 /// Mouse actions for the SessionViewer interface
