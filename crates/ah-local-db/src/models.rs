@@ -4930,6 +4930,32 @@ impl<'a> StartingPointStore<'a> {
         Ok(result)
     }
 
+    /// List all active starting points across all repositories.
+    ///
+    /// Returns records in reverse chronological order (newest first). Only records
+    /// with `status = 'active'` are included; tombstoned records are excluded.
+    pub async fn list_all(&self) -> crate::Result<Vec<StartingPointRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
+                   created_at, disk_usage_bytes, creation_duration_ms,
+                   status, tombstoned_at, updated_at
+            FROM starting_points
+            WHERE tenant_id = ? AND status = 'active'
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(Self::map_row(&row)?);
+        }
+        Ok(result)
+    }
+
     /// Hard-delete a starting point by ID.
     ///
     /// Only deletes the record if it belongs to the current tenant. Silently succeeds

@@ -22,6 +22,7 @@ pub mod onboard;
 pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
+pub mod starting_points;
 pub mod table_utils;
 pub mod task;
 pub mod test_config;
@@ -104,6 +105,9 @@ pub enum Commands {
     Completions(completions::CompletionsArgs),
     /// Repository management commands
     Repo(repo::RepoArgs),
+    /// Starting-point management commands
+    #[command(name = "starting-points")]
+    StartingPoints(starting_points::StartingPointsArgs),
 }
 
 #[derive(Subcommand)]
@@ -219,6 +223,7 @@ impl Cli {
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
+            Commands::StartingPoints(_) => {}
         }
     }
 
