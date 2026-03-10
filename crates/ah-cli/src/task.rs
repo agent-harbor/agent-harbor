@@ -618,15 +618,25 @@ impl TaskCreateArgs {
                 anyhow::bail!("Aborted: empty task prompt.");
             }
 
+            // Resolve delivery/labels defaults and validate push requirements before any
+            // metadata commits, workspace preparation, or task launch side effects.
+            let delivery = self.resolve_delivery(&resolved_config.json)?;
+            if let Some(message) = self.validate_push_delivery_requirements(
+                &repo,
+                push_preference,
+                delivery.as_str(),
+                self.target_branch.as_deref(),
+            )? {
+                tracing::error!("{message}");
+                std::process::exit(10);
+            }
+            let labels = Self::parse_labels(&self.labels)?;
+
             // When task files are disabled but metadata commits requested, create metadata-only commit
             if !create_task_files && create_metadata_commits {
                 self.commit_metadata_only(&repo, &actual_branch_name)
                     .context("Failed to create metadata-only commit")?;
             }
-
-            // Resolve delivery/labels defaults
-            let delivery = self.resolve_delivery(&resolved_config.json)?;
-            let labels = Self::parse_labels(&self.labels)?;
 
             // Prepare filesystem workspace (records provider/mode for telemetry)
             let prepared_workspace = self
@@ -801,19 +811,11 @@ impl TaskCreateArgs {
                 TaskLaunchResult::Failure { .. } => None,
             };
 
-            let session_ids = match launch_result {
-                TaskLaunchResult::Success {
-                    ref session_ids, ..
-                } if !session_ids.is_empty() => session_ids.clone(),
-                TaskLaunchResult::Success { .. } => vec![session_id.clone()],
-                TaskLaunchResult::Failure { ref error } => {
-                    anyhow::bail!("Failed to launch task via task manager: {}", error);
-                }
-            };
+            let session_ids = launched_session_ids(&launch_result)?;
             let effective_session_id = session_ids
                 .first()
                 .cloned()
-                .unwrap_or_else(|| session_id.clone());
+                .context("Task manager returned no session identifiers")?;
             let mut tmux_match_terms = vec![effective_session_id.clone(), session_id.clone()];
             if let Some(workspace_path) = launched_working_dir
                 .as_ref()
@@ -1655,6 +1657,53 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    fn validate_push_delivery_requirements(
+        &self,
+        repo: &VcsRepo,
+        push_preference: Option<bool>,
+        delivery: &str,
+        target_branch: Option<&str>,
+    ) -> Result<Option<&'static str>> {
+        let remote_available = repo.default_remote_http_url().ok().flatten().is_some();
+
+        if delivery == "pr" && target_branch.is_none() {
+            anyhow::bail!("--delivery pr requires --target-branch to be set");
+        }
+
+        match delivery {
+            "patch" => Ok(None),
+            "pr" => {
+                if !remote_available {
+                    anyhow::bail!("A remote named 'origin' is required for --delivery pr");
+                }
+                match (push_preference, self.non_interactive) {
+                    (Some(false), _) => {
+                        anyhow::bail!("--delivery pr requires pushing to a remote");
+                    }
+                    (None, true) => Ok(Some(
+                        "Non-interactive PR delivery requires --push-to-remote true",
+                    )),
+                    _ => Ok(None),
+                }
+            }
+            _ => {
+                if let Some(true) = push_preference {
+                    if !remote_available {
+                        anyhow::bail!(
+                            "Remote 'origin' is missing; cannot push branch. Configure a remote or omit --push-to-remote."
+                        );
+                    }
+                }
+                match (push_preference, self.non_interactive) {
+                    (None, true) => Ok(Some(
+                        "Non-interactive mode requires --push-to-remote <true|false> or --yes",
+                    )),
+                    _ => Ok(None),
+                }
+            }
+        }
+    }
+
     /// Delivery-aware push handling with non-interactive guardrails and remote validation.
     async fn handle_push_with_delivery(
         &self,
@@ -1664,10 +1713,17 @@ impl TaskCreateArgs {
         delivery: &str,
         target_branch: Option<&str>,
     ) -> Result<()> {
-        let remote_available = repo.default_remote_http_url().ok().flatten().is_some();
-        if delivery == "pr" && target_branch.is_none() {
-            anyhow::bail!("--delivery pr requires --target-branch to be set");
+        if let Some(message) = self.validate_push_delivery_requirements(
+            repo,
+            push_preference,
+            delivery,
+            target_branch,
+        )? {
+            tracing::error!("{message}");
+            std::process::exit(10);
         }
+
+        let remote_available = repo.default_remote_http_url().ok().flatten().is_some();
 
         match delivery {
             "patch" => {
@@ -1901,6 +1957,20 @@ fn discover_launched_tmux_pane(match_terms: &[&str]) -> Option<LaunchedTmuxPaneM
     }
 
     None
+}
+
+fn launched_session_ids(launch_result: &TaskLaunchResult) -> Result<Vec<String>> {
+    match launch_result {
+        TaskLaunchResult::Success { session_ids, .. } if !session_ids.is_empty() => {
+            Ok(session_ids.clone())
+        }
+        TaskLaunchResult::Success { .. } => {
+            anyhow::bail!("Task manager reported success without launching any sessions")
+        }
+        TaskLaunchResult::Failure { error } => {
+            anyhow::bail!("Failed to launch task via task manager: {}", error)
+        }
+    }
 }
 
 fn list_tmux_panes_for_launch_metadata(socket: &str) -> Result<String> {
@@ -2354,6 +2424,39 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn integration_non_interactive_requires_push_choice_before_session_creation() -> Result<()>
+    {
+        let ah_home_dir = reset_ah_home()?;
+        let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
+
+        let (status, _output, _editor_called) = run_ah_task_create_integration(
+            repo_dir.path(),
+            "push-choice-branch",
+            Some("preflight push validation"),
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            0,
+            Some(ah_home_dir.path()),
+        )?;
+
+        assert_eq!(status.code(), Some(10), "unexpected status: {status:?}");
+
+        let db = ah_local_db::Database::open_default().await?;
+        let tenant_ctx = ah_local_db::TenantContext::default();
+        let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant_ctx);
+
+        assert!(
+            session_store.list().await?.is_empty(),
+            "session records should not be created before push validation succeeds"
+        );
+
+        Ok(())
+    }
+
     /// Tests TaskCreateArgs builder sets all fields correctly.
     #[test]
     fn test_task_create_args_builder() {
@@ -2575,6 +2678,31 @@ mod tests {
             TaskCreateArgs::task_manager_launch_working_copy_mode(&prepared_workspace),
             WorkingCopyMode::InPlace
         );
+    }
+
+    #[test]
+    fn launched_session_ids_rejects_empty_success_results() {
+        let error = launched_session_ids(&TaskLaunchResult::Success {
+            session_ids: Vec::new(),
+            working_dirs: Vec::new(),
+        })
+        .expect_err("empty success should fail");
+
+        assert!(
+            error.to_string().contains("success without launching any sessions"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn launched_session_ids_returns_reported_ids() {
+        let session_ids = launched_session_ids(&TaskLaunchResult::Success {
+            session_ids: vec!["session-123".to_string()],
+            working_dirs: Vec::new(),
+        })
+        .expect("session ids");
+
+        assert_eq!(session_ids, vec!["session-123"]);
     }
 
     #[test]

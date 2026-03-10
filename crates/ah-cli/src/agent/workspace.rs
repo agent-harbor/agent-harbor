@@ -13,7 +13,7 @@
 
 use crate::tui::FsSnapshotsType;
 use ah_domain_types::WorkspacePrepareOutput;
-use ah_fs_snapshots::{FsSnapshotProvider, WorkingCopyMode};
+use ah_fs_snapshots::{FsSnapshotProvider, ProviderCapabilities, WorkingCopyMode};
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::io::{self, Write};
@@ -282,12 +282,25 @@ impl WorkspacePrepareArgs {
             }
         };
 
+        let capabilities = provider.detect_capabilities(&repo_path);
+        let resolved_working_copy =
+            resolve_workspace_prepare_mode(self.working_copy, &capabilities);
+        if resolved_working_copy != self.working_copy {
+            tracing::info!(
+                provider = ?capabilities.kind,
+                requested_mode = ?self.working_copy,
+                resolved_mode = ?resolved_working_copy,
+                "Resolved auto working-copy mode for workspace preparation"
+            );
+        }
+
         // Prepare the isolated workspace
         tracing::debug!(
             "Preparing writable workspace with working copy mode: {:?}",
-            self.working_copy
+            resolved_working_copy
         );
-        let workspace = match provider.prepare_writable_workspace(&repo_path, self.working_copy) {
+        let workspace = match provider.prepare_writable_workspace(&repo_path, resolved_working_copy)
+        {
             Ok(workspace) => {
                 tracing::info!(
                     "Successfully prepared isolated workspace at: {} (mode: {:?}, provider: {:?})",
@@ -367,6 +380,21 @@ impl WorkspacePrepareArgs {
         // Note: Structured output now goes to stdout, tracing provides additional context
 
         Ok(())
+    }
+}
+
+fn resolve_workspace_prepare_mode(
+    requested_mode: WorkingCopyMode,
+    capabilities: &ProviderCapabilities,
+) -> WorkingCopyMode {
+    if requested_mode != WorkingCopyMode::Auto {
+        return requested_mode;
+    }
+
+    if capabilities.supports_cow_overlay {
+        WorkingCopyMode::CowOverlay
+    } else {
+        WorkingCopyMode::Worktree
     }
 }
 
@@ -527,4 +555,51 @@ pub fn ensure_task_branch(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::SnapshotProviderKind;
+    use std::collections::HashMap;
+
+    fn caps(kind: SnapshotProviderKind, supports_cow_overlay: bool) -> ProviderCapabilities {
+        ProviderCapabilities {
+            kind,
+            score: 100,
+            supports_cow_overlay,
+            notes: Vec::new(),
+            metadata: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_workspace_prepare_mode_prefers_cow_overlay_when_supported() {
+        let resolved = resolve_workspace_prepare_mode(
+            WorkingCopyMode::Auto,
+            &caps(SnapshotProviderKind::Zfs, true),
+        );
+
+        assert_eq!(resolved, WorkingCopyMode::CowOverlay);
+    }
+
+    #[test]
+    fn resolve_workspace_prepare_mode_falls_back_to_worktree_without_cow() {
+        let resolved = resolve_workspace_prepare_mode(
+            WorkingCopyMode::Auto,
+            &caps(SnapshotProviderKind::Git, false),
+        );
+
+        assert_eq!(resolved, WorkingCopyMode::Worktree);
+    }
+
+    #[test]
+    fn resolve_workspace_prepare_mode_preserves_explicit_request() {
+        let resolved = resolve_workspace_prepare_mode(
+            WorkingCopyMode::InPlace,
+            &caps(SnapshotProviderKind::AgentFs, true),
+        );
+
+        assert_eq!(resolved, WorkingCopyMode::InPlace);
+    }
 }
