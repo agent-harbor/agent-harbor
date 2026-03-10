@@ -204,11 +204,19 @@ impl ProxyHandle {
                 }
             }
 
-            // Try to connect to the health endpoint
-            let health_url = format!("http://localhost:{}/health", self.port);
+            // Try to connect to the health endpoint.
+            // Use 127.0.0.1 instead of localhost to avoid DNS resolution delays
+            // on macOS where localhost may resolve to IPv6 first.
+            let health_url = format!("http://127.0.0.1:{}/health", self.port);
             let health_check = timeout(HEALTH_CHECK_TIMEOUT, async {
-                // Use reqwest for simple HTTP health checks
-                let client = reqwest::Client::new();
+                // Use a minimal reqwest client configured for HTTP-only health checks.
+                // This avoids the slow TLS certificate loading that happens with
+                // reqwest::Client::new() on macOS.
+                let client = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .expect("Failed to build HTTP client");
                 client.get(&health_url).send().await
             });
 
@@ -299,9 +307,12 @@ impl ProxyHandle {
         }
     }
 
-    /// Get the base URL for the proxy
+    /// Get the base URL for the proxy.
+    ///
+    /// Uses 127.0.0.1 instead of localhost to avoid DNS resolution delays
+    /// on macOS where localhost may resolve to IPv6 first.
     pub fn base_url(&self) -> String {
-        format!("http://localhost:{}", self.port)
+        format!("http://127.0.0.1:{}", self.port)
     }
 
     /// Get the health check URL for the proxy
@@ -345,8 +356,8 @@ mod tests {
         let base_url = format!("http://localhost:{}", port);
         let health_url = format!("{}/health", base_url);
 
-        assert_eq!(base_url, "http://localhost:18081");
-        assert_eq!(health_url, "http://localhost:18081/health");
+        assert_eq!(base_url, "http://127.0.0.1:18081");
+        assert_eq!(health_url, "http://127.0.0.1:18081/health");
     }
 
     /// Tests that port announcement prefix is correctly formatted.
