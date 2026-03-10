@@ -451,6 +451,13 @@ struct AgentSelection {
     instances: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentDirective {
+    Agent(String),
+    Model(String),
+    Instances(u32),
+}
+
 impl TaskCommands {
     /// Execute the task command
     pub async fn run(
@@ -469,6 +476,175 @@ impl TaskCommands {
 }
 
 impl TaskCreateArgs {
+    fn default_model_for_agent(software: AgentSoftware) -> &'static str {
+        match software {
+            // Keep task-launch defaults aligned with the static catalog defaults so a
+            // missing `--model` does not degrade to the literal string "default".
+            AgentSoftware::Codex => "gpt-5.4",
+            AgentSoftware::Claude => "opus",
+            AgentSoftware::Copilot => "claude-sonnet-4.5",
+            AgentSoftware::Gemini => "gemini-2.5-pro",
+            _ => "default",
+        }
+    }
+
+    fn selections_from_directives(directives: &[AgentDirective]) -> Result<Vec<AgentSelection>> {
+        let mut selections: Vec<AgentSelection> = Vec::new();
+        let mut pending_model: Option<String> = None;
+        let mut pending_instances: Option<u32> = None;
+
+        for directive in directives {
+            match directive {
+                AgentDirective::Agent(agent_str) => {
+                    let (software, version) = if let Some((sw, ver)) = agent_str.split_once('@') {
+                        (sw.to_string(), Some(ver.to_string()))
+                    } else {
+                        (agent_str.clone(), None)
+                    };
+
+                    let mut selection = AgentSelection {
+                        software,
+                        version,
+                        model: None,
+                        instances: 1,
+                    };
+
+                    if let Some(model) = pending_model.take() {
+                        selection.model = Some(model);
+                    }
+                    if let Some(instances) = pending_instances.take() {
+                        selection.instances = instances;
+                    }
+
+                    selections.push(selection);
+                }
+                AgentDirective::Model(value) => {
+                    if let Some(last) = selections.last_mut() {
+                        last.model = Some(value.clone());
+                    } else {
+                        pending_model = Some(value.clone());
+                    }
+                }
+                AgentDirective::Instances(value) => {
+                    if let Some(last) = selections.last_mut() {
+                        last.instances = *value;
+                    } else {
+                        pending_instances = Some(*value);
+                    }
+                }
+            }
+        }
+
+        if selections.is_empty() {
+            let mut default_sel = AgentSelection {
+                software: "codex".to_string(),
+                version: None,
+                model: None,
+                instances: 1,
+            };
+            if let Some(model) = pending_model.take() {
+                default_sel.model = Some(model);
+            }
+            if let Some(instances) = pending_instances.take() {
+                default_sel.instances = instances;
+            }
+            selections.push(default_sel);
+        }
+
+        if let Some(model) = pending_model {
+            if let Some(last) = selections.last_mut() {
+                last.model = Some(model);
+            }
+        }
+        if let Some(instances) = pending_instances {
+            if let Some(last) = selections.last_mut() {
+                last.instances = instances;
+            }
+        }
+
+        Ok(selections)
+    }
+
+    fn parse_agents_from_cli_tokens(tokens: &[String]) -> Result<Option<Vec<AgentSelection>>> {
+        let mut directives = Vec::new();
+        let mut idx = 0;
+
+        while idx < tokens.len() {
+            let token = &tokens[idx];
+            if token == "--" {
+                break;
+            }
+
+            if let Some(value) = token.strip_prefix("--agent=") {
+                directives.push(AgentDirective::Agent(value.to_string()));
+                idx += 1;
+                continue;
+            }
+            if let Some(value) = token.strip_prefix("--model=") {
+                directives.push(AgentDirective::Model(value.to_string()));
+                idx += 1;
+                continue;
+            }
+            if let Some(value) = token.strip_prefix("--instances=") {
+                let parsed = value
+                    .parse::<u32>()
+                    .with_context(|| format!("Invalid value for --instances: {value}"))?;
+                directives.push(AgentDirective::Instances(parsed));
+                idx += 1;
+                continue;
+            }
+
+            match token.as_str() {
+                "--agent" => {
+                    let Some(value) = tokens.get(idx + 1) else {
+                        anyhow::bail!("Missing value for --agent");
+                    };
+                    directives.push(AgentDirective::Agent(value.clone()));
+                    idx += 2;
+                }
+                "--model" => {
+                    let Some(value) = tokens.get(idx + 1) else {
+                        anyhow::bail!("Missing value for --model");
+                    };
+                    directives.push(AgentDirective::Model(value.clone()));
+                    idx += 2;
+                }
+                "--instances" => {
+                    let Some(value) = tokens.get(idx + 1) else {
+                        anyhow::bail!("Missing value for --instances");
+                    };
+                    let parsed = value
+                        .parse::<u32>()
+                        .with_context(|| format!("Invalid value for --instances: {value}"))?;
+                    directives.push(AgentDirective::Instances(parsed));
+                    idx += 2;
+                }
+                _ => {
+                    idx += 1;
+                }
+            }
+        }
+
+        if directives.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(Self::selections_from_directives(&directives)?))
+    }
+
+    fn parse_agents_from_process_args() -> Result<Option<Vec<AgentSelection>>> {
+        let argv: Vec<String> = std::env::args().collect();
+        let Some(start_idx) = argv
+            .windows(2)
+            .position(|window| window == ["task", "create"])
+            .map(|idx| idx + 2)
+        else {
+            return Ok(None);
+        };
+
+        Self::parse_agents_from_cli_tokens(&argv[start_idx..])
+    }
+
     /// Execute the task creation
     pub async fn run(
         self,
@@ -666,7 +842,7 @@ impl TaskCreateArgs {
                         software: AgentSoftware::Codex,
                         version: "latest".to_string(),
                     },
-                    model: "default".to_string(),
+                    model: Self::default_model_for_agent(AgentSoftware::Codex).to_string(),
                     count: 1,
                     settings: HashMap::new(),
                     display_name: None,
@@ -1012,7 +1188,8 @@ impl TaskCreateArgs {
 
     /// Resolve agent selections from CLI flags or config defaults.
     fn resolve_agents(&self, resolved_config: &serde_json::Value) -> Result<Vec<AgentSelection>> {
-        let mut selections = self.parse_agents()?;
+        let mut selections =
+            Self::parse_agents_from_process_args()?.unwrap_or(self.parse_agents()?);
         if self.agents.is_empty() && self.models.is_empty() && self.instances.is_empty() {
             if let Some(cfg_agents) = Self::default_agents_from_config(resolved_config)? {
                 selections = cfg_agents;
@@ -1384,7 +1561,10 @@ impl TaskCreateArgs {
             .iter()
             .map(|sel| {
                 let software = Self::agent_software_from_str(&sel.software)?;
-                let model = sel.model.clone().unwrap_or_else(|| "default".to_string());
+                let model = sel
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| Self::default_model_for_agent(software).to_string());
                 let version = sel.version.clone().unwrap_or_else(|| "latest".to_string());
                 Ok(AgentChoice {
                     agent: AgentSoftwareBuild { software, version },
@@ -1822,98 +2002,11 @@ impl TaskCreateArgs {
     /// - `--model` and `--instances` apply to the most recent selection; if provided before any agent, they apply to the first implicit/default agent later.
     /// - Instances default to 1.
     fn parse_agents(&self) -> Result<Vec<AgentSelection>> {
-        let mut selections: Vec<AgentSelection> = Vec::new();
-
-        // Pending model/instances before first agent should attach to the first selection (implicit default)
-        let mut pending_model: Option<String> = None;
-        let mut pending_instances: Option<u32> = None;
-
-        let push_selection = |sel: AgentSelection, selections: &mut Vec<AgentSelection>| {
-            selections.push(sel);
-        };
-
-        // Helper to apply a model/instances to the last selection or pending
-        let apply_model =
-            |value: &str, selections: &mut Vec<AgentSelection>, pending: &mut Option<String>| {
-                if let Some(last) = selections.last_mut() {
-                    last.model = Some(value.to_string());
-                } else {
-                    *pending = Some(value.to_string());
-                }
-            };
-
-        let apply_instances =
-            |value: u32, selections: &mut Vec<AgentSelection>, pending: &mut Option<u32>| {
-                if let Some(last) = selections.last_mut() {
-                    last.instances = value;
-                } else {
-                    *pending = Some(value);
-                }
-            };
-
-        for agent_str in &self.agents {
-            let (software, version) = if let Some((sw, ver)) = agent_str.split_once('@') {
-                (sw.to_string(), Some(ver.to_string()))
-            } else {
-                (agent_str.clone(), None)
-            };
-
-            let mut selection = AgentSelection {
-                software,
-                version,
-                model: None,
-                instances: 1,
-            };
-
-            if let Some(model) = pending_model.take() {
-                selection.model = Some(model);
-            }
-            if let Some(instances) = pending_instances.take() {
-                selection.instances = instances;
-            }
-
-            push_selection(selection, &mut selections);
-        }
-
-        // Apply models in order to last selection; if none exist yet, they get recorded as pending.
-        for model in &self.models {
-            apply_model(model, &mut selections, &mut pending_model);
-        }
-
-        for inst in &self.instances {
-            apply_instances(*inst, &mut selections, &mut pending_instances);
-        }
-
-        // If no agents were specified, create one default selection and attach pending model/instances
-        if selections.is_empty() {
-            let mut default_sel = AgentSelection {
-                software: "codex".to_string(),
-                version: None,
-                model: None,
-                instances: 1,
-            };
-            if let Some(model) = pending_model.take() {
-                default_sel.model = Some(model);
-            }
-            if let Some(instances) = pending_instances.take() {
-                default_sel.instances = instances;
-            }
-            selections.push(default_sel);
-        }
-
-        // If models or instances remain pending, apply to last selection
-        if let Some(model) = pending_model {
-            if let Some(last) = selections.last_mut() {
-                last.model = Some(model);
-            }
-        }
-        if let Some(instances) = pending_instances {
-            if let Some(last) = selections.last_mut() {
-                last.instances = instances;
-            }
-        }
-
-        Ok(selections)
+        let mut directives = Vec::new();
+        directives.extend(self.agents.iter().cloned().map(AgentDirective::Agent));
+        directives.extend(self.models.iter().cloned().map(AgentDirective::Model));
+        directives.extend(self.instances.iter().copied().map(AgentDirective::Instances));
+        Self::selections_from_directives(&directives)
     }
 }
 
@@ -3004,6 +3097,67 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_agents_from_cli_tokens_preserves_arena_flag_order() {
+        let tokens = vec![
+            "arena-branch".to_string(),
+            "--arena".to_string(),
+            "--agent".to_string(),
+            "codex".to_string(),
+            "--model".to_string(),
+            "gpt-5.4".to_string(),
+            "--agent".to_string(),
+            "claude".to_string(),
+            "--model".to_string(),
+            "opus".to_string(),
+        ];
+
+        let selections = TaskCreateArgs::parse_agents_from_cli_tokens(&tokens)
+            .expect("ordered parse")
+            .expect("agent directives present");
+
+        assert_eq!(
+            selections,
+            vec![
+                AgentSelection {
+                    software: "codex".to_string(),
+                    version: None,
+                    model: Some("gpt-5.4".to_string()),
+                    instances: 1
+                },
+                AgentSelection {
+                    software: "claude".to_string(),
+                    version: None,
+                    model: Some("opus".to_string()),
+                    instances: 1
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn test_agent_choice_conversion_uses_agent_specific_default_models() {
+        let args = base_task_args();
+        let selections = vec![
+            AgentSelection {
+                software: "codex".to_string(),
+                version: None,
+                model: None,
+                instances: 1,
+            },
+            AgentSelection {
+                software: "claude".to_string(),
+                version: None,
+                model: None,
+                instances: 1,
+            },
+        ];
+
+        let mapped = args.agent_choices_from_selection(&selections).expect("map agents");
+        assert_eq!(mapped[0].model, "gpt-5.4");
+        assert_eq!(mapped[1].model, "opus");
     }
 
     /// Tests default-agents config parsing extracts agent selections.
