@@ -25,7 +25,9 @@
 
 use std::path::Path;
 
+use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{BuildConfig, StartingPoint, StartingPointKind};
+use ah_fs_snapshots_traits::PreparedWorkspace;
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
 use ah_starting_point::StartingPointProvider;
 use anyhow::{Context, Result};
@@ -50,6 +52,8 @@ pub enum StartingPointsCommands {
     Create(CreateArgs),
     /// Delete a starting point and reclaim disk space
     Delete(DeleteArgs),
+    /// Capture the current workspace state as a dirty starting point
+    Capture(CaptureArgs),
 }
 
 /// Arguments for `ah starting-points list`.
@@ -121,6 +125,26 @@ pub struct CreateArgs {
     pub json: bool,
 }
 
+/// Arguments for `ah starting-points capture`.
+///
+/// Captures the current workspace state (including uncommitted changes,
+/// build artifacts, and developer-specific files) as a dirty starting
+/// point. This allows agent sessions to be launched from the exact
+/// state of a developer's working copy.
+#[derive(Debug, Clone, Args)]
+pub struct CaptureArgs {
+    /// Path to the workspace to capture (current directory if not specified)
+    pub repo: Option<String>,
+
+    /// Human-readable label for the captured starting point
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
 impl StartingPointsArgs {
     /// Dispatch to the appropriate subcommand.
     pub async fn run(self) -> Result<()> {
@@ -129,6 +153,7 @@ impl StartingPointsArgs {
             StartingPointsCommands::Show(args) => args.run().await,
             StartingPointsCommands::Create(args) => args.run().await,
             StartingPointsCommands::Delete(args) => args.run().await,
+            StartingPointsCommands::Capture(args) => args.run().await,
         }
     }
 }
@@ -375,6 +400,131 @@ impl CreateArgs {
 
         Ok(())
     }
+}
+
+/// Size threshold (in bytes) above which a warning is emitted about the
+/// working copy being large. Currently set to 1 GiB.
+const LARGE_WORKSPACE_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
+
+impl CaptureArgs {
+    /// Execute the capture command, constructing a default `HostFsStartingPointProvider`.
+    ///
+    /// This is the production entry point. It creates a `GitProvider` with
+    /// default configuration and delegates to [`run_with_provider`].
+    pub async fn run(&self) -> Result<()> {
+        let git_provider = ah_fs_snapshots::GitProvider::default();
+        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
+        self.run_with_provider(&provider).await
+    }
+
+    /// Execute the capture command against the given provider.
+    ///
+    /// This method is the main entry point for testing: callers can pass a
+    /// provider backed by a temp-dir-configured `GitProvider` instead of
+    /// requiring the default on-disk layout.
+    ///
+    /// The capture flow:
+    /// 1. Resolve the workspace path (from args or current directory).
+    /// 2. Warn if the working copy is larger than [`LARGE_WORKSPACE_THRESHOLD_BYTES`].
+    /// 3. Construct an in-place [`PreparedWorkspace`] wrapping the path.
+    /// 4. Call `provider.capture_dirty(&workspace)` to snapshot the current state.
+    /// 5. Output the resulting starting point metadata.
+    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+        // Step 1: Resolve the workspace path.
+        let repo_path = match &self.repo {
+            Some(p) => std::fs::canonicalize(p)
+                .with_context(|| format!("Failed to resolve workspace path: {p}"))?,
+            None => std::env::current_dir().context("Failed to determine current directory")?,
+        };
+
+        // If --label is provided, note it in progress output.
+        if let Some(ref label) = self.label {
+            eprintln!("Label: {label}");
+        }
+
+        // Step 2: Warn about large working copies.
+        // We use a best-effort size check; failures are silently ignored since
+        // the capture should proceed regardless of whether we can measure the size.
+        if let Ok(size) = estimate_directory_size(&repo_path) {
+            if size > LARGE_WORKSPACE_THRESHOLD_BYTES {
+                eprintln!(
+                    "Warning: workspace is large ({}) — capture may take a while.",
+                    format_size(size as i64)
+                );
+            }
+        }
+
+        eprintln!("Capturing workspace at {}...", repo_path.display());
+
+        // Step 3: Construct an in-place PreparedWorkspace.
+        // The provider's `capture_dirty` method calls `snapshot_now` on this
+        // workspace, which snapshots the directory contents as they currently
+        // exist (including uncommitted changes).
+        let workspace = PreparedWorkspace {
+            exec_path: repo_path.to_path_buf(),
+            working_copy: WorkingCopyMode::InPlace,
+            provider: SnapshotProviderKind::Git,
+            cleanup_token: String::new(), // No cleanup needed for in-place workspaces.
+        };
+
+        // Step 4: Capture the dirty starting point.
+        let sp = provider
+            .capture_dirty(&workspace)
+            .await
+            .context("Failed to capture workspace as dirty starting point")?;
+
+        eprintln!("Captured starting point: {}", sp.id);
+
+        // Step 5: Output the result.
+        if self.json {
+            let output = format_create_json(&sp);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output)
+                    .context("Failed to serialize starting point as JSON")?
+            );
+        } else {
+            print!("{}", format_create_text(&sp));
+        }
+
+        Ok(())
+    }
+}
+
+/// Estimate the total size (in bytes) of a directory by recursively walking
+/// its contents using `std::fs::read_dir`.
+///
+/// Symbolic links are not followed. Errors for individual entries are
+/// silently skipped — this is a best-effort heuristic used only for the
+/// large-workspace warning, not for correctness-critical code paths.
+fn estimate_directory_size(dir: &Path) -> Result<u64> {
+    let mut total: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(current) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(_) => continue, // Skip unreadable directories.
+        };
+
+        for entry in entries.flatten() {
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
+            } else if ft.is_dir() {
+                stack.push(entry.path());
+            }
+            // Symlinks are intentionally skipped to avoid double-counting.
+        }
+    }
+
+    Ok(total)
 }
 
 /// Resolve the HEAD commit of a local git repository by running
