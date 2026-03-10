@@ -1,0 +1,79 @@
+#+TITLE: MUX-TUI Decoupling Status
+#+DESCRIPTION: Decouple tmux/zellij-specific code from tui.rs; move to Multiplexer trait
+#+STATUS: complete
+#+CREATED: 2026-03-10
+
+* Milestone 0: Move build_dashboard_switch_command to ah-mux          :DONE:
+  - [X] Moved function body from ah-tui/session_viewer_model.rs to ah-mux/tmux.rs
+  - [X] Re-export in session_viewer_model.rs delegates to ah_mux::tmux
+  - [X] Updated import in ah-cli/tui.rs
+
+* Milestone 1: Extend the Multiplexer Trait                           :DONE:
+  - [X] Added SessionSetupOptions type
+  - [X] Added SessionSetupResult type with Debug impl
+  - [X] Added AttachOutcome enum
+  - [X] Added prepare_session() default trait method
+  - [X] Added attach_or_switch_session() default trait method
+  - [X] Added install_runtime_bindings() default trait method
+
+* Milestone 2: Implement for TmuxMultiplexer                          :DONE:
+  - [X] install_truecolor_pre_attach() (moved from tui.rs)
+  - [X] install_truecolor_support() (moved from tui.rs)
+  - [X] install_dashboard_shortcut() (moved from tui.rs)
+  - [X] install_mouse_bindings() (moved from tui.rs)
+  - [X] client_termname() (moved from tui.rs)
+  - [X] client_version() (moved from tui.rs)
+  - [X] server_version() (moved from tui.rs)
+  - [X] server_pid() (moved from tui.rs)
+  - [X] server_executable() (moved from tui.rs)
+  - [X] escape_tmux_formats_for_binding() as module-level fn
+  - [X] prepare_session trait impl (calls install_truecolor_pre_attach)
+  - [X] attach_or_switch_session trait impl (full TTY detection + attach logic)
+  - [X] install_runtime_bindings trait impl
+
+* Milestone 3: Implement for ZellijMultiplexer                        :DONE:
+  - [X] generate_session_config() (moved from tui.rs)
+  - [X] prepare_session trait impl (KDL config + temp file + extra_env)
+  - [X] attach_or_switch_session trait impl (returns NotApplicable)
+  - [X] install_runtime_bindings trait impl (rename tab to ah-dashboard)
+
+* Milestone 4: Refactor tui.rs to be multiplexer-agnostic             :DONE:
+  - [X] Rewrote create_and_enter_multiplexer_session() using trait methods
+  - [X] Rewrote run_dashboard_with_runtime_bindings() to detect mux from env
+  - [X] Fixed pre-existing compilation bugs (test_socket -> socket, missing env field)
+  - [X] Deleted ~606 lines of moved helper functions
+  - [X] Updated existing tests to use TmuxMultiplexer methods
+  - [X] Fixed stale run_dashboard_with_tmux_runtime_bindings reference
+
+* Milestone 5: Test Matrix (tmux + zellij)                            :DONE:
+  - [X] Added rstest to ah-mux dev-dependencies
+  - [X] Created crates/ah-mux/tests/lifecycle_tests.rs
+  - [X] test_prepare_session_default_options (tmux + zellij)
+  - [X] test_prepare_session_tmux_truecolor
+  - [X] test_prepare_session_zellij_config_generation
+  - [X] test_attach_or_switch_session_no_tty (tmux + zellij)
+  - [X] test_attach_zellij_always_not_applicable
+  - [X] test_install_runtime_bindings_no_session (tmux + zellij)
+  - [X] test_session_setup_result_default
+  - [X] test_attach_outcome_equality
+  - [X] All 11 tests pass
+
+* Verification Checklist
+  - [X] cargo check -p ah-mux compiles
+  - [X] cargo check -p ah-mux-core compiles
+  - [X] No tui.rs errors from cargo check -p ah-cli
+  - [X] All 11 lifecycle tests pass
+  - [X] Existing tui.rs tests updated to use new methods
+  - [ ] just test-rust (pending - pre-existing failures in other crates)
+  - [ ] just lint-rust (pending - pre-existing failures in other crates)
+  - [ ] prek run (pending)
+
+* Files Changed
+  - crates/ah-mux-core/src/lib.rs (trait extension + new types)
+  - crates/ah-mux/src/tmux.rs (lifecycle implementations + helpers)
+  - crates/ah-mux/src/zellij.rs (lifecycle implementations)
+  - crates/ah-mux/src/iterm2.rs (fix missing env field)
+  - crates/ah-mux/Cargo.toml (libc to deps, rstest to dev-deps)
+  - crates/ah-cli/src/tui.rs (refactored to multiplexer-agnostic)
+  - crates/ah-tui/src/view_model/session_viewer_model.rs (delegate to ah-mux)
+  - crates/ah-mux/tests/lifecycle_tests.rs (new test file)
