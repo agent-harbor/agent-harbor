@@ -34,6 +34,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod mock;
 pub mod orchestrator;
 
 pub use orchestrator::*;

@@ -1,0 +1,808 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Mock VM orchestrator for unit and integration testing.
+//!
+//! [`MockVmOrchestrator`] simulates VM lifecycle operations entirely in memory
+//! without any actual hypervisor or VM backend. It implements the
+//! [`VmOrchestrator`] trait and provides:
+//!
+//! - **In-memory VM lifecycle**: create, start, stop, and delete VMs with
+//!   proper state transitions and validation.
+//! - **Configurable exec responses**: push pre-configured [`ExecResult`]
+//!   values that are returned in FIFO order by [`VmOrchestrator::exec`].
+//! - **Method call tracking**: every trait method invocation is recorded as a
+//!   [`MethodCall`], enabling test assertions on call order, arguments, and
+//!   frequency.
+//! - **In-memory snapshot support**: snapshots are stored as named references
+//!   to VM state, supporting create/restore/list operations.
+//!
+//! # Thread safety
+//!
+//! All mutable state is protected by [`std::sync::Mutex`] behind [`Arc`],
+//! making the mock `Send + Sync` as required by the trait. The synchronous
+//! `Mutex` is used intentionally because the [`VmOrchestrator`] trait is
+//! synchronous.
+//!
+//! # Example
+//!
+//! ```rust
+//! use ah_vm::mock::MockVmOrchestrator;
+//! use ah_vm::{VmOrchestrator, VmCreateOptions, VmState, ExecOptions, ExecResult};
+//!
+//! let mock = MockVmOrchestrator::new().with_image("ubuntu:22.04");
+//!
+//! let vm_id = mock.create_vm(&VmCreateOptions {
+//!     name: Some("test-vm"),
+//!     image: "ubuntu:22.04",
+//!     cpus: None, memory_mb: None, disk_gb: None,
+//!     mounts: vec![], cloud_init: None,
+//! }).unwrap();
+//!
+//! mock.start_vm(&vm_id).unwrap();
+//!
+//! // Configure a custom exec response.
+//! mock.push_exec_response(ExecResult {
+//!     exit_code: 0,
+//!     stdout: b"hello\n".to_vec(),
+//!     stderr: vec![],
+//! });
+//!
+//! let result = mock.exec(&vm_id, &["echo", "hello"], &ExecOptions::default()).unwrap();
+//! assert_eq!(result.stdout, b"hello\n");
+//!
+//! // Verify recorded method calls.
+//! assert!(mock.calls_for("exec").len() == 1);
+//! ```
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::{
+    ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo, VmOrchestrator,
+    VmState,
+};
+
+// ---------------------------------------------------------------------------
+// Supporting types
+// ---------------------------------------------------------------------------
+
+/// A mock VM stored in memory.
+///
+/// Tracks the VM's metadata ([`VmInfo`]) and any named snapshots taken for
+/// this VM.
+struct MockVm {
+    /// Current VM metadata and state.
+    info: VmInfo,
+    /// Named snapshots stored for this VM, keyed by snapshot name.
+    /// The value is the snapshot identifier string returned to callers.
+    snapshots: HashMap<String, String>,
+}
+
+/// Record of a single method invocation on [`MockVmOrchestrator`].
+///
+/// Tests can inspect these records (via [`MockVmOrchestrator::calls`] or
+/// [`MockVmOrchestrator::calls_for`]) to assert that the correct methods
+/// were called with the expected arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodCall {
+    /// The name of the method that was called (e.g., `"create_vm"`,
+    /// `"start_vm"`, `"exec"`).
+    pub method: String,
+
+    /// Stringified arguments passed to the method. The exact format depends
+    /// on the method; typically VM IDs, command strings, and option summaries
+    /// are included.
+    pub args: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
+// MockVmOrchestrator
+// ---------------------------------------------------------------------------
+
+/// Mock VM orchestrator for unit testing.
+///
+/// Simulates VM lifecycle entirely in memory without any actual hypervisor.
+/// Method calls are recorded for assertion in tests, and exec responses can
+/// be pre-configured to return specific results.
+///
+/// See the [module-level documentation](self) for usage examples.
+pub struct MockVmOrchestrator {
+    /// VMs stored in memory, keyed by [`VmId`].
+    vms: Arc<Mutex<HashMap<VmId, MockVm>>>,
+    /// Available images that can be used with [`VmOrchestrator::create_vm`].
+    images: Arc<Mutex<Vec<String>>>,
+    /// Recorded method calls, in chronological order.
+    calls: Arc<Mutex<Vec<MethodCall>>>,
+    /// Pre-configured exec responses, consumed in FIFO order.
+    exec_responses: Arc<Mutex<Vec<ExecResult>>>,
+    /// Monotonic counter for generating unique VM IDs.
+    next_id: AtomicU64,
+    /// Monotonic counter for generating unique snapshot IDs.
+    next_snapshot_id: AtomicU64,
+    /// Base SSH port for generated SSH endpoints. Each VM gets a unique port
+    /// by adding its numeric ID to this base.
+    ssh_base_port: u16,
+}
+
+impl MockVmOrchestrator {
+    /// Create a new mock orchestrator with no images and no VMs.
+    pub fn new() -> Self {
+        Self {
+            vms: Arc::new(Mutex::new(HashMap::new())),
+            images: Arc::new(Mutex::new(Vec::new())),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            exec_responses: Arc::new(Mutex::new(Vec::new())),
+            next_id: AtomicU64::new(1),
+            next_snapshot_id: AtomicU64::new(1),
+            ssh_base_port: 2200,
+        }
+    }
+
+    /// Add an image to the available images list (builder pattern).
+    ///
+    /// Images added here will be returned by [`VmOrchestrator::list_images`]
+    /// and accepted by [`VmOrchestrator::create_vm`].
+    pub fn with_image(self, image: &str) -> Self {
+        self.images.lock().expect("lock poisoned").push(image.to_owned());
+        self
+    }
+
+    /// Push an exec response to the FIFO queue.
+    ///
+    /// The next call to [`VmOrchestrator::exec`] on a running VM will return
+    /// this result. When the queue is empty, exec returns a default success
+    /// response (exit code 0, empty stdout/stderr).
+    pub fn push_exec_response(&self, result: ExecResult) {
+        self.exec_responses.lock().expect("lock poisoned").push(result);
+    }
+
+    /// Get a clone of all recorded method calls, in chronological order.
+    pub fn calls(&self) -> Vec<MethodCall> {
+        self.calls.lock().expect("lock poisoned").clone()
+    }
+
+    /// Get recorded method calls filtered by method name.
+    pub fn calls_for(&self, method: &str) -> Vec<MethodCall> {
+        self.calls
+            .lock()
+            .expect("lock poisoned")
+            .iter()
+            .filter(|c| c.method == method)
+            .cloned()
+            .collect()
+    }
+
+    /// Clear all recorded method calls.
+    pub fn clear_calls(&self) {
+        self.calls.lock().expect("lock poisoned").clear();
+    }
+
+    /// Get the number of VMs currently managed by this mock orchestrator.
+    pub fn vm_count(&self) -> usize {
+        self.vms.lock().expect("lock poisoned").len()
+    }
+
+    /// Record a method call with the given name and arguments.
+    fn record(&self, method: &str, args: Vec<String>) {
+        self.calls.lock().expect("lock poisoned").push(MethodCall {
+            method: method.to_owned(),
+            args,
+        });
+    }
+
+    /// Generate the next unique VM ID (e.g., `"mock-vm-1"`, `"mock-vm-2"`).
+    fn next_vm_id(&self) -> VmId {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("mock-vm-{n}")
+    }
+
+    /// Generate the next unique snapshot ID (e.g., `"mock-snap-1"`).
+    fn next_snap_id(&self) -> String {
+        let n = self.next_snapshot_id.fetch_add(1, Ordering::Relaxed);
+        format!("mock-snap-{n}")
+    }
+
+    /// Require that a VM exists and return a mutable reference to it via a
+    /// closure. This avoids holding the lock across the entire method body.
+    ///
+    /// Returns [`VmError::NotFound`] if the VM does not exist.
+    fn with_vm<F, R>(&self, vm: &VmId, f: F) -> Result<R, VmError>
+    where
+        F: FnOnce(&mut MockVm) -> Result<R, VmError>,
+    {
+        let mut vms = self.vms.lock().expect("lock poisoned");
+        let mock_vm = vms.get_mut(vm).ok_or_else(|| VmError::NotFound(vm.clone()))?;
+        f(mock_vm)
+    }
+
+    /// Require that a VM exists and is in the [`VmState::Running`] state.
+    ///
+    /// Returns [`VmError::NotFound`] if the VM does not exist, or
+    /// [`VmError::OperationFailed`] if the VM is not running.
+    fn require_running(&self, vm: &VmId) -> Result<(), VmError> {
+        self.with_vm(vm, |mock_vm| {
+            if mock_vm.info.state != VmState::Running {
+                return Err(VmError::OperationFailed(format!(
+                    "VM {vm} is not running (state: {})",
+                    mock_vm.info.state
+                )));
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Default for MockVmOrchestrator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VmOrchestrator implementation
+// ---------------------------------------------------------------------------
+
+impl VmOrchestrator for MockVmOrchestrator {
+    fn id(&self) -> &'static str {
+        "mock"
+    }
+
+    fn name(&self) -> &'static str {
+        "Mock VM Orchestrator"
+    }
+
+    fn supported_platforms(&self) -> &'static [&'static str] {
+        &["linux", "macos", "windows"]
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn list_images(&self) -> Result<Vec<String>, VmError> {
+        self.record("list_images", vec![]);
+        Ok(self.images.lock().expect("lock poisoned").clone())
+    }
+
+    fn create_vm(&self, opts: &VmCreateOptions) -> Result<VmId, VmError> {
+        self.record(
+            "create_vm",
+            vec![
+                format!("image={}", opts.image),
+                format!("name={}", opts.name.unwrap_or("<auto>")),
+            ],
+        );
+
+        // If a name is provided, check for duplicates.
+        if let Some(name) = opts.name {
+            let vms = self.vms.lock().expect("lock poisoned");
+            if vms.values().any(|vm| vm.info.name == name) {
+                return Err(VmError::AlreadyExists(name.to_owned()));
+            }
+        }
+
+        let vm_id = self.next_vm_id();
+        let vm_name = opts.name.unwrap_or(&vm_id).to_owned();
+
+        // Compute a unique SSH port for this VM based on the numeric suffix.
+        let numeric_id: u64 =
+            vm_id.strip_prefix("mock-vm-").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let ssh_port = self.ssh_base_port.saturating_add(numeric_id as u16);
+
+        let info = VmInfo {
+            id: vm_id.clone(),
+            name: vm_name,
+            state: VmState::Stopped,
+            arch: Some("x86_64".to_owned()),
+            os: Some("linux".to_owned()),
+            ssh_endpoint: Some(SshEndpoint {
+                host: "127.0.0.1".to_owned(),
+                port: ssh_port,
+                user: "root".to_owned(),
+                identity_file: None,
+            }),
+        };
+
+        let mock_vm = MockVm {
+            info,
+            snapshots: HashMap::new(),
+        };
+
+        self.vms.lock().expect("lock poisoned").insert(vm_id.clone(), mock_vm);
+        Ok(vm_id)
+    }
+
+    fn start_vm(&self, vm: &VmId) -> Result<(), VmError> {
+        self.record("start_vm", vec![vm.clone()]);
+
+        self.with_vm(vm, |mock_vm| {
+            // Idempotent: already running is a no-op.
+            if mock_vm.info.state == VmState::Running {
+                return Ok(());
+            }
+            mock_vm.info.state = VmState::Running;
+            Ok(())
+        })
+    }
+
+    fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+        self.record("stop_vm", vec![vm.clone(), format!("force={force}")]);
+
+        self.with_vm(vm, |mock_vm| {
+            // Idempotent: already stopped is a no-op.
+            if mock_vm.info.state == VmState::Stopped {
+                return Ok(());
+            }
+            mock_vm.info.state = VmState::Stopped;
+            Ok(())
+        })
+    }
+
+    fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
+        self.record("delete_vm", vec![vm.clone(), format!("force={force}")]);
+
+        let mut vms = self.vms.lock().expect("lock poisoned");
+        let mock_vm = vms.get(vm).ok_or_else(|| VmError::NotFound(vm.clone()))?;
+
+        // If not force and the VM is running, refuse to delete.
+        if !force && mock_vm.info.state == VmState::Running {
+            return Err(VmError::OperationFailed(format!(
+                "cannot delete running VM {vm} without force=true"
+            )));
+        }
+
+        vms.remove(vm);
+        Ok(())
+    }
+
+    fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
+        self.record("get_vm", vec![vm.clone()]);
+
+        let vms = self.vms.lock().expect("lock poisoned");
+        vms.get(vm).map(|m| m.info.clone()).ok_or_else(|| VmError::NotFound(vm.clone()))
+    }
+
+    fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
+        self.record("list_vms", vec![]);
+
+        let vms = self.vms.lock().expect("lock poisoned");
+        Ok(vms.values().map(|m| m.info.clone()).collect())
+    }
+
+    fn exec(&self, vm: &VmId, cmd: &[&str], _opts: &ExecOptions) -> Result<ExecResult, VmError> {
+        // Verify VM exists and is running before recording the call, so
+        // that failed calls on non-existent/stopped VMs are not recorded.
+        self.require_running(vm)?;
+
+        self.record("exec", {
+            let mut args = vec![vm.clone()];
+            args.extend(cmd.iter().map(|s| (*s).to_owned()));
+            args
+        });
+
+        // Return the next pre-configured response, or a default success.
+        let response = self.exec_responses.lock().expect("lock poisoned").first().cloned();
+        if response.is_some() {
+            // Remove the first element (FIFO).
+            self.exec_responses.lock().expect("lock poisoned").remove(0);
+        }
+        Ok(response.unwrap_or(ExecResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }))
+    }
+
+    fn copy_to_vm(&self, vm: &VmId, host_path: &Path, guest_path: &str) -> Result<(), VmError> {
+        self.require_running(vm)?;
+
+        self.record(
+            "copy_to_vm",
+            vec![
+                vm.clone(),
+                host_path.display().to_string(),
+                guest_path.to_owned(),
+            ],
+        );
+
+        Ok(())
+    }
+
+    fn copy_from_vm(&self, vm: &VmId, guest_path: &str, host_path: &Path) -> Result<(), VmError> {
+        self.require_running(vm)?;
+
+        self.record(
+            "copy_from_vm",
+            vec![
+                vm.clone(),
+                guest_path.to_owned(),
+                host_path.display().to_string(),
+            ],
+        );
+
+        Ok(())
+    }
+
+    fn ssh_endpoint(&self, vm: &VmId) -> Result<SshEndpoint, VmError> {
+        self.record("ssh_endpoint", vec![vm.clone()]);
+
+        self.with_vm(vm, |mock_vm| {
+            if mock_vm.info.state != VmState::Running {
+                return Err(VmError::SshFailed(format!(
+                    "VM {vm} is not running (state: {})",
+                    mock_vm.info.state
+                )));
+            }
+            mock_vm
+                .info
+                .ssh_endpoint
+                .clone()
+                .ok_or_else(|| VmError::SshFailed(format!("no SSH endpoint configured for {vm}")))
+        })
+    }
+
+    fn snapshot(&self, vm: &VmId, name: &str) -> Result<String, VmError> {
+        self.record("snapshot", vec![vm.clone(), name.to_owned()]);
+
+        self.with_vm(vm, |mock_vm| {
+            let snap_id = self.next_snap_id();
+            mock_vm.snapshots.insert(name.to_owned(), snap_id.clone());
+            Ok(snap_id)
+        })
+    }
+
+    fn restore_snapshot(&self, vm: &VmId, snapshot_name: &str) -> Result<(), VmError> {
+        self.record(
+            "restore_snapshot",
+            vec![vm.clone(), snapshot_name.to_owned()],
+        );
+
+        self.with_vm(vm, |mock_vm| {
+            if !mock_vm.snapshots.contains_key(snapshot_name) {
+                return Err(VmError::NotFound(format!(
+                    "snapshot '{snapshot_name}' not found for VM {vm}",
+                    vm = mock_vm.info.id
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    fn list_snapshots(&self, vm: &VmId) -> Result<Vec<String>, VmError> {
+        self.record("list_snapshots", vec![vm.clone()]);
+
+        self.with_vm(vm, |mock_vm| {
+            Ok(mock_vm.snapshots.keys().cloned().collect())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ExecOptions, ExecResult, VmCreateOptions, VmError, VmOrchestrator, VmState};
+
+    /// Helper to create default [`VmCreateOptions`] with the given image.
+    fn create_opts(image: &str) -> VmCreateOptions<'_> {
+        VmCreateOptions {
+            name: None,
+            image,
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        }
+    }
+
+    /// Helper to create [`VmCreateOptions`] with a specific name.
+    fn create_opts_named<'a>(image: &'a str, name: &'a str) -> VmCreateOptions<'a> {
+        VmCreateOptions {
+            name: Some(name),
+            image,
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            cloud_init: None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // test_mock_vm_orchestrator_lifecycle
+    // -----------------------------------------------------------------------
+
+    /// Verify that the mock orchestrator handles the full VM lifecycle
+    /// correctly, including state transitions, edge cases, and method call
+    /// recording.
+    ///
+    /// Covers:
+    /// - Create VM -> Stopped state
+    /// - Start VM -> Running state
+    /// - Stop VM -> Stopped state
+    /// - Delete VM -> removed from store
+    /// - Duplicate name -> AlreadyExists
+    /// - Start already running -> Ok (idempotent)
+    /// - Stop already stopped -> Ok (idempotent)
+    /// - Operations on non-existent VM -> NotFound
+    /// - Delete running VM without force -> error
+    /// - Delete running VM with force -> Ok
+    /// - list_vms and list_images
+    /// - Snapshot create/list/restore
+    #[test]
+    fn test_mock_vm_orchestrator_lifecycle() {
+        let mock = MockVmOrchestrator::new().with_image("ubuntu:22.04");
+
+        // -- Metadata methods --
+        assert_eq!(mock.id(), "mock");
+        assert_eq!(mock.name(), "Mock VM Orchestrator");
+        assert_eq!(mock.supported_platforms(), &["linux", "macos", "windows"]);
+        assert!(mock.is_available());
+
+        // -- List images --
+        let images = mock.list_images().unwrap();
+        assert_eq!(images, vec!["ubuntu:22.04"]);
+
+        // -- Create VM (Stopped state) --
+        let vm_id = mock.create_vm(&create_opts("ubuntu:22.04")).unwrap();
+        assert_eq!(mock.vm_count(), 1);
+        let info = mock.get_vm(&vm_id).unwrap();
+        assert_eq!(info.state, VmState::Stopped);
+        assert_eq!(info.id, vm_id);
+
+        // -- Start VM (Running state) --
+        mock.start_vm(&vm_id).unwrap();
+        assert_eq!(mock.get_vm(&vm_id).unwrap().state, VmState::Running);
+
+        // -- Start already running -> Ok (idempotent) --
+        mock.start_vm(&vm_id).unwrap();
+        assert_eq!(mock.get_vm(&vm_id).unwrap().state, VmState::Running);
+
+        // -- Stop VM (Stopped state) --
+        mock.stop_vm(&vm_id, false).unwrap();
+        assert_eq!(mock.get_vm(&vm_id).unwrap().state, VmState::Stopped);
+
+        // -- Stop already stopped -> Ok (idempotent) --
+        mock.stop_vm(&vm_id, false).unwrap();
+        assert_eq!(mock.get_vm(&vm_id).unwrap().state, VmState::Stopped);
+
+        // -- Delete VM --
+        mock.delete_vm(&vm_id, false).unwrap();
+        assert_eq!(mock.vm_count(), 0);
+        assert!(mock.get_vm(&vm_id).is_err());
+
+        // -- Verify method calls were recorded --
+        let calls = mock.calls();
+        assert!(calls.iter().any(|c| c.method == "list_images"));
+        assert!(calls.iter().any(|c| c.method == "create_vm"));
+        assert!(calls.iter().any(|c| c.method == "start_vm"));
+        assert!(calls.iter().any(|c| c.method == "stop_vm"));
+        assert!(calls.iter().any(|c| c.method == "delete_vm"));
+        assert!(calls.iter().any(|c| c.method == "get_vm"));
+
+        // -- Duplicate name -> AlreadyExists --
+        let _vm1 = mock.create_vm(&create_opts_named("ubuntu:22.04", "dup-vm")).unwrap();
+        let dup_result = mock.create_vm(&create_opts_named("ubuntu:22.04", "dup-vm"));
+        assert!(
+            matches!(dup_result, Err(VmError::AlreadyExists(ref name)) if name == "dup-vm"),
+            "expected AlreadyExists for duplicate name, got: {dup_result:?}"
+        );
+
+        // -- Operations on non-existent VM -> NotFound --
+        let ghost = "ghost-vm".to_owned();
+        assert!(matches!(mock.start_vm(&ghost), Err(VmError::NotFound(_))));
+        assert!(matches!(
+            mock.stop_vm(&ghost, false),
+            Err(VmError::NotFound(_))
+        ));
+        assert!(matches!(mock.get_vm(&ghost), Err(VmError::NotFound(_))));
+        assert!(matches!(
+            mock.delete_vm(&ghost, false),
+            Err(VmError::NotFound(_))
+        ));
+
+        // -- Delete running VM without force -> OperationFailed --
+        let vm2 = mock.create_vm(&create_opts("ubuntu:22.04")).unwrap();
+        mock.start_vm(&vm2).unwrap();
+        assert!(
+            matches!(
+                mock.delete_vm(&vm2, false),
+                Err(VmError::OperationFailed(_))
+            ),
+            "deleting a running VM without force should fail"
+        );
+        // VM should still exist.
+        assert_eq!(mock.get_vm(&vm2).unwrap().state, VmState::Running);
+
+        // -- Delete running VM with force -> Ok --
+        mock.delete_vm(&vm2, true).unwrap();
+        assert!(mock.get_vm(&vm2).is_err());
+
+        // -- list_vms --
+        // Clean up and create a few VMs.
+        mock.clear_calls();
+        let a = mock.create_vm(&create_opts_named("ubuntu:22.04", "vm-a")).unwrap();
+        let b = mock.create_vm(&create_opts_named("ubuntu:22.04", "vm-b")).unwrap();
+        let listed = mock.list_vms().unwrap();
+        assert_eq!(listed.len(), 3); // dup-vm still exists + vm-a + vm-b
+        assert!(listed.iter().any(|v| v.id == a));
+        assert!(listed.iter().any(|v| v.id == b));
+
+        // -- Snapshot lifecycle --
+        let snap_name = "checkpoint-1";
+        let snap_id = mock.snapshot(&a, snap_name).unwrap();
+        assert!(!snap_id.is_empty());
+
+        let snaps = mock.list_snapshots(&a).unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert!(snaps.contains(&snap_name.to_owned()));
+
+        // Restore succeeds for existing snapshot.
+        mock.restore_snapshot(&a, snap_name).unwrap();
+
+        // Restore fails for non-existent snapshot.
+        assert!(
+            matches!(
+                mock.restore_snapshot(&a, "no-such-snap"),
+                Err(VmError::NotFound(_))
+            ),
+            "restoring a non-existent snapshot should return NotFound"
+        );
+
+        // -- SSH endpoint --
+        mock.start_vm(&a).unwrap();
+        let endpoint = mock.ssh_endpoint(&a).unwrap();
+        assert_eq!(endpoint.host, "127.0.0.1");
+        assert!(endpoint.port > 0);
+
+        // SSH on stopped VM should fail.
+        mock.stop_vm(&a, false).unwrap();
+        assert!(
+            matches!(mock.ssh_endpoint(&a), Err(VmError::SshFailed(_))),
+            "SSH on stopped VM should fail"
+        );
+
+        // -- copy_to_vm / copy_from_vm require running --
+        mock.start_vm(&a).unwrap();
+        mock.copy_to_vm(&a, Path::new("/tmp/file"), "/guest/file").unwrap();
+        mock.copy_from_vm(&a, "/guest/file", Path::new("/tmp/out")).unwrap();
+
+        // On a stopped VM, copy should fail.
+        mock.stop_vm(&a, false).unwrap();
+        assert!(mock.copy_to_vm(&a, Path::new("/tmp/file"), "/guest/file").is_err());
+        assert!(mock.copy_from_vm(&a, "/guest/file", Path::new("/tmp/out")).is_err());
+
+        // -- calls_for filtering --
+        let start_calls = mock.calls_for("start_vm");
+        assert!(
+            start_calls.len() >= 2,
+            "expected at least 2 start_vm calls, got {}",
+            start_calls.len()
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // test_mock_vm_orchestrator_exec
+    // -----------------------------------------------------------------------
+
+    /// Verify that the mock orchestrator's exec method returns configured
+    /// responses, falls back to a default success, and properly validates
+    /// that the target VM is running.
+    ///
+    /// Covers:
+    /// - Pre-configured responses are consumed in FIFO order
+    /// - Default response when the queue is exhausted
+    /// - Multiple configured responses
+    /// - Exec on a stopped VM fails
+    /// - Exec on a non-existent VM fails
+    /// - Method call recording with command arguments
+    #[test]
+    fn test_mock_vm_orchestrator_exec() {
+        let mock = MockVmOrchestrator::new().with_image("ubuntu:22.04");
+        let vm_id = mock.create_vm(&create_opts("ubuntu:22.04")).unwrap();
+        mock.start_vm(&vm_id).unwrap();
+
+        // -- Configure custom responses --
+        mock.push_exec_response(ExecResult {
+            exit_code: 0,
+            stdout: b"Hello, World!\n".to_vec(),
+            stderr: vec![],
+        });
+        mock.push_exec_response(ExecResult {
+            exit_code: 42,
+            stdout: vec![],
+            stderr: b"something went wrong\n".to_vec(),
+        });
+
+        // -- First exec returns the first configured response --
+        let result =
+            mock.exec(&vm_id, &["echo", "Hello, World!"], &ExecOptions::default()).unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, b"Hello, World!\n");
+        assert!(result.stderr.is_empty());
+
+        // -- Second exec returns the second configured response --
+        let result2 = mock.exec(&vm_id, &["failing-cmd"], &ExecOptions::default()).unwrap();
+        assert_eq!(result2.exit_code, 42);
+        assert!(result2.stdout.is_empty());
+        assert_eq!(result2.stderr, b"something went wrong\n");
+
+        // -- Third exec: queue exhausted, returns default success --
+        let result3 = mock.exec(&vm_id, &["ls", "-la"], &ExecOptions::default()).unwrap();
+        assert_eq!(result3.exit_code, 0);
+        assert!(result3.stdout.is_empty());
+        assert!(result3.stderr.is_empty());
+
+        // -- Verify exec calls were recorded with command arguments --
+        let exec_calls = mock.calls_for("exec");
+        assert_eq!(exec_calls.len(), 3, "expected 3 successful exec calls");
+
+        // First call should have the VM ID and command args.
+        assert_eq!(exec_calls[0].args[0], vm_id);
+        assert_eq!(exec_calls[0].args[1], "echo");
+        assert_eq!(exec_calls[0].args[2], "Hello, World!");
+
+        // Second call.
+        assert_eq!(exec_calls[1].args[1], "failing-cmd");
+
+        // Third call.
+        assert_eq!(exec_calls[2].args[1], "ls");
+        assert_eq!(exec_calls[2].args[2], "-la");
+
+        // -- Exec on stopped VM should fail --
+        mock.stop_vm(&vm_id, false).unwrap();
+        let err = mock.exec(&vm_id, &["echo", "fail"], &ExecOptions::default());
+        assert!(
+            matches!(err, Err(VmError::OperationFailed(_))),
+            "exec on stopped VM should return OperationFailed, got: {err:?}"
+        );
+
+        // The failed exec should NOT be recorded (the check happens before recording).
+        let exec_calls_after = mock.calls_for("exec");
+        assert_eq!(
+            exec_calls_after.len(),
+            3,
+            "failed exec should not be recorded"
+        );
+
+        // -- Exec on non-existent VM should fail --
+        let ghost = "no-such-vm".to_owned();
+        let err = mock.exec(&ghost, &["echo"], &ExecOptions::default());
+        assert!(
+            matches!(err, Err(VmError::NotFound(_))),
+            "exec on non-existent VM should return NotFound, got: {err:?}"
+        );
+
+        // -- Push another response after queue was drained --
+        mock.start_vm(&vm_id).unwrap();
+        mock.push_exec_response(ExecResult {
+            exit_code: 7,
+            stdout: b"late response\n".to_vec(),
+            stderr: vec![],
+        });
+        let result4 =
+            mock.exec(&vm_id, &["cat", "/etc/os-release"], &ExecOptions::default()).unwrap();
+        assert_eq!(result4.exit_code, 7);
+        assert_eq!(result4.stdout, b"late response\n");
+    }
+
+    /// Verify that [`MockVmOrchestrator`] satisfies `Send + Sync` and can
+    /// be used as a `dyn VmOrchestrator` trait object.
+    #[test]
+    fn test_mock_vm_orchestrator_is_send_sync_and_object_safe() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MockVmOrchestrator>();
+
+        // Can be used as a trait object.
+        let mock: Box<dyn VmOrchestrator> = Box::new(MockVmOrchestrator::new());
+        assert_eq!(mock.id(), "mock");
+        assert!(mock.is_available());
+    }
+}
