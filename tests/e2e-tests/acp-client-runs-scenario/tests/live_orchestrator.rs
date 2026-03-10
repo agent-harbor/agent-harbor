@@ -93,10 +93,10 @@ async fn e2e_orchestrator_spawn_proxy() -> anyhow::Result<()> {
     // Verify proxy is running
     assert!(proxy.is_running().await, "Proxy should be running");
 
-    // Verify health check URL
+    // Verify health check URL (uses 127.0.0.1 to avoid DNS resolution delays)
     assert_eq!(
         proxy.health_url(),
-        format!("http://localhost:{}/health", port),
+        format!("http://127.0.0.1:{}/health", port),
         "Health URL should be correct"
     );
 
