@@ -174,18 +174,36 @@ impl DaemonPaths {
     ///
     /// The path can be overridden via `AH_FS_SNAPSHOTS_DAEMON_SOCKET` env var.
     pub fn socket_path(&self) -> PathBuf {
+        self.socket_paths()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| self.socket_base.join(&self.socket_name))
+    }
+
+    /// Get candidate socket paths in preference order.
+    ///
+    /// In dev mode, the worktree-isolated socket remains the preferred path, but callers
+    /// can fall back to the shared machine-wide socket when the isolated daemon is not
+    /// running. This is useful for client code that needs to connect to an already-running
+    /// shared daemon without changing how daemon startup resolves its primary socket path.
+    pub fn socket_paths(&self) -> Vec<PathBuf> {
         // Check for explicit override first
         if let Ok(socket_path) = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET") {
-            return PathBuf::from(socket_path);
+            return vec![PathBuf::from(socket_path)];
         }
 
-        let base = if let Some(suffix) = get_worktree_suffix() {
-            self.socket_base.join(suffix)
-        } else {
-            self.socket_base.clone()
-        };
+        let mut candidates = Vec::new();
 
-        base.join(&self.socket_name)
+        if let Some(suffix) = get_worktree_suffix() {
+            candidates.push(self.socket_base.join(suffix).join(&self.socket_name));
+        }
+
+        let shared_socket = self.socket_base.join(&self.socket_name);
+        if !candidates.iter().any(|candidate| candidate == &shared_socket) {
+            candidates.push(shared_socket);
+        }
+
+        candidates
     }
 
     /// Get the full mount point path, applying worktree isolation if in dev mode.
@@ -275,6 +293,14 @@ impl DaemonPaths {
 /// This is a convenience function that uses `DaemonPaths::default().socket_path()`.
 pub fn get_default_socket_path() -> PathBuf {
     DaemonPaths::default().socket_path()
+}
+
+/// Get candidate daemon socket paths for the current platform and mode.
+///
+/// The first path is the preferred socket path. Additional paths are fallbacks that clients
+/// may probe when the preferred daemon is unavailable.
+pub fn get_default_socket_paths() -> Vec<PathBuf> {
+    DaemonPaths::default().socket_paths()
 }
 
 /// Get the default FUSE mount point for the current platform and mode.
