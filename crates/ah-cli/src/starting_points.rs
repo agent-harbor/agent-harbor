@@ -26,7 +26,9 @@
 use std::path::Path;
 
 use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
-use ah_domain_types::starting_point::{BuildConfig, StartingPoint, StartingPointKind};
+use ah_domain_types::starting_point::{
+    BuildConfig, StartingPoint, StartingPointKind, StorageStats,
+};
 use ah_fs_snapshots_traits::PreparedWorkspace;
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
 use ah_starting_point::StartingPointProvider;
@@ -54,6 +56,8 @@ pub enum StartingPointsCommands {
     Delete(DeleteArgs),
     /// Capture the current workspace state as a dirty starting point
     Capture(CaptureArgs),
+    /// Show cache status and statistics
+    Status(StatusArgs),
 }
 
 /// Arguments for `ah starting-points list`.
@@ -145,6 +149,18 @@ pub struct CaptureArgs {
     pub json: bool,
 }
 
+/// Arguments for `ah starting-points status`.
+///
+/// Displays cache statistics including total size, entry count, oldest entry
+/// age, per-repository breakdown, and health warnings (stale entries,
+/// oversized cache).
+#[derive(Debug, Clone, Args)]
+pub struct StatusArgs {
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
 impl StartingPointsArgs {
     /// Dispatch to the appropriate subcommand.
     pub async fn run(self) -> Result<()> {
@@ -154,6 +170,7 @@ impl StartingPointsArgs {
             StartingPointsCommands::Create(args) => args.run().await,
             StartingPointsCommands::Delete(args) => args.run().await,
             StartingPointsCommands::Capture(args) => args.run().await,
+            StartingPointsCommands::Status(args) => args.run().await,
         }
     }
 }
@@ -491,6 +508,47 @@ impl CaptureArgs {
     }
 }
 
+impl StatusArgs {
+    /// Execute the status command, constructing a default `HostFsStartingPointProvider`.
+    ///
+    /// This is the production entry point. It creates a `GitProvider` with
+    /// default configuration and delegates to [`run_with_provider`].
+    pub async fn run(&self) -> Result<()> {
+        let git_provider = ah_fs_snapshots::GitProvider::default();
+        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
+        self.run_with_provider(&provider).await
+    }
+
+    /// Execute the status command against the given provider.
+    ///
+    /// This method is the main entry point for testing: callers can pass a
+    /// provider backed by a temp-dir-configured `GitProvider` instead of
+    /// requiring the default on-disk layout.
+    ///
+    /// The status flow:
+    /// 1. Retrieve storage statistics from the provider.
+    /// 2. Generate health warnings based on configurable thresholds.
+    /// 3. Format and display the results as text or JSON.
+    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+        let stats = provider
+            .storage_stats()
+            .await
+            .context("Failed to retrieve storage statistics")?;
+
+        let warnings = generate_warnings(&stats);
+
+        if self.json {
+            let output = format_status_json(&stats, &warnings)?;
+            println!("{output}");
+        } else {
+            let output = format_status_text(&stats, &warnings);
+            print!("{output}");
+        }
+
+        Ok(())
+    }
+}
+
 /// Estimate the total size (in bytes) of a directory by recursively walking
 /// its contents using `std::fs::read_dir`.
 ///
@@ -782,6 +840,184 @@ pub fn format_delete_text(sp: &StartingPoint) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Status formatting helpers — public for testability
+// ---------------------------------------------------------------------------
+
+/// Threshold for stale starting points (30 days).
+///
+/// Starting points older than this trigger a warning suggesting the user
+/// prune unused entries to reclaim disk space.
+const STALE_THRESHOLD_DAYS: i64 = 30;
+
+/// Threshold for oversized cache (10 GiB).
+///
+/// When the total cache size exceeds this, a warning is emitted suggesting
+/// the user prune unused entries.
+const LARGE_CACHE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Generate health warnings based on storage statistics and threshold constants.
+///
+/// Currently checks for:
+/// - **Stale entries**: oldest starting point exceeds [`STALE_THRESHOLD_DAYS`].
+/// - **Oversized cache**: total cache exceeds [`LARGE_CACHE_THRESHOLD_BYTES`].
+///
+/// Returns an empty vector when the cache is healthy.
+pub fn generate_warnings(stats: &StorageStats) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    if let Some(oldest) = &stats.oldest_age {
+        if oldest.num_days() > STALE_THRESHOLD_DAYS {
+            warnings.push(format!(
+                "Oldest starting point is {} days old \
+                 — consider running `ah starting-points delete` to reclaim space",
+                oldest.num_days()
+            ));
+        }
+    }
+
+    if stats.total_size_bytes > LARGE_CACHE_THRESHOLD_BYTES {
+        warnings.push(format!(
+            "Cache size ({}) exceeds {} — consider pruning unused entries",
+            format_bytes(stats.total_size_bytes),
+            format_bytes(LARGE_CACHE_THRESHOLD_BYTES)
+        ));
+    }
+
+    warnings
+}
+
+/// Render storage statistics and warnings as a human-readable text block.
+///
+/// The output includes a header, summary metrics (entry count, total size,
+/// oldest entry age), per-repository breakdown, and any health warnings.
+///
+/// When the cache is empty, a short "No starting points in cache." message
+/// is returned instead of the full table.
+pub fn format_status_text(stats: &StorageStats, warnings: &[String]) -> String {
+    let mut out = String::new();
+
+    out.push_str("Starting Points Cache Status\n");
+    out.push_str("=============================\n\n");
+
+    if stats.starting_point_count == 0 {
+        out.push_str("  No starting points in cache.\n");
+        return out;
+    }
+
+    out.push_str(&format!(
+        "  Total entries:  {}\n",
+        stats.starting_point_count
+    ));
+    out.push_str(&format!(
+        "  Total size:     {}\n",
+        format_bytes(stats.total_size_bytes)
+    ));
+
+    if let Some(oldest) = &stats.oldest_age {
+        out.push_str(&format!("  Oldest entry:   {}\n", format_timedelta(oldest)));
+    }
+
+    // Per-repository breakdown.
+    if !stats.per_repo.is_empty() {
+        out.push_str("\nPer-Repository Breakdown:\n");
+        for repo in &stats.per_repo {
+            out.push_str(&format!("  {}\n", repo.repo_url));
+            out.push_str(&format!(
+                "    Entries: {}    Size: {}\n",
+                repo.count,
+                format_bytes(repo.size_bytes)
+            ));
+        }
+    }
+
+    // Warnings section.
+    if !warnings.is_empty() {
+        out.push_str("\nWarnings:\n");
+        for w in warnings {
+            out.push_str(&format!("  \u{26A0} {w}\n"));
+        }
+    }
+
+    out
+}
+
+/// Render storage statistics and warnings as a pretty-printed JSON string.
+///
+/// The output is a single JSON object containing numeric and human-readable
+/// fields for all metrics, plus a `warnings` array.
+pub fn format_status_json(stats: &StorageStats, warnings: &[String]) -> Result<String> {
+    let oldest_age_str = stats.oldest_age.as_ref().map(format_timedelta);
+
+    let per_repo: Vec<serde_json::Value> = stats
+        .per_repo
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "repo_url": r.repo_url,
+                "size_bytes": r.size_bytes,
+                "size_human": format_bytes(r.size_bytes),
+                "count": r.count,
+            })
+        })
+        .collect();
+
+    let output = serde_json::json!({
+        "total_size_bytes": stats.total_size_bytes,
+        "total_size_human": format_bytes(stats.total_size_bytes),
+        "starting_point_count": stats.starting_point_count,
+        "oldest_age": oldest_age_str,
+        "per_repo": per_repo,
+        "warnings": warnings,
+    });
+
+    serde_json::to_string_pretty(&output).context("Failed to serialize status as JSON")
+}
+
+/// Format a byte count as a human-readable size string using binary prefixes
+/// (B / KiB / MiB / GiB).
+///
+/// This function uses IEC binary prefixes (powers of 1024) to match standard
+/// filesystem tooling conventions.
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Format a `chrono::TimeDelta` as a human-readable relative age string.
+///
+/// Examples: "just now", "5 minutes ago", "3 hours ago", "12 days ago".
+fn format_timedelta(td: &chrono::TimeDelta) -> String {
+    let days = td.num_days();
+    if days > 0 {
+        format!("{days} days ago")
+    } else {
+        let hours = td.num_hours();
+        if hours > 0 {
+            format!("{hours} hours ago")
+        } else {
+            let minutes = td.num_minutes();
+            if minutes > 0 {
+                format!("{minutes} minutes ago")
+            } else {
+                "just now".to_string()
+            }
+        }
+    }
+}
+
 /// Format a byte count as a human-readable size string (B / KB / MB / GB).
 fn format_size(bytes: i64) -> String {
     const KB: f64 = 1024.0;
@@ -862,5 +1098,33 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["count"], 0);
         assert!(parsed["starting_points"].as_array().unwrap().is_empty());
+    }
+
+    /// Verify format_bytes across representative breakpoints (binary prefixes).
+    #[test]
+    fn test_format_bytes() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    /// Verify format_status_text produces the empty-cache message.
+    #[test]
+    fn test_format_status_text_empty() {
+        use ah_domain_types::starting_point::StorageStats;
+
+        let stats = StorageStats {
+            total_size_bytes: 0,
+            starting_point_count: 0,
+            oldest_age: None,
+            per_repo: vec![],
+        };
+        let output = format_status_text(&stats, &[]);
+        assert!(
+            output.contains("No starting points in cache."),
+            "empty cache should say so: {output}"
+        );
     }
 }
