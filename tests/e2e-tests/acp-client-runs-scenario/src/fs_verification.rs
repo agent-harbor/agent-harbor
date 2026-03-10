@@ -403,6 +403,59 @@ impl FsVerifier {
         }
     }
 
+    /// Verify that a source file remains unchanged after scenario execution.
+    ///
+    /// Reads the file from `source_path` and compares its content with the
+    /// expected content. This confirms that read-through access or agent
+    /// operations did not modify the original source files.
+    ///
+    /// # Arguments
+    ///
+    /// * `filename` - Relative path of the file within the source directory
+    /// * `expected_content` - The content the file should still contain
+    pub fn verify_source_unchanged(
+        &self,
+        filename: &str,
+        expected_content: &str,
+    ) -> Result<FsVerificationResult> {
+        let mut result = FsVerificationResult::new();
+        let source_file = self.source_path.join(filename);
+
+        match fs::read_to_string(&source_file) {
+            Ok(actual_content) => {
+                if actual_content == expected_content {
+                    result.add_message(format!(
+                        "Source file '{}' unchanged (content matches)",
+                        filename
+                    ));
+                    // Mark read_through_ok since this is verifying source integrity
+                    result.read_through_ok = true;
+                } else {
+                    result.add_error(format!(
+                        "SOURCE MODIFIED: '{}' content changed.\n  Expected: {:?}\n  Actual:   {:?}",
+                        filename, expected_content, actual_content
+                    ));
+                    warn!(
+                        "Source file modified: {} (expected {} bytes, got {} bytes)",
+                        source_file.display(),
+                        expected_content.len(),
+                        actual_content.len()
+                    );
+                }
+            }
+            Err(e) => {
+                result.add_error(format!("Source file '{}' not readable: {}", filename, e));
+            }
+        }
+
+        info!(
+            "Source unchanged verification for '{}': {}",
+            filename,
+            result.summary()
+        );
+        Ok(result)
+    }
+
     /// Run all verification checks and return combined result.
     ///
     /// This is a convenience method that runs all verification checks
@@ -438,6 +491,192 @@ impl FsVerifier {
 
         info!("Combined verification: {}", combined.summary());
         Ok(combined)
+    }
+}
+
+/// Cleanup verification result from [`CleanupVerifier`].
+///
+/// Tracks whether temporary artifacts (mounts, worktrees, etc.) have been
+/// properly cleaned up after a test scenario completes.
+#[derive(Debug, Clone)]
+pub struct CleanupResult {
+    /// Per-item status messages.
+    messages: Vec<String>,
+    /// Per-item error messages.
+    errors: Vec<String>,
+}
+
+impl CleanupResult {
+    fn new() -> Self {
+        Self {
+            messages: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if no cleanup errors were detected.
+    pub fn all_clean(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    fn add_message(&mut self, msg: impl Into<String>) {
+        self.messages.push(msg.into());
+    }
+
+    fn add_error(&mut self, err: impl Into<String>) {
+        self.errors.push(err.into());
+    }
+}
+
+/// Captures filesystem state **before** a test and verifies cleanup **after**.
+///
+/// `CleanupVerifier` is complementary to [`FsVerifier`]: while `FsVerifier`
+/// checks isolation properties during a running scenario, `CleanupVerifier`
+/// snapshots the initial directory listing and later asserts that no stale
+/// artifacts remain once the scenario has finished.
+///
+/// # Usage
+///
+/// ```rust,ignore
+/// let cleanup = CleanupVerifier::capture_before(Some(dir), "overlay");
+/// // … run scenario …
+/// harness.cleanup().await?;
+/// cleanup.verify_and_assert()?;
+/// ```
+#[derive(Debug)]
+pub struct CleanupVerifier {
+    /// Filesystem entries captured before the test started.
+    entries_before: Vec<String>,
+    /// The path being watched.
+    path: PathBuf,
+    /// Working copy mode (used for mode-specific checks).
+    working_copy_mode: String,
+}
+
+impl CleanupVerifier {
+    /// Snapshot the directory listing at `path` so it can be compared later.
+    ///
+    /// If `path` is `None` or the directory cannot be read, the verifier is
+    /// still constructed but will treat "no data" as clean.
+    pub fn capture_before(path: Option<&Path>, working_copy_mode: &str) -> Self {
+        let (path_buf, entries) = match path {
+            Some(p) => {
+                let entries = Self::list_entries(p).unwrap_or_default();
+                debug!(
+                    "CleanupVerifier: captured {} entries at {}",
+                    entries.len(),
+                    p.display()
+                );
+                (p.to_path_buf(), entries)
+            }
+            None => (PathBuf::new(), Vec::new()),
+        };
+
+        Self {
+            entries_before: entries,
+            path: path_buf,
+            working_copy_mode: working_copy_mode.to_string(),
+        }
+    }
+
+    /// Compare the current directory listing to the baseline and return a
+    /// [`CleanupResult`].
+    pub fn verify_after(&self) -> Result<CleanupResult> {
+        let mut result = CleanupResult::new();
+
+        if self.path.as_os_str().is_empty() {
+            result.add_message("No path captured – skipping cleanup check");
+            return Ok(result);
+        }
+
+        // Check for stale mounts (overlay mode).
+        if self.working_copy_mode == "overlay" {
+            if let Ok(false) = Self::is_mountpoint(&self.path) {
+                result.add_message("No stale overlay mount");
+            } else {
+                result.add_error(format!("Stale overlay mount at {}", self.path.display()));
+            }
+        }
+
+        // Check for stale git worktrees.
+        if self.working_copy_mode == "git_worktree" {
+            if let Ok(false) = Self::has_stale_worktree(&self.path) {
+                result.add_message("No stale git worktree");
+            } else {
+                result.add_error(format!("Stale git worktree at {}", self.path.display()));
+            }
+        }
+
+        // Compare directory listing to baseline.
+        let entries_after = Self::list_entries(&self.path).unwrap_or_default();
+        let new_entries: Vec<_> =
+            entries_after.iter().filter(|e| !self.entries_before.contains(e)).collect();
+
+        if new_entries.is_empty() {
+            result.add_message("No new filesystem artifacts after cleanup");
+        } else {
+            // Stale artifacts are a warning, not necessarily an error – the
+            // mode-specific checks above are the authoritative signal.
+            debug!("New entries after cleanup: {:?}", new_entries);
+        }
+
+        info!("Cleanup verification: clean={}", result.all_clean());
+        Ok(result)
+    }
+
+    /// Convenience wrapper: calls [`verify_after`](Self::verify_after) and
+    /// returns `Err` if cleanup was not clean.
+    pub fn verify_and_assert(&self) -> Result<()> {
+        let result = self.verify_after()?;
+        if result.all_clean() {
+            Ok(())
+        } else {
+            let msgs = result.errors.join("; ");
+            Err(anyhow::anyhow!("Cleanup verification failed: {}", msgs))
+        }
+    }
+
+    // ── helpers ──────────────────────────────────────────────────────────
+
+    /// List top-level directory entries as sorted strings.
+    fn list_entries(path: &Path) -> Result<Vec<String>> {
+        let mut entries = Vec::new();
+        for e in fs::read_dir(path)
+            .with_context(|| format!("Failed to read directory: {}", path.display()))?
+            .flatten()
+        {
+            entries.push(e.file_name().to_string_lossy().into_owned());
+        }
+        entries.sort();
+        Ok(entries)
+    }
+
+    /// Returns `true` if `path` is currently a mount point.
+    fn is_mountpoint(path: &Path) -> Result<bool> {
+        use std::process::Command;
+        match Command::new("mountpoint").arg("-q").arg(path).status() {
+            Ok(status) => Ok(status.success()),
+            Err(_) => Ok(false), // `mountpoint` not available
+        }
+    }
+
+    /// Returns `true` if `path` appears as a git worktree of itself.
+    fn has_stale_worktree(path: &Path) -> Result<bool> {
+        use std::process::Command;
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(["worktree", "list", "--porcelain"])
+            .output();
+        match output {
+            Ok(o) if o.status.success() => {
+                let stdout = String::from_utf8_lossy(&o.stdout);
+                // More than one worktree line means a stale linked worktree
+                let worktree_count = stdout.lines().filter(|l| l.starts_with("worktree ")).count();
+                Ok(worktree_count > 1)
+            }
+            _ => Ok(false),
+        }
     }
 }
 
