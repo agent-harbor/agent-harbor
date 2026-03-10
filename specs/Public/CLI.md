@@ -106,9 +106,9 @@ For example, `ah tui --name dev` starts a "dev" dashboard that runs alongside th
 
 **Auto-naming**: when no `--name` is given and a default dashboard session already exists, the next available numeric name ("2", "3", ..., "99") is chosen automatically, falling back to `pid-<PID>` if all slots are occupied.
 
-#### Arena Mode (TUI Feature)
+#### Arena Mode
 
-**Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Arena mode is a TUI-level feature activated from draft cards in the dashboard. It has no dedicated CLI subcommand; instead, it is controlled via the dashboard UI and configuration keys.
+**Implementation Status**: ✅ **IMPLEMENTED** (February-March 2026) — Arena mode is available from both the dashboard draft card and the agent-facing CLI.
 
 Arena mode launches two agents from different providers side by side on the same task, allowing the user to compare their work and select a winner. See [TUI-PRD.md § Arena Mode](TUI-PRD.md#arena-mode) for full product requirements.
 
@@ -122,13 +122,18 @@ arena-non-interactive = true
 
 CLI equivalent (config key mapping): `--agent-arena-non-interactive <true|false>` or env var `AH_AGENT_ARENA_NON_INTERACTIVE`.
 
-**Dashboard interaction** (no CLI subcommand):
+**Dashboard interaction:**
 
 - Arena mode is toggled via the `⚔ ARENA` button on draft cards in `ah tui dashboard`.
 - Arena launch defaults to `SplitMode::Vertical` when no split mode is specified.
 - Winner selection ("Keep Left" / "Keep Right") is done via mouse clicks or keyboard shortcuts within the dashboard.
 
-⏳ **Planned**: A direct CLI launch path (`ah task --arena`) for scripted/CI arena comparisons is not yet implemented. Currently arena launches are only available through the TUI dashboard.
+**CLI launch path:**
+
+- `ah task create --arena --agent codex --agent claude --prompt "..."` launches an arena run directly from the CLI.
+- `--arena` requires exactly two distinct `--agent` selections with one instance each.
+- `--split-mode <auto|horizontal|vertical>` controls the pane layout; when omitted for `--arena`, the CLI defaults to `vertical`.
+- `--arena-workspace-mode <auto|cow-overlay|worktree|in-place>` controls per-side workspace isolation for arena launches.
 
 ### 2) Tasks
 

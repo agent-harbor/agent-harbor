@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement dashboard auto-discovery and live refresh for externally created sessions; then mirror the hardened `ah session` flows through REST endpoints; finally decide whether TUI simulated-input improvements are still needed after CLI/REST parity.
+  :next_steps: Implement dashboard auto-discovery and live refresh for externally created sessions; then mirror the hardened `ah session` flows and external task launches through REST endpoints; finally decide whether TUI simulated-input improvements are still needed after CLI/REST parity.
   :last_updated: 2026-03-10
   :current_milestone: M1
   :END:
@@ -21,15 +21,15 @@
 
 ** M0: Agent-Driven CLI Session Control
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :END:
 
 *** Deliverables
     - [x] Define and document `ah session list/show/tail/prompt/stop/pause/resume` as the canonical lifecycle surface for existing sessions.
     - [x] Make local tmux-backed sessions controllable through the CLI without relying on the dashboard.
     - [x] Fix `ah task create` launch-path bugs that left session records without a usable tmux pane under OpenClaw-style environments.
-    - [ ] Validate arena-mode launch/control coverage from the CLI with the same agent-driven workflow.
-    - [ ] Add broader automated coverage for advanced launch options and agent-driven control flows beyond the focused tmux/session regressions.
+    - [x] Add a direct CLI arena launch path with deterministic split-mode behavior for agent-driven use.
+    - [x] Add broader automated coverage for advanced launch options and agent-driven control flows beyond the focused tmux/session regressions.
 
 *** Verification
     - test_name: task_manager_launch_repository_uses_prepared_exec_path
@@ -47,13 +47,25 @@
       description: Verifies locally stored session details expose tmux runtime metadata needed for agent-driven tail/prompt/pause/stop commands.
       status: passing
 
-    - test_name: e2e_cli_arena_mode_agent_control
-      description: End-to-end coverage for arena-mode launches driven through the CLI and then inspected or controlled through the session surface.
-      status: pending
+    - test_name: test_parse_task_arena_flags
+      file: crates/ah-cli/src/task.rs
+      description: Verifies `ah task create` exposes explicit CLI arena flags and parses arena workspace/split-mode options.
+      status: passing
 
-    - test_name: e2e_cli_advanced_launch_options_agent_control
-      description: End-to-end coverage for important launch flags and execution modes used by external agent operators.
-      status: pending
+    - test_name: test_build_launch_params_threads_agent_friendly_flags
+      file: crates/ah-cli/src/task.rs
+      description: Verifies `ah task create` threads non-interactive mode, sandbox permissions, devcontainer, mount-rw, overlay, split-mode, and arena workspace flags into task launch parameters.
+      status: passing
+
+    - test_name: test_get_agent_command_with_options_emits_task_create_compatible_flags
+      file: crates/ah-core/src/agent_executor.rs
+      description: Verifies nested `ah agent start` commands receive task-create-compatible boolean sandbox flags with explicit values plus devcontainer, mount-rw, overlay, and non-interactive arguments.
+      status: passing
+
+    - test_name: task_help_snapshot
+      file: crates/ah-cli/tests/cli_help_snapshots.rs
+      description: Verifies `ah task create --help` documents the new agent-driven arena and launch-option flags.
+      status: passing
 
 *** Implementation Details
     The CLI now exposes an explicit session-oriented control plane and can tail,
@@ -63,15 +75,24 @@
     in-place mode so OpenClaw-style environments do not create sessions that are
     missing tmux pane attachments.
 
+    `ah task create` now also has an explicit arena launch path via `--arena`,
+    `--split-mode`, and `--arena-workspace-mode`. The task launcher now threads
+    real agent-facing launch options into `TaskLaunchParams` instead of silently
+    dropping them, including non-interactive execution, sandbox permissions,
+    seccomp flags, devcontainer selection, writable bind mounts, and overlay
+    paths. Downstream nested `ah agent start` commands now emit boolean sandbox
+    flags in the form their clap parser accepts (`--allow-network true`, etc.),
+    removing a previously broken control path for external agent operators.
+
 *** Key Source Files
     - crates/ah-cli/src/task.rs - Local task creation, execution workspace selection, and task-manager launch parameters.
     - crates/ah-cli/src/session.rs - `ah session` commands, tmux target resolution, and local-session control behavior.
+    - crates/ah-core/src/agent_executor.rs - Nested `ah agent start` command construction for task-manager launches.
     - crates/ah-cli/src/tmux_socket.rs - Active tmux socket discovery and socket-selection safeguards for local launches.
     - specs/Public/CLI.md - Public CLI contract for the new session lifecycle surface.
 
 *** Outstanding Tasks
-    - [ ] Add automated end-to-end coverage for arena launches and important advanced CLI launch flags.
-    - [ ] Confirm whether any remaining session lifecycle gaps still exist outside tmux-backed local sessions.
+    - [ ] None.
 
 ** M1: Live Dashboard Parity for External Control Paths
    :PROPERTIES:

@@ -6,7 +6,6 @@ use crate::sandbox::{parse_bool_flag, prepare_workspace_with_fallback};
 use crate::tmux_socket::{candidate_agent_harbor_tmux_sockets, task_launch_tmux_socket_for_repo};
 use ah_agents::mcp_config::load_mcp_config_file;
 use ah_config_types::repositories::RepositoriesConfig;
-use ah_core::WorkingCopyMode;
 use ah_core::editor::edit_content_interactive_with_hint;
 use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_core::task_manager::StartingPoint;
@@ -15,6 +14,7 @@ use ah_core::{
     AgentTasks, DatabaseManager, EditorError, PushHandler, PushOptions, TaskLaunchParams,
     TaskLaunchResult, TaskManager as CoreTaskManager, devshell_names, parse_push_to_remote_flag,
 };
+use ah_core::{SplitMode, WorkingCopyMode};
 #[allow(unused_imports)]
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_fs_snapshots::PreparedWorkspace;
@@ -316,6 +316,10 @@ pub struct TaskCreateArgs {
     #[arg(long = "overlay", value_name = "PATH")]
     pub overlay: Vec<PathBuf>,
 
+    /// Launch two distinct agents side by side for direct comparison
+    #[arg(long = "arena")]
+    pub arena: bool,
+
     /// Agent type and optional version (can be specified multiple times)
     #[arg(long = "agent", value_name = "TYPE[@VERSION]")]
     pub agents: Vec<String>,
@@ -331,6 +335,14 @@ pub struct TaskCreateArgs {
     /// Devcontainer path or image/tag
     #[arg(long = "devcontainer", value_name = "PATH|TAG")]
     pub devcontainer: Option<String>,
+
+    /// Preferred split mode for multi-agent launches
+    #[arg(long = "split-mode", value_enum)]
+    pub split_mode: Option<TaskSplitMode>,
+
+    /// Workspace isolation mode to use for arena launches
+    #[arg(long = "arena-workspace-mode", value_enum)]
+    pub arena_workspace_mode: Option<WorkingCopyMode>,
 
     /// Key-value labels for the task
     #[arg(long = "labels", value_name = "k=v")]
@@ -410,6 +422,26 @@ pub enum DeliveryMethod {
     Patch,
 }
 
+/// Split mode options exposed by `ah task create`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum TaskSplitMode {
+    None,
+    Horizontal,
+    Vertical,
+    Auto,
+}
+
+impl From<TaskSplitMode> for SplitMode {
+    fn from(value: TaskSplitMode) -> Self {
+        match value {
+            TaskSplitMode::None => SplitMode::None,
+            TaskSplitMode::Horizontal => SplitMode::Horizontal,
+            TaskSplitMode::Vertical => SplitMode::Vertical,
+            TaskSplitMode::Auto => SplitMode::Auto,
+        }
+    }
+}
+
 /// Parsed agent selection with optional model/version and instance count
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentSelection {
@@ -456,6 +488,16 @@ impl TaskCreateArgs {
             .context("Invalid --create-metadata-commits value (expected yes/no/true/false/1/0)")?;
         let notifications_enabled = parse_bool_flag(&self.notifications)
             .context("Invalid --notifications value (expected yes/no/true/false/1/0)")?;
+        let allow_network = parse_bool_flag(&self.allow_network)
+            .context("Invalid --allow-network value (expected yes/no/true/false/1/0)")?;
+        let allow_containers = parse_bool_flag(&self.allow_containers)
+            .context("Invalid --allow-containers value (expected yes/no/true/false/1/0)")?;
+        let allow_kvm = parse_bool_flag(&self.allow_kvm)
+            .context("Invalid --allow-kvm value (expected yes/no/true/false/1/0)")?;
+        let seccomp = parse_bool_flag(&self.seccomp)
+            .context("Invalid --seccomp value (expected yes/no/true/false/1/0)")?;
+        let seccomp_debug = parse_bool_flag(&self.seccomp_debug)
+            .context("Invalid --seccomp-debug value (expected yes/no/true/false/1/0)")?;
 
         self.validate_task_file_options(create_task_files, create_metadata_commits)?;
 
@@ -541,11 +583,15 @@ impl TaskCreateArgs {
                 self.ensure_clean_working_tree(&repo)?;
             }
 
-            if !self.sandbox.eq_ignore_ascii_case("none")
-                && !self.sandbox.eq_ignore_ascii_case("local")
-            {
-                anyhow::bail!("Error: Only 'local' sandbox type is currently supported");
-            }
+            let sandbox_profile = self.normalized_sandbox_profile()?;
+            self.validate_sandbox_options(
+                sandbox_profile.as_deref(),
+                allow_network,
+                allow_containers,
+                allow_kvm,
+                seccomp,
+                seccomp_debug,
+            )?;
 
             // Get task content
             let prompt_content = self.get_prompt_content().await?;
@@ -652,38 +698,9 @@ impl TaskCreateArgs {
             }
 
             // Prepare launch parameters
-            let label_vec: Vec<(String, String)> = labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let label_vec: Vec<(String, String)> =
+                labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             let provider_name = Self::provider_name(prepared_workspace.provider.clone());
-            let mut launch_params = TaskLaunchParams::builder()
-                .starting_point(StartingPoint::RepositoryBranch {
-                    repository: launch_repository_root,
-                    branch: actual_branch_name.clone(),
-                })
-                .working_copy_mode(launch_working_copy_mode)
-                .description(processed_prompt.clone())
-                .agents(agent_choices.clone())
-                .agent_type(primary_agent.agent.software)
-                .record(true)
-                .task_id(session_id.clone())
-                .delivery_method(delivery.clone())
-                .create_task_files(create_task_files)
-                .create_metadata_commits(create_metadata_commits)
-                .notifications(notifications_enabled)
-                .labels(label_vec.clone());
-
-            if let Some(target_branch) = &self.target_branch {
-                launch_params = launch_params.target_branch(target_branch.clone());
-            }
-            if let Some(fleet) = &self.fleet {
-                launch_params = launch_params.fleet(fleet.clone());
-            }
-            if let Some(devcontainer) = &self.devcontainer {
-                launch_params = launch_params.devcontainer_path(devcontainer.clone());
-            }
-            if !self.sandbox.eq_ignore_ascii_case("none") {
-                launch_params = launch_params.sandbox_profile(self.sandbox.clone());
-            }
-            launch_params = launch_params.fs_snapshots(provider_name.clone());
 
             let mut mcp_servers = Vec::new();
 
@@ -723,11 +740,28 @@ impl TaskCreateArgs {
                 }
             }
 
-            launch_params = launch_params.mcp_servers(mcp_servers);
-
-            let launch_params = launch_params
-                .build()
-                .map_err(|e| anyhow::anyhow!("Invalid launch parameters: {}", e))?;
+            let launch_params = self.build_launch_params(
+                &actual_branch_name,
+                &processed_prompt,
+                &session_id,
+                &launch_repository_root,
+                launch_working_copy_mode,
+                &agent_choices,
+                primary_agent.agent.software,
+                &delivery,
+                create_task_files,
+                create_metadata_commits,
+                notifications_enabled,
+                &label_vec,
+                provider_name.as_str(),
+                sandbox_profile.as_deref(),
+                allow_network,
+                allow_containers,
+                allow_kvm,
+                seccomp,
+                seccomp_debug,
+                mcp_servers,
+            )?;
 
             let launch_tmux_socket = task_launch_tmux_socket_for_repo(repo.root());
             if std::env::var("AH_TMUX_SOCKET").ok().as_deref() != Some(launch_tmux_socket.as_str())
@@ -1143,6 +1177,175 @@ impl TaskCreateArgs {
     /// Render provider name for launch params.
     fn provider_name(kind: ah_fs_snapshots::SnapshotProviderKind) -> String {
         format!("{:?}", kind).to_lowercase()
+    }
+
+    fn normalized_sandbox_profile(&self) -> Result<Option<String>> {
+        let sandbox = self.sandbox.trim().to_ascii_lowercase();
+        match sandbox.as_str() {
+            "" | "none" | "disabled" => Ok(None),
+            "local" => Ok(Some("local".to_string())),
+            "devcontainer" => Ok(Some("devcontainer".to_string())),
+            "vm" => Ok(Some("vm".to_string())),
+            other => anyhow::bail!(
+                "Error: Unsupported sandbox type '{}'; expected one of none, local, devcontainer, vm, disabled",
+                other
+            ),
+        }
+    }
+
+    fn validate_sandbox_options(
+        &self,
+        sandbox_profile: Option<&str>,
+        allow_network: bool,
+        allow_containers: bool,
+        allow_kvm: bool,
+        seccomp: bool,
+        seccomp_debug: bool,
+    ) -> Result<()> {
+        if sandbox_profile.is_none()
+            && (allow_network
+                || allow_containers
+                || allow_kvm
+                || seccomp
+                || seccomp_debug
+                || !self.mount_rw.is_empty()
+                || !self.overlay.is_empty()
+                || self.devcontainer.is_some())
+        {
+            anyhow::bail!(
+                "Sandbox-specific launch options require `--sandbox local`, `--sandbox devcontainer`, or `--sandbox vm`"
+            );
+        }
+
+        if sandbox_profile != Some("devcontainer") && self.devcontainer.is_some() {
+            anyhow::bail!("`--devcontainer` requires `--sandbox devcontainer`");
+        }
+
+        Ok(())
+    }
+
+    fn validate_arena_agents(&self, agent_choices: &[AgentChoice]) -> Result<()> {
+        if !self.arena {
+            return Ok(());
+        }
+
+        let total_instances: usize = agent_choices.iter().map(|choice| choice.count).sum();
+        let distinct_agents = agent_choices.len() == 2
+            && agent_choices.iter().all(|choice| choice.count == 1)
+            && agent_choices[0].agent.software != agent_choices[1].agent.software;
+
+        if total_instances != 2 || !distinct_agents {
+            anyhow::bail!(
+                "`--arena` requires exactly two distinct `--agent` selections with one instance each"
+            );
+        }
+
+        Ok(())
+    }
+
+    fn resolve_split_mode(&self, agent_choices: &[AgentChoice]) -> Result<SplitMode> {
+        self.validate_arena_agents(agent_choices)?;
+
+        let split_mode = if let Some(split_mode) = self.split_mode {
+            SplitMode::from(split_mode)
+        } else if self.arena {
+            SplitMode::Vertical
+        } else {
+            SplitMode::None
+        };
+
+        if self.arena && split_mode == SplitMode::None {
+            anyhow::bail!("`--arena` requires `--split-mode auto`, `horizontal`, or `vertical`");
+        }
+
+        Ok(split_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_launch_params(
+        &self,
+        branch: &str,
+        prompt: &str,
+        session_id: &str,
+        launch_repository_root: &str,
+        launch_working_copy_mode: WorkingCopyMode,
+        agent_choices: &[AgentChoice],
+        primary_agent: AgentSoftware,
+        delivery: &str,
+        create_task_files: bool,
+        create_metadata_commits: bool,
+        notifications_enabled: bool,
+        labels: &[(String, String)],
+        provider_name: &str,
+        sandbox_profile: Option<&str>,
+        allow_network: bool,
+        allow_containers: bool,
+        allow_kvm: bool,
+        seccomp: bool,
+        seccomp_debug: bool,
+        mcp_servers: Vec<ah_domain_types::McpServerConfig>,
+    ) -> Result<TaskLaunchParams> {
+        let mut launch_params = TaskLaunchParams::builder()
+            .starting_point(StartingPoint::RepositoryBranch {
+                repository: launch_repository_root.to_string(),
+                branch: branch.to_string(),
+            })
+            .working_copy_mode(launch_working_copy_mode)
+            .description(prompt.to_string())
+            .agents(agent_choices.to_vec())
+            .agent_type(primary_agent)
+            .split_mode(self.resolve_split_mode(agent_choices)?)
+            .record(true)
+            .task_id(session_id.to_string())
+            .delivery_method(delivery.to_string())
+            .create_task_files(create_task_files)
+            .create_metadata_commits(create_metadata_commits)
+            .notifications(notifications_enabled)
+            .labels(labels.to_vec())
+            .interactive_mode(!self.non_interactive)
+            .fs_snapshots(provider_name.to_string())
+            .mcp_servers(mcp_servers);
+
+        if let Some(target_branch) = &self.target_branch {
+            launch_params = launch_params.target_branch(target_branch.clone());
+        }
+        if let Some(fleet) = &self.fleet {
+            launch_params = launch_params.fleet(fleet.clone());
+        }
+        if let Some(profile) = sandbox_profile {
+            launch_params = launch_params.sandbox_profile(profile.to_string());
+        }
+        if allow_network {
+            launch_params = launch_params.allow_egress(true);
+        }
+        if allow_containers {
+            launch_params = launch_params.allow_containers(true);
+        }
+        if allow_kvm {
+            launch_params = launch_params.allow_vms(true);
+        }
+        if seccomp {
+            launch_params = launch_params.seccomp(true);
+        }
+        if seccomp_debug {
+            launch_params = launch_params.seccomp_debug(true);
+        }
+        if !self.mount_rw.is_empty() {
+            launch_params = launch_params.mount_rw(self.mount_rw.clone());
+        }
+        if !self.overlay.is_empty() {
+            launch_params = launch_params.overlay_paths(self.overlay.clone());
+        }
+        if let Some(devcontainer) = &self.devcontainer {
+            launch_params = launch_params.devcontainer_path(devcontainer.clone());
+        }
+        if let Some(mode) = self.arena_workspace_mode {
+            launch_params = launch_params.arena_workspace_mode(mode);
+        }
+
+        launch_params
+            .build()
+            .map_err(|e| anyhow::anyhow!("Invalid launch parameters: {}", e))
     }
 
     /// Choose the repository root the task manager should launch from.
@@ -1855,10 +2058,13 @@ mod tests {
             seccomp_debug: "no".to_string(),
             mount_rw: vec![],
             overlay: vec![],
+            arena: false,
             agents: vec![],
             models: vec![],
             instances: vec![],
             devcontainer: None,
+            split_mode: None,
+            arena_workspace_mode: None,
             labels: vec![],
             delivery: None,
             target_branch: None,
@@ -1925,6 +2131,38 @@ mod tests {
                         instances: 2
                     }]
                 );
+            }
+            _ => panic!("Expected task create command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_task_arena_flags() {
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "task",
+            "create",
+            "arena-branch",
+            "--arena",
+            "--split-mode",
+            "vertical",
+            "--arena-workspace-mode",
+            "worktree",
+            "--agent",
+            "codex",
+            "--agent",
+            "claude",
+        ])
+        .expect("Failed to parse arena CLI");
+
+        match cli.command {
+            crate::Commands::Task {
+                subcommand: TaskCommands::Create(args),
+            } => {
+                assert!(args.arena);
+                assert_eq!(args.split_mode, Some(TaskSplitMode::Vertical));
+                assert_eq!(args.arena_workspace_mode, Some(WorkingCopyMode::Worktree));
+                assert_eq!(args.agents, vec!["codex".to_string(), "claude".to_string()]);
             }
             _ => panic!("Expected task create command"),
         }
@@ -2339,6 +2577,152 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_build_launch_params_threads_agent_friendly_flags() {
+        let args = TaskCreateArgs {
+            non_interactive: true,
+            sandbox: "devcontainer".to_string(),
+            allow_network: "yes".to_string(),
+            allow_containers: "yes".to_string(),
+            allow_kvm: "yes".to_string(),
+            seccomp: "yes".to_string(),
+            seccomp_debug: "yes".to_string(),
+            mount_rw: vec![PathBuf::from("/tmp/cache")],
+            overlay: vec![PathBuf::from("/opt/tools")],
+            devcontainer: Some(".devcontainer/devcontainer.json".to_string()),
+            split_mode: Some(TaskSplitMode::Horizontal),
+            arena_workspace_mode: Some(WorkingCopyMode::Worktree),
+            ..base_task_args()
+        };
+        let temp = TempDir::new().expect("tempdir");
+        let repo_root = temp.path().to_string_lossy().to_string();
+
+        let sandbox_profile = args.normalized_sandbox_profile().expect("sandbox profile");
+        let agent_choices = vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }];
+
+        let params = args
+            .build_launch_params(
+                "topic",
+                "Implement feature",
+                "session-123",
+                &repo_root,
+                WorkingCopyMode::InPlace,
+                &agent_choices,
+                AgentSoftware::Codex,
+                "branch",
+                true,
+                true,
+                true,
+                &[("team".to_string(), "cli".to_string())],
+                "git",
+                sandbox_profile.as_deref(),
+                true,
+                true,
+                true,
+                true,
+                true,
+                vec![],
+            )
+            .expect("launch params");
+
+        assert_eq!(params.split_mode(), &SplitMode::Horizontal);
+        assert_eq!(params.interactive_mode(), Some(false));
+        assert_eq!(params.sandbox_profile(), Some("devcontainer"));
+        assert_eq!(params.allow_egress(), Some(true));
+        assert_eq!(params.allow_containers(), Some(true));
+        assert_eq!(params.allow_vms(), Some(true));
+        assert_eq!(params.seccomp(), Some(true));
+        assert_eq!(params.seccomp_debug(), Some(true));
+        assert_eq!(
+            params.devcontainer_path(),
+            Some(".devcontainer/devcontainer.json")
+        );
+        assert_eq!(params.fs_snapshots(), Some("git"));
+        assert_eq!(params.mount_rw(), Some(&[PathBuf::from("/tmp/cache")][..]));
+        assert_eq!(
+            params.overlay_paths(),
+            Some(&[PathBuf::from("/opt/tools")][..])
+        );
+        assert_eq!(
+            params.arena_workspace_mode(),
+            Some(WorkingCopyMode::Worktree)
+        );
+    }
+
+    #[test]
+    fn test_build_launch_params_defaults_arena_to_vertical() {
+        let args = TaskCreateArgs {
+            arena: true,
+            ..base_task_args()
+        };
+        let agent_choices = vec![
+            AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+        ];
+
+        let split_mode = args.resolve_split_mode(&agent_choices).expect("split mode");
+        assert_eq!(split_mode, SplitMode::Vertical);
+    }
+
+    #[test]
+    fn test_build_launch_params_rejects_invalid_arena_shape() {
+        let args = TaskCreateArgs {
+            arena: true,
+            ..base_task_args()
+        };
+        let single_agent = vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 2,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }];
+
+        let error = args
+            .resolve_split_mode(&single_agent)
+            .expect_err("arena validation should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("`--arena` requires exactly two distinct `--agent` selections"),
+            "unexpected error: {error}"
+        );
+    }
+
     /// Tests task files and metadata commits options validation.
     #[test]
     fn test_create_task_files_options_validation() {
@@ -2728,10 +3112,13 @@ Ensure MFA is enforced
             seccomp_debug: "no".to_string(),
             mount_rw: vec![],
             overlay: vec![],
+            arena: false,
             agents: vec!["mock".to_string()],
             models: vec![],
             instances: vec![],
             devcontainer: None,
+            split_mode: None,
+            arena_workspace_mode: None,
             labels: vec![],
             delivery: None,
             target_branch: None,
@@ -2865,10 +3252,13 @@ Ensure MFA is enforced
             seccomp_debug: "no".to_string(),
             mount_rw: vec![],
             overlay: vec![],
+            arena: false,
             agents: vec!["mock".to_string()],
             models: vec![],
             instances: vec![],
             devcontainer: None,
+            split_mode: None,
+            arena_workspace_mode: None,
             labels: vec![],
             delivery: None,
             target_branch: None,
