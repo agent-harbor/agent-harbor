@@ -58,6 +58,7 @@
 pub mod cleanup;
 pub mod path_mapping;
 
+pub mod docker;
 pub mod lifecycle;
 
 use anyhow::{Result, bail};
@@ -494,7 +495,7 @@ impl Runtime {
 
 // ---- CLI helpers (minimal, docker/podman today; incus unimplemented) ----
 
-fn binary_for(kind: RuntimeKind) -> &'static str {
+pub(crate) fn binary_for(kind: RuntimeKind) -> &'static str {
     match kind {
         RuntimeKind::Docker => "docker",
         RuntimeKind::Podman => "podman",
