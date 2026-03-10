@@ -1264,6 +1264,7 @@ dependencies = [
  "insta",
  "libc",
  "regex",
+ "rstest",
  "serde",
  "serde_json",
  "serial_test",

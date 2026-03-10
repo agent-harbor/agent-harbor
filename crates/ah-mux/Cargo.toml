@@ -46,6 +46,7 @@ testing = []
 ah-mux-core = { workspace = true }
 async-trait = "0.1"
 crossterm = { workspace = true }
+libc = "0.2"
 regex = "1.0"
 serde = { workspace = true, features = ["derive"] }
 serde_json = "1.0"
@@ -61,7 +62,7 @@ ci-skip-tracker = { workspace = true }
 expectrl = { version = "0.3", features = ["async"] }
 futures-lite = "1.13"
 insta = { version = "1.40", features = ["json"] }
-libc = "0.2"
+rstest = { workspace = true }
 serde_json = "1.0"
 tokio-test = "0.4"
 tracing-subscriber = { workspace = true }
