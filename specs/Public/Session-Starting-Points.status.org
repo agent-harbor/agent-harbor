@@ -1165,7 +1165,7 @@
        status: pending
 
      - test_name: test_config_starting_point_layering
-       description: Full config layering for starting-point section (mode, build-command, max-age, include-untracked, exclude) — config file < env var < CLI flag
+       description: Full config layering for starting-point section (mode, build-command, max-age, include-untracked, exclude) and cache sub-section (max-size, eviction-threshold, per-repo-quota, tombstone-retention) — config file < env var < CLI flag
        test_type: unit (config parsing + layering)
        mocks: none
        status: pending
@@ -2601,9 +2601,9 @@
        status: pending
 
      - test_name: e2e_multi_agent_starting_point_sharing
-       description: Multiple agents launched from the same starting point each get isolated workspace branches
+       description: Multiple agents launched from the same starting point each get isolated workspace branches; verifies the build command executes only once and all agents share the resulting snapshot
        test_type: e2e (full CLI + real filesystem + multiple agent processes)
-       mocks: simulated build-command
+       mocks: simulated build-command (writes unique marker file — test asserts marker created exactly once)
        status: pending
 
      - test_name: e2e_concurrent_starting_point_access

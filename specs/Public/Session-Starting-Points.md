@@ -588,6 +588,8 @@ pub trait StartingPointProvider: Send + Sync {
     ) -> Result<StartingPoint>;
 
     /// Prepare a workspace from a starting point for agent execution.
+    /// `WorkingCopyMode` is the existing enum from `crates/ah-domain-types/src/fs_snapshots.rs`
+    /// (Auto, Overlay, Worktree, etc.) that controls how writable workspaces are created.
     async fn prepare_workspace(
         &self,
         starting_point: &StartingPoint,

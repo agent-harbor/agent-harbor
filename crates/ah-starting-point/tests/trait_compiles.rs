@@ -4,9 +4,11 @@
 //! Compile-time verification that `StartingPointProvider` trait is well-formed
 //! and can be used as a trait object.
 
+use ah_domain_types::fs_snapshots::WorkingCopyMode;
 use ah_domain_types::starting_point::{
-    StartingPoint, StartingPointId, StartingPointKind, StorageStats,
+    BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StorageStats,
 };
+use ah_fs_snapshots_traits::PreparedWorkspace;
 use ah_starting_point::StartingPointProvider;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -40,6 +42,35 @@ impl StartingPointProvider for TestProvider {
             oldest_age: None,
             per_repo: vec![],
         })
+    }
+
+    async fn create_clean_clone(&self, _repo_url: &str, _commit: &str) -> Result<StartingPoint> {
+        anyhow::bail!("not implemented")
+    }
+
+    async fn create_clean_build(
+        &self,
+        _repo_url: &str,
+        _commit: &str,
+        _build_config: &BuildConfig,
+    ) -> Result<StartingPoint> {
+        anyhow::bail!("not implemented")
+    }
+
+    async fn capture_dirty(&self, _workspace: &PreparedWorkspace) -> Result<StartingPoint> {
+        anyhow::bail!("not implemented")
+    }
+
+    async fn prepare_workspace(
+        &self,
+        _starting_point: &StartingPoint,
+        _working_copy_mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        anyhow::bail!("not implemented")
+    }
+
+    async fn delete(&self, _id: &StartingPointId) -> Result<()> {
+        Ok(())
     }
 }
 
