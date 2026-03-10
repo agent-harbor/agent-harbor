@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement dashboard auto-discovery and live refresh for externally created sessions; then mirror the hardened `ah session` flows and external task launches through REST endpoints; finally decide whether TUI simulated-input improvements are still needed after CLI/REST parity.
+  :next_steps: Finish validating and hardening dashboard auto-discovery for local externally created sessions; add end-to-end coverage for live dashboard refresh on external CLI activity; then mirror the hardened `ah session` flows and external task launches through REST endpoints; finally decide whether TUI simulated-input improvements are still needed after CLI/REST parity.
   :last_updated: 2026-03-10
   :current_milestone: M1
   :END:
@@ -67,6 +67,16 @@
       description: Verifies `ah task create --help` documents the new agent-driven arena and launch-option flags.
       status: passing
 
+    - test_name: test_parse_agents_from_cli_tokens_preserves_arena_flag_order
+      file: crates/ah-cli/src/task.rs
+      description: Verifies live `ah task create` arena invocations preserve `--agent` and `--model` ordering so each arena participant keeps its pinned model.
+      status: passing
+
+    - test_name: test_agent_choice_conversion_uses_agent_specific_default_models
+      file: crates/ah-cli/src/task.rs
+      description: Verifies task-created agent choices fall back to agent-specific default models instead of the literal string `default`, preventing broken Codex launches.
+      status: passing
+
 *** Implementation Details
     The CLI now exposes an explicit session-oriented control plane and can tail,
     prompt, pause, and stop tmux-backed local sessions without a running
@@ -83,6 +93,9 @@
     paths. Downstream nested `ah agent start` commands now emit boolean sandbox
     flags in the form their clap parser accepts (`--allow-network true`, etc.),
     removing a previously broken control path for external agent operators.
+    Arena launches now preserve the original CLI ordering of `--agent`,
+    `--model`, and `--instances` flags so Codex and other arena participants do
+    not silently degrade to the unsupported literal model `default`.
 
 *** Key Source Files
     - crates/ah-cli/src/task.rs - Local task creation, execution workspace selection, and task-manager launch parameters.
@@ -96,7 +109,7 @@
 
 ** M1: Live Dashboard Parity for External Control Paths
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
 *** Deliverables
@@ -119,9 +132,13 @@
       status: pending
 
 *** Implementation Details
-    Not started. The intended direction is to make the dashboard subscribe to
-    and refresh session state independently of whether the session originated
-    from the dashboard, the CLI, or REST.
+    In progress. The current implementation direction is to let the dashboard
+    poll the shared local session database, resolve repository and task-launch
+    metadata for externally created sessions, and merge those sessions into the
+    existing task-card model without requiring a dashboard restart. The local
+    discovery path also captures recent output from tmux panes or log files so
+    externally created sessions can surface meaningful live state before full
+    REST parity lands.
 
 *** Key Source Files
     - crates/ah-tui/src/view_model/agents_selector_model.rs - Dashboard session discovery and live refresh logic.
@@ -129,7 +146,8 @@
     - specs/Public/TUI-PRD.md - Product expectations for live dashboard parity with external control paths.
 
 *** Outstanding Tasks
-    - [ ] Trace the current discovery/update path for externally created sessions and identify the missing subscription or refresh hook.
+    - [ ] Finish validating the local-db polling and tmux/log fallback path for externally created local sessions.
+    - [ ] Decide whether incidental request-fixture churn belongs in this milestone or should remain out of scope.
     - [ ] Build an end-to-end regression harness for dashboard + CLI interoperability before changing live refresh behavior.
 
 ** M2: REST Parity for the Agent-Friendly Session Surface
