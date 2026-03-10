@@ -524,8 +524,13 @@ impl ClaudeAgent {
 
             // On macOS, fall back to Keychain for compatibility with the Electron desktop app.
             // The Claude Code CLI uses file-based storage, but the desktop app uses Keychain.
+            // Tests can set AH_DISABLE_KEYCHAIN_FALLBACK=1 to skip this fallback, since the
+            // Keychain is system-wide and cannot be isolated with a temp home_dir.
             #[cfg(target_os = "macos")]
             {
+                if std::env::var("AH_DISABLE_KEYCHAIN_FALLBACK").is_ok() {
+                    debug!("Keychain fallback disabled via AH_DISABLE_KEYCHAIN_FALLBACK");
+                } else {
                 debug!("No file-based credentials found, trying macOS Keychain fallback");
                 match Command::new("security")
                     .args([
@@ -550,6 +555,7 @@ impl ClaudeAgent {
                     Err(e) => {
                         debug!("Keychain fallback failed: {}", e);
                     }
+                }
                 }
             }
 
@@ -1599,7 +1605,12 @@ mod tests {
     #[tokio::test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_missing() {
+        use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
+
+        // On macOS, disable Keychain fallback since it's system-wide and would
+        // find real credentials even in an isolated temp directory.
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
 
         let agent = ClaudeAgent::new();
         let temp = TempDir::new().unwrap();
@@ -1629,6 +1640,10 @@ mod tests {
     async fn test_prepare_launch_fails_without_credentials() {
         use crate::test_support::EnvVarGuard;
         use tempfile::TempDir;
+
+        // On macOS, disable Keychain fallback since it's system-wide and would
+        // find real credentials even in an isolated temp directory.
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
 
         let _anthropic_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY");
         let _anthropic_file_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY_FILE");
