@@ -1,0 +1,276 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// CLI commands intentionally print to stdout.
+#![allow(clippy::disallowed_methods)]
+
+//! CLI commands for managing session starting points.
+//!
+//! Starting points are pre-built, snapshot-backed workspace states from which
+//! agent sessions can be launched almost instantly. These commands expose the
+//! starting-point cache managed by the local database.
+//!
+//! ## Example Usage
+//!
+//! ```sh
+//! # List all cached starting points
+//! ah starting-points list
+//!
+//! # List starting points for a specific repository
+//! ah starting-points list --repo https://github.com/org/repo.git
+//!
+//! # Output as JSON for scripting
+//! ah starting-points list --json
+//! ```
+
+use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
+use anyhow::{Context, Result};
+use chrono::Utc;
+use clap::{Args, Subcommand};
+
+/// Starting-point management commands.
+#[derive(Debug, Clone, Args)]
+pub struct StartingPointsArgs {
+    #[command(subcommand)]
+    pub command: StartingPointsCommands,
+}
+
+/// Available starting-point subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum StartingPointsCommands {
+    /// List cached starting points
+    List(ListArgs),
+}
+
+/// Arguments for `ah starting-points list`.
+#[derive(Debug, Clone, Args)]
+pub struct ListArgs {
+    /// Filter by repository URL (exact match)
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl StartingPointsArgs {
+    /// Dispatch to the appropriate subcommand.
+    pub async fn run(self) -> Result<()> {
+        match self.command {
+            StartingPointsCommands::List(args) => args.run().await,
+        }
+    }
+}
+
+impl ListArgs {
+    /// Execute the list command, opening the default database.
+    pub async fn run(self) -> Result<()> {
+        let db = Database::open_default().await.context("Failed to open database")?;
+        self.run_with_db(&db).await
+    }
+
+    /// Execute the list command against the given database.
+    ///
+    /// This method is the main entry point for testing: callers can pass an
+    /// in-memory database populated with fixture data instead of requiring
+    /// the real on-disk database.
+    pub async fn run_with_db(&self, db: &Database) -> Result<()> {
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+
+        let records = self.fetch_records(&store).await?;
+
+        if self.json {
+            let output = format_json(&records)?;
+            println!("{output}");
+        } else {
+            let output = format_text(&records);
+            print!("{output}");
+        }
+
+        Ok(())
+    }
+
+    /// Fetch starting-point records, optionally filtered by repository URL.
+    async fn fetch_records(
+        &self,
+        store: &StartingPointStore<'_>,
+    ) -> Result<Vec<StartingPointRecord>> {
+        let records = if let Some(ref repo_filter) = self.repo {
+            store
+                .list_by_repo(repo_filter)
+                .await
+                .context("Failed to list starting points by repo")?
+        } else {
+            store.list_all().await.context("Failed to list all starting points")?
+        };
+        Ok(records)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers — public for testability
+// ---------------------------------------------------------------------------
+
+/// Serialize starting-point records as a pretty-printed JSON string.
+///
+/// The output contains a top-level object with `"starting_points"` (array) and
+/// `"count"` (integer). Each element carries the fields required by the spec:
+/// id, kind, repo_url, base_commit, disk_usage_bytes, creation_duration_ms,
+/// created_at, and a human-readable `age` string.
+pub fn format_json(records: &[StartingPointRecord]) -> Result<String> {
+    let items: Vec<serde_json::Value> = records
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "kind": r.kind,
+                "repo_url": r.repo_url,
+                "base_commit": r.base_commit,
+                "disk_usage_bytes": r.disk_usage_bytes,
+                "creation_duration_ms": r.creation_duration_ms,
+                "created_at": r.created_at,
+                "age": format_age(&r.created_at),
+            })
+        })
+        .collect();
+
+    let output = serde_json::json!({
+        "starting_points": items,
+        "count": items.len(),
+    });
+
+    serde_json::to_string_pretty(&output).context("Failed to serialize starting points as JSON")
+}
+
+/// Render starting-point records as a human-readable table string.
+///
+/// Columns: ID, KIND, REPO, COMMIT (truncated to 10 chars), SIZE, AGE.
+/// When no records are present the returned string contains a simple
+/// "No starting points found." message.
+pub fn format_text(records: &[StartingPointRecord]) -> String {
+    if records.is_empty() {
+        return "No starting points found.\n".to_string();
+    }
+
+    let mut out = String::new();
+
+    // Header
+    out.push_str(&format!(
+        "{:<36}  {:<12}  {:<40}  {:<12}  {:>10}  {}\n",
+        "ID", "KIND", "REPO", "COMMIT", "SIZE", "AGE"
+    ));
+    out.push_str(&"-".repeat(120));
+    out.push('\n');
+
+    for r in records {
+        let commit_short = if r.base_commit.len() > 10 {
+            &r.base_commit[..10]
+        } else {
+            &r.base_commit
+        };
+
+        // Truncate long repo URLs with a leading ellipsis so the rightmost
+        // (most-distinguishing) part of the URL is always visible.
+        let repo_display = if r.repo_url.len() > 38 {
+            format!("…{}", &r.repo_url[r.repo_url.len() - 37..])
+        } else {
+            r.repo_url.clone()
+        };
+
+        let size = format_size(r.disk_usage_bytes);
+        let age = format_age(&r.created_at);
+
+        out.push_str(&format!(
+            "{:<36}  {:<12}  {:<40}  {:<12}  {:>10}  {}\n",
+            r.id, r.kind, repo_display, commit_short, size, age
+        ));
+    }
+
+    out.push_str(&format!("\n{} starting point(s)\n", records.len()));
+    out
+}
+
+/// Format a byte count as a human-readable size string (B / KB / MB / GB).
+fn format_size(bytes: i64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Format an ISO 8601 `created_at` timestamp as a human-readable relative age.
+///
+/// Examples: "just now", "5m ago", "3h ago", "12d ago".
+/// Returns "unknown" if the timestamp cannot be parsed.
+pub fn format_age(created_at: &str) -> String {
+    // Try RFC 3339 first, then a common variant without timezone suffix.
+    let parsed = chrono::DateTime::parse_from_rfc3339(created_at).or_else(|_| {
+        chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%dT%H:%M:%S%.fZ")
+            .map(|ndt| ndt.and_utc().fixed_offset())
+    });
+
+    let Ok(created) = parsed else {
+        return "unknown".to_string();
+    };
+
+    let duration = Utc::now().signed_duration_since(created);
+
+    if duration.num_days() > 0 {
+        format!("{}d ago", duration.num_days())
+    } else if duration.num_hours() > 0 {
+        format!("{}h ago", duration.num_hours())
+    } else if duration.num_minutes() > 0 {
+        format!("{}m ago", duration.num_minutes())
+    } else {
+        "just now".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify format_size across representative breakpoints.
+    #[test]
+    fn test_format_size() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.00 GB");
+    }
+
+    /// Verify format_age handles various timestamp formats.
+    #[test]
+    fn test_format_age_unknown() {
+        assert_eq!(format_age("not-a-timestamp"), "unknown");
+    }
+
+    /// Verify format_text produces the empty-set message.
+    #[test]
+    fn test_format_text_empty() {
+        let output = format_text(&[]);
+        assert_eq!(output, "No starting points found.\n");
+    }
+
+    /// Verify format_json produces valid JSON with expected top-level keys.
+    #[test]
+    fn test_format_json_empty() {
+        let json_str = format_json(&[]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["count"], 0);
+        assert!(parsed["starting_points"].as_array().unwrap().is_empty());
+    }
+}
