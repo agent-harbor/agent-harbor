@@ -899,6 +899,7 @@ impl TuiArgs {
         let dashboard_cmd =
             self.build_dashboard_command_with_globals(&fs_snapshots, effective_name);
         let is_tmux = multiplexer.id() == "tmux";
+        let started_inside_tmux = is_tmux && std::env::var_os("TMUX").is_some();
         let cwd = std::env::current_dir()?;
 
         // Capture selected env vars to inject into the multiplexer session.
@@ -1052,29 +1053,32 @@ impl TuiArgs {
             "Multiplexer session ended"
         );
 
-        // For tmux, auto-attach/switch to the session so the user immediately lands inside the
-        // multiplexer environment. This is required for split-view workflows to work since
-        // they depend on `current_pane()` and `current_window()`.
+        // tmux `start_session()` already attaches and blocks when we launch from a normal shell.
+        // Only run the custom switch-client path when we started inside tmux, where
+        // `start_session()` returns immediately without re-attaching.
         if is_tmux {
-            let window_id = "agent-harbor:0".to_string();
-            let session_name = window_id.split(':').next().unwrap_or("ah");
-            if let Err(err) = Self::install_tmux_truecolor_support(session_name) {
+            if !Self::should_post_attach_to_tmux(started_inside_tmux) {
+                return Ok(());
+            }
+
+            let window_id = Self::tmux_dashboard_window_target(&session_name);
+            if let Err(err) = Self::install_tmux_truecolor_support(&session_name) {
                 tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
             }
-            if let Err(err) = Self::install_tmux_dashboard_shortcut(session_name, &window_id) {
+            if let Err(err) = Self::install_tmux_dashboard_shortcut(&session_name, &window_id) {
                 tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
             }
-            if let Err(err) = Self::install_tmux_mouse_pane_navigation_bindings(session_name) {
+            if let Err(err) = Self::install_tmux_mouse_pane_navigation_bindings(&session_name) {
                 tracing::warn!(error = %err, "Failed to install tmux mouse navigation bindings");
             }
             let tmux_target = if window_id.contains(':') {
                 window_id.clone()
             } else {
-                session_name.to_string()
+                session_name.clone()
             };
             tracing::info!(
                 multiplexer_id = %multiplexer.id(),
-                session_name,
+                session_name = %session_name,
                 tmux_target = %tmux_target,
                 "Attaching to tmux session"
             );
@@ -1909,6 +1913,14 @@ controlling TTY is available for tmux.",
         format!("tmux -L {} attach-session -t {}", tmux_socket, tmux_target)
     }
 
+    fn should_post_attach_to_tmux(started_inside_tmux: bool) -> bool {
+        started_inside_tmux
+    }
+
+    fn tmux_dashboard_window_target(session_name: &str) -> String {
+        format!("{session_name}:0")
+    }
+
     fn is_tmux_terminal_attach_error(stderr: &str) -> bool {
         stderr.contains("not a terminal")
             || stderr.contains("open terminal failed")
@@ -2684,6 +2696,7 @@ mod tests {
     use super::*;
     use ah_core::RepositoriesEnumerator;
     use ah_local_db::connection::Database;
+    use ah_mux_core::{CommandOptions, PaneId, WindowId};
     use std::sync::{Mutex, OnceLock};
 
     #[cfg(unix)]
@@ -2704,6 +2717,12 @@ mod tests {
         fn set(key: &'static str, value: &str) -> Self {
             let previous = std::env::var(key).ok();
             std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::remove_var(key);
             Self { key, previous }
         }
     }
@@ -2762,6 +2781,75 @@ printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
         (fake_tmux_dir, fake_tmux_log, path_guard, fake_log_guard)
     }
 
+    struct FakeTmuxSessionMultiplexer;
+
+    impl Multiplexer for FakeTmuxSessionMultiplexer {
+        fn id(&self) -> &'static str {
+            "tmux"
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn version(&self) -> Option<String> {
+            None
+        }
+
+        fn open_window(&self, _opts: &WindowOptions) -> Result<WindowId, ah_mux_core::MuxError> {
+            Err(ah_mux_core::MuxError::NotAvailable("tmux"))
+        }
+
+        fn split_pane(
+            &self,
+            _window: Option<&WindowId>,
+            _target: Option<&PaneId>,
+            _dir: ah_mux_core::SplitDirection,
+            _percent: Option<u8>,
+            _opts: &CommandOptions,
+            _initial_cmd: Option<&str>,
+        ) -> Result<PaneId, ah_mux_core::MuxError> {
+            Err(ah_mux_core::MuxError::NotAvailable("tmux"))
+        }
+
+        fn run_command(
+            &self,
+            _pane: &PaneId,
+            _cmd: &str,
+            _opts: &CommandOptions,
+        ) -> Result<(), ah_mux_core::MuxError> {
+            Err(ah_mux_core::MuxError::NotAvailable("tmux"))
+        }
+
+        fn focus_window(&self, _window: &WindowId) -> Result<(), ah_mux_core::MuxError> {
+            Err(ah_mux_core::MuxError::NotAvailable("tmux"))
+        }
+
+        fn focus_pane(&self, _pane: &PaneId) -> Result<(), ah_mux_core::MuxError> {
+            Err(ah_mux_core::MuxError::NotAvailable("tmux"))
+        }
+
+        fn list_windows(
+            &self,
+            _title_substr: Option<&str>,
+        ) -> Result<Vec<WindowId>, ah_mux_core::MuxError> {
+            Err(ah_mux_core::MuxError::NotAvailable("tmux"))
+        }
+
+        fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, ah_mux_core::MuxError> {
+            Err(ah_mux_core::MuxError::NotAvailable("tmux"))
+        }
+
+        fn start_session(
+            &self,
+            _session_name: &str,
+            _command: Option<&str>,
+            _opts: &WindowOptions,
+        ) -> Result<(), ah_mux_core::MuxError> {
+            Ok(())
+        }
+    }
+
     #[cfg(unix)]
     fn write_fake_tmux_with_version(dir: &std::path::Path, version: &str) -> std::path::PathBuf {
         let tmux_path = dir.join("tmux");
@@ -2787,6 +2875,133 @@ exit 0
     fn manual_tmux_attach_command_includes_socket() {
         let cmd = TuiArgs::manual_tmux_attach_command("ah-test", "ah:1");
         assert_eq!(cmd, "tmux -L ah-test attach-session -t ah:1");
+    }
+
+    #[test]
+    fn tmux_post_attach_only_runs_when_launcher_started_inside_tmux() {
+        assert!(
+            !TuiArgs::should_post_attach_to_tmux(false),
+            "launcher must not re-attach after start_session already blocked outside tmux"
+        );
+        assert!(
+            TuiArgs::should_post_attach_to_tmux(true),
+            "launcher must switch clients when start_session returned immediately inside tmux"
+        );
+    }
+
+    #[test]
+    fn tmux_dashboard_window_target_uses_effective_session_name() {
+        assert_eq!(
+            TuiArgs::tmux_dashboard_window_target("agent-harbor"),
+            "agent-harbor:0"
+        );
+        assert_eq!(
+            TuiArgs::tmux_dashboard_window_target("agent-harbor-35"),
+            "agent-harbor-35:0"
+        );
+    }
+
+    #[test]
+    fn create_and_enter_multiplexer_session_outside_tmux_skips_post_attach() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+        let _tmux_guard = EnvVarGuard::unset("TMUX");
+        let _tmux_pane_guard = EnvVarGuard::unset("TMUX_PANE");
+        let _ah_socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", "agent-harbor-35");
+
+        let args = make_tui_args_with_name(None);
+        let mux = FakeTmuxSessionMultiplexer;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+        let result = runtime.block_on(async {
+            args.create_and_enter_multiplexer_session(
+                None,
+                &mux,
+                FsSnapshotsType::Auto,
+                TuiConfig::default(),
+                Some("35"),
+            )
+            .await
+        });
+        assert!(
+            result.is_ok(),
+            "expected session launch to succeed: {result:?}"
+        );
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log.contains("start-server"),
+            "expected pre-attach tmux setup to run before session start (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("@ah_dashboard_window"),
+            "post-attach dashboard shortcut install must not run outside tmux (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("bind-key -n F1"),
+            "post-attach key binding install must not run outside tmux (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("attach-session -t"),
+            "launcher must not issue a second tmux attach after start_session returns (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("switch-client -t"),
+            "launcher must not issue tmux switch-client outside tmux (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    #[test]
+    fn create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+        let _tmux_guard = EnvVarGuard::set("TMUX", "/tmp/tmux-1018/default,123,0");
+        let _tmux_pane_guard = EnvVarGuard::set("TMUX_PANE", "%1");
+        let _ah_socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", "agent-harbor-35");
+
+        let args = make_tui_args_with_name(None);
+        let mux = FakeTmuxSessionMultiplexer;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+        let result = runtime.block_on(async {
+            args.create_and_enter_multiplexer_session(
+                None,
+                &mux,
+                FsSnapshotsType::Auto,
+                TuiConfig::default(),
+                Some("35"),
+            )
+            .await
+        });
+        assert!(
+            result.is_ok(),
+            "expected session launch to succeed: {result:?}"
+        );
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log
+                .contains("set-option -t agent-harbor-35 @ah_dashboard_window agent-harbor-35:0"),
+            "named session must install dashboard shortcut for its own session target (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("set-option -t agent-harbor @ah_dashboard_window agent-harbor:0"),
+            "named session setup must not fall back to the default dashboard target (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     #[test]
