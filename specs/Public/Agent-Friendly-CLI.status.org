@@ -1,0 +1,173 @@
+#+TITLE: Agent-Friendly CLI Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement dashboard auto-discovery and live refresh for externally created sessions; then mirror the hardened `ah session` flows through REST endpoints; finally decide whether TUI simulated-input improvements are still needed after CLI/REST parity.
+  :last_updated: 2026-03-10
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make `ah` reliable enough to be driven directly by another running agent, keep session lifecycle control scriptable without UI-only fallbacks, and keep the live dashboard accurate enough for a human and an agent to share the same system state.
+  :related_specs: [[file:CLI.md][CLI.md]], [[file:REST-Service/API.md][REST-Service/API.md]], [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Status-Files.md][Status-Files.md]]
+  :END:
+
+  This status file tracks the agent-friendly CLI initiative that started with
+  the new `ah session ...` lifecycle surface and the hardening work needed to
+  drive live tmux-backed sessions from another agent such as OpenClaw.
+
+* Milestones
+
+** M0: Agent-Driven CLI Session Control
+   :PROPERTIES:
+   :status: partially_completed
+   :END:
+
+*** Deliverables
+    - [x] Define and document `ah session list/show/tail/prompt/stop/pause/resume` as the canonical lifecycle surface for existing sessions.
+    - [x] Make local tmux-backed sessions controllable through the CLI without relying on the dashboard.
+    - [x] Fix `ah task create` launch-path bugs that left session records without a usable tmux pane under OpenClaw-style environments.
+    - [ ] Validate arena-mode launch/control coverage from the CLI with the same agent-driven workflow.
+    - [ ] Add broader automated coverage for advanced launch options and agent-driven control flows beyond the focused tmux/session regressions.
+
+*** Verification
+    - test_name: task_manager_launch_repository_uses_prepared_exec_path
+      file: crates/ah-cli/src/task.rs
+      description: Verifies CLI task creation launches the local task manager from the already-prepared execution workspace instead of re-preparing the repository.
+      status: passing
+
+    - test_name: task_manager_launch_repository_keeps_in_place_repo_root
+      file: crates/ah-cli/src/task.rs
+      description: Verifies the CLI forces the downstream launch into in-place mode so OpenClaw-style local sessions do not hit nested workspace-prepare failures.
+      status: passing
+
+    - test_name: local_session_detail_surfaces_tmux_runtime_metadata
+      file: crates/ah-cli/src/session.rs
+      description: Verifies locally stored session details expose tmux runtime metadata needed for agent-driven tail/prompt/pause/stop commands.
+      status: passing
+
+    - test_name: e2e_cli_arena_mode_agent_control
+      description: End-to-end coverage for arena-mode launches driven through the CLI and then inspected or controlled through the session surface.
+      status: pending
+
+    - test_name: e2e_cli_advanced_launch_options_agent_control
+      description: End-to-end coverage for important launch flags and execution modes used by external agent operators.
+      status: pending
+
+*** Implementation Details
+    The CLI now exposes an explicit session-oriented control plane and can tail,
+    prompt, pause, and stop tmux-backed local sessions without a running
+    dashboard. The main hardening fix launches local task-manager work from the
+    already-prepared execution workspace and forces downstream execution into
+    in-place mode so OpenClaw-style environments do not create sessions that are
+    missing tmux pane attachments.
+
+*** Key Source Files
+    - crates/ah-cli/src/task.rs - Local task creation, execution workspace selection, and task-manager launch parameters.
+    - crates/ah-cli/src/session.rs - `ah session` commands, tmux target resolution, and local-session control behavior.
+    - crates/ah-cli/src/tmux_socket.rs - Active tmux socket discovery and socket-selection safeguards for local launches.
+    - specs/Public/CLI.md - Public CLI contract for the new session lifecycle surface.
+
+*** Outstanding Tasks
+    - [ ] Add automated end-to-end coverage for arena launches and important advanced CLI launch flags.
+    - [ ] Confirm whether any remaining session lifecycle gaps still exist outside tmux-backed local sessions.
+
+** M1: Live Dashboard Parity for External Control Paths
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Auto-discover all externally created sessions in a running dashboard, not only sessions launched from that dashboard process.
+    - [ ] Refresh the live dashboard when sessions are created or controlled through the CLI.
+    - [ ] Refresh the live dashboard when sessions are created or controlled through REST APIs.
+    - [ ] Add automated coverage proving a CLI-created session appears in an already-running dashboard without restart.
+
+*** Verification
+    - test_name: e2e_running_dashboard_discovers_cli_created_session
+      description: Starts a dashboard, creates a session through the CLI, and verifies the live dashboard surfaces it without restart.
+      status: pending
+
+    - test_name: e2e_running_dashboard_updates_on_external_session_prompt_stop
+      description: Verifies prompt, pause, and stop operations issued outside the dashboard are reflected live in the dashboard state.
+      status: pending
+
+    - test_name: e2e_running_dashboard_discovers_rest_created_session
+      description: Verifies REST-created sessions are discovered and updated by an already-running dashboard.
+      status: pending
+
+*** Implementation Details
+    Not started. The intended direction is to make the dashboard subscribe to
+    and refresh session state independently of whether the session originated
+    from the dashboard, the CLI, or REST.
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/agents_selector_model.rs - Dashboard session discovery and live refresh logic.
+    - crates/ah-core/src/session_event.rs - Session event model used across dashboard and backend paths.
+    - specs/Public/TUI-PRD.md - Product expectations for live dashboard parity with external control paths.
+
+*** Outstanding Tasks
+    - [ ] Trace the current discovery/update path for externally created sessions and identify the missing subscription or refresh hook.
+    - [ ] Build an end-to-end regression harness for dashboard + CLI interoperability before changing live refresh behavior.
+
+** M2: REST Parity for the Agent-Friendly Session Surface
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Mirror the hardened `ah session` lifecycle surface through REST endpoints with matching semantics and failure modes.
+    - [ ] Ensure REST-triggered lifecycle changes emit the same event patterns the dashboard consumes.
+    - [ ] Document CLI-to-REST command parity in the public API spec.
+
+*** Verification
+    - test_name: e2e_rest_session_tail_prompt_stop_matches_cli_semantics
+      description: Verifies REST lifecycle calls behave like the CLI for inspect, prompt, pause, stop, and resume flows.
+      status: pending
+
+    - test_name: e2e_rest_session_errors_match_cli_contract
+      description: Verifies REST failures are machine-readable and semantically aligned with the CLI contract for external operators.
+      status: pending
+
+*** Implementation Details
+    The public specs already define the intended command-to-endpoint mapping,
+    but the implementation work should begin only after the CLI flows and
+    dashboard discovery path are stable enough to serve as the source of truth.
+
+*** Key Source Files
+    - specs/Public/REST-Service/API.md - Public endpoint mapping for the agent-friendly session surface.
+    - crates/ah-rest-server - REST handlers for session lifecycle operations.
+    - crates/ah-core - Shared session models and event propagation.
+
+*** Outstanding Tasks
+    - [ ] Audit each `ah session` command for the exact semantics that REST must preserve.
+    - [ ] Decide whether any remaining local-only behaviors need a transport-neutral abstraction before REST parity work starts.
+
+** M3: Optional TUI Simulated-Input Friendliness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Decide whether TUI simulated-input changes are still necessary after CLI and REST parity land.
+    - [ ] If still needed, provide predictable keyboard or click affordances that work through tmux or similar multiplexers.
+    - [ ] Avoid regressing human-first TUI behavior while improving automation control paths.
+
+*** Verification
+    - test_name: e2e_tui_tmux_simulated_input_control
+      description: Verifies a stable subset of TUI interactions can be driven through tmux-simulated keys or clicks when CLI/REST control is insufficient.
+      status: pending
+
+*** Implementation Details
+    Not started. This remains optional and should only proceed if direct CLI or
+    REST controls still leave an important workflow gap for external agent
+    operators such as OpenClaw.
+
+*** Key Source Files
+    - crates/ah-tui - Interactive dashboard and task-window input handling.
+    - crates/ah-cli/src/tui.rs - tmux integration points and dashboard launch behavior.
+    - specs/Public/TUI-PRD.md - Human and automation expectations for dashboard interaction.
+
+*** Outstanding Tasks
+    - [ ] Reassess this milestone after dashboard parity and REST parity are complete.
