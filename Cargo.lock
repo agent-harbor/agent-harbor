@@ -1734,11 +1734,13 @@ dependencies = [
 name = "ah-starting-point"
 version = "0.2.0"
 dependencies = [
+ "agentfs-core",
  "ah-domain-types",
  "ah-fs-snapshots-traits",
  "anyhow",
  "async-trait",
  "chrono",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

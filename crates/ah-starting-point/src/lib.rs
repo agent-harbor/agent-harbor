@@ -47,3 +47,6 @@ pub use test_support::InMemoryStartingPointProvider;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::StubFsSnapshotProvider;
+
+#[cfg(feature = "test-support")]
+pub use test_support::InMemoryAgentFsProvider;

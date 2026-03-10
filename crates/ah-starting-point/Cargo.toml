@@ -11,14 +11,16 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-test-support = []
+test-support = ["dep:agentfs-core", "dep:tempfile"]
 
 [dependencies]
+agentfs-core = { workspace = true, optional = true }
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
+tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -32,6 +34,14 @@ tokio = { workspace = true, features = ["full"] }
 # Run with: cargo test -p ah-starting-point --features test-support
 [[test]]
 name = "in_memory_provider"
+required-features = ["test-support"]
+
+# Integration test that exercises the InMemoryAgentFsProvider backed
+# by a real agentfs-core FsCore in InMemory mode.
+# Requires the `test-support` feature for agentfs-core dependency.
+# Run with: cargo test -p ah-starting-point --features test-support
+[[test]]
+name = "agentfs_inmemory_provider"
 required-features = ["test-support"]
 
 # Integration test that exercises the HostFsStartingPointProvider
