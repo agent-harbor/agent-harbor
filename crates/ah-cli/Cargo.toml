@@ -53,6 +53,7 @@ ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
+ah-vm = { workspace = true }
 
 # UI and TUI dependencies
 ah-mux = { workspace = true }

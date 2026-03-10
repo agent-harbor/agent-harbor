@@ -2021,6 +2021,56 @@ ah agent start --agent codex --sandbox --sandbox-type devcontainer \
   --starting-point clean --prompt "Fix the failing tests"
 ```
 
+**VM Sandbox (`--sandbox-type vm`):**
+
+When `--sandbox-type vm` is specified together with `--sandbox`, the agent execution follows a virtual-machine-based isolation path. This provides stronger isolation than containers by running the agent inside a full Linux VM managed by a hypervisor.
+
+Additional CLI flags for VM sandbox mode:
+
+- `--vm-orchestrator <auto|lima|qemu|hyperv|virtualbox>`: Select the VM backend (default: `auto`). Auto-detection tries Lima on macOS, QEMU on Linux, Hyper-V on Windows.
+- `--vm-name <NAME>`: Use a specific existing VM instead of creating a temporary one. When omitted, a temporary VM is created and cleaned up after execution.
+
+Execution flow:
+
+1. **Select VM orchestrator**: Detects or creates the orchestrator backend based on `--vm-orchestrator`. Currently supported: Lima (macOS). Coming soon: QEMU/KVM (Linux), Hyper-V (Windows), VirtualBox (cross-platform).
+
+2. **Get or create VM**: If `--vm-name` is specified, uses the named VM (starting it if stopped). Otherwise, creates a temporary VM from the default image and starts it.
+
+3. **Bootstrap REST access point**: Starts `ah webui --host 0.0.0.0 --port 9080` inside the VM as a background daemon. Polls the health endpoint (`/api/v1/healthz`) until the server is ready, then optionally runs `ah health --self-test` for installation verification. Access is either direct (via the VM's routable IP) or tunneled (via SSH local-port-forward).
+
+4. **Create task via REST API**: Sends a task creation request to the VM's REST API (`POST /api/v1/tasks`) with the agent type, model, prompt, starting point, and interactive mode. The VM's internal `StartingPointProvider` and `FsSnapshotProvider` handle workspace management.
+
+5. **Stream output**: Polls the VM's REST API for task status until a terminal state is reached (completed, failed, or cancelled). Status updates are emitted according to the `--output-format` setting.
+
+6. **Cleanup**: If a temporary VM was created, it is stopped and deleted after execution. Named VMs are left running.
+
+Requirements:
+
+- A VM orchestrator must be installed (e.g., Lima via `brew install lima` on macOS)
+- The `ah` binary must be installed inside the VM (via provisioning or pre-built image)
+
+Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the VM's REST API, where the VM-local starting point provider resolves them independently.
+
+Example:
+
+```bash
+# Start Claude in a VM sandbox (auto-detect orchestrator)
+ah agent start --agent claude --sandbox --sandbox-type vm \
+  --prompt "Implement the REST API endpoint"
+
+# Use a specific existing VM
+ah agent start --agent codex --sandbox --sandbox-type vm \
+  --vm-name my-dev-vm --prompt "Fix the failing tests"
+
+# Specify Lima orchestrator explicitly
+ah agent start --agent claude --sandbox --sandbox-type vm \
+  --vm-orchestrator lima --prompt "Add authentication"
+
+# With a starting point inside the VM
+ah agent start --agent codex --sandbox --sandbox-type vm \
+  --starting-point clean --prompt "Run the test suite"
+```
+
 **Agent Execution:**
 
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
