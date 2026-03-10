@@ -1072,25 +1072,24 @@ impl TuiArgs {
                     None
                 }
             };
+            let Some(window_target) = window_target else {
+                tracing::warn!(
+                    session_name = %session_name,
+                    "Skipping tmux post-attach: dashboard window target unavailable"
+                );
+                return Ok(());
+            };
+
             if let Err(err) = Self::install_tmux_truecolor_support(&session_name) {
                 tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
             }
-            if let Some(window_target) = window_target.as_deref() {
-                if let Err(err) =
-                    Self::install_tmux_dashboard_shortcut(&session_name, window_target)
-                {
-                    tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
-                }
-            } else {
-                tracing::warn!(
-                    session_name = %session_name,
-                    "Skipping tmux dashboard shortcut install: dashboard window target unavailable"
-                );
+            if let Err(err) = Self::install_tmux_dashboard_shortcut(&session_name, &window_target) {
+                tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
             }
             if let Err(err) = Self::install_tmux_mouse_pane_navigation_bindings(&session_name) {
                 tracing::warn!(error = %err, "Failed to install tmux mouse navigation bindings");
             }
-            let tmux_target = window_target.unwrap_or_else(|| session_name.clone());
+            let tmux_target = window_target;
             tracing::info!(
                 multiplexer_id = %multiplexer.id(),
                 session_name = %session_name,
@@ -3061,6 +3060,58 @@ exit 0
             !tmux_log
                 .contains("set-option -t agent-harbor-35 @ah_dashboard_window agent-harbor-35:0"),
             "named session setup must not fall back to a hardcoded :0 target (log: {log_hint})"
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+    }
+
+    #[test]
+    fn create_and_enter_multiplexer_session_inside_tmux_skips_switch_when_target_missing() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+        let _display_status_guard = EnvVarGuard::set("FAKE_TMUX_DISPLAY_MESSAGE_STATUS", "1");
+        let _display_output_guard = EnvVarGuard::unset("FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT");
+        let _tmux_guard = EnvVarGuard::set("TMUX", "/tmp/tmux-1018/default,123,0");
+        let _tmux_pane_guard = EnvVarGuard::set("TMUX_PANE", "%1");
+        let _ah_socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", "agent-harbor-dev");
+
+        let args = make_tui_args_with_name(None);
+        let mux = FakeTmuxSessionMultiplexer;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+        let result = runtime.block_on(async {
+            args.create_and_enter_multiplexer_session(
+                None,
+                &mux,
+                FsSnapshotsType::Auto,
+                TuiConfig::default(),
+                Some("dev"),
+            )
+            .await
+        });
+        assert!(
+            result.is_ok(),
+            "expected session launch to succeed even when target session is missing: {result:?}"
+        );
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
+        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
+
+        assert!(
+            tmux_log
+                .contains("display-message -p -t agent-harbor-dev #{session_name}:#{window_index}"),
+            "inside-tmux launch must probe the target window before switching clients (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("switch-client -t agent-harbor-dev"),
+            "launcher must not switch to a session target that tmux never created (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log.contains("@ah_dashboard_window"),
+            "dashboard shortcut install must be skipped when the target session is unavailable (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
