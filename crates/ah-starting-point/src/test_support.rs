@@ -90,6 +90,7 @@ impl InMemoryStartingPointProvider {
             storage: StorageBackend::FsSnapshot {
                 snapshot_id: format!("inmem-snap-{}", self.next_id.load(Ordering::Relaxed) - 1),
                 provider_kind: SnapshotProviderKind::Git,
+                snapshot_meta: HashMap::new(),
             },
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 0,

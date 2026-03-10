@@ -1736,6 +1736,7 @@ version = "0.2.0"
 dependencies = [
  "agentfs-core",
  "ah-domain-types",
+ "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
  "anyhow",
  "async-trait",
