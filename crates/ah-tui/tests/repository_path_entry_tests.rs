@@ -17,7 +17,14 @@ fn repository_modal_accepts_directory_path_input() {
     let (mut log, log_path) = common::create_test_log("repository_modal_directory_path_input");
 
     let tmp_dir = tempfile::tempdir().expect("tempdir");
-    let tmp_path = tmp_dir.path().to_string_lossy().to_string();
+    // Canonicalize to resolve symlinks (e.g., /var -> /private/var on macOS).
+    // The code under test canonicalizes paths, so we must do the same for comparison.
+    let tmp_path = tmp_dir
+        .path()
+        .canonicalize()
+        .expect("canonicalize")
+        .to_string_lossy()
+        .to_string();
 
     let mut vm = common::build_view_model_with_repos();
     vm.focus_element = DashboardFocusState::DraftTask(0);
@@ -302,6 +309,10 @@ fn repository_modal_suggests_directories_for_typed_path_prefix() {
     std::fs::create_dir_all(&beta_tools).expect("create beta-tools");
     std::fs::write(root.path().join("beta.txt"), "file").expect("create file");
 
+    // Canonicalize paths to match what the code returns (resolves /var -> /private/var on macOS).
+    let beta_canonical = beta.canonicalize().expect("canonicalize beta");
+    let beta_tools_canonical = beta_tools.canonicalize().expect("canonicalize beta_tools");
+
     let typed_prefix = format!("{}/b", root.path().display());
 
     let mut vm = common::build_view_model_with_repos();
@@ -326,12 +337,12 @@ fn repository_modal_suggests_directories_for_typed_path_prefix() {
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
     assert!(
-        option_texts.contains(&beta.to_string_lossy().as_ref()),
+        option_texts.contains(&beta_canonical.to_string_lossy().as_ref()),
         "expected beta directory suggestion (log: {})",
         log_hint
     );
     assert!(
-        option_texts.contains(&beta_tools.to_string_lossy().as_ref()),
+        option_texts.contains(&beta_tools_canonical.to_string_lossy().as_ref()),
         "expected beta-tools directory suggestion (log: {})",
         log_hint
     );
@@ -408,6 +419,11 @@ fn repository_modal_lists_child_directories_when_typing_directory_level() {
     std::fs::create_dir_all(&alpha).expect("create alpha");
     std::fs::create_dir_all(&bravo).expect("create bravo");
 
+    // Canonicalize paths to match what the code returns (resolves /var -> /private/var on macOS).
+    let root_canonical = root.path().canonicalize().expect("canonicalize root");
+    let alpha_canonical = alpha.canonicalize().expect("canonicalize alpha");
+    let bravo_canonical = bravo.canonicalize().expect("canonicalize bravo");
+
     let typed_root = format!("{}/", root.path().display());
 
     let mut vm = common::build_view_model_with_repos();
@@ -431,7 +447,7 @@ fn repository_modal_lists_child_directories_when_typing_directory_level() {
     writeln!(log, "option_texts={option_texts:?}").expect("write log");
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
-    let normalized_root = root.path().to_string_lossy().to_string();
+    let normalized_root = root_canonical.to_string_lossy().to_string();
     assert!(
         option_texts.iter().any(|text| {
             text == &normalized_root || text.trim_end_matches('/') == normalized_root
@@ -440,12 +456,12 @@ fn repository_modal_lists_child_directories_when_typing_directory_level() {
         log_hint
     );
     assert!(
-        option_texts.contains(&alpha.to_string_lossy().as_ref()),
+        option_texts.contains(&alpha_canonical.to_string_lossy().as_ref()),
         "expected alpha directory suggestion (log: {})",
         log_hint
     );
     assert!(
-        option_texts.contains(&bravo.to_string_lossy().as_ref()),
+        option_texts.contains(&bravo_canonical.to_string_lossy().as_ref()),
         "expected bravo directory suggestion (log: {})",
         log_hint
     );
@@ -467,6 +483,12 @@ fn repository_modal_arrow_key_selects_suggestion() {
     std::fs::create_dir_all(&alpha).expect("create alpha");
     std::fs::create_dir_all(&bravo).expect("create bravo");
     std::fs::create_dir_all(&charlie).expect("create charlie");
+
+    // Canonicalize paths to match what the code returns (resolves /var -> /private/var on macOS).
+    let root_canonical = root.path().canonicalize().expect("canonicalize root");
+    let alpha_canonical = alpha.canonicalize().expect("canonicalize alpha");
+    let bravo_canonical = bravo.canonicalize().expect("canonicalize bravo");
+    let charlie_canonical = charlie.canonicalize().expect("canonicalize charlie");
 
     let typed_root = format!("{}/", root.path().display());
 
@@ -524,10 +546,10 @@ fn repository_modal_arrow_key_selects_suggestion() {
     // The selected repository should be one of the child directories.
     let selected_repo = &vm.draft_cards[0].repository;
     let valid_paths = [
-        root.path().to_string_lossy().to_string(),
-        alpha.to_string_lossy().to_string(),
-        bravo.to_string_lossy().to_string(),
-        charlie.to_string_lossy().to_string(),
+        root_canonical.to_string_lossy().to_string(),
+        alpha_canonical.to_string_lossy().to_string(),
+        bravo_canonical.to_string_lossy().to_string(),
+        charlie_canonical.to_string_lossy().to_string(),
     ];
     assert!(
         valid_paths.contains(selected_repo),
@@ -548,10 +570,14 @@ fn repository_modal_accepts_arrow_selected_directory_suggestion() {
     std::fs::create_dir_all(&alpha).expect("create alpha");
     std::fs::create_dir_all(&amber).expect("create amber");
 
+    // Canonicalize paths to match what the code returns (resolves /var -> /private/var on macOS).
+    let alpha_canonical = alpha.canonicalize().expect("canonicalize alpha");
+    let amber_canonical = amber.canonicalize().expect("canonicalize amber");
+
     // Deliberately type a non-existent suffix so Enter must honor the
     // highlighted suggestion instead of validating the raw input.
     let typed_prefix = format!("{}/a", root.path().display());
-    let target_suggestion = amber.to_string_lossy().to_string();
+    let target_suggestion = amber_canonical.to_string_lossy().to_string();
 
     let mut vm = common::build_view_model_with_repos();
     vm.focus_element = DashboardFocusState::DraftTask(0);
@@ -588,7 +614,7 @@ fn repository_modal_accepts_arrow_selected_directory_suggestion() {
     let log_hint = common::format_log_hint(&log_path, &mut log);
 
     assert!(
-        option_texts.contains(&alpha.to_string_lossy().as_ref()),
+        option_texts.contains(&alpha_canonical.to_string_lossy().as_ref()),
         "expected alpha suggestion (log: {})",
         log_hint
     );
@@ -733,6 +759,9 @@ fn repository_modal_mouse_click_selects_suggestion() {
     std::fs::create_dir_all(&alpha).expect("create alpha");
     std::fs::create_dir_all(&bravo).expect("create bravo");
 
+    // Canonicalize paths to match what the code returns (resolves /var -> /private/var on macOS).
+    let bravo_canonical = bravo.canonicalize().expect("canonicalize bravo");
+
     let typed_root = format!("{}/", root.path().display());
 
     let mut vm = common::build_view_model_with_repos();
@@ -744,7 +773,7 @@ fn repository_modal_mouse_click_selects_suggestion() {
 
     // Find the index of "bravo" in the suggestions.
     let modal = vm.active_modal.as_ref().expect("modal");
-    let bravo_str = bravo.to_string_lossy().to_string();
+    let bravo_str = bravo_canonical.to_string_lossy().to_string();
     let bravo_index = modal
         .filtered_options
         .iter()
@@ -782,8 +811,11 @@ fn repository_modal_accepts_mouse_selected_directory_suggestion() {
     std::fs::create_dir_all(&alpha).expect("create alpha");
     std::fs::create_dir_all(&amber).expect("create amber");
 
+    // Canonicalize paths to match what the code returns (resolves /var -> /private/var on macOS).
+    let alpha_canonical = alpha.canonicalize().expect("canonicalize alpha");
+
     let typed_prefix = format!("{}/a", root.path().display());
-    let target_suggestion = alpha.to_string_lossy().to_string();
+    let target_suggestion = alpha_canonical.to_string_lossy().to_string();
 
     let mut vm = common::build_view_model_with_repos();
     vm.focus_element = DashboardFocusState::DraftTask(0);
