@@ -1608,6 +1608,7 @@ dependencies = [
  "ah-rest-mock-client",
  "ah-scenario-format",
  "ah-snapshot-service",
+ "ah-starting-point",
  "anyhow",
  "async-trait",
  "axum 0.7.9",

@@ -8,17 +8,15 @@
 //! operations — it is purely for verifying CRUD semantics of the
 //! trait contract in unit and integration tests.
 //!
-//! [`StubFsSnapshotProvider`] is a minimal Layer 1 stub that implements
-//! [`FsSnapshotProvider`] with deterministic, in-memory behaviour. It is
-//! used as the backing provider for [`HostFsStartingPointProvider`] in
-//! tests that need to exercise the Layer 2 -> Layer 1 bridge without
-//! requiring a real filesystem.
+//! [`StubFsSnapshotProvider`] is defined in the `stub_provider` module
+//! (always available) and re-exported from the crate root. It is a
+//! minimal Layer 1 stub that implements [`FsSnapshotProvider`] with
+//! deterministic, in-memory behaviour.
 //!
 //! For real integration testing with AgentFS `FsCore`, see the M2
 //! test infrastructure.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,13 +25,20 @@ use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
 use ah_domain_types::starting_point::{
     BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StorageBackend, StorageStats,
 };
-use ah_fs_snapshots_traits::{
-    FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, SnapshotInfo, SnapshotRef,
-};
+use ah_fs_snapshots_traits::PreparedWorkspace;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
 use crate::provider::StartingPointProvider;
+
+// These imports are used by InMemoryAgentFsProvider (requires test-support feature)
+// and by the unit test module. They are not needed by InMemoryStartingPointProvider
+// alone, so we gate them to avoid unused-import warnings when compiling with
+// cfg(test) but without the test-support feature.
+#[cfg(feature = "test-support")]
+use ah_fs_snapshots_traits::{FsSnapshotProvider, ProviderCapabilities, SnapshotInfo, SnapshotRef};
+#[cfg(feature = "test-support")]
+use std::path::{Path, PathBuf};
 
 /// A minimal in-memory `StartingPointProvider` for testing the trait contract.
 ///
@@ -256,131 +261,9 @@ impl StartingPointProvider for InMemoryStartingPointProvider {
     }
 }
 
-// ---------------------------------------------------------------------------
-// StubFsSnapshotProvider — Layer 1 stub for testing Layer 2
-// ---------------------------------------------------------------------------
-
-/// A minimal [`FsSnapshotProvider`] stub for testing [`HostFsStartingPointProvider`].
-///
-/// This stub implements the Layer 1 trait with deterministic, in-memory
-/// behaviour. It does not interact with any real filesystem — all paths
-/// and IDs are synthetic.
-///
-/// Features:
-/// - `kind()` returns [`SnapshotProviderKind::Git`] by default.
-/// - `snapshot_now()` returns a [`SnapshotRef`] with a monotonically
-///   increasing ID (`stub-snap-1`, `stub-snap-2`, ...).
-/// - `branch_from_snapshot()` returns a [`PreparedWorkspace`] with a
-///   synthetic temp path.
-/// - `list_snapshots()` returns an empty vec.
-/// - `mount_readonly()` returns an error (not needed for Layer 2 tests).
-/// - `cleanup()` succeeds silently.
-pub struct StubFsSnapshotProvider {
-    /// Monotonic counter for generating deterministic snapshot IDs.
-    next_snap_id: AtomicU64,
-    /// The provider kind to report. Defaults to `Git`.
-    provider_kind: SnapshotProviderKind,
-}
-
-impl StubFsSnapshotProvider {
-    /// Create a new stub provider that reports as [`SnapshotProviderKind::Git`].
-    pub fn new() -> Self {
-        Self {
-            next_snap_id: AtomicU64::new(1),
-            provider_kind: SnapshotProviderKind::Git,
-        }
-    }
-
-    /// Create a new stub provider that reports as the given provider kind.
-    pub fn with_kind(kind: SnapshotProviderKind) -> Self {
-        Self {
-            next_snap_id: AtomicU64::new(1),
-            provider_kind: kind,
-        }
-    }
-}
-
-impl Default for StubFsSnapshotProvider {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FsSnapshotProvider for StubFsSnapshotProvider {
-    fn kind(&self) -> SnapshotProviderKind {
-        self.provider_kind.clone()
-    }
-
-    fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
-        ProviderCapabilities {
-            kind: self.provider_kind.clone(),
-            score: 50,
-            supports_cow_overlay: false,
-            notes: vec!["Stub provider for testing".to_string()],
-            metadata: HashMap::new(),
-        }
-    }
-
-    fn prepare_writable_workspace(
-        &self,
-        _repo: &Path,
-        mode: WorkingCopyMode,
-    ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
-        let id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
-        Ok(PreparedWorkspace {
-            exec_path: std::env::temp_dir().join(format!("ah-stub-workspace-{id}")),
-            working_copy: mode,
-            provider: self.provider_kind.clone(),
-            cleanup_token: format!("stub-cleanup-{id}"),
-        })
-    }
-
-    fn snapshot_now(
-        &self,
-        _ws: &PreparedWorkspace,
-        label: Option<&str>,
-    ) -> ah_fs_snapshots_traits::Result<SnapshotRef> {
-        let id = self.next_snap_id.fetch_add(1, Ordering::Relaxed);
-        Ok(SnapshotRef {
-            id: format!("stub-snap-{id}"),
-            label: label.map(String::from),
-            provider: self.provider_kind.clone(),
-            meta: HashMap::new(),
-        })
-    }
-
-    fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<PathBuf> {
-        // Read-only mounts are not needed for Layer 2 tests.
-        Err(ah_fs_snapshots_traits::Error::provider(
-            "StubFsSnapshotProvider does not support mount_readonly",
-        ))
-    }
-
-    fn branch_from_snapshot(
-        &self,
-        snap: &SnapshotRef,
-        mode: WorkingCopyMode,
-    ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
-        // Return a synthetic workspace derived from the snapshot ID.
-        Ok(PreparedWorkspace {
-            exec_path: std::env::temp_dir().join(format!("ah-stub-branch-{}", snap.id)),
-            working_copy: mode,
-            provider: self.provider_kind.clone(),
-            cleanup_token: format!("stub-branch-cleanup-{}", snap.id),
-        })
-    }
-
-    fn list_snapshots(
-        &self,
-        _directory: &Path,
-    ) -> ah_fs_snapshots_traits::Result<Vec<SnapshotInfo>> {
-        Ok(Vec::new())
-    }
-
-    fn cleanup(&self, _token: &str) -> ah_fs_snapshots_traits::Result<()> {
-        Ok(())
-    }
-}
+// Re-export StubFsSnapshotProvider from the always-available stub_provider module
+// for backward compatibility with code that imports it from test_support.
+pub use crate::stub_provider::StubFsSnapshotProvider;
 
 // ---------------------------------------------------------------------------
 // InMemoryAgentFsProvider — real FsCore in InMemory mode (M2)
@@ -712,6 +595,8 @@ impl crate::HostFsStartingPointProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_fs_snapshots_traits::FsSnapshotProvider;
+    use std::path::{Path, PathBuf};
 
     /// Smoke test: the in-memory provider can be created and used through
     /// the trait interface.
