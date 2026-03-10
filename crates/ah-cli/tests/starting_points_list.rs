@@ -1,18 +1,22 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Integration tests for `ah starting-points list`.
+//! Integration tests for `ah starting-points list` and `ah starting-points show`.
 //!
-//! These tests exercise the listing logic against an in-memory SQLite database
-//! so they can run without any external state. The three required scenarios are:
+//! These tests exercise the listing and show logic against an in-memory SQLite
+//! database so they can run without any external state. The scenarios are:
 //!
-//! 1. Empty cache — the command succeeds gracefully.
-//! 2. JSON output — the output parses as valid JSON with expected fields.
-//! 3. Repo filter — `--repo` correctly narrows results.
+//! 1. Empty cache — the list command succeeds gracefully.
+//! 2. JSON output — the list output parses as valid JSON with expected fields.
+//! 3. Repo filter — `--repo` correctly narrows list results.
+//! 4. Show details — the show command displays starting point details.
+//! 5. Show not found — the show command handles missing starting points.
 
 #![allow(clippy::disallowed_methods)] // tests print diagnostics
 
-use ah_cli::starting_points::{ListArgs, format_json, format_text};
+use ah_cli::starting_points::{
+    ListArgs, ShowArgs, format_json, format_show_json, format_show_text, format_text,
+};
 use ah_local_db::{CreateStartingPointParams, Database, StartingPointStore, TenantContext};
 
 // ---------------------------------------------------------------------------
@@ -258,5 +262,121 @@ async fn test_cli_starting_points_list_filter_repo() {
     assert!(
         results_none.is_empty(),
         "non-existent repo should return no results"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Show starting point details
+// ---------------------------------------------------------------------------
+
+/// Verify that `starting-points show` displays all metadata fields for a
+/// starting point in both text and JSON formats.
+#[tokio::test]
+async fn test_cli_starting_points_show() {
+    let db = Database::open_in_memory().await.unwrap();
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+
+    store
+        .insert(&CreateStartingPointParams {
+            id: Some("sp-show-test".to_string()),
+            kind: "clean-build".to_string(),
+            repo_url: "https://github.com/test/repo.git".to_string(),
+            base_commit: "deadbeef12345678".to_string(),
+            working_copy_patch: Some(b"some patch data".to_vec()),
+            storage_json: r#"{"type":"fs-snapshot","snapshot_id":"snap-42","provider_kind":"Zfs","snapshot_meta":{"pool":"tank"}}"#.to_string(),
+            disk_usage_bytes: 8192,
+            creation_duration_ms: 1500,
+        })
+        .await
+        .unwrap();
+
+    // --- Verify text output via format function ---
+    let record = store.get("sp-show-test").await.unwrap().unwrap();
+    let text = format_show_text(&record);
+    assert!(text.contains("sp-show-test"), "text should contain the ID");
+    assert!(text.contains("clean-build"), "text should contain the kind");
+    assert!(
+        text.contains("deadbeef12345678"),
+        "text should contain the base commit"
+    );
+    assert!(
+        text.contains("https://github.com/test/repo.git"),
+        "text should contain the repo URL"
+    );
+    assert!(text.contains("8192"), "text should contain raw byte count");
+    assert!(
+        text.contains("1500 ms"),
+        "text should contain creation duration"
+    );
+    assert!(
+        text.contains("Working Copy Patch: yes"),
+        "text should indicate a patch is present"
+    );
+    assert!(
+        text.contains("snap-42"),
+        "text should contain storage details"
+    );
+
+    // --- Verify JSON output via format function ---
+    let json = format_show_json(&record);
+    assert_eq!(json["id"], "sp-show-test");
+    assert_eq!(json["kind"], "clean-build");
+    assert_eq!(json["repo_url"], "https://github.com/test/repo.git");
+    assert_eq!(json["base_commit"], "deadbeef12345678");
+    assert_eq!(json["disk_usage_bytes"], 8192);
+    assert_eq!(json["creation_duration_ms"], 1500);
+    assert_eq!(json["has_patch"], true);
+    assert!(
+        json["storage"].is_object(),
+        "storage should be parsed JSON object"
+    );
+    assert_eq!(json["storage"]["snapshot_id"], "snap-42");
+    assert_eq!(json["status"], "active");
+    assert!(
+        json["disk_usage_human"].as_str().is_some(),
+        "disk_usage_human should be a string"
+    );
+    assert!(
+        json["age"].as_str().is_some(),
+        "age should be a human-readable string"
+    );
+
+    // --- Verify run_with_db succeeds for both text and JSON modes ---
+    let show_text = ShowArgs {
+        id: "sp-show-test".to_string(),
+        json: false,
+    };
+    show_text.run_with_db(&db).await.unwrap();
+
+    let show_json = ShowArgs {
+        id: "sp-show-test".to_string(),
+        json: true,
+    };
+    show_json.run_with_db(&db).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Show handles missing starting point gracefully
+// ---------------------------------------------------------------------------
+
+/// Verify that `starting-points show` returns a clear error when the requested
+/// starting point does not exist.
+#[tokio::test]
+async fn test_cli_starting_points_show_not_found() {
+    let db = Database::open_in_memory().await.unwrap();
+
+    let args = ShowArgs {
+        id: "nonexistent-id".to_string(),
+        json: false,
+    };
+    let result = args.run_with_db(&db).await;
+    assert!(result.is_err(), "show should fail for a missing ID");
+
+    let err_msg = result.unwrap_err().to_string();
+    assert!(
+        err_msg.contains("not found"),
+        "error should mention 'not found': {}",
+        err_msg
     );
 }
