@@ -8,7 +8,7 @@
 
 use image::{DynamicImage, GenericImageView, ImageReader};
 use ratatui::{prelude::*, widgets::*};
-use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
+use ratatui_image::{picker::Picker, protocol::StatefulProtocol};
 use std::io::Cursor;
 use tracing::warn;
 
@@ -157,31 +157,15 @@ pub fn render_header(
         area
     };
 
-    // Try to render the logo as an image first using persisted protocol
-    if let Some(protocol) = view_cache.logo_protocol.as_mut() {
-        // Render the logo image using StatefulImage widget in the padded area
-        let image_widget = StatefulImage::default();
-        frame.render_stateful_widget(image_widget, content_area, protocol);
-
-        // Check for encoding errors and log them (don't fail the whole UI)
-        if let Some(Err(e)) = protocol.last_encoding_result() {
-            // If image rendering fails, fall through to ASCII
-            warn!("Image logo rendering failed: {}", e);
-        } else {
-            // Image rendered successfully, we're done
-            return;
-        }
-    }
-
-    // Fallback to ASCII logo
-    render_agent_harbor_ascii_logo(frame, content_area, theme);
+    // Render plain brand text only.
+    let _ = view_cache;
+    render_agent_harbor_brand_text(frame, content_area, theme);
 }
 
-/// Render the Agent Harbor ASCII logo as fallback.
+/// Render plain Agent Harbor brand text as fallback.
 ///
-/// Colors are sourced from the theme's `logo_gradient` and `logo_text` fields,
-/// allowing full customization via TOML theme files.
-pub(crate) fn render_agent_harbor_ascii_logo(
+/// Text color is sourced from the theme's `logo_text` field.
+pub(crate) fn render_agent_harbor_brand_text(
     frame: &mut Frame<'_>,
     area: Rect,
     theme: &crate::theme::Theme,
@@ -252,7 +236,7 @@ pub(crate) fn render_agent_harbor_ascii_logo(
 /// Convert an RGB color to the nearest 256-color palette index.
 ///
 /// GNU Screen and some legacy terminals don't support 24-bit truecolor.
-/// This maps RGB values into the 6×6×6 color cube (indices 16–231).
+/// This maps RGB values into the 6x6x6 color cube (indices 16-231).
 /// Non-RGB color variants are passed through unchanged.
 fn nearest_256_color(color: Color) -> Color {
     match color {

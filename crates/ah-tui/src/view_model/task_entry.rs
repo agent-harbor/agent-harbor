@@ -79,7 +79,8 @@ use std::sync::Arc;
 /// Minimum number of textarea lines shown for task entry cards.
 pub const MIN_TEXTAREA_VISIBLE_LINES: usize = 5;
 /// Height of the top border with floating title box in the task entry layout.
-pub const TASK_ENTRY_TOP_BORDER_HEIGHT: u16 = 3;
+/// Increased to support a multi-line brand mark in the draft title box.
+pub const TASK_ENTRY_TOP_BORDER_HEIGHT: u16 = 5;
 /// Height of the three-line floating action bar stack.
 pub const TASK_ENTRY_BOTTOM_STACK_HEIGHT: u16 = 3;
 
