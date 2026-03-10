@@ -2383,6 +2383,7 @@ mod tests {
             labels: HashMap::new(),
             webhooks: vec![],
             fleet: None,
+            from_snapshot: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2470,6 +2471,7 @@ mod tests {
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),
             fleet: None,
+            from_snapshot: None,
         }
     }
 
@@ -3952,6 +3954,7 @@ mod tests {
             task_executor: None,
             labels: HashMap::new(),
             webhooks: vec![],
+            from_snapshot: None,
         };
 
         // Create a session (mimicking what the REST handler does).

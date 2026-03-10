@@ -591,6 +591,7 @@ impl RestTaskHarness {
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
             fleet: None,
+            from_snapshot: None,
         };
 
         // Create task via REST API

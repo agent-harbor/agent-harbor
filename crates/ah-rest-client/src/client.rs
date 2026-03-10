@@ -330,6 +330,7 @@ impl RestClient {
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
             fleet: None, // No fleet configuration for drafts
+            from_snapshot: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create

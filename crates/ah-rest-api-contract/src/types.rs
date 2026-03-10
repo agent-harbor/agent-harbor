@@ -576,6 +576,23 @@ pub struct CreateTaskRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub fleet: Option<crate::fleet::FleetConfig>,
+    /// Starting point mode or ID for workspace provisioning.
+    ///
+    /// When set, the task will be launched from a specific starting point
+    /// instead of the default repository branch. Accepted values:
+    /// - `"clean"` : use a clean-build starting point
+    /// - `"dirty"` : use a dirty capture of the current working copy
+    /// - Any other string is treated as a specific starting point ID
+    ///   (e.g. `"sp-abc123"`)
+    ///
+    /// Omit this field (or set to `null`) to let the system choose
+    /// automatically (equivalent to `--starting-point auto`).
+    #[serde(
+        rename = "fromSnapshot",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub from_snapshot: Option<String>,
 }
 
 impl CreateTaskRequest {

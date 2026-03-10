@@ -165,6 +165,7 @@ impl PassthroughRecorderTestHarness {
             task_executor: None,
             webhooks: vec![],
             fleet: None,
+            from_snapshot: None,
         };
 
         let session_ids =
