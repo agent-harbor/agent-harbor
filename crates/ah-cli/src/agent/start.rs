@@ -21,6 +21,7 @@ use ah_agents::{AgentExecutor, AgentLaunchConfig, mcp_config::load_mcp_config_fi
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
 use ah_domain_types::AcpLaunchCommand;
+use ah_domain_types::starting_point::StartingPointMode;
 use ah_domain_types::{
     AgentOutputConfig, AgentSoftware, AgentUiStyle, NodejsInterpreter, OutputFormat,
     TaskExecutorConfig, TaskExecutorEngine, WorkspacePrepareOutput,
@@ -150,9 +151,25 @@ pub struct AgentStartArgs {
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
     pub acp_agent_cmd: Option<String>,
 
-    /// Restore workspace from filesystem snapshot (enables fast task launch)
-    #[arg(long)]
+    /// Restore workspace from filesystem snapshot (enables fast task launch).
+    ///
+    /// This is a shorthand for `--starting-point <ID>`. Cannot be combined
+    /// with `--starting-point`.
+    #[arg(long, conflicts_with = "starting_point")]
     pub from_snapshot: Option<String>,
+
+    /// Starting point mode for workspace provisioning.
+    ///
+    /// Controls which starting point is used when provisioning the agent workspace:
+    /// - `auto`: Let the system choose the best starting point (default, same as omitting)
+    /// - `clean`: Use a clean-build starting point
+    /// - `dirty`: Use a dirty capture of the current working copy
+    /// - `<id>`: Use a specific starting point by its ID
+    ///
+    /// See the Session Starting Points specification for full details:
+    /// `specs/Public/Session-Starting-Points.md`
+    #[arg(long = "starting-point", value_name = "MODE|ID")]
+    pub starting_point: Option<StartingPointMode>,
 
     /// Enable sandbox mode
     #[arg(long)]
@@ -331,6 +348,44 @@ fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
+/// Resolve the effective starting point from `ah agent start` CLI flags.
+///
+/// This is the `agent start` counterpart of [`crate::task::resolve_starting_point_from_args`].
+/// The resolved value, when `Some`, is forwarded as `--from-snapshot <id>` to the
+/// `ah agent workspace prepare` subprocess so that workspace provisioning starts
+/// from the requested snapshot.
+///
+/// Resolution priority:
+/// 1. `--from-snapshot <id>` -- pass-through as-is.
+/// 2. `--starting-point <mode|id>`:
+///    - `Auto` => `None` (let the system decide).
+///    - `Clean` => `Some("clean")` (downstream maps this to the clean-build snapshot).
+///    - `Dirty` => `Some("dirty")` (downstream maps this to the dirty snapshot).
+///    - `Specific(id)` => `Some(id)` (verbatim starting-point ID).
+/// 3. Neither flag => `None` (auto behaviour, same as `--starting-point auto`).
+pub(crate) fn resolve_agent_starting_point(
+    from_snapshot: &Option<String>,
+    starting_point: &Option<StartingPointMode>,
+) -> Option<String> {
+    // --from-snapshot takes highest priority.
+    if let Some(id) = from_snapshot {
+        return Some(id.clone());
+    }
+
+    // --starting-point <mode|id>
+    if let Some(mode) = starting_point {
+        return match mode {
+            StartingPointMode::Auto => None,
+            StartingPointMode::Clean => Some("clean".to_string()),
+            StartingPointMode::Dirty => Some("dirty".to_string()),
+            StartingPointMode::Specific(id) => Some(id.as_str().to_owned()),
+        };
+    }
+
+    // Default: auto behaviour.
+    None
+}
+
 impl AgentStartArgs {
     /// Resolve a usable Python interpreter name.
     /// Prefer `python`, fall back to `python3`. Honor `PYTHON` if set.
@@ -404,6 +459,14 @@ impl AgentStartArgs {
         // Add working directory if specified
         if let Some(ref cwd) = self.cwd {
             cmd.arg("--cwd").arg(cwd);
+        }
+
+        // Forward the resolved starting point (if any) so that the workspace
+        // prepare subprocess restores from the requested snapshot.
+        if let Some(ref sp) =
+            resolve_agent_starting_point(&self.from_snapshot, &self.starting_point)
+        {
+            cmd.arg("--from-snapshot").arg(sp);
         }
 
         tracing::debug!("Executing workspace prepare command: {:?}", cmd);
@@ -2257,6 +2320,7 @@ mod tests {
             cwd: None,
             acp_agent_cmd: None,
             from_snapshot: None,
+            starting_point: None,
             sandbox: false,
             sandbox_type: "local".to_string(),
             allow_network: None,
@@ -2340,6 +2404,7 @@ mod tests {
             cwd: None,
             acp_agent_cmd: None,
             from_snapshot: None,
+            starting_point: None,
             sandbox: false,
             sandbox_type: "local".to_string(),
             allow_network: None,
@@ -3170,6 +3235,89 @@ mod tests {
             super::ISOLATION_PATH_PATTERNS.len(),
             5,
             "Should have exactly 5 isolation path patterns"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M16: --starting-point integration with `ah agent start`
+    // ------------------------------------------------------------------
+
+    /// Verify `--starting-point clean` resolves to `Some("clean")` so that the
+    /// workspace prepare subprocess receives `--from-snapshot clean`.
+    #[test]
+    fn test_cli_agent_start_starting_point_clean() {
+        let result = super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Clean));
+        assert_eq!(
+            result,
+            Some("clean".to_string()),
+            "--starting-point clean should resolve to Some(\"clean\")"
+        );
+    }
+
+    /// Verify `--starting-point dirty` resolves to `Some("dirty")` so that the
+    /// workspace prepare subprocess receives `--from-snapshot dirty`.
+    #[test]
+    fn test_cli_agent_start_starting_point_dirty() {
+        let result = super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Dirty));
+        assert_eq!(
+            result,
+            Some("dirty".to_string()),
+            "--starting-point dirty should resolve to Some(\"dirty\")"
+        );
+    }
+
+    /// Verify the auto-select behaviour: when `--starting-point auto` is
+    /// specified (or when neither `--starting-point` nor `--from-snapshot` is
+    /// provided), the resolver returns `None` so that the workspace prepare
+    /// subprocess uses its own default logic.
+    #[test]
+    fn test_cli_agent_start_starting_point_auto() {
+        // Explicit --starting-point auto
+        let result_auto =
+            super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Auto));
+        assert_eq!(
+            result_auto, None,
+            "--starting-point auto should resolve to None (system default)"
+        );
+
+        // Omitted entirely (both flags None)
+        let result_default = super::resolve_agent_starting_point(&None, &None);
+        assert_eq!(
+            result_default, None,
+            "omitting both flags should resolve to None (auto behaviour)"
+        );
+    }
+
+    /// Verify `--from-snapshot <id>` takes priority over `--starting-point`.
+    /// (clap prevents both from being supplied, but the resolver should still
+    /// be robust to it.)
+    #[test]
+    fn test_cli_agent_start_from_snapshot_priority() {
+        let result = super::resolve_agent_starting_point(
+            &Some("snap-42".to_string()),
+            &Some(StartingPointMode::Clean),
+        );
+        assert_eq!(
+            result,
+            Some("snap-42".to_string()),
+            "--from-snapshot should take priority over --starting-point"
+        );
+    }
+
+    /// Verify `--starting-point <specific-id>` passes through the ID verbatim.
+    #[test]
+    fn test_cli_agent_start_starting_point_specific() {
+        let specific_id = "sp-abc-123-deadbeef";
+        let result = super::resolve_agent_starting_point(
+            &None,
+            &Some(StartingPointMode::Specific(
+                ah_domain_types::starting_point::StartingPointId::new(specific_id),
+            )),
+        );
+        assert_eq!(
+            result,
+            Some(specific_id.to_string()),
+            "--starting-point <id> should pass through the ID verbatim"
         );
     }
 }
