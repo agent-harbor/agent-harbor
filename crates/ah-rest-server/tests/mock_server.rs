@@ -326,6 +326,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         labels: HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,
+        from_snapshot: None,
     }
 }
 

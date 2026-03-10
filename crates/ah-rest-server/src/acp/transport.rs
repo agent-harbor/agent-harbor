@@ -2832,6 +2832,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         labels,
         webhooks: Vec::new(),
         fleet: None, // ACP transport doesn't support fleet configuration yet
+        from_snapshot: None,
     })
 }
 

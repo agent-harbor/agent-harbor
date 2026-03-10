@@ -478,6 +478,7 @@ where
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
             fleet: None, // No fleet configuration
+            from_snapshot: None,
         };
 
         // Make the API call

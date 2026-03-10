@@ -49,6 +49,7 @@ fn make_request() -> CreateTaskRequest {
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
         fleet: None,
+        from_snapshot: None,
     }
 }
 

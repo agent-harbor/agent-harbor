@@ -164,6 +164,7 @@ mod tests {
             labels: Default::default(),
             webhooks: vec![],
             fleet: None, // No fleet configuration
+            from_snapshot: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -210,6 +211,7 @@ mod tests {
             labels: Default::default(),
             webhooks: vec![],
             fleet: None,
+            from_snapshot: None,
         };
 
         assert!(validate_create_task_request(&request).is_err());
@@ -305,6 +307,7 @@ mod tests {
             labels: Default::default(),
             webhooks: vec![],
             fleet: None,
+            from_snapshot: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -589,6 +592,7 @@ mod tests {
             labels: Default::default(),
             webhooks: vec![],
             fleet: None,
+            from_snapshot: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());

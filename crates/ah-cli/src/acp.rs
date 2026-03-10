@@ -1641,6 +1641,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         labels: Default::default(),
         webhooks: Default::default(),
         fleet: None,
+        from_snapshot: None,
     })
 }
 

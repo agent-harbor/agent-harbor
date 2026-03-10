@@ -1369,6 +1369,7 @@ mod tests {
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
             fleet: None,
+            from_snapshot: None,
         };
 
         let session_ids = store.create_session(&request).await.unwrap();
