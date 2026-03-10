@@ -74,7 +74,7 @@ mod macos {
         );
 
         let snapshot = client
-            .snapshot_create(Some("handshake-smoke".to_string()))
+            .snapshot_create(Some("handshake-smoke".to_string()), None)
             .expect("snapshot_create failed");
         assert!(
             !snapshot.id.is_empty(),

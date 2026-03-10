@@ -27,7 +27,7 @@ fn bytes_to_string(bytes: Vec<u8>) -> Result<String> {
 #[cfg(feature = "agentfs")]
 /// Build a snapshot create request
 pub fn build_snapshot_create_request(name: Option<String>) -> agentfs_proto::Request {
-    agentfs_proto::Request::snapshot_create(name)
+    agentfs_proto::Request::snapshot_create(name, None)
 }
 
 #[cfg(feature = "agentfs")]

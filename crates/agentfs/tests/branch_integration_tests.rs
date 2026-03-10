@@ -157,7 +157,7 @@ fn test_e2e_branch_workflow() {
 
     // Step 1: Create a base snapshot
     info!("Step 1: Creating base snapshot");
-    let snapshot = match client.snapshot_create(Some("e2e-test-base".to_string())) {
+    let snapshot = match client.snapshot_create(Some("e2e-test-base".to_string()), None) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Failed to create snapshot: {}", e);
@@ -401,7 +401,7 @@ fn test_multi_branch_concurrent_access() {
 
     // Create base snapshot
     info!("Creating base snapshot");
-    let snapshot = match client.snapshot_create(Some("concurrent-test-base".to_string())) {
+    let snapshot = match client.snapshot_create(Some("concurrent-test-base".to_string()), None) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Failed to create snapshot: {}", e);

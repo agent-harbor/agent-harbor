@@ -1896,6 +1896,7 @@ impl FsCore {
     }
 
     // Snapshot operations
+
     pub fn snapshot_create(&self, name: Option<&str>) -> FsResult<SnapshotId> {
         let current_pid = PID::new(Self::current_process_id());
         self.snapshot_create_for_pid(&current_pid, name)
@@ -1903,8 +1904,22 @@ impl FsCore {
 
     pub fn snapshot_create_for_pid(&self, pid: &PID, name: Option<&str>) -> FsResult<SnapshotId> {
         let current_branch = self.branch_for_process(pid);
+        self.snapshot_create_for_branch(current_branch, name)
+    }
+
+    /// Create a snapshot of a specific branch's state.
+    ///
+    /// This captures the branch's current root node as a snapshot, allowing
+    /// new branches to be created from this point-in-time state. The branch
+    /// is identified directly by its `BranchId`, bypassing PID-based
+    /// resolution.
+    pub fn snapshot_create_for_branch(
+        &self,
+        branch_id: BranchId,
+        name: Option<&str>,
+    ) -> FsResult<SnapshotId> {
         let branches = self.branches.lock().unwrap();
-        let branch = branches.get(&current_branch).ok_or(FsError::NotFound)?;
+        let branch = branches.get(&branch_id).ok_or(FsError::NotFound)?;
         let branch_root_id = branch.root_id;
         drop(branches);
 
@@ -7559,6 +7574,22 @@ impl FsCore {
         Ok(())
     }
 
+    /// Set file times in a specific branch using TimespecData pairs.
+    ///
+    /// This mirrors `utimensat()` but routes through branch-specific path resolution.
+    /// It correctly handles UTIME_NOW and UTIME_OMIT semantics in the nsec field.
+    pub fn utimensat_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+        times: Option<(TimespecData, TimespecData)>,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+        self.update_node_times_with_specs(pid, node_id, times)
+    }
+
     /// Set file owner in a specific branch
     pub fn set_owner_in_branch(
         &self,
@@ -7794,10 +7825,10 @@ impl FsCore {
         let nodes = self.nodes.lock().unwrap();
         let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
 
-        match &node.kind {
-            NodeKind::Directory { .. } => {}
+        let children = match &node.kind {
+            NodeKind::Directory { children } => children.clone(),
             _ => return Err(FsError::NotADirectory),
-        }
+        };
 
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
@@ -7806,6 +7837,14 @@ impl FsCore {
                 }
             }
         }
+
+        // Populate directory entries from the node's children, mirroring
+        // the logic in opendir() which uses readdir_plus() to collect entries.
+        let entries = self
+            .readdir_plus_upper_only(&children, &nodes)?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect();
 
         drop(nodes);
 
@@ -7816,7 +7855,7 @@ impl FsCore {
             path: path.to_path_buf(),
             kind: HandleType::Directory {
                 position: 0,
-                entries: Vec::new(),
+                entries,
             },
         };
 

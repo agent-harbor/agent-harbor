@@ -154,7 +154,7 @@ impl StressTestHarness {
         // First, create a snapshot to use as the base for branches
         // This ensures we start from a clean state
         let snapshot = client
-            .snapshot_create(Some("stress-test-base".to_string()))
+            .snapshot_create(Some("stress-test-base".to_string()), None)
             .context("failed to create base snapshot")?;
 
         debug!(snapshot_id = %snapshot.id, "Created base snapshot");

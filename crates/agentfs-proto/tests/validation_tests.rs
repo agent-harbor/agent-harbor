@@ -18,7 +18,7 @@ fn decode_ssz_message<T: Decode>(data: &[u8]) -> Result<T, ssz::DecodeError> {
 /// Verifies that a snapshot create request with a named snapshot passes validation.
 #[test]
 fn test_valid_snapshot_create_request() {
-    let request = Request::snapshot_create(Some("test-snapshot".to_string()));
+    let request = Request::snapshot_create(Some("test-snapshot".to_string()), None);
 
     assert!(validate_request(&request).is_ok());
 }
@@ -26,7 +26,7 @@ fn test_valid_snapshot_create_request() {
 /// Verifies that a snapshot create request without a name (anonymous snapshot) passes validation.
 #[test]
 fn test_valid_snapshot_create_request_no_name() {
-    let request = Request::snapshot_create(None);
+    let request = Request::snapshot_create(None, None);
 
     assert!(validate_request(&request).is_ok());
 }

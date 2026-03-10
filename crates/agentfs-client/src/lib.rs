@@ -361,8 +361,15 @@ impl AgentFsClient {
     }
 
     /// Create a snapshot via the daemon.
-    pub fn snapshot_create(&mut self, name: Option<String>) -> Result<SnapshotRecord> {
-        let response = self.send_request(Request::snapshot_create(name))?;
+    ///
+    /// When `branch_id` is `Some`, the snapshot captures the state of that
+    /// specific branch. When `None`, the daemon's default branch is used.
+    pub fn snapshot_create(
+        &mut self,
+        name: Option<String>,
+        branch_id: Option<String>,
+    ) -> Result<SnapshotRecord> {
+        let response = self.send_request(Request::snapshot_create(name, branch_id))?;
         match response {
             Response::SnapshotCreate(SnapshotCreateResponse { snapshot }) => {
                 Ok(SnapshotRecord::from_proto(snapshot))

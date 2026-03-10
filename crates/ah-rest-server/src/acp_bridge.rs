@@ -599,6 +599,13 @@ impl AcpBridge {
             // send notifications (session/update) as it processes the prompt,
             // and eventually respond when done. We handle all of this in the main IO loop.
 
+            // Track whether the ACP session completed normally (received stopReason).
+            // This is needed because mock-agent may not exit on its own after sending
+            // the stop reason — the process gets killed after a timeout, resulting in
+            // exit_code=-1. Without this flag, such sessions would be marked as Failed
+            // even though the ACP protocol completed successfully.
+            let mut session_completed_normally = false;
+
             // Main IO loop
             loop {
                 tokio::select! {
@@ -628,6 +635,7 @@ impl AcpBridge {
                                     }
                                     Ok(false) => {
                                         // Session completed (e.g., received stopReason)
+                                        session_completed_normally = true;
                                         info!(session_id = %session_id, "Session completed normally");
                                         break;
                                     }
@@ -680,8 +688,10 @@ impl AcpBridge {
             // Unregister session
             client.unregister_session(&session_id).await;
 
-            // Emit completion event
-            let final_status = if exit_code == 0 {
+            // Emit completion event.
+            // Use Completed status when the ACP protocol finished normally (stopReason
+            // received), even if the agent process had to be killed (exit_code=-1).
+            let final_status = if session_completed_normally || exit_code == 0 {
                 SessionStatus::Completed
             } else {
                 SessionStatus::Failed

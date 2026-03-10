@@ -39,7 +39,7 @@ fn assert_valid_response(response: &Response) {
 #[test]
 fn test_cli_snapshot_create_request_with_name() {
     // Test: build_snapshot_create_request(Some(name)) produces valid SSZ
-    let request = Request::snapshot_create(Some("my-snapshot".to_string()));
+    let request = Request::snapshot_create(Some("my-snapshot".to_string()), None);
 
     // Verify schema validation passes
     assert_valid_request(&request);
@@ -66,7 +66,7 @@ fn test_cli_snapshot_create_request_with_name() {
 #[test]
 fn test_cli_snapshot_create_request_without_name() {
     // Test: build_snapshot_create_request(None) produces valid SSZ
-    let request = Request::snapshot_create(None);
+    let request = Request::snapshot_create(None, None);
 
     assert_valid_request(&request);
 
@@ -402,7 +402,7 @@ fn test_cli_empty_snapshot_list() {
 #[test]
 fn test_cli_unicode_snapshot_name() {
     // Verify Unicode characters work in snapshot names
-    let request = Request::snapshot_create(Some("日本語スナップショット".to_string()));
+    let request = Request::snapshot_create(Some("日本語スナップショット".to_string()), None);
 
     assert_valid_request(&request);
 
@@ -415,7 +415,7 @@ fn test_cli_unicode_snapshot_name() {
 fn test_cli_long_snapshot_name() {
     // Verify long snapshot names work
     let long_name = "a".repeat(256);
-    let request = Request::snapshot_create(Some(long_name.clone()));
+    let request = Request::snapshot_create(Some(long_name.clone()), None);
 
     assert_valid_request(&request);
 

@@ -58,7 +58,7 @@ fn main() -> Result<()> {
     let mount = cli.mount.canonicalize().context("invalid mount path")?;
     match cli.command {
         Command::SnapshotCreate { name } => {
-            let response = send_request(&mount, Request::snapshot_create(name))?;
+            let response = send_request(&mount, Request::snapshot_create(name, None))?;
             match response {
                 Response::SnapshotCreate(info) => {
                     let id = String::from_utf8(info.snapshot.id)

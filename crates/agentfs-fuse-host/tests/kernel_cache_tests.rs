@@ -162,7 +162,7 @@ mod fuse_tests {
             let control_path = self.mount_path.join(".agentfs").join("control");
 
             // Build the SnapshotCreate request
-            let request = Request::snapshot_create(label.map(|s| s.to_string()));
+            let request = Request::snapshot_create(label.map(|s| s.to_string()), None);
             let request_bytes = request.as_ssz_bytes();
 
             // Write request to control file

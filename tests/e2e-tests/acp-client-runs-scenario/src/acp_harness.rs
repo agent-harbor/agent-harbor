@@ -517,9 +517,10 @@ impl AcpHarnessBuilder {
         };
         info!("Agent spawned with PID: {}", agent.pid());
 
-        // Get stdin/stdout from agent (uses block_in_place, must not be in LocalSet)
-        let stdin = agent.stdin().context("Failed to get agent stdin")?;
-        let stdout = agent.stdout().context("Failed to get agent stdout")?;
+        // Get stdin/stdout from agent using async methods.
+        // The sync versions use block_in_place which panics inside a LocalSet context.
+        let stdin = agent.stdin_async().await.context("Failed to get agent stdin")?;
+        let stdout = agent.stdout_async().await.context("Failed to get agent stdout")?;
 
         // Create test context
         let test_config = TestConfig::new(&scenario_path)
