@@ -1,0 +1,38 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Starting point management for agent sessions.
+//!
+//! This crate implements **Layer 2** of the starting point architecture:
+//! repository-aware build caching, selection, and lifecycle management.
+//! It builds on top of the **Layer 1** `FsSnapshotProvider` trait
+//! (from `ah-fs-snapshots-traits`) which handles raw filesystem snapshot
+//! operations (ZFS, Btrfs, AgentFS, Git).
+//!
+//! # Architecture
+//!
+//! ```text
+//! Layer 2 (this crate)              Layer 1 (ah-fs-snapshots-traits)
+//! ─────────────────────             ────────────────────────────────
+//! StartingPointProvider             FsSnapshotProvider
+//!   - list/find/get by repo+commit    - snapshot_now / branch_from_snapshot
+//!   - create clean clone/build        - list_snapshots / cleanup
+//!   - capture dirty                   - prepare_writable_workspace
+//!   - cost-based selection
+//!   - LRU eviction
+//! ```
+//!
+//! The `StartingPointProvider` trait generalises the existing REST server's
+//! `SnapshotCache` (`crates/ah-rest-server/src/executor.rs`) into a
+//! reusable abstraction that works in every execution context: local host,
+//! long-lived devcontainers, and long-lived VMs.
+//!
+//! # Standalone testability
+//!
+//! This crate depends only on `ah-fs-snapshots-traits`, `ah-domain-types`,
+//! and (in the future) `ah-repo`. Integration tests can use real Git repos
+//! and in-memory AgentFS without pulling in the REST server or CLI.
+
+pub mod provider;
+
+pub use provider::StartingPointProvider;

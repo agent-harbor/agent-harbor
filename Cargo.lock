@@ -1731,6 +1731,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-starting-point"
+version = "0.2.0"
+dependencies = [
+ "ah-domain-types",
+ "ah-fs-snapshots-traits",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ah-status-lint"
 version = "0.1.0"
 dependencies = [
