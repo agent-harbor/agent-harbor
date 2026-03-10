@@ -1,0 +1,72 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Alpine Linux cloud-config for provisioning a VM with Agent Harbor.
+#
+# This cloud-init user-data file is tailored for Alpine Linux. Alpine is
+# a lightweight distribution commonly used in containers, but it also works
+# well as a minimal VM host.
+#
+# Differences from the generic config:
+#   - Alpine uses /bin/ash as the default shell (bash is installed explicitly).
+#   - Alpine uses apk as its package manager.
+#   - Alpine may require the community repository for some packages.
+#   - Alpine uses musl libc, so AH packages must be built for musl.
+#
+# Usage:
+#   - Replace <YOUR-SSH-PUBLIC-KEY> with your actual SSH public key.
+#   - Remove or comment out the ZFS/Btrfs sections if not needed.
+#   - Pass this file to your VM orchestrator's cloud-init / user-data mechanism.
+#   - Ensure cloud-init is installed in your Alpine image (`apk add cloud-init`).
+#
+# References:
+#   - Cloud-init user-data: https://cloudinit.readthedocs.io/en/latest/reference/examples.html
+#   - AH install script: https://install.agent-harbor.com
+#   - Alpine cloud images: https://alpinelinux.org/cloud/
+
+#cloud-config
+
+users:
+  - name: ah
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    groups: [wheel]
+    ssh_authorized_keys:
+      - <YOUR-SSH-PUBLIC-KEY>
+
+# Ensure bash is available (Alpine defaults to ash/busybox).
+packages:
+  - bash
+  - curl
+  - sudo
+
+# Alpine's apk needs the community repository for some packages.
+# Uncomment if your Alpine image does not have it enabled by default.
+# write_files:
+#   - path: /etc/apk/repositories
+#     append: true
+#     content: |
+#       https://dl-cdn.alpinelinux.org/alpine/v3.19/community
+
+runcmd:
+  # Install Agent Harbor using the standard install script.
+  - curl -fsSL https://install.agent-harbor.com | sh
+
+  # --- Optional: ZFS setup for snapshot support ---
+  # Uncomment the following lines to enable ZFS-backed snapshots.
+  # Note: ZFS on Alpine requires kernel headers and build tools.
+  # - apk add zfs zfs-lts
+  # - modprobe zfs
+  # - zpool create ahpool /dev/vdb  # Replace /dev/vdb with your data disk
+  # - zfs create ahpool/sessions
+
+  # --- Optional: Btrfs setup for snapshot support ---
+  # Uncomment the following lines to enable Btrfs-backed snapshots.
+  # - apk add btrfs-progs
+  # - mkfs.btrfs /dev/vdb  # Replace /dev/vdb with your data disk
+  # - mkdir -p /mnt/ah-data
+  # - mount /dev/vdb /mnt/ah-data
+  # - btrfs subvolume create /mnt/ah-data/sessions
+
+  # Verify the installation completed successfully.
+  - su - ah -c 'ah health --self-test'

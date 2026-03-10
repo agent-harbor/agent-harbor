@@ -1,0 +1,62 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Ubuntu-specific cloud-config for provisioning a VM with Agent Harbor.
+#
+# This cloud-init user-data file is tailored for Ubuntu (20.04+, including
+# Ubuntu Server, Ubuntu Cloud Images, and Ubuntu on cloud providers).
+#
+# Differences from the generic config:
+#   - Uses apt-specific package directives for pre-installing dependencies.
+#   - Includes optional ZFS setup (Ubuntu ships ZFS kernel modules).
+#   - Includes optional Btrfs setup.
+#
+# Usage:
+#   - Replace <YOUR-SSH-PUBLIC-KEY> with your actual SSH public key.
+#   - Remove or comment out the ZFS/Btrfs sections if not needed.
+#   - Pass this file to your VM orchestrator's cloud-init / user-data mechanism.
+#
+# References:
+#   - Cloud-init user-data: https://cloudinit.readthedocs.io/en/latest/reference/examples.html
+#   - AH install script: https://install.agent-harbor.com
+#   - Ubuntu cloud images: https://cloud-images.ubuntu.com/
+
+#cloud-config
+
+users:
+  - name: ah
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    groups: [sudo]
+    ssh_authorized_keys:
+      - <YOUR-SSH-PUBLIC-KEY>
+
+package_update: true
+package_upgrade: true
+
+# Pre-install packages that Agent Harbor or its optional features may need.
+packages:
+  - curl
+  - ca-certificates
+
+runcmd:
+  # Install Agent Harbor using the standard install script.
+  - curl -fsSL https://install.agent-harbor.com | sh
+
+  # --- Optional: ZFS setup for snapshot support ---
+  # Uncomment the following lines to enable ZFS-backed snapshots.
+  # Ubuntu ships ZFS kernel modules, so only userspace tools are needed.
+  # - apt-get install -y zfsutils-linux
+  # - zpool create ahpool /dev/vdb  # Replace /dev/vdb with your data disk
+  # - zfs create ahpool/sessions
+
+  # --- Optional: Btrfs setup for snapshot support ---
+  # Uncomment the following lines to enable Btrfs-backed snapshots.
+  # - apt-get install -y btrfs-progs
+  # - mkfs.btrfs /dev/vdb  # Replace /dev/vdb with your data disk
+  # - mkdir -p /mnt/ah-data
+  # - mount /dev/vdb /mnt/ah-data
+  # - btrfs subvolume create /mnt/ah-data/sessions
+
+  # Verify the installation completed successfully.
+  - su - ah -c 'ah health --self-test'
