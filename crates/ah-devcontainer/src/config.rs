@@ -36,6 +36,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevcontainerConfig {
+    /// Human-readable name for the devcontainer.
+    ///
+    /// Used by IDEs and CLI tools for display purposes (e.g. in the VS Code
+    /// Remote Explorer). Has no effect on container behavior.
+    #[serde(default)]
+    pub name: Option<String>,
+
     /// Base container image to use (e.g. `"mcr.microsoft.com/devcontainers/base:ubuntu"`).
     ///
     /// Mutually exclusive with `build` -- if both are set, `build` takes precedence.
