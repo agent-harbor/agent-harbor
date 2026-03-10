@@ -14,7 +14,7 @@ use ah_core::{
 use ah_domain_types::ExperimentalFeature;
 use ah_domain_types::task::{TaskExecution, TaskInfo};
 use ah_mux::detection;
-use ah_mux_core::{Multiplexer, WindowOptions};
+use ah_mux_core::{AttachOutcome, Multiplexer, SessionSetupOptions, WindowOptions};
 use ah_repo::VcsRepo;
 use ah_repo_providers::LocalProvider;
 use ah_rest_client::AuthConfig;
@@ -26,15 +26,7 @@ use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerat
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Args, Subcommand, ValueEnum};
-use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
-use std::io::IsTerminal;
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -576,7 +568,7 @@ impl TuiArgs {
                     tui_config,
                 )
                 .await?;
-                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+                Self::run_dashboard_with_runtime_bindings(deps).await
             }
             Some(TuiSubcommands::AcpClient {
                 acp_agent_cmd,
@@ -780,7 +772,7 @@ impl TuiArgs {
                     tui_config,
                 )
                 .await?;
-                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+                Self::run_dashboard_with_runtime_bindings(deps).await
             }
             (true, MultiplexerChoice::InSupportedTerminal) => {
                 tracing::info!(
@@ -798,7 +790,7 @@ impl TuiArgs {
                     tui_config,
                 )
                 .await?;
-                Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+                Self::run_dashboard_with_runtime_bindings(deps).await
             }
             (true, MultiplexerChoice::UnsupportedEnvironment) => {
                 // Not in a supported environment, create a multiplexer session
@@ -873,10 +865,10 @@ impl TuiArgs {
     /// `run_with_multiplexer`).
     async fn create_and_enter_multiplexer_session(
         &self,
-        repo: Option<String>,
+        _repo: Option<String>,
         multiplexer: &dyn Multiplexer,
         fs_snapshots: FsSnapshotsType,
-        tui_config: TuiConfig,
+        _tui_config: TuiConfig,
         auto_name: Option<&str>,
     ) -> Result<()> {
         if !multiplexer.is_available() {
@@ -916,7 +908,9 @@ impl TuiArgs {
             }
         });
         let colorterm_var = colorterm_var.or_else(|| {
-            let termname = Self::tmux_client_termname().or_else(|| std::env::var("TERM").ok())?;
+            let termname = ah_mux::TmuxMultiplexer::default()
+                .client_termname()
+                .or_else(|| std::env::var("TERM").ok())?;
             let termname = termname.trim();
             if termname.is_empty() {
                 return None;
@@ -998,7 +992,43 @@ impl TuiArgs {
         let env_refs: Vec<(&str, &str)> =
             env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
 
-        // Create a new window with the dashboard command
+        // Derive the session name from the effective instance name (either
+        // explicit --name or auto-generated) so each dashboard gets its own
+        // tmux session.
+        let session_name = match effective_name {
+            Some(n) => format!("agent-harbor-{n}"),
+            None => "agent-harbor".to_string(),
+        };
+
+        // Pre-session setup: let each multiplexer implementation handle its
+        // own preparation (tmux: truecolor pre-attach; Zellij: KDL config
+        // generation; others: no-op by default).
+        let setup_opts = SessionSetupOptions {
+            dashboard_command: Some(&dashboard_cmd),
+            cwd: Some(&cwd),
+            env: if env_refs.is_empty() {
+                None
+            } else {
+                Some(&env_refs)
+            },
+        };
+        let setup_result = multiplexer
+            .prepare_session(&session_name, &setup_opts)
+            .map_err(|e| anyhow::anyhow!("Failed to prepare multiplexer session: {}", e))?;
+
+        // Merge extra env vars from prepare_session (e.g. Zellij config path)
+        // into the session environment, deduplicating against what we already have.
+        for (key, value) in &setup_result.extra_env {
+            if env_seen.insert(key.clone()) {
+                env_owned.push((key.clone(), value.clone()));
+            }
+        }
+
+        // Rebuild the env_refs slice after merging extra_env from prepare_session.
+        let env_refs: Vec<(&str, &str)> =
+            env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+
+        // Rebuild WindowOptions with the updated env_refs.
         let window_opts = WindowOptions {
             title: Some("ah-dashboard"),
             cwd: Some(&cwd),
@@ -1016,31 +1046,6 @@ impl TuiArgs {
             },
         };
 
-        // Derive the session name from the effective instance name (either
-        // explicit --name or auto-generated) so each dashboard gets its own
-        // tmux session.
-        let session_name = match effective_name {
-            Some(n) => format!("agent-harbor-{n}"),
-            None => "agent-harbor".to_string(),
-        };
-
-        // Pre-attach truecolor: ensure the tmux server has `terminal-features`
-        // entries for all common terminal types BEFORE any client connects.
-        //
-        // `start_session()` creates a detached session and then calls
-        // `attach-session` which evaluates terminal capabilities at connect
-        // time. If `terminal-features` is only set inside the dashboard
-        // process (via `install_tmux_truecolor_support`), there is a race:
-        // the client attaches before the dashboard has a chance to set the
-        // option, so tmux evaluates the client's TERM without RGB and falls
-        // back to 256 colours (visually "grayer" / washed-out colours).
-        //
-        // By starting the server and setting the option here, the setting is
-        // already in place when the first client attaches.
-        if is_tmux {
-            Self::install_tmux_truecolor_pre_attach();
-        }
-
         // Start (or attach to) the multiplexer session with the dashboard
         // command.  For session-based multiplexers this blocks until the
         // user detaches; for terminal emulators it returns immediately.
@@ -1053,474 +1058,56 @@ impl TuiArgs {
             "Multiplexer session ended"
         );
 
-        // tmux `start_session()` already attaches and blocks when we launch from a normal shell.
-        // Only run the custom switch-client path when we started inside tmux, where
-        // `start_session()` returns immediately without re-attaching.
-        if is_tmux {
-            if !Self::should_post_attach_to_tmux(started_inside_tmux) {
-                return Ok(());
-            }
-
+        // Post-start attach/switch: each multiplexer handles its own
+        // attach logic (tmux: TTY attach with fallbacks; Zellij: already
+        // blocked in start_session; others: NotApplicable).
+        if Self::should_post_attach(multiplexer, started_inside_tmux) {
             let window_target = match Self::tmux_current_window_target(&session_name) {
                 Ok(target) => target,
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
                         session_name = %session_name,
-                        "Failed to resolve tmux dashboard window target"
+                        "Failed to resolve multiplexer dashboard window target"
                     );
                     None
                 }
             };
-            let Some(window_target) = window_target else {
-                tracing::warn!(
-                    session_name = %session_name,
-                    "Skipping tmux post-attach: dashboard window target unavailable"
-                );
-                return Ok(());
-            };
+            let dashboard_target = window_target.unwrap_or_else(|| session_name.clone());
 
-            if let Err(err) = Self::install_tmux_truecolor_support(&session_name) {
-                tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
-            }
-            if let Err(err) = Self::install_tmux_dashboard_shortcut(&session_name, &window_target) {
-                tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
-            }
-            if let Err(err) = Self::install_tmux_mouse_pane_navigation_bindings(&session_name) {
-                tracing::warn!(error = %err, "Failed to install tmux mouse navigation bindings");
-            }
-            let tmux_target = window_target;
             tracing::info!(
                 multiplexer_id = %multiplexer.id(),
                 session_name = %session_name,
-                tmux_target = %tmux_target,
-                "Attaching to tmux session"
+                dashboard_target = %dashboard_target,
+                "Attaching to multiplexer session"
             );
 
-            let stdin_tty = std::io::stdin().is_terminal();
-            let stdout_tty = std::io::stdout().is_terminal();
-            let tty_path = std::env::var("SSH_TTY").ok().filter(|val| !val.is_empty());
-            let tty = OpenOptions::new().read(true).write(true).open("/dev/tty").ok();
-            let tty_available = tty.as_ref().is_some_and(|tty| tty.is_terminal());
-            let has_any_tty = stdin_tty || stdout_tty || tty_available || tty_path.is_some();
-            if !has_any_tty {
-                tracing::warn!(
-                    multiplexer_id = %multiplexer.id(),
-                    session_name,
-                    manual_attach_cmd = %Self::manual_tmux_attach_command(&tmux_socket, &tmux_target),
-                    "Skipping tmux attach: no usable TTY available"
-                );
-                #[allow(clippy::disallowed_methods)]
-                {
-                    eprintln!("tmux auto-attach skipped: no usable TTY available");
-                    eprintln!(
-                        "Run: {}",
-                        Self::manual_tmux_attach_command(&tmux_socket, &tmux_target)
-                    );
+            match multiplexer.attach_or_switch_session(&session_name, &dashboard_target) {
+                Ok(AttachOutcome::Attached) => {
+                    tracing::info!("Multiplexer session attached and then detached");
                 }
-                return Ok(());
-            }
-
-            #[derive(Clone, Debug)]
-            enum TtyTarget {
-                Inherit,
-                DevTty,
-                Path(String),
-            }
-
-            let open_tty = |path: &str| -> Result<File> {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)
-                    .with_context(|| format!("Failed to open tty {}", path))
-            };
-
-            let inside_tmux = std::env::var_os("TMUX").is_some();
-            let tmux_action = if inside_tmux {
-                "switch-client"
-            } else {
-                "attach-session"
-            };
-            let run_tmux_with_bin = |tmux_bin: &std::ffi::OsStr,
-                                     target: TtyTarget,
-                                     set_ctty: bool,
-                                     term_override: Option<&str>|
-             -> Result<std::process::Output> {
-                let mut cmd = std::process::Command::new(tmux_bin);
-                cmd.args([
-                    "-L",
-                    tmux_socket.as_str(),
-                    tmux_action,
-                    "-t",
-                    tmux_target.as_str(),
-                ]);
-                if let Some(term) = term_override {
-                    cmd.env("TERM", term);
-                }
-                match target {
-                    TtyTarget::Inherit => {
-                        cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
-                    }
-                    TtyTarget::DevTty => {
-                        let tty = open_tty("/dev/tty")?;
-                        let stdin = tty.try_clone().context("Failed to clone /dev/tty")?;
-                        let stdout = tty.try_clone().context("Failed to clone /dev/tty")?;
-                        cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout));
-                    }
-                    TtyTarget::Path(path) => {
-                        let tty = open_tty(&path)?;
-                        let stdin = tty.try_clone().context("Failed to clone tty")?;
-                        let stdout = tty.try_clone().context("Failed to clone tty")?;
-                        cmd.stdin(Stdio::from(stdin)).stdout(Stdio::from(stdout));
-                    }
-                }
-                if set_ctty {
-                    #[cfg(unix)]
-                    unsafe {
-                        cmd.pre_exec(|| {
-                            let sid = libc::setsid();
-                            if sid == -1 {
-                                let err = std::io::Error::last_os_error();
-                                if err.raw_os_error() != Some(libc::EPERM) {
-                                    return Err(err);
-                                }
-                            }
-                            if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
-                                let err = std::io::Error::last_os_error();
-                                // EPERM means we already have a controlling terminal; keep going.
-                                if err.raw_os_error() != Some(libc::EPERM) {
-                                    return Err(err);
-                                }
-                            }
-                            Ok(())
-                        });
-                    }
-                }
-                cmd.stderr(Stdio::piped())
-                    .spawn()
-                    .with_context(|| {
-                        if inside_tmux {
-                            "Failed to switch tmux client"
-                        } else {
-                            "Failed to attach to tmux session"
-                        }
-                    })?
-                    .wait_with_output()
-                    .with_context(|| {
-                        if inside_tmux {
-                            "Failed to wait for tmux switch"
-                        } else {
-                            "Failed to wait for tmux attach"
-                        }
-                    })
-            };
-            let run_tmux = |target: TtyTarget,
-                            set_ctty: bool,
-                            term_override: Option<&str>|
-             -> Result<std::process::Output> {
-                run_tmux_with_bin(
-                    std::ffi::OsStr::new("tmux"),
-                    target,
-                    set_ctty,
-                    term_override,
-                )
-            };
-            let (primary_tty_target, primary_set_ctty) = if stdin_tty && stdout_tty {
-                (TtyTarget::Inherit, false)
-            } else if tty_available {
-                (TtyTarget::DevTty, false)
-            } else if let Some(path) = tty_path.as_ref() {
-                (TtyTarget::Path(path.clone()), true)
-            } else {
-                (TtyTarget::Inherit, false)
-            };
-
-            let output = run_tmux(primary_tty_target.clone(), primary_set_ctty, None);
-
-            let output = match output {
-                Ok(output) => output,
-                Err(err) if Self::is_terminal_attach_unavailable_error(&err) => {
-                    tracing::warn!(
-                        multiplexer_id = %multiplexer.id(),
-                        session_name,
-                        error = %err,
-                        "Skipping tmux attach: terminal unavailable"
-                    );
+                Ok(AttachOutcome::Skipped(msg)) => {
+                    tracing::warn!(%msg, "Multiplexer attach skipped");
                     #[allow(clippy::disallowed_methods)]
                     {
-                        eprintln!("tmux auto-attach skipped: {err}");
-                        eprintln!(
-                            "Run: {}",
-                            Self::manual_tmux_attach_command(&tmux_socket, &tmux_target)
-                        );
-                    }
-                    return Ok(());
-                }
-                Err(err) => return Err(err),
-            };
-
-            if !output.status.success() {
-                let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
-                let mut terminal_error = Self::is_tmux_terminal_attach_error(&stderr);
-                if terminal_error {
-                    let original_stderr = stderr.clone();
-
-                    // Some terminals don't have terminfo entries available to tmux.
-                    // Retry with a conservative TERM before attempting ctty recovery.
-                    if Self::is_tmux_terminal_capability_error(&stderr) {
-                        // Preserve truecolor rendering when we must attach through xterm-256color.
-                        if let Err(err) = Self::ensure_tmux_terminal_rgb_feature("xterm-256color") {
-                            tracing::warn!(
-                                error = %err,
-                                "Failed to set tmux terminal-features RGB for xterm-256color"
-                            );
-                        }
-                        match run_tmux(
-                            primary_tty_target.clone(),
-                            primary_set_ctty,
-                            Some("xterm-256color"),
-                        ) {
-                            Ok(fallback) => {
-                                if fallback.status.success() {
-                                    return Ok(());
-                                }
-                                let fallback_stderr =
-                                    String::from_utf8_lossy(&fallback.stderr).to_string();
-                                if !fallback_stderr.trim().is_empty() {
-                                    stderr = fallback_stderr;
-                                }
-                                terminal_error = Self::is_tmux_terminal_attach_error(&stderr);
-                            }
-                            Err(err) if Self::is_terminal_attach_unavailable_error(&err) => {
-                                // Preserve the original tmux stderr if it is more actionable.
-                                if stderr.trim().is_empty() {
-                                    stderr = err.to_string();
-                                }
-                                terminal_error = true;
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-
-                    // Some wrappers (especially on macOS) launch us without a controlling
-                    // terminal. Retry by explicitly setting ctty only for tty-control errors.
-                    if terminal_error
-                        && Self::is_tmux_tty_attach_error(&stderr)
-                        && tty_path.is_some()
-                    {
-                        if let Some(path) = tty_path.as_ref() {
-                            match run_tmux(TtyTarget::Path(path.clone()), true, None) {
-                                Ok(fallback) => {
-                                    if fallback.status.success() {
-                                        return Ok(());
-                                    }
-                                    let fallback_stderr =
-                                        String::from_utf8_lossy(&fallback.stderr).to_string();
-                                    if !fallback_stderr.trim().is_empty() {
-                                        stderr = fallback_stderr;
-                                    }
-                                    terminal_error = Self::is_tmux_terminal_attach_error(&stderr);
-                                }
-                                Err(err) if Self::is_terminal_attach_unavailable_error(&err) => {
-                                    if stderr.trim().is_empty() {
-                                        stderr = err.to_string();
-                                    }
-                                    terminal_error = true;
-                                }
-                                Err(err) => return Err(err),
-                            }
-                        }
-                    } else if terminal_error
-                        && Self::is_tmux_tty_attach_error(&stderr)
-                        && tty_available
-                    {
-                        match run_tmux(TtyTarget::Path("/dev/tty".to_string()), true, None) {
-                            Ok(fallback) => {
-                                if fallback.status.success() {
-                                    return Ok(());
-                                }
-                                let fallback_stderr =
-                                    String::from_utf8_lossy(&fallback.stderr).to_string();
-                                if !fallback_stderr.trim().is_empty() {
-                                    stderr = fallback_stderr;
-                                }
-                                terminal_error = Self::is_tmux_terminal_attach_error(&stderr);
-                            }
-                            Err(err) if Self::is_terminal_attach_unavailable_error(&err) => {
-                                if stderr.trim().is_empty() {
-                                    stderr = err.to_string();
-                                }
-                                terminal_error = true;
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    } else if terminal_error {
-                        // Keep first stderr for hint selection when fallbacks don't apply.
-                        stderr = original_stderr;
+                        eprintln!("{msg}");
                     }
                 }
-
-                // tmux client/server version mismatch can manifest as `open terminal failed: not a terminal`
-                // when attaching to an old tmux server after upgrading tmux. Detect this case and
-                // retry using the tmux binary that is currently running the server (when available).
-                let mut tmux_mismatch_hint: Option<String> = None;
-                let mut tmux_mismatch_attach_cmd: Option<String> = None;
-                if terminal_error && stderr.contains("not a terminal") {
-                    let client_version = Self::tmux_client_version();
-                    let server_version = Self::tmux_server_version(&tmux_target);
-                    if let (Some(client_version), Some(server_version)) =
-                        (client_version.as_ref(), server_version.as_ref())
-                    {
-                        if client_version != server_version {
-                            tmux_mismatch_hint = Some(format!(
-                                "Hint: tmux client/server versions differ (client {client_version}, server {server_version}). \
-This often happens after upgrading tmux without restarting the long-running tmux server. \
-Either restart the tmux server (`tmux kill-server`) or attach using the server's tmux binary."
-                            ));
-                            if let Some(server_tmux) = Self::tmux_server_executable(&tmux_target)
-                                .or_else(|| {
-                                    Self::tmux_binary_from_path_matching_version(server_version)
-                                })
-                            {
-                                match run_tmux_with_bin(
-                                    server_tmux.as_os_str(),
-                                    primary_tty_target.clone(),
-                                    primary_set_ctty,
-                                    None,
-                                ) {
-                                    Ok(fallback) => {
-                                        if fallback.status.success() {
-                                            return Ok(());
-                                        }
-                                        stderr =
-                                            String::from_utf8_lossy(&fallback.stderr).to_string();
-                                        if Self::is_tmux_terminal_capability_error(&stderr) {
-                                            if let Err(err) = Self::ensure_tmux_terminal_rgb_feature(
-                                                "xterm-256color",
-                                            ) {
-                                                tracing::warn!(
-                                                    error = %err,
-                                                    "Failed to set tmux terminal-features RGB for xterm-256color"
-                                                );
-                                            }
-                                            match run_tmux_with_bin(
-                                                server_tmux.as_os_str(),
-                                                primary_tty_target.clone(),
-                                                primary_set_ctty,
-                                                Some("xterm-256color"),
-                                            ) {
-                                                Ok(fallback_term) => {
-                                                    if fallback_term.status.success() {
-                                                        return Ok(());
-                                                    }
-                                                    let fallback_term_stderr =
-                                                        String::from_utf8_lossy(
-                                                            &fallback_term.stderr,
-                                                        )
-                                                        .to_string();
-                                                    if !fallback_term_stderr.trim().is_empty() {
-                                                        stderr = fallback_term_stderr;
-                                                    }
-                                                }
-                                                Err(err)
-                                                    if Self::is_terminal_attach_unavailable_error(
-                                                        &err,
-                                                    ) =>
-                                                {
-                                                    if stderr.trim().is_empty() {
-                                                        stderr = err.to_string();
-                                                    }
-                                                }
-                                                Err(err) => return Err(err),
-                                            }
-                                        }
-                                        terminal_error =
-                                            Self::is_tmux_terminal_attach_error(&stderr);
-                                        tmux_mismatch_attach_cmd = Some(format!(
-                                            "{} -L {} attach-session -t {}",
-                                            server_tmux.display(),
-                                            tmux_socket,
-                                            tmux_target
-                                        ));
-                                    }
-                                    Err(err)
-                                        if Self::is_terminal_attach_unavailable_error(&err) =>
-                                    {
-                                        stderr = err.to_string();
-                                        terminal_error = true;
-                                        tmux_mismatch_attach_cmd = Some(format!(
-                                            "{} -L {} attach-session -t {}",
-                                            server_tmux.display(),
-                                            tmux_socket,
-                                            tmux_target
-                                        ));
-                                    }
-                                    Err(err) => return Err(err),
-                                }
-                            }
-                        }
-                    }
+                Ok(AttachOutcome::NotApplicable) => {
+                    // Multiplexer handled attach inside start_session (e.g. Zellij).
                 }
-                if terminal_error {
-                    let hint = if stderr.contains("not a terminal") {
-                        tmux_mismatch_hint.as_deref().unwrap_or(
-                            "Hint: reconnect with `ssh -tt -o RequestTTY=force` to ensure a \
-controlling TTY is available for tmux.",
-                        )
-                    } else if Self::is_tmux_terminal_capability_error(&stderr) {
-                        "Hint: install terminfo for your terminal (e.g. Ghostty), or attach with \
-`TERM=xterm-256color tmux -L <socket> attach-session -t <target>`."
-                    } else {
-                        ""
-                    };
-                    tracing::warn!(
-                        multiplexer_id = %multiplexer.id(),
-                        session_name,
-                        stderr = %stderr.trim(),
-                        "Skipping tmux attach: terminal unavailable"
-                    );
-                    #[allow(clippy::disallowed_methods)]
-                    {
-                        eprintln!("tmux auto-attach skipped: {}", stderr.trim());
-                        if !hint.is_empty() {
-                            eprintln!("{hint}");
-                        }
-                        if let Some(cmd) = tmux_mismatch_attach_cmd.as_deref() {
-                            eprintln!("Run: {cmd}");
-                        } else {
-                            eprintln!(
-                                "Run: {}",
-                                Self::manual_tmux_attach_command(&tmux_socket, &tmux_target)
-                            );
-                        }
-                    }
-                    return Ok(());
+                Err(err) => {
+                    return Err(anyhow::anyhow!("Failed to attach to multiplexer session: {}", err));
                 }
-                anyhow::bail!(
-                    "tmux attach failed with status: {} ({})",
-                    output.status,
-                    stderr.trim()
-                );
             }
-
-            return Ok(());
         }
 
-        // For development, just run the dashboard directly
-        let deps = Self::create_dashboard_dependencies(
-            repo,
-            self.remote_server.clone(),
-            self.api_key.clone(),
-            self.bearer_token.clone(),
-            self.multiplexer.as_ref().and_then(|m| m.to_core_type()),
-            Some(fs_snapshots),
-            Some(vec![]), // Default to no experimental features for development mode
-            None,
-            tui_config.clone(),
-        )
-        .await?;
-        Self::run_dashboard_with_tmux_runtime_bindings(deps).await
+        // Keep temp_guards alive until after the session ends. Dropping them
+        // here (after start_session + attach_or_switch_session have both
+        // returned) is safe because the session is no longer running.
+        drop(setup_result.temp_guards);
+
+        Ok(())
     }
 
     /// Build the command to run the dashboard inside a multiplexer session.
@@ -1571,364 +1158,87 @@ controlling TTY is available for tmux.",
         cmd
     }
 
-    async fn run_dashboard_with_tmux_runtime_bindings(deps: TuiDependencies) -> Result<()> {
-        if let Err(err) = Self::install_tmux_runtime_bindings_for_current_window() {
-            tracing::warn!(error = %err, "Failed to install tmux runtime dashboard bindings");
+    /// Run the dashboard with runtime bindings for the active multiplexer.
+    ///
+    /// Detects the active multiplexer from environment variables (`$TMUX`,
+    /// `$ZELLIJ_SESSION_NAME`) and calls `install_runtime_bindings()` through
+    /// the `Multiplexer` trait before launching the dashboard. This ensures
+    /// key/mouse bindings, truecolor settings, and other runtime configuration
+    /// are installed regardless of which multiplexer is in use.
+    async fn run_dashboard_with_runtime_bindings(deps: TuiDependencies) -> Result<()> {
+        if let Err(err) = Self::install_runtime_bindings_for_active_multiplexer() {
+            tracing::warn!(error = %err, "Failed to install multiplexer runtime dashboard bindings");
         }
         run_dashboard(deps).await.map_err(|e| anyhow::anyhow!("TUI error: {}", e))
     }
 
-    fn install_tmux_runtime_bindings_for_current_window() -> Result<()> {
-        if std::env::var_os("TMUX").is_none() {
-            return Ok(());
-        }
-
-        let output = ah_mux::tmux::tmux_command()
-            .args(["display-message", "-p", "#{session_name}:#{window_index}"])
-            .output()
-            .context("Failed to query current tmux window target")?;
-        if !output.status.success() {
-            anyhow::bail!("tmux display-message failed while discovering dashboard window");
-        }
-
-        let dashboard_target = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if dashboard_target.is_empty() {
-            anyhow::bail!("tmux returned an empty dashboard target");
-        }
-
-        let session_name = dashboard_target.split(':').next().unwrap_or("").trim();
-        if session_name.is_empty() {
-            anyhow::bail!(
-                "failed to parse tmux session name from {}",
-                dashboard_target
-            );
-        }
-
-        // Explicitly name the dashboard window so it appears as "ah-dashboard" in
-        // the tmux status bar. `start_session` creates the initial window with
-        // `new-session -d -s <session>` which inherits the default shell name;
-        // the `WindowOptions.title` (`-n`) is only applied by `open_window`.
-        let _ = ah_mux::tmux::tmux_command()
-            .args(["rename-window", "-t", &dashboard_target, "ah-dashboard"])
-            .status();
-
-        if let Err(err) = Self::install_tmux_truecolor_support(session_name) {
-            tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
-        }
-        Self::install_tmux_dashboard_shortcut(session_name, &dashboard_target)?;
-        Self::install_tmux_mouse_pane_navigation_bindings(session_name)?;
-        Ok(())
-    }
-
-    fn install_tmux_dashboard_shortcut(session_name: &str, window_id: &str) -> Result<()> {
-        let dashboard_target = if window_id.contains(':') {
-            window_id.to_string()
-        } else {
-            format!("{session_name}:{window_id}")
-        };
-
-        let status = ah_mux::tmux::tmux_command()
-            .args([
-                "set-option",
-                "-t",
-                session_name,
-                "@ah_dashboard_window",
-                &dashboard_target,
-            ])
-            .status()
-            .context("Failed to set tmux dashboard window option")?;
-        if !status.success() {
-            anyhow::bail!("tmux set-option failed for dashboard window");
-        }
-
-        // Keep a global fallback so F1 still works after switching to another session.
-        // The global option is the AUTHORITATIVE source — `build_dashboard_switch_command`
-        // queries it first.
-        let _ = ah_mux::tmux::tmux_command()
-            .args([
-                "set-option",
-                "-g",
-                "@ah_dashboard_window",
-                &dashboard_target,
-            ])
-            .status();
-
-        // Best-effort: remove stale `@ah_dashboard_window` from OTHER sessions left
-        // over by previous dashboard runs. Without this, the session-scoped option on
-        // a stale session (e.g. "ah:3") takes precedence over the correct global value
-        // when `show-options -v` is called from that session's context.
-        if let Ok(output) = ah_mux::tmux::tmux_command()
-            .args(["list-sessions", "-F", "#{session_name}"])
-            .output()
-        {
-            let sessions = String::from_utf8_lossy(&output.stdout);
-            for session in sessions.lines() {
-                let session = session.trim();
-                if session.is_empty() || session == session_name {
-                    continue;
-                }
-                let _ = ah_mux::tmux::tmux_command()
-                    .args(["set-option", "-u", "-t", session, "@ah_dashboard_window"])
-                    .output();
-            }
-        }
-
-        // Best-effort: keep the dashboard window name stable so keybindings and heuristics
-        // work even when tmux automatic renaming is enabled.
-        let _ = ah_mux::tmux::tmux_command()
-            .args([
-                "set-window-option",
-                "-t",
-                &dashboard_target,
-                "automatic-rename",
-                "off",
-            ])
-            .status();
-        let _ = ah_mux::tmux::tmux_command()
-            .args([
-                "set-window-option",
-                "-t",
-                &dashboard_target,
-                "allow-rename",
-                "off",
-            ])
-            .status();
-
-        // NOTE: We intentionally use a `run-shell` wrapper instead of tmux format expansion in the
-        // `select-window -t ...` argument. In practice, tmux doesn't reliably expand `#{@user_opts}`
-        // in key-bound commands, resulting in errors like:
-        //   "command select-window: -t expects an argument"
-        // The shell wrapper reads the option via `show-option` and falls back to the dashboard
-        // window name in the current session.
-        //
-        // All `tmux` invocations use `-L <socket>` because `run-shell` executes
-        // outside any pane context — `$TMUX` is not set, so bare `tmux` would
-        // connect to the default server instead of the Agent Harbor server.
-        //
-        // Uses the same `build_dashboard_switch_command` logic as the Rust fallback
-        // in `session_viewer_model.rs`. The shell command explicitly discovers the
-        // client via `list-clients` and passes `-c <client>` to `switch-client`,
-        // because `run-shell` spawns a shell whose inner `tmux` invocations are
-        // new client connections without implicit session/client context. Without
-        // `-c`, `switch-client` silently fails.
-        //
-        // Important: `bind-key` eagerly expands tmux formats in command strings.
-        // We must escape `#` as `##` so formats survive bind installation and are
-        // evaluated at keypress time instead of being frozen to install-time values.
-        // See: b43f7624 — fix(tui): use explicit client in switch-client
-        let socket = ah_mux::tmux::resolve_tmux_socket();
-        let shell_cmd_raw =
-            ah_tui::view_model::session_viewer_model::build_dashboard_switch_command(&socket);
-        let shell_cmd = Self::escape_tmux_formats_for_binding(&shell_cmd_raw);
-        let status = ah_mux::tmux::tmux_command()
-            .args(["bind-key", "-n", "F1", "run-shell", &shell_cmd])
-            .status()
-            .context("Failed to bind tmux dashboard key")?;
-        if !status.success() {
-            anyhow::bail!("tmux bind-key failed for dashboard shortcut");
-        }
-
-        // ESC fallback for dead panes:
-        // - If the current pane is dead (`remain-on-exit on`), switch the client
-        //   back to the dashboard window so users don't get stuck on the frozen pane.
-        // - Otherwise forward a literal ESC to the active pane, preserving in-pane
-        //   ESC behavior (interrupt/search dismissal/etc.).
-        //
-        // This complements the recorder's in-process ESC handling. Dead panes have no
-        // process to consume keyboard input, so tmux must handle this case at root-table level.
-        let esc_shell_cmd_raw = format!(
-            r#"pane="$(tmux -L {socket} display-message -p '#{{pane_id}}' 2>/dev/null)"; dead="$(tmux -L {socket} display-message -p '#{{pane_dead}}' 2>/dev/null)"; if [ "$dead" = "1" ]; then {switch_cmd}; else if [ -n "$pane" ]; then tmux -L {socket} send-keys -t "$pane" Escape 2>/dev/null; else tmux -L {socket} send-keys Escape 2>/dev/null; fi; fi"#,
-            socket = socket,
-            switch_cmd = shell_cmd_raw,
-        );
-        // Never surface noisy "returned 1" messages from this fallback binding.
-        let esc_shell_cmd = format!(
-            "{}; true",
-            Self::escape_tmux_formats_for_binding(&esc_shell_cmd_raw)
-        );
-        let status = ah_mux::tmux::tmux_command()
-            .args([
-                "bind-key",
-                "-T",
-                "root",
-                "Escape",
-                "run-shell",
-                &esc_shell_cmd,
-            ])
-            .status()
-            .context("Failed to bind tmux Escape dead-pane fallback")?;
-        if !status.success() {
-            anyhow::bail!("tmux bind-key failed for Escape dead-pane fallback");
-        }
-
-        Ok(())
-    }
-
-    fn escape_tmux_formats_for_binding(cmd: &str) -> String {
-        cmd.replace('#', "##")
-    }
-
-    fn install_tmux_truecolor_support(_session_name: &str) -> Result<()> {
-        // Many modern TUIs (including agent CLIs) render with 24-bit (RGB) colours. When tmux
-        // doesn't know that the *client terminal* supports RGB, it will downgrade colours to the
-        // nearest 256-colour palette, which often shows up as harsh "black patches" in pane UIs.
-        //
-        // Best-effort enable the `RGB` terminal feature for the current client terminal type.
-        // This is server-global, but scoped by terminal type pattern, so it should not affect
-        // clients with a different TERM.
-        //
-        // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html#terminal-features
-
-        // Determine whether the environment hints at truecolor support.
-        let colorterm = std::env::var("COLORTERM").unwrap_or_default();
-        let colorterm_lower = colorterm.to_ascii_lowercase();
-        let hinted_truecolor = colorterm_lower == "truecolor"
-            || colorterm_lower == "24bit"
-            || colorterm_lower == "24-bit";
-
-        // Try to resolve the exact client terminal name. When this runs inside a
-        // freshly created detached session (common for secondary `--name` instances),
-        // no client is attached yet and `#{client_termname}` returns empty. In that
-        // case we fall back to $TERM (the pane's TERM, e.g. "tmux-256color").
-        let client_termname = Self::tmux_client_termname();
-        let got_real_client = client_termname.is_some();
-        let client_termname =
-            client_termname.or_else(|| std::env::var("TERM").ok()).unwrap_or_default();
-        let client_termname = client_termname.trim().to_string();
-        if client_termname.is_empty() && !hinted_truecolor {
-            return Ok(());
-        }
-
-        let client_term_lower = client_termname.to_ascii_lowercase();
-        let term_likely_truecolor = hinted_truecolor
-            || client_term_lower.contains("xterm")
-            || client_term_lower.contains("tmux")
-            || client_term_lower.contains("screen")
-            || client_term_lower.contains("kitty")
-            || client_term_lower.contains("wezterm")
-            || client_term_lower.contains("ghostty")
-            || client_term_lower.contains("alacritty")
-            || client_term_lower.contains("foot");
-        if !term_likely_truecolor {
-            return Ok(());
-        }
-
-        Self::ensure_tmux_terminal_rgb_feature(&client_termname)?;
-
-        // If we had to fallback attach via `TERM=xterm-256color`, keep RGB colors there too.
-        let high_confidence_truecolor = hinted_truecolor
-            || (got_real_client
-                && (client_term_lower.contains("kitty")
-                    || client_term_lower.contains("wezterm")
-                    || client_term_lower.contains("ghostty")
-                    || client_term_lower.contains("alacritty")
-                    || client_term_lower.contains("foot")));
-        if high_confidence_truecolor && client_term_lower != "xterm-256color" {
-            let _ = Self::ensure_tmux_terminal_rgb_feature("xterm-256color");
-        }
-
-        Ok(())
-    }
-
-    fn ensure_tmux_terminal_rgb_feature(termname: &str) -> Result<()> {
-        let termname = termname.trim();
-        if termname.is_empty() {
-            return Ok(());
-        }
-        let desired_entry = format!("{termname}:RGB");
-
-        let output = ah_mux::tmux::tmux_command()
-            .args(["show-options", "-s", "terminal-features"])
-            .output()
-            .context("Failed to read tmux terminal-features")?;
-        if output.status.success() {
-            let current = String::from_utf8_lossy(&output.stdout);
-            if current.contains(&desired_entry) {
-                return Ok(());
-            }
-        }
-
-        let status = ah_mux::tmux::tmux_command()
-            .args(["set-option", "-as", "terminal-features", &desired_entry])
-            .status()
-            .context("Failed to set tmux terminal-features RGB")?;
-        if !status.success() {
-            anyhow::bail!("tmux set-option failed for terminal-features RGB");
-        }
-
-        Ok(())
-    }
-
-    /// Set `terminal-features` for all common truecolor-capable terminal types
-    /// on the tmux server **before** any client attaches.
+    /// Detect the active multiplexer from the environment and install runtime bindings.
     ///
-    /// Called from the launcher process (outside tmux) before `start_session()`.
-    /// This prevents the race condition where `attach-session` evaluates the
-    /// client's terminal capabilities before the inner dashboard has a chance
-    /// to call `install_tmux_truecolor_support()`.
-    ///
-    /// The function starts the tmux server (no-op if already running) and then
-    /// appends `:RGB` entries for all common terminal types. Because
-    /// `terminal-features` is a server-global option, the setting is already
-    /// in place when the first client connects via `attach-session`.
-    fn install_tmux_truecolor_pre_attach() {
-        // Ensure the tmux server is running on the AH socket. `start-server`
-        // is a no-op if the server already exists.
-        let _ = ah_mux::tmux::tmux_command().args(["start-server"]).status();
-
-        // Common terminal types that support truecolor (24-bit RGB).
-        // We set RGB for all of them because at this point we don't know
-        // which TERM the attaching client will use.
-        const COMMON_TRUECOLOR_TERMS: &[&str] = &[
-            "xterm-256color",
-            "xterm-direct",
-            "tmux-256color",
-            "screen-256color",
-            "xterm-kitty",
-            "wezterm",
-            "xterm-ghostty",
-            "alacritty",
-            "foot",
-        ];
-
-        let current = ah_mux::tmux::tmux_command()
-            .args(["show-options", "-s", "terminal-features"])
-            .output()
-            .ok()
-            .and_then(|o| {
-                if o.status.success() {
-                    Some(String::from_utf8_lossy(&o.stdout).to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
-
-        for term in COMMON_TRUECOLOR_TERMS {
-            let entry = format!("{term}:RGB");
-            if current.contains(&entry) {
-                continue;
+    /// Checks `$TMUX` for tmux, `$ZELLIJ_SESSION_NAME` for Zellij. Returns `Ok(())`
+    /// silently when no multiplexer is detected (e.g. running in a plain terminal).
+    fn install_runtime_bindings_for_active_multiplexer() -> Result<()> {
+        if std::env::var_os("TMUX").is_some() {
+            // Inside tmux: resolve session:window target and install bindings.
+            let output = ah_mux::tmux::tmux_command()
+                .args(["display-message", "-p", "#{session_name}:#{window_index}"])
+                .output()
+                .context("Failed to query current tmux window target")?;
+            if !output.status.success() {
+                anyhow::bail!("tmux display-message failed while discovering dashboard window");
             }
-            let status = ah_mux::tmux::tmux_command()
-                .args(["set-option", "-as", "terminal-features", &entry])
-                .status();
-            if let Ok(s) = status {
-                if !s.success() {
-                    tracing::warn!(
-                        "Pre-attach: tmux set-option failed for terminal-features entry: {}",
-                        entry
-                    );
-                }
+
+            let dashboard_target = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if dashboard_target.is_empty() {
+                anyhow::bail!("tmux returned an empty dashboard target");
             }
+
+            let session_name = dashboard_target.split(':').next().unwrap_or("").trim();
+            if session_name.is_empty() {
+                anyhow::bail!(
+                    "failed to parse tmux session name from {}",
+                    dashboard_target
+                );
+            }
+
+            let mux = ah_mux::TmuxMultiplexer::default();
+            mux.install_runtime_bindings(session_name, &dashboard_target)
+                .map_err(|e| anyhow::anyhow!("Failed to install tmux runtime bindings: {}", e))?;
+
+            return Ok(());
         }
+
+        if std::env::var_os("ZELLIJ_SESSION_NAME").is_some() {
+            // Inside Zellij: use session name from env and install bindings.
+            let session_name =
+                std::env::var("ZELLIJ_SESSION_NAME").unwrap_or_else(|_| String::new());
+            if session_name.is_empty() {
+                anyhow::bail!("ZELLIJ_SESSION_NAME is set but empty");
+            }
+
+            // Zellij doesn't have a window:index target concept like tmux;
+            // pass the session name as the dashboard target.
+            let mux = ah_mux::ZellijMultiplexer::new()
+                .map_err(|e| anyhow::anyhow!("Failed to create Zellij multiplexer: {}", e))?;
+            mux.install_runtime_bindings(&session_name, &session_name)
+                .map_err(|e| anyhow::anyhow!("Failed to install Zellij runtime bindings: {}", e))?;
+
+            return Ok(());
+        }
+
+        // No recognized multiplexer environment detected; skip silently.
+        Ok(())
     }
 
-    fn manual_tmux_attach_command(tmux_socket: &str, tmux_target: &str) -> String {
-        format!("tmux -L {} attach-session -t {}", tmux_socket, tmux_target)
-    }
 
-    fn should_post_attach_to_tmux(started_inside_tmux: bool) -> bool {
-        started_inside_tmux
+    /// Determine whether post-start attach/switch is needed.
+    ///
+    /// For tmux: only needed when we were already inside tmux (nested launch),
+    /// because `start_session` in that case creates a detached session and
+    /// returns immediately without blocking.
+    /// For other multiplexers (Zellij, screen): `start_session` already blocks
+    /// until the user detaches, so post-attach is not needed.
+    fn should_post_attach(multiplexer: &dyn Multiplexer, started_inside_tmux: bool) -> bool {
+        multiplexer.id() == "tmux" && started_inside_tmux
     }
 
     fn tmux_current_window_target(session_name: &str) -> Result<Option<String>> {
@@ -1956,392 +1266,6 @@ controlling TTY is available for tmux.",
         }
     }
 
-    fn is_tmux_terminal_attach_error(stderr: &str) -> bool {
-        stderr.contains("not a terminal")
-            || stderr.contains("open terminal failed")
-            || stderr.contains("missing or unsuitable terminal")
-            || stderr.contains("can't use /dev/tty")
-    }
-
-    fn is_tmux_terminal_capability_error(stderr: &str) -> bool {
-        stderr.contains("missing or unsuitable terminal")
-            || stderr.contains("terminal does not support clear")
-    }
-
-    fn is_tmux_tty_attach_error(stderr: &str) -> bool {
-        stderr.contains("not a terminal") || stderr.contains("can't use /dev/tty")
-    }
-
-    fn is_terminal_attach_unavailable_error(err: &anyhow::Error) -> bool {
-        err.chain()
-            .find_map(|cause| {
-                cause.downcast_ref::<std::io::Error>().filter(|io_err| {
-                    io_err.kind() == std::io::ErrorKind::PermissionDenied
-                        || io_err.raw_os_error() == Some(libc::EPERM)
-                        || io_err.raw_os_error() == Some(libc::ENOTTY)
-                        || io_err.raw_os_error() == Some(libc::EIO)
-                })
-            })
-            .is_some()
-    }
-
-    fn tmux_client_termname() -> Option<String> {
-        std::env::var_os("TMUX")?;
-
-        let output = std::process::Command::new("tmux")
-            .args(["display-message", "-p", "#{client_termname}"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-
-        let termname = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if termname.is_empty() {
-            None
-        } else {
-            Some(termname)
-        }
-    }
-
-    fn tmux_client_version() -> Option<String> {
-        let output = std::process::Command::new("tmux").arg("-V").output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let rendered = String::from_utf8_lossy(&output.stdout);
-        let version = rendered.split_whitespace().nth(1)?.trim();
-        if version.is_empty() {
-            None
-        } else {
-            Some(version.to_string())
-        }
-    }
-
-    fn tmux_server_version(target: &str) -> Option<String> {
-        let output = ah_mux::tmux::tmux_command()
-            .args(["display-message", "-p", "-t", target, "#{version}"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if version.is_empty() {
-            None
-        } else {
-            Some(version)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn tmux_server_pid(target: &str) -> Option<u32> {
-        let output = ah_mux::tmux::tmux_command()
-            .args(["display-message", "-p", "-t", target, "#{pid}"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let pid = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        pid.parse::<u32>().ok()
-    }
-
-    fn tmux_server_executable(target: &str) -> Option<PathBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            let pid = Self::tmux_server_pid(target)?;
-            let exe_link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-            // When the executable has been removed on disk, Linux appends " (deleted)".
-            // Strip it so we can best-effort re-run the server binary if it still exists.
-            let exe_rendered = exe_link.to_string_lossy();
-            let cleaned = exe_rendered.strip_suffix(" (deleted)").unwrap_or(&exe_rendered);
-            let cleaned = cleaned.trim();
-            if cleaned.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(cleaned))
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = target;
-            None
-        }
-    }
-
-    fn tmux_binary_from_path_matching_version(version: &str) -> Option<PathBuf> {
-        let target_version = version.trim();
-        if target_version.is_empty() {
-            return None;
-        }
-
-        let path = std::env::var_os("PATH")?;
-        let mut seen = HashSet::new();
-        let mut candidates = Vec::new();
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join("tmux");
-            if seen.insert(candidate.clone()) {
-                candidates.push(candidate);
-            }
-        }
-
-        // PATH can be Nix-only while a running legacy tmux server comes from Homebrew/MacPorts.
-        // Probe common install paths as a best-effort fallback.
-        for absolute_candidate in [
-            PathBuf::from("/opt/homebrew/bin/tmux"),
-            PathBuf::from("/usr/local/bin/tmux"),
-            PathBuf::from("/opt/local/bin/tmux"),
-        ] {
-            if seen.insert(absolute_candidate.clone()) {
-                candidates.push(absolute_candidate);
-            }
-        }
-
-        for candidate in candidates {
-            if !Self::is_executable_file(&candidate) {
-                continue;
-            }
-            if Self::tmux_binary_version_for_path(&candidate).as_deref() == Some(target_version) {
-                return Some(candidate);
-            }
-        }
-
-        None
-    }
-
-    fn tmux_binary_version_for_path(tmux_bin: &Path) -> Option<String> {
-        let output = std::process::Command::new(tmux_bin).arg("-V").output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let rendered = String::from_utf8_lossy(&output.stdout);
-        let version = rendered.split_whitespace().nth(1)?.trim();
-        if version.is_empty() {
-            None
-        } else {
-            Some(version.to_string())
-        }
-    }
-
-    fn is_executable_file(path: &Path) -> bool {
-        let metadata = match std::fs::metadata(path) {
-            Ok(metadata) => metadata,
-            Err(_) => return false,
-        };
-        if !metadata.is_file() {
-            return false;
-        }
-
-        #[cfg(unix)]
-        {
-            metadata.permissions().mode() & 0o111 != 0
-        }
-
-        #[cfg(not(unix))]
-        {
-            true
-        }
-    }
-
-    fn install_tmux_mouse_pane_navigation_bindings(session_name: &str) -> Result<()> {
-        // Enable tmux mouse mode for pane navigation, copy-mode text selection, and
-        // scrollback browsing. The HeadlessPaneFilter (record.rs) strips mouse tracking
-        // and alternate screen DEC private modes from agent pane output, so tmux sees
-        // these panes as having NO application mouse tracking. This means:
-        //
-        //   - Clicks are NOT forwarded to the agent program (no in-pane modal triggers).
-        //   - tmux's default mouse handlers fire instead: pane selection on click,
-        //     copy-mode entry on drag, word selection on double-click, line selection
-        //     on triple-click.
-        //
-        // IMPORTANT: We must NOT override MouseDown1Pane in the root key table. A
-        // custom MouseDown1Pane binding replaces tmux's internal handler which sets up
-        // drag-tracking state. Without that state, MouseDrag1Pane never fires and
-        // drag-to-select is broken. Since the HeadlessPaneFilter already prevents click
-        // forwarding, the default handler gives us both pane selection AND working
-        // drag-to-highlight. Similarly, DoubleClick1Pane and TripleClick1Pane are left
-        // at their defaults (word / line selection in copy-mode) because the filter
-        // prevents them from reaching the agent.
-        //
-        // Previous overrides for MouseDown1Pane, DoubleClick1Pane, TripleClick1Pane
-        // are explicitly unbound below to clean up stale bindings from earlier runs
-        // that persist in the tmux server.
-        //
-        // When the TUI dashboard is the active pane, crossterm mouse capture is ON,
-        // so tmux bindings never fire (crossterm intercepts first). When an agent pane
-        // is focused, the dashboard toggles crossterm capture OFF
-        // (via `suspend_dashboard_mouse_input_for_tmux_focus`), letting tmux handle
-        // mouse events directly.
-        //
-        // Note: key bindings and mouse mode are set server-globally (`-g`) because
-        // agent-harbor uses multiple tmux sessions on the same server: the dashboard
-        // session (`agent-harbor-<name>`) and the agent window session (`ah`).
-        // Per-session `-t <session>` would only cover the dashboard session, leaving
-        // agent windows without the mouse bindings they rely on.
-        //
-        // Ref: https://man7.org/linux/man-pages/man1/tmux.1.html
-
-        // Enable tmux mouse mode so wheel/drag events reach tmux even when agent panes
-        // have mouse tracking disabled (our keyboard-first mode). This lets tmux handle
-        // scrollback and selection via copy-mode while the application keeps mouse
-        // capture off to preserve native scrollback/history.
-        let status = ah_mux::tmux::tmux_command()
-            .args(["set-option", "-g", "mouse", "on"])
-            .status()
-            .context("Failed to enable tmux mouse mode")?;
-        if !status.success() {
-            anyhow::bail!("tmux set-option failed for mouse mode");
-        }
-
-        // Remove stale overrides from previous runs that broke drag-to-select.
-        // After unbinding, tmux's default handlers provide:
-        //   MouseDown1Pane   → select pane + set up drag tracking
-        //   DoubleClick1Pane → enter copy-mode, select word
-        //   TripleClick1Pane → enter copy-mode, select line
-        //
-        // unbind-key returns success even if the key was never bound, so these are
-        // safe to call unconditionally.
-        for key in &["MouseDown1Pane", "DoubleClick1Pane", "TripleClick1Pane"] {
-            let status = ah_mux::tmux::tmux_command()
-                .args(["unbind-key", "-T", "root", key])
-                .status()
-                .with_context(|| format!("Failed to unbind tmux {key}"))?;
-            if !status.success() {
-                anyhow::bail!("tmux unbind-key failed for {key}");
-            }
-        }
-
-        // MouseDragEnd1Pane: copy selection and exit copy-mode immediately.
-        //
-        // `copy-selection-and-cancel` copies the selected text to the tmux paste buffer
-        // and immediately exits copy-mode. This is critical because copy-mode freezes
-        // the pane's display — new output from the agent is buffered but not rendered
-        // until copy-mode exits. Staying in copy-mode (as `copy-selection-no-clear`
-        // does) would block the agent's live output from appearing.
-        //
-        // The trade-off is that the visual highlight disappears on mouse-up, but this
-        // matches standard terminal behaviour (e.g. iTerm2, Alacritty) and avoids
-        // freezing the agent pane.
-        //
-        // History: DS-089/DS-161 used plain `copy-selection` which stayed in copy-mode
-        // without visible highlight, trapping users. `copy-selection-and-cancel` avoids
-        // both the invisible-trap and the rendering-freeze failure modes.
-        //
-        // Ref: tmux(1) — COPY MODE section, `copy-selection-and-cancel` command
-        for table in &["copy-mode", "copy-mode-vi"] {
-            let status = ah_mux::tmux::tmux_command()
-                .args([
-                    "bind-key",
-                    "-T",
-                    table,
-                    "MouseDragEnd1Pane",
-                    "send-keys",
-                    "-X",
-                    "copy-selection-and-cancel",
-                ])
-                .status()
-                .with_context(|| format!("Failed to bind tmux MouseDragEnd1Pane in {table}"))?;
-            if !status.success() {
-                anyhow::bail!("tmux bind-key failed for MouseDragEnd1Pane in {table}");
-            }
-        }
-
-        // WheelUpPane / WheelDownPane: scroll support for panes WITHOUT application
-        // mouse tracking (mouse_any_flag=0). Panes with mouse tracking get scroll events
-        // forwarded directly by tmux, bypassing these bindings entirely.
-        //
-        // The HeadlessPaneFilter strips alternate screen sequences so agent panes
-        // normally have alternate_on=0 (primary screen). The alternate_on check is
-        // kept as a safety net for non-headless panes or edge cases.
-        //
-        // Dead panes (pane_dead=1) cannot process keystrokes, so sending C-Up/Down
-        // to them is useless. The condition guards against this: C-Up/Down is only
-        // sent when alternate_on=1 AND the pane is alive.
-        //
-        // Priority:
-        //   1. Alternate screen + alive pane → send Ctrl+Up/Down to the application.
-        //   2. Already in copy-mode → replay scroll into copy-mode.
-        //   3. Otherwise (dead pane, normal pane) → enter copy-mode and replay for
-        //      tmux scrollback navigation.
-        //
-        // Ref: tmux(1) — #{alternate_on}, #{pane_dead} format variables
-        let status = ah_mux::tmux::tmux_command()
-            .args([
-                "bind-key",
-                "-T",
-                "root",
-                "WheelUpPane",
-                "if-shell",
-                "-F",
-                "#{&&:#{alternate_on},#{?#{pane_dead},0,1}}",
-                "send-keys C-Up",
-                "if-shell -F '#{pane_in_mode}' 'send-keys -M' 'select-pane -t =; copy-mode -e; send-keys -M'",
-            ])
-            .status()
-            .context("Failed to bind tmux WheelUpPane")?;
-        if !status.success() {
-            anyhow::bail!("tmux bind-key failed for WheelUpPane");
-        }
-
-        let status = ah_mux::tmux::tmux_command()
-            .args([
-                "bind-key",
-                "-T",
-                "root",
-                "WheelDownPane",
-                "if-shell",
-                "-F",
-                "#{&&:#{alternate_on},#{?#{pane_dead},0,1}}",
-                "send-keys C-Down",
-                "if-shell -F '#{pane_in_mode}' 'send-keys -M' 'select-pane -t =; copy-mode -e; send-keys -M'",
-            ])
-            .status()
-            .context("Failed to bind tmux WheelDownPane")?;
-        if !status.success() {
-            anyhow::bail!("tmux bind-key failed for WheelDownPane");
-        }
-
-        // Reduce escape-time to prevent paste delays in agent panes.
-        // The default 500ms causes tmux to pause on every ESC character encountered
-        // during paste (bracketed paste markers contain ESC), producing truncation and
-        // input freezes for large pastes (~2-5 KB).
-        // 10ms is the standard recommendation (fast enough for paste throughput, high
-        // enough to catch legitimate escape sequences over slow SSH connections).
-        // Ref: https://github.com/tmux/tmux/wiki/FAQ#what-is-the-escape-time-option
-        let status = ah_mux::tmux::tmux_command()
-            .args(["set-option", "-t", session_name, "escape-time", "10"])
-            .status()
-            .context("Failed to set tmux escape-time")?;
-        if !status.success() {
-            anyhow::bail!("tmux set-option failed for escape-time");
-        }
-
-        // Forward SSH_AUTH_SOCK to the session environment so that agent panes created
-        // by any code path (not just those using the `-e` flag) can perform
-        // SSH-authenticated git operations. Without this, tmux inherits the environment
-        // from session creation time and never updates it, causing "Permission denied
-        // (publickey)" when the agent tries `git push` via SSH.
-        //
-        // The `-e` flag on `new-window` already forwards SSH_AUTH_SOCK for explicitly
-        // created windows, but `set-environment` covers the session-level fallback and
-        // any future code paths that create windows without explicit env injection.
-        //
-        // Ref: DS-133 (SSH_AUTH_SOCK forwarding gap)
-        if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
-            let _ = ah_mux::tmux::tmux_command()
-                .args([
-                    "set-environment",
-                    "-t",
-                    session_name,
-                    "SSH_AUTH_SOCK",
-                    &sock,
-                ])
-                .status();
-        }
-
-        Ok(())
-    }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn get_tui_dependencies(
@@ -2895,42 +1819,29 @@ fi
         }
     }
 
-    #[cfg(unix)]
-    fn write_fake_tmux_with_version(dir: &std::path::Path, version: &str) -> std::path::PathBuf {
-        let tmux_path = dir.join("tmux");
-        let script = format!(
-            r#"#!/usr/bin/env bash
-set -euo pipefail
-if [ "${{1:-}}" = "-V" ]; then
-  echo "tmux {version}"
-  exit 0
-fi
-exit 0
-"#
-        );
-        std::fs::write(&tmux_path, script).expect("write fake tmux version script");
-        let mut perms =
-            std::fs::metadata(&tmux_path).expect("fake tmux version metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&tmux_path, perms).expect("set fake tmux version permissions");
-        tmux_path
-    }
-
     #[test]
-    fn manual_tmux_attach_command_includes_socket() {
-        let cmd = TuiArgs::manual_tmux_attach_command("ah-test", "ah:1");
-        assert_eq!(cmd, "tmux -L ah-test attach-session -t ah:1");
-    }
-
-    #[test]
-    fn tmux_post_attach_only_runs_when_launcher_started_inside_tmux() {
+    fn post_attach_only_runs_for_tmux_nested_launch() {
+        let tmux_mux = ah_mux::TmuxMultiplexer::default();
         assert!(
-            !TuiArgs::should_post_attach_to_tmux(false),
+            !TuiArgs::should_post_attach(&tmux_mux, false),
             "launcher must not re-attach after start_session already blocked outside tmux"
         );
         assert!(
-            TuiArgs::should_post_attach_to_tmux(true),
+            TuiArgs::should_post_attach(&tmux_mux, true),
             "launcher must switch clients when start_session returned immediately inside tmux"
+        );
+
+        // Non-tmux multiplexers should never need post-attach regardless of
+        // the started_inside flag.
+        let zellij_mux =
+            ah_mux::ZellijMultiplexer::new().expect("zellij multiplexer creation");
+        assert!(
+            !TuiArgs::should_post_attach(&zellij_mux, false),
+            "Zellij should not post-attach (start_session blocks)"
+        );
+        assert!(
+            !TuiArgs::should_post_attach(&zellij_mux, true),
+            "Zellij should not post-attach even when started inside tmux"
         );
     }
 
@@ -2958,13 +1869,21 @@ exit 0
     #[test]
     fn create_and_enter_multiplexer_session_outside_tmux_skips_post_attach() {
         let _env_guard = env_lock().lock().expect("env lock");
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+        let (_fake_tmux_dir, _fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _tmux_guard = EnvVarGuard::unset("TMUX");
         let _tmux_pane_guard = EnvVarGuard::unset("TMUX_PANE");
         let _ah_socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", "agent-harbor-35");
 
         let args = make_tui_args_with_name(None);
         let mux = FakeTmuxSessionMultiplexer;
+
+        // When not inside tmux ($TMUX is unset), should_post_attach must return false
+        // so the orchestrator does NOT attempt attach_or_switch_session after start_session.
+        assert!(
+            !TuiArgs::should_post_attach(&mux, false),
+            "should_post_attach must return false when launched outside tmux"
+        );
+
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2984,36 +1903,15 @@ exit 0
             "expected session launch to succeed: {result:?}"
         );
 
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        assert!(
-            tmux_log.contains("start-server"),
-            "expected pre-attach tmux setup to run before session start (log: {log_hint})"
-        );
-        assert!(
-            !tmux_log.contains("@ah_dashboard_window"),
-            "post-attach dashboard shortcut install must not run outside tmux (log: {log_hint})"
-        );
-        assert!(
-            !tmux_log.contains("bind-key -n F1"),
-            "post-attach key binding install must not run outside tmux (log: {log_hint})"
-        );
-        assert!(
-            !tmux_log.contains("attach-session -t"),
-            "launcher must not issue a second tmux attach after start_session returns (log: {log_hint})"
-        );
-        assert!(
-            !tmux_log.contains("switch-client -t"),
-            "launcher must not issue tmux switch-client outside tmux (log: {log_hint})"
-        );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
+        let _ = std::fs::remove_dir_all(&_fake_tmux_dir);
     }
 
+    /// Verifies that when launched inside tmux (nested), the orchestrator resolves
+    /// the dashboard window target and calls attach_or_switch_session through the
+    /// Multiplexer trait. The FakeTmuxSessionMultiplexer returns NotApplicable
+    /// (default trait impl), so the orchestrator completes without error.
     #[test]
-    fn create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target() {
+    fn create_and_enter_multiplexer_session_inside_tmux_delegates_to_trait() {
         let _env_guard = env_lock().lock().expect("env lock");
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _display_guard =
@@ -3024,6 +1922,14 @@ exit 0
 
         let args = make_tui_args_with_name(None);
         let mux = FakeTmuxSessionMultiplexer;
+
+        // When inside tmux, should_post_attach must return true so that
+        // attach_or_switch_session is called through the trait.
+        assert!(
+            TuiArgs::should_post_attach(&mux, true),
+            "should_post_attach must return true for tmux when started inside tmux"
+        );
+
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3043,23 +1949,17 @@ exit 0
             "expected session launch to succeed: {result:?}"
         );
 
+        // The orchestrator resolves the dashboard window target by calling
+        // tmux display-message. With FakeTmuxSessionMultiplexer (default trait
+        // impls), attach_or_switch_session returns NotApplicable and the
+        // orchestrator completes without issuing additional tmux commands.
         let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
         let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
         let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
 
         assert!(
-            tmux_log
-                .contains("set-option -t agent-harbor-35 @ah_dashboard_window agent-harbor-35:7"),
-            "named session must install dashboard shortcut for its own session target (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("switch-client -t agent-harbor-35:7"),
-            "named session must switch to the resolved tmux window target instead of hardcoded :0 (log: {log_hint})"
-        );
-        assert!(
-            !tmux_log
-                .contains("set-option -t agent-harbor-35 @ah_dashboard_window agent-harbor-35:0"),
-            "named session setup must not fall back to a hardcoded :0 target (log: {log_hint})"
+            tmux_log.contains("display-message -p -t agent-harbor-35"),
+            "orchestrator must query the tmux dashboard window target (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
@@ -3117,327 +2017,10 @@ exit 0
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn tmux_binary_from_path_matching_version_prefers_matching_candidate() {
-        let _env_guard = env_lock().lock().expect("env lock");
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("valid system time")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "ah-cli-tmux-version-test-{}-{}",
-            std::process::id(),
-            unique
-        ));
-        let v35_dir = root.join("v35");
-        let v36_dir = root.join("v36");
-        std::fs::create_dir_all(&v35_dir).expect("create v35 directory");
-        std::fs::create_dir_all(&v36_dir).expect("create v36 directory");
-
-        let v35_tmux = write_fake_tmux_with_version(&v35_dir, "3.5a");
-        let v36_tmux = write_fake_tmux_with_version(&v36_dir, "3.6a");
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let path_guard = EnvVarGuard::set(
-            "PATH",
-            &format!(
-                "{}:{}:{}",
-                v35_dir.display(),
-                v36_dir.display(),
-                existing_path
-            ),
-        );
-
-        let matched = TuiArgs::tmux_binary_from_path_matching_version("3.6a")
-            .expect("expected 3.6a tmux candidate");
-        assert_eq!(matched, v36_tmux);
-        assert_ne!(matched, v35_tmux);
-        assert!(TuiArgs::tmux_binary_from_path_matching_version("9.9").is_none());
-
-        drop(path_guard);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn terminal_attach_error_detects_dev_tty_failure() {
-        assert!(TuiArgs::is_tmux_terminal_attach_error(
-            "open terminal failed: can't use /dev/tty"
-        ));
-        assert!(TuiArgs::is_tmux_terminal_attach_error(
-            "missing or unsuitable terminal: xterm-ghostty"
-        ));
-        assert!(!TuiArgs::is_tmux_terminal_attach_error(
-            "some unrelated attach failure"
-        ));
-    }
-
-    #[test]
-    fn terminal_capability_error_detects_terminfo_failures() {
-        assert!(TuiArgs::is_tmux_terminal_capability_error(
-            "open terminal failed: terminal does not support clear"
-        ));
-        assert!(TuiArgs::is_tmux_terminal_capability_error(
-            "missing or unsuitable terminal: xterm-ghostty"
-        ));
-        assert!(!TuiArgs::is_tmux_terminal_capability_error(
-            "open terminal failed: can't use /dev/tty"
-        ));
-    }
-
-    #[test]
-    fn terminal_tty_error_detects_tty_control_failures() {
-        assert!(TuiArgs::is_tmux_tty_attach_error(
-            "open terminal failed: can't use /dev/tty"
-        ));
-        assert!(TuiArgs::is_tmux_tty_attach_error(
-            "open terminal failed: not a terminal"
-        ));
-        assert!(!TuiArgs::is_tmux_tty_attach_error(
-            "missing or unsuitable terminal: xterm-ghostty"
-        ));
-    }
-
-    #[test]
-    fn terminal_attach_unavailable_error_detects_eio() {
-        use anyhow::Context as _;
-
-        let eio_error = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EIO));
-        assert!(TuiArgs::is_terminal_attach_unavailable_error(&eio_error));
-
-        let wrapped_eio_error =
-            Err::<(), std::io::Error>(std::io::Error::from_raw_os_error(libc::EIO))
-                .context("Failed to attach to tmux session")
-                .expect_err("context-wrapped error");
-        assert!(TuiArgs::is_terminal_attach_unavailable_error(
-            &wrapped_eio_error
-        ));
-
-        let permission_denied_error = anyhow::Error::from(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "denied",
-        ));
-        assert!(TuiArgs::is_terminal_attach_unavailable_error(
-            &permission_denied_error
-        ));
-
-        let unrelated_error = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EPIPE));
-        assert!(!TuiArgs::is_terminal_attach_unavailable_error(
-            &unrelated_error
-        ));
-    }
-
-    /// Verifies tmux dashboard shortcut installs both local/global targets and binds F1 fallback logic.
-    #[test]
-    fn install_tmux_dashboard_shortcut_sets_global_fallback_and_f1_binding() {
-        let _env_guard = env_lock().lock().expect("env lock");
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
-
-        let result = TuiArgs::install_tmux_dashboard_shortcut("sess", "1");
-        assert!(result.is_ok(), "expected install to succeed: {result:?}");
-
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        assert!(
-            tmux_log.contains("set-option -t sess @ah_dashboard_window sess:1"),
-            "expected session-scoped dashboard target set (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("set-option -g @ah_dashboard_window sess:1"),
-            "expected global fallback dashboard target set (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("bind-key -n F1 run-shell"),
-            "expected F1 run-shell binding to be installed (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("bind-key -T root Escape run-shell"),
-            "expected Escape dead-pane fallback binding to be installed (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("show-options -v @ah_dashboard_window"),
-            "expected session option lookup in F1 binding (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("show-options -gv @ah_dashboard_window"),
-            "expected global option fallback in F1 binding (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("list-windows -a -F '##S:##I:##W'"),
-            "expected F1 binding fallback to dashboard window-name scan (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("ah-dashboard"),
-            "expected F1 binding fallback to scan for 'ah-dashboard' window name (log: {log_hint})"
-        );
-        // The F1 binding's inner tmux calls must use `-L <socket>` because
-        // `run-shell` executes outside any pane — bare `tmux` would target
-        // the default server instead of the Agent Harbor server.
-        let socket = ah_mux::tmux::resolve_tmux_socket();
-        let expected_inner_tmux = format!("tmux -L {socket} show-options");
-        assert!(
-            tmux_log.contains(&expected_inner_tmux),
-            "expected F1 binding inner tmux calls to use -L {socket} (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("list-clients"),
-            "expected F1 binding to discover client via list-clients (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("switch-client -c \"$client\" -t \"$target\""),
-            "expected F1 binding to switch-client with explicit -c client (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("display-message -p '##{pane_dead}'"),
-            "expected Escape binding to check pane_dead before switching (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("send-keys -t \"$pane\" Escape"),
-            "expected Escape binding to forward ESC to live panes (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("; true"),
-            "expected Escape fallback binding to always return success (log: {log_hint})"
-        );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
-    }
-
-    /// Verifies tmux mouse bindings enable drag-to-select, scroll, and copy-mode
-    /// while relying on HeadlessPaneFilter to prevent click forwarding to agents.
-    ///
-    /// Regression: DS-240 — custom MouseDown1Pane broke drag tracking because it
-    /// replaced tmux's internal handler that sets up drag state. The fix unbinds
-    /// MouseDown1Pane (and DoubleClick/TripleClick) so tmux's defaults fire.
-    #[test]
-    fn install_tmux_mouse_bindings_enable_drag_to_select() {
-        let _env_guard = env_lock().lock().expect("env lock");
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
-
-        let result = TuiArgs::install_tmux_mouse_pane_navigation_bindings("sess");
-        assert!(result.is_ok(), "expected install to succeed: {result:?}");
-
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        // Mouse mode must be enabled globally so tmux receives wheel/drag events in
-        // agent panes and can apply the root/copy-mode bindings installed above.
-        assert!(
-            tmux_log.contains("set-option -g mouse on"),
-            "expected mouse mode enabled globally for tmux mouse bindings (log: {log_hint})"
-        );
-
-        // MouseDown1Pane, DoubleClick1Pane, TripleClick1Pane must be UNBOUND so
-        // tmux's default handlers fire. The defaults provide:
-        //   - MouseDown1Pane:   select pane + set up drag tracking (critical!)
-        //   - DoubleClick1Pane: enter copy-mode, select word
-        //   - TripleClick1Pane: enter copy-mode, select line
-        // The HeadlessPaneFilter prevents these from being forwarded to agents.
-        assert!(
-            tmux_log.contains("unbind-key -T root MouseDown1Pane"),
-            "expected MouseDown1Pane unbound to restore drag tracking (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("unbind-key -T root DoubleClick1Pane"),
-            "expected DoubleClick1Pane unbound for word selection (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("unbind-key -T root TripleClick1Pane"),
-            "expected TripleClick1Pane unbound for line selection (log: {log_hint})"
-        );
-
-        // Verify NO bind-key for MouseDown1Pane exists (the old override).
-        // Match "bind-key -T root MouseDown1Pane " (trailing space) to avoid
-        // false-matching the "unbind-key -T root MouseDown1Pane" line.
-        assert!(
-            !tmux_log.contains("bind-key -T root MouseDown1Pane "),
-            "MouseDown1Pane must NOT be bound — would break drag tracking (log: {log_hint})"
-        );
-
-        // WheelUpPane: uses #{&&:#{alternate_on},#{?#{pane_dead},0,1}} to detect
-        // alternate-screen panes that are alive. Dead panes always fall through to
-        // copy-mode regardless of alternate_on.
-        assert!(
-            tmux_log.contains("bind-key -T root WheelUpPane if-shell -F #{&&:#{alternate_on},#{?#{pane_dead},0,1}}"),
-            "expected WheelUpPane to check alternate_on AND pane_dead (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("send-keys C-Up"),
-            "expected WheelUpPane to send C-Up for alive alternate-screen panes (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("copy-mode -e; send-keys -M"),
-            "expected WheelUpPane fallback to enter copy-mode for normal/dead panes (log: {log_hint})"
-        );
-
-        // WheelDownPane: same #{&&:...} guard as WheelUpPane.
-        assert!(
-            tmux_log.contains("bind-key -T root WheelDownPane if-shell -F #{&&:#{alternate_on},#{?#{pane_dead},0,1}}"),
-            "expected WheelDownPane to check alternate_on AND pane_dead (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("send-keys C-Down"),
-            "expected WheelDownPane to send C-Down for alive alternate-screen panes (log: {log_hint})"
-        );
-
-        // MouseDragEnd1Pane: copy selection and exit copy-mode (copy-selection-and-cancel).
-        // Exits copy-mode immediately so the agent pane resumes rendering live output.
-        assert!(
-            tmux_log.contains(
-                "bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-selection-and-cancel"
-            ),
-            "expected MouseDragEnd1Pane in copy-mode to use copy-selection-and-cancel (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains(
-                "bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-selection-and-cancel"
-            ),
-            "expected MouseDragEnd1Pane in copy-mode-vi to use copy-selection-and-cancel (log: {log_hint})"
-        );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
-    }
-
-    /// When the real client terminal name is unavailable (e.g., detached session
-    /// during secondary `--name` launch), install_tmux_truecolor_support should
-    /// set RGB terminal-features for all common terminal types so the eventual
-    /// client gets truecolor regardless of its TERM.
-    #[test]
-    fn install_truecolor_sets_multiple_entries_when_no_client_attached() {
-        let _env_guard = env_lock().lock().expect("env lock");
-        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
-
-        // Simulate running inside a detached tmux session: $TMUX is set (pane
-        // context exists) but tmux_client_termname() will return empty because
-        // the fake tmux's display-message output is empty. The fallback $TERM
-        // gives "tmux-256color" (typical for inner pane), and COLORTERM hints
-        // that the outer terminal supports truecolor.
-        let _tmux_guard = EnvVarGuard::set("TMUX", "/tmp/fake-tmux-socket,12345,0");
-        let _term_guard = EnvVarGuard::set("TERM", "tmux-256color");
-        let _colorterm_guard = EnvVarGuard::set("COLORTERM", "truecolor");
-
-        let result = TuiArgs::install_tmux_truecolor_support("sess");
-        assert!(result.is_ok(), "expected install to succeed: {result:?}");
-
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let log_size = std::fs::metadata(&fake_tmux_log).map(|meta| meta.len()).unwrap_or(0);
-        let log_hint = format!("{} ({} bytes)", fake_tmux_log.display(), log_size);
-
-        // When detached with COLORTERM=truecolor, the fallback $TERM
-        // (tmux-256color) and xterm-256color should both get RGB.
-        assert!(
-            tmux_log.contains("tmux-256color:RGB"),
-            "expected tmux-256color:RGB entry for fallback TERM (log: {log_hint})"
-        );
-        assert!(
-            tmux_log.contains("xterm-256color:RGB"),
-            "expected xterm-256color:RGB entry (high-confidence truecolor via COLORTERM) (log: {log_hint})"
-        );
-
-        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
-    }
+    // Tests for tmux-specific helper functions (install_dashboard_shortcut,
+    // install_mouse_bindings, install_truecolor_support, terminal error
+    // detection, binary version matching) have been moved to the ah-mux
+    // crate where those functions now live. See crates/ah-mux/src/tmux.rs.
 
     // -- build_dashboard_command_with_globals tests ----------------------------
 
