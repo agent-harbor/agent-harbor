@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod multi_os;
 pub mod repository;
 pub mod session;
+pub mod starting_point;
 pub mod task;
 pub mod workspace;
 
@@ -32,6 +33,9 @@ pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransp
 pub use multi_os::*;
 pub use repository::*;
 pub use session::{AgentActivitySink, AgentActivitySource, SessionState};
+pub use starting_point::{
+    BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StartingPointMode, StorageStats,
+};
 pub use task::*;
 
 // Re-export shared enums and constants
