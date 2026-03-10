@@ -54,8 +54,6 @@ use crate::view_model::{MouseAction, ViewModel};
 // (no ah_core items needed at module scope)
 use ah_domain_types::TaskState;
 use ratatui::{prelude::*, widgets::*};
-use std::sync::OnceLock;
-use std::{process::Command, sync::Arc};
 use unicode_width::UnicodeWidthStr;
 
 // ============================================================================
@@ -124,16 +122,8 @@ fn render_top_right_brand_version(frame: &mut Frame<'_>, area: Rect, theme: &The
     // right edge lands one more cell in due to the closing border glyph.
     const TASK_DIALOG_RIGHT_INSET: u16 = 2;
 
-    static BRAND_VERSION_LABEL: OnceLock<Arc<str>> = OnceLock::new();
-    let label = BRAND_VERSION_LABEL.get_or_init(|| {
-        let version = resolve_runtime_ah_version();
-        if version.is_empty() {
-            Arc::<str>::from(" Agent Harbor ")
-        } else {
-            Arc::<str>::from(format!(" Agent Harbor {version} "))
-        }
-    });
-    let width = UnicodeWidthStr::width(&**label) as u16;
+    let label = embedded_brand_version_label();
+    let width = UnicodeWidthStr::width(label) as u16;
     let available_width = area.width.saturating_sub(TASK_DIALOG_RIGHT_INSET);
     if width == 0 || width > available_width {
         return;
@@ -149,29 +139,14 @@ fn render_top_right_brand_version(frame: &mut Frame<'_>, area: Rect, theme: &The
         height: 1,
     };
     frame.render_widget(
-        Paragraph::new(&**label).style(
-            Style::default()
-                .fg(theme.muted)
-                .add_modifier(Modifier::BOLD)
-                .bg(theme.bg),
-        ),
+        Paragraph::new(label)
+            .style(Style::default().fg(theme.muted).add_modifier(Modifier::BOLD).bg(theme.bg)),
         label_area,
     );
 }
 
-fn resolve_runtime_ah_version() -> String {
-    let output = Command::new("ah").arg("--version").output();
-    let Ok(output) = output else {
-        return String::new();
-    };
-    if !output.status.success() {
-        return String::new();
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut parts = stdout.split_whitespace();
-    let _binary = parts.next();
-    parts.next().unwrap_or("").to_string()
+fn embedded_brand_version_label() -> &'static str {
+    concat!(" Agent Harbor v", env!("CARGO_PKG_VERSION"), " ")
 }
 
 /// Main rendering function - transforms ViewModel to Ratatui widgets
@@ -1682,9 +1657,8 @@ fn render_filter_bar(
         filters_width = UnicodeWidthStr::width(filters_text.as_str());
     }
 
-    let remaining = available.saturating_sub(
-        label_width + filters_width + separators_width + trailing_line_width,
-    );
+    let remaining = available
+        .saturating_sub(label_width + filters_width + separators_width + trailing_line_width);
     let left_line = remaining / 2;
     let mid_line = remaining - left_line;
     let right_line = trailing_line_width;

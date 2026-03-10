@@ -15,15 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2</string>
+	<string>0.3</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
-	<key>FSName</key>
-	<string>AgentHarborFS</string>
-	<key>FSShortName</key>
-	<string>AgentHarborFS</string>
-	<key>FSSupportsBlockResources</key>
-	<true/>
+	<string>2</string>
 	<key>EXAppExtensionAttributes</key>
 	<dict>
 		<key>EXExtensionPointIdentifier</key>
@@ -31,5 +25,11 @@
 		<key>EXExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).AgentFSKitExtension</string>
 	</dict>
+	<key>FSName</key>
+	<string>AgentHarborFS</string>
+	<key>FSShortName</key>
+	<string>AgentHarborFS</string>
+	<key>FSSupportsBlockResources</key>
+	<true/>
 </dict>
 </plist>
