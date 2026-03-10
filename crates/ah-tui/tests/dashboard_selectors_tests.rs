@@ -721,10 +721,10 @@ fn test_launch_options_full_keyboard_workflow() {
 
     writeln!(log, "Initial allow_egress: {}", initial_allow_egress).expect("write log");
 
-    // Set the option index to "Allow Egress" (index 5) and toggle
+    // Set the option index to "Allow Egress" (index 6) and toggle
     if let Some(modal) = &mut vm.active_modal {
         if let ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 5;
+            view_model.selected_option_index = 6;
             view_model.active_column = LaunchOptionsColumn::Options;
         }
     }
