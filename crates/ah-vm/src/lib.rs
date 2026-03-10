@@ -36,5 +36,6 @@
 
 pub mod mock;
 pub mod orchestrator;
+pub mod provision;
 
 pub use orchestrator::*;
