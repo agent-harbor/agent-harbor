@@ -17,4 +17,5 @@ pub mod repositories;
 pub mod research;
 pub mod sandbox;
 pub mod server;
+pub mod starting_point;
 pub mod ui;
