@@ -681,6 +681,7 @@ dependencies = [
  "ah-ssh-bridge",
  "ah-starting-point",
  "ah-tui",
+ "ah-vm",
  "ah-workflows",
  "anyhow",
  "assert_cmd",
