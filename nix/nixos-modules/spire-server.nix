@@ -50,24 +50,29 @@ let
       }
 
       ${lib.optionalString cfg.nodeAttestors.joinToken.enable ''
-      NodeAttestor "join_token" {
-        plugin_data {}
-      }
+        NodeAttestor "join_token" {
+          plugin_data {}
+        }
       ''}
 
       ${lib.optionalString cfg.nodeAttestors.x509pop.enable ''
-      NodeAttestor "x509pop" {
-        plugin_data {
-          ca_bundle_path = "${cfg.nodeAttestors.x509pop.caBundlePath}"
+        NodeAttestor "x509pop" {
+          plugin_data {
+            ca_bundle_path = "${cfg.nodeAttestors.x509pop.caBundlePath}"
+          }
         }
-      }
       ''}
 
       KeyManager "${cfg.keyManager.type}" {
         plugin_data {
-          ${if cfg.keyManager.type == "disk" then ''
-          keys_path = "${cfg.dataDir}/keys.json"
-          '' else ""}
+          ${
+            if cfg.keyManager.type == "disk" then
+              ''
+                keys_path = "${cfg.dataDir}/keys.json"
+              ''
+            else
+              ""
+          }
         }
       }
     }
@@ -183,7 +188,12 @@ in
     };
 
     logLevel = lib.mkOption {
-      type = lib.types.enum [ "DEBUG" "INFO" "WARN" "ERROR" ];
+      type = lib.types.enum [
+        "DEBUG"
+        "INFO"
+        "WARN"
+        "ERROR"
+      ];
       default = "INFO";
       description = ''
         Log level for the SPIRE server.
@@ -191,7 +201,12 @@ in
     };
 
     caKeyType = lib.mkOption {
-      type = lib.types.enum [ "rsa-2048" "rsa-4096" "ec-p256" "ec-p384" ];
+      type = lib.types.enum [
+        "rsa-2048"
+        "rsa-4096"
+        "ec-p256"
+        "ec-p384"
+      ];
       default = "ec-p256";
       description = ''
         Key type for the SPIRE CA.
@@ -226,7 +241,10 @@ in
 
     dataStore = {
       type = lib.mkOption {
-        type = lib.types.enum [ "sqlite3" "postgres" ];
+        type = lib.types.enum [
+          "sqlite3"
+          "postgres"
+        ];
         default = "sqlite3";
         description = ''
           Datastore backend for SPIRE server.
@@ -251,7 +269,10 @@ in
 
     keyManager = {
       type = lib.mkOption {
-        type = lib.types.enum [ "disk" "memory" ];
+        type = lib.types.enum [
+          "disk"
+          "memory"
+        ];
         default = "disk";
         description = ''
           Key manager plugin for CA key storage.
@@ -303,59 +324,64 @@ in
     };
 
     registrationEntries = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule {
-        options = {
-          parentId = lib.mkOption {
-            type = lib.types.str;
-            example = "spiffe://example.org/spire/agent/join_token/abcd1234";
-            description = ''
-              Parent SPIFFE ID for this entry.
+      type = lib.types.listOf (
+        lib.types.submodule {
+          options = {
+            parentId = lib.mkOption {
+              type = lib.types.str;
+              example = "spiffe://example.org/spire/agent/join_token/abcd1234";
+              description = ''
+                Parent SPIFFE ID for this entry.
 
-              Usually the SPIFFE ID of the SPIRE agent that will
-              attest workloads for this entry.
+                Usually the SPIFFE ID of the SPIRE agent that will
+                attest workloads for this entry.
 
-              For entries attested by any agent, use a pattern with
-              the agent's join_token or other attestor path.
-            '';
+                For entries attested by any agent, use a pattern with
+                the agent's join_token or other attestor path.
+              '';
+            };
+
+            spiffeId = lib.mkOption {
+              type = lib.types.str;
+              example = "spiffe://example.org/ah/agent/executor-1";
+              description = ''
+                SPIFFE ID to assign to matching workloads.
+              '';
+            };
+
+            selectors = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [ ];
+              example = [
+                "unix:uid:1000"
+                "unix:gid:1000"
+              ];
+              description = ''
+                Workload selectors for this entry.
+
+                Selectors identify which processes receive this SPIFFE ID.
+                Common selectors:
+                - unix:uid:1000 - Match by Unix UID
+                - unix:gid:1000 - Match by Unix GID
+                - unix:path:/usr/bin/foo - Match by executable path
+                - docker:label:app:myapp - Match Docker containers by label
+                - k8s:pod-label:app:myapp - Match Kubernetes pods by label
+              '';
+            };
+
+            ttl = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "2h";
+              description = ''
+                Custom TTL for SVIDs issued under this entry.
+
+                If null, uses the server's defaultSvidTtl.
+              '';
+            };
           };
-
-          spiffeId = lib.mkOption {
-            type = lib.types.str;
-            example = "spiffe://example.org/ah/agent/executor-1";
-            description = ''
-              SPIFFE ID to assign to matching workloads.
-            '';
-          };
-
-          selectors = lib.mkOption {
-            type = lib.types.listOf lib.types.str;
-            default = [ ];
-            example = [ "unix:uid:1000" "unix:gid:1000" ];
-            description = ''
-              Workload selectors for this entry.
-
-              Selectors identify which processes receive this SPIFFE ID.
-              Common selectors:
-              - unix:uid:1000 - Match by Unix UID
-              - unix:gid:1000 - Match by Unix GID
-              - unix:path:/usr/bin/foo - Match by executable path
-              - docker:label:app:myapp - Match Docker containers by label
-              - k8s:pod-label:app:myapp - Match Kubernetes pods by label
-            '';
-          };
-
-          ttl = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            example = "2h";
-            description = ''
-              Custom TTL for SVIDs issued under this entry.
-
-              If null, uses the server's defaultSvidTtl.
-            '';
-          };
-        };
-      });
+        }
+      );
       default = [ ];
       example = lib.literalExpression ''
         [
@@ -440,8 +466,10 @@ in
       description = "SPIRE Server - SPIFFE Runtime Environment";
       documentation = [ "https://spiffe.io/docs/latest/" ];
 
-      after = [ "network.target" ]
-        ++ lib.optional (cfg.dataStore.type == "postgres") "postgresql.service";
+      after = [
+        "network.target"
+      ]
+      ++ lib.optional (cfg.dataStore.type == "postgres") "postgresql.service";
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
 
@@ -469,10 +497,17 @@ in
         ProtectHostname = true;
 
         # Filesystem access
-        ReadWritePaths = [ cfg.dataDir "/run/spire" ];
+        ReadWritePaths = [
+          cfg.dataDir
+          "/run/spire"
+        ];
 
         # Network access
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
 
         # Capabilities
         CapabilityBoundingSet = "";

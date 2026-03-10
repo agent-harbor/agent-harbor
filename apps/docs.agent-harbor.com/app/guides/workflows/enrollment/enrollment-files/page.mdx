@@ -195,6 +195,7 @@ error: certificate has expired or is not yet valid
 ```
 
 **Solution**:
+
 1. Check system time: `date`
 2. Renew certificates
 3. Verify not-before/not-after dates: `openssl x509 -in cert.pem -noout -dates`

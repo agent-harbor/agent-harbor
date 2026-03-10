@@ -14,7 +14,12 @@
 # See the SPIFFE Deployment Guide for detailed documentation:
 #   apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-spiffe/page.mdx
 
-{ config, pkgs, lib, ... }:
+{
+  config,
+  pkgs,
+  lib,
+  ...
+}:
 
 let
   # Trust domain for your organization
@@ -63,7 +68,7 @@ in
 
     # CA configuration
     caKeyType = "ec-p256"; # P-256 elliptic curve (recommended)
-    caTtl = "168h";        # 7 days
+    caTtl = "168h"; # 7 days
     defaultSvidTtl = "1h"; # 1 hour (short-lived for security)
 
     # Key management

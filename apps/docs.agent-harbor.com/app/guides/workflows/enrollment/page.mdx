@@ -6,12 +6,12 @@ Executor enrollment establishes secure mTLS connections between executors (worke
 
 Agent Harbor supports multiple identity providers for executor authentication:
 
-| Provider | Use Case | Complexity |
-|----------|----------|------------|
-| **Files** | Development, manual PKI | Low |
-| **SPIFFE** | Production with SPIRE | Medium |
-| **Vault** | Enterprise PKI with HashiCorp Vault | Medium |
-| **Exec** | Custom PKI integrations | Variable |
+| Provider   | Use Case                            | Complexity |
+| ---------- | ----------------------------------- | ---------- |
+| **Files**  | Development, manual PKI             | Low        |
+| **SPIFFE** | Production with SPIRE               | Medium     |
+| **Vault**  | Enterprise PKI with HashiCorp Vault | Medium     |
+| **Exec**   | Custom PKI integrations             | Variable   |
 
 ## Quick Start
 
@@ -126,12 +126,12 @@ Rotation is seamless - existing connections continue while new connections use f
 
 Common enrollment issues:
 
-| Error | Cause | Solution |
-|-------|-------|----------|
-| `certificate expired` | Clock skew or expired cert | Sync system time, renew cert |
-| `certificate verify failed` | CA mismatch | Ensure executor trusts access point CA |
-| `connection refused` | Firewall or service down | Check port 4433 is open |
-| `SPIFFE ID mismatch` | Wrong trust domain | Check trust domain configuration |
+| Error                       | Cause                      | Solution                               |
+| --------------------------- | -------------------------- | -------------------------------------- |
+| `certificate expired`       | Clock skew or expired cert | Sync system time, renew cert           |
+| `certificate verify failed` | CA mismatch                | Ensure executor trusts access point CA |
+| `connection refused`        | Firewall or service down   | Check port 4433 is open                |
+| `SPIFFE ID mismatch`        | Wrong trust domain         | Check trust domain configuration       |
 
 See [Troubleshooting Guide](./enrollment-troubleshooting) for detailed diagnostics.
 

@@ -37,23 +37,25 @@ let
       trust_domain = "${cfg.trustDomain}"
       ${lib.optionalString cfg.insecureBootstrap "insecure_bootstrap = true"}
       ${lib.optionalString (cfg.joinToken != null) ''join_token = "${cfg.joinToken}"''}
-      ${lib.optionalString (cfg.trustBundlePath != null) ''trust_bundle_path = "${cfg.trustBundlePath}"''}
+      ${lib.optionalString (
+        cfg.trustBundlePath != null
+      ) ''trust_bundle_path = "${cfg.trustBundlePath}"''}
     }
 
     plugins {
       ${lib.optionalString cfg.nodeAttestors.joinToken.enable ''
-      NodeAttestor "join_token" {
-        plugin_data {}
-      }
+        NodeAttestor "join_token" {
+          plugin_data {}
+        }
       ''}
 
       ${lib.optionalString cfg.nodeAttestors.x509pop.enable ''
-      NodeAttestor "x509pop" {
-        plugin_data {
-          private_key_path = "${cfg.nodeAttestors.x509pop.privateKeyPath}"
-          certificate_path = "${cfg.nodeAttestors.x509pop.certificatePath}"
+        NodeAttestor "x509pop" {
+          plugin_data {
+            private_key_path = "${cfg.nodeAttestors.x509pop.privateKeyPath}"
+            certificate_path = "${cfg.nodeAttestors.x509pop.certificatePath}"
+          }
         }
-      }
       ''}
 
       KeyManager "disk" {
@@ -63,27 +65,29 @@ let
       }
 
       ${lib.optionalString cfg.workloadAttestors.unix.enable ''
-      WorkloadAttestor "unix" {
-        plugin_data {
-          ${lib.optionalString (cfg.workloadAttestors.unix.discoverWorkloadPath) "discover_workload_path = true"}
+        WorkloadAttestor "unix" {
+          plugin_data {
+            ${lib.optionalString (cfg.workloadAttestors.unix.discoverWorkloadPath) "discover_workload_path = true"}
+          }
         }
-      }
       ''}
 
       ${lib.optionalString cfg.workloadAttestors.docker.enable ''
-      WorkloadAttestor "docker" {
-        plugin_data {
-          ${lib.optionalString (cfg.workloadAttestors.docker.dockerSocketPath != null) ''docker_socket_path = "${cfg.workloadAttestors.docker.dockerSocketPath}"''}
+        WorkloadAttestor "docker" {
+          plugin_data {
+            ${lib.optionalString (
+              cfg.workloadAttestors.docker.dockerSocketPath != null
+            ) ''docker_socket_path = "${cfg.workloadAttestors.docker.dockerSocketPath}"''}
+          }
         }
-      }
       ''}
 
       ${lib.optionalString cfg.workloadAttestors.k8s.enable ''
-      WorkloadAttestor "k8s" {
-        plugin_data {
-          ${lib.optionalString cfg.workloadAttestors.k8s.skipKubeletVerification "skip_kubelet_verification = true"}
+        WorkloadAttestor "k8s" {
+          plugin_data {
+            ${lib.optionalString cfg.workloadAttestors.k8s.skipKubeletVerification "skip_kubelet_verification = true"}
+          }
         }
-      }
       ''}
     }
   '';
@@ -150,7 +154,12 @@ in
     };
 
     logLevel = lib.mkOption {
-      type = lib.types.enum [ "DEBUG" "INFO" "WARN" "ERROR" ];
+      type = lib.types.enum [
+        "DEBUG"
+        "INFO"
+        "WARN"
+        "ERROR"
+      ];
       default = "INFO";
       description = ''
         Log level for the SPIRE agent.
@@ -374,15 +383,20 @@ in
         '';
       }
       {
-        assertion = !cfg.nodeAttestors.joinToken.enable || cfg.joinToken != null || cfg.joinTokenFile != null;
+        assertion =
+          !cfg.nodeAttestors.joinToken.enable || cfg.joinToken != null || cfg.joinTokenFile != null;
         message = ''
           Join token node attestor is enabled but no token provided.
           Set either joinToken or joinTokenFile.
         '';
       }
       {
-        assertion = !cfg.nodeAttestors.x509pop.enable ||
-          (cfg.nodeAttestors.x509pop.privateKeyPath != null && cfg.nodeAttestors.x509pop.certificatePath != null);
+        assertion =
+          !cfg.nodeAttestors.x509pop.enable
+          || (
+            cfg.nodeAttestors.x509pop.privateKeyPath != null
+            && cfg.nodeAttestors.x509pop.certificatePath != null
+          );
         message = ''
           x509pop node attestor is enabled but certificate paths are missing.
           Set both nodeAttestors.x509pop.privateKeyPath and certificatePath.
@@ -459,13 +473,20 @@ in
         ProtectHostname = true;
 
         # Filesystem access
-        ReadWritePaths = [ cfg.dataDir "/run/spire" ];
+        ReadWritePaths = [
+          cfg.dataDir
+          "/run/spire"
+        ];
 
         # Need /proc access for workload attestation
         ProcSubset = "all";
 
         # Network access
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        RestrictAddressFamilies = [
+          "AF_INET"
+          "AF_INET6"
+          "AF_UNIX"
+        ];
 
         # For Docker attestation, need access to Docker socket
         SupplementaryGroups = lib.optional cfg.workloadAttestors.docker.enable "docker";

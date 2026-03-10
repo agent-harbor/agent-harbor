@@ -49,6 +49,7 @@ error: connection refused to access-point.example.com:4433
 ```
 
 **Possible Causes**:
+
 1. Access point not running
 2. Firewall blocking port 4433
 3. Incorrect address or port
@@ -77,6 +78,7 @@ error: connection timed out after 30s
 ```
 
 **Possible Causes**:
+
 1. Network routing issues
 2. Intermediate firewall dropping packets
 3. DNS resolution problems
@@ -101,6 +103,7 @@ error: tls handshake failed: certificate verify failed
 ```
 
 **Possible Causes**:
+
 1. CA certificate mismatch
 2. Certificate expired
 3. Certificate not yet valid (clock skew)
@@ -143,11 +146,13 @@ date -u
 **Solutions**:
 
 1. **Files provider**: Generate new certificates
+
    ```bash
    # See files provider guide for certificate generation
    ```
 
 2. **SPIFFE provider**: Check SPIRE agent
+
    ```bash
    spire-agent healthcheck -socketPath /run/spire/agent.sock
    ```
@@ -274,6 +279,7 @@ spire-server entry show -socketPath /run/spire/server.sock
 **Solutions**:
 
 1. **Create registration entry**:
+
    ```bash
    spire-server entry create \
      -socketPath /run/spire/server.sock \
@@ -283,6 +289,7 @@ spire-server entry show -socketPath /run/spire/server.sock
    ```
 
 2. **Fix selector mismatch**:
+
    ```bash
    # Check process UID/GID
    id
@@ -408,6 +415,7 @@ error: client certificate rejected: certificate signed by unknown authority
 **Solutions**:
 
 1. Access point must trust executor's CA:
+
    ```bash
    ah agent access-point --ca /path/to/executor-ca.pem ...
    ```
@@ -423,6 +431,7 @@ error: x509: certificate signed by unknown authority
 **Solutions**:
 
 1. Executor must trust access point's CA:
+
    ```bash
    ah agent enroll --ca /path/to/access-point-ca.pem ...
    ```
@@ -446,12 +455,14 @@ journalctl -u ah-executor | grep -i "rotat\|renew"
 **Solutions**:
 
 1. **Files provider**: Ensure file watching is working
+
    ```bash
    # Trigger inotify event
    touch /etc/ah/cert.pem
    ```
 
 2. **SPIFFE provider**: Check SPIRE agent health
+
    ```bash
    spire-agent healthcheck -socketPath /run/spire/agent.sock
    ```
@@ -464,12 +475,14 @@ journalctl -u ah-executor | grep -i "rotat\|renew"
 ### Connection Drops During Rotation
 
 **Possible Causes**:
+
 1. Rotation happens too late (near expiry)
 2. Server doesn't accept new certificate
 
 **Solutions**:
 
 1. Configure earlier rotation threshold:
+
    ```bash
    ah agent enroll --vault-renewal-threshold 0.5 ...  # Renew at 50% TTL
    ```

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 set -euo pipefail
 
 # Example exec identity script using OpenSSL.
@@ -25,7 +28,7 @@ days="${AH_EXEC_IDENTITY_DAYS:-1}"
 workdir="$(mktemp -d)"
 trap 'rm -rf "${workdir}"' EXIT
 
-cat > "${workdir}/openssl.cnf" <<CONF
+cat >"${workdir}/openssl.cnf" <<CONF
 [ req ]
 default_bits = 2048
 prompt = no

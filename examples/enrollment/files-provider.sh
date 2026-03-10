@@ -38,7 +38,7 @@ if [[ ! -f ap-key.pem ]]; then
   openssl req -new -key ap-key.pem \
     -subj "/CN=access-point" -out ap.csr
 
-  cat > ap-ext.cnf << EOF
+  cat >ap-ext.cnf <<EOF
 subjectAltName = DNS:localhost, DNS:access-point, IP:127.0.0.1, URI:spiffe://${TRUST_DOMAIN}/ah/serve
 extendedKeyUsage = serverAuth
 EOF
@@ -61,7 +61,7 @@ if [[ ! -f "${EXECUTOR_NAME}-key.pem" ]]; then
   openssl req -new -key "${EXECUTOR_NAME}-key.pem" \
     -subj "/CN=${EXECUTOR_NAME}" -out "${EXECUTOR_NAME}.csr"
 
-  cat > "${EXECUTOR_NAME}-ext.cnf" << EOF
+  cat >"${EXECUTOR_NAME}-ext.cnf" <<EOF
 subjectAltName = DNS:${EXECUTOR_NAME}, URI:spiffe://${TRUST_DOMAIN}/ah/agent/${EXECUTOR_NAME}
 extendedKeyUsage = clientAuth
 EOF

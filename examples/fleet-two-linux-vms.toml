@@ -1,3 +1,6 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Minimal fleet configuration with two Linux VMs
 #
 # This is a simple configuration for testing with two Linux VMs.

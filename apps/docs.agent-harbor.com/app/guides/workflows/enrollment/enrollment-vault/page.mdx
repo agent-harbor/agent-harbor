@@ -388,6 +388,7 @@ error: permission denied for path pki_int/issue/executor
 ```
 
 **Solutions**:
+
 - Check policy is attached to token: `vault token lookup`
 - Verify policy path matches PKI path
 - Check namespace if using Vault Enterprise
@@ -399,6 +400,7 @@ error: common name not in allowed domains
 ```
 
 **Solutions**:
+
 - Update PKI role `allowed_domains`
 - Enable `allow_any_name` for testing (not recommended for production)
 - Check `allowed_uri_sans` pattern matches
@@ -410,6 +412,7 @@ error: failed to connect to vault: connection refused
 ```
 
 **Solutions**:
+
 - Verify Vault address and port
 - Check network connectivity and firewall
 - Ensure Vault is unsealed: `vault status`
@@ -422,6 +425,7 @@ error: vault token expired
 ```
 
 **Solutions**:
+
 - Verify `token_ttl` and `token_max_ttl` in AppRole
 - Check system time synchronization
 - Re-authenticate to obtain new token
