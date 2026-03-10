@@ -40,6 +40,8 @@ pub struct StartingPointsArgs {
 pub enum StartingPointsCommands {
     /// List cached starting points
     List(ListArgs),
+    /// Show detailed information about a specific starting point
+    Show(ShowArgs),
 }
 
 /// Arguments for `ah starting-points list`.
@@ -54,11 +56,23 @@ pub struct ListArgs {
     pub json: bool,
 }
 
+/// Arguments for `ah starting-points show`.
+#[derive(Debug, Clone, Args)]
+pub struct ShowArgs {
+    /// Starting point ID to display
+    pub id: String,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
 impl StartingPointsArgs {
     /// Dispatch to the appropriate subcommand.
     pub async fn run(self) -> Result<()> {
         match self.command {
             StartingPointsCommands::List(args) => args.run().await,
+            StartingPointsCommands::Show(args) => args.run().await,
         }
     }
 }
@@ -106,6 +120,58 @@ impl ListArgs {
             store.list_all().await.context("Failed to list all starting points")?
         };
         Ok(records)
+    }
+}
+
+impl ShowArgs {
+    /// Execute the show command, opening the default database.
+    pub async fn run(self) -> Result<()> {
+        let db = Database::open_default().await.context("Failed to open database")?;
+        self.run_with_db(&db).await
+    }
+
+    /// Execute the show command against the given database.
+    ///
+    /// This method is the main entry point for testing: callers can pass an
+    /// in-memory database populated with fixture data instead of requiring
+    /// the real on-disk database.
+    pub async fn run_with_db(&self, db: &Database) -> Result<()> {
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+
+        let record = store.get(&self.id).await.context("Failed to look up starting point")?;
+
+        match record {
+            Some(r) => {
+                if self.json {
+                    let output = format_show_json(&r);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&output)
+                            .context("Failed to serialize starting point as JSON")?
+                    );
+                } else {
+                    print!("{}", format_show_text(&r));
+                }
+            }
+            None => {
+                // Check whether the record exists but has been tombstoned, so
+                // we can provide a more informative error message.
+                let tombstoned = store
+                    .get_including_tombstoned(&self.id)
+                    .await
+                    .context("Failed to check tombstoned starting points")?;
+                if tombstoned.is_some() {
+                    anyhow::bail!(
+                        "Starting point '{}' exists but has been tombstoned (backing snapshot missing)",
+                        self.id
+                    );
+                } else {
+                    anyhow::bail!("Starting point '{}' not found", self.id);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -189,6 +255,74 @@ pub fn format_text(records: &[StartingPointRecord]) -> String {
     }
 
     out.push_str(&format!("\n{} starting point(s)\n", records.len()));
+    out
+}
+
+/// Format a starting point record as detailed JSON for the `show` command.
+///
+/// Returns a `serde_json::Value` containing all metadata fields, human-readable
+/// size and age strings, and the parsed storage JSON (falling back to the raw
+/// string if parsing fails).
+pub fn format_show_json(r: &StartingPointRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": r.id,
+        "kind": r.kind,
+        "repo_url": r.repo_url,
+        "base_commit": r.base_commit,
+        "created_at": r.created_at,
+        "age": format_age(&r.created_at),
+        "disk_usage_bytes": r.disk_usage_bytes,
+        "disk_usage_human": format_size(r.disk_usage_bytes),
+        "creation_duration_ms": r.creation_duration_ms,
+        "storage": serde_json::from_str::<serde_json::Value>(&r.storage_json)
+            .unwrap_or(serde_json::Value::String(r.storage_json.clone())),
+        "status": r.status,
+        "has_patch": r.working_copy_patch.is_some(),
+        "updated_at": r.updated_at,
+    })
+}
+
+/// Format a starting point record as detailed text for the `show` command.
+///
+/// Produces a multi-line output with all metadata fields, storage details, and
+/// human-readable size/age strings. Designed for direct console display.
+pub fn format_show_text(r: &StartingPointRecord) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Starting Point: {}\n", r.id));
+    out.push_str(&format!("  Kind:              {}\n", r.kind));
+    out.push_str(&format!("  Repository:        {}\n", r.repo_url));
+    out.push_str(&format!("  Base Commit:       {}\n", r.base_commit));
+    out.push_str(&format!(
+        "  Created:           {} ({})\n",
+        r.created_at,
+        format_age(&r.created_at)
+    ));
+    out.push_str(&format!(
+        "  Disk Usage:        {} ({} bytes)\n",
+        format_size(r.disk_usage_bytes),
+        r.disk_usage_bytes
+    ));
+    out.push_str(&format!(
+        "  Creation Duration: {} ms\n",
+        r.creation_duration_ms
+    ));
+    out.push_str(&format!("  Status:            {}\n", r.status));
+    if r.working_copy_patch.is_some() {
+        out.push_str("  Working Copy Patch: yes\n");
+    }
+
+    // Parse and display storage details as indented key-value pairs.
+    if let Ok(storage) = serde_json::from_str::<serde_json::Value>(&r.storage_json) {
+        out.push_str("  Storage:\n");
+        if let Some(obj) = storage.as_object() {
+            for (key, value) in obj {
+                out.push_str(&format!("    {}: {}\n", key, value));
+            }
+        } else {
+            out.push_str(&format!("    {}\n", storage));
+        }
+    }
+
     out
 }
 
