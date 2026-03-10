@@ -1005,6 +1005,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-devcontainer"
+version = "0.2.0"
+dependencies = [
+ "ah-container-runtime",
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ah-domain-types"
 version = "0.2.0"
 dependencies = [
