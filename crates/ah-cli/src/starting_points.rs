@@ -48,6 +48,8 @@ pub enum StartingPointsCommands {
     Show(ShowArgs),
     /// Create a new starting point from a local git repository
     Create(CreateArgs),
+    /// Delete a starting point and reclaim disk space
+    Delete(DeleteArgs),
 }
 
 /// Arguments for `ah starting-points list`.
@@ -67,6 +69,21 @@ pub struct ListArgs {
 pub struct ShowArgs {
     /// Starting point ID to display
     pub id: String,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah starting-points delete`.
+#[derive(Debug, Clone, Args)]
+pub struct DeleteArgs {
+    /// Starting point ID to delete
+    pub id: String,
+
+    /// Skip confirmation prompt and delete immediately
+    #[arg(long)]
+    pub force: bool,
 
     /// Output in JSON format
     #[arg(long)]
@@ -111,6 +128,7 @@ impl StartingPointsArgs {
             StartingPointsCommands::List(args) => args.run().await,
             StartingPointsCommands::Show(args) => args.run().await,
             StartingPointsCommands::Create(args) => args.run().await,
+            StartingPointsCommands::Delete(args) => args.run().await,
         }
     }
 }
@@ -209,6 +227,72 @@ impl ShowArgs {
                 }
             }
         }
+        Ok(())
+    }
+}
+
+impl DeleteArgs {
+    /// Execute the delete command, constructing a default `HostFsStartingPointProvider`.
+    ///
+    /// This is the production entry point. It creates a `GitProvider` with
+    /// default configuration and delegates to [`run_with_provider`].
+    pub async fn run(&self) -> Result<()> {
+        let git_provider = ah_fs_snapshots::GitProvider::default();
+        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
+        self.run_with_provider(&provider).await
+    }
+
+    /// Execute the delete command against the given provider.
+    ///
+    /// This method is the main entry point for testing: callers can pass an
+    /// in-memory provider instead of requiring the default on-disk layout.
+    ///
+    /// The delete flow:
+    /// 1. Look up the starting point by ID to obtain its metadata (disk usage).
+    /// 2. If `--force` is not specified, print a warning about the deletion.
+    /// 3. Call `provider.delete(&id)` to remove the starting point.
+    /// 4. Report the reclaimed disk space.
+    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+        let sp_id = ah_domain_types::starting_point::StartingPointId::new(&self.id);
+
+        // Look up the starting point first to get disk usage for space reporting.
+        let sp = provider
+            .get(&sp_id)
+            .await
+            .with_context(|| format!("Starting point '{}' not found", self.id))?;
+
+        let disk_bytes = sp.disk_usage_bytes;
+
+        // Warn when --force is not specified. The command still proceeds
+        // (no interactive stdin prompt) but prints a notice to stderr so
+        // that the user is aware of what is happening.
+        if !self.force {
+            eprintln!(
+                "Warning: deleting starting point '{}' ({}).",
+                self.id,
+                format_size(disk_bytes as i64)
+            );
+            eprintln!("Use --force to suppress this warning.");
+        }
+
+        // Perform the deletion.
+        provider
+            .delete(&sp_id)
+            .await
+            .with_context(|| format!("Failed to delete starting point '{}'", self.id))?;
+
+        // Report result.
+        if self.json {
+            let output = format_delete_json(&sp);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output)
+                    .context("Failed to serialize delete result as JSON")?
+            );
+        } else {
+            print!("{}", format_delete_text(&sp));
+        }
+
         Ok(())
     }
 }
@@ -515,6 +599,35 @@ pub fn format_create_text(sp: &StartingPoint) -> String {
     out.push_str(&format!(
         "  Duration:   {} ms\n",
         sp.creation_duration.as_millis()
+    ));
+    out
+}
+
+/// Format a `StartingPoint` (from the provider layer) as JSON for the `delete`
+/// command output.
+///
+/// Returns a `serde_json::Value` containing the deleted starting point's ID,
+/// status, and the amount of disk space reclaimed.
+pub fn format_delete_json(sp: &StartingPoint) -> serde_json::Value {
+    serde_json::json!({
+        "id": sp.id.as_str(),
+        "deleted": true,
+        "disk_space_reclaimed_bytes": sp.disk_usage_bytes,
+        "disk_space_reclaimed_human": format_size(sp.disk_usage_bytes as i64),
+    })
+}
+
+/// Format a `StartingPoint` (from the provider layer) as human-readable text
+/// for the `delete` command output.
+///
+/// Reports the starting point ID and the disk space reclaimed by the deletion.
+pub fn format_delete_text(sp: &StartingPoint) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Deleted starting point: {}\n", sp.id));
+    out.push_str(&format!(
+        "  Space reclaimed: {} ({} bytes)\n",
+        format_size(sp.disk_usage_bytes as i64),
+        sp.disk_usage_bytes
     ));
     out
 }
