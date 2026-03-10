@@ -74,50 +74,81 @@ async fn main() -> Result<()> {
     }
     logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
-    // Helper function to get TUI dependencies for record/replay commands
-    async fn get_record_tui_dependencies(
-        cli: &Cli,
-        config: &ah_cli::config::Config,
-        headless: bool,
-    ) -> Result<TuiDependencies> {
-        use ah_cli::tui::TuiArgs;
+    let json_mode = cli.json;
 
-        if headless {
-            // Headless recorder does not need a task manager/multiplexer; use lightweight deps.
-            TuiArgs::get_headless_record_dependencies(
-                cli.repo.clone(),
-                cli.experimental_features.clone(),
-                config.repositories().cloned(),
-                config.tui().clone(),
-            )
-            .await
-        } else {
-            // Full viewer mode uses normal dependency wiring (multiplexer, task manager, etc.)
-            TuiArgs::get_tui_dependencies(
-                cli.repo.clone(),
-                None,
-                None,
-                None,
-                None,
-                cli.fs_snapshots.clone(),
-                cli.experimental_features.clone(),
-                config.repositories().cloned(),
-                config.tui().clone(),
-            )
-            .await
+    let result = dispatch_command(cli, config_result).await;
+
+    // When --json is active and the command fails, emit a structured JSON error
+    // to stdout so external agents always receive parseable output.
+    if let Err(ref e) = result {
+        if json_mode {
+            ah_cli::exit_json_error(ah_cli::CliExitCode::RuntimeError, &format!("{:#}", e));
         }
     }
 
+    result
+}
+
+/// Get TUI dependencies for record/replay commands.
+///
+/// Selects lightweight (headless) or full dependency wiring based on the
+/// `headless` flag.
+async fn get_record_tui_dependencies(
+    cli: &Cli,
+    config: &ah_cli::config::Config,
+    headless: bool,
+) -> Result<TuiDependencies> {
+    use ah_cli::tui::TuiArgs;
+
+    if headless {
+        // Headless recorder does not need a task manager/multiplexer; use lightweight deps.
+        TuiArgs::get_headless_record_dependencies(
+            cli.repo.clone(),
+            cli.experimental_features.clone(),
+            config.repositories().cloned(),
+            config.tui().clone(),
+        )
+        .await
+    } else {
+        // Full viewer mode uses normal dependency wiring (multiplexer, task manager, etc.)
+        TuiArgs::get_tui_dependencies(
+            cli.repo.clone(),
+            None,
+            None,
+            None,
+            None,
+            cli.fs_snapshots.clone(),
+            cli.experimental_features.clone(),
+            config.repositories().cloned(),
+            config.tui().clone(),
+        )
+        .await
+    }
+}
+
+/// Dispatch the parsed CLI command to the appropriate handler.
+///
+/// This is separated from `main()` so the top-level error handler can
+/// intercept failures and emit JSON when `--json` is active.
+async fn dispatch_command(cli: Cli, config_result: ah_cli::config::ConfigResult) -> Result<()> {
     match cli.command {
         Commands::Acp(args) => {
             let defaults =
                 AcpConfigDefaults::from_config(&config_result.config, &config_result.resolved_json);
             args.apply_config_defaults(defaults).run().await
         }
-        Commands::Config { subcommand } => subcommand.run(cli.config.as_deref()).await,
+        Commands::Session(args) => args.run(cli.json).await,
+        Commands::Config { subcommand } => subcommand.run(cli.config.as_deref(), cli.json).await,
         Commands::Task { subcommand } => {
             let fs_snapshots = cli.fs_snapshots.clone().unwrap_or_default();
-            subcommand.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
+            subcommand
+                .run(
+                    cli.config.as_deref(),
+                    cli.repo.clone(),
+                    fs_snapshots,
+                    cli.json,
+                )
+                .await
         }
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {
             AgentCommands::Fs {
@@ -181,7 +212,14 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Commands::Health(args) => args.run(cli.fs_snapshots).await,
+        Commands::Health(args) => {
+            let mut args = args;
+            // Propagate global --json flag to the health command
+            if cli.json {
+                args.json = true;
+            }
+            args.run(cli.fs_snapshots).await
+        }
         Commands::Onboard(args) => args.run().await,
         Commands::Credentials(args) => args.run(&config_result).await,
         Commands::Webui(args) => args.run().await,

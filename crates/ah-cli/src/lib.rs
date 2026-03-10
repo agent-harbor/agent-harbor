@@ -9,6 +9,45 @@ use serde_json::{Map, Value};
 mod version;
 pub use version::{BuildInfo, build_info, version_string};
 
+/// Structured CLI exit codes for agent-friendly error handling.
+///
+/// External agents can inspect exit codes to determine the category of failure
+/// without parsing error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CliExitCode {
+    /// Command completed successfully.
+    Success = 0,
+    /// A runtime error occurred (e.g., network failure, database error).
+    RuntimeError = 1,
+    /// Input validation failed (e.g., invalid arguments, schema mismatch).
+    ValidationError = 2,
+    /// The requested resource was not found (e.g., unknown task ID, missing config key).
+    NotFound = 3,
+}
+
+impl CliExitCode {
+    /// Convert to a process exit code.
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Emit a JSON error object to stdout and exit with the given code.
+///
+/// Used when `--json` is active so agents always receive parseable output,
+/// even on failure.
+#[allow(clippy::disallowed_methods)] // Must print to stdout for agent consumption
+pub fn exit_json_error(code: CliExitCode, message: &str) -> ! {
+    let obj = serde_json::json!({
+        "error": true,
+        "code": code.code(),
+        "message": message,
+    });
+    println!("{}", serde_json::to_string_pretty(&obj).unwrap_or_default());
+    std::process::exit(code.code());
+}
+
 pub mod acp;
 pub mod agent;
 pub mod branch;
@@ -21,6 +60,7 @@ pub mod health;
 pub mod onboard;
 pub mod repo;
 pub mod sandbox;
+pub mod session;
 pub mod show_execution;
 pub mod table_utils;
 pub mod task;
@@ -28,6 +68,7 @@ pub mod test_config;
 pub(crate) mod tmux_binary;
 pub mod transport;
 pub mod tui;
+pub mod tui_bridge;
 pub mod webui;
 
 pub trait SubcommandOverrides {
@@ -88,6 +129,8 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: Box<AgentCommands>,
     },
+    /// Session management commands
+    Session(session::SessionArgs),
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
         #[command(subcommand)]
@@ -196,6 +239,7 @@ impl Cli {
             Commands::Acp(_) => {}
             Commands::Task { .. } => {}
             Commands::Agent { .. } => {}
+            Commands::Session(_) => {}
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
             Commands::Onboard(_) => {}

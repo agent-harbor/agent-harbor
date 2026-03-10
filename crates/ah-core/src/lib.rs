@@ -14,6 +14,7 @@ pub mod agent_executor;
 pub mod agent_tasks;
 pub mod audit_manager;
 pub mod branches_enumerator;
+pub mod control_socket;
 pub mod db;
 pub mod devshell;
 pub mod editor;

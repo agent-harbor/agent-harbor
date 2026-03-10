@@ -76,6 +76,9 @@ pub use models::{
     // Draft types
     DraftRecord,
     DraftStore,
+    // Event types
+    EventRecord,
+    EventStore,
     FeedbackRequestFilter,
     FeedbackRequestId,
     FeedbackRequestRecord,

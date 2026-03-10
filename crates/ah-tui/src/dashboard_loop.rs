@@ -49,6 +49,10 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     // Initialize MVVM components with injected dependencies
     let (tx_ui, rx_ui) = chan::unbounded::<ViewModelMsg>();
 
+    // Clone the task manager Arc before passing it to the ViewModel so we can
+    // also hand it to the control socket server for CLI-to-TUI communication.
+    let task_manager_for_control = deps.task_manager.clone();
+
     let tui_config = deps.tui_config.clone();
     let mut view_model = ViewModel::new_with_background_loading_and_current_repo(
         deps.workspace_files,
@@ -66,6 +70,26 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
 
     // Start background loading of workspace data
     view_model.start_background_loading();
+
+    // Spawn the control socket server so the CLI can communicate with this
+    // running TUI instance. The server shares the same TaskManager as the
+    // ViewModel and sends a refresh notification through `tx_ui` (via a
+    // dedicated bridge channel) when mutating operations occur.
+    let (refresh_tx, refresh_rx) = crossbeam_channel::unbounded::<()>();
+    let (_control_handle, _control_path) = ah_core::control_socket::spawn_control_server(
+        ah_core::control_socket::ControlServerConfig {
+            task_manager: task_manager_for_control,
+            refresh_tx: Some(refresh_tx),
+        },
+    );
+    // Bridge: convert refresh notifications into ViewModelMsg::Tick so the
+    // dashboard redraws after external state changes.
+    let tx_ui_refresh = tx_ui.clone();
+    std::thread::spawn(move || {
+        while refresh_rx.recv().is_ok() {
+            let _ = tx_ui_refresh.send(ViewModelMsg::Tick);
+        }
+    });
 
     // Initialize view cache with image rendering components
     let theme = Theme::from_tui_config(&tui_config).unwrap_or_else(|err| {

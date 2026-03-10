@@ -320,6 +320,147 @@ pub enum TuiSubcommands {
         #[arg(long = "task-manager-socket", env = "AH_TASK_MANAGER_SOCKET")]
         task_manager_socket: Option<std::path::PathBuf>,
     },
+    /// Send keystrokes to an agent session's PTY.
+    ///
+    /// Routes input through the TUI control socket when a dashboard is running,
+    /// or falls back to direct tmux `send-keys` when no dashboard is available.
+    /// This enables external agents to interact with running agent sessions.
+    #[command(name = "send-keys")]
+    SendKeys(SendKeysArgs),
+}
+
+/// Arguments for sending keystrokes to an agent session's PTY.
+#[derive(Args)]
+pub struct SendKeysArgs {
+    /// Session ID to send keys to
+    #[arg(long, value_name = "SESSION_ID")]
+    pub session_id: String,
+
+    /// Key sequence(s) to send (e.g. "Hello" or "C-c" or "Enter").
+    ///
+    /// Multiple keys are concatenated and sent as a single input string.
+    /// tmux-style key names (C-c, Enter, Escape, etc.) are only interpreted
+    /// by the tmux fallback path; the control socket path sends raw text.
+    #[arg(value_name = "KEYS", required = true, num_args = 1..)]
+    pub keys: Vec<String>,
+
+    /// Emit JSON output instead of human-readable text
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl SendKeysArgs {
+    /// Send keystrokes to an agent session.
+    ///
+    /// Routing strategy:
+    /// 1. Try the TUI control socket (ensures the dashboard sees state changes).
+    /// 2. Fall back to `tmux -L agent-harbor send-keys` (direct PTY injection).
+    #[allow(clippy::disallowed_methods)] // CLI command prints to stdout
+    pub async fn run(self) -> anyhow::Result<()> {
+        let input = self.keys.join(" ");
+
+        // Attempt control socket route first
+        if let Some(resp) = crate::tui_bridge::session_inject_input(&self.session_id, &input).await
+        {
+            if resp.error.is_some() {
+                let err_msg =
+                    resp.error.as_ref().map(|e| e.message.as_str()).unwrap_or("unknown error");
+                if self.json {
+                    crate::exit_json_error(
+                        crate::CliExitCode::RuntimeError,
+                        &format!("Control socket error: {}", err_msg),
+                    );
+                }
+                anyhow::bail!("Control socket error: {}", err_msg);
+            }
+
+            if self.json {
+                let obj = serde_json::json!({
+                    "session_id": self.session_id,
+                    "keys_sent": input,
+                    "route": "control_socket",
+                    "success": true,
+                });
+                println!("{}", serde_json::to_string_pretty(&obj)?);
+            } else {
+                println!(
+                    "Sent keys to session '{}' via control socket",
+                    self.session_id
+                );
+            }
+            return Ok(());
+        }
+
+        // Fallback: try tmux send-keys using Agent Harbor's socket convention.
+        //
+        // The tmux target is the session ID itself — Agent Harbor names tmux
+        // panes using `ah-task-{session_id}` as the pane title, but the most
+        // reliable addressing is via the mux_session:mux_window stored in the
+        // database. For the fallback we look up the session record first.
+        let target = self.resolve_tmux_target().await?;
+        let mut cmd_args = vec!["-L", "agent-harbor", "send-keys", "-t", &target];
+        // Append each key as a separate tmux argument so tmux can interpret
+        // special names (C-c, Enter, etc.) correctly.
+        let key_refs: Vec<&str> = self.keys.iter().map(|s| s.as_str()).collect();
+        cmd_args.extend(key_refs.iter());
+
+        let output = std::process::Command::new("tmux")
+            .args(&cmd_args)
+            .output()
+            .map_err(|e| anyhow::anyhow!("Failed to run tmux send-keys: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if self.json {
+                crate::exit_json_error(
+                    crate::CliExitCode::RuntimeError,
+                    &format!("tmux send-keys failed: {}", stderr),
+                );
+            }
+            anyhow::bail!("tmux send-keys failed: {}", stderr);
+        }
+
+        if self.json {
+            let obj = serde_json::json!({
+                "session_id": self.session_id,
+                "keys_sent": self.keys,
+                "route": "tmux_fallback",
+                "tmux_target": target,
+                "success": true,
+            });
+            println!("{}", serde_json::to_string_pretty(&obj)?);
+        } else {
+            println!(
+                "Sent keys to session '{}' via tmux (target: {})",
+                self.session_id, target
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Look up the tmux target from the session's database record.
+    ///
+    /// Returns `mux_session:mux_window` when available, or falls back to
+    /// `ah-task-{session_id}` as a best-effort pane title match.
+    async fn resolve_tmux_target(&self) -> anyhow::Result<String> {
+        use ah_local_db::{Database, SessionStore, TenantContext};
+
+        let db = Database::open_default().await?;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+
+        if let Some(session) = session_store.get(&self.session_id).await? {
+            if let (Some(mux_session), Some(mux_window)) =
+                (&session.mux_session, session.mux_window)
+            {
+                return Ok(format!("{}:{}", mux_session, mux_window));
+            }
+        }
+
+        // Best-effort: use the pane title convention
+        Ok(format!("ah-task-{}", self.session_id))
+    }
 }
 
 impl SubcommandOverrides for TuiArgs {
@@ -393,6 +534,9 @@ impl SubcommandOverrides for TuiArgs {
                 }
                 TuiSubcommands::AcpClient { .. } => {
                     // ACP client doesn't override any config
+                }
+                TuiSubcommands::SendKeys(_) => {
+                    // send-keys doesn't override any config
                 }
             }
         }
@@ -602,6 +746,7 @@ impl TuiArgs {
                 };
                 ah_tui::acp_client::run_acp_client(cfg).await
             }
+            Some(TuiSubcommands::SendKeys(args)) => args.run().await,
             None => {
                 // Main TUI command - handle multiplexer session management
                 self.run_with_multiplexer(
@@ -2688,6 +2833,60 @@ mod tests {
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// Tests CLI parsing for `ah tui send-keys --session-id <id> <keys...>`.
+    #[test]
+    fn test_send_keys_cli_parsing() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "send-keys",
+            "--session-id",
+            "sess-abc",
+            "Hello",
+            "Enter",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => match tui_args.subcommand {
+                Some(TuiSubcommands::SendKeys(args)) => {
+                    assert_eq!(args.session_id, "sess-abc");
+                    assert_eq!(args.keys, vec!["Hello", "Enter"]);
+                    assert!(!args.json);
+                }
+                _ => panic!("Expected SendKeys subcommand, got different variant"),
+            },
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah tui send-keys --session-id <id> --json C-c`.
+    #[test]
+    fn test_send_keys_cli_parsing_json_mode() {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "tui",
+            "send-keys",
+            "--session-id",
+            "sess-abc",
+            "--json",
+            "C-c",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Tui(tui_args) => match tui_args.subcommand {
+                Some(TuiSubcommands::SendKeys(args)) => {
+                    assert_eq!(args.session_id, "sess-abc");
+                    assert_eq!(args.keys, vec!["C-c"]);
+                    assert!(args.json);
+                }
+                _ => panic!("Expected SendKeys subcommand, got different variant"),
+            },
+            _ => panic!("Expected Tui command, got different variant"),
+        }
+    }
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 

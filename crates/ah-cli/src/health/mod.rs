@@ -57,7 +57,7 @@ pub struct HealthArgs {
 
     /// Output in JSON format
     #[arg(long, help = "Output in JSON format")]
-    pub(crate) json: bool,
+    pub json: bool,
 
     /// Agent credential checking level
     #[arg(

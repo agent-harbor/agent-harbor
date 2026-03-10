@@ -240,6 +240,10 @@ pub enum TaskCommands {
     Create(Box<TaskCreateArgs>),
     /// Get and display the current task with workflow processing
     Get(TaskGetArgs),
+    /// List tasks from the local database
+    List(TaskListArgs),
+    /// Stop a running task
+    Stop(TaskStopArgs),
 }
 
 /// Arguments for getting/displaying the current task
@@ -248,6 +252,30 @@ pub struct TaskGetArgs {
     /// Print environment variables in KEY=VALUE format instead of task content
     #[arg(long = "get-setup-env")]
     pub get_setup_env: bool,
+}
+
+/// Arguments for listing tasks from the local database
+#[derive(Args)]
+pub struct TaskListArgs {
+    /// Filter by task status (e.g. "running", "completed", "failed")
+    #[arg(long, value_name = "STATUS")]
+    pub status: Option<String>,
+
+    /// Maximum number of tasks to return
+    #[arg(long, default_value = "50")]
+    pub limit: i64,
+}
+
+/// Arguments for stopping a running task
+#[derive(Args)]
+pub struct TaskStopArgs {
+    /// Task ID to stop
+    #[arg(value_name = "TASK_ID")]
+    pub task_id: String,
+
+    /// Force-kill the task (SIGKILL instead of SIGTERM)
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// Arguments for creating a new task
@@ -418,18 +446,24 @@ struct AgentSelection {
 }
 
 impl TaskCommands {
-    /// Execute the task command
+    /// Execute the task command.
+    ///
+    /// The `json` parameter is the global `--json` CLI flag. When `true`,
+    /// commands emit machine-readable JSON output instead of human-friendly text.
     pub async fn run(
         self,
         global_config: Option<&str>,
         repo_override: Option<String>,
         fs_snapshots: crate::tui::FsSnapshotsType,
+        json: bool,
     ) -> Result<()> {
         match self {
             TaskCommands::Create(args) => {
-                (*args).run(global_config, repo_override, fs_snapshots).await
+                (*args).run(global_config, repo_override, fs_snapshots, json).await
             }
-            TaskCommands::Get(args) => args.run(global_config).await,
+            TaskCommands::Get(args) => args.run(global_config, json).await,
+            TaskCommands::List(args) => args.run(global_config, json).await,
+            TaskCommands::Stop(args) => args.run(global_config, json).await,
         }
     }
 }
@@ -441,6 +475,7 @@ impl TaskCreateArgs {
         global_config: Option<&str>,
         repo_override: Option<String>,
         fs_snapshots: crate::tui::FsSnapshotsType,
+        _json: bool,
     ) -> Result<()> {
         // Validate mutually exclusive options
         if self.prompt.is_some() && self.prompt_file.is_some() {
@@ -1599,7 +1634,7 @@ fn get_ah_binary_path() -> std::path::PathBuf {
 
 impl TaskGetArgs {
     /// Execute the task retrieval and display
-    pub async fn run(self, _global_config: Option<&str>) -> Result<()> {
+    pub async fn run(self, _global_config: Option<&str>, _json: bool) -> Result<()> {
         // Create VCS repository instance
         let repo = VcsRepo::new(".").context("Failed to initialize VCS repository")?;
 
@@ -1626,6 +1661,324 @@ impl TaskGetArgs {
         } else {
             // Print the processed task content
             println!("{}", processed_text);
+        }
+
+        Ok(())
+    }
+}
+
+impl TaskListArgs {
+    /// List tasks from the local database.
+    ///
+    /// When a TUI dashboard is running, routes through the control socket so
+    /// results reflect live in-memory state. Falls back to direct SQLite
+    /// queries otherwise.
+    #[allow(clippy::disallowed_methods)] // CLI command prints to stdout
+    pub async fn run(self, _global_config: Option<&str>, json: bool) -> Result<()> {
+        use crate::table_utils::GridTable;
+
+        // Try routing through the TUI control socket first.
+        // This ensures the CLI sees the same state as the running dashboard.
+        if let Some(result) =
+            crate::tui_bridge::task_list(self.status.as_deref(), Some(self.limit)).await
+        {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else if let Some(arr) = result.as_array() {
+                if arr.is_empty() {
+                    println!("No tasks found.");
+                } else {
+                    let table = GridTable::new()
+                        .title("Tasks")
+                        .headers(vec!["ID", "Status", "Prompt", "Created"])
+                        .compact(true);
+
+                    let table = arr.iter().fold(table, |t, task| {
+                        let id = task["id"].as_str().unwrap_or("-");
+                        let short_id = if id.len() > 8 { &id[..8] } else { id };
+                        let status = task["status"].as_str().unwrap_or("-");
+                        let prompt = task["prompt"].as_str().unwrap_or("-");
+                        let prompt_display = if prompt.len() > 60 {
+                            format!("{}...", &prompt[..57])
+                        } else {
+                            prompt.to_string()
+                        };
+                        let created = task["created_at"].as_str().unwrap_or("-");
+                        t.row(vec![
+                            short_id.to_string(),
+                            status.to_string(),
+                            prompt_display,
+                            created.to_string(),
+                        ])
+                    });
+
+                    print!("{}", table.render());
+                }
+            } else {
+                // Non-array result from control socket — print raw JSON
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
+            return Ok(());
+        }
+
+        // Fallback: direct database query (no TUI running)
+        use ah_local_db::{Database, TaskFilter, TaskStore, TenantContext};
+
+        let db = Database::open_default().await?;
+        let tenant_ctx = TenantContext::default();
+        let task_store = TaskStore::new(db.pool(), &tenant_ctx);
+
+        let filter = TaskFilter {
+            status: self.status.clone(),
+            limit: Some(self.limit),
+            ..Default::default()
+        };
+        let tasks = task_store.list(&filter).await?;
+
+        if json {
+            let items: Vec<serde_json::Value> = tasks
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "id": t.id.0,
+                        "prompt": t.prompt,
+                        "status": t.status,
+                        "workspace_path": t.workspace_path,
+                        "created_at": t.created_at,
+                        "updated_at": t.updated_at,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&items)?);
+        } else if tasks.is_empty() {
+            println!("No tasks found.");
+        } else {
+            let table = GridTable::new()
+                .title("Tasks")
+                .headers(vec!["ID", "Status", "Prompt", "Created"])
+                .compact(true);
+
+            let table = tasks.iter().fold(table, |t, task| {
+                let prompt_display = if task.prompt.len() > 60 {
+                    format!("{}...", &task.prompt[..57])
+                } else {
+                    task.prompt.clone()
+                };
+                let short_id = if task.id.0.len() > 8 {
+                    &task.id.0[..8]
+                } else {
+                    &task.id.0
+                };
+                t.row(vec![
+                    short_id.to_string(),
+                    task.status.clone(),
+                    prompt_display,
+                    task.created_at.clone(),
+                ])
+            });
+
+            print!("{}", table.render());
+        }
+
+        Ok(())
+    }
+}
+
+impl TaskStopArgs {
+    /// Stop a running task.
+    ///
+    /// When a TUI dashboard is running, routes through the control socket so
+    /// the `TaskManager` performs a clean stop (process signals, status updates,
+    /// dashboard refresh). Falls back to direct PID/tmux signaling otherwise.
+    #[allow(clippy::disallowed_methods)] // CLI command prints to stdout
+    pub async fn run(self, _global_config: Option<&str>, json: bool) -> Result<()> {
+        // Try the TUI control socket first — it has full TaskManager access.
+        if let Some(resp) = crate::tui_bridge::task_stop(&self.task_id, self.force).await {
+            if let Some(ref err) = resp.error {
+                if json {
+                    crate::exit_json_error(crate::CliExitCode::RuntimeError, &err.message);
+                }
+                anyhow::bail!("Failed to stop task '{}': {}", self.task_id, err.message);
+            }
+            if json {
+                let obj = serde_json::json!({
+                    "task_id": self.task_id,
+                    "route": "control_socket",
+                    "success": true,
+                });
+                println!("{}", serde_json::to_string_pretty(&obj)?);
+            } else {
+                println!("Stopped task '{}' via control socket", self.task_id);
+            }
+            return Ok(());
+        }
+
+        // Fallback: direct PID/tmux signaling (no TUI running)
+        use ah_local_db::{Database, SessionStore, TaskId, TaskStore, TenantContext};
+
+        let db = Database::open_default().await?;
+        let tenant_ctx = TenantContext::default();
+        let task_store = TaskStore::new(db.pool(), &tenant_ctx);
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+
+        // First verify the task exists
+        let task_id = TaskId(self.task_id.clone());
+        let task = task_store.get(&task_id).await?;
+        let task = task.ok_or_else(|| anyhow::anyhow!("Task '{}' not found", self.task_id))?;
+
+        if task.status == "completed" || task.status == "failed" || task.status == "cancelled" {
+            if json {
+                let obj = serde_json::json!({
+                    "error": true,
+                    "message": format!("Task '{}' is already in '{}' state", self.task_id, task.status),
+                });
+                println!("{}", serde_json::to_string_pretty(&obj)?);
+                std::process::exit(1);
+            }
+            anyhow::bail!(
+                "Task '{}' is already in '{}' state",
+                self.task_id,
+                task.status
+            );
+        }
+
+        // Get sessions for this task
+        let sessions = session_store.list_by_task(&task_id).await?;
+        if sessions.is_empty() {
+            if json {
+                let obj = serde_json::json!({
+                    "error": true,
+                    "message": format!("No active sessions found for task '{}'", self.task_id),
+                });
+                println!("{}", serde_json::to_string_pretty(&obj)?);
+                std::process::exit(1);
+            }
+            anyhow::bail!("No active sessions found for task '{}'", self.task_id);
+        }
+
+        let mut stopped = Vec::new();
+        let mut errors = Vec::new();
+
+        for session in &sessions {
+            if session.status == "completed" || session.status == "failed" {
+                continue;
+            }
+
+            // Try PID-based signaling first (most reliable, Unix only)
+            #[cfg(unix)]
+            if let Some(pid) = session.pid_agent {
+                let signal = if self.force {
+                    nix::sys::signal::Signal::SIGKILL
+                } else {
+                    nix::sys::signal::Signal::SIGTERM
+                };
+                match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), signal) {
+                    Ok(()) => {
+                        stopped.push(session.id.clone());
+                        // Update session status in DB
+                        let _ = session_store
+                            .update_status(
+                                &session.id,
+                                "cancelled",
+                                Some(&chrono::Utc::now().to_rfc3339()),
+                            )
+                            .await;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            session_id = %session.id,
+                            pid = pid,
+                            error = %e,
+                            "PID signal failed, trying tmux fallback"
+                        );
+                    }
+                }
+            }
+
+            // Fallback: try tmux send-keys
+            if let (Some(mux_session), Some(mux_window)) =
+                (&session.mux_session, session.mux_window)
+            {
+                let target = format!("{}:{}", mux_session, mux_window);
+                let key = if self.force { "C-\\" } else { "C-c" };
+                let result = Command::new("tmux")
+                    .args(["-L", "agent-harbor", "send-keys", "-t", &target, key])
+                    .output();
+
+                match result {
+                    Ok(output) if output.status.success() => {
+                        stopped.push(session.id.clone());
+                        let _ = session_store
+                            .update_status(
+                                &session.id,
+                                "cancelled",
+                                Some(&chrono::Utc::now().to_rfc3339()),
+                            )
+                            .await;
+                    }
+                    Ok(output) => {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        errors.push(format!(
+                            "Session {}: tmux send-keys failed: {}",
+                            session.id, stderr
+                        ));
+                    }
+                    Err(e) => {
+                        errors.push(format!("Session {}: failed to run tmux: {}", session.id, e));
+                    }
+                }
+            } else {
+                errors.push(format!(
+                    "Session {}: no PID or tmux info available to stop",
+                    session.id
+                ));
+            }
+        }
+
+        // Update the task status if we stopped all sessions
+        if errors.is_empty() {
+            let _ = task_store
+                .update(
+                    &task_id,
+                    &ah_local_db::UpdateTaskParams {
+                        status: Some("cancelled".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+
+        if json {
+            let obj = serde_json::json!({
+                "task_id": self.task_id,
+                "stopped_sessions": stopped,
+                "errors": errors,
+                "success": errors.is_empty(),
+            });
+            println!("{}", serde_json::to_string_pretty(&obj)?);
+        } else if errors.is_empty() {
+            println!(
+                "Stopped task '{}' ({} session(s))",
+                self.task_id,
+                stopped.len()
+            );
+        } else {
+            for e in &errors {
+                eprintln!("Warning: {}", e);
+            }
+            if !stopped.is_empty() {
+                println!(
+                    "Partially stopped task '{}': {}/{} sessions",
+                    self.task_id,
+                    stopped.len(),
+                    stopped.len() + errors.len()
+                );
+            }
+        }
+
+        if !errors.is_empty() {
+            std::process::exit(1);
         }
 
         Ok(())
@@ -1875,6 +2228,73 @@ mod tests {
         assert_eq!(args.devshell, Some("dev".to_string()));
         assert_eq!(args.push_to_remote, Some("yes".to_string()));
         assert!(args.non_interactive);
+    }
+
+    /// Tests CLI parsing for `ah task list` with default args.
+    #[test]
+    fn test_task_list_cli_parsing_defaults() {
+        let cli = crate::Cli::try_parse_from(["ah", "task", "list"]).unwrap();
+        match cli.command {
+            crate::Commands::Task { subcommand } => match subcommand {
+                TaskCommands::List(args) => {
+                    assert_eq!(args.status, None);
+                    assert_eq!(args.limit, 50); // default
+                }
+                _ => panic!("Expected List subcommand, got different variant"),
+            },
+            _ => panic!("Expected Task command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah task list --status running --limit 10`.
+    #[test]
+    fn test_task_list_cli_parsing_with_filters() {
+        let cli = crate::Cli::try_parse_from([
+            "ah", "task", "list", "--status", "running", "--limit", "10",
+        ])
+        .unwrap();
+        match cli.command {
+            crate::Commands::Task { subcommand } => match subcommand {
+                TaskCommands::List(args) => {
+                    assert_eq!(args.status.as_deref(), Some("running"));
+                    assert_eq!(args.limit, 10);
+                }
+                _ => panic!("Expected List subcommand, got different variant"),
+            },
+            _ => panic!("Expected Task command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah task stop <task_id>`.
+    #[test]
+    fn test_task_stop_cli_parsing() {
+        let cli = crate::Cli::try_parse_from(["ah", "task", "stop", "abc-123"]).unwrap();
+        match cli.command {
+            crate::Commands::Task { subcommand } => match subcommand {
+                TaskCommands::Stop(args) => {
+                    assert_eq!(args.task_id, "abc-123");
+                    assert!(!args.force);
+                }
+                _ => panic!("Expected Stop subcommand, got different variant"),
+            },
+            _ => panic!("Expected Task command, got different variant"),
+        }
+    }
+
+    /// Tests CLI parsing for `ah task stop --force <task_id>`.
+    #[test]
+    fn test_task_stop_cli_parsing_force() {
+        let cli = crate::Cli::try_parse_from(["ah", "task", "stop", "--force", "abc-123"]).unwrap();
+        match cli.command {
+            crate::Commands::Task { subcommand } => match subcommand {
+                TaskCommands::Stop(args) => {
+                    assert_eq!(args.task_id, "abc-123");
+                    assert!(args.force);
+                }
+                _ => panic!("Expected Stop subcommand, got different variant"),
+            },
+            _ => panic!("Expected Task command, got different variant"),
+        }
     }
 
     /// Tests get_prompt_content returns content from --prompt option.

@@ -415,6 +415,107 @@ pub struct EventRecord {
     pub data: Option<String>,
 }
 
+/// Database operations for session events.
+///
+/// Events are stored in the `events` table and record lifecycle transitions,
+/// tool executions, log entries, and other session-level occurrences.
+pub struct EventStore<'a> {
+    pool: &'a AnyPool,
+    tenant: &'a crate::tenant::TenantContext,
+}
+
+impl<'a> EventStore<'a> {
+    /// Create a new EventStore scoped to the given tenant.
+    pub fn new(pool: &'a AnyPool, tenant: &'a crate::tenant::TenantContext) -> Self {
+        Self { pool, tenant }
+    }
+
+    /// List events for a session, ordered by timestamp ascending.
+    ///
+    /// Returns up to `limit` events starting from the given offset. When
+    /// `type_filter` is provided, only events of that type are returned.
+    pub async fn list_by_session(
+        &self,
+        session_id: &str,
+        type_filter: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> crate::Result<Vec<EventRecord>> {
+        let rows = if let Some(event_type) = type_filter {
+            sqlx::query(
+                r#"
+                SELECT id, session_id, ts, type AS type_, data
+                FROM events
+                WHERE session_id = ? AND tenant_id = ? AND type = ?
+                ORDER BY ts ASC, id ASC
+                LIMIT ? OFFSET ?
+                "#,
+            )
+            .bind(session_id)
+            .bind(self.tenant.tenant_id().as_str())
+            .bind(event_type)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, session_id, ts, type AS type_, data
+                FROM events
+                WHERE session_id = ? AND tenant_id = ?
+                ORDER BY ts ASC, id ASC
+                LIMIT ? OFFSET ?
+                "#,
+            )
+            .bind(session_id)
+            .bind(self.tenant.tenant_id().as_str())
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(self.pool)
+            .await?
+        };
+
+        rows.iter().map(Self::map_row).collect()
+    }
+
+    /// Count events for a session, optionally filtered by type.
+    pub async fn count_by_session(
+        &self,
+        session_id: &str,
+        type_filter: Option<&str>,
+    ) -> crate::Result<i64> {
+        let count: i64 = if let Some(event_type) = type_filter {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM events WHERE session_id = ? AND tenant_id = ? AND type = ?",
+            )
+            .bind(session_id)
+            .bind(self.tenant.tenant_id().as_str())
+            .bind(event_type)
+            .fetch_one(self.pool)
+            .await?
+        } else {
+            sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE session_id = ? AND tenant_id = ?")
+                .bind(session_id)
+                .bind(self.tenant.tenant_id().as_str())
+                .fetch_one(self.pool)
+                .await?
+        };
+        Ok(count)
+    }
+
+    fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<EventRecord> {
+        use sqlx::Row;
+        Ok(EventRecord {
+            id: row.try_get("id")?,
+            session_id: row.try_get("session_id")?,
+            ts: row.try_get("ts")?,
+            type_: row.try_get("type_")?,
+            data: row.try_get("data")?,
+        })
+    }
+}
+
 /// Database model for filesystem snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsSnapshotRecord {
