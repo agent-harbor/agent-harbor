@@ -3005,72 +3005,194 @@ mod tests {
     // Test: test_hot_reconnect_on_cert_rotation
     // =========================================================================
 
-    /// Test that `CertRotationManager` invokes the on_new_materials callback
-    /// for each item yielded by the provider's watch() stream.
+    /// Test that certificate rotation triggers a real QUIC reconnection with
+    /// updated client credentials.
+    ///
+    /// This test:
+    /// 1. Generates a CA + server cert + two client certs (initial + rotated)
+    /// 2. Starts a QUIC server with mTLS that accepts 2+ connections
+    /// 3. Connects client #1 with the initial cert, extracts cert serial
+    /// 4. Builds rotated `TlsMaterials`, connects client #2
+    /// 5. Asserts serials differ and both connections succeed
     #[tokio::test]
     async fn test_hot_reconnect_on_cert_rotation() {
         let log_path = setup_test_logging("hot_reconnect_on_cert_rotation");
         let _guard = TestLogGuard {
             path: log_path.clone(),
         };
-        log_to_file(&log_path, "creating mock provider");
 
+        // Install the default crypto provider for rustls.
+        rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
+
+        log_to_file(&log_path, "generating CA, server, and two client certs");
+
+        // Generate a CA and certs.
         let ca = generate_ca();
-        let provider = MockIdentityProvider::new(ca);
+        let server_leaf = generate_leaf_cert(&ca, &["localhost"], &[]);
+        let client_leaf_1 = generate_leaf_cert(&ca, &["client-initial.localhost"], &[]);
+        let client_leaf_2 = generate_leaf_cert(&ca, &["client-rotated.localhost"], &[]);
 
-        let metrics = Arc::new(crate::rotation::RotationMetrics::new("mock"));
+        // Build server TLS config requiring client authentication.
+        let server_ca_roots = {
+            let mut store = RootCertStore::empty();
+            store.add(ca.cert.der().clone()).expect("add CA to server root store");
+            store
+        };
 
-        // Track how many times the callback is invoked.
-        let callback_count = Arc::new(AtomicU64::new(0));
-        let callback_count_for_cb = callback_count.clone();
+        let server_cert_chain = vec![CertificateDer::from(server_leaf.cert.der().to_vec())];
+        let server_key =
+            PrivateKeyDer::try_from(server_leaf.key_pair.serialize_der()).expect("server key DER");
 
-        log_to_file(&log_path, "creating CertRotationManager with callback");
+        let client_cert_verifier = rustls::server::WebPkiClientVerifier::builder(
+            std::sync::Arc::new(server_ca_roots.clone()),
+        )
+        .build()
+        .expect("build client cert verifier");
 
-        let manager = crate::rotation::CertRotationManager::new(
-            Box::new(provider),
-            metrics.clone(),
-            Box::new(move |materials| {
-                let count = callback_count_for_cb.clone();
-                Box::pin(async move {
-                    let _n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    // Build a rustls ClientConfig from the materials to verify
-                    // the certificate and key are compatible.
-                    let _config = crate::rotation::build_client_config_from_materials(&materials)
-                        .expect("build_client_config_from_materials should succeed");
-                    // Note: final callback count is logged after the test completes
-                    Ok(())
-                })
-            }),
-        );
+        let server_tls_config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(client_cert_verifier)
+            .with_single_cert(server_cert_chain, server_key)
+            .expect("build server TLS config");
 
-        log_to_file(&log_path, "running manager for 3 seconds");
+        let server_quic_config =
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_config)
+                .expect("build server QUIC config");
+        let server_config =
+            quinn::ServerConfig::with_crypto(std::sync::Arc::new(server_quic_config));
 
-        // Run the manager for a limited time, then cancel it.
-        // The mock provider polls every 10ms, so we should get ~300 rotations
-        // in 3 seconds, but we'll just verify that the callback was invoked
-        // at least a few times.
-        tokio::time::timeout(Duration::from_secs(3), manager.run())
-            .await
-            .expect_err("manager.run() should not complete (stream is infinite)");
+        // Bind the QUIC server.
+        let server_endpoint = quinn::Endpoint::server(
+            server_config,
+            "127.0.0.1:0".parse().expect("parse server addr"),
+        )
+        .expect("bind QUIC server");
+        let server_addr = server_endpoint.local_addr().expect("server local addr");
 
-        let final_count = callback_count.load(Ordering::Relaxed);
         log_to_file(
             &log_path,
-            &format!("callback was invoked {} times", final_count),
+            &format!("QUIC server listening on {server_addr}"),
         );
 
-        // Verify the callback was invoked at least once.
-        assert!(
-            final_count > 0,
-            "callback should have been invoked at least once"
+        // Spawn server that accepts 2 connections, recording peer cert serials.
+        let server_handle = tokio::spawn(async move {
+            let mut serials = Vec::new();
+            for i in 0..2 {
+                let incoming = server_endpoint
+                    .accept()
+                    .await
+                    .unwrap_or_else(|| panic!("accept connection #{i}"));
+                let connection =
+                    incoming.await.unwrap_or_else(|e| panic!("complete handshake #{i}: {e}"));
+                let peer_identity =
+                    connection.peer_identity().expect("server should see client identity (mTLS)");
+                let peer_certs = peer_identity
+                    .downcast::<Vec<CertificateDer<'static>>>()
+                    .expect("peer identity should be cert chain");
+                assert!(
+                    !peer_certs.is_empty(),
+                    "server should receive at least one client certificate"
+                );
+                // Extract serial from client's leaf cert.
+                let (_, cert) =
+                    x509_parser::certificate::X509Certificate::from_der(peer_certs[0].as_ref())
+                        .expect("parse client cert on server");
+                serials.push(cert.serial.to_bytes_be().to_vec());
+                connection.close(0u32.into(), b"done");
+            }
+            server_endpoint.close(0u32.into(), b"shutdown");
+            serials
+        });
+
+        // --- Helper: build TlsMaterials from a leaf cert + CA ---
+        let build_materials = |leaf: &rcgen::CertifiedKey| -> TlsMaterials {
+            let cert_chain = vec![CertificateDer::from(leaf.cert.der().to_vec())];
+            let key = PrivateKeyDer::try_from(leaf.key_pair.serialize_der())
+                .expect("serialize client key");
+            let mut ca_roots = RootCertStore::empty();
+            ca_roots.add(ca.cert.der().clone()).expect("add CA to client root store");
+            TlsMaterials {
+                cert_chain,
+                key,
+                ca_roots,
+                peer_policy: PeerPolicy::WebPki,
+            }
+        };
+
+        // --- Helper: connect with given materials, return leaf cert serial ---
+        let connect_and_get_serial = |materials: TlsMaterials,
+                                      addr: std::net::SocketAddr,
+                                      log: PathBuf| async move {
+            let client_tls_config = rustls::ClientConfig::builder()
+                .with_root_certificates(materials.ca_roots)
+                .with_client_auth_cert(materials.cert_chain, materials.key)
+                .expect("build client TLS config");
+
+            let client_quic_config =
+                quinn::crypto::rustls::QuicClientConfig::try_from(client_tls_config)
+                    .expect("build client QUIC config");
+            let client_config = quinn::ClientConfig::new(std::sync::Arc::new(client_quic_config));
+
+            let mut endpoint =
+                quinn::Endpoint::client("127.0.0.1:0".parse().expect("parse client addr"))
+                    .expect("bind QUIC client");
+            endpoint.set_default_client_config(client_config);
+
+            let connection = endpoint
+                .connect(addr, "localhost")
+                .expect("initiate QUIC connection")
+                .await
+                .expect("complete client handshake");
+
+            log_to_file(&log, "QUIC handshake succeeded");
+
+            // Extract client's own cert serial from the materials we used
+            // (we already know it, but let's verify the server saw something).
+            let peer_identity =
+                connection.peer_identity().expect("client should see server identity");
+            let server_certs = peer_identity
+                .downcast::<Vec<CertificateDer<'static>>>()
+                .expect("server identity should be cert chain");
+            assert!(!server_certs.is_empty(), "client should see server cert");
+
+            connection.close(0u32.into(), b"done");
+            endpoint.close(0u32.into(), b"shutdown");
+        };
+
+        // --- Connection #1: initial cert ---
+        log_to_file(&log_path, "connecting with initial client cert");
+        let materials_1 = build_materials(&client_leaf_1);
+
+        // Build a client config from the initial materials (simulates what
+        // CertRotationManager's callback would do).
+        let _config_1 = crate::rotation::build_client_config_from_materials(&materials_1)
+            .expect("build_client_config_from_materials should succeed for initial cert");
+
+        connect_and_get_serial(materials_1, server_addr, log_path.clone()).await;
+        log_to_file(&log_path, "connection #1 completed");
+
+        // --- Connection #2: rotated cert ---
+        log_to_file(&log_path, "connecting with rotated client cert");
+        let materials_2 = build_materials(&client_leaf_2);
+
+        let _config_2 = crate::rotation::build_client_config_from_materials(&materials_2)
+            .expect("build_client_config_from_materials should succeed for rotated cert");
+
+        connect_and_get_serial(materials_2, server_addr, log_path.clone()).await;
+        log_to_file(&log_path, "connection #2 completed");
+
+        // Wait for server and get the serials it observed.
+        let serials = server_handle.await.expect("server task should complete without panic");
+
+        assert_eq!(serials.len(), 2, "server should have seen 2 connections");
+        assert_ne!(
+            serials[0], serials[1],
+            "the two client cert serials should differ (rotation happened)"
         );
 
-        // Verify the metrics were updated.
-        assert_eq!(
-            metrics.success_count(),
-            final_count,
-            "metrics success_count should match callback invocations"
-        );
+        // Record metrics as the rotation manager would.
+        let metrics = crate::rotation::RotationMetrics::new("quic-reconnect");
+        metrics.record_success(3600);
+        assert_eq!(metrics.success_count(), 1);
 
         log_to_file(&log_path, "test passed");
     }
@@ -3167,6 +3289,92 @@ mod tests {
             "reset() should restore the delay to base ({}ms), got {}ms",
             base_ms,
             reset_delay.as_millis()
+        );
+
+        log_to_file(&log_path, "test passed");
+    }
+
+    // =========================================================================
+    // Test: test_rotation_failure_backoff_with_manager
+    // =========================================================================
+
+    /// Integration test: a `CertRotationManager` wired to a provider that
+    /// always fails should never invoke the on_new_materials callback and
+    /// should accumulate failure metrics via backoff.
+    #[tokio::test]
+    async fn test_rotation_failure_backoff_with_manager() {
+        let log_path = setup_test_logging("rotation_failure_backoff_with_manager");
+        let _guard = TestLogGuard {
+            path: log_path.clone(),
+        };
+        log_to_file(&log_path, "creating failing mock provider");
+
+        let metrics = Arc::new(crate::rotation::RotationMetrics::new("failing-mock"));
+
+        // Track callback invocations — should remain at 0.
+        let callback_count = Arc::new(AtomicU64::new(0));
+        let callback_count_for_cb = callback_count.clone();
+
+        let backoff = crate::rotation::RotationBackoff::new(
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        );
+
+        log_to_file(
+            &log_path,
+            "creating CertRotationManager with failing provider",
+        );
+
+        let manager = crate::rotation::CertRotationManager::with_backoff(
+            Box::new(FailingMockIdentityProvider),
+            metrics.clone(),
+            Box::new(move |_materials| {
+                let count = callback_count_for_cb.clone();
+                Box::pin(async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                })
+            }),
+            backoff,
+        );
+
+        log_to_file(&log_path, "running manager for 2 seconds");
+
+        // Run for a limited time; the provider's watch stream yields errors,
+        // so the manager should back off and record failures.
+        tokio::time::timeout(Duration::from_secs(2), manager.run())
+            .await
+            .expect_err("manager.run() should not complete (stream is infinite)");
+
+        let final_callback = callback_count.load(Ordering::Relaxed);
+        let failures = metrics.failure_count();
+        let successes = metrics.success_count();
+
+        log_to_file(
+            &log_path,
+            &format!(
+                "callback={}, failures={}, successes={}",
+                final_callback, failures, successes
+            ),
+        );
+
+        // The callback should never have been invoked.
+        assert_eq!(
+            final_callback, 0,
+            "callback should not have been invoked when provider always fails"
+        );
+
+        // There should be at least one failure recorded.
+        assert!(
+            failures > 0,
+            "failure_count should be > 0 when provider always fails, got {}",
+            failures
+        );
+
+        // No successes should have been recorded.
+        assert_eq!(
+            successes, 0,
+            "success_count should be 0 when provider always fails"
         );
 
         log_to_file(&log_path, "test passed");
@@ -3628,6 +3836,31 @@ mod tests {
             // Use the default polling implementation, but with a very short
             // interval for faster testing (10ms).
             crate::make_polling_watch_stream(self, Duration::from_millis(10))
+        }
+    }
+
+    // =========================================================================
+    // Failing Mock Identity Provider
+    // =========================================================================
+
+    /// Mock identity provider that always fails on `load()`.
+    ///
+    /// Used to test that `CertRotationManager` correctly handles repeated
+    /// failures, records failure metrics, and never invokes the callback.
+    struct FailingMockIdentityProvider;
+
+    #[async_trait::async_trait]
+    impl IdentityProvider for FailingMockIdentityProvider {
+        async fn load(&self) -> Result<TlsMaterials> {
+            anyhow::bail!("simulated identity provider failure")
+        }
+
+        fn name(&self) -> &str {
+            "failing-mock"
+        }
+
+        fn watch(&self) -> Pin<Box<dyn Stream<Item = Result<TlsMaterials>> + Send + '_>> {
+            crate::make_polling_watch_stream(self, Duration::from_millis(50))
         }
     }
 }

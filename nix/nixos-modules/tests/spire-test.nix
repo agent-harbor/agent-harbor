@@ -346,5 +346,61 @@ makeTest {
     print("SVIDs available after restart")
 
     print("All SPIRE tests passed successfully!")
+
+    # ==========================================================================
+    # Test 4: SPIFFE credential loading for Agent Harbor enrollment
+    # ==========================================================================
+    # This test verifies that the SPIFFE Workload API serves valid SVIDs
+    # that could be consumed by `ah agent enroll --identity spiffe`.
+    # It validates the credential-loading path (X.509 SVID fetch + trust
+    # bundle) which is the prerequisite for full enrollment.
+    #
+    # Note: A full three-machine enrollment test (spire-server + access-point
+    # + executor) requires a running access point binary, which adds
+    # significant complexity. This test covers the identity-provider layer;
+    # full enrollment is covered by the Rust e2e test
+    # `e2e_spiffe_enrollment_with_mock_spire`.
+
+    print("Starting SPIFFE credential loading test for enrollment...")
+
+    # Ensure combined node services are still running from earlier tests.
+    combined.succeed("${pkgs.spire}/bin/spire-server healthcheck -socketPath /run/spire/server.sock")
+    combined.succeed("${pkgs.spire}/bin/spire-agent healthcheck -socketPath /run/spire/agent.sock")
+
+    # Fetch executor SVID — this is the identity an executor would use.
+    svid_enroll_output = combined.succeed(
+        "${pkgs.spire}/bin/spire-agent api fetch x509 "
+        "-socketPath /run/spire/agent.sock "
+        "-write /tmp/enroll-svid"
+    )
+    print(f"Enrollment SVID fetch output: {svid_enroll_output}")
+
+    # Verify SVID files were created.
+    combined.succeed("test -f /tmp/enroll-svid.0.pem")
+    combined.succeed("test -f /tmp/enroll-svid.0.key")
+    combined.succeed("test -f /tmp/bundle.0.pem")
+
+    # Verify the SVID contains an Agent Harbor SPIFFE ID
+    # (either ah/serve or ah/agent/executor, depending on selector match order).
+    cert_text = combined.succeed("openssl x509 -in /tmp/enroll-svid.0.pem -noout -text")
+    assert "spiffe://${trustDomain}/ah/" in cert_text, \
+        f"Enrollment SVID should contain an Agent Harbor SPIFFE ID, got: {cert_text}"
+    print("Enrollment SVID contains valid Agent Harbor SPIFFE ID")
+
+    # Verify the private key is a valid key file.
+    combined.succeed("openssl ec -in /tmp/enroll-svid.0.key -check -noout 2>&1 || "
+                     "openssl rsa -in /tmp/enroll-svid.0.key -check -noout 2>&1")
+    print("Enrollment SVID private key is valid")
+
+    # Verify the trust bundle CA cert is parseable.
+    combined.succeed("openssl x509 -in /tmp/bundle.0.pem -noout -text")
+    print("Trust bundle CA certificate is valid")
+
+    # Verify the SVID cert chains to the trust bundle.
+    combined.succeed("openssl verify -CAfile /tmp/bundle.0.pem /tmp/enroll-svid.0.pem")
+    print("Enrollment SVID chains to trust bundle (verified)")
+
+    print("SPIFFE credential loading test for enrollment passed!")
+    print("All SPIRE tests (including enrollment credential loading) passed!")
   '';
 } { inherit pkgs system; }

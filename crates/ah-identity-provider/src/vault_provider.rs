@@ -1726,29 +1726,149 @@ mod tests {
             Ok((role_id, secret_id))
         }
 
-        /// Configure JWT auth with a static token validator.
+        /// Configure JWT auth with a runtime-generated RSA key pair.
         ///
-        /// Returns (role_name, jwt_token) for use in tests.
+        /// Uses `jwt_validation_pubkeys` so no external OIDC/JWKS server is
+        /// needed. Generates an RSA-2048 key pair, configures Vault with the
+        /// public key, signs a JWT with the private key, and returns
+        /// `(role_name, jwt_token)`.
         async fn setup_jwt_auth(&self) -> Result<(String, String)> {
+            use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
             // Enable JWT auth.
             self.vault_post("v1/sys/auth/jwt", serde_json::json!({"type": "jwt"}))
                 .await
                 .context("enable JWT auth")?;
 
-            // For testing, we configure JWT auth with a static JWKS URL
-            // that points to a test JWKS endpoint. Since we don't have a
-            // real OIDC provider, we use the jwt_validation_pubkeys approach
-            // with a test key pair.
-            //
-            // Note: In a real test environment, you would use a proper JWT
-            // with a matching JWKS endpoint. This simplified version uses
-            // Vault's built-in JWT validation.
-
-            // This is a simplified test - in practice you would need a real
-            // JWT token signed by a key that Vault can validate.
-            bail!(
-                "JWT auth test requires a real JWT/JWKS setup, which is not available in this simplified test environment"
+            // Generate an RSA-2048 key pair at runtime using the openssl CLI
+            // available in the Nix devshell. This avoids hardcoding PEM
+            // constants that must form a matching key pair.
+            let priv_key_output = tokio::process::Command::new("openssl")
+                .args(["genrsa", "2048"])
+                .output()
+                .await
+                .context("run openssl genrsa")?;
+            anyhow::ensure!(
+                priv_key_output.status.success(),
+                "openssl genrsa failed: {}",
+                String::from_utf8_lossy(&priv_key_output.stderr)
             );
+            let rsa_private_pem = String::from_utf8(priv_key_output.stdout)
+                .context("openssl genrsa output not UTF-8")?;
+
+            let pub_key_output = tokio::process::Command::new("openssl")
+                .args(["rsa", "-pubout"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .context("spawn openssl rsa -pubout")?
+                .wait_with_output()
+                .await
+                .context("wait for openssl rsa -pubout")?;
+
+            // If the pipe approach doesn't work, write to a temp file instead.
+            let rsa_public_pem = if pub_key_output.status.success()
+                && !pub_key_output.stdout.is_empty()
+            {
+                String::from_utf8(pub_key_output.stdout)
+                    .context("openssl rsa -pubout output not UTF-8")?
+            } else {
+                // Fall back: write private key to temp file, derive public key.
+                let tmp = tempfile::NamedTempFile::new().context("create temp file")?;
+                std::fs::write(tmp.path(), &rsa_private_pem)
+                    .context("write private key to temp")?;
+                let output = tokio::process::Command::new("openssl")
+                    .args(["rsa", "-in", tmp.path().to_str().unwrap(), "-pubout"])
+                    .output()
+                    .await
+                    .context("run openssl rsa -pubout from file")?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "openssl rsa -pubout failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).context("openssl rsa -pubout output not UTF-8")?
+            };
+
+            // Configure JWT auth with the RSA public key for validation.
+            self.vault_post(
+                "v1/auth/jwt/config",
+                serde_json::json!({
+                    "jwt_validation_pubkeys": [rsa_public_pem.trim()]
+                }),
+            )
+            .await
+            .context("configure JWT auth with public key")?;
+
+            // Create PKI policy (same as AppRole).
+            self.vault_post(
+                "v1/sys/policies/acl/pki-policy",
+                serde_json::json!({
+                    "policy": "path \"pki/*\" { capabilities = [\"create\", \"read\", \"update\", \"list\"] }"
+                }),
+            )
+            .await
+            .context("create PKI policy for JWT")?;
+
+            // Create JWT auth role.
+            let role_name = "test-jwt-role";
+            self.vault_post(
+                &format!("v1/auth/jwt/role/{role_name}"),
+                serde_json::json!({
+                    "role_type": "jwt",
+                    "bound_audiences": ["vault"],
+                    "user_claim": "sub",
+                    "token_policies": ["pki-policy"],
+                    "token_ttl": "1h"
+                }),
+            )
+            .await
+            .context("create JWT auth role")?;
+
+            // Convert PEM private key to DER for jsonwebtoken (which requires
+            // DER input when the `use_pem` feature is not enabled).
+            let tmp_key = tempfile::NamedTempFile::new().context("create temp file for key")?;
+            std::fs::write(tmp_key.path(), &rsa_private_pem)
+                .context("write private key PEM to temp")?;
+            let der_output = tokio::process::Command::new("openssl")
+                .args([
+                    "rsa",
+                    "-in",
+                    tmp_key.path().to_str().unwrap(),
+                    "-outform",
+                    "DER",
+                ])
+                .output()
+                .await
+                .context("convert RSA key to DER")?;
+            anyhow::ensure!(
+                der_output.status.success(),
+                "openssl rsa -outform DER failed: {}",
+                String::from_utf8_lossy(&der_output.stderr)
+            );
+            let rsa_private_der = der_output.stdout;
+
+            // Sign a JWT using the RSA private key.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as usize;
+
+            let claims = serde_json::json!({
+                "sub": "test-executor",
+                "aud": "vault",
+                "iat": now,
+                "exp": now + 3600
+            });
+
+            let encoding_key = EncodingKey::from_rsa_der(&rsa_private_der);
+
+            let header = Header::new(Algorithm::RS256);
+            let jwt_token =
+                jsonwebtoken::encode(&header, &claims, &encoding_key).context("sign JWT token")?;
+
+            Ok((role_name.to_string(), jwt_token))
         }
 
         /// Make an authenticated POST request to the Vault API.
