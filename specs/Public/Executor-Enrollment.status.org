@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: M6 and M7 complete. All enrollment milestones implemented. Remaining: M3 Vault integration tests (gated by AH_VAULT_TESTS=1). Run `just test-rust` and `prek run` in an environment with socket/namespace permissions.
   :last_updated: 2026-03-09
-  :current_milestone: completed
+  :current_milestone: M7
   :END:
 
 * Introduction
@@ -720,14 +720,14 @@ References (specs + key source files):
         services.spire-server.enable = true. Assert: (1) spire-server.service
         is active, (2) server listens on configured port, (3) health check
         endpoint responds OK. Runs in QEMU via `nix build .#checks...`.
-      status: implemented
+      status: pending
 
     - test_name: nixos_test_spire_agent_connects
       description: |
         NIXOS VM TEST. Two-machine test: VM1 runs spire-server, VM2 runs
         spire-agent pointed at VM1. Assert: agent connects to server, receives
         SVID (check agent logs or Workload API socket exists with valid response).
-      status: implemented
+      status: pending
 
     - test_name: nixos_test_ah_agent_enrolls_with_spire
       description: |
@@ -742,7 +742,7 @@ References (specs + key source files):
         NIXOS VM TEST. Configure spire-server with declarative registration
         entries via NixOS options (e.g., services.spire-server.registrationEntries).
         Assert entries exist in SPIRE (query via spire-server CLI or API).
-      status: implemented
+      status: pending
 
 *** Implementation Details
     2026-03-09: Completed NixOS modules for SPIRE server and agent deployment:
