@@ -26,7 +26,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-ah-fs-snapshots = { workspace = true, features = ["git"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 
@@ -46,6 +45,27 @@ required-features = ["test-support"]
 name = "agentfs_inmemory_provider"
 required-features = ["test-support"]
 
+# On non-Unix platforms: only the Git provider is available.
+[target.'cfg(not(unix))'.dev-dependencies]
+ah-fs-snapshots = { workspace = true, features = ["git"] }
+
+# On Unix (Linux/macOS): enable all provider features (ZFS, Btrfs, AgentFS)
+# for integration tests. The test code uses runtime availability checks to
+# gracefully skip when the required infrastructure is absent.
+[target.'cfg(unix)'.dev-dependencies]
+ah-fs-snapshots = { workspace = true, features = [
+  "git",
+  "zfs",
+  "btrfs",
+  "agentfs",
+] }
+fs-snapshots-test-harness = { workspace = true, features = [
+  "git",
+  "zfs",
+  "btrfs",
+  "agentfs",
+] }
+
 # Integration test that exercises the HostFsStartingPointProvider
 # backed by a StubFsSnapshotProvider.
 # Requires the `test-support` feature for StubFsSnapshotProvider.
@@ -60,3 +80,21 @@ required-features = ["test-support"]
 # Run with: cargo test -p ah-starting-point --test host_fs_git
 [[test]]
 name = "host_fs_git"
+
+# Integration test: HostFsStartingPointProvider with ZFS backend.
+# Requires ZFS tooling and root privileges; skips gracefully at runtime.
+# Run with: cargo test -p ah-starting-point --test host_fs_zfs
+[[test]]
+name = "host_fs_zfs"
+
+# Integration test: HostFsStartingPointProvider with Btrfs backend.
+# Requires Btrfs tooling and root privileges; skips gracefully at runtime.
+# Run with: cargo test -p ah-starting-point --test host_fs_btrfs
+[[test]]
+name = "host_fs_btrfs"
+
+# Integration test: HostFsStartingPointProvider with AgentFS FUSE backend.
+# Requires a running AgentFS daemon; skips gracefully at runtime.
+# Run with: cargo test -p ah-starting-point --test host_fs_agentfs
+[[test]]
+name = "host_fs_agentfs"
