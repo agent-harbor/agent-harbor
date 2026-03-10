@@ -1061,21 +1061,36 @@ impl TuiArgs {
                 return Ok(());
             }
 
-            let window_id = Self::tmux_dashboard_window_target(&session_name);
+            let window_target = match Self::tmux_current_window_target(&session_name) {
+                Ok(target) => target,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        session_name = %session_name,
+                        "Failed to resolve tmux dashboard window target"
+                    );
+                    None
+                }
+            };
             if let Err(err) = Self::install_tmux_truecolor_support(&session_name) {
                 tracing::warn!(error = %err, "Failed to enable tmux truecolor support");
             }
-            if let Err(err) = Self::install_tmux_dashboard_shortcut(&session_name, &window_id) {
-                tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
+            if let Some(window_target) = window_target.as_deref() {
+                if let Err(err) =
+                    Self::install_tmux_dashboard_shortcut(&session_name, window_target)
+                {
+                    tracing::warn!(error = %err, "Failed to install tmux dashboard shortcut");
+                }
+            } else {
+                tracing::warn!(
+                    session_name = %session_name,
+                    "Skipping tmux dashboard shortcut install: dashboard window target unavailable"
+                );
             }
             if let Err(err) = Self::install_tmux_mouse_pane_navigation_bindings(&session_name) {
                 tracing::warn!(error = %err, "Failed to install tmux mouse navigation bindings");
             }
-            let tmux_target = if window_id.contains(':') {
-                window_id.clone()
-            } else {
-                session_name.clone()
-            };
+            let tmux_target = window_target.unwrap_or_else(|| session_name.clone());
             tracing::info!(
                 multiplexer_id = %multiplexer.id(),
                 session_name = %session_name,
@@ -1917,8 +1932,29 @@ controlling TTY is available for tmux.",
         started_inside_tmux
     }
 
-    fn tmux_dashboard_window_target(session_name: &str) -> String {
-        format!("{session_name}:0")
+    fn tmux_current_window_target(session_name: &str) -> Result<Option<String>> {
+        let output = ah_mux::tmux::tmux_command()
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                session_name,
+                "#{session_name}:#{window_index}",
+            ])
+            .output()
+            .with_context(|| {
+                format!("Failed to query tmux current window target for session {session_name}")
+            })?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+
+        let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if target.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(target))
+        }
     }
 
     fn is_tmux_terminal_attach_error(stderr: &str) -> bool {
@@ -2760,6 +2796,16 @@ mod tests {
 set -euo pipefail
 : "${FAKE_TMUX_LOG_FILE:?}"
 printf '%s\n' "$*" >> "$FAKE_TMUX_LOG_FILE"
+if [[ " $* " == *" display-message "* ]]; then
+  status="${FAKE_TMUX_DISPLAY_MESSAGE_STATUS:-0}"
+  if [ "$status" != "0" ]; then
+    exit "$status"
+  fi
+  if [ -n "${FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT:-}" ]; then
+    printf '%s\n' "$FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT"
+  fi
+  exit 0
+fi
 "#;
         std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
         #[cfg(unix)]
@@ -2890,15 +2936,24 @@ exit 0
     }
 
     #[test]
-    fn tmux_dashboard_window_target_uses_effective_session_name() {
-        assert_eq!(
-            TuiArgs::tmux_dashboard_window_target("agent-harbor"),
-            "agent-harbor:0"
+    fn tmux_current_window_target_reads_tmux_display_message() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+        let _display_guard =
+            EnvVarGuard::set("FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT", "agent-harbor-35:7");
+
+        let target = TuiArgs::tmux_current_window_target("agent-harbor-35")
+            .expect("tmux current window query must succeed");
+        assert_eq!(target.as_deref(), Some("agent-harbor-35:7"));
+
+        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
+        assert!(
+            tmux_log
+                .contains("display-message -p -t agent-harbor-35 #{session_name}:#{window_index}"),
+            "expected tmux display-message query in fake log"
         );
-        assert_eq!(
-            TuiArgs::tmux_dashboard_window_target("agent-harbor-35"),
-            "agent-harbor-35:0"
-        );
+
+        let _ = std::fs::remove_dir_all(&fake_tmux_dir);
     }
 
     #[test]
@@ -2962,6 +3017,8 @@ exit 0
     fn create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target() {
         let _env_guard = env_lock().lock().expect("env lock");
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
+        let _display_guard =
+            EnvVarGuard::set("FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT", "agent-harbor-35:7");
         let _tmux_guard = EnvVarGuard::set("TMUX", "/tmp/tmux-1018/default,123,0");
         let _tmux_pane_guard = EnvVarGuard::set("TMUX_PANE", "%1");
         let _ah_socket_guard = EnvVarGuard::set("AH_TMUX_SOCKET", "agent-harbor-35");
@@ -2993,12 +3050,17 @@ exit 0
 
         assert!(
             tmux_log
-                .contains("set-option -t agent-harbor-35 @ah_dashboard_window agent-harbor-35:0"),
+                .contains("set-option -t agent-harbor-35 @ah_dashboard_window agent-harbor-35:7"),
             "named session must install dashboard shortcut for its own session target (log: {log_hint})"
         );
         assert!(
-            !tmux_log.contains("set-option -t agent-harbor @ah_dashboard_window agent-harbor:0"),
-            "named session setup must not fall back to the default dashboard target (log: {log_hint})"
+            tmux_log.contains("switch-client -t agent-harbor-35:7"),
+            "named session must switch to the resolved tmux window target instead of hardcoded :0 (log: {log_hint})"
+        );
+        assert!(
+            !tmux_log
+                .contains("set-option -t agent-harbor-35 @ah_dashboard_window agent-harbor-35:0"),
+            "named session setup must not fall back to a hardcoded :0 target (log: {log_hint})"
         );
 
         let _ = std::fs::remove_dir_all(&fake_tmux_dir);
