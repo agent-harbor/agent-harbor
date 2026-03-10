@@ -38,6 +38,7 @@ vim = ["ah-mux/vim"]
 neovim = ["ah-mux/neovim"]
 emacs = ["ah-mux/emacs"]
 iterm2 = ["ah-mux/iterm2"]
+ah-native = ["ah-mux/ah-native"]
 
 [dependencies]
 agent-browser-profiles = { workspace = true }
