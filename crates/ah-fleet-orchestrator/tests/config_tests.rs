@@ -519,6 +519,47 @@ fn test_stage_sets() {
     assert!(verify.contains(&OrchestrationStage::Connect));
 }
 
+/// Verify that all example TOML configs in `examples/` parse and validate correctly.
+#[test]
+fn verify_example_configs_valid() {
+    // Locate the workspace root (two levels up from the test binary's manifest dir).
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().and_then(|p| p.parent()).expect("workspace root");
+
+    let examples = [
+        "examples/fleet-cross-platform.toml",
+        "examples/fleet-two-linux-vms.toml",
+    ];
+
+    for example in &examples {
+        let path = workspace_root.join(example);
+        let contents = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {example}: {e}"));
+
+        let config: FleetConfig =
+            toml::from_str(&contents).unwrap_or_else(|e| panic!("{example} failed to parse: {e}"));
+
+        config.validate().unwrap_or_else(|e| panic!("{example} failed validation: {e}"));
+
+        // Assert key fields are non-empty.
+        assert!(
+            !config.fleet.name.is_empty(),
+            "{example}: fleet name should not be empty"
+        );
+        assert!(
+            !config.vms.is_empty(),
+            "{example}: VM list should not be empty"
+        );
+        for vm in &config.vms {
+            assert!(
+                !vm.hostname.is_empty(),
+                "{example}: VM '{}' hostname should not be empty",
+                vm.name
+            );
+        }
+    }
+}
+
 /// Test configuration TOML roundtrip.
 #[test]
 fn test_config_serde_roundtrip() {
