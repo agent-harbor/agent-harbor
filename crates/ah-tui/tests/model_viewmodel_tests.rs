@@ -1551,7 +1551,11 @@ mod viewmodel_tests {
         )
         .unwrap();
 
-        let mut vm = create_test_view_model();
+        // Use clean default settings to avoid loading `configured_agent_software`
+        // from the user's config file, which would cause agents to be re-added
+        // after eviction.
+        let clean_settings = ah_tui::settings::Settings::default();
+        let (mut vm, _rx) = create_test_view_model_with_settings(clean_settings);
         // Simulate settings.default_agents = Some([Claude opus]) — user saved this in a
         // previous session inside the nix devshell.
         let saved_claude = test_agent_choice("opus");
