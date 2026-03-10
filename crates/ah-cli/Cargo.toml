@@ -56,7 +56,7 @@ ah-starting-point = { workspace = true }
 ah-vm = { workspace = true }
 
 # UI and TUI dependencies
-ah-mux = { workspace = true }
+ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
