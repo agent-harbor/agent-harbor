@@ -1265,6 +1265,7 @@ dependencies = [
  "async-trait",
  "futures",
  "futures-core",
+ "jsonwebtoken",
  "notify",
  "pin-project-lite",
  "quinn",
