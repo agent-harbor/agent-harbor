@@ -33,6 +33,7 @@
 //! and (in the future) `ah-repo`. Integration tests can use real Git repos
 //! and in-memory AgentFS without pulling in the REST server or CLI.
 
+pub mod auto_select;
 pub mod cost;
 pub mod host_fs;
 pub mod provider;
