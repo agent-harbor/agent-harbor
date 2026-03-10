@@ -141,12 +141,12 @@ ah-fleet-orchestrator test --config fleet.toml --all --timeout 600 --results-dir
 
 ## Global Options
 
-| Option | Description |
-|--------|-------------|
+| Option                | Description                                        |
+| --------------------- | -------------------------------------------------- |
 | `-c, --config <PATH>` | Path to configuration file (default: `fleet.toml`) |
-| `--concurrency <N>` | Override concurrency limit (0 = unlimited) |
-| `--json` | Output results as JSON |
-| `-v, --verbose` | Increase verbosity (-v, -vv, -vvv) |
+| `--concurrency <N>`   | Override concurrency limit (0 = unlimited)         |
+| `--json`              | Output results as JSON                             |
+| `-v, --verbose`       | Increase verbosity (-v, -vv, -vvv)                 |
 
 ## Configuration Reference
 
@@ -268,12 +268,12 @@ extra-ignores = ["target/", "node_modules/", ".git/"]
 
 ## Orchestration Stages
 
-| Stage | Description |
-|-------|-------------|
-| **Connect** | SSH reachability check with timeout |
+| Stage         | Description                                       |
+| ------------- | ------------------------------------------------- |
+| **Connect**   | SSH reachability check with timeout               |
 | **Provision** | Install Nix, tools, create workspace (idempotent) |
-| **Sync** | Start/flush Mutagen file synchronization |
-| **Build** | Execute build command on VM |
+| **Sync**      | Start/flush Mutagen file synchronization          |
+| **Build**     | Execute build command on VM                       |
 
 ### Stage Dependencies
 
@@ -321,7 +321,7 @@ ah-fleet-orchestrator full --config fleet.toml --json
       "vm_name": "linux-vm",
       "os": "Linux",
       "status": "Success",
-      "total_duration_secs": 15.20
+      "total_duration_secs": 15.2
     },
     {
       "vm_name": "macos-vm",

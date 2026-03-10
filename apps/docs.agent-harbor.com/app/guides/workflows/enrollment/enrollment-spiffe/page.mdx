@@ -249,14 +249,14 @@ ah agent enroll \
 
 SPIRE identifies workloads using selectors. Common selectors:
 
-| Selector Type | Example | Description |
-|--------------|---------|-------------|
-| `unix:uid` | `unix:uid:1000` | Process UID |
-| `unix:gid` | `unix:gid:100` | Process GID |
-| `unix:user` | `unix:user:agent-harbor` | Username |
-| `unix:group` | `unix:group:wheel` | Group name |
-| `unix:path` | `unix:path:/usr/bin/ah` | Executable path |
-| `docker:label` | `docker:label:app:myapp` | Docker label |
+| Selector Type   | Example                   | Description      |
+| --------------- | ------------------------- | ---------------- |
+| `unix:uid`      | `unix:uid:1000`           | Process UID      |
+| `unix:gid`      | `unix:gid:100`            | Process GID      |
+| `unix:user`     | `unix:user:agent-harbor`  | Username         |
+| `unix:group`    | `unix:group:wheel`        | Group name       |
+| `unix:path`     | `unix:path:/usr/bin/ah`   | Executable path  |
+| `docker:label`  | `docker:label:app:myapp`  | Docker label     |
 | `k8s:pod-label` | `k8s:pod-label:app:myapp` | Kubernetes label |
 
 ## Certificate Rotation
@@ -317,6 +317,7 @@ error: failed to connect to spire server
 ```
 
 **Solutions**:
+
 - Check firewall allows port 8081
 - Verify server address and port
 - Check join token is valid and not expired
@@ -328,6 +329,7 @@ error: no identity issued
 ```
 
 **Solutions**:
+
 - Check registration entry exists: `spire-server entry show`
 - Verify selectors match the workload
 - Check agent is attested: `spire-server agent list`
@@ -339,6 +341,7 @@ error: server SPIFFE ID mismatch: expected spiffe://example.org/ah/serve
 ```
 
 **Solutions**:
+
 - Verify access point's registration entry
 - Check `--expected-server-id` flag matches
 

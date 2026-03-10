@@ -31,7 +31,7 @@ fi
 # Verify we can get an SVID
 echo ""
 echo "--- Checking Workload API ---"
-if command -v spire-agent &> /dev/null; then
+if command -v spire-agent &>/dev/null; then
   spire-agent api fetch x509 -socketPath "$SPIFFE_SOCKET" -write /tmp/svid-check 2>/dev/null || {
     echo "ERROR: Failed to fetch SVID from Workload API"
     echo ""

@@ -34,8 +34,8 @@ fi
 # Check Vault connectivity
 echo ""
 echo "--- Checking Vault Connectivity ---"
-if command -v vault &> /dev/null; then
-  vault status &> /dev/null || {
+if command -v vault &>/dev/null; then
+  vault status &>/dev/null || {
     echo "ERROR: Cannot connect to Vault at $VAULT_ADDR"
     echo ""
     echo "Check that Vault is running and unsealed:"

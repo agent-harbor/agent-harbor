@@ -51,6 +51,7 @@ ah agent followers list
 ```
 
 Output:
+
 ```
 Fleet: local-dev
 Enrolled followers: 2
@@ -69,6 +70,7 @@ ah agent followers run --all -- echo "Hello from fleet"
 ```
 
 Output:
+
 ```json
 {
   "session": { "id": "sess-abc123", "fleet": "local-dev" },
@@ -86,7 +88,7 @@ For isolated testing, use containers.
 ### 1. Create docker-compose.yml
 
 ```yaml
-version: "3.8"
+version: '3.8'
 services:
   access-point:
     image: agent-harbor:latest
@@ -95,7 +97,7 @@ services:
       --fleet-listen 0.0.0.0:4433
       --fleet-name container-fleet
     ports:
-      - "4433:4433"
+      - '4433:4433'
 
   worker-1:
     image: agent-harbor:latest

@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 set -euo pipefail
 
 # Example exec identity script using step-ca + step CLI.
@@ -43,7 +46,7 @@ if [[ -n "${STEP_CA_PASSWORD_FILE:-}" ]]; then
   password_file="${STEP_CA_PASSWORD_FILE}"
 elif [[ -n "${STEP_CA_PASSWORD:-}" ]]; then
   password_file="${workdir}/step-password"
-  printf '%s' "${STEP_CA_PASSWORD}" > "${password_file}"
+  printf '%s' "${STEP_CA_PASSWORD}" >"${password_file}"
 fi
 
 token="${STEP_CA_TOKEN:-}"
@@ -57,7 +60,7 @@ if [[ -z "${token}" ]]; then
 fi
 
 san_args=()
-IFS=',' read -r -a san_items <<< "${sans_csv}"
+IFS=',' read -r -a san_items <<<"${sans_csv}"
 for item in "${san_items[@]}"; do
   trimmed="${item// /}"
   if [[ -n "${trimmed}" ]]; then

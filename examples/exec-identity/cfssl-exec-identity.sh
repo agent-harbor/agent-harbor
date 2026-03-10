@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 set -euo pipefail
 
 # Example exec identity script using cfssl + cfssljson.
@@ -42,7 +45,7 @@ workdir="$(mktemp -d)"
 trap 'rm -rf "${workdir}"' EXIT
 
 hosts_json=""
-IFS=',' read -r -a san_items <<< "${sans_csv}"
+IFS=',' read -r -a san_items <<<"${sans_csv}"
 for item in "${san_items[@]}"; do
   trimmed="${item// /}"
   if [[ -n "${trimmed}" ]]; then
@@ -53,7 +56,7 @@ for item in "${san_items[@]}"; do
   fi
 done
 
-cat > "${workdir}/csr.json" <<CSR
+cat >"${workdir}/csr.json" <<CSR
 {
   "CN": "${cn}",
   "hosts": [ ${hosts_json} ],

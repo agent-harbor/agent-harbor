@@ -1,3 +1,6 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
 # Fleet configuration for cross-platform testing (Linux, macOS, Windows)
 #
 # This configuration is designed for a typical development setup with
@@ -114,11 +117,11 @@ sync-mode = "two-way-resolved"
 
 # Patterns to exclude from sync
 extra-ignores = [
-    "target/",
-    "node_modules/",
-    ".git/",
-    "*.log",
-    ".direnv/",
-    "result",
-    "result-*",
+  "target/",
+  "node_modules/",
+  ".git/",
+  "*.log",
+  ".direnv/",
+  "result",
+  "result-*",
 ]
