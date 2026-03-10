@@ -23,7 +23,11 @@
 //! ah starting-points list --json
 //! ```
 
+use std::path::Path;
+
+use ah_domain_types::starting_point::{BuildConfig, StartingPoint, StartingPointKind};
 use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
+use ah_starting_point::StartingPointProvider;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Args, Subcommand};
@@ -42,6 +46,8 @@ pub enum StartingPointsCommands {
     List(ListArgs),
     /// Show detailed information about a specific starting point
     Show(ShowArgs),
+    /// Create a new starting point from a local git repository
+    Create(CreateArgs),
 }
 
 /// Arguments for `ah starting-points list`.
@@ -67,12 +73,44 @@ pub struct ShowArgs {
     pub json: bool,
 }
 
+/// Arguments for `ah starting-points create`.
+#[derive(Debug, Clone, Args)]
+pub struct CreateArgs {
+    /// Path to the local git repository to create the starting point from
+    pub repo: String,
+
+    /// Commit hash to base the starting point on (default: HEAD of the repo)
+    #[arg(long)]
+    pub commit: Option<String>,
+
+    /// Shell command to run for the build step (e.g. "make -j$(nproc)")
+    #[arg(long)]
+    pub build_command: Option<String>,
+
+    /// Only create a clean clone, skip the build step
+    #[arg(long)]
+    pub clone_only: bool,
+
+    /// Start from a clean clone rather than reusing a previous clean build
+    #[arg(long)]
+    pub rebuild: bool,
+
+    /// Human-readable label or name for the starting point (stored but not yet used)
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
 impl StartingPointsArgs {
     /// Dispatch to the appropriate subcommand.
     pub async fn run(self) -> Result<()> {
         match self.command {
             StartingPointsCommands::List(args) => args.run().await,
             StartingPointsCommands::Show(args) => args.run().await,
+            StartingPointsCommands::Create(args) => args.run().await,
         }
     }
 }
@@ -173,6 +211,118 @@ impl ShowArgs {
         }
         Ok(())
     }
+}
+
+impl CreateArgs {
+    /// Execute the create command, constructing a default `HostFsStartingPointProvider`.
+    ///
+    /// This is the production entry point. It creates a `GitProvider` with
+    /// default configuration and delegates to [`run_with_provider`].
+    pub async fn run(&self) -> Result<()> {
+        let git_provider = ah_fs_snapshots::GitProvider::default();
+        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
+        self.run_with_provider(&provider).await
+    }
+
+    /// Execute the create command against the given provider.
+    ///
+    /// This method is the main entry point for testing: callers can pass a
+    /// provider backed by a temp-dir-configured `GitProvider` instead of
+    /// requiring the default on-disk layout.
+    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+        let repo_path = std::fs::canonicalize(&self.repo)
+            .with_context(|| format!("Failed to resolve repository path: {}", self.repo))?;
+        let repo_str = repo_path.to_str().context("Repository path is not valid UTF-8")?;
+
+        // Resolve the commit hash. If --commit is not specified, resolve HEAD
+        // of the repository via `git rev-parse HEAD`.
+        let commit = match &self.commit {
+            Some(c) => c.clone(),
+            None => resolve_head(&repo_path)?,
+        };
+
+        // If --label is provided, note it in progress output.
+        // The label is stored conceptually but the provider does not use it yet.
+        if let Some(ref label) = self.label {
+            eprintln!("Label: {label}");
+        }
+
+        // Step 1: Always create a clean clone.
+        if self.rebuild {
+            eprintln!("Rebuilding: starting from a fresh clean clone...");
+        }
+        eprintln!("Creating clean clone for {repo_str} at {commit}...");
+        let clone_sp = provider
+            .create_clean_clone(repo_str, &commit)
+            .await
+            .context("Failed to create clean clone")?;
+        eprintln!("Clean clone created: {}", clone_sp.id);
+
+        // Step 2: Unless --clone-only, also create a clean build.
+        let result_sp = if self.clone_only {
+            clone_sp
+        } else {
+            let build_cmd = self.build_command.clone().unwrap_or_default();
+            let build_config = BuildConfig {
+                build_command: build_cmd,
+                env: Default::default(),
+                timeout: None,
+            };
+            eprintln!("Creating clean build...");
+            let build_sp = provider
+                .create_clean_build(repo_str, &commit, &build_config)
+                .await
+                .context("Failed to create clean build")?;
+            eprintln!("Clean build created: {}", build_sp.id);
+            build_sp
+        };
+
+        // Output the resulting starting point info.
+        if self.json {
+            let output = format_create_json(&result_sp);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output)
+                    .context("Failed to serialize starting point as JSON")?
+            );
+        } else {
+            print!("{}", format_create_text(&result_sp));
+        }
+
+        Ok(())
+    }
+}
+
+/// Resolve the HEAD commit of a local git repository by running
+/// `git rev-parse HEAD` in the repository directory.
+fn resolve_head(repo_path: &Path) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .context("Failed to run git rev-parse HEAD")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "git rev-parse HEAD failed in {}: {}",
+            repo_path.display(),
+            stderr
+        );
+    }
+
+    let commit = String::from_utf8(output.stdout)
+        .context("git rev-parse HEAD output is not valid UTF-8")?
+        .trim()
+        .to_string();
+
+    if commit.is_empty() {
+        anyhow::bail!("git rev-parse HEAD returned an empty commit hash");
+    }
+
+    Ok(commit)
 }
 
 // ---------------------------------------------------------------------------
@@ -323,6 +473,49 @@ pub fn format_show_text(r: &StartingPointRecord) -> String {
         }
     }
 
+    out
+}
+
+/// Format a `StartingPoint` (from the provider layer) as JSON for the `create`
+/// command output.
+///
+/// Returns a `serde_json::Value` containing the starting point's metadata fields.
+pub fn format_create_json(sp: &StartingPoint) -> serde_json::Value {
+    let kind_str = match sp.kind {
+        StartingPointKind::CleanClone => "clean-clone",
+        StartingPointKind::CleanBuild => "clean-build",
+        StartingPointKind::Dirty => "dirty",
+    };
+
+    serde_json::json!({
+        "id": sp.id.as_str(),
+        "kind": kind_str,
+        "repo_url": sp.repo_url,
+        "base_commit": sp.base_commit,
+        "created_at": sp.created_at.to_rfc3339(),
+        "disk_usage_bytes": sp.disk_usage_bytes,
+        "creation_duration_ms": sp.creation_duration.as_millis() as u64,
+    })
+}
+
+/// Format a `StartingPoint` (from the provider layer) as human-readable text
+/// for the `create` command output.
+pub fn format_create_text(sp: &StartingPoint) -> String {
+    let kind_str = match sp.kind {
+        StartingPointKind::CleanClone => "clean-clone",
+        StartingPointKind::CleanBuild => "clean-build",
+        StartingPointKind::Dirty => "dirty",
+    };
+
+    let mut out = String::new();
+    out.push_str(&format!("Created starting point: {}\n", sp.id));
+    out.push_str(&format!("  Kind:       {}\n", kind_str));
+    out.push_str(&format!("  Repository: {}\n", sp.repo_url));
+    out.push_str(&format!("  Commit:     {}\n", sp.base_commit));
+    out.push_str(&format!(
+        "  Duration:   {} ms\n",
+        sp.creation_duration.as_millis()
+    ));
     out
 }
 
