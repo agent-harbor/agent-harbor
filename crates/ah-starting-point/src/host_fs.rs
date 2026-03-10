@@ -142,6 +142,8 @@ fn snapshot_ref_to_starting_point(
         // by Layer 1 queries in a future milestone.
         disk_usage_bytes: 0,
         creation_duration: Duration::ZERO,
+        last_used_at: None,
+        use_count: 0,
     }
 }
 
@@ -357,6 +359,8 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 0,
             creation_duration,
+            last_used_at: None,
+            use_count: 0,
         };
 
         self.insert(sp)
@@ -463,6 +467,8 @@ impl StartingPointProvider for HostFsStartingPointProvider {
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 0,
             creation_duration,
+            last_used_at: None,
+            use_count: 0,
         };
 
         self.insert(sp)
@@ -591,6 +597,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 0,
             creation_duration: Duration::ZERO,
+            last_used_at: None,
+            use_count: 0,
         };
 
         assert_eq!(starting_point_snapshot_id(&sp), "snap-42");

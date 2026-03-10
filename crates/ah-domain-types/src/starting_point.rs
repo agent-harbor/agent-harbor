@@ -174,6 +174,21 @@ pub struct StartingPoint {
     /// Wall-clock time taken to create this starting point.
     #[serde(with = "serde_duration_millis")]
     pub creation_duration: std::time::Duration,
+
+    /// Timestamp of the most recent use of this starting point to launch a session.
+    /// `None` if the starting point has never been used.
+    ///
+    /// The `#[serde(default)]` attribute ensures backward compatibility — existing
+    /// serialized data without this field will deserialize with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// Number of times this starting point has been used to launch sessions.
+    ///
+    /// The `#[serde(default)]` attribute ensures backward compatibility — existing
+    /// serialized data without this field will deserialize with `0`.
+    #[serde(default)]
+    pub use_count: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +559,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 1024,
             creation_duration: std::time::Duration::from_secs(30),
+            last_used_at: None,
+            use_count: 0,
         };
 
         let sp_ref = StartingPointRef::from(&sp);
@@ -563,6 +580,7 @@ mod tests {
 
     #[test]
     fn test_starting_point_json_round_trip() {
+        let used_at = chrono::Utc::now();
         let sp = StartingPoint {
             id: StartingPointId::new("sp-rt"),
             kind: StartingPointKind::Dirty,
@@ -577,6 +595,8 @@ mod tests {
             created_at: chrono::Utc::now(),
             disk_usage_bytes: 2048,
             creation_duration: std::time::Duration::from_millis(1500),
+            last_used_at: Some(used_at),
+            use_count: 42,
         };
 
         let json = serde_json::to_string(&sp).expect("serialize StartingPoint");
@@ -590,6 +610,74 @@ mod tests {
         assert_eq!(roundtripped.working_copy_patch, sp.working_copy_patch);
         assert_eq!(roundtripped.disk_usage_bytes, sp.disk_usage_bytes);
         assert_eq!(roundtripped.creation_duration, sp.creation_duration);
+        assert_eq!(roundtripped.last_used_at, sp.last_used_at);
+        assert_eq!(roundtripped.use_count, sp.use_count);
+    }
+
+    /// Verify that `StartingPoint` JSON deserialization is backward compatible
+    /// when `last_used_at` and `use_count` fields are absent.
+    #[test]
+    fn test_starting_point_json_backward_compat() {
+        // JSON without the usage fields — simulates data serialized before M19.
+        let json = r#"{
+            "id": "sp-old",
+            "kind": "clean-clone",
+            "repo_url": "https://github.com/example/repo",
+            "base_commit": "abc123",
+            "storage": {
+                "type": "fs-snapshot",
+                "snapshot_id": "snap-old",
+                "provider_kind": "git",
+                "snapshot_meta": {}
+            },
+            "created_at": "2026-01-01T00:00:00Z",
+            "disk_usage_bytes": 512,
+            "creation_duration": 100
+        }"#;
+
+        let sp: StartingPoint =
+            serde_json::from_str(json).expect("deserialize old-format StartingPoint");
+
+        assert_eq!(sp.id, StartingPointId::new("sp-old"));
+        assert!(
+            sp.last_used_at.is_none(),
+            "missing last_used_at should default to None"
+        );
+        assert_eq!(sp.use_count, 0, "missing use_count should default to 0");
+    }
+
+    /// Verify that `last_used_at` is omitted from JSON when it is `None`
+    /// (skip_serializing_if = "Option::is_none").
+    #[test]
+    fn test_starting_point_json_skip_none_last_used_at() {
+        let sp = StartingPoint {
+            id: StartingPointId::new("sp-skip"),
+            kind: StartingPointKind::CleanClone,
+            repo_url: "https://github.com/example/repo".to_string(),
+            base_commit: "abc123".to_string(),
+            working_copy_patch: None,
+            storage: StorageBackend::FsSnapshot {
+                snapshot_id: "snap-skip".to_string(),
+                provider_kind: crate::fs_snapshots::SnapshotProviderKind::Git,
+                snapshot_meta: HashMap::new(),
+            },
+            created_at: chrono::Utc::now(),
+            disk_usage_bytes: 0,
+            creation_duration: std::time::Duration::ZERO,
+            last_used_at: None,
+            use_count: 0,
+        };
+
+        let json = serde_json::to_string(&sp).expect("serialize StartingPoint");
+        assert!(
+            !json.contains("last_used_at"),
+            "last_used_at should be omitted when None"
+        );
+        // use_count should still be present because it does not have skip_serializing_if
+        assert!(
+            json.contains("use_count"),
+            "use_count should always be present"
+        );
     }
 
     #[test]

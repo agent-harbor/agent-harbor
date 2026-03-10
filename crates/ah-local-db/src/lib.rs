@@ -780,6 +780,122 @@ mod integration_tests {
         assert!(recent_after.is_none(), "all tombstones should be purged");
     }
 
+    // =========================================================================
+    // Starting Point Usage Tracking Tests (M19 — Usage Statistics)
+    // =========================================================================
+
+    /// Test: Usage statistics (`use_count`, `last_used_at`) are updated on each use.
+    ///
+    /// Verifies that:
+    /// 1. A freshly inserted starting point has `use_count = 0` and `last_used_at = None`.
+    /// 2. After `record_usage()`, `use_count` increments and `last_used_at` is populated.
+    /// 3. Successive calls continue to increment `use_count`.
+    #[tokio::test]
+    async fn test_starting_point_usage_tracking() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        // Insert a starting point.
+        let record = store
+            .insert(&CreateStartingPointParams {
+                id: Some("sp-usage-test".to_string()),
+                kind: "clean-clone".to_string(),
+                repo_url: "https://github.com/test/repo.git".to_string(),
+                base_commit: "abc123".to_string(),
+                working_copy_patch: None,
+                storage_json: r#"{"FsSnapshot":{"snapshot_id":"snap-1","provider_kind":"Git","snapshot_meta":{}}}"#.to_string(),
+                disk_usage_bytes: 1024,
+                creation_duration_ms: 100,
+            })
+            .await
+            .unwrap();
+
+        // Initially: use_count should be 0, last_used_at should be None.
+        assert_eq!(record.use_count, 0);
+        assert!(record.last_used_at.is_none());
+
+        // Record first usage.
+        store.record_usage("sp-usage-test").await.unwrap();
+
+        let after_first = store
+            .get("sp-usage-test")
+            .await
+            .unwrap()
+            .expect("record should exist after first usage");
+        assert_eq!(after_first.use_count, 1);
+        assert!(
+            after_first.last_used_at.is_some(),
+            "last_used_at should be set after first usage"
+        );
+        let first_used_at = after_first.last_used_at.clone().unwrap();
+
+        // Record second usage.
+        store.record_usage("sp-usage-test").await.unwrap();
+
+        let after_second = store
+            .get("sp-usage-test")
+            .await
+            .unwrap()
+            .expect("record should exist after second usage");
+        assert_eq!(after_second.use_count, 2);
+        assert!(
+            after_second.last_used_at.is_some(),
+            "last_used_at should still be set after second usage"
+        );
+        // The second last_used_at should be >= the first (timestamps are monotonic).
+        let second_used_at = after_second.last_used_at.unwrap();
+        assert!(
+            second_used_at >= first_used_at,
+            "last_used_at should be monotonically non-decreasing"
+        );
+    }
+
+    /// Test: Migration adds usage columns (`last_used_at`, `use_count`) correctly.
+    ///
+    /// Verifies that:
+    /// 1. The new columns exist with correct defaults after migration.
+    /// 2. The columns can be updated via `record_usage()`.
+    #[tokio::test]
+    async fn test_db_migration_usage_stats() {
+        // Open in-memory database (this runs all migrations including the new one).
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        // Insert a record — the migration should have added the columns with defaults.
+        let record = store
+            .insert(&CreateStartingPointParams {
+                id: Some("sp-migration-test".to_string()),
+                kind: "clean-clone".to_string(),
+                repo_url: "https://github.com/test/repo.git".to_string(),
+                base_commit: "def456".to_string(),
+                working_copy_patch: None,
+                storage_json: r#"{"FsSnapshot":{"snapshot_id":"snap-2","provider_kind":"Git","snapshot_meta":{}}}"#.to_string(),
+                disk_usage_bytes: 2048,
+                creation_duration_ms: 200,
+            })
+            .await
+            .unwrap();
+
+        // Verify the columns exist with correct defaults.
+        assert_eq!(record.use_count, 0, "use_count should default to 0");
+        assert!(
+            record.last_used_at.is_none(),
+            "last_used_at should default to NULL"
+        );
+
+        // Verify the columns can be updated.
+        store.record_usage("sp-migration-test").await.unwrap();
+        let updated = store
+            .get("sp-migration-test")
+            .await
+            .unwrap()
+            .expect("record should exist after usage");
+        assert_eq!(updated.use_count, 1);
+        assert!(updated.last_used_at.is_some());
+    }
+
     /// Test: Migration adds the starting_points table correctly.
     #[tokio::test]
     async fn test_db_migration_starting_points() {
