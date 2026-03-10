@@ -298,6 +298,54 @@ impl ZellijMultiplexer {
 
         Ok(())
     }
+
+    /// Generate a Zellij KDL config file that binds F1 to switch to the
+    /// dashboard tab (tab index 1).
+    ///
+    /// Returns a `NamedTempFile` whose path can be passed to `zellij --config`.
+    /// The file is automatically cleaned up when the returned guard is dropped.
+    ///
+    /// We use `GoToTab 1` because the dashboard is always created as the first
+    /// tab when we start the Zellij session. `GoToTabName` is NOT available as
+    /// a KDL keybinding action — only as a CLI action.
+    /// See: <https://github.com/zellij-org/zellij/issues/3669>
+    /// See: <https://zellij.dev/documentation/keybindings-possible-actions.html>
+    pub fn generate_session_config(&self) -> Result<tempfile::NamedTempFile, MuxError> {
+        use std::io::Write;
+        let kdl_config = r#"keybinds {
+    shared {
+        bind "F1" {
+            GoToTab 1;
+        }
+    }
+}
+"#;
+
+        let mut config_file = tempfile::Builder::new()
+            .prefix("ah-zellij-config-")
+            .suffix(".kdl")
+            .tempfile()
+            .map_err(|e| {
+                MuxError::Other(format!("Failed to create temp file for Zellij config: {e}"))
+            })?;
+
+        config_file
+            .write_all(kdl_config.as_bytes())
+            .map_err(|e| MuxError::Other(format!("Failed to write Zellij KDL config: {e}")))?;
+
+        config_file
+            .flush()
+            .map_err(|e| MuxError::Other(format!("Failed to flush Zellij KDL config: {e}")))?;
+
+        debug!(
+            component = "ah-mux",
+            operation = "zellij_generate_session_config",
+            config_path = %config_file.path().display(),
+            "Generated Zellij session config with F1 dashboard binding"
+        );
+
+        Ok(config_file)
+    }
 }
 
 impl Multiplexer for ZellijMultiplexer {
@@ -1194,6 +1242,66 @@ impl Multiplexer for ZellijMultiplexer {
                 stderr
             )));
         }
+        Ok(())
+    }
+
+    // ── Session lifecycle trait implementations ────────────────────
+
+    fn prepare_session(
+        &self,
+        _session_name: &str,
+        _opts: &SessionSetupOptions,
+    ) -> Result<SessionSetupResult, MuxError> {
+        // Generate the KDL config that binds F1 to GoToTab 1.
+        let config_file = self.generate_session_config()?;
+        let config_path = config_file.path().to_string_lossy().to_string();
+
+        Ok(SessionSetupResult {
+            // Keep the temp file alive until the session ends.
+            temp_guards: vec![Box::new(config_file)],
+            // Tell the session launcher where to find the config.
+            extra_env: vec![("AH_ZELLIJ_CONFIG".to_string(), config_path)],
+        })
+    }
+
+    fn attach_or_switch_session(
+        &self,
+        _session_name: &str,
+        _dashboard_target: &str,
+    ) -> Result<AttachOutcome, MuxError> {
+        // Zellij's `start_session` blocks until the user detaches, so
+        // there's no separate attach step.
+        Ok(AttachOutcome::NotApplicable)
+    }
+
+    fn install_runtime_bindings(
+        &self,
+        _session_name: &str,
+        _dashboard_target: &str,
+    ) -> Result<(), MuxError> {
+        // Only act when running inside a Zellij session.
+        if std::env::var_os("ZELLIJ_SESSION_NAME").is_none() {
+            return Ok(());
+        }
+
+        // Rename the current tab to "ah-dashboard" so F1 GoToTabName can find it.
+        let output = Command::new("zellij")
+            .args(["action", "rename-tab", "ah-dashboard"])
+            .output()
+            .map_err(MuxError::Io)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(MuxError::CommandFailed(format!(
+                "zellij action rename-tab failed: {}",
+                stderr
+            )));
+        }
+
+        info!(
+            component = "ah-mux",
+            operation = "zellij_install_runtime_bindings",
+            "Installed Zellij runtime bindings (renamed tab to ah-dashboard)"
+        );
         Ok(())
     }
 }

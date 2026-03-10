@@ -502,6 +502,7 @@ impl Multiplexer for ITerm2Multiplexer {
             profile: opts.profile,
             init_command: opts.init_command,
             focus: true,
+            env: opts.env,
         };
         let window_id = self.open_window(&tab_opts)?;
 

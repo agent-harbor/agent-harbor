@@ -308,6 +308,111 @@ pub trait Multiplexer {
     fn wrap_command(&self, command: &str) -> String {
         command.to_string()
     }
+
+    // ── Session lifecycle (dashboard integration) ──────────────────
+
+    /// Pre-session setup performed before [`start_session`].
+    ///
+    /// Implementations can use this to:
+    /// - Generate configuration files (Zellij KDL config)
+    /// - Set server-global options (tmux truecolor `terminal-features`)
+    /// - Prepare any resources needed before the session starts
+    ///
+    /// Returns a [`SessionSetupResult`] containing temporary file guards
+    /// (kept alive until the session ends) and extra environment variables
+    /// to inject into the session.
+    fn prepare_session(
+        &self,
+        _session_name: &str,
+        _opts: &SessionSetupOptions,
+    ) -> Result<SessionSetupResult, MuxError> {
+        Ok(SessionSetupResult::default())
+    }
+
+    /// Post-`start_session` attach/switch logic.
+    ///
+    /// Called after [`start_session`] returns. Implementations that need to
+    /// attach a TTY to the session (e.g. tmux `attach-session` / `switch-client`)
+    /// perform that here. Multiplexers whose `start_session` already blocks
+    /// until detach (e.g. Zellij) return [`AttachOutcome::NotApplicable`].
+    ///
+    /// # Arguments
+    /// * `session_name` – the session to attach to
+    /// * `dashboard_target` – multiplexer-specific target string (e.g. `session:window`)
+    fn attach_or_switch_session(
+        &self,
+        _session_name: &str,
+        _dashboard_target: &str,
+    ) -> Result<AttachOutcome, MuxError> {
+        Ok(AttachOutcome::NotApplicable)
+    }
+
+    /// Install runtime key/mouse bindings inside a running session.
+    ///
+    /// Called by the dashboard process after it starts rendering. This is
+    /// where multiplexer-specific runtime configuration happens:
+    /// - tmux: F1 dashboard shortcut, ESC dead-pane fallback, mouse mode, truecolor
+    /// - Zellij: rename tab to `ah-dashboard`
+    ///
+    /// # Arguments
+    /// * `session_name` – current session name
+    /// * `dashboard_target` – multiplexer-specific target for the dashboard window/tab
+    fn install_runtime_bindings(
+        &self,
+        _session_name: &str,
+        _dashboard_target: &str,
+    ) -> Result<(), MuxError> {
+        Ok(())
+    }
+}
+
+/// Options for [`Multiplexer::prepare_session`].
+#[derive(Clone, Debug, Default)]
+pub struct SessionSetupOptions<'a> {
+    /// Command that switches the client back to the dashboard.
+    /// Used by tmux to bind F1, by Zellij to configure `GoToTab`.
+    pub dashboard_command: Option<&'a str>,
+    /// Working directory for the session.
+    pub cwd: Option<&'a std::path::Path>,
+    /// Extra environment variables to inject into the session.
+    pub env: Option<&'a [(&'a str, &'a str)]>,
+}
+
+/// Result of [`Multiplexer::prepare_session`].
+///
+/// Carries resources that must remain alive for the session duration and
+/// extra environment variables to merge into the session's env.
+#[derive(Default)]
+pub struct SessionSetupResult {
+    /// Temporary files (e.g. Zellij KDL config) whose lifetime must span the
+    /// session. Drop them after [`start_session`] / [`attach_or_switch_session`]
+    /// complete.
+    pub temp_guards: Vec<Box<dyn std::any::Any + Send>>,
+    /// Extra environment variables to inject into the session (e.g.
+    /// `AH_ZELLIJ_CONFIG`). Merged with the caller's env before
+    /// `start_session`.
+    pub extra_env: Vec<(String, String)>,
+}
+
+impl std::fmt::Debug for SessionSetupResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSetupResult")
+            .field("temp_guards_count", &self.temp_guards.len())
+            .field("extra_env", &self.extra_env)
+            .finish()
+    }
+}
+
+/// Outcome of [`Multiplexer::attach_or_switch_session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachOutcome {
+    /// Successfully attached; the user detached and control returned.
+    Attached,
+    /// Attach was skipped (e.g. no usable TTY). Contains a user-facing message.
+    Skipped(String),
+    /// Not applicable for this multiplexer (e.g. Zellij handles attach inside
+    /// `start_session`).
+    NotApplicable,
 }
 
 /// Test lifecycle trait for multiplexer implementations
@@ -459,6 +564,7 @@ mod tests {
             profile: None,
             init_command: None,
             focus: true,
+            env: None,
         };
         let result = mux.start_session("session-name", Some("echo hello"), &opts);
 
