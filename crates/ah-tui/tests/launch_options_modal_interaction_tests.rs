@@ -826,15 +826,15 @@ fn test_space_key_toggles_boolean_options() {
 
     writeln!(log, "Initial allow_egress value: {}", initial_allow_egress).expect("write log");
 
-    // Navigate to the allow_egress option (index 5)
+    // Navigate to the allow_egress option (index 6)
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 5; // allow_egress option
+            view_model.selected_option_index = 6; // allow_egress option
             view_model.active_column = LaunchOptionsColumn::Options;
         }
     }
 
-    writeln!(log, "Navigated to allow_egress option (index 5)").expect("write log");
+    writeln!(log, "Navigated to allow_egress option (index 6)").expect("write log");
 
     // Press Space key to toggle the boolean value
     let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
@@ -928,7 +928,7 @@ fn test_enter_key_saves_and_closes_like_a_key() {
     // Modify some config values using Space key to toggle
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 5; // allow_egress
+            view_model.selected_option_index = 6; // allow_egress
             view_model.active_column = LaunchOptionsColumn::Options;
         }
     }
@@ -1580,7 +1580,7 @@ fn test_space_on_agent_ui_style_opens_enum_popup() {
 
     writeln!(log, "Opened launch options modal").expect("write log");
 
-    // Navigate to "Agent UI Style" option (index 12)
+    // Navigate to "Agent UI Style" option (index 13)
     // Option indices in the modal (including headers):
     // 0: "Sandbox & Environment" header
     // 1: "Sandbox Profile"
@@ -1593,17 +1593,17 @@ fn test_space_on_agent_ui_style_opens_enum_popup() {
     // 8: "Allow Web Search"
     // 9: "Agent Configuration" header
     // 10: "Interactive Mode"
-    // 11: "Output Format"
-    // 12: "Agent UI Style" <- Target
-    // 13: "Record Session"
+    // 12: "Output Format"
+    // 13: "Agent UI Style" <- Target
+    // 14: "Record Session"
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 12; // Agent UI Style
+            view_model.selected_option_index = 13; // Agent UI Style
             view_model.active_column = LaunchOptionsColumn::Options;
 
             writeln!(
                 log,
-                "Set selected_option_index to 12 (Agent UI Style), current agent_ui_style={}",
+                "Set selected_option_index to 13 (Agent UI Style), current agent_ui_style={}",
                 view_model.config.agent_ui_style
             )
             .expect("write log");
@@ -1649,8 +1649,8 @@ fn test_space_on_agent_ui_style_opens_enum_popup() {
 
     let (popup_options, popup_option_index) = popup_info.unwrap();
     assert_eq!(
-        popup_option_index, 12,
-        "Popup should be associated with option index 12 (log: {log_hint})"
+        popup_option_index, 13,
+        "Popup should be associated with option index 13 (log: {log_hint})"
     );
     assert!(
         popup_options.contains(&"Native".to_string()),
@@ -1706,17 +1706,17 @@ fn test_space_on_record_session_toggles_boolean() {
     )
     .expect("write log");
 
-    // Navigate to "Record Session" option (index 15)
-    // Note: After adding Task Executor (13) and Node.js Interpreter (14),
-    // Record Session moved from index 13 to 15
+    // Navigate to "Record Session" option (index 16)
+    // Note: After adding Starting Point (4), Task Executor (14), and Node.js Interpreter (15),
+    // Record Session moved from index 13 to 16
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 15; // Record Session
+            view_model.selected_option_index = 16; // Record Session
             view_model.active_column = LaunchOptionsColumn::Options;
         }
     }
 
-    writeln!(log, "Navigated to Record Session option (index 15)").expect("write log");
+    writeln!(log, "Navigated to Record Session option (index 16)").expect("write log");
 
     // Press Space key to toggle the boolean value
     let space_key = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::empty());
@@ -1800,10 +1800,10 @@ fn test_agent_ui_style_enum_selection_updates_config() {
 
     writeln!(log, "Opened launch options modal").expect("write log");
 
-    // Navigate to "Agent UI Style" option (index 12) and open popup
+    // Navigate to "Agent UI Style" option (index 13) and open popup
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 12;
+            view_model.selected_option_index = 13;
             view_model.active_column = LaunchOptionsColumn::Options;
         }
     }
@@ -1911,24 +1911,26 @@ fn test_option_index_to_config_field_mapping() {
 
     // Define test cases: (index, field_name, expected_behavior)
     // Behavior: "toggle" for boolean, "popup" for enum, "skip" for headers/non-editable
-    // Note: Indices updated after adding Task Executor (13) and Node.js Interpreter (14)
+    // Note: Indices updated after adding Starting Point (4), Task Executor (14),
+    // and Node.js Interpreter (15)
     let test_cases = vec![
         (0, "Sandbox & Environment header", "skip"),
         (1, "sandbox_profile", "popup"),
         (2, "working_copy_mode", "popup"),
         (3, "fs_snapshots", "popup"),
-        (4, "devcontainer_path", "skip"), // Text field, not toggle/popup
-        (5, "allow_egress", "toggle"),
-        (6, "allow_containers", "toggle"),
-        (7, "allow_vms", "toggle"),
-        (8, "allow_web_search", "toggle"),
-        (9, "Agent Configuration header", "skip"),
-        (10, "interactive_mode", "toggle"),
-        (11, "output_format", "popup"),
-        (12, "agent_ui_style", "popup"),
-        (13, "task_executor", "popup"), // NEW: Task Executor engine selection
-        (14, "nodejs_interpreter", "popup"), // NEW: Node.js interpreter selection
-        (15, "record_output", "toggle"), // Was index 13, now 15
+        (4, "starting_point", "popup"),
+        (5, "devcontainer_path", "skip"), // Text field, not toggle/popup
+        (6, "allow_egress", "toggle"),
+        (7, "allow_containers", "toggle"),
+        (8, "allow_vms", "toggle"),
+        (9, "allow_web_search", "toggle"),
+        (10, "Agent Configuration header", "skip"),
+        (11, "interactive_mode", "toggle"),
+        (12, "output_format", "popup"),
+        (13, "agent_ui_style", "popup"),
+        (14, "task_executor", "popup"),
+        (15, "nodejs_interpreter", "popup"),
+        (16, "record_output", "toggle"),
     ];
 
     for (index, field_name, expected_behavior) in test_cases {
@@ -2073,15 +2075,15 @@ fn test_space_on_task_executor_opens_enum_popup() {
 
     writeln!(log, "Opened launch options modal").expect("write log");
 
-    // Navigate to "Task Executor" option (index 13)
+    // Navigate to "Task Executor" option (index 14)
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 13; // Task Executor
+            view_model.selected_option_index = 14; // Task Executor
             view_model.active_column = LaunchOptionsColumn::Options;
 
             writeln!(
                 log,
-                "Set selected_option_index to 13 (Task Executor), current task_executor={:?}",
+                "Set selected_option_index to 14 (Task Executor), current task_executor={:?}",
                 view_model.config.task_executor
             )
             .expect("write log");
@@ -2127,8 +2129,8 @@ fn test_space_on_task_executor_opens_enum_popup() {
 
     let (popup_options, popup_option_index) = popup_info.unwrap();
     assert_eq!(
-        popup_option_index, 13,
-        "Popup should be associated with option index 13 (log: {log_hint})"
+        popup_option_index, 14,
+        "Popup should be associated with option index 14 (log: {log_hint})"
     );
     assert!(
         popup_options.contains(&"Native".to_string()),
@@ -2184,10 +2186,10 @@ fn test_task_executor_enum_selection_updates_config() {
 
     writeln!(log, "Initial task_executor: {:?}", initial_task_executor).expect("write log");
 
-    // Navigate to "Task Executor" option (index 13) and open popup
+    // Navigate to "Task Executor" option (index 14) and open popup
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 13;
+            view_model.selected_option_index = 14;
             view_model.active_column = LaunchOptionsColumn::Options;
         }
     }
@@ -2295,15 +2297,15 @@ fn test_space_on_nodejs_interpreter_opens_enum_popup() {
 
     writeln!(log, "Opened launch options modal").expect("write log");
 
-    // Navigate to "Node.js Interpreter" option (index 14)
+    // Navigate to "Node.js Interpreter" option (index 15)
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 14; // Node.js Interpreter
+            view_model.selected_option_index = 15; // Node.js Interpreter
             view_model.active_column = LaunchOptionsColumn::Options;
 
             writeln!(
                 log,
-                "Set selected_option_index to 14 (Node.js Interpreter), current nodejs_interpreter={:?}",
+                "Set selected_option_index to 15 (Node.js Interpreter), current nodejs_interpreter={:?}",
                 view_model.config.nodejs_interpreter
             )
             .expect("write log");
@@ -2349,8 +2351,8 @@ fn test_space_on_nodejs_interpreter_opens_enum_popup() {
 
     let (popup_options, popup_option_index) = popup_info.unwrap();
     assert_eq!(
-        popup_option_index, 14,
-        "Popup should be associated with option index 14 (log: {log_hint})"
+        popup_option_index, 15,
+        "Popup should be associated with option index 15 (log: {log_hint})"
     );
     assert!(
         popup_options.contains(&"Auto".to_string()),
@@ -2412,10 +2414,10 @@ fn test_nodejs_interpreter_enum_selection_updates_config() {
     )
     .expect("write log");
 
-    // Navigate to "Node.js Interpreter" option (index 14) and open popup
+    // Navigate to "Node.js Interpreter" option (index 15) and open popup
     if let Some(modal) = &mut vm.active_modal {
         if let ah_tui::view_model::ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 14;
+            view_model.selected_option_index = 15;
             view_model.active_column = LaunchOptionsColumn::Options;
         }
     }

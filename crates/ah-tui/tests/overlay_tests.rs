@@ -265,11 +265,11 @@ fn launch_options_esc_dismissal_priority() {
     );
     writeln!(log, "Opened LaunchOptions modal").expect("write log");
 
-    // Navigate to "Agent UI Style" (index 12, an enum field) and open the
+    // Navigate to "Agent UI Style" (index 13, an enum field) and open the
     // inline popup via Space.
     if let Some(modal) = &mut vm.active_modal {
         if let ModalType::LaunchOptions { view_model } = &mut modal.modal_type {
-            view_model.selected_option_index = 12; // Agent UI Style
+            view_model.selected_option_index = 13; // Agent UI Style
             view_model.active_column = LaunchOptionsColumn::Options;
         }
     }

@@ -248,6 +248,12 @@ fn get_renderable_options<'a>(config: &AdvancedLaunchOptions) -> Vec<RenderableO
         indent: 1,
     });
     options.push(RenderableOption {
+        label: "Starting Point",
+        value: config.starting_point.clone(),
+        is_header: false,
+        indent: 1,
+    });
+    options.push(RenderableOption {
         label: "Devcontainer Path/Tag",
         value: config.devcontainer_path.clone(),
         is_header: false,
