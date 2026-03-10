@@ -3,6 +3,7 @@
 
 use crate::repo::resolve_repository_path;
 use crate::sandbox::{parse_bool_flag, prepare_workspace_with_fallback};
+use crate::tmux_socket::{candidate_agent_harbor_tmux_sockets, task_launch_tmux_socket_for_repo};
 use ah_agents::mcp_config::load_mcp_config_file;
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_core::WorkingCopyMode;
@@ -28,6 +29,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 #[cfg(test)]
 use tui_testing::TestedTerminalProgram;
 
@@ -584,7 +586,10 @@ impl TaskCreateArgs {
             let prepared_workspace = self
                 .plan_workspace(repo.root(), fs_snapshots.clone())
                 .await?;
-            let working_copy_mode = Self::map_working_copy_mode(prepared_workspace.working_copy);
+            let launch_repository_root =
+                Self::task_manager_launch_repository(repo.root(), &prepared_workspace);
+            let launch_working_copy_mode =
+                Self::task_manager_launch_working_copy_mode(&prepared_workspace);
 
             // Initialize database manager
             let db_manager = DatabaseManager::new().await.context("Failed to initialize database")?;
@@ -651,10 +656,10 @@ impl TaskCreateArgs {
             let provider_name = Self::provider_name(prepared_workspace.provider.clone());
             let mut launch_params = TaskLaunchParams::builder()
                 .starting_point(StartingPoint::RepositoryBranch {
-                    repository: repo.root().to_string_lossy().to_string(),
+                    repository: launch_repository_root,
                     branch: actual_branch_name.clone(),
                 })
-                .working_copy_mode(working_copy_mode)
+                .working_copy_mode(launch_working_copy_mode)
                 .description(processed_prompt.clone())
                 .agents(agent_choices.clone())
                 .agent_type(primary_agent.agent.software)
@@ -724,33 +729,48 @@ impl TaskCreateArgs {
                 .build()
                 .map_err(|e| anyhow::anyhow!("Invalid launch parameters: {}", e))?;
 
-            // Launch task via task manager (local with mock fallback)
+            let launch_tmux_socket = task_launch_tmux_socket_for_repo(repo.root());
+            if std::env::var("AH_TMUX_SOCKET").ok().as_deref() != Some(launch_tmux_socket.as_str())
+            {
+                tracing::info!(
+                    repo_root = %repo.root().display(),
+                    tmux_socket = %launch_tmux_socket,
+                    "Using Agent Harbor tmux socket for CLI task launch"
+                );
+                #[allow(clippy::disallowed_methods)]
+                {
+                    std::env::set_var("AH_TMUX_SOCKET", &launch_tmux_socket);
+                }
+            }
+
+            // Launch task via task manager.
             let force_mock = std::env::var("AH_TASK_FORCE_MOCK_MANAGER")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes"))
                 .unwrap_or(false);
-            let mut manager: Arc<dyn CoreTaskManager> = if force_mock {
+            let manager: Arc<dyn CoreTaskManager> = if force_mock {
                 Arc::new(MockRestClient::new())
             } else {
                 create_task_manager_no_recording()
                     .await
                     .map_err(|e| anyhow::anyhow!(e))
-                    .unwrap_or_else(|err| {
-                        tracing::warn!(error = %err, "Falling back to mock task manager");
-                        Arc::new(MockRestClient::new()) as Arc<dyn CoreTaskManager>
-                    })
+                    .context("Failed to initialize local task manager")?
             };
 
-            let mut launch_result = manager.launch_task(launch_params.clone()).await;
-            if matches!(launch_result, TaskLaunchResult::Failure { .. }) && !force_mock {
-                let fallback = Arc::new(MockRestClient::new()) as Arc<dyn CoreTaskManager>;
-                launch_result = fallback.launch_task(launch_params.clone()).await;
-                manager = fallback;
-            }
+            let launch_result = manager.launch_task(launch_params.clone()).await;
+
+            let launched_working_dir = match &launch_result {
+                TaskLaunchResult::Success {
+                    session_ids,
+                    working_dirs,
+                } if !session_ids.is_empty() => working_dirs.first().cloned(),
+                TaskLaunchResult::Success { .. } => None,
+                TaskLaunchResult::Failure { .. } => None,
+            };
 
             let session_ids = match launch_result {
-                TaskLaunchResult::Success { ref session_ids, .. } if !session_ids.is_empty() => {
-                    session_ids.clone()
-                }
+                TaskLaunchResult::Success {
+                    ref session_ids, ..
+                } if !session_ids.is_empty() => session_ids.clone(),
                 TaskLaunchResult::Success { .. } => vec![session_id.clone()],
                 TaskLaunchResult::Failure { ref error } => {
                     anyhow::bail!("Failed to launch task via task manager: {}", error);
@@ -760,10 +780,20 @@ impl TaskCreateArgs {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| session_id.clone());
-            let launched_tmux_pane = discover_launched_tmux_pane(&[
-                effective_session_id.as_str(),
-                session_id.as_str(),
-            ]);
+            let mut tmux_match_terms = vec![effective_session_id.clone(), session_id.clone()];
+            if let Some(workspace_path) = launched_working_dir
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string())
+                .or_else(|| Some(prepared_workspace.exec_path.to_string_lossy().to_string()))
+            {
+                if !workspace_path.trim().is_empty()
+                    && !tmux_match_terms.iter().any(|term| term == &workspace_path)
+                {
+                    tmux_match_terms.push(workspace_path);
+                }
+            }
+            let tmux_match_refs: Vec<&str> = tmux_match_terms.iter().map(String::as_str).collect();
+            let launched_tmux_pane = discover_launched_tmux_pane(&tmux_match_refs);
 
             // Create session record
             let mut workspace_meta = serde_json::json!({
@@ -772,7 +802,10 @@ impl TaskCreateArgs {
                 "cleanup_token": prepared_workspace.cleanup_token,
                 "fs_snapshots_flag": Self::fs_snapshot_flag(fs_snapshots.clone()),
                 "multiplexer": "tmux",
-                "tmux_socket": ah_mux::tmux::resolve_tmux_socket(),
+                "tmux_socket": launched_tmux_pane
+                    .as_ref()
+                    .map(|meta| meta.socket.clone())
+                    .unwrap_or_else(ah_mux::tmux::resolve_tmux_socket),
             });
             if let (Some(tmux_meta), Some(meta_obj)) =
                 (launched_tmux_pane.as_ref(), workspace_meta.as_object_mut())
@@ -812,7 +845,10 @@ impl TaskCreateArgs {
                 pid_agent: None,
                 status: "created".to_string(),
                 log_path: None,
-                workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
+                workspace_path: launched_working_dir
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .or_else(|| Some(prepared_workspace.exec_path.to_string_lossy().to_string())),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 ended_at: None,
                 agent_config: Some(agent_meta.to_string()),
@@ -1109,12 +1145,29 @@ impl TaskCreateArgs {
         format!("{:?}", kind).to_lowercase()
     }
 
-    /// Map filesystem working copy to task manager mode.
-    fn map_working_copy_mode(mode: ah_fs_snapshots::WorkingCopyMode) -> WorkingCopyMode {
-        match mode {
-            ah_fs_snapshots::WorkingCopyMode::InPlace => WorkingCopyMode::InPlace,
-            _ => WorkingCopyMode::Auto,
+    /// Choose the repository root the task manager should launch from.
+    ///
+    /// `ah task create` prepares the workspace before delegating to the local task manager,
+    /// so downstream launches must target the prepared exec path rather than the source repo.
+    fn task_manager_launch_repository(
+        repo_root: &Path,
+        prepared_workspace: &PreparedWorkspace,
+    ) -> String {
+        if prepared_workspace.exec_path == repo_root {
+            repo_root.to_string_lossy().to_string()
+        } else {
+            prepared_workspace.exec_path.to_string_lossy().to_string()
         }
+    }
+
+    /// The task manager should treat the prepared exec path as the final workspace.
+    ///
+    /// Using `InPlace` here prevents the local task manager and nested `ah agent start`
+    /// launches from trying to snapshot the repository a second time.
+    fn task_manager_launch_working_copy_mode(
+        _prepared_workspace: &PreparedWorkspace,
+    ) -> WorkingCopyMode {
+        WorkingCopyMode::InPlace
     }
 
     /// Convert parsed agent selections to domain AgentChoice entries.
@@ -1607,25 +1660,44 @@ impl TaskCreateArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LaunchedTmuxPaneMetadata {
+    socket: String,
     session_name: String,
     window_index: i64,
     pane_id: String,
 }
 
 fn discover_launched_tmux_pane(match_terms: &[&str]) -> Option<LaunchedTmuxPaneMetadata> {
-    let socket = ah_mux::tmux::resolve_tmux_socket();
-    match list_tmux_panes_for_launch_metadata(&socket) {
-        Ok(panes) => parse_launched_tmux_pane_listing(&panes, match_terms),
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                socket = %socket,
-                session_id = match_terms.first().copied().unwrap_or(""),
-                "Failed to inspect tmux panes for launched task metadata"
-            );
-            None
+    let sockets = candidate_agent_harbor_tmux_sockets(Some(&ah_mux::tmux::resolve_tmux_socket()));
+
+    for attempt in 0..20 {
+        for socket in &sockets {
+            match list_tmux_panes_for_launch_metadata(socket) {
+                Ok(panes) => {
+                    if let Some(pane) =
+                        parse_launched_tmux_pane_listing(&panes, socket, match_terms)
+                    {
+                        return Some(pane);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        socket = %socket,
+                        session_id = match_terms.first().copied().unwrap_or(""),
+                        attempt,
+                        "Failed to inspect tmux panes for launched task metadata"
+                    );
+                }
+            }
+        }
+
+        if attempt < 19 {
+            // ZFS/COW launches can take longer to materialize their tmux panes.
+            std::thread::sleep(Duration::from_millis(150));
         }
     }
+
+    None
 }
 
 fn list_tmux_panes_for_launch_metadata(socket: &str) -> Result<String> {
@@ -1636,7 +1708,7 @@ fn list_tmux_panes_for_launch_metadata(socket: &str) -> Result<String> {
             "list-panes",
             "-a",
             "-F",
-            "#{session_name}\t#{window_index}\t#{pane_id}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
+            "#{session_name}\t#{window_index}\t#{pane_id}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}\t#{pane_current_path}",
         ])
         .output()
         .with_context(|| format!("Failed to execute tmux on socket {socket}"))?;
@@ -1659,10 +1731,11 @@ fn list_tmux_panes_for_launch_metadata(socket: &str) -> Result<String> {
 
 fn parse_launched_tmux_pane_listing(
     panes: &str,
+    socket: &str,
     match_terms: &[&str],
 ) -> Option<LaunchedTmuxPaneMetadata> {
     for line in panes.lines() {
-        let mut parts = line.splitn(7, '\t');
+        let mut parts = line.splitn(8, '\t');
         let session_name = parts.next()?.trim();
         let window_index = parts.next()?.trim();
         let pane_id = parts.next()?.trim();
@@ -1670,6 +1743,7 @@ fn parse_launched_tmux_pane_listing(
         let start_command = parts.next().unwrap_or_default();
         let tagged_task_id = parts.next().unwrap_or_default().trim();
         let tagged_session_id = parts.next().unwrap_or_default().trim();
+        let current_path = parts.next().unwrap_or_default().trim();
 
         if session_name.is_empty() || window_index.is_empty() || pane_id.is_empty() {
             continue;
@@ -1679,10 +1753,12 @@ fn parse_launched_tmux_pane_listing(
             .iter()
             .filter(|term| !term.trim().is_empty())
             .any(|term| *term == tagged_task_id || *term == tagged_session_id);
-        let matches_by_text = match_terms
-            .iter()
-            .filter(|term| !term.trim().is_empty())
-            .any(|term| pane_title.contains(term) || start_command.contains(term));
+        let matches_by_text =
+            match_terms.iter().filter(|term| !term.trim().is_empty()).any(|term| {
+                pane_title.contains(term)
+                    || start_command.contains(term)
+                    || current_path.contains(term)
+            });
 
         if !(matches_by_tag || matches_by_text) {
             continue;
@@ -1693,6 +1769,7 @@ fn parse_launched_tmux_pane_listing(
         };
 
         return Some(LaunchedTmuxPaneMetadata {
+            socket: socket.to_string(),
             session_name: session_name.to_string(),
             window_index,
             pane_id: pane_id.to_string(),
@@ -1940,16 +2017,17 @@ mod tests {
     #[test]
     fn launched_tmux_pane_listing_matches_agent_harbor_tags() {
         let panes = concat!(
-            "agents-first\t1\t%11\tbash\tbash\t\t\n",
-            "agents-first\t2\t%17\tah-task-session-123\tcodex\tbase-task-123\tsession-123\n",
+            "agents-first\t1\t%11\tbash\tbash\t\t\t/workspace/repo\n",
+            "agents-first\t2\t%17\tah-task-session-123\tcodex\tbase-task-123\tsession-123\t/workspace/repo\n",
         );
 
-        let pane = parse_launched_tmux_pane_listing(panes, &["session-123"])
+        let pane = parse_launched_tmux_pane_listing(panes, "agent-harbor-dev", &["session-123"])
             .expect("pane metadata from tagged listing");
 
         assert_eq!(
             pane,
             LaunchedTmuxPaneMetadata {
+                socket: "agent-harbor-dev".to_string(),
                 session_name: "agents-first".to_string(),
                 window_index: 2,
                 pane_id: "%17".to_string(),
@@ -1961,16 +2039,37 @@ mod tests {
     #[test]
     fn launched_tmux_pane_listing_matches_title_without_tags() {
         let panes = concat!(
-            "agents-first\t1\t%11\tbash\tbash\t\t\n",
-            "agents-first\t4\t%22\tah-task-session-456\tah agent session-456\t\t\n",
+            "agents-first\t1\t%11\tbash\tbash\t\t\t/workspace/repo\n",
+            "agents-first\t4\t%22\tah-task-session-456\tah agent session-456\t\t\t/workspace/repo\n",
         );
 
-        let pane = parse_launched_tmux_pane_listing(panes, &["session-456"])
+        let pane = parse_launched_tmux_pane_listing(panes, "agent-harbor-dev", &["session-456"])
             .expect("pane metadata from titled listing");
 
+        assert_eq!(pane.socket, "agent-harbor-dev");
         assert_eq!(pane.session_name, "agents-first");
         assert_eq!(pane.window_index, 4);
         assert_eq!(pane.pane_id, "%22");
+    }
+
+    #[test]
+    fn launched_tmux_pane_listing_matches_workspace_path_without_tags() {
+        let panes = concat!(
+            "agents-first\t1\t%11\tbash\tbash\t\t\t/workspace/repo\n",
+            "agents-first\t6\t%31\tbash\tcodex --cwd /tmp/ah-zfs-clones/repo\t\t\t/tmp/ah-zfs-clones/repo\n",
+        );
+
+        let pane = parse_launched_tmux_pane_listing(
+            panes,
+            "agent-harbor-dev",
+            &["/tmp/ah-zfs-clones/repo"],
+        )
+        .expect("pane metadata from workspace path");
+
+        assert_eq!(pane.socket, "agent-harbor-dev");
+        assert_eq!(pane.session_name, "agents-first");
+        assert_eq!(pane.window_index, 6);
+        assert_eq!(pane.pane_id, "%31");
     }
 
     /// Tests task create records workspace metadata in database.
@@ -2198,6 +2297,46 @@ mod tests {
         assert!(!protected.contains(&"feature-x"));
         assert!(!protected.contains(&"bugfix"));
         assert!(!protected.contains(&"develop"));
+    }
+
+    #[test]
+    fn task_manager_launch_repository_uses_prepared_exec_path() {
+        let repo_root = Path::new("/repo/source");
+        let prepared_workspace = PreparedWorkspace {
+            exec_path: PathBuf::from("/tmp/ah-prepared/repo/source"),
+            working_copy: ah_fs_snapshots::WorkingCopyMode::CowOverlay,
+            provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+            cleanup_token: "cleanup-token".to_string(),
+        };
+
+        let launch_repository =
+            TaskCreateArgs::task_manager_launch_repository(repo_root, &prepared_workspace);
+
+        assert_eq!(launch_repository, "/tmp/ah-prepared/repo/source");
+        assert_eq!(
+            TaskCreateArgs::task_manager_launch_working_copy_mode(&prepared_workspace),
+            WorkingCopyMode::InPlace
+        );
+    }
+
+    #[test]
+    fn task_manager_launch_repository_keeps_in_place_repo_root() {
+        let repo_root = Path::new("/repo/source");
+        let prepared_workspace = PreparedWorkspace {
+            exec_path: repo_root.to_path_buf(),
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            provider: ah_fs_snapshots::SnapshotProviderKind::Git,
+            cleanup_token: "cleanup-token".to_string(),
+        };
+
+        let launch_repository =
+            TaskCreateArgs::task_manager_launch_repository(repo_root, &prepared_workspace);
+
+        assert_eq!(launch_repository, "/repo/source");
+        assert_eq!(
+            TaskCreateArgs::task_manager_launch_working_copy_mode(&prepared_workspace),
+            WorkingCopyMode::InPlace
+        );
     }
 
     /// Tests task files and metadata commits options validation.

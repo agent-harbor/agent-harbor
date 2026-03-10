@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use crate::tmux_socket::candidate_agent_harbor_tmux_sockets;
 use ah_core::DatabaseManager;
 use ah_local_db::{
     Database, RepoStore, SessionRecord, SessionStore, TaskLaunchParamsStore, TenantContext,
@@ -907,38 +908,48 @@ fn parse_local_runtime_metadata(raw: Option<&str>) -> Result<LocalRuntimeMetadat
 
 fn resolve_local_tmux_target(session: &SessionRecord) -> Result<LocalTmuxTarget> {
     let metadata = parse_local_runtime_metadata(session.runtime_config.as_deref())?;
-    let mut sockets = Vec::new();
-
-    if let Some(socket) = metadata.tmux_socket.clone().filter(|value| !value.trim().is_empty()) {
-        sockets.push(socket);
-    }
-
-    let default_socket = ah_mux::tmux::resolve_tmux_socket();
-    if !sockets.iter().any(|socket| socket == &default_socket) {
-        sockets.push(default_socket);
-    }
-
-    if let Some(pane_id) = stored_tmux_pane_id(session, &metadata) {
-        if let Some(socket) = sockets.first() {
-            return Ok(LocalTmuxTarget {
-                socket: socket.clone(),
-                pane_id,
-            });
-        }
-    }
-
+    let stored_pane_id = stored_tmux_pane_id(session, &metadata);
     let match_terms = local_tmux_match_terms(session);
+    let attempts = local_tmux_target_resolution_attempts(session);
     let mut last_error = None;
-    for socket in sockets {
-        match list_tmux_panes(&socket) {
-            Ok(panes) => {
-                if let Some(pane_id) = find_tmux_pane_for_terms(&panes, &match_terms) {
-                    return Ok(LocalTmuxTarget { socket, pane_id });
+
+    for attempt in 0..attempts {
+        let sockets = candidate_agent_harbor_tmux_sockets(metadata.tmux_socket.as_deref());
+
+        if let Some(pane_id) = stored_pane_id.as_ref() {
+            for socket in &sockets {
+                if tmux_pane_exists(socket, pane_id) {
+                    return Ok(LocalTmuxTarget {
+                        socket: socket.clone(),
+                        pane_id: pane_id.clone(),
+                    });
                 }
             }
-            Err(error) => {
-                last_error = Some(error);
+            if attempt + 1 == attempts {
+                if let Some(socket) = sockets.first() {
+                    return Ok(LocalTmuxTarget {
+                        socket: socket.clone(),
+                        pane_id: pane_id.clone(),
+                    });
+                }
             }
+        }
+
+        for socket in sockets {
+            match list_tmux_panes(&socket) {
+                Ok(panes) => {
+                    if let Some(pane_id) = find_tmux_pane_for_terms(&panes, &match_terms) {
+                        return Ok(LocalTmuxTarget { socket, pane_id });
+                    }
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        if attempt + 1 < attempts {
+            std::thread::sleep(std::time::Duration::from_millis(150));
         }
     }
 
@@ -952,6 +963,14 @@ fn resolve_local_tmux_target(session: &SessionRecord) -> Result<LocalTmuxTarget>
     );
 }
 
+fn local_tmux_target_resolution_attempts(session: &SessionRecord) -> usize {
+    if session.ended_at.is_none() && matches!(session.status.as_str(), "created" | "running") {
+        20
+    } else {
+        1
+    }
+}
+
 fn stored_tmux_pane_id(session: &SessionRecord, metadata: &LocalRuntimeMetadata) -> Option<String> {
     session
         .pane_left
@@ -962,12 +981,32 @@ fn stored_tmux_pane_id(session: &SessionRecord, metadata: &LocalRuntimeMetadata)
         .map(ToOwned::to_owned)
 }
 
+fn tmux_pane_exists(socket: &str, pane_id: &str) -> bool {
+    run_tmux_command(
+        socket,
+        &["display-message", "-p", "-t", pane_id, "#{pane_id}"],
+    )
+    .map(|value| value.trim() == pane_id)
+    .unwrap_or(false)
+}
+
 fn local_tmux_match_terms(session: &SessionRecord) -> Vec<String> {
     let mut terms = vec![session.id.clone()];
 
     if let Some(task_id) = &session.task_id {
         if !terms.iter().any(|term| term == task_id) {
             terms.push(task_id.clone());
+        }
+    }
+
+    if let Some(workspace_path) = session
+        .workspace_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if !terms.iter().any(|term| term == workspace_path) {
+            terms.push(workspace_path.to_string());
         }
     }
 
@@ -981,20 +1020,21 @@ fn list_tmux_panes(socket: &str) -> Result<String> {
             "list-panes",
             "-a",
             "-F",
-            "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
+            "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}\t#{pane_current_path}",
         ],
     )
 }
 
 fn find_tmux_pane_for_terms(panes: &str, match_terms: &[String]) -> Option<String> {
     for line in panes.lines() {
-        let mut parts = line.splitn(6, '\t');
+        let mut parts = line.splitn(7, '\t');
         let pane_id = parts.next()?.trim();
         let _window_target = parts.next().unwrap_or_default();
         let pane_title = parts.next().unwrap_or_default();
         let start_command = parts.next().unwrap_or_default();
         let tagged_task_id = parts.next().unwrap_or_default().trim();
         let tagged_session_id = parts.next().unwrap_or_default().trim();
+        let current_path = parts.next().unwrap_or_default().trim();
 
         if pane_id.is_empty() {
             continue;
@@ -1003,9 +1043,9 @@ fn find_tmux_pane_for_terms(panes: &str, match_terms: &[String]) -> Option<Strin
         let matched_by_tags = match_terms
             .iter()
             .any(|term| tagged_task_id == term || tagged_session_id == term);
-        let matched_by_text = match_terms
-            .iter()
-            .any(|term| pane_title.contains(term) || start_command.contains(term));
+        let matched_by_text = match_terms.iter().any(|term| {
+            pane_title.contains(term) || start_command.contains(term) || current_path.contains(term)
+        });
 
         if matched_by_tags || matched_by_text {
             return Some(pane_id.to_string());
@@ -1434,11 +1474,22 @@ mod tests {
     #[test]
     fn find_tmux_pane_for_terms_matches_agent_harbor_tags() {
         let panes = concat!(
-            "%7\tah:3\tah-task-session-newer\tcodex start\tbase-task\tsession-newer\n",
-            "%8\tah:4\tother-pane\tother start\tother-task\tother-session\n"
+            "%7\tah:3\tah-task-session-newer\tcodex start\tbase-task\tsession-newer\t/workspace/repo\n",
+            "%8\tah:4\tother-pane\tother start\tother-task\tother-session\t/workspace/other\n"
         );
 
         let pane_id = find_tmux_pane_for_terms(panes, &["session-newer".to_string()]);
+        assert_eq!(pane_id.as_deref(), Some("%7"));
+    }
+
+    #[test]
+    fn find_tmux_pane_for_terms_matches_workspace_path() {
+        let panes = concat!(
+            "%7\tah:3\tbash\tcodex start\t\t\t/tmp/ah-zfs-clones/repo\n",
+            "%8\tah:4\tother-pane\tother start\tother-task\tother-session\t/workspace/other\n"
+        );
+
+        let pane_id = find_tmux_pane_for_terms(panes, &["/tmp/ah-zfs-clones/repo".to_string()]);
         assert_eq!(pane_id.as_deref(), Some("%7"));
     }
 
@@ -1485,6 +1536,39 @@ mod tests {
         let current = "two\nthree\nfour\n";
 
         assert_eq!(tmux_capture_delta(previous, current), "four\n");
+    }
+
+    #[test]
+    fn local_tmux_target_resolution_retries_for_live_sessions() {
+        let live_session = SessionRecord {
+            id: "live-session".to_string(),
+            task_id: None,
+            repo_id: None,
+            workspace_id: None,
+            agent_id: None,
+            runtime_id: None,
+            multiplexer_kind: Some("tmux".to_string()),
+            mux_session: None,
+            mux_window: None,
+            pane_left: None,
+            pane_right: None,
+            pid_agent: None,
+            status: "created".to_string(),
+            log_path: None,
+            workspace_path: None,
+            started_at: "2026-03-02T00:00:00Z".to_string(),
+            ended_at: None,
+            agent_config: None,
+            runtime_config: None,
+        };
+        let ended_session = SessionRecord {
+            status: "exited".to_string(),
+            ended_at: Some("2026-03-02T00:00:01Z".to_string()),
+            ..live_session.clone()
+        };
+
+        assert_eq!(local_tmux_target_resolution_attempts(&live_session), 20);
+        assert_eq!(local_tmux_target_resolution_attempts(&ended_session), 1);
     }
 
     #[tokio::test]
