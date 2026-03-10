@@ -36,9 +36,61 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Args, Subcommand};
 
+/// Parse cost weights from a "time:space:predictability" string.
+///
+/// The format is three colon-separated floating-point numbers representing
+/// the relative importance of time (launch speed), space (storage footprint),
+/// and predictability (workspace cleanliness) respectively.
+///
+/// # Errors
+///
+/// Returns an error if the string does not contain exactly three colon-separated
+/// values, or if any value cannot be parsed as an `f64`.
+///
+/// # Examples
+///
+/// ```
+/// # use ah_cli::starting_points::parse_cost_weights;
+/// let (t, s, p) = parse_cost_weights("1.0:0.5:2.0").unwrap();
+/// assert_eq!(t, 1.0);
+/// assert_eq!(s, 0.5);
+/// assert_eq!(p, 2.0);
+/// ```
+pub fn parse_cost_weights(s: &str) -> Result<(f64, f64, f64)> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 {
+        anyhow::bail!(
+            "Invalid cost-weights format '{}'. Expected 'time:space:predictability' \
+             (e.g. '1.0:0.5:2.0')",
+            s
+        );
+    }
+    let time: f64 = parts[0]
+        .trim()
+        .parse()
+        .context("Invalid time weight: must be a floating-point number")?;
+    let space: f64 = parts[1]
+        .trim()
+        .parse()
+        .context("Invalid space weight: must be a floating-point number")?;
+    let predictability: f64 = parts[2]
+        .trim()
+        .parse()
+        .context("Invalid predictability weight: must be a floating-point number")?;
+    Ok((time, space, predictability))
+}
+
 /// Starting-point management commands.
 #[derive(Debug, Clone, Args)]
 pub struct StartingPointsArgs {
+    /// Override cost weights for automatic starting point selection.
+    ///
+    /// Format: "time:space:predictability" (e.g. "1.0:0.5:2.0").
+    /// These weights control the relative importance of launch speed,
+    /// storage footprint, and workspace predictability when mode is "auto".
+    #[arg(long)]
+    pub cost_weights: Option<String>,
+
     #[command(subcommand)]
     pub command: StartingPointsCommands,
 }
@@ -1126,5 +1178,35 @@ mod tests {
             output.contains("No starting points in cache."),
             "empty cache should say so: {output}"
         );
+    }
+
+    /// Verifies that the `--cost-weights` CLI flag is correctly parsed from
+    /// the "time:space:predictability" format. Also checks that invalid
+    /// formats (wrong number of components, non-numeric values) are rejected.
+    #[test]
+    fn test_config_cost_weights_from_cli() {
+        // Valid format: three colon-separated floats.
+        let (t, s, p) = parse_cost_weights("2.5:0.3:4.0").unwrap();
+        assert_eq!(t, 2.5);
+        assert_eq!(s, 0.3);
+        assert_eq!(p, 4.0);
+
+        // Whitespace is trimmed around individual components.
+        let (t, s, p) = parse_cost_weights(" 1.0 : 2.0 : 3.0 ").unwrap();
+        assert_eq!(t, 1.0);
+        assert_eq!(s, 2.0);
+        assert_eq!(p, 3.0);
+
+        // Invalid: too few components.
+        assert!(parse_cost_weights("1.0:2.0").is_err());
+
+        // Invalid: too many components.
+        assert!(parse_cost_weights("1.0:2.0:3.0:4.0").is_err());
+
+        // Invalid: non-numeric value.
+        assert!(parse_cost_weights("abc:1.0:2.0").is_err());
+
+        // Invalid: empty string.
+        assert!(parse_cost_weights("").is_err());
     }
 }

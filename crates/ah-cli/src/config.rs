@@ -10,6 +10,7 @@
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_config_types::research::ResearchConfig;
 use ah_config_types::sandbox::SandboxConfig;
+use ah_config_types::starting_point::StartingPointConfig;
 use ah_core::task_config::TaskConfig;
 use ah_fs_snapshots::fs_snapshots_config::FsSnapshotsConfig;
 use ah_logging::logging_config::LoggingConfig;
@@ -65,6 +66,13 @@ pub struct Config {
     /// Research/ask-expert configuration.
     /// See `ah agent ask-expert --help` for usage details.
     pub research: Option<ResearchConfig>,
+
+    /// Starting-point configuration for session workspace persistence.
+    ///
+    /// Controls how starting points are selected, created, and cached.
+    /// See `ah starting-points --help` for usage details.
+    #[serde(rename = "starting-point")]
+    pub starting_point: Option<StartingPointConfig>,
 }
 
 /// Startup configuration - decisions made before UI initialization
@@ -216,6 +224,11 @@ impl Config {
     pub fn research(&self) -> Option<&ResearchConfig> {
         self.research.as_ref()
     }
+
+    /// Get starting-point configuration
+    pub fn starting_point(&self) -> Option<&StartingPointConfig> {
+        self.starting_point.as_ref()
+    }
 }
 
 /// Derive the base configuration directory used for credentials and other
@@ -347,6 +360,7 @@ mod tests {
                 browser_executable: None,
                 deep_research: None,
             }),
+            starting_point: None,
         };
 
         // Test subsystem access methods
