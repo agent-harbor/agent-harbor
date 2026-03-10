@@ -33,12 +33,17 @@
 //! and (in the future) `ah-repo`. Integration tests can use real Git repos
 //! and in-memory AgentFS without pulling in the REST server or CLI.
 
+pub mod host_fs;
 pub mod provider;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+pub use host_fs::HostFsStartingPointProvider;
 pub use provider::StartingPointProvider;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::InMemoryStartingPointProvider;
+
+#[cfg(any(test, feature = "test-support"))]
+pub use test_support::StubFsSnapshotProvider;
