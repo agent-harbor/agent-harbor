@@ -1995,18 +1995,84 @@ impl TaskCreateArgs {
         Ok(Some(registry))
     }
 
-    /// Parse agent/model/instances flags into structured selections following CLI.md precedence rules.
+    /// Parse agent/model/instances flags into structured selections.
     ///
-    /// Behavior:
-    /// - Each `--agent` starts a new selection (TYPE or TYPE@VERSION).
-    /// - `--model` and `--instances` apply to the most recent selection; if provided before any agent, they apply to the first implicit/default agent later.
-    /// - Instances default to 1.
+    /// Notes:
+    /// - Clap gives us `agents/models/instances` in separate vectors, so flag ordering is
+    ///   not recoverable here. Ordered reconstruction happens via
+    ///   `parse_agents_from_process_args` when possible.
+    /// - This fallback parser keeps legacy behavior for single-value overrides while also
+    ///   supporting positional mapping when counts match (critical for arena use-cases).
     fn parse_agents(&self) -> Result<Vec<AgentSelection>> {
-        let mut directives = Vec::new();
-        directives.extend(self.agents.iter().cloned().map(AgentDirective::Agent));
-        directives.extend(self.models.iter().cloned().map(AgentDirective::Model));
-        directives.extend(self.instances.iter().copied().map(AgentDirective::Instances));
-        Self::selections_from_directives(&directives)
+        let mut selections = if self.agents.is_empty() {
+            vec![AgentSelection {
+                software: "codex".to_string(),
+                version: None,
+                model: None,
+                instances: 1,
+            }]
+        } else {
+            self.agents
+                .iter()
+                .map(|agent_str| {
+                    let (software, version) = if let Some((sw, ver)) = agent_str.split_once('@') {
+                        (sw.to_string(), Some(ver.to_string()))
+                    } else {
+                        (agent_str.clone(), None)
+                    };
+                    AgentSelection {
+                        software,
+                        version,
+                        model: None,
+                        instances: 1,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Apply model overrides.
+        if !self.models.is_empty() {
+            if self.models.len() == 1 {
+                if let Some(last) = selections.last_mut() {
+                    last.model = Some(self.models[0].clone());
+                }
+            } else if self.models.len() == selections.len() {
+                for (selection, model) in selections.iter_mut().zip(self.models.iter()) {
+                    selection.model = Some(model.clone());
+                }
+            } else {
+                // Best-effort fallback: apply in order, clamping overflow to the last agent.
+                for (index, model) in self.models.iter().enumerate() {
+                    let target_index = index.min(selections.len().saturating_sub(1));
+                    if let Some(selection) = selections.get_mut(target_index) {
+                        selection.model = Some(model.clone());
+                    }
+                }
+            }
+        }
+
+        // Apply instance overrides.
+        if !self.instances.is_empty() {
+            if self.instances.len() == 1 {
+                if let Some(last) = selections.last_mut() {
+                    last.instances = self.instances[0];
+                }
+            } else if self.instances.len() == selections.len() {
+                for (selection, instances) in selections.iter_mut().zip(self.instances.iter()) {
+                    selection.instances = *instances;
+                }
+            } else {
+                // Best-effort fallback: apply in order, clamping overflow to the last agent.
+                for (index, instances) in self.instances.iter().enumerate() {
+                    let target_index = index.min(selections.len().saturating_sub(1));
+                    if let Some(selection) = selections.get_mut(target_index) {
+                        selection.instances = *instances;
+                    }
+                }
+            }
+        }
+
+        Ok(selections)
     }
 }
 
@@ -3133,6 +3199,35 @@ mod tests {
                     model: Some("opus".to_string()),
                     instances: 1
                 }
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_agents_fallback_maps_models_by_position_when_counts_match() {
+        let args = TaskCreateArgs {
+            agents: vec!["codex".to_string(), "claude".to_string()],
+            models: vec!["gpt-5.4".to_string(), "opus-4.6".to_string()],
+            ..base_task_args()
+        };
+
+        let selections = args.parse_agents().expect("fallback parse");
+
+        assert_eq!(
+            selections,
+            vec![
+                AgentSelection {
+                    software: "codex".to_string(),
+                    version: None,
+                    model: Some("gpt-5.4".to_string()),
+                    instances: 1,
+                },
+                AgentSelection {
+                    software: "claude".to_string(),
+                    version: None,
+                    model: Some("opus-4.6".to_string()),
+                    instances: 1,
+                },
             ]
         );
     }
