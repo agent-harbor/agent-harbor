@@ -99,3 +99,9 @@ name = "host_fs_btrfs"
 # Run with: cargo test -p ah-starting-point --test host_fs_agentfs
 [[test]]
 name = "host_fs_agentfs"
+
+# E2E integration tests for the local-mode starting point workflow.
+# Uses real temp git repos + GitProvider backend (no ZFS/Btrfs/AgentFS needed).
+# Run with: cargo test -p ah-starting-point --test e2e_starting_points_local
+[[test]]
+name = "e2e_starting_points_local"
