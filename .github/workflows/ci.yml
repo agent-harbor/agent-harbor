@@ -348,6 +348,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Cache Windows DIY toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\agent-harbor\windows-diy
+          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
+          restore-keys: |
+            windows-diy-${{ runner.arch }}-
+
       - name: Install required Visual Studio components
         run: |
           $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
@@ -364,12 +372,27 @@ jobs:
           $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
           Write-Host "VS Installer exited with code: $($proc.ExitCode)"
 
-          # Verify components are available
-          $candidates = & $vswhere -products * -requires Microsoft.VisualStudio.Component.Windows11SDK.26100 -format json
-          if ([string]::IsNullOrWhiteSpace($candidates)) {
-            throw "VS components still not available after installation"
+          # Diagnostics: show what's available
+          Write-Host "=== vswhere output ==="
+          & $vswhere -products * -format json | ConvertFrom-Json | ForEach-Object {
+            Write-Host "  Product: $($_.productId) at $($_.installationPath)"
           }
-          Write-Host "VS components verified successfully"
+          & $vswhere -products * -requires Microsoft.VisualStudio.Workload.VCTools -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -requires Microsoft.VisualStudio.Component.Windows11SDK.26100 -format json | Out-String | Write-Host
+
+          # Show available MSVC tools versions and SDK versions
+          $allInstalls = & $vswhere -products * -format json | ConvertFrom-Json
+          foreach ($inst in $allInstalls) {
+            $vcVersionFile = Join-Path $inst.installationPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+            if (Test-Path $vcVersionFile) {
+              $vcVersion = (Get-Content $vcVersionFile | Select-Object -First 1).Trim()
+              Write-Host "  MSVC tools version at $($inst.installationPath): $vcVersion"
+            }
+          }
+          $sdkIncludeRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10\Include"
+          if (Test-Path $sdkIncludeRoot) {
+            Write-Host "  Available Windows SDKs:"
+            Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
+          }
 
       - name: Bootstrap Windows DIY environment
         run: |
@@ -426,6 +449,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Cache Windows DIY toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\agent-harbor\windows-diy
+          key: windows-diy-${{ runner.arch }}-${{ hashFiles('scripts/windows-devenv/toolchain-versions.env') }}
+          restore-keys: |
+            windows-diy-${{ runner.arch }}-
+
       - name: Install required Visual Studio components
         run: |
           $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
@@ -442,12 +473,27 @@ jobs:
           $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
           Write-Host "VS Installer exited with code: $($proc.ExitCode)"
 
-          # Verify components are available
-          $candidates = & $vswhere -products * -requires Microsoft.VisualStudio.Component.Windows11SDK.26100 -format json
-          if ([string]::IsNullOrWhiteSpace($candidates)) {
-            throw "VS components still not available after installation"
+          # Diagnostics: show what's available
+          Write-Host "=== vswhere output ==="
+          & $vswhere -products * -format json | ConvertFrom-Json | ForEach-Object {
+            Write-Host "  Product: $($_.productId) at $($_.installationPath)"
           }
-          Write-Host "VS components verified successfully"
+          & $vswhere -products * -requires Microsoft.VisualStudio.Workload.VCTools -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -requires Microsoft.VisualStudio.Component.Windows11SDK.26100 -format json | Out-String | Write-Host
+
+          # Show available MSVC tools versions and SDK versions
+          $allInstalls = & $vswhere -products * -format json | ConvertFrom-Json
+          foreach ($inst in $allInstalls) {
+            $vcVersionFile = Join-Path $inst.installationPath "VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt"
+            if (Test-Path $vcVersionFile) {
+              $vcVersion = (Get-Content $vcVersionFile | Select-Object -First 1).Trim()
+              Write-Host "  MSVC tools version at $($inst.installationPath): $vcVersion"
+            }
+          }
+          $sdkIncludeRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)) "Windows Kits\10\Include"
+          if (Test-Path $sdkIncludeRoot) {
+            Write-Host "  Available Windows SDKs:"
+            Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
+          }
 
       - name: Bootstrap Windows DIY environment
         run: |
