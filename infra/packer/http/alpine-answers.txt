@@ -1,0 +1,29 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Alpine Linux setup-alpine answer file for unattended installation.
+#
+# This file is served by Packer's built-in HTTP server and fetched by the
+# Alpine installer during the boot sequence via:
+#   setup-alpine -f <url>/alpine-answers.txt
+#
+# References:
+#   - setup-alpine: https://wiki.alpinelinux.org/wiki/Alpine_setup_scripts
+#   - Answer file:  https://docs.alpinelinux.org/user-handbook/0.1a/Installing/setup_alpine.html
+
+KEYMAPOPTS="us us"
+HOSTNAMEOPTS="-n ah-alpine-zfs"
+INTERFACESOPTS="auto lo
+iface lo inet loopback
+
+auto eth0
+iface eth0 inet dhcp
+"
+TIMEZONEOPTS="-z UTC"
+PROXYOPTS="none"
+APKREPOSOPTS="-1"
+SSHDOPTS="-c openssh"
+NTPOPTS="-c chrony"
+DISKOPTS="-m sys /dev/vda"
+LABOROPTS="none"
+USEROPTS="-a -u -g audio,video,netdev ah"
