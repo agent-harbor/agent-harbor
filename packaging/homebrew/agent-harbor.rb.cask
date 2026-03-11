@@ -1,0 +1,44 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Homebrew cask for the full Agent Harbor macOS app (DMG).
+#
+# This cask is designed to live in the agent-harbor/homebrew-tap
+# repository. During development it lives in-repo at packaging/homebrew/
+# and is synced to the tap repository by the release pipeline.
+#
+# Installation: brew install --cask agent-harbor/tap/agent-harbor
+#
+# See: https://docs.brew.sh/Cask-Cookbook
+
+cask "agent-harbor" do
+  arch arm: "arm64", intel: "x86_64"
+
+  version "0.0.0"
+  sha256 arm:   "0000000000000000000000000000000000000000000000000000000000000000",
+         intel: "0000000000000000000000000000000000000000000000000000000000000000"
+
+  url "https://downloads.agent-harbor.com/macos/v#{version}/AgentHarbor-#{version}-#{arch}.dmg"
+  name "Agent Harbor"
+  desc "AI coding agent orchestration platform"
+  homepage "https://agent-harbor.com"
+
+  depends_on macos: ">= :sequoia"
+
+  app "Agent Harbor.app"
+
+  binary "#{appdir}/Agent Harbor.app/Contents/Resources/cli/ah-#{arch arm: 'arm64', intel: 'x64'}",
+         target: "ah"
+
+  postflight do
+    ohai "To enable the AgentFS filesystem extension:"
+    ohai "  Open System Settings → General → Login Items & Extensions"
+    ohai "  Click ⓘ next to \"File System Extensions\" → Enable \"AgentFSKitExtension\""
+  end
+
+  zap trash: [
+    "~/Library/Application Support/Agent Harbor",
+    "~/Library/Preferences/com.agentharbor.AgentHarbor.plist",
+    "~/Library/Caches/com.agentharbor.AgentHarbor",
+  ]
+end

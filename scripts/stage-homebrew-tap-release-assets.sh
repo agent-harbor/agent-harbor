@@ -2,14 +2,19 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# Stage macOS CLI tarballs into the public homebrew-tap repository on a
-# temporary release-assets branch. A workflow in that repository publishes the
-# tarballs as GitHub release assets using its own GITHUB_TOKEN.
+# Stage macOS CLI tarballs and Homebrew cask into the public homebrew-tap
+# repository on a temporary release-assets branch. A workflow in that
+# repository publishes the tarballs as GitHub release assets and updates the
+# Homebrew formula and cask using its own GITHUB_TOKEN.
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
 VERSION=""
 TARBALL_DIR="dist"
+DMG_DIR="dist"
 TAP_REPO="git@github.com:agent-harbor/homebrew-tap.git"
 BRANCH_PREFIX="release-assets"
 DRY_RUN=false
@@ -22,6 +27,7 @@ Usage:
 Options:
   --version VERSION      Release version (accepts 1.2.3 or v1.2.3)
   --tarball-dir DIR      Directory containing ah-macos-*.tar.gz (default: dist)
+  --dmg-dir DIR          Directory containing AgentHarbor-*.dmg (default: dist)
   --tap-repo REPO        Homebrew tap remote or local path
                          (default: git@github.com:agent-harbor/homebrew-tap.git)
   --branch-prefix NAME   Prefix for staging branches (default: release-assets)
@@ -49,6 +55,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --tarball-dir)
     TARBALL_DIR="${2:-}"
+    shift 2
+    ;;
+  --dmg-dir)
+    DMG_DIR="${2:-}"
     shift 2
     ;;
   --tap-repo)
@@ -86,6 +96,9 @@ RELEASE_TAG="v${VERSION}"
 BRANCH_NAME="${BRANCH_PREFIX}/${RELEASE_TAG}"
 ARM64_TARBALL="${TARBALL_DIR}/ah-macos-arm64.tar.gz"
 X86_64_TARBALL="${TARBALL_DIR}/ah-macos-x86_64.tar.gz"
+ARM64_DMG="${DMG_DIR}/AgentHarbor-${VERSION}-arm64.dmg"
+X86_64_DMG="${DMG_DIR}/AgentHarbor-${VERSION}-x86_64.dmg"
+CASK_TEMPLATE="${REPO_ROOT}/packaging/homebrew/agent-harbor.rb.cask"
 WORKTREE=""
 SSH_KEY_PATH=""
 KNOWN_HOSTS_PATH=""
@@ -165,6 +178,16 @@ SHA256_CMD="$(detect_sha256_cmd)"
 ARM64_SHA="$(compute_sha256 "${ARM64_TARBALL}")"
 X86_64_SHA="$(compute_sha256 "${X86_64_TARBALL}")"
 
+# DMG sha256 values (for the Homebrew cask)
+DMG_ARM64_SHA=""
+DMG_X86_64_SHA=""
+if [[ -f "$ARM64_DMG" ]]; then
+  DMG_ARM64_SHA="$(compute_sha256 "${ARM64_DMG}")"
+fi
+if [[ -f "$X86_64_DMG" ]]; then
+  DMG_X86_64_SHA="$(compute_sha256 "${X86_64_DMG}")"
+fi
+
 if uses_ssh_remote "$TAP_REPO"; then
   setup_ssh
 fi
@@ -180,27 +203,54 @@ mkdir -p "$WORKTREE/.release-staging"
 
 cp "$ARM64_TARBALL" "$WORKTREE/.release-staging/"
 cp "$X86_64_TARBALL" "$WORKTREE/.release-staging/"
+
+# Stage release metadata
 cat >"$WORKTREE/.release-staging/release.env" <<EOF
 VERSION=${VERSION}
 RELEASE_TAG=${RELEASE_TAG}
 ARM64_SHA256=${ARM64_SHA}
 X86_64_SHA256=${X86_64_SHA}
+DMG_ARM64_SHA256=${DMG_ARM64_SHA}
+DMG_X86_64_SHA256=${DMG_X86_64_SHA}
 EOF
+
+# Stage the Homebrew cask with updated version and sha256 values
+if [[ -f "$CASK_TEMPLATE" ]] && [[ -n "$DMG_ARM64_SHA" ]] && [[ -n "$DMG_X86_64_SHA" ]]; then
+  log_info "Staging Homebrew cask with updated version and checksums"
+  mkdir -p "$WORKTREE/Casks"
+  sed \
+    -e "s/version \"0.0.0\"/version \"${VERSION}\"/" \
+    -e "s/sha256 arm:   \"0\{64\}\"/sha256 arm:   \"${DMG_ARM64_SHA}\"/" \
+    -e "s/intel: \"0\{64\}\"/intel: \"${DMG_X86_64_SHA}\"/" \
+    "$CASK_TEMPLATE" \
+    >"$WORKTREE/Casks/agent-harbor.rb"
+else
+  log_info "Skipping cask staging (DMGs not available)"
+fi
 
 git -C "$WORKTREE" config user.name "github-actions[bot]"
 git -C "$WORKTREE" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 git -C "$WORKTREE" add .release-staging
+if [[ -d "$WORKTREE/Casks" ]]; then
+  git -C "$WORKTREE" add Casks
+fi
 git -C "$WORKTREE" commit -F - <<EOF
-chore(release): stage macOS tarballs for ${RELEASE_TAG}
+chore(release): stage macOS tarballs and cask for ${RELEASE_TAG}
 
-Stage the standalone macOS CLI tarballs and release metadata for ${RELEASE_TAG}
-so the public homebrew-tap workflow can publish GitHub release assets and
-update the Homebrew formula without using a personal access token.
+Stage the standalone macOS CLI tarballs, Homebrew cask, and release metadata
+for ${RELEASE_TAG} so the public homebrew-tap workflow can publish GitHub
+release assets and update the Homebrew formula and cask.
 EOF
 
 log_info "Prepared branch ${BRANCH_NAME}"
-log_info "  arm64 sha256: ${ARM64_SHA}"
-log_info "  x86_64 sha256: ${X86_64_SHA}"
+log_info "  tarball arm64 sha256:  ${ARM64_SHA}"
+log_info "  tarball x86_64 sha256: ${X86_64_SHA}"
+if [[ -n "$DMG_ARM64_SHA" ]]; then
+  log_info "  dmg arm64 sha256:  ${DMG_ARM64_SHA}"
+fi
+if [[ -n "$DMG_X86_64_SHA" ]]; then
+  log_info "  dmg x86_64 sha256: ${DMG_X86_64_SHA}"
+fi
 
 if [[ "$DRY_RUN" == "true" ]]; then
   log_info "Dry run complete; branch was not pushed"
