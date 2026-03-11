@@ -14,7 +14,7 @@
 
 import { Title } from '@solidjs/meta';
 import { useParams, A } from '@solidjs/router';
-import { createSignal, onMount, Show } from 'solid-js';
+import { createSignal, onMount } from 'solid-js';
 import { QuotaEditor } from '~/components/admin';
 import { adminApiClient } from '~/services/admin/api';
 import type { Tenant } from '~/services/admin/types';
@@ -116,36 +116,34 @@ export default function TenantQuotasPage() {
         </nav>
 
         {/* Navigation Tabs */}
-        <Show when={tenant()}>
-          <div class="border-b border-gray-200">
-            <nav class="-mb-px flex space-x-8" aria-label="Tabs">
-              <A
-                href={`/admin/tenants/${params.id}`}
-                class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
-              >
-                Overview
-              </A>
-              <A
-                href={`/admin/tenants/${params.id}/quotas`}
-                class="whitespace-nowrap border-b-2 border-blue-500 px-1 py-4 text-sm font-medium text-blue-600"
-              >
-                Quotas
-              </A>
-              <A
-                href={`/admin/tenants/${params.id}/api-keys`}
-                class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
-              >
-                API Keys
-              </A>
-              <A
-                href={`/admin/tenants/${params.id}/usage`}
-                class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
-              >
-                Usage
-              </A>
-            </nav>
-          </div>
-        </Show>
+        <div class="border-b border-gray-200">
+          <nav class="-mb-px flex space-x-8" aria-label="Tabs">
+            <A
+              href={`/admin/tenants/${params.id}`}
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
+            >
+              Overview
+            </A>
+            <A
+              href={`/admin/tenants/${params.id}/quotas`}
+              class="whitespace-nowrap border-b-2 border-blue-500 px-1 py-4 text-sm font-medium text-blue-600"
+            >
+              Quotas
+            </A>
+            <A
+              href={`/admin/tenants/${params.id}/api-keys`}
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
+            >
+              API Keys
+            </A>
+            <A
+              href={`/admin/tenants/${params.id}/usage`}
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
+            >
+              Usage
+            </A>
+          </nav>
+        </div>
 
         {/* Quota Editor */}
         <QuotaEditor tenantId={params.id} />

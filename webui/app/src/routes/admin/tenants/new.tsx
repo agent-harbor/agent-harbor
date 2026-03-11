@@ -38,9 +38,11 @@ export default function CreateTenantPage() {
    * Handle name input and auto-generate slug.
    */
   function handleNameInput(value: string) {
+    // Compare slug against the old name's auto-generated value before updating
+    const previousAutoSlug = generateSlug(name());
     setName(value);
     // Only auto-generate slug if it hasn't been manually edited
-    if (slug() === '' || slug() === generateSlug(name())) {
+    if (slug() === '' || slug() === previousAutoSlug) {
       setSlug(generateSlug(value));
     }
   }

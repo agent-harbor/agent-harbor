@@ -25,7 +25,7 @@ async function readIconNames(directory: string): Promise<string[]> {
 
 function buildManifestContent(iconNames: string[]): string {
   const lines = iconNames.map(name => `  '${name}',`).join('\n');
-  return `export const icon_variants = [\n${lines}\n] as const;\n\nexport type IconVariant = (typeof icon_variants)[number];\n`;
+  return `/**\n * Copyright 2026 Schelling Point Labs Inc\n * SPDX-License-Identifier: AGPL-3.0-only\n */\n\nexport const icon_variants = [\n${lines}\n] as const;\n\nexport type IconVariant = (typeof icon_variants)[number];\n`;
 }
 
 async function writeManifest(filePath: string, content: string): Promise<void> {

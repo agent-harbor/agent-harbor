@@ -100,6 +100,13 @@ export function createAdminApiClient(config: AdminApiClientConfig = {}) {
       query?: Record<string, string | number | boolean | undefined>;
     } = {},
   ): Promise<T> {
+    // Guard against SSR: window is not available on the server.
+    // Admin API calls are client-only; during SSR the caller should
+    // catch the error or avoid invoking the client altogether.
+    if (typeof window === 'undefined') {
+      throw new Error('Admin API client cannot be used during SSR');
+    }
+
     const url = new URL(path, window.location.origin);
     url.pathname = `${baseUrl}${path}`;
 

@@ -4,25 +4,14 @@
  */
 
 /**
- * Tenant Detail Page
+ * Tenant Layout
  *
- * Displays comprehensive tenant information including:
- * - Basic tenant details (name, slug, status)
- * - Quick links to quotas, API keys, and usage
+ * Layout wrapper for all tenant sub-pages.
+ * Renders children (nested routes) for /admin/tenants/:id/*.
  */
 
-import { Title } from '@solidjs/meta';
-import { useParams } from '@solidjs/router';
-import { TenantDetail } from '~/components/admin';
+import { RouteSectionProps } from '@solidjs/router';
 
-export default function TenantDetailPage() {
-  const params = useParams<{ id: string }>();
-
-  return (
-    <>
-      <Title>Tenant Details - Agent Harbor Admin</Title>
-
-      <TenantDetail tenantId={params.id} />
-    </>
-  );
+export default function TenantLayout(props: RouteSectionProps) {
+  return <>{props.children}</>;
 }
