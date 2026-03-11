@@ -3024,9 +3024,13 @@ impl ViewModel {
                 .cloned()
                 .or_else(|| lookup_session_pane_from_local_db(desired_session_id));
 
-            if let Some(known_window_target) =
-                self.discovered_local_session_windows.get(desired_session_id).cloned()
-            {
+            let known_window_target = self
+                .discovered_local_session_windows
+                .get(desired_session_id)
+                .cloned()
+                .or_else(|| lookup_session_window_from_local_db(desired_session_id));
+
+            if let Some(known_window_target) = known_window_target {
                 let target_session =
                     known_window_target.split(':').next().unwrap_or("").trim().to_string();
                 if !target_session.is_empty()
@@ -12369,6 +12373,43 @@ fn capture_tmux_lines_for_session(
         sanitize_recent_output(&String::from_utf8_lossy(&output.stdout), activity_rows),
         pane_live,
     )
+}
+
+fn lookup_session_window_from_local_db(session_id: &str) -> Option<String> {
+    let lookup = async move {
+        let db_manager = DatabaseManager::new().await.ok()?;
+        let tenant = TenantContext::default();
+        let session_store = SessionStore::new(db_manager.database().pool(), &tenant);
+
+        let session = if let Some(session) = session_store.get(session_id).await.ok().flatten() {
+            session
+        } else {
+            // Fallback: scan visible sessions from same store scope.
+            session_store
+                .list()
+                .await
+                .ok()
+                .and_then(|sessions| sessions.into_iter().find(|s| s.id == session_id))?
+        };
+
+        let mux_session = session
+            .mux_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
+        let mux_window = session.mux_window?;
+        Some(format!("{mux_session}:{mux_window}"))
+    };
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return tokio::task::block_in_place(|| handle.block_on(lookup));
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?
+        .block_on(lookup)
 }
 
 fn lookup_session_pane_from_local_db(session_id: &str) -> Option<String> {
