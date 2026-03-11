@@ -149,6 +149,7 @@ impl DefaultServerDependencies {
             task_controller: Some(task_controller),
             agent_catalog,
             mock_control_state: None,
+            starting_point_provider: None,
         };
 
         Ok(Self { state })

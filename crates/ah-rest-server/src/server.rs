@@ -285,7 +285,24 @@ impl Server {
             .route("/drafts/:id", put(handlers::drafts::update_draft))
             .route("/drafts/:id", delete(handlers::drafts::delete_draft))
             // Delta application (M46: cross-environment delta transfer)
-            .route("/delta/apply", post(handlers::delta::apply_delta_handler));
+            .route("/delta/apply", post(handlers::delta::apply_delta_handler))
+            // Starting points (M52: session starting point management)
+            .route(
+                "/starting-points",
+                post(handlers::starting_points::create_starting_point),
+            )
+            .route(
+                "/starting-points",
+                get(handlers::starting_points::list_starting_points),
+            )
+            .route(
+                "/starting-points/:id",
+                get(handlers::starting_points::get_starting_point),
+            )
+            .route(
+                "/starting-points/:id",
+                delete(handlers::starting_points::delete_starting_point),
+            );
 
         // OpenAPI routes
         let openapi_routes = Router::new()

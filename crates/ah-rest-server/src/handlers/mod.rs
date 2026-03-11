@@ -13,5 +13,6 @@ pub mod openapi;
 pub mod projects;
 pub mod repositories;
 pub mod sessions;
+pub mod starting_points;
 pub mod tasks;
 pub mod workspaces;
