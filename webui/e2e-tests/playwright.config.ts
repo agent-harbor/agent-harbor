@@ -16,7 +16,15 @@ import { defineConfig, devices } from '@playwright/test';
 const chromiumArgs = [
   // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
   ...(process.env.CI
-    ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--disable-dev-shm-usage']
+    ? [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        // Chrome 143+ zygote process fails in NixOS CI - disable it
+        '--no-zygote',
+        '--disable-features=VizDisplayCompositor',
+      ]
     : []),
   // Wayland support
   ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
