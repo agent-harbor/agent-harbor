@@ -1,0 +1,40 @@
+#cloud-config
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Ubuntu autoinstall user-data for Packer image builds.
+#
+# This cloud-init user-data file is served via Packer's HTTP server and
+# used by Ubuntu's autoinstall (subiquity) to perform an unattended
+# installation of Ubuntu Server.
+#
+# References:
+#   - Ubuntu autoinstall:  https://canonical-subiquity.readthedocs-hosted.com/en/latest/reference/autoinstall-reference.html
+#   - Cloud-init:          https://cloudinit.readthedocs.io/en/latest/
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  identity:
+    hostname: ah-ubuntu-zfs
+    username: ah
+    # Password: "packer" (hashed with mkpasswd --method=SHA-512)
+    # This is a temporary password used only during image building.
+    # It is removed by the cleanup script and SSH is hardened to key-only.
+    password: "$6$rounds=4096$packer$Y9xw1UrPQ3kVJhV0JYzPVcR.q8nqEX2Hv5ElNgB/nThHR8k0gLgcJnIwC0.XJjVqxpJqRfvGNwPFhI5lsEbr1"
+  ssh:
+    install-server: true
+    allow-pw: true
+  storage:
+    layout:
+      name: direct
+  packages:
+    - curl
+    - ca-certificates
+    - bash
+    - sudo
+  late-commands:
+    # Allow the packer user to sudo without password.
+    - echo 'ah ALL=(ALL) NOPASSWD:ALL' > /target/etc/sudoers.d/ah
+    - chmod 440 /target/etc/sudoers.d/ah

@@ -1,0 +1,8 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Empty meta-data file required by cloud-init's NoCloud datasource.
+# The autoinstall user-data contains all necessary configuration.
+#
+# References:
+#   - NoCloud datasource: https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html
