@@ -190,7 +190,10 @@ function Ensure-MsvcSdkEnvironment {
 
   $targetArch = Get-WindowsArchFromRustTarget -RustTarget $RustTarget
   $hostArch = $targetArch
-  $requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
+  # Only require VCTools workload and VC.Tools component via vswhere.
+  # Windows SDK availability is verified by directory check in Resolve-VsInstallPath,
+  # since the SDK may be installed independently (e.g., on CI runners).
+  $requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools")
   if ($targetArch -eq "arm64") {
     $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
   } else {

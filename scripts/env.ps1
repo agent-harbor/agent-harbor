@@ -106,7 +106,10 @@ function Ensure-VisualStudioBuildTools {
 
 function Get-VsRequiredComponents {
   param([string]$HostArch)
-  $requires = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
+  # Only require VCTools workload and VC.Tools component via vswhere.
+  # Windows SDK availability is verified by directory check, since the SDK
+  # may be installed independently (e.g., on CI runners).
+  $requires = @("Microsoft.VisualStudio.Workload.VCTools")
   if ($HostArch -eq "arm64") {
     $requires += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
   } else {
@@ -341,7 +344,10 @@ function Ensure-MsvcSdkEnvironment {
   )
 
   $targetArch = Get-HostArch
-  $requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
+  # Only require VCTools workload and VC.Tools component via vswhere.
+  # Windows SDK availability is verified by directory check in Resolve-VsInstallPath,
+  # since the SDK may be installed independently (e.g., on CI runners).
+  $requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools")
   if ($targetArch -eq "arm64") {
     $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
   } else {
