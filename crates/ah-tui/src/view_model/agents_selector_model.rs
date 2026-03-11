@@ -155,6 +155,7 @@ static MODAL_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
 struct DiscoveredLocalSession {
     session_id: String,
     task_execution: TaskExecution,
+    pane_id: Option<String>,
 }
 
 // Minor mode for model selection dialogs (navigation, count adjustment, and text input)
@@ -2790,6 +2791,21 @@ impl ViewModel {
         // When tasks are launched in split-view mode, there may be no task-specific window name,
         // so we fall back to locating the pane by matching the (recorded) session IDs in the
         // pane start command.
+        let pane_window_target = |pane_id: &str| -> Result<Option<String>, String> {
+            let output = tmux_stdout(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane_id,
+                "#{session_name}:#{window_index}",
+            ])?;
+            let output = output.trim();
+            if output.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(output.to_string()))
+        };
+
         let find_pane_for_session_in_window = |window_target: &str,
                                                desired_session_id: &str|
          -> Result<Option<String>, String> {
@@ -2997,6 +3013,60 @@ impl ViewModel {
         for id in &session_ids {
             if !match_terms.contains(id) {
                 match_terms.push(id.clone());
+            }
+        }
+
+        if let Some(desired_session_id) = focused_session_id.as_deref() {
+            if let Some(known_pane_id) = self.discovered_local_session_panes.get(desired_session_id)
+            {
+                match pane_window_target(known_pane_id) {
+                    Ok(Some(window_target)) => {
+                        let target_session =
+                            window_target.split(':').next().unwrap_or("").trim().to_string();
+                        if !target_session.is_empty()
+                            && switch_client_to_session(&target_session).is_ok()
+                            && Self::tmux_command()
+                                .args(["switch-client", "-t", &window_target])
+                                .output()
+                                .is_ok_and(|output| output.status.success())
+                            && Self::tmux_command()
+                                .args(["select-pane", "-t", known_pane_id])
+                                .output()
+                                .is_ok_and(|output| output.status.success())
+                        {
+                            self.status_bar.error_message = None;
+                            let mut msg = "Focused task pane".to_string();
+                            if dashboard_mouse_handoff {
+                                msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
+                            }
+                            self.status_bar.status_message = Some(msg);
+                            if should_zoom {
+                                let _ = ensure_zoomed_single_pane_view();
+                            } else {
+                                let _ = ensure_unzoomed();
+                            }
+                            self.needs_redraw = true;
+                            tracing::debug!(
+                                task_id = %task_id,
+                                session_id = %desired_session_id,
+                                pane_id = %known_pane_id,
+                                window_target = %window_target,
+                                "focus_task_window: Tier 1.5 — focused pane via discovered session pane cache"
+                            );
+                            return true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(
+                            task_id = %task_id,
+                            session_id = %desired_session_id,
+                            pane_id = %known_pane_id,
+                            error = %error,
+                            "focus_task_window: Tier 1.5 window lookup failed"
+                        );
+                    }
+                }
             }
         }
 
@@ -4481,6 +4551,7 @@ pub struct ViewModel {
     last_local_sessions_refresh_at: Option<Instant>,
     local_sessions_refresh_interval: Duration,
     discovered_local_session_ids: std::collections::HashSet<String>,
+    discovered_local_session_panes: std::collections::HashMap<String, String>,
 
     // Service dependencies
     pub workspace_files: Arc<dyn WorkspaceFilesEnumerator>,
@@ -4966,6 +5037,7 @@ impl ViewModel {
             last_local_sessions_refresh_at: None,
             local_sessions_refresh_interval: LOCAL_SESSION_REFRESH_INTERVAL,
             discovered_local_session_ids: std::collections::HashSet::new(),
+            discovered_local_session_panes: std::collections::HashMap::new(),
 
             // Service dependencies
             workspace_files: workspace_files.clone(),
@@ -9469,6 +9541,9 @@ impl ViewModel {
 
         for discovered in discovered_sessions {
             let session_id = discovered.session_id.clone();
+            if let Some(pane_id) = discovered.pane_id.clone() {
+                self.discovered_local_session_panes.insert(session_id.clone(), pane_id);
+            }
             if let Some(task_id) = self.find_task_id_for_session(&session_id) {
                 updated_any |= self.update_task_card_for_session(
                     &task_id,
@@ -12140,6 +12215,7 @@ async fn build_discovered_local_session(
     }
     .unwrap_or_else(|| "unknown".to_string());
 
+    let pane_id = resolve_tmux_pane_for_session(session);
     let (output_lines, pane_live) = discover_local_session_output(session, activity_rows);
     let has_output = !output_lines.is_empty();
     let mut activity = Vec::new();
@@ -12163,6 +12239,7 @@ async fn build_discovered_local_session(
     Some(DiscoveredLocalSession {
         session_id: session.id.clone(),
         task_execution,
+        pane_id,
     })
 }
 
@@ -14106,6 +14183,7 @@ mod tests {
                 delivery_status: Vec::new(),
                 working_dir: Some(PathBuf::from("/tmp/example-repo")),
             },
+            pane_id: None,
         }
     }
 
