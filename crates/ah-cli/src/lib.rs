@@ -29,6 +29,7 @@ pub mod test_config;
 pub(crate) mod tmux_binary;
 pub mod transport;
 pub mod tui;
+pub mod vm;
 pub mod webui;
 
 pub trait SubcommandOverrides {
@@ -108,6 +109,8 @@ pub enum Commands {
     /// Starting-point management commands
     #[command(name = "starting-points")]
     StartingPoints(starting_points::StartingPointsArgs),
+    /// VM management commands
+    Vm(vm::VmArgs),
 }
 
 #[derive(Subcommand)]
@@ -224,6 +227,7 @@ impl Cli {
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
             Commands::StartingPoints(_) => {}
+            Commands::Vm(_) => {}
         }
     }
 
