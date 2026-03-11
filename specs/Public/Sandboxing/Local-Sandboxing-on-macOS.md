@@ -158,11 +158,53 @@ Notes:
 
 ## 10) Privilege model & hardening
 
-- Prefer no‑sudo startup for the developer workflow; privileged steps are performed by short‑lived helpers or system extensions that drop privileges immediately.
+### 10.0 Privilege requirements and daemon architecture
 
-- Seatbelt profile is applied after chroot and before `exec(2)` of the workload.
+#### Chroot privilege requirements
 
-- ES extension enforces dynamic policy and is resilient to supervisor faults (failsafe default‑deny with audit).
+- The `chroot(2)` system call requires `root` privileges on macOS. This affects both the AgentFS interpose and FSKit-based isolation strategies.
+
+- **AgentFS interpose**: Does not strictly require chroot because the interpose library can rewrite all file accesses of the sandboxed process via DYLD injection. However, chroot provides defense-in-depth by ensuring path namespace isolation even if the interpose library is bypassed.
+
+- **FSKit-based isolation**: Requires chroot because the overlay filesystem must be mounted in a directory different from the original paths. The FSKit mount presents the overlaid view at a specific mount point, and chroot is necessary to make this view appear at `/` for the sandboxed process.
+
+#### Privileged daemon approach
+
+To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a privileged daemon architecture:
+
+- **Daemon lifecycle**: A long-lived daemon (`ah-fs-snapshots-daemon`) runs as `root` and listens on a Unix domain socket (typically `~/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock`).
+
+- **Developer setup**: One-time passwordless `sudo` configuration via `/etc/sudoers.d/agent-harbor-dev` grants permission to start/stop the daemon and kill its processes. This enables rapid iteration without password prompts during development.
+
+- **Session creation flow**:
+  1. User's CLI process (non-privileged) sends a launch request to the daemon via the Unix socket.
+  2. Daemon (running as `root`) performs privileged operations:
+     - Creates the chroot environment (mirrors workspace paths, sandbox-tools binaries, interpose socket).
+     - Calls `chroot(2)` to enter the isolated namespace.
+     - Drops privileges via `setuid(2)`/`setgid(2)` to the requesting user's UID/GID.
+     - Applies the Seatbelt SBPL profile.
+     - Executes the workload via `exec(2)`.
+  3. Daemon manages PTY forwarding, session socket multiplexing, and cleanup.
+
+- **PTY forwarding**: The CLI creates a PTY pair and sends the slave file descriptor to the daemon via `SCM_RIGHTS` ancillary data over the Unix socket. The daemon uses the slave FD as the workload's stdio, while the CLI retains the master FD for terminal I/O forwarding.
+
+- **Session isolation**: Each sandbox session operates in its own chroot environment with isolated filesystem view, process tree, and resource limits. The daemon tracks active sessions for cleanup and graceful shutdown.
+
+#### FSKit mount privilege considerations
+
+- **Mount creation**: FSKit filesystem creation does **not** require `root` privileges. A user-space process can create and mount an FSKit volume via the FSKit host app and XPC control plane.
+
+- **File ownership**: When the daemon creates files within an FSKit-mounted overlay on behalf of a user, it must ensure correct ownership. After dropping privileges to the user's UID/GID via `setuid(2)`/`setgid(2)`, all subsequent file operations inherit the user's identity, ensuring files are owned by the requesting user rather than `root`.
+
+- **Chroot + FSKit integration**: The daemon mounts the FSKit overlay, enters the chroot to make the overlay appear at `/`, drops privileges, applies Seatbelt, and execs the workload. This ensures the workload runs as the user while benefiting from the isolated filesystem view.
+
+#### Privilege separation summary
+
+- Prefer no‑sudo startup for the developer workflow; privileged steps are performed by the daemon which drops privileges immediately after chroot and before workload execution.
+
+- Seatbelt profile is applied after chroot and privilege drop, before `exec(2)` of the workload.
+
+- ES extension (when deployed) enforces dynamic policy and is resilient to supervisor faults (failsafe default‑deny with audit).
 
 ### 10.1 Executable mmap policy
 
@@ -257,23 +299,45 @@ Environment exposed to the workload:
 
 Components
 
-- Launcher (Rust): Mounts AgentFS via FSKit, chroots to AgentFS root, applies Seatbelt profile, sets environment, and execs the workload. Manages dynamic loader injection when rewrite strategies are enabled.
+- CLI (Rust, user process): Parses configuration, creates PTY pair for interactive sessions, sends launch requests to the privileged daemon, and forwards terminal I/O via the PTY master FD and session socket.
 
-- FSKit host app + filesystem extension: Provides AgentFS overlay with per‑process branch binding and XPC control.
+- Privileged daemon (`ah-fs-snapshots-daemon`, runs as `root`): Receives launch requests via Unix domain socket; performs chroot, privilege drop (`setuid`/`setgid`), Seatbelt application, and workload execution. Manages PTY slave FD forwarding (received via `SCM_RIGHTS`), session socket multiplexing, and cleanup of chroot environments.
 
-- Endpoint Security system extension: Subscribes to AUTH_OPEN, AUTH_EXEC, AUTH_SIGNAL, AUTH_TRACE/GET_TASK, AUTH_SOCKET_CONNECT, and AUTH_SOCKET_BIND; enforces policy and communicates with supervisor for approvals.
+- FSKit host app + filesystem extension: Provides AgentFS overlay with per‑process branch binding and XPC control. (Future milestone: not yet integrated with daemon.)
 
-- Supervisor (UI/daemon): Prompts the human, merges policy stores, maintains caches and audit logs, and manages the port mapping shared memory file for Strategy C.
+- Endpoint Security system extension: Subscribes to AUTH_OPEN, AUTH_EXEC, AUTH_SIGNAL, AUTH_TRACE/GET_TASK, AUTH_SOCKET_CONNECT, and AUTH_SOCKET_BIND; enforces policy and communicates with supervisor for approvals. (Future milestone: not yet implemented.)
 
-High‑level flow
+- Supervisor (UI/daemon): Prompts the human, merges policy stores, maintains caches and audit logs, and manages the port mapping shared memory file for Strategy C. (Future milestone: basic functionality exists; ES integration pending.)
 
-1. CLI parses config (defaults + project overrides) and determines localhost strategy.
+High‑level flow (current implementation with chroot + Seatbelt)
 
-2. Launcher mounts AgentFS, chroots, applies Seatbelt, sets env (including `LISTENING_*`), configures dynamic loader injection if needed, and execs the workload.
+1. CLI parses config (defaults + project overrides), determines localhost strategy, and creates a PTY pair for interactive sessions.
 
-3. ES mediates gated operations; supervisor prompts and records decisions; caches reduce prompt volume.
+2. CLI sends a launch request to the privileged daemon via Unix socket, including the PTY slave FD via `SCM_RIGHTS` ancillary data.
 
-4. Teardown removes mounts, processes, and limits; audit preserved.
+3. Daemon (as `root`) prepares the chroot environment: mirrors workspace paths, copies sandbox-tools binaries to `/bin` and `/usr/bin` within chroot, and mirrors the AgentFS interpose socket.
+
+4. Daemon calls `chroot(2)`, then drops privileges to the user's UID/GID via `setuid(2)`/`setgid(2)`.
+
+5. Daemon applies the Seatbelt SBPL profile (deny by default, with explicit read/write/exec allowances and optional network restrictions).
+
+6. Daemon execs the workload with the PTY slave FD as stdio.
+
+7. CLI forwards terminal I/O: PTY master → session socket for output relay; stdin → PTY master for input forwarding. Session socket supports multiple followers for live monitoring.
+
+8. On exit, the daemon sends the exit status via the session socket and cleans up the chroot environment in the background.
+
+High‑level flow (future with FSKit + ES)
+
+1. CLI parses config and determines localhost strategy.
+
+2. FSKit mount is created (either by CLI or daemon), presenting the AgentFS overlay at a mount point.
+
+3. Daemon chroots to the FSKit mount point, drops privileges, applies Seatbelt, sets env (including `LISTENING_*`), configures dynamic loader injection if needed, and execs the workload.
+
+4. ES mediates gated operations; supervisor prompts and records decisions; caches reduce prompt volume.
+
+5. Teardown removes FSKit mounts, processes, and limits; audit preserved.
 
 ---
 
