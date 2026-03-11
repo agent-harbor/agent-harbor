@@ -1325,9 +1325,8 @@ pub fn render_agent_session(
     let fixed_heights = header_height + hero_height + footer_height;
     if fixed_heights + instruction_height + min_timeline > inner.height {
         let overflow = fixed_heights + instruction_height + min_timeline - inner.height;
-        instruction_height = instruction_height
-            .saturating_sub(overflow)
-            .max(min_instruction_height);
+        instruction_height =
+            instruction_height.saturating_sub(overflow).max(min_instruction_height);
     }
     let available_timeline_height = inner.height.saturating_sub(fixed_heights + instruction_height);
     let timeline_height = if vm.show_task_entry() {
