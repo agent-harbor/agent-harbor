@@ -251,6 +251,35 @@
         pkgs.prek
       ];
 
+      # Runtime libraries needed by npm-installed Electron binary on NixOS.
+      # Electron bundles Chromium which expects these in standard FHS paths.
+      electronRuntimeLibs = pkgs.lib.makeLibraryPath [
+        pkgs.glib
+        pkgs.nss
+        pkgs.nspr
+        pkgs.dbus
+        pkgs.atk
+        pkgs.at-spi2-atk
+        pkgs.cups
+        pkgs.libdrm
+        pkgs.gtk3
+        pkgs.pango
+        pkgs.cairo
+        pkgs.xorg.libX11
+        pkgs.xorg.libXcomposite
+        pkgs.xorg.libXdamage
+        pkgs.xorg.libXext
+        pkgs.xorg.libXfixes
+        pkgs.xorg.libXrandr
+        pkgs.mesa
+        pkgs.expat
+        pkgs.xorg.libxcb
+        pkgs.libxkbcommon
+        pkgs.alsa-lib
+        pkgs.at-spi2-core
+        pkgs.systemd
+      ];
+
       # Platform-specific shell hook additions
       exportLinuxEnvVars =
         if isLinux then
@@ -264,7 +293,7 @@
             # Mesa + libglvnd for software OpenGL (llvmpipe) in headless Xvfb testing.
             # Kitty requires OpenGL 3.1 with GLX — mesa provides this via LIBGL_ALWAYS_SOFTWARE=1.
             export LIBGL_DRIVERS_PATH="${pkgs.mesa.drivers}/lib/dri"
-            export LD_LIBRARY_PATH="${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
+            export LD_LIBRARY_PATH="${electronRuntimeLibs}:${pkgs.mesa.drivers}/lib:${pkgs.libglvnd}/lib:''${LD_LIBRARY_PATH:-}"
           ''
         else
           "";
