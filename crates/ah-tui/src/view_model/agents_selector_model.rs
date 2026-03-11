@@ -9427,7 +9427,12 @@ impl ViewModel {
     }
 
     fn supports_local_session_auto_discovery(&self) -> bool {
-        self.task_manager.description().starts_with("Local Task Manager")
+        let description = self.task_manager.description();
+
+        // M1 expects dashboard parity for externally-controlled local sessions,
+        // including dashboards running through the local REST bridge.
+        description.starts_with("Local Task Manager")
+            || description.starts_with("REST API Task Manager")
     }
 
     fn maybe_refresh_local_sessions(&mut self) {
@@ -13715,7 +13720,10 @@ fn create_status_bar_view_model(
 mod tests {
     use super::*;
     use ah_core::agent_catalog::{MockAgentsEnumerator, RemoteAgentCatalog};
-    use ah_core::{EmptyWorkspaceFilesEnumerator, MockWorkspaceTermsEnumerator};
+    use ah_core::{
+        EmptyWorkspaceFilesEnumerator, MockWorkspaceTermsEnumerator, TaskLaunchParams,
+        TaskLaunchResult,
+    };
     use ah_domain_types::{Branch, Repository};
     use ah_workflows::{WorkflowCommand, WorkflowError, WorkspaceWorkflowsEnumerator};
     use std::path::PathBuf;
@@ -13962,6 +13970,52 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct RestLikeTaskManager;
+
+    #[async_trait::async_trait]
+    impl TaskManager for RestLikeTaskManager {
+        fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
+
+        async fn launch_task(&self, _params: TaskLaunchParams) -> TaskLaunchResult {
+            TaskLaunchResult::Success {
+                session_ids: vec!["noop-rest".to_string()],
+                working_dirs: Vec::new(),
+            }
+        }
+
+        fn task_events_receiver(
+            &self,
+            _task_id: &str,
+        ) -> tokio::sync::broadcast::Receiver<SessionEvent> {
+            let (_sender, receiver) = tokio::sync::broadcast::channel(1);
+            receiver
+        }
+
+        async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
+            (Vec::new(), Vec::new())
+        }
+
+        async fn save_draft_task(
+            &self,
+            _draft_id: &str,
+            _description: &str,
+            _repository: &str,
+            _branch: &str,
+            _models: &[AgentChoice],
+        ) -> SaveDraftResult {
+            SaveDraftResult::Success
+        }
+
+        async fn stop_task(&self, _task_id: &str) -> TaskStopResult {
+            TaskStopResult::Success
+        }
+
+        fn description(&self) -> &str {
+            "REST API Task Manager (generic implementation)"
+        }
+    }
+
+    #[derive(Clone)]
     struct NoopRepositoriesEnumerator;
 
     #[async_trait::async_trait]
@@ -14001,14 +14055,13 @@ mod tests {
         }
     }
 
-    fn build_test_view_model() -> ViewModel {
+    fn build_test_view_model_with_task_manager(task_manager: Arc<dyn TaskManager>) -> ViewModel {
         let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
             Arc::new(EmptyWorkspaceFilesEnumerator);
         let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
             Arc::new(NoopWorkflowsEnumerator);
         let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> =
             Arc::new(MockWorkspaceTermsEnumerator::new(["src/main.rs"]));
-        let task_manager: Arc<dyn TaskManager> = Arc::new(NoopTaskManager);
         let repositories_enumerator: Arc<dyn RepositoriesEnumerator> =
             Arc::new(NoopRepositoriesEnumerator);
         let branches_enumerator: Arc<dyn BranchesEnumerator> = Arc::new(NoopBranchesEnumerator);
@@ -14029,6 +14082,10 @@ mod tests {
             crate::tui_config::TuiConfig::default(),
             ui_tx,
         )
+    }
+
+    fn build_test_view_model() -> ViewModel {
+        build_test_view_model_with_task_manager(Arc::new(NoopTaskManager))
     }
 
     fn discovered_session_snapshot(
@@ -14078,6 +14135,15 @@ mod tests {
             delivery_status: Vec::new(),
             working_dir: Some(PathBuf::from("/tmp/example-repo")),
         }
+    }
+
+    #[test]
+    fn supports_local_session_auto_discovery_for_rest_task_manager() {
+        let view_model = build_test_view_model_with_task_manager(Arc::new(RestLikeTaskManager));
+        assert!(
+            view_model.supports_local_session_auto_discovery(),
+            "REST-backed local dashboard should support local session auto-discovery"
+        );
     }
 
     #[test]
