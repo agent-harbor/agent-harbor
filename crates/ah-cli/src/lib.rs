@@ -18,6 +18,7 @@ pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod executor;
+pub mod gc;
 pub mod health;
 pub mod onboard;
 pub mod repo;
@@ -112,6 +113,8 @@ pub enum Commands {
     StartingPoints(starting_points::StartingPointsArgs),
     /// Executor management commands
     Executor(executor::ExecutorArgs),
+    /// Garbage collection commands
+    Gc(gc::GcArgs),
     /// VM management commands
     Vm(vm::VmArgs),
 }
@@ -230,6 +233,7 @@ impl Cli {
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
             Commands::Executor(_) => {}
+            Commands::Gc(_) => {}
             Commands::StartingPoints(_) => {}
             Commands::Vm(_) => {}
         }

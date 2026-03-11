@@ -4960,6 +4960,35 @@ impl<'a> StartingPointStore<'a> {
         Ok(result)
     }
 
+    /// List all starting points including tombstoned records.
+    ///
+    /// Unlike [`list_all`], this method returns records regardless of their status,
+    /// including tombstoned entries. This is used by the GC reconciliation sweep to
+    /// inspect all records and verify their backing snapshots.
+    ///
+    /// Returns records in reverse chronological order (newest first).
+    pub async fn list_all_including_tombstoned(&self) -> crate::Result<Vec<StartingPointRecord>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, kind, repo_url, base_commit, working_copy_patch, storage_json,
+                   created_at, disk_usage_bytes, creation_duration_ms,
+                   status, tombstoned_at, updated_at, last_used_at, use_count
+            FROM starting_points
+            WHERE tenant_id = ?
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(self.tenant.tenant_id().as_str())
+        .fetch_all(self.pool)
+        .await?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            result.push(Self::map_row(&row)?);
+        }
+        Ok(result)
+    }
+
     /// Hard-delete a starting point by ID.
     ///
     /// Only deletes the record if it belongs to the current tenant. Silently succeeds
@@ -5052,6 +5081,43 @@ impl<'a> StartingPointStore<'a> {
             last_used_at: row.try_get(12)?,
             use_count: row.try_get(13)?,
         })
+    }
+
+    /// Update the `created_at` timestamp of a starting point.
+    ///
+    /// This is primarily used by tests that need to backdate records to simulate
+    /// aged entries. In production, the `created_at` timestamp is set once during
+    /// insertion and never modified.
+    pub async fn update_created_at(&self, id: &str, created_at: &str) -> crate::Result<()> {
+        sqlx::query(
+            "UPDATE starting_points SET created_at = ?, updated_at = ? \
+             WHERE id = ? AND tenant_id = ?",
+        )
+        .bind(created_at)
+        .bind(created_at)
+        .bind(id)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Update the `tombstoned_at` timestamp of a tombstoned starting point.
+    ///
+    /// This is primarily used by tests that need to backdate tombstones to simulate
+    /// aged tombstoned entries for retention-based purging.
+    pub async fn update_tombstoned_at(&self, id: &str, tombstoned_at: &str) -> crate::Result<()> {
+        sqlx::query(
+            "UPDATE starting_points SET tombstoned_at = ?, updated_at = ? \
+             WHERE id = ? AND tenant_id = ? AND status = 'tombstone'",
+        )
+        .bind(tombstoned_at)
+        .bind(tombstoned_at)
+        .bind(id)
+        .bind(self.tenant.tenant_id().as_str())
+        .execute(self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Record that a starting point was used to launch a session.
