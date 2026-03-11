@@ -43,6 +43,7 @@ ah-rest-mock-client = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
+ah-workspace-delta = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }

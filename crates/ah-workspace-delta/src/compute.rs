@@ -502,11 +502,25 @@ fn parse_binary_diff_line(line: &str) -> Option<String> {
     }
 }
 
-/// Normalize a patch string by trimming trailing whitespace.
+/// Normalize a patch string by trimming leading and trailing whitespace,
+/// then ensuring a trailing newline.
+///
+/// `git apply` requires patch content to end with a newline character.
+/// Without a trailing newline, `git apply` reports "error: corrupt patch"
+/// and exits with code 128. Patches that end with `\ No newline at end
+/// of file` markers are not affected by `trim()` because the marker
+/// itself does not end with a newline, but patches whose last line is a
+/// regular `+` hunk line (ending with `\n`) lose their terminating
+/// newline after `trim()`.
 ///
 /// Returns an empty string if the patch is whitespace-only.
 fn normalize_patch(patch: &str) -> String {
-    patch.trim().to_string()
+    let trimmed = patch.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Ensure the patch ends with a newline so `git apply` can parse it.
+    format!("{}\n", trimmed)
 }
 
 /// Check if a file has the executable permission bit set (Unix only).

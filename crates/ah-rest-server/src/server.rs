@@ -283,7 +283,9 @@ impl Server {
             .route("/drafts", post(handlers::drafts::create_draft))
             .route("/drafts/:id", get(handlers::drafts::get_draft))
             .route("/drafts/:id", put(handlers::drafts::update_draft))
-            .route("/drafts/:id", delete(handlers::drafts::delete_draft));
+            .route("/drafts/:id", delete(handlers::drafts::delete_draft))
+            // Delta application (M46: cross-environment delta transfer)
+            .route("/delta/apply", post(handlers::delta::apply_delta_handler));
 
         // OpenAPI routes
         let openapi_routes = Router::new()

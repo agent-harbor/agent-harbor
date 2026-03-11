@@ -38,6 +38,8 @@
 pub mod ancestor;
 pub mod apply;
 pub mod compute;
+#[cfg(feature = "remote")]
+pub mod remote;
 
 pub use ancestor::{
     AncestorMatch, AncestorSearchError, EnvironmentInfo, find_nearest_ancestor_with_starting_point,
@@ -48,3 +50,5 @@ pub use compute::{
     BinaryFileEntry, DeltaComputeError, DeltaConfig, DeltaLayer, UntrackedFile, WorkspaceDelta,
     compute_workspace_delta,
 };
+#[cfg(feature = "remote")]
+pub use remote::{ApplyDeltaResponse, RemoteDeltaError, apply_delta_remote};
