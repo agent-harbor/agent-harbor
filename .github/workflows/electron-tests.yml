@@ -100,6 +100,21 @@ jobs:
           yarn workspace agent-harbor-gui run build:dev
         timeout-minutes: 3
 
+      - name: Diagnose Electron binary
+        run: |
+          ELECTRON_BIN="node_modules/electron/dist/electron"
+          echo "=== Electron binary ==="
+          file "$ELECTRON_BIN" 2>/dev/null || true
+          echo ""
+          echo "=== Missing shared libraries ==="
+          ldd "$ELECTRON_BIN" 2>&1 | grep "not found" || echo "None missing"
+          echo ""
+          echo "=== Try Electron --version ==="
+          timeout 5 "$ELECTRON_BIN" --no-sandbox --disable-gpu --no-zygote --version 2>&1 || echo "Exit code: $?"
+          echo ""
+          echo "=== LD_LIBRARY_PATH (first 5 entries) ==="
+          echo "$LD_LIBRARY_PATH" | tr ':' '\n' | head -5
+
       - name: Run Electron integration tests (Xvfb)
         run: |
           ./scripts/xvfb-run-test.sh bash -c "just electron-test-integration-ci"
