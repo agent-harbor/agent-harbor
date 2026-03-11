@@ -119,6 +119,34 @@ jobs:
         run: cargo build -p ah-rest-server --bin mock_server
         timeout-minutes: 5
 
+      - name: Diagnose Chromium browser
+        if: always()
+        run: |
+          echo "=== Chromium binary info ==="
+          ls -la "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" 2>/dev/null || echo "Binary not found"
+          file "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" 2>/dev/null || true
+          echo ""
+          echo "=== Chromium shared library deps ==="
+          ldd "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" 2>&1 | grep -i "not found" || echo "All libraries found"
+          echo ""
+          echo "=== Chromium version ==="
+          "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" --version 2>&1 || echo "Failed to get version"
+          echo ""
+          echo "=== Try launching Chromium headless ==="
+          timeout 5 "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" \
+            --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
+            --dump-dom about:blank 2>&1 | head -20 || echo "Exit code: $?"
+          echo ""
+          echo "=== /dev/shm info ==="
+          df -h /dev/shm 2>/dev/null || echo "/dev/shm not available"
+          echo ""
+          echo "=== Kernel info ==="
+          uname -a
+          echo ""
+          echo "=== Display info ==="
+          echo "DISPLAY=$DISPLAY"
+          echo "WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
+
       - name: Run E2E tests
         run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --project=admin-tests"
         timeout-minutes: 5
