@@ -3017,9 +3017,17 @@ impl ViewModel {
         }
 
         if let Some(desired_session_id) = focused_session_id.as_deref() {
-            if let Some(known_pane_id) = self.discovered_local_session_panes.get(desired_session_id)
-            {
-                match pane_window_target(known_pane_id) {
+            let known_pane_id = self
+                .discovered_local_session_panes
+                .get(desired_session_id)
+                .cloned()
+                .or_else(|| lookup_session_pane_from_local_db(desired_session_id));
+
+            if let Some(known_pane_id) = known_pane_id {
+                self.discovered_local_session_panes
+                    .insert(desired_session_id.to_string(), known_pane_id.clone());
+
+                match pane_window_target(&known_pane_id) {
                     Ok(Some(window_target)) => {
                         let target_session =
                             window_target.split(':').next().unwrap_or("").trim().to_string();
@@ -3030,7 +3038,7 @@ impl ViewModel {
                                 .output()
                                 .is_ok_and(|output| output.status.success())
                             && Self::tmux_command()
-                                .args(["select-pane", "-t", known_pane_id])
+                                .args(["select-pane", "-t", &known_pane_id])
                                 .output()
                                 .is_ok_and(|output| output.status.success())
                         {
@@ -3051,7 +3059,7 @@ impl ViewModel {
                                 session_id = %desired_session_id,
                                 pane_id = %known_pane_id,
                                 window_target = %window_target,
-                                "focus_task_window: Tier 1.5 — focused pane via discovered session pane cache"
+                                "focus_task_window: Tier 1.5 — focused pane via cached/db session pane"
                             );
                             return true;
                         }
@@ -12311,6 +12319,33 @@ fn capture_tmux_lines_for_session(
         sanitize_recent_output(&String::from_utf8_lossy(&output.stdout), activity_rows),
         pane_live,
     )
+}
+
+fn lookup_session_pane_from_local_db(session_id: &str) -> Option<String> {
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    tokio::task::block_in_place(|| {
+        handle.block_on(async move {
+            let db_manager = DatabaseManager::new().await.ok()?;
+            let tenant = TenantContext::default();
+            let session_store = SessionStore::new(db_manager.database().pool(), &tenant);
+            let session = session_store.get(session_id).await.ok().flatten()?;
+
+            session
+                .pane_left
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    session
+                        .pane_right
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+        })
+    })
 }
 
 fn resolve_tmux_pane_for_session(session: &SessionRecord) -> Option<String> {
