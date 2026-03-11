@@ -100,20 +100,29 @@ jobs:
           yarn workspace agent-harbor-gui run build:dev
         timeout-minutes: 3
 
-      - name: Diagnose Electron binary
+      - name: Patch Electron binary for NixOS
         run: |
-          ELECTRON_BIN="node_modules/electron/dist/electron"
-          echo "=== Electron binary ==="
-          file "$ELECTRON_BIN" 2>/dev/null || true
+          # NixOS doesn't have /lib64/ld-linux-x86-64.so.2 - patch the Electron
+          # binary to use the Nix-provided dynamic linker instead.
+          INTERP=$(cat $(dirname $(realpath $(which cc)))/../nix-support/dynamic-linker 2>/dev/null) || true
+          if [ -z "$INTERP" ]; then
+            echo "Could not detect NixOS dynamic linker, skipping patchelf"
+            exit 0
+          fi
+          echo "Patching Electron binaries with interpreter: $INTERP"
+          echo "LD_LIBRARY_PATH (rpath): $(echo $LD_LIBRARY_PATH | cut -c1-200)..."
+          for bin in node_modules/electron/dist/electron node_modules/electron/dist/chrome-sandbox; do
+            if [ -f "$bin" ] && file "$bin" | grep -q "ELF"; then
+              patchelf --set-interpreter "$INTERP" "$bin" 2>/dev/null || true
+              patchelf --set-rpath "$LD_LIBRARY_PATH" "$bin" 2>/dev/null || true
+              echo "  Patched: $bin"
+            fi
+          done
+          # Verify
           echo ""
-          echo "=== Missing shared libraries ==="
-          ldd "$ELECTRON_BIN" 2>&1 | grep "not found" || echo "None missing"
-          echo ""
-          echo "=== Try Electron --version ==="
-          timeout 5 "$ELECTRON_BIN" --no-sandbox --disable-gpu --no-zygote --version 2>&1 || echo "Exit code: $?"
-          echo ""
-          echo "=== LD_LIBRARY_PATH (first 5 entries) ==="
-          echo "$LD_LIBRARY_PATH" | tr ':' '\n' | head -5
+          echo "=== Verification ==="
+          ldd node_modules/electron/dist/electron 2>&1 | grep "not found" || echo "All libraries resolved"
+          timeout 5 node_modules/electron/dist/electron --no-sandbox --disable-gpu --no-zygote --version 2>&1 || echo "Exit code: $?"
 
       - name: Run Electron integration tests (Xvfb)
         run: |
