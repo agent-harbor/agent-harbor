@@ -5,7 +5,7 @@ use ah_cli::{
     AgentCommands, Cli, Commands,
     acp::AcpConfigDefaults,
     config,
-    tui::{AH_INSTANCE_NAME_ENV, validate_instance_name},
+    tui::{AH_INSTANCE_NAME_ENV, derive_instance_socket, validate_instance_name},
 };
 use ah_logging::{CliLogLevel, get_standard_log_path_for_component};
 use ah_tui::view::TuiDependencies;
@@ -27,17 +27,11 @@ async fn main() -> Result<()> {
 
     if let Some(ref instance_name) = cli.instance_name {
         validate_instance_name(instance_name)?;
+        let instance_socket = derive_instance_socket(Some(instance_name));
         #[allow(clippy::disallowed_methods)]
         unsafe {
             std::env::set_var(AH_INSTANCE_NAME_ENV, instance_name);
-            // Named dashboard instances in dev workflows rely on the same
-            // worktree-scoped local-db namespace (AH_DEV_MODE=1). Ensure
-            // non-TUI CLI commands targeting a named instance resolve the same
-            // state/storage paths even when launched from shells that do not
-            // export AH_DEV_MODE.
-            if std::env::var("AH_DEV_MODE").is_err() {
-                std::env::set_var("AH_DEV_MODE", "1");
-            }
+            std::env::set_var("AH_TMUX_SOCKET", instance_socket);
         }
     }
 
