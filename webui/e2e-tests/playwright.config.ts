@@ -11,6 +11,27 @@ import { defineConfig, devices } from '@playwright/test';
  * NOTE: Nix browsers currently have version mismatch issues (chromium-1181 vs chromium-1200).
  * Playwright will use locally installed browsers until Nix flake is updated.
  */
+
+// Shared Chromium args for CI and Wayland environments
+const chromiumArgs = [
+  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
+  ...(process.env.CI
+    ? ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu', '--disable-dev-shm-usage']
+    : []),
+  // Wayland support
+  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
+];
+
+// Shared Nix browser launch options - used by all projects that need the Nix-provided Chromium
+const nixBrowserLaunchOptions = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+  ? {
+      launchOptions: {
+        executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+        args: chromiumArgs,
+      },
+    }
+  : {};
+
 export default defineConfig({
   testDir: './tests',
   /* Run tests in files in parallel */
@@ -46,12 +67,7 @@ export default defineConfig({
      * The WAYLAND_DISPLAY environment variable is automatically set by wayland-run-test.sh
      * This configuration is ignored when running under X11 (DISPLAY) */
     launchOptions: {
-      args: [
-        // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
-        ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
-        // Wayland support
-        ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
-      ],
+      args: chromiumArgs,
     },
   },
 
@@ -86,21 +102,7 @@ export default defineConfig({
         browserName: 'chromium',
         ...devices['Desktop Chrome'],
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
-        // Use Nix-provided chromium executable for consistent behavior across environments
-        // The Nix flake sets PLAYWRIGHT_CHROMIUM_EXECUTABLE to point to the chrome binary
-        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
-          ? {
-              launchOptions: {
-                executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
-                args: [
-                  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
-                  ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
-                  // Wayland support
-                  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
-                ],
-              },
-            }
-          : {}),
+        ...nixBrowserLaunchOptions,
       },
       testMatch: [
         '**/layout-navigation.spec.ts',
@@ -134,20 +136,7 @@ export default defineConfig({
         browserName: 'chromium',
         ...devices['Desktop Chrome'],
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
-        // Use Nix-provided chromium executable for consistent behavior across environments
-        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
-          ? {
-              launchOptions: {
-                executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
-                args: [
-                  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
-                  ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
-                  // Wayland support
-                  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
-                ],
-              },
-            }
-          : {}),
+        ...nixBrowserLaunchOptions,
       },
       testMatch: [
         '**/admin/e2e_admin_creates_tenant.spec.ts',
@@ -161,20 +150,7 @@ export default defineConfig({
         browserName: 'chromium',
         ...devices['Desktop Chrome'],
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
-        // Force use of Nix browser for consistent rendering
-        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
-          ? {
-              launchOptions: {
-                executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
-                args: [
-                  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
-                  ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
-                  // Wayland support
-                  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
-                ],
-              },
-            }
-          : {}),
+        ...nixBrowserLaunchOptions,
         // Visual regression specific settings
         screenshot: 'on', // Capture screenshots for all tests
         video: 'off', // No video for snapshot tests
@@ -196,20 +172,7 @@ export default defineConfig({
         browserName: 'chromium',
         ...devices['Desktop Chrome'],
         baseURL: process.env.BASE_URL || 'http://localhost:3002',
-        // Force use of Nix browser for consistent performance metrics
-        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
-          ? {
-              launchOptions: {
-                executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
-                args: [
-                  // Disable sandbox for CI environments (required for Nix chromium in containerized runners)
-                  ...(process.env.CI ? ['--no-sandbox', '--disable-setuid-sandbox'] : []),
-                  // Wayland support
-                  ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
-                ],
-              },
-            }
-          : {}),
+        ...nixBrowserLaunchOptions,
         // Performance testing specific settings
         screenshot: 'only-on-failure',
         video: 'off',
