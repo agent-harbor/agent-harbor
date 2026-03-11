@@ -58,6 +58,13 @@ pub struct Cli {
     pub repo: Option<String>,
     #[arg(long = "fs-snapshots", value_enum, global = true)]
     pub fs_snapshots: Option<tui::FsSnapshotsType>,
+
+    /// Explicit Agent Harbor instance name used for multi-dashboard isolation.
+    ///
+    /// Equivalent to exporting `AH_INSTANCE_NAME`, but ergonomic for one-off
+    /// CLI commands that should target a named dashboard/session namespace.
+    #[arg(long = "instance-name", global = true, value_name = "NAME")]
+    pub instance_name: Option<String>,
     #[arg(long = "experimental-features", value_enum, num_args = 1.., value_delimiter = ',')]
     pub experimental_features: Option<Vec<ExperimentalFeature>>,
 

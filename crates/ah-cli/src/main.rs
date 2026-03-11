@@ -1,7 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ah_cli::{AgentCommands, Cli, Commands, acp::AcpConfigDefaults, config};
+use ah_cli::{
+    AgentCommands, Cli, Commands,
+    acp::AcpConfigDefaults,
+    config,
+    tui::{AH_INSTANCE_NAME_ENV, validate_instance_name},
+};
 use ah_logging::{CliLogLevel, get_standard_log_path_for_component};
 use ah_tui::view::TuiDependencies;
 use anyhow::Result;
@@ -18,6 +23,14 @@ async fn main() -> Result<()> {
     if let Commands::Completions(ref args) = cli.command {
         ah_cli::completions::run(args);
         return Ok(());
+    }
+
+    if let Some(ref instance_name) = cli.instance_name {
+        validate_instance_name(instance_name)?;
+        #[allow(clippy::disallowed_methods)]
+        unsafe {
+            std::env::set_var(AH_INSTANCE_NAME_ENV, instance_name);
+        }
     }
 
     // Load configuration from all sources (system, user, repo, repo-user, env, CLI)
