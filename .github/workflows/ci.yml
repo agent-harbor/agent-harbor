@@ -348,6 +348,29 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Install required Visual Studio components
+        run: |
+          $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+          $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
+          $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+
+          # Find existing VS Build Tools installation
+          $installPath = (& $vswhere -products * -format json | ConvertFrom-Json | Select-Object -First 1).installationPath
+          Write-Host "VS install path: $installPath"
+
+          # Install required components with Start-Process -Wait for reliable blocking
+          $args = "modify --installPath `"$installPath`" --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --passive --wait --norestart --includeRecommended"
+          Write-Host "Running: vs_installer.exe $args"
+          $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
+          Write-Host "VS Installer exited with code: $($proc.ExitCode)"
+
+          # Verify components are available
+          $candidates = & $vswhere -products * -requires Microsoft.VisualStudio.Component.Windows11SDK.26100 -format json
+          if ([string]::IsNullOrWhiteSpace($candidates)) {
+            throw "VS components still not available after installation"
+          }
+          Write-Host "VS components verified successfully"
+
       - name: Bootstrap Windows DIY environment
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
@@ -402,6 +425,29 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+
+      - name: Install required Visual Studio components
+        run: |
+          $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+          $vsInstaller = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vs_installer.exe"
+          $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
+
+          # Find existing VS Build Tools installation
+          $installPath = (& $vswhere -products * -format json | ConvertFrom-Json | Select-Object -First 1).installationPath
+          Write-Host "VS install path: $installPath"
+
+          # Install required components with Start-Process -Wait for reliable blocking
+          $args = "modify --installPath `"$installPath`" --add Microsoft.VisualStudio.Workload.VCTools --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --passive --wait --norestart --includeRecommended"
+          Write-Host "Running: vs_installer.exe $args"
+          $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
+          Write-Host "VS Installer exited with code: $($proc.ExitCode)"
+
+          # Verify components are available
+          $candidates = & $vswhere -products * -requires Microsoft.VisualStudio.Component.Windows11SDK.26100 -format json
+          if ([string]::IsNullOrWhiteSpace($candidates)) {
+            throw "VS components still not available after installation"
+          }
+          Write-Host "VS components verified successfully"
 
       - name: Bootstrap Windows DIY environment
         run: |
