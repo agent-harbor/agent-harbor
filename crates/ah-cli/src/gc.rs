@@ -653,7 +653,11 @@ async fn remove_corrupted(
 /// Check a starting point record for signs of corruption.
 ///
 /// Returns `Some(reason)` if the record is corrupted, `None` if it is valid.
-fn detect_corruption(record: &StartingPointRecord) -> Option<String> {
+///
+/// This function is used by:
+/// - The GC corruption-removal phase (`ah gc starting-points`).
+/// - The health check starting-point diagnostics (`ah health --starting-points`).
+pub fn detect_corruption(record: &StartingPointRecord) -> Option<String> {
     // Check 1: storage_json must be non-empty valid JSON.
     if record.storage_json.is_empty() {
         return Some("empty storage_json".to_string());
