@@ -2446,6 +2446,54 @@ install-agent-harbor-release: build-agent-harbor-release
     @echo "🚀 Launching from /Applications..."
     open /Applications/AgentHarbor.app
 
+# Deploy latest FSKit extension: build release, install to /Applications, and show activation instructions
+deploy-fskit-extension: install-agent-harbor-release
+    @echo ""
+    @echo "📋 FSKit Extension Deployment Complete!"
+    @echo ""
+    @echo "🔧 Next Steps - Activate the FSKit Extension:"
+    @echo "   1. Open System Settings → General → Login Items & Extensions"
+    @echo "   2. Find 'AgentFSKitExtension' under File Providers"
+    @echo "   3. Enable the extension toggle"
+    @echo ""
+    @echo "💡 Or run: just open-fskit-settings"
+    @echo ""
+    @just verify-fskit-extension
+
+# Open System Settings to FSKit extension activation page
+open-fskit-settings:
+    @echo "🔧 Opening System Settings → Login Items & Extensions..."
+    open "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+
+# Verify FSKit extension installation and registration status
+verify-fskit-extension:
+    @echo "🔍 Verifying FSKit Extension Installation..."
+    @echo ""
+    @if [ ! -d "/Applications/AgentHarbor.app" ]; then \
+        echo "❌ AgentHarbor.app not found in /Applications"; \
+        echo "   Run: just deploy-fskit-extension"; \
+        exit 1; \
+    fi
+    @if [ ! -d "/Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex" ]; then \
+        echo "❌ AgentFSKitExtension.appex not found in app bundle"; \
+        echo "   Extension path: /Applications/AgentHarbor.app/Contents/Extensions/"; \
+        echo "   Run: just deploy-fskit-extension"; \
+        exit 1; \
+    fi
+    @echo "✅ AgentHarbor.app installed at: /Applications/AgentHarbor.app"
+    @echo "✅ FSKit extension bundle found at: /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
+    @echo ""
+    @echo "🔍 Checking extension registration with system..."
+    @pluginkit -m -v 2>/dev/null | grep -A 3 "AgentFSKitExtension" || \
+        echo "⚠️  Extension not yet registered with system (may need activation in System Settings)"
+    @echo ""
+    @echo "💡 To activate: just open-fskit-settings"
+
+# Rebuild and redeploy FSKit extension (for development iteration)
+redeploy-fskit-extension:
+    @echo "🔄 Rebuilding and redeploying FSKit extension..."
+    @just deploy-fskit-extension
+
 # Build complete macOS app bundle with all components via orchestration script
 # This is the preferred method for CI and release builds.
 # Options:
