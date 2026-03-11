@@ -1157,17 +1157,19 @@ jobs:
           esac
           APP="electron-app/release/${VERSION}/mac-${ARCH_NAME}/Agent Harbor.app"
           CERT_DIR="${RUNNER_TEMP:-/tmp}/codesign"
+          DMG_FILENAME="AgentHarbor-${VERSION}-${ARCH}.dmg"
+          echo "DMG_FILENAME=${DMG_FILENAME}" >> "$GITHUB_ENV"
 
           /usr/bin/hdiutil create -volname "AgentHarbor" \
               -srcfolder "$APP" \
               -ov -format UDZO \
-              "AgentHarbor-${VERSION}.dmg"
+              "$DMG_FILENAME"
 
           echo "🔐 Signing DMG..."
           nix develop --accept-flake-config -c rcodesign sign \
               --pem-source "$CERT_DIR/cert-and-key.pem" \
               --for-notarization \
-              "AgentHarbor-${VERSION}.dmg"
+              "$DMG_FILENAME"
 
       # Submit the DMG to Apple's notary service and wait for approval.
       # Notarization is skipped in dry-run mode to avoid consuming Apple
@@ -1200,8 +1202,7 @@ jobs:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          DMG="AgentHarbor-${VERSION}.dmg"
+          DMG="${{ env.DMG_FILENAME }}"
           NOTARY_ARGS=(
             --key ~/private_keys/AuthKey.p8
             --key-id "$NOTARY_KEY_ID"
@@ -1226,8 +1227,7 @@ jobs:
         if: ${{ !inputs.dry_run }}
         shell: /bin/bash -e {0}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          /usr/bin/xcrun stapler staple "AgentHarbor-${VERSION}.dmg"
+          /usr/bin/xcrun stapler staple "${{ env.DMG_FILENAME }}"
 
       # Verify the signed and notarized DMG passes Gatekeeper assessment.
       # This runs comprehensive checks:
@@ -1242,19 +1242,17 @@ jobs:
       - name: Verify Signatures
         if: ${{ !inputs.dry_run }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
           nix develop --accept-flake-config -c \
-              ./scripts/verify-macos-signing.sh "AgentHarbor-${VERSION}.dmg"
+              ./scripts/verify-macos-signing.sh "${{ env.DMG_FILENAME }}"
 
       # For dry-run builds, verify the unsigned/locally-signed artifacts.
       # This catches signing issues before committing to a full release.
       - name: Verify Signatures (dry-run, skip notarization)
         if: ${{ inputs.dry_run }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
           # Skip Gatekeeper and notarization checks for dry-run (not notarized)
           nix develop --accept-flake-config -c \
-              ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "AgentHarbor-${VERSION}.dmg"
+              ./scripts/verify-macos-signing.sh --skip-notarization --skip-gatekeeper "${{ env.DMG_FILENAME }}"
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
@@ -1511,7 +1509,7 @@ jobs:
   # Homebrew formula using its own GITHUB_TOKEN.
   # --------------------------------------------------------------------------
   stage-homebrew-tap-release-assets:
-    name: Stage macOS CLI tarballs in Homebrew tap
+    name: Stage macOS CLI tarballs and cask in Homebrew tap
     needs: [build-macos]
     if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success' }}
     runs-on: [self-hosted, nixos, x86-64-v3]
@@ -1525,13 +1523,20 @@ jobs:
           name: macos-cli-tarball
           path: dist/
 
-      - name: Stage macOS CLI tarballs in homebrew-tap
+      - name: Download macOS DMG
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/
+
+      - name: Stage macOS CLI tarballs and cask in homebrew-tap
         env:
           HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
         run: |
           ./scripts/stage-homebrew-tap-release-assets.sh \
             --version "${GITHUB_REF_NAME#v}" \
-            --tarball-dir dist
+            --tarball-dir dist \
+            --dmg-dir dist
 
   # --------------------------------------------------------------------------
   # Generate Install Script
