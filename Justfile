@@ -2111,12 +2111,8 @@ electron-test-xvfb *args: electron-build-webui electron-build-mock-server
 # This is called from within xvfb-run-test.sh in the CI workflow
 electron-test-integration-ci:
     @echo "Running Electron integration tests (CI mode)..."
-    @# Start mock server with webui serving enabled
-    target/debug/mock_server --bind 127.0.0.1:3001 --cors --webui &
-    @sleep 2
-    @# Run the playwright tests
-    yarn workspace agent-harbor-gui playwright test --project=electron || (pkill -f mock_server; exit 1)
-    @pkill -f mock_server || true
+    @# Playwright test fixtures start the Node.js mock server automatically on port 3001
+    yarn workspace agent-harbor-gui playwright test --project=electron
 
 # Run all Electron GUI checks (lint, type-check)
 electron-check:

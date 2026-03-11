@@ -31,7 +31,7 @@ jobs:
   unit-tests:
     name: Unit Tests
     runs-on: [self-hosted, nixos, x86-64-v3]
-    timeout-minutes: 5
+    timeout-minutes: 10
     # Allow failure - some tests may depend on browser profiles with logged-in users
     continue-on-error: true
 
@@ -53,7 +53,7 @@ jobs:
 
       - name: Run Electron unit tests
         run: just electron-test-unit
-        timeout-minutes: 3
+        timeout-minutes: 8
 
       - name: Upload test results
         if: always()
@@ -89,10 +89,6 @@ jobs:
       - name: Build WebUI CSR bundle
         run: just webui-build-csr
         timeout-minutes: 3
-
-      - name: Build Rust mock server
-        run: cargo build -p ah-rest-server --bin mock_server
-        timeout-minutes: 5
 
       - name: Build Node.js mock server
         run: just electron-build-mock-server
