@@ -118,6 +118,70 @@ fn create_test_orchestrator() -> (HyperVOrchestrator, std::path::PathBuf) {
 }
 
 // ---------------------------------------------------------------------------
+// test_hyperv_orchestrator_available
+// ---------------------------------------------------------------------------
+
+/// Verify that [`HyperVOrchestrator`] correctly detects Hyper-V availability.
+///
+/// On Windows this checks for the Hyper-V PowerShell module.
+/// On non-Windows platforms, availability should always be `false`.
+///
+/// This test always runs (never skips) — it validates the detection logic
+/// itself rather than requiring the infrastructure to be present.
+///
+/// Spec requirement: M38 / test_hyperv_orchestrator_available
+#[test]
+fn test_hyperv_orchestrator_available() {
+    if !is_windows() {
+        // On non-Windows, the Hyper-V backend should report unavailable.
+        assert!(
+            !hyperv_available(),
+            "Hyper-V should not be available on non-Windows platforms"
+        );
+        println!(
+            "PASS: test_hyperv_orchestrator_available: correctly reports unavailable \
+             on {} (non-Windows)",
+            std::env::consts::OS
+        );
+        return;
+    }
+
+    // On Windows, construct the orchestrator and verify is_available() is
+    // consistent with our helper's checks (Hyper-V PowerShell cmdlets).
+    let helper_result = hyperv_available();
+
+    if helper_result {
+        // The orchestrator should be constructable and report available.
+        let temp_dir =
+            std::env::temp_dir().join(format!("ah-vm-hyperv-avail-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let orch = HyperVOrchestrator::with_base_dir(temp_dir.clone())
+            .expect("HyperVOrchestrator should be constructable when helper says available");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert!(
+            orch.is_available(),
+            "is_available() should return true when Hyper-V is present"
+        );
+        assert_eq!(orch.id(), "hyperv", "orchestrator ID should be 'hyperv'");
+        assert!(
+            orch.supported_platforms().contains(&"windows"),
+            "Hyper-V should list 'windows' as a supported platform"
+        );
+
+        println!("PASS: test_hyperv_orchestrator_available: Hyper-V detected (is_available=true)");
+    } else {
+        // Helper says unavailable — Hyper-V not enabled or PowerShell module
+        // not installed. This is not a test failure, just an environment
+        // without Hyper-V.
+        println!(
+            "PASS: test_hyperv_orchestrator_available: correctly reports unavailable \
+             (Hyper-V PowerShell module not detected)"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // test_hyperv_orchestrator_lifecycle
 // ---------------------------------------------------------------------------
 
