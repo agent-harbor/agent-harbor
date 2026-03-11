@@ -1059,6 +1059,26 @@ impl SandboxRunArgs {
             let command_for_daemon = command.clone();
             let daemon_chroot_root_clone = daemon_chroot_root.clone();
 
+            // Build extra exec allowlist from shim library directories.
+            // This is needed because shim libraries (loaded via DYLD_INSERT_LIBRARIES)
+            // need to be in the sandbox exec allowlist for the dynamic linker to load them.
+            // In dev environments, shims are in target/debug/deps which isn't a standard path.
+            let mut extra_exec_allowlist: Vec<PathBuf> = Vec::new();
+            for shim_path_str in &shims_to_inject {
+                let shim_path = PathBuf::from(shim_path_str);
+                if let Some(parent) = shim_path.parent() {
+                    // Canonicalize to resolve symlinks (e.g., deps -> target/debug/deps)
+                    let canonical = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+                    if !extra_exec_allowlist.contains(&canonical) {
+                        tracing::debug!(
+                            "Adding shim directory to exec allowlist: {}",
+                            canonical.display()
+                        );
+                        extra_exec_allowlist.push(canonical);
+                    }
+                }
+            }
+
             let launcher_config = configure_macos_launcher(
                 command,
                 allow_network,
@@ -1069,6 +1089,7 @@ impl SandboxRunArgs {
                 &mmap_exec_allowlist,
                 &extra_rw,
                 &unix_socket_allow,
+                &extra_exec_allowlist,
             );
 
             let mut launcher_config = launcher_config;
@@ -2227,7 +2248,14 @@ pub fn create_sandbox_from_args(
     })
 }
 
-/// Configure a macOS launcher with standard sandbox rules
+/// Configure a macOS launcher with standard sandbox rules.
+///
+/// # Arguments
+///
+/// * `extra_exec_allowlist` - Additional directories to allow binary execution from.
+///   Use this for development-environment-specific paths like `target/debug/deps` that
+///   should not be hardcoded in production code. In tests, pass the shim library's
+///   parent directory here.
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 pub fn configure_macos_launcher(
@@ -2240,8 +2268,13 @@ pub fn configure_macos_launcher(
     mmap_exec_allowlist: &[String],
     extra_allow_rw: &[PathBuf],
     unix_connect_paths: &[PathBuf],
+    extra_exec_allowlist: &[PathBuf],
 ) -> ah_macos_launcher::LauncherConfig {
     use ah_macos_launcher::LauncherConfig;
+
+    // Extract program path before moving command into config.
+    // We need this to add the program's directory to the exec allowlist.
+    let program_path = command.first().map(std::path::PathBuf::from);
 
     let mut config = LauncherConfig::new(command)
         .allow_network(allow_network)
@@ -2260,10 +2293,24 @@ pub fn configure_macos_launcher(
             .allow_write(root_string.clone());
     }
 
-    // Add working directory allowance if specified
+    // Add working directory allowance if specified.
+    // We canonicalize the path to resolve symlinks (e.g., /var -> /private/var on macOS).
+    // This is essential because Seatbelt uses the actual filesystem path for access control.
     if let Some(wd) = working_dir {
-        let wd_string = wd.to_string_lossy().to_string();
-        config = config.workdir(wd_string.clone()).allow_write(wd_string);
+        // Use canonicalize to resolve symlinks (e.g., /var/folders -> /private/var/folders)
+        let canonical_wd = wd.canonicalize().unwrap_or_else(|_| wd.to_path_buf());
+        let wd_string = canonical_wd.to_string_lossy().to_string();
+        tracing::debug!(
+            "configure_macos_launcher: working_dir canonical path: {} (original: {:?})",
+            wd_string,
+            wd
+        );
+        config = config.workdir(wd_string.clone()).allow_write(wd_string.clone());
+        // Also allow the original path in case the agent uses it directly
+        let original_wd_string = wd.to_string_lossy().to_string();
+        if original_wd_string != wd_string {
+            config = config.allow_write(original_wd_string);
+        }
     }
 
     // Add explicit read/write allowances for runtime/socket paths needed by the shim
@@ -2278,15 +2325,85 @@ pub fn configure_macos_launcher(
         .allow_read("/")
         .allow_write("/tmp")
         .allow_write("/private/tmp")
+        // TempDir::new() on macOS creates directories in /var/folders, not /tmp.
+        // We need to allow write access to this directory for command tracing
+        // and other internal operations that use temp directories.
+        .allow_write("/var/folders")
+        .allow_write("/private/var/folders")
         .allow_exec("/bin")
         .allow_exec("/usr/bin")
         .allow_exec("/usr/local/bin")
         .allow_exec("/usr/lib")
         .allow_exec("/System/Library");
 
+    // Add macOS log directory allowance (~/Library/Logs/)
+    // This is required for agent-harbor logging initialization which writes to
+    // ~/Library/Logs/agent-harbor.log by default.
+    if let Some(home) = dirs::home_dir() {
+        let logs_dir = home.join("Library").join("Logs");
+        // Canonicalize to resolve /var -> /private/var symlinks if needed
+        let canonical_logs = logs_dir.canonicalize().unwrap_or(logs_dir);
+        if let Some(logs_str) = canonical_logs.to_str() {
+            tracing::debug!(
+                "configure_macos_launcher: adding logs directory allowlist: {}",
+                logs_str
+            );
+            config = config.allow_write(logs_str);
+        }
+
+        // Also allow ~/Library/Application Support/agent-harbor/ for config/state
+        let app_support = home.join("Library").join("Application Support").join("agent-harbor");
+        let canonical_app_support = app_support.canonicalize().unwrap_or(app_support);
+        if let Some(app_str) = canonical_app_support.to_str() {
+            tracing::debug!(
+                "configure_macos_launcher: adding app support directory allowlist: {}",
+                app_str
+            );
+            config = config.allow_write(app_str);
+        }
+    }
+
     // Add Nix store allowance if it exists (needed for dev environments)
     if std::path::Path::new("/nix/store").exists() {
         config = config.allow_exec("/nix/store");
+    }
+
+    // Add the command's directory to exec allowlist.
+    // This is essential for running binaries that aren't in standard system paths,
+    // such as Cargo target/debug builds, custom agent binaries, etc.
+    // Without this, the sandbox will block execv with EPERM.
+    if let Some(ref prog_path) = program_path {
+        tracing::debug!(
+            "configure_macos_launcher: program_path = {:?}, is_absolute = {}",
+            prog_path,
+            prog_path.is_absolute()
+        );
+        // If the program is an absolute path, add its directory to exec allowlist
+        if prog_path.is_absolute() {
+            if let Some(program_dir) = prog_path.parent() {
+                if let Some(dir_str) = program_dir.to_str() {
+                    tracing::debug!(
+                        "configure_macos_launcher: adding exec allowlist: {}",
+                        dir_str
+                    );
+                    config = config.allow_exec(dir_str);
+                }
+            }
+        }
+        // Also try to resolve relative paths or PATH-based commands
+        if let Ok(resolved) = std::fs::canonicalize(prog_path) {
+            if let Some(resolved_dir) = resolved.parent() {
+                if let Some(dir_str) = resolved_dir.to_str() {
+                    tracing::debug!(
+                        "configure_macos_launcher: adding resolved exec allowlist: {}",
+                        dir_str
+                    );
+                    config = config.allow_exec(dir_str);
+                }
+            }
+        }
+    } else {
+        tracing::warn!("configure_macos_launcher: program_path is None!");
     }
 
     // Add Python and related paths if available (useful for Python-based agents)
@@ -2308,6 +2425,34 @@ pub fn configure_macos_launcher(
     for socket_path in unix_connect_paths {
         if let Some(sock_str) = socket_path.to_str() {
             config = config.allow_unix_socket(sock_str);
+        }
+    }
+
+    // Add Unix socket permissions for temp directories.
+    // This is required for command tracing which creates sockets in temp directories,
+    // as well as other internal communication using Unix domain sockets.
+    // On macOS, temp directories are typically in /var/folders or /private/var/folders.
+    config = config
+        .allow_unix_socket("/tmp")
+        .allow_unix_socket("/private/tmp")
+        .allow_unix_socket("/var/folders");
+    // Also add the canonical form of /var/folders
+    if let Ok(canonical) = std::fs::canonicalize("/var/folders") {
+        if let Some(s) = canonical.to_str() {
+            config = config.allow_unix_socket(s);
+        }
+    }
+
+    // Add extra exec allowlist paths (e.g., for development environments or test shims).
+    // These are typically paths like target/debug/deps that are needed for shim libraries
+    // but should not be hardcoded in production code.
+    for path in extra_exec_allowlist {
+        if let Some(path_str) = path.to_str() {
+            tracing::debug!(
+                "configure_macos_launcher: adding extra exec allowlist: {}",
+                path_str
+            );
+            config = config.allow_exec(path_str);
         }
     }
 

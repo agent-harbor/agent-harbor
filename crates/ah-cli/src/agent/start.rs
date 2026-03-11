@@ -823,6 +823,14 @@ impl AgentStartArgs {
                 full_cmd.extend(args);
                 let unix_socket_allow: Vec<std::path::PathBuf> = Vec::new();
 
+                tracing::debug!(
+                    "macOS sandbox: configuring launcher with working_dir = {:?}",
+                    config.working_dir
+                );
+                // Extra exec allowlist for development environments (e.g., target/debug/deps).
+                // In production, this should be empty.
+                let extra_exec_allowlist: Vec<std::path::PathBuf> = Vec::new();
+
                 let launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
                     self.allow_network.unwrap_or(false),
@@ -833,6 +841,7 @@ impl AgentStartArgs {
                     &[],
                     &[],
                     &unix_socket_allow,
+                    &extra_exec_allowlist,
                 );
 
                 // Launch in sandbox
