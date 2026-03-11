@@ -3955,6 +3955,7 @@ mod tests {
             labels: HashMap::new(),
             webhooks: vec![],
             from_snapshot: None,
+            fleet: None,
         };
 
         // Create a session (mimicking what the REST handler does).

@@ -1957,12 +1957,12 @@ fn test_option_index_to_config_field_mapping() {
                     &modal.modal_type
                 {
                     match index {
-                        5 => Some(view_model.config.allow_egress),
-                        6 => Some(view_model.config.allow_containers),
-                        7 => Some(view_model.config.allow_vms),
-                        8 => Some(view_model.config.allow_web_search),
-                        10 => Some(view_model.config.interactive_mode),
-                        15 => Some(view_model.config.record_output), // Was 13, now 15
+                        6 => Some(view_model.config.allow_egress),
+                        7 => Some(view_model.config.allow_containers),
+                        8 => Some(view_model.config.allow_vms),
+                        9 => Some(view_model.config.allow_web_search),
+                        11 => Some(view_model.config.interactive_mode),
+                        16 => Some(view_model.config.record_output),
                         _ => None,
                     }
                 } else {
@@ -1996,12 +1996,12 @@ fn test_option_index_to_config_field_mapping() {
                     "toggle" => {
                         // Verify boolean was toggled
                         let new_state = match index {
-                            5 => view_model.config.allow_egress,
-                            6 => view_model.config.allow_containers,
-                            7 => view_model.config.allow_vms,
-                            8 => view_model.config.allow_web_search,
-                            10 => view_model.config.interactive_mode,
-                            15 => view_model.config.record_output, // Was 13, now 15
+                            6 => view_model.config.allow_egress,
+                            7 => view_model.config.allow_containers,
+                            8 => view_model.config.allow_vms,
+                            9 => view_model.config.allow_web_search,
+                            11 => view_model.config.interactive_mode,
+                            16 => view_model.config.record_output,
                             _ => false,
                         };
                         if let Some(initial) = initial_state {
