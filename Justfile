@@ -1651,8 +1651,13 @@ website-lint:
 # WebUI Development Targets
 # ========================
 
+# Build shared JS libraries that the WebUI depends on
+webui-build-libs:
+    yarn workspace @agent-harbor/rest-client run build
+    yarn workspace @agent-harbor/sse-client run build
+
 # Build WebUI application (SSR mode - default for development/testing)
-webui-build:
+webui-build: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run build
 
 # Build WebUI application in static mode for Electron embedding
@@ -1709,7 +1714,7 @@ webui-format:
 webui-test-unit:
     yarn workspace ah-webui-ssr-sidecar run test:run
 
-webui-test *args:
+webui-test *args: webui-build-libs webui-build-mock
     cd webui/e2e-tests && ./start-servers.sh {{args}}
 
 # Run WebUI E2E tests in headless X11 (Xvfb)
@@ -1982,6 +1987,11 @@ electron-generate-icons:
     @echo "Generating Electron app icons..."
     nix-shell -p imagemagick librsvg --run "./scripts/generate-electron-icons.sh"
 
+# Build Node.js mock server for Electron integration tests
+# The electron test fixture spawns this server for mock mode testing
+electron-build-mock-server:
+    yarn workspace ah-webui-mock-server run build
+
 # Build WebUI in static mode and copy to Electron resources
 electron-build-webui:
     @echo "Building WebUI in static mode for Electron..."
@@ -2025,14 +2035,14 @@ electron-type-check:
     yarn workspace agent-harbor-gui run type-check
 
 # Test Electron GUI with Playwright
-electron-test: electron-build-webui
+electron-test: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests..."
     yarn workspace agent-harbor-gui run test
 
 # Test Electron GUI with Playwright (headed mode for debugging)
-electron-test-headed: electron-build-webui
+electron-test-headed: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests in headed mode..."
@@ -2048,7 +2058,7 @@ electron-test-unit:
 
 # Test Electron GUI integration tests only (requires WebUI mock server)
 # This launches the full Electron app with a mock WebUI server
-electron-test-integration: electron-build-webui
+electron-test-integration: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for integration testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running integration tests (Electron + mock server)..."
@@ -2056,7 +2066,7 @@ electron-test-integration: electron-build-webui
 
 # Run Electron integration tests with mock server (fast, for development)
 # Uses ELECTRON_TEST_MODE=mock which starts the Node.js mock server
-electron-test-mock: electron-build-webui
+electron-test-mock: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for mock mode testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running integration tests (Electron + mock server)..."
@@ -2081,11 +2091,21 @@ electron-test-production: webui-build-csr
 
 # Run all Electron GUI tests (unit + integration)
 # Use this in CI or for complete test coverage
-electron-test-all: electron-build-webui
+electron-test-all: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running all Electron tests (unit + integration)..."
     yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
+
+# Test Electron GUI in headless X11 (Xvfb)
+# Wraps the full electron test suite in a virtual framebuffer for headless environments
+# Usage: just electron-test-xvfb                    # Run tests in headless X11
+#        just electron-test-xvfb --record           # Run tests with video recording
+electron-test-xvfb *args: electron-build-webui electron-build-mock-server
+    @echo "Building Electron app for testing..."
+    yarn workspace agent-harbor-gui run build:dev
+    @echo "Running Playwright tests in Xvfb..."
+    ./scripts/xvfb-run-test.sh {{args}} yarn workspace agent-harbor-gui run test
 
 # Run Electron integration tests in CI (assumes builds are already done)
 # This is called from within xvfb-run-test.sh in the CI workflow
