@@ -69,6 +69,14 @@ const META_SNAPSHOT_ID: &str = "agentfs.snapshot.id";
 /// export the subtree at this path instead of the entire snapshot.
 #[allow(dead_code)] // Reserved for future use
 const META_EXPORT_SCOPE: &str = "agentfs.export.scope";
+/// Metadata key for the FUSE mount root path.  Allows `branch_from_snapshot`
+/// to reconstruct a [`ControlClient`](fuse::ControlClient) without needing
+/// the original in-memory session (which is removed by `cleanup`).
+#[allow(dead_code)] // Reserved for future use
+const META_MOUNT_ROOT: &str = "agentfs.mount.root";
+/// Metadata key for the workspace path inside the FUSE mount.
+#[allow(dead_code)] // Reserved for future use
+const META_WORKSPACE_PATH: &str = "agentfs.workspace.path";
 
 /// Compute the VFS-relative path for a workspace directory.
 ///
@@ -800,7 +808,7 @@ impl FsSnapshotProvider for AgentFsProvider {
 
         #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
         {
-            let (control, branch_id) = {
+            let (control, branch_id, mount_root, workspace_path) = {
                 let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
                 let session = state_guard.sessions.get(&ws.cleanup_token).ok_or_else(|| {
                     Error::provider(format!(
@@ -808,7 +816,12 @@ impl FsSnapshotProvider for AgentFsProvider {
                         ws.cleanup_token
                     ))
                 })?;
-                (session.control.clone(), session.branch_id.clone())
+                (
+                    session.control.clone(),
+                    session.branch_id.clone(),
+                    session.mount_root.clone(),
+                    session.workspace_path.clone(),
+                )
             };
 
             let snapshot = control.snapshot_create(label)?;
@@ -830,6 +843,13 @@ impl FsSnapshotProvider for AgentFsProvider {
             meta.insert(META_SESSION_TOKEN.into(), ws.cleanup_token.clone());
             meta.insert(META_BRANCH_ID.into(), branch_id);
             meta.insert(META_SNAPSHOT_ID.into(), snapshot.id.clone());
+            // Persist connection info so branch_from_snapshot can work after
+            // the in-memory session is cleaned up.
+            meta.insert(META_MOUNT_ROOT.into(), mount_root.display().to_string());
+            meta.insert(
+                META_WORKSPACE_PATH.into(),
+                workspace_path.display().to_string(),
+            );
 
             return Ok(SnapshotRef {
                 id: snapshot.id,
@@ -1148,28 +1168,53 @@ impl FsSnapshotProvider for AgentFsProvider {
                 other => return Self::unsupported_mode(other),
             };
 
-            let (control, workspace_path, mount_root, session_mode) = {
+            // Try to look up the live session first; if it was already cleaned
+            // up (e.g. by `create_clean_clone`'s `cleanup()` step), fall back to
+            // reconstructing the connection info from the snapshot metadata.
+            let (control, workspace_path, mount_root) = {
                 let state_guard = self._state.lock().expect("AgentFS provider state poisoned");
-                let session = state_guard.sessions.get(session_token).ok_or_else(|| {
-                    Error::provider(format!(
-                        "AgentFS session referenced by snapshot not found: {}",
-                        session_token
-                    ))
-                })?;
-                (
-                    session.control.clone(),
-                    session.workspace_path.clone(),
-                    session.mount_root.clone(),
-                    session.mode,
-                )
-            };
+                if let Some(session) = state_guard.sessions.get(session_token) {
+                    let session_mode = session.mode;
+                    let info = (
+                        session.control.clone(),
+                        session.workspace_path.clone(),
+                        session.mount_root.clone(),
+                    );
+                    drop(state_guard);
 
-            if requested_mode != session_mode {
-                return Err(Error::provider(format!(
-                    "AgentFS workspace was prepared with {:?} but {:?} was requested",
-                    session_mode, requested_mode
-                )));
-            }
+                    // Verify mode compatibility when using a live session.
+                    if requested_mode != session_mode {
+                        return Err(Error::provider(format!(
+                            "AgentFS workspace was prepared with {:?} but {:?} was requested",
+                            session_mode, requested_mode
+                        )));
+                    }
+
+                    info
+                } else {
+                    drop(state_guard);
+
+                    // Session already cleaned up — reconstruct from metadata.
+                    let mount_root_str = snap.meta.get(META_MOUNT_ROOT).ok_or_else(|| {
+                        Error::provider(format!(
+                            "AgentFS session {} not found and snapshot lacks {} metadata. \
+                             The session may have been cleaned up before this snapshot was persisted.",
+                            session_token, META_MOUNT_ROOT,
+                        ))
+                    })?;
+                    let mount_root = PathBuf::from(mount_root_str);
+                    let control_path = mount_root.join(".agentfs").join("control");
+                    let control = fuse::ControlClient::new(control_path)?;
+
+                    let workspace_path = snap
+                        .meta
+                        .get(META_WORKSPACE_PATH)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| mount_root.clone());
+
+                    (control, workspace_path, mount_root)
+                }
+            };
 
             // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
             let branch_name = format!("branch-{}", generate_unique_id());
@@ -2047,7 +2092,7 @@ mod fuse {
     }
 
     impl ControlClient {
-        fn new(control_path: PathBuf) -> Result<Self> {
+        pub(super) fn new(control_path: PathBuf) -> Result<Self> {
             if !control_path.exists() {
                 return Err(Error::provider(format!(
                     "AgentFS control file missing at {}",
