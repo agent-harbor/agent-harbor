@@ -30,6 +30,14 @@ async fn main() -> Result<()> {
         #[allow(clippy::disallowed_methods)]
         unsafe {
             std::env::set_var(AH_INSTANCE_NAME_ENV, instance_name);
+            // Named dashboard instances in dev workflows rely on the same
+            // worktree-scoped local-db namespace (AH_DEV_MODE=1). Ensure
+            // non-TUI CLI commands targeting a named instance resolve the same
+            // state/storage paths even when launched from shells that do not
+            // export AH_DEV_MODE.
+            if std::env::var("AH_DEV_MODE").is_err() {
+                std::env::set_var("AH_DEV_MODE", "1");
+            }
         }
     }
 
