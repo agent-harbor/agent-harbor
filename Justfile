@@ -2373,6 +2373,38 @@ build-agent-harbor-release:
     @echo "✅ AgentHarbor (release) built successfully!"
     @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
 
+# Build AgentHarbor (release) with ad-hoc signing for local development
+build-agent-harbor-release-adhoc:
+    just build-agentfs-extension-release
+    @echo "🔨 Building AgentHarbor macOS app with Swift Package Manager (release)..."
+    cd apps/macos/AgentHarbor && swift build --configuration release
+    @echo "📦 Creating proper app bundle structure..."
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/MacOS"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Resources"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions"
+    @echo "📝 Copying executable to app bundle..."
+    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/MacOS/"
+    @echo "📦 Copying extension to app bundle..."
+    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/"
+    @echo "📝 Processing and copying Info.plist..."
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+        -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
+        -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
+        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Info.plist"
+    @echo "🔐 Signing extension bundle with ad-hoc signature (local development)..."
+    codesign --force --sign - \
+        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+        --deep \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
+    @echo "🔐 Signing app bundle with ad-hoc signature..."
+    codesign --force --sign - \
+        --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+        --deep \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+    @echo "✅ AgentHarbor (release, ad-hoc signed) built successfully!"
+    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+    @echo "⚠️  Note: Ad-hoc signed apps only work on this machine for local development"
+
 # Sign a DMG file using the configured codesign identity.
 # Uses the same keychain unlock + codesign pattern as the app signing recipe,
 # ensuring identical behaviour on CI. Called from the release workflow's
@@ -2445,6 +2477,28 @@ install-agent-harbor-release: build-agent-harbor-release
     @echo "✅ AgentHarbor (release) installed to /Applications"
     @echo "🚀 Launching from /Applications..."
     open /Applications/AgentHarbor.app
+
+# Deploy latest FSKit extension with ad-hoc signing (for local development/testing)
+deploy-fskit-extension-dev:
+    @echo "🔨 Building and deploying AgentHarbor with ad-hoc signing (development)..."
+    @just build-agent-harbor-release-adhoc
+    @echo "📦 Installing AgentHarbor to /Applications..."
+    @echo "⚠️  Killing any running instances..."
+    -pkill -9 AgentHarbor 2>/dev/null || true
+    @echo "📋 Copying app bundle to /Applications..."
+    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app" /Applications/
+    @echo "✅ AgentHarbor (ad-hoc signed) installed to /Applications"
+    @echo ""
+    @echo "📋 FSKit Extension Deployment Complete!"
+    @echo ""
+    @echo "🔧 Next Steps - Activate the FSKit Extension:"
+    @echo "   1. Open System Settings → General → Login Items & Extensions"
+    @echo "   2. Find 'AgentFSKitExtension' under File Providers"
+    @echo "   3. Enable the extension toggle"
+    @echo ""
+    @echo "💡 Or run: just open-fskit-settings"
+    @echo ""
+    @just verify-fskit-extension
 
 # Deploy latest FSKit extension: build release, install to /Applications, and show activation instructions
 deploy-fskit-extension: install-agent-harbor-release
