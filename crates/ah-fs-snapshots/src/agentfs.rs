@@ -1135,7 +1135,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                         control,
                         cleanup_token: cleanup_token.clone(),
                         workspace_path: workspace_path.clone(),
-                        mount_root,
+                        mount_root: mount_root.clone(),
                         branch_id: branch.id.clone(),
                         current_snapshot: Mutex::new(Some(snapshot_id.clone())),
                         mode: requested_mode,
