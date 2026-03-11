@@ -1111,6 +1111,58 @@ clean-restart-ah-fs-snapshots-daemon:
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
 
+# ===== Development Workflow Commands (macOS only) =====
+# These commands use passwordless sudo for rapid daemon iteration during development.
+# Run 'just setup-daemon-dev-sudo' once to configure passwordless sudo.
+
+# Setup passwordless sudo for daemon development (ONE-TIME, requires your password)
+setup-daemon-dev-sudo:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$(uname -s)" != "Darwin" ]; then
+        echo "Error: Daemon dev sudo setup is macOS-only"
+        exit 1
+    fi
+    ./scripts/dev/setup-daemon-dev-sudo.sh
+
+# Restart daemon for development (stop, rebuild, start) - no password needed after setup
+restart-daemon-dev:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$(uname -s)" != "Darwin" ]; then
+        echo "Error: Daemon dev commands are macOS-only"
+        exit 1
+    fi
+    ./scripts/dev/restart-daemon-sudo.sh
+
+# Restart daemon in release mode (for performance testing)
+restart-daemon-dev-release:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$(uname -s)" != "Darwin" ]; then
+        echo "Error: Daemon dev commands are macOS-only"
+        exit 1
+    fi
+    ./scripts/dev/restart-daemon-sudo.sh --release
+
+# Stop daemon (development workflow)
+stop-daemon-dev:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "$(uname -s)" != "Darwin" ]; then
+        echo "Error: Daemon dev commands are macOS-only"
+        exit 1
+    fi
+    # Stop via launchctl if managed
+    sudo -n launchctl stop com.agent-harbor.fs-snapshots-daemon 2>/dev/null || true
+    # Kill any remaining processes
+    sudo -n pkill -f ah-fs-snapshots-daemon || true
+    echo "Daemon stopped"
+
+# View daemon logs (development workflow)
+logs-daemon-dev:
+    tail -f ~/Library/Logs/agent-harbor/ah-fs-snapshots-daemon.log
+
 # Run comprehensive daemon integration tests (requires test filesystems)
 test-daemon-integration: build-daemon-tests
     cargo test --package ah-fs-snapshots-daemon -- --nocapture integration
@@ -1321,6 +1373,11 @@ test-agentfs-cli-all: test-agentfs-cli-parity test-agentfs-cli-failure-injection
 test-agentfs-sandbox:
     cargo build -p ah-cli --features agentfs
     AH_ENABLE_AGENTFS_PROVIDER=1 ./scripts/test-agentfs-sandbox.sh
+
+# macOS Approach 1 E2E tests (requires running daemon)
+test-macos-interpose-e2e:
+    cargo build -p ah-cli
+    ./scripts/test-macos-interpose-e2e.sh
 
 # F19 user-mode restart/orphan cleanup harness (no sudo required)
 test-agentfs-user-restart:

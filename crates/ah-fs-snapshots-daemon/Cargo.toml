@@ -30,6 +30,7 @@ ah-domain-types = { workspace = true }
 ah-logging = { workspace = true }
 ah-recorder = { workspace = true }
 ah-sandbox-macos = { workspace = true }
+chrono = "0.4"
 clap = { workspace = true, features = ["derive"] }
 futures = "0.3"
 hex = "0.4"

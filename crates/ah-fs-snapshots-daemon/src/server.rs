@@ -14,12 +14,14 @@ use crate::types::{
     Response,
 };
 use anyhow::{Result, anyhow};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(target_os = "macos")]
 use tokio::process::Command;
+use tokio::sync::Mutex;
 use tokio_stream::{StreamExt, wrappers::UnixListenerStream};
 use tracing::{debug, error, info, warn};
 
@@ -37,10 +39,81 @@ fn decode_ssz<T: ssz::Decode>(data: &[u8]) -> Result<T> {
     T::from_ssz_bytes(data).map_err(|e| anyhow!("SSZ decode error: {:?}", e))
 }
 
+/// Tracks active sandbox sessions for cleanup and graceful shutdown.
+#[derive(Clone)]
+pub struct ActiveSessions {
+    /// Set of active child process IDs.
+    pids: Arc<Mutex<HashSet<u32>>>,
+    /// Map of child PID to chroot path for cleanup.
+    chroot_paths: Arc<Mutex<std::collections::HashMap<u32, PathBuf>>>,
+}
+
+impl ActiveSessions {
+    pub fn new() -> Self {
+        Self {
+            pids: Arc::new(Mutex::new(HashSet::new())),
+            chroot_paths: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// Register a new session.
+    pub async fn register(&self, pid: u32, chroot_path: Option<PathBuf>) {
+        self.pids.lock().await.insert(pid);
+        if let Some(path) = chroot_path {
+            self.chroot_paths.lock().await.insert(pid, path);
+        }
+        debug!(operation = "session_registered", pid = %pid, "Active session registered");
+    }
+
+    /// Unregister a session and clean up its chroot directory.
+    pub async fn unregister(&self, pid: u32) {
+        self.pids.lock().await.remove(&pid);
+        if let Some(chroot_path) = self.chroot_paths.lock().await.remove(&pid) {
+            // Clean up chroot directory in background - don't block on failures
+            tokio::spawn(async move {
+                if let Err(e) = tokio::fs::remove_dir_all(&chroot_path).await {
+                    warn!(
+                        operation = "chroot_cleanup_failed",
+                        pid = %pid,
+                        chroot_path = %chroot_path.display(),
+                        error = %e,
+                        "Failed to clean up chroot directory (will retry later)"
+                    );
+                } else {
+                    info!(
+                        operation = "chroot_cleanup_success",
+                        pid = %pid,
+                        chroot_path = %chroot_path.display(),
+                        "Cleaned up chroot directory"
+                    );
+                }
+            });
+        }
+        debug!(operation = "session_unregistered", pid = %pid, "Active session unregistered");
+    }
+
+    /// Get count of active sessions.
+    pub async fn count(&self) -> usize {
+        self.pids.lock().await.len()
+    }
+
+    /// Get all active PIDs.
+    pub async fn get_pids(&self) -> Vec<u32> {
+        self.pids.lock().await.iter().copied().collect()
+    }
+}
+
+impl Default for ActiveSessions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct DaemonServer {
     socket_path: PathBuf,
     listener: Option<UnixListener>,
     state: Arc<DaemonState>,
+    active_sessions: ActiveSessions,
 }
 
 impl DaemonServer {
@@ -83,6 +156,7 @@ impl DaemonServer {
             socket_path,
             listener: Some(listener),
             state,
+            active_sessions: ActiveSessions::new(),
         })
     }
 
@@ -107,8 +181,9 @@ impl DaemonServer {
                 Ok(socket) => {
                     debug!(operation = "server_accept_connection", connection_count = %connection_count, "Accepted new client connection, spawning handler");
                     let state = self.state.clone();
+                    let active_sessions = self.active_sessions.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle_client(state, socket).await {
+                        if let Err(e) = handle_client(state, socket, active_sessions).await {
                             error!(operation = "handle_client", error = %e, connection_count = %connection_count, "Error handling client");
                         } else {
                             debug!(operation = "handle_client", connection_count = %connection_count, "Client connection handled successfully");
@@ -129,6 +204,53 @@ impl DaemonServer {
         info!(operation = "shutdown", "Shutting down daemon");
         debug!(operation = "shutdown_cleanup", socket_path = %self.socket_path.display(), "Starting shutdown cleanup");
 
+        // Wait for active sessions to complete (with timeout)
+        let active_count = self.active_sessions.count().await;
+        if active_count > 0 {
+            info!(
+                operation = "shutdown_wait_sessions",
+                active_sessions = %active_count,
+                "Waiting for active sandbox sessions to complete (30 second timeout)"
+            );
+
+            // Wait up to 30 seconds for sessions to complete
+            let wait_start = std::time::Instant::now();
+            let timeout = std::time::Duration::from_secs(30);
+
+            while self.active_sessions.count().await > 0 && wait_start.elapsed() < timeout {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+
+            let remaining = self.active_sessions.count().await;
+            if remaining > 0 {
+                warn!(
+                    operation = "shutdown_kill_remaining_sessions",
+                    remaining_sessions = %remaining,
+                    "Timeout waiting for sessions to complete, killing remaining processes"
+                );
+
+                // Kill remaining processes
+                let pids = self.active_sessions.get_pids().await;
+                for pid in pids {
+                    unsafe {
+                        let _ = libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                    info!(
+                        operation = "shutdown_kill_session",
+                        pid = %pid,
+                        "Killed remaining sandbox session"
+                    );
+                    // Trigger cleanup
+                    self.active_sessions.unregister(pid).await;
+                }
+            } else {
+                info!(
+                    operation = "shutdown_sessions_completed",
+                    "All active sessions completed gracefully"
+                );
+            }
+        }
+
         // Remove the socket file
         if self.socket_path.exists() {
             debug!(operation = "shutdown_remove_socket", socket_path = %self.socket_path.display(), "Removing socket file");
@@ -146,7 +268,11 @@ impl DaemonServer {
     }
 }
 
-async fn handle_client(state: Arc<DaemonState>, mut socket: UnixStream) -> Result<()> {
+async fn handle_client(
+    state: Arc<DaemonState>,
+    mut socket: UnixStream,
+    active_sessions: ActiveSessions,
+) -> Result<()> {
     let session_id = ah_logging::correlation_id();
 
     info!(
@@ -242,7 +368,9 @@ async fn handle_client(state: Arc<DaemonState>, mut socket: UnixStream) -> Resul
 
     // Process the request
     debug!(operation = "handle_client_process_request", session_id = %session_id, "Processing request through daemon state");
-    let response = state.process_request(request, session_id.clone(), raw_fds).await;
+    let response = state
+        .process_request(request, session_id.clone(), raw_fds, active_sessions)
+        .await;
     debug!(operation = "handle_client_request_processed", session_id = %session_id, "Request processed successfully");
 
     // Encode response as SSZ and send as hex
@@ -311,6 +439,7 @@ impl DaemonState {
         request: Request,
         session_id: String,
         fds: Vec<std::os::unix::io::RawFd>,
+        active_sessions: ActiveSessions,
     ) -> Response {
         info!(operation = "process_request", request = ?request, "Processing request");
 
@@ -389,12 +518,12 @@ impl DaemonState {
             Request::LaunchAgentfsSandbox(req) => {
                 #[cfg(target_os = "macos")]
                 {
-                    self.handle_launch_agentfs_sandbox(req, fds).await
+                    self.handle_launch_agentfs_sandbox(req, fds, active_sessions).await
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
                     // Silence unused variable warnings on non-macOS platforms
-                    let _ = (req, fds);
+                    let _ = (req, fds, active_sessions);
                     Response::error("macOS launcher not available on this platform".to_string())
                 }
             }
@@ -462,11 +591,15 @@ impl DaemonState {
         &self,
         request: crate::types::MacosLaunchRequest,
         recv_fds: Vec<std::os::unix::io::RawFd>,
+        active_sessions: ActiveSessions,
     ) -> Response {
         use std::ffi::CString;
         use std::fs::{OpenOptions, create_dir_all};
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+
+        // Capture session start time for telemetry
+        let session_start = std::time::Instant::now();
 
         fn logs_base_dir() -> std::path::PathBuf {
             if let Ok(sudo_user) = std::env::var("SUDO_USER") {
@@ -496,6 +629,12 @@ impl DaemonState {
         }
 
         let log_file = logs_base_dir().join("agentfs-trampoline.log");
+
+        // Read timeout configuration from environment variable (default 300 seconds = 5 minutes)
+        let timeout_secs = std::env::var("AH_SANDBOX_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(300);
         let argv: Vec<String> = match request
             .argv
             .into_iter()
@@ -573,10 +712,15 @@ impl DaemonState {
             .find(|(k, _)| k == "PATH")
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
+
+        // Telemetry: Log launch request details with timestamp
+        let session_socket_str =
+            String::from_utf8(request.session_socket.clone()).unwrap_or_default();
         append_log(
             &log_file,
             &format!(
-                "launch request: argv={:?} chroot={} workdir={} uid={} gid={} env_keys_count={} path={} stdio_mode={} fd_count={}",
+                "[{}] launch request: argv={:?} chroot={} workdir={} uid={} gid={} env_keys_count={} path={} stdio_mode={} fd_count={} session_socket={} timeout_secs={}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
                 argv,
                 chroot_path,
                 workdir,
@@ -585,9 +729,31 @@ impl DaemonState {
                 env.len(),
                 path_env,
                 stdio_mode,
-                fd_count
+                fd_count,
+                session_socket_str,
+                timeout_secs
             ),
         );
+
+        // Telemetry: Log Seatbelt configuration summary
+        if apply_seatbelt {
+            append_log(
+                &log_file,
+                &format!(
+                    "[{}] Seatbelt config: allow_read={} paths, allow_write={} paths, allow_exec={} paths, deny_read={} paths, allow_unix_sockets={} paths, allow_network={}, allow_file_map={}, mmap_exec_policy={}, harden_process={}",
+                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                    allow_read.len(),
+                    allow_write.len(),
+                    allow_exec.len(),
+                    deny_read.len(),
+                    allow_unix_sockets.len(),
+                    allow_network,
+                    allow_file_map,
+                    mmap_exec_policy,
+                    harden_process
+                ),
+            );
+        }
 
         let mut cmd = Command::new(&argv[0]);
         if argv.len() > 1 {
@@ -827,7 +993,10 @@ impl DaemonState {
                         for s in allow_unix_sockets_cloned.iter() {
                             builder = builder.allow_unix_socket(s.clone());
                         }
-                        if allow_network || !allow_unix_sockets_cloned.is_empty() {
+                        // Only enable full network access if explicitly requested.
+                        // Unix socket allowances are handled via targeted network-outbound rules,
+                        // not by enabling all network operations.
+                        if allow_network {
                             builder = builder.allow_network();
                         }
                         if allow_file_map {
@@ -902,7 +1071,10 @@ impl DaemonState {
                         for s in allow_unix_sockets.iter() {
                             builder = builder.allow_unix_socket(s.clone());
                         }
-                        if allow_network || !allow_unix_sockets.is_empty() {
+                        // Only enable full network access if explicitly requested.
+                        // Unix socket allowances are handled via targeted network-outbound rules,
+                        // not by enabling all network operations.
+                        if allow_network {
                             builder = builder.allow_network();
                         }
                         if allow_file_map {
@@ -933,15 +1105,47 @@ impl DaemonState {
         }
 
         // Spawn so we can capture the PID and kill on timeout
+        let spawn_start = std::time::Instant::now();
         match cmd.spawn() {
             Ok(mut child) => {
                 let child_pid = child.id().unwrap_or_default();
+                let spawn_duration = spawn_start.elapsed();
+
+                // Register session for tracking
+                let chroot_for_tracking = if apply_chroot && !chroot_path.is_empty() {
+                    Some(PathBuf::from(&chroot_path))
+                } else {
+                    None
+                };
+                active_sessions.register(child_pid, chroot_for_tracking).await;
+
+                // Telemetry: Log spawn/exec timing with timestamp
                 append_log(
                     &log_file,
                     &format!(
-                        "spawned child pid={} argv0={} workdir={} chroot={}",
-                        child_pid, argv[0], workdir, chroot_path
+                        "[{}] spawned child pid={} argv0={} workdir={} chroot={} uid={} gid={} spawn_time={:.3}ms",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                        child_pid,
+                        argv[0],
+                        workdir,
+                        chroot_path,
+                        uid,
+                        gid,
+                        spawn_duration.as_secs_f64() * 1000.0
                     ),
+                );
+
+                info!(
+                    operation = "sandbox_spawn",
+                    pid = %child_pid,
+                    command = %argv[0],
+                    chroot = %chroot_path,
+                    uid = %uid,
+                    gid = %gid,
+                    stdio_mode = %stdio_mode,
+                    session_socket = %session_socket_str,
+                    spawn_time_ms = %format!("{:.3}", spawn_duration.as_secs_f64() * 1000.0),
+                    "Sandboxed child process spawned"
                 );
 
                 // Relay stdio over a single session socket if requested.
@@ -956,6 +1160,7 @@ impl DaemonState {
                         pty_writer.map(|w| std::sync::Arc::new(tokio::sync::Mutex::new(w)));
                     let pty_master_fd = pty_master_fd;
                     let log_relay = log_file.clone();
+                    let active_sessions_relay = active_sessions.clone();
 
                     tokio::spawn(async move {
                         use ah_core::task_manager_wire::{CommandChunkPayload, TaskManagerMessage};
@@ -972,8 +1177,17 @@ impl DaemonState {
                                     &log_relay,
                                     &format!("relay connect to {} failed: {}", session_path, err),
                                 );
+                                warn!(
+                                    operation = "relay_socket_connect_failed",
+                                    pid = %child_pid,
+                                    session_path = %session_path,
+                                    error = %err,
+                                    "Failed to connect to session socket, killing child process"
+                                );
                                 let _ = child.start_kill();
                                 let _ = child.wait().await;
+                                // Unregister session on socket connection failure
+                                active_sessions_relay.unregister(child_pid).await;
                                 return;
                             }
                         };
@@ -981,19 +1195,56 @@ impl DaemonState {
                         let (mut reader, writer) = stream.into_split();
                         let writer = std::sync::Arc::new(Mutex::new(writer));
 
+                        // Track last I/O activity for timeout detection
+                        let last_io_activity =
+                            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_secs(),
+                            ));
+
                         // stdout/PTY relay
                         if let Some(mut pr) = pty_reader.take() {
                             let w_clone = writer.clone();
+                            let activity_clone = last_io_activity.clone();
+                            let pid_for_pty_relay = child_pid;
+                            let sessions_for_pty_relay = active_sessions_relay.clone();
                             tokio::spawn(async move {
                                 let mut buf = [0u8; 4096];
                                 loop {
                                     match pr.read(&mut buf).await {
                                         Ok(0) => break,
                                         Ok(n) => {
+                                            // Update last I/O activity timestamp
+                                            activity_clone.store(
+                                                std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .unwrap()
+                                                    .as_secs(),
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
                                             let msg =
                                                 TaskManagerMessage::PtyData(buf[..n].to_vec());
                                             let mut guard = w_clone.lock().await;
-                                            let _ = msg.write_to(&mut *guard).await;
+                                            if (msg.write_to(&mut *guard).await).is_err() {
+                                                // Socket write failed - kill child process
+                                                warn!(
+                                                    operation = "pty_relay_socket_write_failed",
+                                                    pid = %pid_for_pty_relay,
+                                                    "PTY relay socket write failed, killing child"
+                                                );
+                                                unsafe {
+                                                    let _ = libc::kill(
+                                                        pid_for_pty_relay as i32,
+                                                        libc::SIGKILL,
+                                                    );
+                                                }
+                                                sessions_for_pty_relay
+                                                    .unregister(pid_for_pty_relay)
+                                                    .await;
+                                                break;
+                                            }
                                         }
                                         Err(_) => break,
                                     }
@@ -1002,12 +1253,23 @@ impl DaemonState {
                         } else {
                             if let Some(mut so) = stdout {
                                 let w_clone = writer.clone();
+                                let activity_clone = last_io_activity.clone();
+                                let pid_for_stdout_relay = child_pid;
+                                let sessions_for_stdout_relay = active_sessions_relay.clone();
                                 tokio::spawn(async move {
                                     let mut buf = [0u8; 4096];
                                     loop {
                                         match so.read(&mut buf).await {
                                             Ok(0) => break,
                                             Ok(n) => {
+                                                // Update last I/O activity timestamp
+                                                activity_clone.store(
+                                                    std::time::SystemTime::now()
+                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                        .unwrap()
+                                                        .as_secs(),
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
                                                 let payload = CommandChunkPayload {
                                                     execution_id: Vec::new(),
                                                     stream: 0,
@@ -1015,7 +1277,24 @@ impl DaemonState {
                                                 };
                                                 let msg = TaskManagerMessage::CommandChunk(payload);
                                                 let mut guard = w_clone.lock().await;
-                                                let _ = msg.write_to(&mut *guard).await;
+                                                if (msg.write_to(&mut *guard).await).is_err() {
+                                                    // Socket write failed - kill child process
+                                                    warn!(
+                                                        operation = "stdout_relay_socket_write_failed",
+                                                        pid = %pid_for_stdout_relay,
+                                                        "Stdout relay socket write failed, killing child"
+                                                    );
+                                                    unsafe {
+                                                        let _ = libc::kill(
+                                                            pid_for_stdout_relay as i32,
+                                                            libc::SIGKILL,
+                                                        );
+                                                    }
+                                                    sessions_for_stdout_relay
+                                                        .unregister(pid_for_stdout_relay)
+                                                        .await;
+                                                    break;
+                                                }
                                             }
                                             Err(_) => break,
                                         }
@@ -1026,12 +1305,23 @@ impl DaemonState {
                             // stderr relay
                             if let Some(mut se) = stderr {
                                 let w_clone = writer.clone();
+                                let activity_clone = last_io_activity.clone();
+                                let pid_for_stderr_relay = child_pid;
+                                let sessions_for_stderr_relay = active_sessions_relay.clone();
                                 tokio::spawn(async move {
                                     let mut buf = [0u8; 4096];
                                     loop {
                                         match se.read(&mut buf).await {
                                             Ok(0) => break,
                                             Ok(n) => {
+                                                // Update last I/O activity timestamp
+                                                activity_clone.store(
+                                                    std::time::SystemTime::now()
+                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                        .unwrap()
+                                                        .as_secs(),
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
                                                 let payload = CommandChunkPayload {
                                                     execution_id: Vec::new(),
                                                     stream: 1,
@@ -1039,7 +1329,24 @@ impl DaemonState {
                                                 };
                                                 let msg = TaskManagerMessage::CommandChunk(payload);
                                                 let mut guard = w_clone.lock().await;
-                                                let _ = msg.write_to(&mut *guard).await;
+                                                if (msg.write_to(&mut *guard).await).is_err() {
+                                                    // Socket write failed - kill child process
+                                                    warn!(
+                                                        operation = "stderr_relay_socket_write_failed",
+                                                        pid = %pid_for_stderr_relay,
+                                                        "Stderr relay socket write failed, killing child"
+                                                    );
+                                                    unsafe {
+                                                        let _ = libc::kill(
+                                                            pid_for_stderr_relay as i32,
+                                                            libc::SIGKILL,
+                                                        );
+                                                    }
+                                                    sessions_for_stderr_relay
+                                                        .unregister(pid_for_stderr_relay)
+                                                        .await;
+                                                    break;
+                                                }
                                             }
                                             Err(_) => break,
                                         }
@@ -1051,16 +1358,40 @@ impl DaemonState {
                         // Control plane reader (InjectInput/Signal/PtyResize).
                         let writer_for_exit = writer.clone();
                         let log_wait = log_relay.clone();
+                        let session_start_for_wait = session_start;
 
                         // Waiter for child exit that sends ExitStatus on the same socket.
                         let exit_waiter = tokio::spawn(async move {
-                            match child.wait().await {
+                            let wait_result = child.wait().await;
+
+                            // Unregister session immediately after child exits (before sending status)
+                            active_sessions_relay.unregister(child_pid).await;
+
+                            match wait_result {
                                 Ok(status) => {
                                     let code = status.code().unwrap_or(-1);
+                                    let session_duration = session_start_for_wait.elapsed();
+
+                                    // Telemetry: Log exit status and total session duration
                                     append_log(
                                         &log_wait,
-                                        &format!("child {} exited with status {}", child_pid, code),
+                                        &format!(
+                                            "[{}] child {} exited with status {} after {:.3}s",
+                                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                                            child_pid,
+                                            code,
+                                            session_duration.as_secs_f64()
+                                        ),
                                     );
+
+                                    info!(
+                                        operation = "sandbox_exit",
+                                        pid = %child_pid,
+                                        exit_code = %code,
+                                        session_duration_secs = %format!("{:.3}", session_duration.as_secs_f64()),
+                                        "Sandboxed child process exited"
+                                    );
+
                                     let msg = TaskManagerMessage::ExitStatus(code as u32)
                                         .to_length_prefixed_bytes();
                                     let mut guard = writer_for_exit.lock().await;
@@ -1069,18 +1400,84 @@ impl DaemonState {
                                 Err(err) => {
                                     append_log(
                                         &log_wait,
-                                        &format!("failed waiting for child {}: {}", child_pid, err),
+                                        &format!(
+                                            "[{}] failed waiting for child {}: {}",
+                                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                                            child_pid,
+                                            err
+                                        ),
+                                    );
+
+                                    error!(
+                                        operation = "sandbox_wait_error",
+                                        pid = %child_pid,
+                                        error = %err,
+                                        "Failed waiting for child process"
                                     );
                                 }
                             }
                         });
                         tokio::pin!(exit_waiter);
 
+                        // Timeout checker: periodically check for I/O inactivity
+                        let activity_for_timeout = last_io_activity.clone();
+                        let log_timeout = log_relay.clone();
+                        let timeout_checker = tokio::spawn(async move {
+                            let mut interval =
+                                tokio::time::interval(std::time::Duration::from_secs(1));
+                            loop {
+                                interval.tick().await;
+                                let last_activity =
+                                    activity_for_timeout.load(std::sync::atomic::Ordering::Relaxed);
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_secs();
+                                let inactive_duration = now.saturating_sub(last_activity);
+
+                                if inactive_duration >= timeout_secs {
+                                    // Timeout triggered - kill the child process
+                                    append_log(
+                                        &log_timeout,
+                                        &format!(
+                                            "[{}] TIMEOUT: child {} exceeded inactivity timeout ({} seconds), killing process",
+                                            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                                            child_pid,
+                                            timeout_secs
+                                        ),
+                                    );
+
+                                    warn!(
+                                        operation = "sandbox_timeout",
+                                        pid = %child_pid,
+                                        timeout_secs = %timeout_secs,
+                                        inactive_duration_secs = %inactive_duration,
+                                        "Child process exceeded inactivity timeout, sending SIGKILL"
+                                    );
+
+                                    unsafe {
+                                        let _ = libc::kill(child_pid as i32, libc::SIGKILL);
+                                    }
+                                    break;
+                                }
+                            }
+                        });
+                        tokio::pin!(timeout_checker);
+
                         loop {
                             tokio::select! {
                                 read_res = TaskManagerMessage::read_from(&mut reader) => {
                                     match read_res {
                                         Ok(TaskManagerMessage::InjectInput(bytes)) => {
+                                            // Update last I/O activity on input
+                                            last_io_activity.store(
+                                                std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .unwrap()
+                                                    .as_secs(),
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+
                                             if let Some(writer) = pty_writer.as_ref() {
                                                 let mut guard = writer.lock().await;
                                                 let _ = guard.write_all(&bytes).await;
@@ -1090,8 +1487,19 @@ impl DaemonState {
                                                 let _ = stdin.flush().await;
                                             }
                                         }
-                                        Ok(TaskManagerMessage::Signal(sig)) => unsafe {
-                                            let _ = libc::kill(child_pid as i32, sig as i32);
+                                        Ok(TaskManagerMessage::Signal(sig)) => {
+                                            // Update last I/O activity on signal
+                                            last_io_activity.store(
+                                                std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .unwrap()
+                                                    .as_secs(),
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+
+                                            unsafe {
+                                                let _ = libc::kill(child_pid as i32, sig as i32);
+                                            }
                                         },
                                         Ok(TaskManagerMessage::PtyResize((cols, rows))) => {
                                             if let Some(fd) = pty_master_fd {
@@ -1121,25 +1529,65 @@ impl DaemonState {
                                     // Exit status already sent; break reader loop so socket closes.
                                     break;
                                 }
+                                _ = &mut timeout_checker => {
+                                    // Timeout occurred; break reader loop so socket closes.
+                                    break;
+                                }
                             }
                         }
                     });
                 } else {
                     // No session socket; detach a waiter solely to log completion.
                     let log_file_wait = log_file.clone();
+                    let session_start_no_socket = session_start;
+                    let active_sessions_no_socket = active_sessions.clone();
                     tokio::spawn(async move {
-                        match child.wait().await {
+                        let wait_result = child.wait().await;
+
+                        // Unregister session immediately after child exits
+                        active_sessions_no_socket.unregister(child_pid).await;
+
+                        match wait_result {
                             Ok(status) => {
                                 let code = status.code().unwrap_or(-1);
+                                let session_duration = session_start_no_socket.elapsed();
+
+                                // Telemetry: Log exit status and total session duration
                                 append_log(
                                     &log_file_wait,
-                                    &format!("child {} exited with status {}", child_pid, code),
+                                    &format!(
+                                        "[{}] child {} exited with status {} after {:.3}s",
+                                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                                        child_pid,
+                                        code,
+                                        session_duration.as_secs_f64()
+                                    ),
+                                );
+
+                                info!(
+                                    operation = "sandbox_exit_no_socket",
+                                    pid = %child_pid,
+                                    exit_code = %code,
+                                    session_duration_secs = %format!("{:.3}", session_duration.as_secs_f64()),
+                                    "Sandboxed child process exited (no session socket)"
                                 );
                             }
                             Err(err) => {
                                 append_log(
                                     &log_file_wait,
-                                    &format!("failed waiting for child {}: {}", child_pid, err),
+                                    &format!(
+                                        "[{}] failed waiting for child {}: {}",
+                                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                                        child_pid,
+                                        err
+                                    ),
+                                );
+
+                                error!(
+                                    operation = "sandbox_wait_error_no_socket",
+                                    pid = %child_pid,
+                                    error = %err,
+                                    "Failed waiting for child process (no session socket)"
                                 );
                             }
                         }
@@ -1300,7 +1748,8 @@ mod tests {
         req.allow_write = vec![std::env::temp_dir().as_os_str().as_bytes().to_vec()];
 
         let daemon = DaemonState::new("info".to_string(), false, get_log_directory());
-        let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new()).await;
+        let active_sessions = ActiveSessions::new();
+        let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new(), active_sessions).await;
         // Response should be success even though child may still be running briefly.
         match resp {
             Response::AgentfsLaunchResult(_) => {}
@@ -1358,7 +1807,8 @@ mod tests {
         req.allow_write = vec![std::env::temp_dir().as_os_str().as_bytes().to_vec()];
 
         let daemon = DaemonState::new("info".to_string(), false, get_log_directory());
-        let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new()).await;
+        let active_sessions = ActiveSessions::new();
+        let resp = daemon.handle_launch_agentfs_sandbox(req, Vec::new(), active_sessions).await;
         match resp {
             Response::AgentfsLaunchResult(_) => {}
             other => panic!("unexpected response {:?}", other),

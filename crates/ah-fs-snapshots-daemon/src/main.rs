@@ -205,6 +205,7 @@ async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Resul
 
 #[cfg(unix)]
 async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
+    use server::ActiveSessions;
     use tokio::io::{AsyncBufReadExt, BufReader, stdin};
     use types::Request;
 
@@ -218,6 +219,9 @@ async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
         operation = "stdin_reader_ready",
         "Stdin reader initialized and ready for input"
     );
+
+    // Create active sessions tracker for stdin mode
+    let active_sessions = ActiveSessions::new();
 
     let mut request_count = 0;
     while let Some(line) = lines.next_line().await? {
@@ -246,8 +250,14 @@ async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
         debug!(operation = "stdin_request_parsed", request_count = %request_count, "Successfully parsed SSZ request");
 
         // Process the request
-        let response =
-            state.process_request(request, "stdin-session".to_string(), Vec::new()).await;
+        let response = state
+            .process_request(
+                request,
+                "stdin-session".to_string(),
+                Vec::new(),
+                active_sessions.clone(),
+            )
+            .await;
         debug!(operation = "stdin_request_processed", request_count = %request_count, "Request processed by daemon state");
 
         // Encode response as SSZ and output as hex

@@ -216,7 +216,10 @@ pub fn launch_in_sandbox(config: LauncherConfig) -> Result<()> {
             // default deny covers this case
         }
     }
-    if config.allow_network || !config.allow_unix_sockets.is_empty() {
+    // Only enable full network access if explicitly requested.
+    // Unix socket allowances are handled via targeted network-outbound rules,
+    // not by enabling all network operations.
+    if config.allow_network {
         builder = builder.allow_network();
     }
     if config.harden_process {

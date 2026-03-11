@@ -1219,6 +1219,7 @@ dependencies = [
  "ah-recorder",
  "ah-sandbox-macos",
  "anyhow",
+ "chrono",
  "clap",
  "ethereum_ssz",
  "ethereum_ssz_derive",

@@ -86,12 +86,16 @@ mod tests {
 
     #[test]
     fn test_ping_response() {
+        use crate::server::ActiveSessions;
+
         let request = Request::ping();
         let state = DaemonState::default();
+        let active_sessions = ActiveSessions::new();
         let response = tokio_test::block_on(state.process_request(
             request,
             "test-session".to_string(),
             Vec::new(),
+            active_sessions,
         ));
         match response {
             Response::Success(_) => {} // Expected

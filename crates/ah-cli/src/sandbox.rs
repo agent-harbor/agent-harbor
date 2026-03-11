@@ -860,6 +860,28 @@ impl SandboxRunArgs {
                             }
                         }
 
+                        // 4) mirror the interpose socket path into chroot
+                        if let Ok(socket_path_str) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                            let socket_path = PathBuf::from(&socket_path_str);
+                            // Resolve any symlinks to get the actual socket location
+                            if let Ok(canonical_socket) = socket_path.canonicalize() {
+                                if let Err(err) =
+                                    mirror_absolute_path(&staging_root, &canonical_socket)
+                                {
+                                    tracing::warn!(
+                                        socket = %canonical_socket.display(),
+                                        error = %err,
+                                        "Failed to mirror interpose socket path inside chroot"
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        socket = %canonical_socket.display(),
+                                        "Mirrored interpose socket into chroot"
+                                    );
+                                }
+                            }
+                        }
+
                         // Provide /tmp within the chroot to keep common tools working.
                         let _ = std::fs::create_dir_all(staging_root.join("tmp"));
                         let branch_private_tmp = staging_root.join("private").join("tmp");
@@ -868,6 +890,12 @@ impl SandboxRunArgs {
                                 let _ = std::fs::create_dir_all(parent);
                             }
                             let _ = symlink("../tmp", &branch_private_tmp);
+                        }
+
+                        // On macOS, /var is a symlink to /private/var. Mirror this structure.
+                        let branch_var = staging_root.join("var");
+                        if !branch_var.exists() {
+                            let _ = symlink("private/var", &branch_var);
                         }
 
                         // Use staging_root as chroot, with workdir pointing to exec_dir's mirrored location
@@ -979,15 +1007,14 @@ impl SandboxRunArgs {
                     hinted_runtime.to_string_lossy().into_owned(),
                 ));
             }
-            if let Ok(sock) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
-                unix_socket_allow.push(PathBuf::from(sock));
-            }
+            // Note: AGENTFS_INTERPOSE_SOCKET is already added to unix_socket_allow via
+            // record_socket_path() above, no need to add it again here.
 
             // Default daemon control socket for macOS interpose if not provided.
             if std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET").is_err() {
                 if let Ok(home) = std::env::var("HOME") {
                     let default_socket = PathBuf::from(home)
-                        .join("Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon");
+                        .join("Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock");
                     std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &default_socket);
                     env_vars.push((
                         "AH_FS_SNAPSHOTS_DAEMON_SOCKET".into(),
@@ -2979,79 +3006,334 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
     };
 
     // Set up I/O forwarding based on whether we have a PTY pair
+    // For PTY mode (stdio_mode == 3), we use PassthroughRecorder to handle:
+    // - Session socket creation for multi-follower support
+    // - Live output streaming to CLI terminal via self-follower
+    // - Backlog preservation for late-joining followers
+    // - Bidirectional communication (input injection, signals, resize)
     #[allow(clippy::type_complexity)]
-    let relay_handles: Option<(std::thread::JoinHandle<()>, std::thread::JoinHandle<()>)> =
-        if let Some(ref pty_pair) = pty_pair_opt {
-            // PTY mode: relay I/O through PTY master
-            use std::os::unix::io::FromRawFd;
+    let relay_handles: Option<(
+        std::thread::JoinHandle<()>,
+        std::thread::JoinHandle<()>,
+        std::thread::JoinHandle<()>,
+    )> = if let Some(ref pty_pair) = pty_pair_opt {
+        use ah_recorder::passthrough_recorder::{PassthroughRecorder, PassthroughRecorderConfig};
+        use ah_recorder::pty_utils::PtyMasterHandle;
+        use std::os::unix::io::{AsRawFd, FromRawFd};
+        use std::sync::Arc;
+        use std::sync::Mutex;
 
-            // Duplicate the master FD for separate read/write handles
-            let master_fd = pty_pair.master.as_raw_fd();
-            let read_fd = unsafe { libc::dup(master_fd) };
-            let write_fd = unsafe { libc::dup(master_fd) };
-            if read_fd < 0 || write_fd < 0 {
-                panic!("failed to dup PTY master for I/O relay");
+        // Create session socket path in temp directory
+        let session_socket_path =
+            std::env::temp_dir().join(format!("ah-sandbox-session-{}.sock", std::process::id()));
+
+        tracing::info!(
+            target: "ah_cli::sandbox",
+            session_socket = %session_socket_path.display(),
+            "Creating session socket for multi-follower support"
+        );
+
+        // Get terminal size for the PTY
+        let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
+
+        // Create PtyMasterHandle from the PTY pair's master FD
+        // We need to duplicate the FD because PtyMasterHandle takes ownership
+        let master_fd = pty_pair.master.as_raw_fd();
+        let dup_fd = unsafe { libc::dup(master_fd) };
+        if dup_fd < 0 {
+            panic!("failed to dup PTY master for PassthroughRecorder");
+        }
+
+        let pty_master_handle =
+            PtyMasterHandle::from_owned_fd(unsafe { std::os::fd::OwnedFd::from_raw_fd(dup_fd) })
+                .expect("failed to create PtyMasterHandle");
+
+        // Create output buffer for capturing output
+        let output_buffer = Arc::new(Mutex::new(Vec::new()));
+
+        // Configure PassthroughRecorder with session socket
+        let config = PassthroughRecorderConfig {
+            command: String::new(), // Not used for external PTY mode
+            args: Vec::new(),
+            env_vars: Vec::new(),
+            session_socket_path: Some(session_socket_path.clone()),
+            pty_cols: cols,
+            pty_rows: rows,
+            out_file: None, // Don't record to .ahr file
+            brotli_q: 4,
+            session_socket_max_frames: 1024,
+            session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
+            follower_send_timeout_ms: 500,
+            session_socket_grace_period_ms: 5000, // 5 seconds
+            output_buffer: Some(output_buffer.clone()),
+        };
+
+        // Spawn recorder in a separate thread with its own Tokio runtime
+        let recorder_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to create Tokio runtime");
+
+            rt.block_on(async move {
+                match PassthroughRecorder::from_pty_master(pty_master_handle, config).await {
+                    Ok(mut recorder) => {
+                        tracing::info!(
+                            target: "ah_cli::sandbox",
+                            "PassthroughRecorder started successfully"
+                        );
+                        match recorder.run().await {
+                            Ok(result) => {
+                                tracing::info!(
+                                    target: "ah_cli::sandbox",
+                                    exit_code = ?result.exit_status.code,
+                                    output_bytes = result.stats.total_output_bytes,
+                                    "PassthroughRecorder completed"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    target: "ah_cli::sandbox",
+                                    error = %e,
+                                    "PassthroughRecorder run error"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            target: "ah_cli::sandbox",
+                            error = %e,
+                            "Failed to create PassthroughRecorder"
+                        );
+                    }
+                }
+            })
+        });
+
+        // Spawn stdin forwarding thread
+        // Reads from stdin and sends InjectInput messages to session socket
+        let session_socket_path_stdin = session_socket_path.clone();
+        let stdin_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            use std::os::unix::net::UnixStream;
+
+            // Wait for session socket to be created
+            let socket_ready = std::time::Instant::now();
+            while !session_socket_path_stdin.exists() {
+                if socket_ready.elapsed() > std::time::Duration::from_secs(5) {
+                    tracing::error!(
+                        target: "ah_cli::sandbox",
+                        "Session socket not created for stdin forwarding"
+                    );
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
 
-            // Spawn thread to read from PTY master and write to stdout
-            let read_handle = std::thread::spawn(move || {
-                let mut master_read = unsafe { std::fs::File::from_raw_fd(read_fd) };
-                let mut stdout = std::io::stdout();
-                let mut buf = [0u8; 4096];
-                loop {
-                    match std::io::Read::read(&mut master_read, &mut buf) {
-                        Ok(0) => break, // EOF
-                        Ok(n) => {
-                            if stdout.write_all(&buf[..n]).is_err() {
-                                break;
-                            }
-                            let _ = stdout.flush();
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-            });
+            // Connect to session socket for sending input
+            match UnixStream::connect(&session_socket_path_stdin) {
+                Ok(mut stream) => {
+                    tracing::debug!(
+                        target: "ah_cli::sandbox",
+                        "Connected to session socket for stdin forwarding"
+                    );
 
-            // Spawn thread to read from stdin and write to PTY master
-            let write_handle = std::thread::spawn(move || {
-                let mut master_write = unsafe { std::fs::File::from_raw_fd(write_fd) };
-                let mut stdin = std::io::stdin();
-                let mut buf = [0u8; 4096];
-                loop {
-                    match stdin.read(&mut buf) {
-                        Ok(0) => break, // EOF
-                        Ok(n) => {
-                            if master_write.write_all(&buf[..n]).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-            });
+                    let mut stdin = std::io::stdin();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) => break, // EOF
+                            Ok(n) => {
+                                // Create InjectInput message
+                                let msg =
+                                    ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
+                                        buf[..n].to_vec(),
+                                    );
+                                let framed = msg.to_length_prefixed_bytes();
 
-            Some((read_handle, write_handle))
-        } else {
-            // Non-PTY mode: forward stdin via TaskManagerMessage
-            let input_session = session_server.clone_for_send();
-            std::thread::spawn(move || {
-                let mut stdin = std::io::stdin();
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = stdin.read(&mut buf) {
-                    if n == 0 {
-                        break;
+                                // Send to session socket
+                                use std::io::Write;
+                                if stream.write_all(&framed).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
                     }
-                    input_session.send(
-                        ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
-                            buf[..n].to_vec(),
-                        ),
+
+                    tracing::debug!(
+                        target: "ah_cli::sandbox",
+                        "Stdin forwarding closed"
                     );
                 }
-            });
-            None
-        };
+                Err(e) => {
+                    tracing::error!(
+                        target: "ah_cli::sandbox",
+                        error = %e,
+                        "Failed to connect to session socket for stdin"
+                    );
+                }
+            }
+        });
+
+        // Spawn follower thread to relay output to stdout
+        // This connects to our own session socket to display output in real-time
+        let follower_handle = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            use std::os::unix::net::UnixStream;
+
+            // Wait for session socket to be created
+            let socket_ready = std::time::Instant::now();
+            while !session_socket_path.exists() {
+                if socket_ready.elapsed() > std::time::Duration::from_secs(5) {
+                    tracing::error!(
+                        target: "ah_cli::sandbox",
+                        "Session socket not created after 5 seconds"
+                    );
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+
+            // Connect to session socket
+            match UnixStream::connect(&session_socket_path) {
+                Ok(mut stream) => {
+                    tracing::debug!(
+                        target: "ah_cli::sandbox",
+                        "Connected to session socket as follower"
+                    );
+
+                    // Read TaskManagerMessage frames from session socket
+                    let mut stdout = std::io::stdout();
+                    loop {
+                        // Read length prefix (4 bytes, little-endian)
+                        let mut len_buf = [0u8; 4];
+                        match stream.read_exact(&mut len_buf) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+
+                        let len = u32::from_le_bytes(len_buf) as usize;
+                        if len == 0 || len > 16 * 1024 * 1024 {
+                            // Sanity check: reject empty or too-large frames
+                            tracing::warn!(
+                                target: "ah_cli::sandbox",
+                                len = len,
+                                "Invalid message length, closing follower"
+                            );
+                            break;
+                        }
+
+                        // Read message payload
+                        let mut msg_buf = vec![0u8; len];
+                        match stream.read_exact(&mut msg_buf) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+
+                        // Decode TaskManagerMessage
+                        use ssz::Decode;
+                        match ah_core::task_manager_wire::TaskManagerMessage::from_ssz_bytes(
+                            &msg_buf,
+                        ) {
+                            Ok(msg) => {
+                                match msg {
+                                    ah_core::task_manager_wire::TaskManagerMessage::PtyData(
+                                        data,
+                                    ) => {
+                                        // Write PTY output to stdout
+                                        if stdout.write_all(&data).is_err() {
+                                            break;
+                                        }
+                                        let _ = stdout.flush();
+                                    }
+                                    ah_core::task_manager_wire::TaskManagerMessage::PtyExit(
+                                        code,
+                                    ) => {
+                                        // Command exited, close follower
+                                        tracing::debug!(
+                                            target: "ah_cli::sandbox",
+                                            exit_code = code,
+                                            "Received PtyExit, closing follower"
+                                        );
+                                        break;
+                                    }
+                                    ah_core::task_manager_wire::TaskManagerMessage::PtyResize(
+                                        (cols, rows),
+                                    ) => {
+                                        // Ignore resize events (we're just observing)
+                                        tracing::trace!(
+                                            target: "ah_cli::sandbox",
+                                            cols = cols,
+                                            rows = rows,
+                                            "Received PtyResize"
+                                        );
+                                    }
+                                    _ => {
+                                        // Ignore other message types
+                                        tracing::trace!(
+                                            target: "ah_cli::sandbox",
+                                            "Received non-PTY message: {:?}",
+                                            msg
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "ah_cli::sandbox",
+                                    error = ?e,
+                                    "Failed to decode TaskManagerMessage"
+                                );
+                                break;
+                            }
+                        }
+                    }
+
+                    tracing::debug!(
+                        target: "ah_cli::sandbox",
+                        "Follower connection closed"
+                    );
+                }
+                Err(e) => {
+                    tracing::error!(
+                        target: "ah_cli::sandbox",
+                        error = %e,
+                        "Failed to connect to session socket"
+                    );
+                }
+            }
+
+            // Clean up session socket
+            let _ = std::fs::remove_file(&session_socket_path);
+        });
+
+        // Return handles for all three threads
+        // We'll wait for all of them to complete before exiting
+        Some((recorder_handle, follower_handle, stdin_handle))
+    } else {
+        // Non-PTY mode: forward stdin via TaskManagerMessage
+        let input_session = session_server.clone_for_send();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                input_session.send(ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
+                    buf[..n].to_vec(),
+                ));
+            }
+        });
+        None
+    };
 
     let result = if let Some(ref pty_pair) = pty_pair_opt {
         // stdio_mode == 3: Send the slave FD to the daemon
@@ -3084,10 +3366,14 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
 
     let status_code = session_server.wait_exit(fallback_status);
 
-    // Wait for I/O relay threads to finish (they'll exit when the PTY master closes)
-    if let Some((read_handle, write_handle)) = relay_handles {
-        let _ = read_handle.join();
-        let _ = write_handle.join();
+    // Wait for I/O relay threads to finish
+    if let Some((recorder_handle, follower_handle, stdin_handle)) = relay_handles {
+        // Wait for recorder to complete (it processes all PTY events)
+        let _ = recorder_handle.join();
+        // Wait for follower to complete (it reads from session socket)
+        let _ = follower_handle.join();
+        // Wait for stdin forwarding to complete (it forwards user input)
+        let _ = stdin_handle.join();
     }
 
     // Drop the PTY pair explicitly to close the FDs after the child exits

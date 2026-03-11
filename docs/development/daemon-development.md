@@ -1,0 +1,189 @@
+# Daemon Development Workflow
+
+This guide explains how to efficiently develop and test changes to the `ah-fs-snapshots-daemon` on macOS.
+
+## Problem
+
+The daemon requires root privileges to perform chroot, apply Seatbelt policies, and execute sandboxed processes with proper isolation. During development, constantly entering your sudo password for every rebuild slows down iteration.
+
+## Solution: Passwordless Sudo for Development
+
+We provide a **safe, scoped** sudo configuration that allows specific daemon-related commands to run without password prompts during development.
+
+### One-Time Setup
+
+Run this command once to configure passwordless sudo:
+
+```bash
+just setup-daemon-dev-sudo
+```
+
+You'll be prompted for your password **one time** during installation.
+
+**What this does:**
+
+- Creates `/etc/sudoers.d/agent-harbor-dev` with NOPASSWD entries for:
+  - Running the daemon binary (`target/debug/ah-fs-snapshots-daemon`)
+  - Stopping the daemon (`pkill`, `launchctl stop`)
+  - Starting the daemon (`launchctl start`)
+- **Security**: These permissions are scoped to exact command paths (no wildcards)
+- **Validation**: The script validates sudoers syntax before installation to prevent lockout
+
+**To remove later:**
+
+```bash
+sudo rm /etc/sudoers.d/agent-harbor-dev
+```
+
+### Development Commands
+
+After setup, use these commands during development:
+
+#### Restart daemon (stop, rebuild, start)
+
+```bash
+just restart-daemon-dev
+```
+
+This command:
+
+1. Stops any running daemon instances
+2. Rebuilds the daemon in debug mode (`cargo build -p ah-fs-snapshots-daemon`)
+3. Starts the new daemon instance with proper configuration
+4. Verifies the daemon is responsive
+
+**No password prompt!**
+
+#### Restart in release mode (for performance testing)
+
+```bash
+just restart-daemon-dev-release
+```
+
+Same as above but builds in release mode.
+
+#### Stop daemon
+
+```bash
+just stop-daemon-dev
+```
+
+Stops the daemon without rebuilding.
+
+#### View daemon logs
+
+```bash
+just logs-daemon-dev
+```
+
+Tails the daemon log file at `~/Library/Logs/agent-harbor/ah-fs-snapshots-daemon.log`.
+
+### Typical Development Workflow
+
+1. **One-time setup** (requires password):
+
+   ```bash
+   just setup-daemon-dev-sudo
+   ```
+
+2. **Make changes** to daemon code in `crates/ah-fs-snapshots-daemon/`
+
+3. **Restart daemon** (no password):
+
+   ```bash
+   just restart-daemon-dev
+   ```
+
+4. **Run tests**:
+
+   ```bash
+   just test-agentfs-sandbox --test filesystem_isolation
+   ```
+
+5. **Check logs** if something fails:
+
+   ```bash
+   just logs-daemon-dev
+   ```
+
+6. **Iterate**: Repeat steps 2-5
+
+### What Gets Passwordless Access?
+
+Only these specific commands are allowed without password:
+
+- `sudo /path/to/target/debug/ah-fs-snapshots-daemon [args]`
+- `sudo /path/to/target/release/ah-fs-snapshots-daemon [args]`
+- `sudo pkill -f ah-fs-snapshots-daemon`
+- `sudo launchctl [stop|start|list] *agent-harbor*`
+
+**Everything else still requires your password.** General `sudo` access is NOT granted.
+
+### Security Considerations
+
+**Safe for local development:**
+
+- Commands are scoped to exact binary paths within your repo
+- No wildcards or general access
+- Only applies to your user account
+- Standard system commands still require password
+
+**Not for production:**
+
+- This configuration is intended for **local development only**
+- Do NOT deploy `/etc/sudoers.d/agent-harbor-dev` to production systems
+- Production deployments should use proper service management (launchd, systemd)
+
+### Troubleshooting
+
+**"sudo: command not found" or "permission denied"**
+
+- Make sure you ran `just setup-daemon-dev-sudo` first
+- Check that `/etc/sudoers.d/agent-harbor-dev` exists
+- Verify the file has correct permissions: `ls -l /etc/sudoers.d/agent-harbor-dev` (should be `-r--r-----`)
+
+**Daemon fails to start**
+
+- Check logs: `just logs-daemon-dev`
+- Common issues:
+  - Socket path already in use (stop existing daemon first)
+  - Permissions on log directory
+  - Missing dependencies
+
+**Password still being requested**
+
+- Verify sudoers file syntax: `sudo visudo -c -f /etc/sudoers.d/agent-harbor-dev`
+- Check that the binary path in sudoers matches your actual build path
+- Ensure you're on macOS (these commands are macOS-only)
+
+### Manual Daemon Control (Without Just)
+
+If you prefer to control the daemon manually:
+
+```bash
+# Build
+cargo build -p ah-fs-snapshots-daemon
+
+# Stop
+sudo pkill -f ah-fs-snapshots-daemon
+
+# Start
+sudo ./target/debug/ah-fs-snapshots-daemon \
+    --socket-path "$HOME/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock" \
+    --log-level debug \
+    --log-to-file \
+    --log-dir "$HOME/Library/Logs/agent-harbor"
+
+# Check status
+pgrep -f ah-fs-snapshots-daemon
+ls -l "$HOME/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock"
+
+# View logs
+tail -f ~/Library/Logs/agent-harbor/ah-fs-snapshots-daemon.log
+```
+
+### Related Documentation
+
+- [Milestone 8: Daemon Development Workflow](../../Mac-AgentFS-Sandbox-Tests.status.md#implementation-milestones) - Implementation status
+- [FS Snapshots Daemon Server Code](../../crates/ah-fs-snapshots-daemon/src/server.rs) - Daemon implementation
+- [Sandbox Launch Request Handling](../../crates/ah-fs-snapshots-daemon/src/server.rs#L460-L1163) - Chroot + Seatbelt + PTY relay logic
