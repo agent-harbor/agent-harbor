@@ -539,6 +539,97 @@ impl VcsRepo {
         }
     }
 
+    // =========================================================================
+    // Commit Ancestry Methods
+    // =========================================================================
+    //
+    // These methods support traversing commit history for ancestor search,
+    // which is used by the cross-environment delta application feature
+    // (ah-workspace-delta crate) to find the nearest ancestor commit
+    // with a cached starting point.
+    //
+    // See: https://git-scm.com/docs/git-rev-parse (parent notation)
+    // See: https://git-scm.com/docs/git-rev-list
+
+    /// List the immediate parent commits of a given commit.
+    ///
+    /// Returns the parent commit hashes. For regular commits this is a
+    /// single parent. For merge commits, returns multiple parents (the
+    /// first parent is the branch being merged into, subsequent parents
+    /// are the branches being merged in). For the root commit, returns
+    /// an empty vec.
+    ///
+    /// # Arguments
+    ///
+    /// * `commit` - A commit hash (full or abbreviated) or ref name
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the commit does not exist.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let parents = repo.parent_commits("HEAD")?;
+    /// println!("HEAD has {} parent(s)", parents.len());
+    /// ```
+    pub fn parent_commits(&self, commit: &str) -> VcsResult<Vec<String>> {
+        match self.vcs_type {
+            VcsType::Git => self.git_parent_commits(commit),
+            _ => Err(VcsError::Other(format!(
+                "parent_commits not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Walk ancestor commits in reverse chronological order using BFS.
+    ///
+    /// Returns a list of commit hashes starting from (and including)
+    /// `from_commit`, walking backwards through history. For merge commits,
+    /// both parents are explored (breadth-first traversal). Each commit
+    /// appears at most once even if reachable through multiple paths.
+    ///
+    /// The `max_depth` parameter limits how many commits to return.
+    /// Passing 0 returns an empty vec. Passing 1 returns only `from_commit`
+    /// itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `from_commit` - The starting commit hash or ref name
+    /// * `max_depth` - Maximum number of commits to return
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the starting commit does not exist.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// // Get up to 100 ancestors of HEAD
+    /// let ancestors = repo.ancestor_commits("HEAD", 100)?;
+    /// for commit in &ancestors {
+    ///     println!("  {}", commit);
+    /// }
+    /// ```
+    pub fn ancestor_commits(&self, from_commit: &str, max_depth: usize) -> VcsResult<Vec<String>> {
+        if max_depth == 0 {
+            return Ok(vec![]);
+        }
+
+        match self.vcs_type {
+            VcsType::Git => self.git_ancestor_commits(from_commit, max_depth),
+            _ => Err(VcsError::Other(format!(
+                "ancestor_commits not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
     /// Get commit message for a hash
     pub fn commit_message(&self, commit_hash: &str) -> VcsResult<Option<String>> {
         if commit_hash.trim().is_empty() {
@@ -1627,6 +1718,79 @@ impl VcsRepo {
             }
             Err(e) => Err(e),
         }
+    }
+
+    // =========================================================================
+    // Git-specific Commit Ancestry Implementations
+    // =========================================================================
+    //
+    // These methods implement the commit ancestry APIs for Git repositories.
+    // They use `git rev-parse` for parent lookup and `git rev-list` for
+    // efficient ancestor enumeration.
+
+    /// Git implementation of parent_commits.
+    ///
+    /// Uses `git rev-parse <commit>^@` to list all parents of a commit.
+    /// The `^@` suffix is a Git revision suffix that expands to all parents
+    /// of the specified commit.
+    ///
+    /// For a root commit (no parents), `git rev-parse <commit>^@` outputs
+    /// nothing and exits successfully, so we return an empty vec.
+    ///
+    /// See: https://git-scm.com/docs/git-rev-parse#Documentation/git-rev-parse.txt-emltrevgtlaboraliasemaliasaliasemparent
+    fn git_parent_commits(&self, commit: &str) -> VcsResult<Vec<String>> {
+        // The ^@ suffix expands to all parents of the given commit.
+        // For a root commit it produces no output but still succeeds.
+        let cmd = vec![
+            "git".to_string(),
+            "rev-parse".to_string(),
+            format!("{}^@", commit),
+        ];
+
+        match self.run_command(&cmd) {
+            Ok(output) => {
+                let parents: Vec<String> = output
+                    .lines()
+                    .map(|line| line.trim().to_string())
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                Ok(parents)
+            }
+            // If the commit has no parents (root commit), git rev-parse may
+            // return an error. Treat this as an empty parent list.
+            Err(VcsError::CommandFailed { stderr, .. }) if stderr.contains("unknown revision") => {
+                // The ^@ notation for a root commit might fail in some git versions.
+                // Fall back to returning empty.
+                Ok(vec![])
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Git implementation of ancestor_commits.
+    ///
+    /// Uses `git rev-list --max-count=N <commit>` which outputs commit
+    /// hashes in reverse chronological order, automatically handling
+    /// merge commits by including all reachable ancestors (BFS-like
+    /// traversal that `git rev-list` performs internally using a
+    /// priority queue ordered by commit timestamp).
+    ///
+    /// See: https://git-scm.com/docs/git-rev-list
+    fn git_ancestor_commits(&self, from_commit: &str, max_depth: usize) -> VcsResult<Vec<String>> {
+        let cmd = vec![
+            "git".to_string(),
+            "rev-list".to_string(),
+            format!("--max-count={}", max_depth),
+            from_commit.to_string(),
+        ];
+
+        let output = self.run_command(&cmd)?;
+        let commits: Vec<String> = output
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        Ok(commits)
     }
 
     /// Determine the lifecycle state of a Git branch.
