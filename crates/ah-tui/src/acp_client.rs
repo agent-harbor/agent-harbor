@@ -1630,6 +1630,14 @@ fn find_installed_shim() -> Option<PathBuf> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     const SHIM_PREFIX: &str = "libah_command_trace_shim";
 
+    // Extension for the shim library (must match SHIM_NAME extension)
+    #[cfg(target_os = "linux")]
+    const SHIM_EXT: &str = ".so";
+    #[cfg(target_os = "macos")]
+    const SHIM_EXT: &str = ".dylib";
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    const SHIM_EXT: &str = ".so";
+
     // 1. Check environment variable override (works in all contexts)
     if let Ok(path) = std::env::var("AH_COMMAND_TRACE_SHIM") {
         let shim_path = PathBuf::from(path);
@@ -1667,11 +1675,13 @@ fn find_installed_shim() -> Option<PathBuf> {
         // In development, shim is in ./deps/ subdirectory
         let deps_dir = exe_dir.join("deps");
         if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-            // Find shim by prefix (handles cargo hash suffixes)
+            // Find shim by prefix and extension (handles cargo hash suffixes)
+            // We must filter by extension to avoid matching .rmeta files which
+            // would cause DYLD_INSERT_LIBRARIES to fail with exit code 1.
             for entry in entries.filter_map(Result::ok) {
                 let path = entry.path();
                 if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with(SHIM_PREFIX) && path.is_file() {
+                    if name.starts_with(SHIM_PREFIX) && name.ends_with(SHIM_EXT) && path.is_file() {
                         tracing::debug!(
                             path = %path.display(),
                             "Found shim in development build deps/"
@@ -1973,6 +1983,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
     // Create TuiSessionConfig from AcpClientConfig
     let cwd = std::env::current_dir()?;
+    tracing::debug!("ACP client workspace_dir (from current_dir): {:?}", cwd);
     let session_config = ah_agents::tui_session::TuiSessionConfig::builder()
         .agent_command(config.acp_command.clone())
         .workspace_dir(cwd.clone())
