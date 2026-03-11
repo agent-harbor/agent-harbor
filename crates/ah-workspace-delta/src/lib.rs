@@ -1,0 +1,38 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Cross-environment workspace delta computation for Agent Harbor.
+//!
+//! This crate handles delta computation and application for the
+//! cross-environment delta application feature. It provides:
+//!
+//! - **Ancestor commit search**: Walk backwards through VCS history to find
+//!   the nearest ancestor commit that has a cached starting point. This is
+//!   used to minimise the amount of work needed when launching a new agent
+//!   session — rather than building from scratch, we start from the closest
+//!   cached state and apply only the delta.
+//!
+//! - **Environment compatibility checking**: Determine whether "dirty mode"
+//!   (direct working copy transfer) is safe between two environments, based
+//!   on architecture, OS, and distro compatibility.
+//!
+//! # Architecture
+//!
+//! All VCS operations go through the `ah-repo` crate's `VcsRepo` abstraction,
+//! ensuring multi-VCS support (Git, Hg, Bzr, Fossil) and testability.
+//! Starting point queries go through the `ah-starting-point` crate's
+//! `StartingPointProvider` trait.
+//!
+//! # Testing
+//!
+//! Tests create temporary git repos with known history and verify correct
+//! ancestor search behavior. The `StartingPointProvider` is stubbed with
+//! an `InMemoryStartingPointProvider` that returns starting points only
+//! for pre-configured commit hashes.
+
+pub mod ancestor;
+
+pub use ancestor::{
+    AncestorMatch, AncestorSearchError, EnvironmentInfo, find_nearest_ancestor_with_starting_point,
+    is_dirty_mode_compatible,
+};
