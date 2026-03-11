@@ -14,6 +14,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const require = createRequire(import.meta.url);
 
+// Chromium flags needed for headless CI environments (NixOS runners)
+const ciChromiumArgs = process.env.CI
+  ? ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-zygote']
+  : [];
+
 /**
  * Resolve Electron executable using Node's module resolver (PnP-aware)
  */
@@ -79,7 +84,7 @@ test.describe('Static WebUI Integration', () => {
     // Launch Electron app
     electronApp = await electron.launch({
       executablePath: electronExecutable,
-      args: [path.join(__dirname, '../dist-electron/index.js')],
+      args: [...ciChromiumArgs, path.join(__dirname, '../dist-electron/index.js')],
       env: {
         ...process.env,
         NODE_ENV: 'test',

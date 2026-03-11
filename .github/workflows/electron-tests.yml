@@ -128,7 +128,7 @@ jobs:
       - name: Run Electron integration tests (Xvfb)
         run: |
           ./scripts/xvfb-run-test.sh bash -c "just electron-test-integration-ci"
-        timeout-minutes: 5
+        timeout-minutes: 8
         env:
           # Electron needs to disable GPU in headless environments
           ELECTRON_DISABLE_GPU: '1'
