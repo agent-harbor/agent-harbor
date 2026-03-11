@@ -37,30 +37,76 @@
 //! - ACP mode: Agent runs via `--acp-agent-cmd`, communicates with REST server's ACP client
 //! - Native mode: Agent runs directly (not via ACP), LLM calls are intercepted by proxy
 //!
-//! ## Axis 2: Working Copy Mode
+//! ## Axis 2: Working Copy Mode (`--working-copy`)
 //!
-//! | Mode          | Provisioned By | Isolation | How it works                     |
-//! |---------------|----------------|-----------|----------------------------------|
-//! | `in_place`    | Client         | None      | Client specifies workspace_path  |
-//! | `git_worktree`| Server         | Git       | Server creates git worktree      |
-//! | `cow-overlay` | Server         | OverlayFS | Server sets up overlay mount     |
-//! | `snapshot`    | Server         | ZFS/Btrfs | Server takes filesystem snapshot |
+//! | Mode          | Provisioned By | FS Isolation | How it works                     |
+//! |---------------|----------------|--------------|----------------------------------|
+//! | `in_place`    | Client         | None         | Client specifies workspace_path  |
+//! | `git_worktree`| Server         | Git worktree | Server creates git worktree      |
+//! | `cow-overlay` | Server         | OverlayFS    | Server sets up overlay mount     |
+//!
+//! Per CLI.md (`ah agent start`):
+//! > `--working-copy <auto|cow-overlay|worktree|in-place>`: Select how the agent's workspace
+//! > is presented (default: `auto`).
+//!
+//! **IMPORTANT: Working Copy Mode Controls FILESYSTEM Isolation**
+//!
+//! The `--working-copy` flag determines whether writes are isolated from the source:
+//! - `in-place`: NO isolation - writes go directly to the source repository
+//! - `worktree`: Git worktree isolation - writes go to a separate worktree
+//! - `cow-overlay`: Copy-on-write isolation - writes go to an overlay layer
+//!
+//! Per CLI.md (`ah agent workspace prepare`):
+//! > 2. **Working Copy Creation**: Creates an isolated workspace according to `--working-copy` mode:
+//! >    - `cow-overlay`: Creates a copy-on-write overlay with original paths preserved
+//! >    - `worktree`: Creates a git worktree for isolation
+//! >    - `in-place`: No isolation; works directly on the repository (with warning)
 //!
 //! **IMPORTANT: Provisioning Model**
 //! - `in_place` mode: REST client specifies `workspace_path`, server uses it directly
 //! - All other modes: Server provisions workspace based on `repo_url` and `commit`
 //!
 //! For `in_place`, the client creates the workspace and passes it via `workspace_path`.
-//! For `git_worktree`, `cow-overlay`, `snapshot`: the server receives `repo_url` and
+//! For `git_worktree`, `cow-overlay`: the server receives `repo_url` and
 //! `commit`, then provisions an isolated workspace before spawning the agent.
 //!
-//! ## Axis 3: Sandbox Profile
+//! ## Axis 3: Sandbox Profile (`--sandbox`)
 //!
 //! | Profile           | Network | Secrets | Description                    |
 //! |-------------------|---------|---------|--------------------------------|
 //! | `Disabled`        | Yes     | Yes     | No sandbox, full access        |
 //! | `NetworkIsolated` | No      | No      | Network blocked, secrets hidden|
 //! | `WithNetwork`     | Yes     | No      | Network allowed, secrets hidden|
+//!
+//! Per CLI.md (`ah agent start`):
+//! > `--sandbox <local|devcontainer|vm|disabled>`: Sandbox profile to use (default: local)
+//!
+//! Per CLI.md (Behavior overview):
+//! > Sandbox/runtime: Local runs honor `--sandbox`: `devcontainer` (when available),
+//! > `local` (default, process sandbox/profile using namespaces/seccomp on Linux or
+//! > Seatbelt profiles on macOS), or `disabled` (policy‑gated, direct host process execution).
+//!
+//! **CRITICAL: Sandbox Controls PROCESS Isolation, NOT Filesystem Isolation**
+//!
+//! The `--sandbox` flag controls:
+//! - Network access (blocked in `local` mode unless `--allow-egress yes`)
+//! - Process namespaces (Linux) or Seatbelt profiles (macOS)
+//! - What paths can be accessed (restricted to workspace and allowed paths)
+//! - Secrets visibility
+//!
+//! The `--sandbox` flag does NOT control:
+//! - Whether writes go to the source repository (that's `--working-copy`)
+//! - Filesystem isolation/overlays (that's `--working-copy cow-overlay`)
+//!
+//! **Therefore: `in_place` with sandbox writes to source!**
+//!
+//! When `--working-copy in-place` is combined with `--sandbox local`:
+//! - The agent process runs in a sandbox (restricted network, paths, etc.)
+//! - BUT the workspace IS the source repository (no filesystem isolation)
+//! - So writes go directly to the source, even though the process is sandboxed
+//!
+//! This is intentional: sandbox protects the HOST from the agent, while
+//! working-copy mode protects the SOURCE REPOSITORY from agent writes.
 //!
 //! # DESIGN NOTE: Mock-Agent Architecture (ACP Server Role)
 //!
@@ -1210,20 +1256,64 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
     // Build configurations dynamically based on available modes
     let mut configs = vec![];
 
+    // ===========================================================================
+    // CRITICAL DOCUMENTATION: Working Copy Mode vs Sandbox Isolation
+    // ===========================================================================
+    //
+    // This test matrix exercises combinations of `--working-copy` and `--sandbox`.
+    // Understanding the distinction is essential:
+    //
+    // 1. `--working-copy` (CLI.md): Controls FILESYSTEM isolation
+    //    - `in-place`: NO isolation - agent writes directly to source repository
+    //    - `worktree`: Git worktree provides isolation from source
+    //    - `cow-overlay`: Copy-on-write overlay provides isolation from source
+    //
+    // 2. `--sandbox` (CLI.md): Controls PROCESS isolation
+    //    - Restricts network access (blocked unless --allow-egress yes)
+    //    - Uses Linux namespaces/seccomp or macOS Seatbelt profiles
+    //    - Restricts what filesystem paths the process can access
+    //    - Hides secrets from the sandboxed process
+    //    - Does NOT create filesystem overlays or copy-on-write isolation
+    //
+    // KEY INSIGHT: `in_place + sandbox` writes to source!
+    //
+    // When `--working-copy in-place` is used with `--sandbox local`:
+    // - The agent process runs inside a sandbox (network blocked, path restrictions)
+    // - BUT the workspace IS the source directory (no cow-overlay, no worktree)
+    // - Therefore, any file the agent writes appears in the source directory
+    //
+    // This is BY DESIGN:
+    // - Sandbox protects the HOST from the agent (network, other paths, secrets)
+    // - Working-copy mode protects the SOURCE REPOSITORY from agent writes
+    //
+    // Reference: specs/Public/CLI.md
+    //   - `ah agent start --working-copy`: "Select how the agent's workspace is presented"
+    //   - `ah agent start --sandbox`: "Sandbox profile to use"
+    //   - "in-place: No isolation, work directly on repository"
+    // ===========================================================================
+
     // Always available: in_place and git_worktree
     for &mode in &["in_place", "git_worktree"] {
-        // Without sandbox: in_place writes to source, git_worktree is isolated
-        let expect_marker_in_source_no_sandbox = mode == "in_place";
-        // With sandbox: writes are ALWAYS isolated (sandbox creates overlay)
-        // Even in_place mode is sandboxed when sandbox is enabled
-        let expect_marker_in_source_with_sandbox = false;
+        // Determine expected marker location based on working_copy_mode:
+        //
+        // - in_place: writes go directly to source (no filesystem isolation)
+        //   expect_marker_in_source = TRUE
+        //
+        // - git_worktree: writes go to isolated worktree (not visible in source)
+        //   expect_marker_in_source = FALSE
+        //
+        // IMPORTANT: This expectation is the SAME regardless of sandbox setting!
+        // Sandbox provides PROCESS isolation (network, paths, secrets), but does
+        // NOT provide filesystem isolation for the workspace itself. The workspace
+        // path is determined by --working-copy, not --sandbox.
+        let expect_marker_in_source = mode == "in_place";
 
         // Test without sandbox
         configs.push(TestConfig {
             name: format!("{}_no_sandbox", mode),
             working_copy_mode: mode,
             sandbox: None,
-            expect_marker_in_source: expect_marker_in_source_no_sandbox,
+            expect_marker_in_source,
             test_root_override: None,
         });
 
@@ -1233,7 +1323,20 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
                 name: format!("{}_with_sandbox", mode),
                 working_copy_mode: mode,
                 sandbox: SandboxProfile::NetworkIsolated.to_config(),
-                expect_marker_in_source: expect_marker_in_source_with_sandbox,
+                // CRITICAL: Same expectation as without sandbox!
+                //
+                // Sandbox does NOT change where files are written. It only restricts:
+                // - Network access (blocked in NetworkIsolated mode)
+                // - Which paths can be accessed (restricted to workspace + allowed paths)
+                // - Secrets visibility (hidden from sandboxed process)
+                //
+                // The workspace location is still determined by --working-copy:
+                // - in_place: workspace IS the source directory → writes appear in source
+                // - git_worktree: workspace is separate worktree → writes don't appear in source
+                //
+                // Per CLI.md: "in-place: No isolation, work directly on repository"
+                // The sandbox wraps the PROCESS, not the FILESYSTEM.
+                expect_marker_in_source,
                 test_root_override: None,
             });
         }
@@ -1260,36 +1363,65 @@ async fn test_rest_api_configuration_matrix() -> Result<()> {
         }
     }
 
-    // Add snapshot mode if ZFS or Btrfs is available
-    // IMPORTANT: Snapshot tests MUST run against a repo located on the actual ZFS/Btrfs
-    // test filesystem. The ZFS/Btrfs provider determines the dataset to snapshot from the
-    // repo path, so using a temp directory on a non-ZFS/non-Btrfs filesystem will fail.
+    // ===========================================================================
+    // COW-OVERLAY MODE WITH ZFS/BTRFS PROVIDER
+    // ===========================================================================
+    //
+    // These tests exercise `--working-copy cow-overlay` with ZFS/Btrfs as the
+    // underlying filesystem snapshot provider. This combination provides:
+    //
+    // 1. Filesystem isolation via copy-on-write overlay
+    //    - Agent sees the original repo files (read-through)
+    //    - Agent writes go to an overlay layer (not the source)
+    //    - Source repository remains unchanged
+    //
+    // 2. Efficient snapshots via ZFS/Btrfs
+    //    - `--fs-snapshots auto` detects ZFS/Btrfs based on the repo's filesystem
+    //    - Snapshots are instant and space-efficient (CoW)
+    //    - Rollback is fast
+    //
+    // IMPORTANT: We use "cow-overlay" as the working_copy_mode, NOT "snapshot".
+    // Per CLI.md, the documented `--working-copy` values are:
+    //   auto | cow-overlay | worktree | in-place
+    //
+    // "snapshot" is NOT a valid working_copy_mode. The snapshot provider is
+    // controlled by `--fs-snapshots <auto|zfs|btrfs|agentfs|git|disable>`.
+    //
+    // The correct way to express "use ZFS/Btrfs for isolation" is:
+    //   --working-copy cow-overlay --fs-snapshots auto
+    //   (or --fs-snapshots zfs / --fs-snapshots btrfs explicitly)
+    //
+    // The fs_snapshots provider auto-detects based on the filesystem type of
+    // the repo path. Tests MUST run against repos on the actual ZFS/Btrfs test
+    // filesystem (created via `just create-test-filesystems`).
+    // ===========================================================================
     if caps.zfs_ready || caps.btrfs_ready {
-        let snapshot_type = if caps.zfs_ready { "zfs" } else { "btrfs" };
-        // Get the appropriate test filesystem root for snapshot mode
-        let snapshot_root = caps.test_root.clone();
+        let fs_type = if caps.zfs_ready { "zfs" } else { "btrfs" };
+        // Get the appropriate test filesystem root for cow-overlay with ZFS/Btrfs
+        let cow_overlay_root = caps.test_root.clone();
 
-        if snapshot_root.is_none() {
+        if cow_overlay_root.is_none() {
             warn!(
-                "SKIP: Snapshot tests skipped - no test filesystem root configured. \
-                 Run 'just create-test-filesystems' and ensure the ZFS/Btrfs filesystem is mounted."
+                "SKIP: cow-overlay with {} tests skipped - no test filesystem root configured. \
+                 Run 'just create-test-filesystems' and ensure the {0} filesystem is mounted.",
+                fs_type
             );
         } else {
             configs.push(TestConfig {
-                name: format!("snapshot_{}_no_sandbox", snapshot_type),
-                working_copy_mode: "snapshot",
+                name: format!("cow_overlay_{}_no_sandbox", fs_type),
+                working_copy_mode: "cow-overlay",
                 sandbox: None,
-                expect_marker_in_source: false, // isolated in snapshot
-                test_root_override: snapshot_root.clone(),
+                expect_marker_in_source: false, // isolated via cow-overlay
+                test_root_override: cow_overlay_root.clone(),
             });
 
             if caps.sandbox_ready {
                 configs.push(TestConfig {
-                    name: format!("snapshot_{}_with_sandbox", snapshot_type),
-                    working_copy_mode: "snapshot",
+                    name: format!("cow_overlay_{}_with_sandbox", fs_type),
+                    working_copy_mode: "cow-overlay",
                     sandbox: SandboxProfile::NetworkIsolated.to_config(),
                     expect_marker_in_source: false,
-                    test_root_override: snapshot_root,
+                    test_root_override: cow_overlay_root,
                 });
             }
         }

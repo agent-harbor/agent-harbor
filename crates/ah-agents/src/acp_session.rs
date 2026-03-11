@@ -1470,8 +1470,20 @@ impl AcpAgentSession {
                             } else {
                                 path.to_path_buf()
                             };
-                            let _ = std::fs::write(&full_path, content);
-                            debug!(session_id = %session_id, path = %full_path.display(), "Wrote file");
+                            match std::fs::write(&full_path, content) {
+                                Ok(()) => {
+                                    debug!(session_id = %session_id, path = %full_path.display(), "Wrote file");
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        session_id = %session_id,
+                                        path = %full_path.display(),
+                                        error = %e,
+                                        workspace_dir = ?workspace_dir,
+                                        "Failed to write file"
+                                    );
+                                }
+                            }
                         }
                     }
 
