@@ -99,6 +99,7 @@ impl PassthroughRecorderTestHarness {
             task_controller: Some(Arc::new(controller.clone())),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: None,
+            starting_point_provider: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
