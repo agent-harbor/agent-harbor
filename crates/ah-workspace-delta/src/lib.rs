@@ -36,12 +36,14 @@
 //! points only for pre-configured commit hashes.
 
 pub mod ancestor;
+pub mod apply;
 pub mod compute;
 
 pub use ancestor::{
     AncestorMatch, AncestorSearchError, EnvironmentInfo, find_nearest_ancestor_with_starting_point,
     is_dirty_mode_compatible,
 };
+pub use apply::{DeltaApplicationResult, DeltaApplyError, LayerApplicationResult, apply_delta};
 pub use compute::{
     BinaryFileEntry, DeltaComputeError, DeltaConfig, DeltaLayer, UntrackedFile, WorkspaceDelta,
     compute_workspace_delta,

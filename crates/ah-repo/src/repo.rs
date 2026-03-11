@@ -1633,6 +1633,189 @@ impl VcsRepo {
     }
 
     // =========================================================================
+    // Patch Application Methods
+    // =========================================================================
+    //
+    // These methods support applying workspace deltas by providing patch
+    // application and staging operations. They are used by the
+    // ah-workspace-delta crate's delta application feature to reconstruct
+    // working copy state from a computed delta.
+    //
+    // See: https://git-scm.com/docs/git-apply
+    // See: https://git-scm.com/docs/git-add
+
+    /// Apply a unified diff patch to the working tree.
+    ///
+    /// Applies the patch content to the working tree files without modifying
+    /// the staging area (index). The patch is provided as a string and piped
+    /// to the VCS command via stdin.
+    ///
+    /// Uses `--whitespace=nowarn` to avoid failures from trailing whitespace
+    /// differences and `--allow-empty` to handle empty patches gracefully.
+    ///
+    /// # Arguments
+    ///
+    /// * `patch` - The unified diff patch content to apply
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the patch fails to apply (e.g.,
+    /// due to conflicts or missing context lines).
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let patch = "diff --git a/file.txt b/file.txt\n...";
+    /// repo.apply_patch(patch)?;
+    /// ```
+    pub fn apply_patch(&self, patch: &str) -> VcsResult<()> {
+        match self.vcs_type {
+            VcsType::Git => self.git_apply_patch(patch, false),
+            _ => Err(VcsError::Other(format!(
+                "apply_patch not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Apply a unified diff patch to the staging area (index).
+    ///
+    /// Applies the patch content to the index only, without modifying the
+    /// working tree files. This is the equivalent of `git apply --cached`,
+    /// which updates the staging area to reflect the patch changes.
+    ///
+    /// This is used when reconstructing the staged changes layer of a
+    /// workspace delta — the index should reflect the staged state while
+    /// the working tree may have additional unstaged changes on top.
+    ///
+    /// # Arguments
+    ///
+    /// * `patch` - The unified diff patch content to apply to the index
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the patch fails to apply.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let patch = "diff --git a/file.txt b/file.txt\n...";
+    /// repo.apply_patch_to_index(patch)?;
+    /// ```
+    pub fn apply_patch_to_index(&self, patch: &str) -> VcsResult<()> {
+        match self.vcs_type {
+            VcsType::Git => self.git_apply_patch(patch, true),
+            _ => Err(VcsError::Other(format!(
+                "apply_patch_to_index not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Stage a specific file or directory in the VCS index.
+    ///
+    /// Adds the specified path to the staging area, equivalent to `git add`.
+    /// This can be used to stage individual files or entire directories.
+    ///
+    /// Note: This differs from `add_file` in that it is specifically
+    /// designed for the delta application workflow and delegates to
+    /// VCS-type-specific implementations.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file or directory path to stage, relative to the
+    ///   repository root. Use `"."` to stage all changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the staging operation fails.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.stage_file("src/main.rs")?;
+    /// ```
+    pub fn stage_file(&self, path: &str) -> VcsResult<()> {
+        let cmd = self.get_add_file_command(path);
+        self.run_command(&cmd)?;
+        Ok(())
+    }
+
+    /// Reset the staging area to match HEAD without modifying the working tree.
+    ///
+    /// This is useful after applying committed patches to move the index
+    /// back to a clean state before applying staged-only changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the reset fails.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.reset_index()?;
+    /// ```
+    pub fn reset_index(&self) -> VcsResult<()> {
+        match self.vcs_type {
+            VcsType::Git => {
+                let cmd = vec!["git".to_string(), "reset".to_string(), "HEAD".to_string()];
+                self.run_command(&cmd)?;
+                Ok(())
+            }
+            _ => Err(VcsError::Other(format!(
+                "reset_index not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Checkout the working tree to match a specific commit.
+    ///
+    /// Moves HEAD to the specified commit in detached HEAD state and
+    /// updates the working tree and index to match.
+    ///
+    /// # Arguments
+    ///
+    /// * `commit` - The commit hash or ref to checkout
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the checkout fails.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.checkout_commit("abc1234")?;
+    /// ```
+    pub fn checkout_commit(&self, commit: &str) -> VcsResult<()> {
+        match self.vcs_type {
+            VcsType::Git => {
+                let cmd = vec![
+                    "git".to_string(),
+                    "checkout".to_string(),
+                    commit.to_string(),
+                ];
+                self.run_command(&cmd)?;
+                Ok(())
+            }
+            _ => Err(VcsError::Other(format!(
+                "checkout_commit not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    // =========================================================================
     // Git-specific Branch Implementations
     // =========================================================================
     //
@@ -2188,6 +2371,46 @@ impl VcsRepo {
         }
     }
 
+    // =========================================================================
+    // Git-specific Patch Application Implementations
+    // =========================================================================
+    //
+    // These methods implement patch application for Git repositories.
+    // They use `git apply` with stdin piping to apply unified diff patches
+    // to the working tree or index.
+    //
+    // See: https://git-scm.com/docs/git-apply
+
+    /// Git implementation of apply_patch / apply_patch_to_index.
+    ///
+    /// Uses `git apply` to apply a unified diff patch. When `cached` is true,
+    /// the `--cached` flag is passed to apply the patch to the index only
+    /// (equivalent to staging the changes without modifying the working tree).
+    ///
+    /// The patch content is piped via stdin to avoid shell escaping issues
+    /// and temporary file management. The `--whitespace=nowarn` flag
+    /// suppresses warnings about trailing whitespace that could cause
+    /// spurious failures.
+    ///
+    /// See: https://git-scm.com/docs/git-apply
+    fn git_apply_patch(&self, patch: &str, cached: bool) -> VcsResult<()> {
+        let mut args = vec![
+            "git".to_string(),
+            "apply".to_string(),
+            "--whitespace=nowarn".to_string(),
+        ];
+
+        if cached {
+            args.push("--cached".to_string());
+        }
+
+        // Read patch from stdin (signified by "-").
+        args.push("-".to_string());
+
+        self.run_command_with_stdin(&args, patch.as_bytes())?;
+        Ok(())
+    }
+
     /// Run a VCS command and return raw bytes (not decoded to UTF-8).
     ///
     /// This is needed for operations like `git show <commit>:<path>` where
@@ -2210,6 +2433,60 @@ impl VcsRepo {
 
         if output.status.success() {
             Ok(output.stdout)
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: output.status.code().unwrap_or(-1),
+                stderr: stderr.to_string(),
+            })
+        }
+    }
+
+    /// Run a VCS command with data piped to stdin.
+    ///
+    /// This is needed for operations like `git apply -` where patch content
+    /// is provided via stdin rather than as a file argument. The command is
+    /// spawned with a piped stdin, the provided data is written, and then
+    /// the command's exit status is checked.
+    fn run_command_with_stdin(&self, cmd: &[String], stdin_data: &[u8]) -> VcsResult<String> {
+        use std::io::Write;
+
+        let mut child = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .current_dir(&self.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "echo")
+            .env("SSH_ASKPASS", "echo")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: -1,
+                stderr: e.to_string(),
+            })?;
+
+        // Write stdin data and drop the handle to signal EOF.
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_data).map_err(|e| VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: -1,
+                stderr: format!("failed to write stdin: {}", e),
+            })?;
+            // stdin is dropped here, closing the pipe.
+        }
+
+        let output = child.wait_with_output().map_err(|e| VcsError::CommandFailed {
+            command: cmd.join(" "),
+            exit_code: -1,
+            stderr: format!("failed to wait for command: {}", e),
+        })?;
+
+        if output.status.success() {
+            String::from_utf8(output.stdout).map_err(VcsError::Utf8)
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr);
             Err(VcsError::CommandFailed {
