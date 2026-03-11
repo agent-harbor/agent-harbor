@@ -17,6 +17,7 @@ pub mod completions;
 pub mod config;
 pub mod config_commands;
 pub mod credentials;
+pub mod executor;
 pub mod health;
 pub mod onboard;
 pub mod repo;
@@ -109,6 +110,8 @@ pub enum Commands {
     /// Starting-point management commands
     #[command(name = "starting-points")]
     StartingPoints(starting_points::StartingPointsArgs),
+    /// Executor management commands
+    Executor(executor::ExecutorArgs),
     /// VM management commands
     Vm(vm::VmArgs),
 }
@@ -226,6 +229,7 @@ impl Cli {
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
+            Commands::Executor(_) => {}
             Commands::StartingPoints(_) => {}
             Commands::Vm(_) => {}
         }
