@@ -881,6 +881,21 @@ impl TaskExecutor {
             mode
         };
 
+        // When overlay mode is delegated to the agent (not provisioned by executor),
+        // explicitly select the AgentFS snapshot provider. Without this, auto-detection
+        // would pick ZFS (score 90) over AgentFS (score 80), even though the source
+        // resides inside the AgentFS FUSE mount.
+        if matches!(working_copy_mode, WorkingCopyMode::CowOverlay)
+            && provisioned_workspace.is_none()
+        {
+            extra_cli_args.push("--fs-snapshots".to_string());
+            extra_cli_args.push("agentfs".to_string());
+            debug!(
+                session_id = %session_id,
+                "Added --fs-snapshots agentfs for overlay mode delegated to agent"
+            );
+        }
+
         // Start the agent process with sandbox and ACP configuration.
         // REST API execution is always headless since there's no terminal attached.
         // Note: snapshot_id is None because workspace provisioning is done via `ah agent workspace prepare`
@@ -1214,6 +1229,9 @@ impl TaskExecutor {
         if working_copy_mode.is_empty()
             || working_copy_mode == "in_place"
             || working_copy_mode == "in-place"
+            || working_copy_mode == "overlay"
+            || working_copy_mode == "cow-overlay"
+            || working_copy_mode == "cow_overlay"
         {
             info!(
                 "Using {} mode, no executor-level workspace provisioning needed",
@@ -1271,7 +1289,6 @@ impl TaskExecutor {
         //   cow-overlay  → auto (ZFS/Btrfs or AgentFS auto-detection)
         let fs_snapshots = match working_copy_mode.as_str() {
             "git_worktree" => Some("git"),
-            "overlay" => Some("agentfs"),
             _ => None, // Use auto-detection for snapshot and other modes
         };
 
