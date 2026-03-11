@@ -165,6 +165,16 @@ pub enum DeltaLayer {
     Unstaged,
 }
 
+impl std::fmt::Display for DeltaLayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DeltaLayer::Committed => write!(f, "committed"),
+            DeltaLayer::Staged => write!(f, "staged"),
+            DeltaLayer::Unstaged => write!(f, "unstaged"),
+        }
+    }
+}
+
 /// Errors that can occur during workspace delta computation.
 #[derive(Debug, thiserror::Error)]
 pub enum DeltaComputeError {
