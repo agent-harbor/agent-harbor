@@ -110,11 +110,12 @@ jobs:
             exit 0
           fi
           echo "Patching Electron binaries with interpreter: $INTERP"
-          echo "LD_LIBRARY_PATH (rpath): $(echo $LD_LIBRARY_PATH | cut -c1-200)..."
+          # Include Electron's own dist dir for libffmpeg.so
+          ELECTRON_RPATH="$(pwd)/node_modules/electron/dist:$LD_LIBRARY_PATH"
           for bin in node_modules/electron/dist/electron node_modules/electron/dist/chrome-sandbox; do
             if [ -f "$bin" ] && file "$bin" | grep -q "ELF"; then
               patchelf --set-interpreter "$INTERP" "$bin" 2>/dev/null || true
-              patchelf --set-rpath "$LD_LIBRARY_PATH" "$bin" 2>/dev/null || true
+              patchelf --set-rpath "$ELECTRON_RPATH" "$bin" 2>/dev/null || true
               echo "  Patched: $bin"
             fi
           done

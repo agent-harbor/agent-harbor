@@ -272,6 +272,7 @@
         pkgs.xorg.libXfixes
         pkgs.xorg.libXrandr
         pkgs.mesa
+        pkgs.libgbm
         pkgs.expat
         pkgs.xorg.libxcb
         pkgs.libxkbcommon
