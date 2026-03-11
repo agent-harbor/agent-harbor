@@ -1181,6 +1181,7 @@ OPTIONS
                                Agent credential checking level: skip (don't check), check (standard, default), debug (shows secrets)
   --path <PATH>                Path to analyze for filesystem snapshot provider status (default: current working directory)
   --skip-fs                    Skip filesystem snapshot provider detection
+  --starting-points            Run starting point health diagnostics
 ```
 
 Behavior:
@@ -1202,6 +1203,16 @@ Behavior:
   - `debug`: Check credentials, show full credential information including secrets, and don't exit on authentication failures (WARNING: exposes sensitive information)
 
 - **FS Snapshot Provider Status**: Runs filesystem snapshot provider detection for the specified path (or current working directory) using the standard [FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md) algorithm. Reports the selected provider, capabilities, and mount point information. This is the same detection logic used by `ah agent fs status`, integrated into the unified health check output. Use `--skip-fs` to omit this section.
+
+- **Starting Points Health** (`--starting-points`): Collects diagnostics for the session starting-point cache. Reports:
+  - Number of active and tombstoned (backing snapshot missing) starting points.
+  - Total disk usage of active entries.
+  - Count of stale entries (older than 30 days) and corrupted entries (invalid metadata).
+  - Per-repository breakdown of entry count and disk usage.
+  - Actionable remediation suggestions (e.g. `ah gc starting-points` to clean up).
+  - Overall status: `healthy` (no issues), `warning` (tombstoned, stale, or corrupted entries found), or `unhealthy` (cache inaccessible).
+
+  When combined with `--json`, the starting-points section is emitted as a separate JSON object with fields: `status`, `active_count`, `tombstoned_count`, `total_disk_usage_bytes`, `stale_count`, `corrupted_count`, `per_repo`, `warnings`, and `suggestions`.
 
 Output and exit codes:
 
