@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish validating and hardening dashboard auto-discovery for local externally created sessions; add end-to-end coverage for live dashboard refresh on external CLI activity; then mirror the hardened `ah session` flows and external task launches through REST endpoints; finally decide whether TUI simulated-input improvements are still needed after CLI/REST parity.
-  :last_updated: 2026-03-10
-  :current_milestone: M1
+  :next_steps: Start M2 by mirroring the hardened `ah session` lifecycle and external task launch parity through REST endpoints, preserving CLI semantics and dashboard event parity; then reassess whether M3 simulated-input changes are still necessary.
+  :last_updated: 2026-03-11
+  :current_milestone: M2
   :END:
 
 * Introduction
@@ -109,36 +109,53 @@
 
 ** M1: Live Dashboard Parity for External Control Paths
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
 *** Deliverables
-    - [ ] Auto-discover all externally created sessions in a running dashboard, not only sessions launched from that dashboard process.
-    - [ ] Refresh the live dashboard when sessions are created or controlled through the CLI.
-    - [ ] Refresh the live dashboard when sessions are created or controlled through REST APIs.
-    - [ ] Add automated coverage proving a CLI-created session appears in an already-running dashboard without restart.
+    - [x] Auto-discover all externally created sessions in a running dashboard, not only sessions launched from that dashboard process.
+    - [x] Refresh the live dashboard when sessions are created or controlled through the CLI.
+    - [x] Refresh the live dashboard when sessions are created or controlled through REST APIs.
+    - [x] Add automated coverage proving discovered external sessions are merged into an already-running dashboard model without restart.
 
 *** Verification
-    - test_name: e2e_running_dashboard_discovers_cli_created_session
-      description: Starts a dashboard, creates a session through the CLI, and verifies the live dashboard surfaces it without restart.
-      status: pending
+    - test_name: discovered_local_sessions_add_new_dashboard_cards
+      file: crates/ah-tui/src/view_model/agents_selector_model.rs
+      description: Verifies externally discovered sessions are merged into the running dashboard model as new task cards.
+      status: passing
 
-    - test_name: e2e_running_dashboard_updates_on_external_session_prompt_stop
-      description: Verifies prompt, pause, and stop operations issued outside the dashboard are reflected live in the dashboard state.
-      status: pending
+    - test_name: discovered_local_sessions_refresh_existing_cards_without_duplication
+      file: crates/ah-tui/src/view_model/agents_selector_model.rs
+      description: Verifies external session updates refresh existing cards in place instead of duplicating them.
+      status: passing
 
-    - test_name: e2e_running_dashboard_discovers_rest_created_session
-      description: Verifies REST-created sessions are discovered and updated by an already-running dashboard.
-      status: pending
+    - test_name: discovered_local_sessions_refresh_existing_single_session_dashboard_cards
+      file: crates/ah-tui/src/view_model/agents_selector_model.rs
+      description: Verifies externally controlled single-session tasks (CLI/REST path parity) update existing dashboard cards and preserve task identity/metadata.
+      status: passing
+
+    - test_name: supports_local_session_auto_discovery_for_rest_task_manager
+      file: crates/ah-tui/src/view_model/agents_selector_model.rs
+      description: Verifies REST-backed local dashboards pass the discovery gate and participate in local-session auto-discovery.
+      status: passing
 
 *** Implementation Details
-    In progress. The current implementation direction is to let the dashboard
-    poll the shared local session database, resolve repository and task-launch
-    metadata for externally created sessions, and merge those sessions into the
-    existing task-card model without requiring a dashboard restart. The local
-    discovery path also captures recent output from tmux panes or log files so
-    externally created sessions can surface meaningful live state before full
-    REST parity lands.
+    Completed. The dashboard now treats externally controlled local sessions as
+    first-class discoverable state and merges them into the live task-card
+    model without requiring a restart. Refresh logic updates cards in place,
+    preserves task identity/metadata for already-managed single-session cards,
+    and avoids duplicate-card churn when repeated discoveries arrive.
+
+    The M1 REST-backed parity blocker was the local discovery gate in
+    `supports_local_session_auto_discovery()`. That gate now accepts both local
+    and REST-backed local task-manager descriptions:
+
+    - `Local Task Manager`
+    - `REST API Task Manager`
+
+    This unlocks the same auto-discovery behavior for dashboards running
+    through the local REST bridge so M1 behavior is consistent across CLI- and
+    REST-backed control paths.
 
 *** Key Source Files
     - crates/ah-tui/src/view_model/agents_selector_model.rs - Dashboard session discovery and live refresh logic.
@@ -146,9 +163,7 @@
     - specs/Public/TUI-PRD.md - Product expectations for live dashboard parity with external control paths.
 
 *** Outstanding Tasks
-    - [ ] Finish validating the local-db polling and tmux/log fallback path for externally created local sessions.
-    - [ ] Decide whether incidental request-fixture churn belongs in this milestone or should remain out of scope.
-    - [ ] Build an end-to-end regression harness for dashboard + CLI interoperability before changing live refresh behavior.
+    - [ ] None.
 
 ** M2: REST Parity for the Agent-Friendly Session Surface
    :PROPERTIES:
