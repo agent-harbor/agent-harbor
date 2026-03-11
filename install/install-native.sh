@@ -27,7 +27,7 @@ APT_REPO_URL="${APT_REPO_URL:-https://apt.agent-harbor.com}"
 YUM_REPO_URL="${YUM_REPO_URL:-https://yum.agent-harbor.com}"
 ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
 APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
-MACOS_DOWNLOADS_BASE_URL="${MACOS_DOWNLOADS_BASE_URL:-https://github.com/agent-harbor/homebrew-tap/releases}"
+MACOS_DMG_BASE_URL="${MACOS_DMG_BASE_URL:-https://downloads.agent-harbor.com/macos}"
 
 # Package variant (agent-harbor, agent-harbor-cli, agent-harbor-fs)
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
@@ -51,7 +51,7 @@ detect_package_manager() {
   alpine) echo "apk" ;;
   arch | manjaro) echo "pacman" ;;
   opensuse) echo "zypper" ;;
-  darwin) echo "brew" ;;
+  darwin) echo "macos" ;;
   *) echo "unknown" ;;
   esac
 }
@@ -337,40 +337,30 @@ zypper install -y ${PACKAGE_VARIANT} tmux"
   ${SUDO} zypper install -y "$PACKAGE_VARIANT" tmux
 }
 
-# Build the public macOS CLI tarball URL for the selected architecture from the
-# public Homebrew tap GitHub release assets.
-get_macos_tarball_url() {
-  local arch_name="$1"
-  local downloads_base_url="${MACOS_DOWNLOADS_BASE_URL%/}"
+# Build the public macOS DMG URL for the selected architecture.
+get_macos_dmg_url() {
+  local arch="$1"
+  local base_url="${MACOS_DMG_BASE_URL%/}"
 
   if [[ "${VERSION}" == "latest" ]]; then
-    echo "${downloads_base_url}/latest/download/ah-macos-${arch_name}.tar.gz"
-    return 0
+    echo "${base_url}/latest/AgentHarbor-latest-${arch}.dmg"
+  else
+    local v="${VERSION#v}"
+    echo "${base_url}/v${v}/AgentHarbor-${v}-${arch}.dmg"
   fi
-
-  local normalized_version
-  normalized_version="${VERSION#v}"
-  echo "${downloads_base_url}/download/v${normalized_version}/ah-macos-${arch_name}.tar.gz"
 }
 
-# Install on macOS using public CLI tarballs plus Homebrew for tmux.
-install_brew() {
-  step "Installing on macOS (public release binary)"
+# Install on macOS by downloading the signed/notarized DMG and deploying the
+# .app bundle to /Applications. Homebrew is still used for tmux.
+install_macos() {
+  step "Installing on macOS (DMG app bundle)"
 
   # Homebrew is still used to install tmux dependency.
   if ! has_cmd brew; then
     die "Homebrew is required to install tmux on macOS. Please install it first:\n  /bin/bash -c \"\$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
   fi
 
-  # Current macOS release tarballs contain CLI binaries.
-  case "$PACKAGE_VARIANT" in
-  agent-harbor | agent-harbor-cli) ;;
-  *)
-    die "Native macOS install currently supports only 'agent-harbor' and 'agent-harbor-cli' variants (requested: ${PACKAGE_VARIANT})."
-    ;;
-  esac
-
-  local arch tarball_url brew_prefix install_dir
+  local arch
   arch=$(uname -m)
   case "$arch" in
   arm64 | aarch64) arch="arm64" ;;
@@ -378,16 +368,23 @@ install_brew() {
   *) die "Unsupported macOS architecture: ${arch}" ;;
   esac
 
-  tarball_url=$(get_macos_tarball_url "$arch")
-  brew_prefix=$(brew --prefix)
-  install_dir="${brew_prefix}/bin"
+  local dmg_url
+  dmg_url=$(get_macos_dmg_url "$arch")
+
+  # Map architecture to electron-builder convention for CLI binary path
+  local electron_arch
+  case "$arch" in
+  arm64) electron_arch="arm64" ;;
+  x86_64) electron_arch="x64" ;;
+  esac
 
   local commands="brew install tmux
-curl -fsSL ${tarball_url} -o /tmp/ah-macos-${arch}.tar.gz
-tar -xzf /tmp/ah-macos-${arch}.tar.gz -C /tmp
-install -m 0755 ah and ah-fs-snapshots-daemon to ${install_dir}"
+curl -fsSL ${dmg_url} -o /tmp/AgentHarbor.dmg
+hdiutil attach /tmp/AgentHarbor.dmg
+cp -R 'Agent Harbor.app' /Applications/
+ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-${electron_arch}' /usr/local/bin/ah"
 
-  if ! confirm_package_manager_install "macOS" "macOS native installer (public tarball + Homebrew tmux)" "$commands"; then
+  if ! confirm_package_manager_install "macOS" "macOS native installer (DMG app bundle + Homebrew tmux)" "$commands"; then
     warn "macOS installation declined by user"
     return 1
   fi
@@ -404,53 +401,100 @@ install -m 0755 ah and ah-fs-snapshots-daemon to ${install_dir}"
   cleanup_cmd=$(printf 'rm -rf %q' "$tmpdir")
   trap "$cleanup_cmd" RETURN
 
-  info "Downloading Agent Harbor CLI tarball..."
-  if ! fetch_to "$tarball_url" "${tmpdir}/ah-macos-${arch}.tar.gz"; then
-    warn "Failed to download public tarball: ${tarball_url}"
+  local dmg_path="${tmpdir}/AgentHarbor.dmg"
+
+  info "Downloading Agent Harbor DMG..."
+  if ! fetch_to "$dmg_url" "$dmg_path"; then
+    warn "Failed to download DMG: ${dmg_url}"
     return 1
   fi
 
-  info "Extracting release tarball..."
-  if ! tar -xzf "${tmpdir}/ah-macos-${arch}.tar.gz" -C "$tmpdir"; then
-    warn "Failed to extract tarball"
+  info "Mounting DMG..."
+  local mount_point
+  mount_point=$(hdiutil attach "$dmg_path" -nobrowse -readonly 2>/dev/null |
+    awk -F'\t' '/Apple_HFS/ {print $NF}')
+
+  if [[ -z "$mount_point" ]]; then
+    warn "Failed to mount DMG"
     return 1
   fi
 
-  local extracted_dir
-  extracted_dir="${tmpdir}/ah-macos-${arch}"
-  if [[ ! -d "${extracted_dir}" ]]; then
-    warn "Unexpected tarball layout (missing ${extracted_dir})"
+  # Find the .app bundle inside the mounted volume
+  local app_path
+  app_path=$(find "$mount_point" -maxdepth 1 -name "*.app" -type d | head -1)
+  if [[ -z "$app_path" ]]; then
+    hdiutil detach "$mount_point" -quiet || true
+    warn "No .app bundle found in DMG"
     return 1
+  fi
+
+  local app_name
+  app_name=$(basename "$app_path")
+  local dest="/Applications/${app_name}"
+
+  info "Installing ${app_name} to /Applications/..."
+  if [[ -d "$dest" ]]; then
+    info "Removing existing installation..."
   fi
 
   local SUDO
   SUDO=$(maybe_sudo)
-  if [[ ! -d "${install_dir}" ]]; then
-    if [[ -n "${SUDO}" ]]; then
-      ensure_privileges
-      ${SUDO} mkdir -p "${install_dir}"
-    else
-      mkdir -p "${install_dir}"
-    fi
+  if [[ -w "/Applications" ]]; then
+    rm -rf "$dest"
+    cp -R "$app_path" "$dest"
+  else
+    ensure_privileges
+    ${SUDO} rm -rf "$dest"
+    ${SUDO} cp -R "$app_path" "$dest"
   fi
 
-  local bin
-  for bin in ah ah-fs-snapshots-daemon; do
-    if [[ ! -f "${extracted_dir}/${bin}" ]]; then
-      warn "Expected binary not found in tarball: ${bin}"
-      return 1
-    fi
-    chmod +x "${extracted_dir}/${bin}"
+  info "Unmounting DMG..."
+  hdiutil detach "$mount_point" -quiet || true
 
-    if [[ -w "${install_dir}" ]]; then
-      install -m 0755 "${extracted_dir}/${bin}" "${install_dir}/${bin}"
+  # Create CLI symlink
+  local cli_bin="${dest}/Contents/Resources/cli/ah-${electron_arch}"
+  local symlink_dir="/usr/local/bin"
+
+  if [[ -f "$cli_bin" ]]; then
+    info "Creating CLI symlink..."
+    if [[ ! -d "$symlink_dir" ]]; then
+      if [[ -w "$(dirname "$symlink_dir")" ]]; then
+        mkdir -p "$symlink_dir"
+      else
+        ensure_privileges
+        ${SUDO} mkdir -p "$symlink_dir"
+      fi
+    fi
+
+    if [[ -w "$symlink_dir" ]]; then
+      ln -sf "$cli_bin" "${symlink_dir}/ah"
     else
       ensure_privileges
-      ${SUDO} install -m 0755 "${extracted_dir}/${bin}" "${install_dir}/${bin}"
+      ${SUDO} ln -sf "$cli_bin" "${symlink_dir}/ah"
     fi
-  done
+    info "Symlinked ah → ${cli_bin}"
+  else
+    warn "CLI binary not found at ${cli_bin} — skipping symlink"
+  fi
 
-  info "Installed ah binaries to ${install_dir}"
+  info "Agent Harbor.app installed to /Applications/"
+
+  # Print FSKit extension activation instructions
+  echo ""
+  info "To enable the AgentFS filesystem extension:"
+  info "  1. Open System Settings → General → Login Items & Extensions"
+  info "  2. Click the ⓘ next to \"File System Extensions\""
+  info "  3. Enable \"AgentFSKitExtension\""
+  echo ""
+
+  # Offer to open System Settings
+  if [[ -t 0 ]]; then
+    printf '  Open System Settings now? [y/N] '
+    read -r answer
+    if [[ "$answer" =~ ^[Yy] ]]; then
+      open "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+    fi
+  fi
 }
 
 # ============================================================================
@@ -481,7 +525,7 @@ install_native() {
     install_zypper
     ;;
   darwin)
-    install_brew
+    install_macos
     ;;
   *)
     die "Unsupported distribution: $distro"

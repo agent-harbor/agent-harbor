@@ -579,7 +579,7 @@ prompt_install_method() {
       alpine) pkg_manager="apk" ;;
       arch | manjaro) pkg_manager="pacman" ;;
       opensuse) pkg_manager="zypper" ;;
-      darwin) pkg_manager="brew" ;;
+      darwin) pkg_manager="macos" ;;
       esac
     fi
     ;;
