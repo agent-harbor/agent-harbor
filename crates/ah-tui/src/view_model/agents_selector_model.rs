@@ -2751,6 +2751,39 @@ impl ViewModel {
             ))
         };
 
+        let focus_window_target = |window_target: &str| -> Result<(), String> {
+            let switch_output = Self::tmux_command()
+                .args(["switch-client", "-t", window_target])
+                .output()
+                .map_err(|err| {
+                    format!(
+                        "Failed to execute tmux switch-client -t {}: {}",
+                        window_target, err
+                    )
+                })?;
+
+            if switch_output.status.success() {
+                return Ok(());
+            }
+
+            let stderr = String::from_utf8_lossy(&switch_output.stderr).trim().to_string();
+            let stderr_lc = stderr.to_ascii_lowercase();
+            if stderr_lc.contains("no current client") || stderr_lc.contains("no client") {
+                // Detached/no-client case: still attempt direct window selection.
+                return tmux_ok(&["select-window", "-t", window_target]);
+            }
+
+            Err(format!(
+                "tmux switch-client -t {} failed: {}",
+                window_target,
+                if stderr.is_empty() {
+                    "unknown error"
+                } else {
+                    &stderr
+                }
+            ))
+        };
+
         let window_zoomed_flag = || -> Result<bool, String> {
             match tmux_stdout(&["display-message", "-p", "#{window_zoomed_flag}"])?.as_str() {
                 "1" => Ok(true),
@@ -3035,10 +3068,7 @@ impl ViewModel {
                     known_window_target.split(':').next().unwrap_or("").trim().to_string();
                 if !target_session.is_empty()
                     && switch_client_to_session(&target_session).is_ok()
-                    && Self::tmux_command()
-                        .args(["switch-client", "-t", &known_window_target])
-                        .output()
-                        .is_ok_and(|output| output.status.success())
+                    && focus_window_target(&known_window_target).is_ok()
                 {
                     self.status_bar.error_message = None;
                     let mut msg = "Focused task window".to_string();
@@ -3072,10 +3102,7 @@ impl ViewModel {
                             window_target.split(':').next().unwrap_or("").trim().to_string();
                         if !target_session.is_empty()
                             && switch_client_to_session(&target_session).is_ok()
-                            && Self::tmux_command()
-                                .args(["switch-client", "-t", &window_target])
-                                .output()
-                                .is_ok_and(|output| output.status.success())
+                            && focus_window_target(&window_target).is_ok()
                             && Self::tmux_command()
                                 .args(["select-pane", "-t", &known_pane_id])
                                 .output()
