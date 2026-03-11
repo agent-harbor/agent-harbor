@@ -12,6 +12,11 @@
 //!   session — rather than building from scratch, we start from the closest
 //!   cached state and apply only the delta.
 //!
+//! - **Working copy delta computation**: Compute a layered delta from an
+//!   ancestor commit to the current working copy state, covering committed
+//!   changes, staged changes, unstaged changes, and optionally untracked
+//!   files.
+//!
 //! - **Environment compatibility checking**: Determine whether "dirty mode"
 //!   (direct working copy transfer) is safe between two environments, based
 //!   on architecture, OS, and distro compatibility.
@@ -26,13 +31,18 @@
 //! # Testing
 //!
 //! Tests create temporary git repos with known history and verify correct
-//! ancestor search behavior. The `StartingPointProvider` is stubbed with
-//! an `InMemoryStartingPointProvider` that returns starting points only
-//! for pre-configured commit hashes.
+//! ancestor search behavior and delta computation. The `StartingPointProvider`
+//! is stubbed with an `InMemoryStartingPointProvider` that returns starting
+//! points only for pre-configured commit hashes.
 
 pub mod ancestor;
+pub mod compute;
 
 pub use ancestor::{
     AncestorMatch, AncestorSearchError, EnvironmentInfo, find_nearest_ancestor_with_starting_point,
     is_dirty_mode_compatible,
+};
+pub use compute::{
+    BinaryFileEntry, DeltaComputeError, DeltaConfig, DeltaLayer, UntrackedFile, WorkspaceDelta,
+    compute_workspace_delta,
 };

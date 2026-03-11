@@ -1437,6 +1437,202 @@ impl VcsRepo {
     }
 
     // =========================================================================
+    // Diff and Working Copy Methods
+    // =========================================================================
+    //
+    // These methods support computing workspace deltas for the
+    // cross-environment delta application feature (ah-workspace-delta crate).
+    // They provide access to committed diffs, staging area diffs, unstaged
+    // changes, untracked file enumeration, and file content retrieval at
+    // specific commits.
+    //
+    // See: https://git-scm.com/docs/git-diff
+    // See: https://git-scm.com/docs/git-ls-files
+
+    /// Compute a unified diff between two commits.
+    ///
+    /// Returns the diff output as a string. If the commits are identical
+    /// (or no files differ between them), returns an empty string.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - The base commit hash or ref (older state)
+    /// * `to` - The target commit hash or ref (newer state)
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if either commit does not exist.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let diff = repo.diff_commits("abc123", "HEAD")?;
+    /// println!("Changes:\n{}", diff);
+    /// ```
+    pub fn diff_commits(&self, from: &str, to: &str) -> VcsResult<String> {
+        match self.vcs_type {
+            VcsType::Git => self.git_diff_commits(from, to),
+            _ => Err(VcsError::Other(format!(
+                "diff_commits not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Compute a unified diff of staged (index) changes relative to HEAD.
+    ///
+    /// Returns the diff output for changes that have been `git add`-ed but
+    /// not yet committed. Returns an empty string if the staging area matches
+    /// HEAD exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let staged_diff = repo.diff_staged()?;
+    /// if !staged_diff.is_empty() {
+    ///     println!("Staged changes:\n{}", staged_diff);
+    /// }
+    /// ```
+    pub fn diff_staged(&self) -> VcsResult<String> {
+        match self.vcs_type {
+            VcsType::Git => self.git_diff_staged(),
+            _ => Err(VcsError::Other(format!(
+                "diff_staged not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Compute a unified diff of unstaged changes in tracked files.
+    ///
+    /// Returns the diff output for modifications to tracked files that have
+    /// NOT been `git add`-ed. Untracked files are excluded. Returns an empty
+    /// string if the working tree matches the index exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let unstaged_diff = repo.diff_unstaged()?;
+    /// if !unstaged_diff.is_empty() {
+    ///     println!("Unstaged changes:\n{}", unstaged_diff);
+    /// }
+    /// ```
+    pub fn diff_unstaged(&self) -> VcsResult<String> {
+        match self.vcs_type {
+            VcsType::Git => self.git_diff_unstaged(),
+            _ => Err(VcsError::Other(format!(
+                "diff_unstaged not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// List untracked, non-ignored files in the working copy.
+    ///
+    /// Returns file paths relative to the repository root. Files matched by
+    /// `.gitignore` (or equivalent) are excluded. Directories are NOT listed
+    /// — only leaf files are returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// for path in repo.list_untracked_files()? {
+    ///     println!("Untracked: {}", path);
+    /// }
+    /// ```
+    pub fn list_untracked_files(&self) -> VcsResult<Vec<String>> {
+        match self.vcs_type {
+            VcsType::Git => self.git_list_untracked_files(),
+            _ => Err(VcsError::Other(format!(
+                "list_untracked_files not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Read a file's contents at a specific commit.
+    ///
+    /// Returns the raw bytes of the file as it existed at the given commit.
+    /// This is useful for capturing binary file contents that cannot be
+    /// represented as unified diffs.
+    ///
+    /// # Arguments
+    ///
+    /// * `commit` - A commit hash or ref
+    /// * `path` - The file path relative to the repository root
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the commit or path does not exist.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let content = repo.read_file_at_commit("HEAD", "src/main.rs")?;
+    /// println!("File size: {} bytes", content.len());
+    /// ```
+    pub fn read_file_at_commit(&self, commit: &str, path: &str) -> VcsResult<Vec<u8>> {
+        match self.vcs_type {
+            VcsType::Git => self.git_read_file_at_commit(commit, path),
+            _ => Err(VcsError::Other(format!(
+                "read_file_at_commit not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Check whether a file at a given path appears to contain binary content.
+    ///
+    /// Uses git's built-in binary detection for tracked files. For untracked
+    /// files, inspects the file content for null bytes (a common heuristic
+    /// for binary data).
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file path relative to the repository root
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// if repo.is_binary_file("image.png")? {
+    ///     println!("Binary file detected");
+    /// }
+    /// ```
+    pub fn is_binary_file(&self, path: &str) -> VcsResult<bool> {
+        match self.vcs_type {
+            VcsType::Git => self.git_is_binary_file(path),
+            _ => Err(VcsError::Other(format!(
+                "is_binary_file not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    // =========================================================================
     // Git-specific Branch Implementations
     // =========================================================================
     //
@@ -1848,5 +2044,179 @@ impl VcsRepo {
         }
 
         Ok(VcsBranchState::Active)
+    }
+
+    // =========================================================================
+    // Git-specific Diff and Working Copy Implementations
+    // =========================================================================
+    //
+    // These methods implement the diff and working copy inspection APIs for
+    // Git repositories. They use `git diff` for patch generation, `git ls-files`
+    // for untracked file enumeration, and `git show` for file content retrieval.
+
+    /// Git implementation of diff_commits.
+    ///
+    /// Uses `git diff <from>..<to>` to produce a unified diff between two
+    /// commits. The `..` range notation shows changes from `from` to `to`.
+    ///
+    /// See: https://git-scm.com/docs/git-diff
+    fn git_diff_commits(&self, from: &str, to: &str) -> VcsResult<String> {
+        let cmd = vec![
+            "git".to_string(),
+            "diff".to_string(),
+            format!("{}..{}", from, to),
+        ];
+        let output = self.run_command(&cmd)?;
+        Ok(output)
+    }
+
+    /// Git implementation of diff_staged.
+    ///
+    /// Uses `git diff --cached` to show the diff between HEAD and the staging
+    /// area (index). The `--cached` flag compares the index against the last
+    /// commit rather than the working tree.
+    ///
+    /// See: https://git-scm.com/docs/git-diff (--cached option)
+    fn git_diff_staged(&self) -> VcsResult<String> {
+        let cmd = vec![
+            "git".to_string(),
+            "diff".to_string(),
+            "--cached".to_string(),
+        ];
+        let output = self.run_command(&cmd)?;
+        Ok(output)
+    }
+
+    /// Git implementation of diff_unstaged.
+    ///
+    /// Uses `git diff` (with no arguments) to show the diff between the index
+    /// (staging area) and the working tree. Only tracked files are included;
+    /// untracked files are not shown.
+    ///
+    /// See: https://git-scm.com/docs/git-diff
+    fn git_diff_unstaged(&self) -> VcsResult<String> {
+        let cmd = vec!["git".to_string(), "diff".to_string()];
+        let output = self.run_command(&cmd)?;
+        Ok(output)
+    }
+
+    /// Git implementation of list_untracked_files.
+    ///
+    /// Uses `git ls-files --others --exclude-standard` to list files that are
+    /// not tracked by git and not ignored by `.gitignore` or global gitignore
+    /// rules. The `--exclude-standard` flag applies all standard exclusion
+    /// rules (`.gitignore`, `.git/info/exclude`, and the global gitignore).
+    ///
+    /// See: https://git-scm.com/docs/git-ls-files
+    fn git_list_untracked_files(&self) -> VcsResult<Vec<String>> {
+        let cmd = vec![
+            "git".to_string(),
+            "ls-files".to_string(),
+            "--others".to_string(),
+            "--exclude-standard".to_string(),
+        ];
+        let output = self.run_command(&cmd)?;
+        let files: Vec<String> = output
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        Ok(files)
+    }
+
+    /// Git implementation of read_file_at_commit.
+    ///
+    /// Uses `git show <commit>:<path>` to retrieve the file content as it
+    /// existed at a specific commit. Returns raw bytes to support binary files.
+    ///
+    /// See: https://git-scm.com/docs/git-show
+    fn git_read_file_at_commit(&self, commit: &str, path: &str) -> VcsResult<Vec<u8>> {
+        let cmd = vec![
+            "git".to_string(),
+            "show".to_string(),
+            format!("{}:{}", commit, path),
+        ];
+        // We need raw bytes here, so we use run_command_bytes instead of
+        // run_command which converts to UTF-8.
+        self.run_command_bytes(&cmd)
+    }
+
+    /// Git implementation of is_binary_file.
+    ///
+    /// Uses `git diff --numstat` with `/dev/null` comparison to detect binary
+    /// files. Git reports binary files with `-` in both the additions and
+    /// deletions columns. For files not in the index (untracked), falls back
+    /// to checking for null bytes in the first 8KB of the file content.
+    ///
+    /// See: https://git-scm.com/docs/git-diff (--numstat option)
+    fn git_is_binary_file(&self, path: &str) -> VcsResult<bool> {
+        // First try git's binary detection for tracked/staged files.
+        let cmd = vec![
+            "git".to_string(),
+            "diff".to_string(),
+            "--numstat".to_string(),
+            "--cached".to_string(),
+            "--".to_string(),
+            path.to_string(),
+        ];
+
+        match self.run_command(&cmd) {
+            Ok(output) => {
+                let output = output.trim();
+                if !output.is_empty() {
+                    // Binary files are reported as "-\t-\t<path>"
+                    return Ok(output.starts_with("-\t-\t"));
+                }
+            }
+            Err(_) => {
+                // Command failed, fall through to content inspection.
+            }
+        }
+
+        // Fallback: inspect the file content for null bytes (a standard
+        // heuristic for binary data, used by git itself).
+        let full_path = self.root.join(path);
+        if full_path.exists() {
+            let content = std::fs::read(&full_path).map_err(VcsError::Io)?;
+            // Check the first 8KB for null bytes, matching git's heuristic.
+            // See: https://git-scm.com/docs/gitattributes (binary macro)
+            let check_len = content.len().min(8192);
+            Ok(content[..check_len].contains(&0u8))
+        } else {
+            // File doesn't exist on disk; cannot determine.
+            Ok(false)
+        }
+    }
+
+    /// Run a VCS command and return raw bytes (not decoded to UTF-8).
+    ///
+    /// This is needed for operations like `git show <commit>:<path>` where
+    /// the output may contain binary data that is not valid UTF-8.
+    fn run_command_bytes(&self, cmd: &[String]) -> VcsResult<Vec<u8>> {
+        let output = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .current_dir(&self.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "echo")
+            .env("SSH_ASKPASS", "echo")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: -1,
+                stderr: e.to_string(),
+            })?;
+
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: output.status.code().unwrap_or(-1),
+                stderr: stderr.to_string(),
+            })
+        }
     }
 }
