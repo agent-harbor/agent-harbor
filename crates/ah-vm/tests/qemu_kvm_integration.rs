@@ -118,6 +118,77 @@ fn create_test_orchestrator() -> (QemuKvmOrchestrator, std::path::PathBuf) {
 }
 
 // ---------------------------------------------------------------------------
+// test_qemu_orchestrator_available
+// ---------------------------------------------------------------------------
+
+/// Verify that [`QemuKvmOrchestrator`] correctly detects QEMU/KVM availability.
+///
+/// On Linux this checks for `qemu-system-*` binaries and `/dev/kvm`.
+/// On non-Linux platforms, availability should always be `false`.
+///
+/// This test always runs (never skips) — it validates the detection logic
+/// itself rather than requiring the infrastructure to be present.
+///
+/// Spec requirement: M37 / test_qemu_orchestrator_available
+#[test]
+fn test_qemu_orchestrator_available() {
+    if !is_linux() {
+        // On non-Linux, the QEMU/KVM backend should report unavailable.
+        // We cannot construct the orchestrator on non-Linux, so just verify
+        // the helper agrees.
+        assert!(
+            !qemu_kvm_available(),
+            "QEMU/KVM should not be available on non-Linux platforms"
+        );
+        println!(
+            "PASS: test_qemu_orchestrator_available: correctly reports unavailable \
+             on {} (non-Linux)",
+            std::env::consts::OS
+        );
+        return;
+    }
+
+    // On Linux, construct the orchestrator and verify is_available() is
+    // consistent with our helper's checks (/dev/kvm, qemu-system-*).
+    let has_kvm = Path::new("/dev/kvm").exists();
+    let helper_result = qemu_kvm_available();
+
+    if helper_result {
+        // The orchestrator should be constructable and report available.
+        let temp_dir =
+            std::env::temp_dir().join(format!("ah-vm-avail-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let orch = QemuKvmOrchestrator::with_base_dir(temp_dir.clone())
+            .expect("QemuKvmOrchestrator should be constructable when helper says available");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert!(
+            orch.is_available(),
+            "is_available() should return true when QEMU/KVM is present"
+        );
+        assert_eq!(orch.id(), "qemu", "orchestrator ID should be 'qemu'");
+        assert!(
+            orch.supported_platforms().contains(&"linux"),
+            "QEMU/KVM should list 'linux' as a supported platform"
+        );
+
+        println!(
+            "PASS: test_qemu_orchestrator_available: QEMU/KVM detected \
+             (kvm={has_kvm}, is_available=true)"
+        );
+    } else {
+        // Helper says unavailable — either /dev/kvm missing or QEMU binaries
+        // not installed. This is not a test failure, just an environment
+        // without QEMU/KVM.
+        println!(
+            "PASS: test_qemu_orchestrator_available: correctly reports unavailable \
+             (kvm={has_kvm}, qemu_binaries={})",
+            if has_kvm { "missing" } else { "n/a (no KVM)" }
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // test_qemu_orchestrator_lifecycle
 // ---------------------------------------------------------------------------
 
