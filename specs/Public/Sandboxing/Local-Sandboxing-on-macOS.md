@@ -192,11 +192,13 @@ To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a priv
 
 #### FSKit mount privilege considerations
 
-- **Mount creation**: FSKit filesystem creation does **not** require `root` privileges. A user-space process can create and mount an FSKit volume via the FSKit host app and XPC control plane.
+- **Mount creation responsibility**: FSKit filesystem creation and branch binding do **not** require `root` privileges. The **user-space CLI process** creates the FSKit volume and binds a per-process branch via the FSKit host app and XPC control plane. This minimizes privileged operations in the daemon.
 
-- **File ownership**: When the daemon creates files within an FSKit-mounted overlay on behalf of a user, it must ensure correct ownership. After dropping privileges to the user's UID/GID via `setuid(2)`/`setgid(2)`, all subsequent file operations inherit the user's identity, ensuring files are owned by the requesting user rather than `root`.
+- **Daemon handoff flow**: The CLI creates the FSKit branch, then passes the mount point path to the daemon via the launch request. The daemon receives the mount point path, chroots to it, drops privileges via `setuid(2)`/`setgid(2)`, applies Seatbelt, and execs the workload.
 
-- **Chroot + FSKit integration**: The daemon mounts the FSKit overlay, enters the chroot to make the overlay appear at `/`, drops privileges, applies Seatbelt, and execs the workload. This ensures the workload runs as the user while benefiting from the isolated filesystem view.
+- **File ownership**: Files created within the FSKit overlay are automatically owned by the user because the workload runs with the user's UID/GID after privilege drop. The daemon never creates files as `root` within the overlay—only the workload (running as the user) creates files.
+
+- **Chroot + FSKit integration summary**: CLI creates FSKit branch → CLI sends mount point path to daemon → Daemon chroots to mount point → Daemon drops privileges → Daemon applies Seatbelt → Daemon execs workload. This ensures the workload runs as the user while benefiting from the isolated filesystem view, and the daemon performs minimal work (chroot + privilege drop + Seatbelt + exec).
 
 #### Privilege separation summary
 
@@ -331,13 +333,15 @@ High‑level flow (future with FSKit + ES)
 
 1. CLI parses config and determines localhost strategy.
 
-2. FSKit mount is created (either by CLI or daemon), presenting the AgentFS overlay at a mount point.
+2. CLI creates FSKit branch and binds it to a per-process mount via the FSKit host app and XPC control plane. This operation does not require `root` privileges.
 
-3. Daemon chroots to the FSKit mount point, drops privileges, applies Seatbelt, sets env (including `LISTENING_*`), configures dynamic loader injection if needed, and execs the workload.
+3. CLI sends launch request to daemon, including the FSKit mount point path.
 
-4. ES mediates gated operations; supervisor prompts and records decisions; caches reduce prompt volume.
+4. Daemon chroots to the FSKit mount point, drops privileges to user UID/GID via `setuid(2)`/`setgid(2)`, applies Seatbelt, sets env (including `LISTENING_*`), configures dynamic loader injection if needed, and execs the workload.
 
-5. Teardown removes FSKit mounts, processes, and limits; audit preserved.
+5. ES mediates gated operations; supervisor prompts and records decisions; caches reduce prompt volume.
+
+6. Teardown: CLI unmounts FSKit volume, daemon cleans up chroot environment, processes terminated; audit preserved.
 
 ---
 
