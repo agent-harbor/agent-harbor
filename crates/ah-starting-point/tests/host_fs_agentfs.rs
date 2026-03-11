@@ -8,6 +8,13 @@
 //! infrastructure is not available, so they compile and can be invoked on any
 //! machine.
 //!
+//! The source git repository is created on the AgentFS FUSE mount (via
+//! `FuseHarness::prepare_repo`).  This exercises the full FUSE adapter path
+//! including `readdir` for non-branch overlay paths (see the fix in
+//! `agentfs-fuse-host/src/adapter.rs`).  The `HostFsStartingPointProvider`
+//! stores its starting points on the AgentFS FUSE mount via the
+//! `AgentFsProvider`, which is what these tests exercise.
+//!
 //! # Running
 //!
 //! ```text
@@ -26,7 +33,7 @@ use ah_domain_types::fs_snapshots::WorkingCopyMode;
 use ah_domain_types::starting_point::StartingPointKind;
 use ah_fs_snapshots::{AgentFsMode, AgentFsProvider};
 use ah_starting_point::{HostFsStartingPointProvider, StartingPointProvider};
-use fs_snapshots_test_harness::agentfs::{BackstoreSpec, FuseHarness};
+use fs_snapshots_test_harness::agentfs::{BackstoreSpec, FuseHarness, FuseRepoGuard};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -72,16 +79,20 @@ fn run_git(dir: &Path, args: &[&str]) {
         .expect("git command failed to execute");
     assert!(
         output.status.success(),
-        "git {} failed: {}",
+        "git {} failed:\nstderr: {}\nstdout: {}",
         args.join(" "),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout),
     );
 }
 
 /// Attempt to initialise the FUSE harness and mount AgentFS with an in-memory
-/// backstore. Returns `Some(harness)` if successful, or `None` with a printed
-/// reason if the daemon is not available.
-fn try_init_fuse_harness() -> Option<FuseHarness> {
+/// backstore.  Returns `Some((harness, repo_guard))` if successful, or `None`
+/// with a printed reason if the daemon is not available.
+///
+/// The returned `FuseRepoGuard` holds a directory on the FUSE mount where the
+/// test's git repository should be created.
+fn try_init_fuse_harness() -> Option<(FuseHarness, FuseRepoGuard)> {
     let harness = match FuseHarness::new() {
         Ok(h) => h,
         Err(e) => {
@@ -111,7 +122,19 @@ fn try_init_fuse_harness() -> Option<FuseHarness> {
         return None;
     }
 
-    Some(harness)
+    // Prepare a directory on the FUSE mount for the test's git repository.
+    let repo_guard = match harness.prepare_repo("host-fs-agentfs-test") {
+        Ok(guard) => guard,
+        Err(e) => {
+            let _ = writeln!(
+                io::stdout(),
+                "Skipping AgentFS test: failed to prepare repo dir on FUSE mount: {e}"
+            );
+            return None;
+        }
+    };
+
+    Some((harness, repo_guard))
 }
 
 // ---------------------------------------------------------------------------
@@ -122,25 +145,17 @@ fn try_init_fuse_harness() -> Option<FuseHarness> {
 /// on an AgentFS FUSE mount.
 #[tokio::test]
 async fn test_host_fs_provider_list_agentfs() {
-    let harness = match try_init_fuse_harness() {
-        Some(h) => h,
+    let (_harness, repo_guard) = match try_init_fuse_harness() {
+        Some(pair) => pair,
         None => return,
     };
 
-    let repo_guard = match harness.prepare_repo("sp-agentfs-list") {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping AgentFS test: failed to prepare repo: {e}"
-            );
-            return;
-        }
-    };
-
+    // Create the source git repo on the FUSE mount (the readdir fix in
+    // agentfs-fuse-host/src/adapter.rs enables `git add` here).
     let commit = init_git_repo(repo_guard.path());
     let repo_url = repo_guard.path().to_str().unwrap();
 
+    // The provider stores starting points on the AgentFS FUSE mount.
     let provider =
         HostFsStartingPointProvider::new(Box::new(AgentFsProvider::with_mode(AgentFsMode::Fuse)));
 
@@ -159,22 +174,12 @@ async fn test_host_fs_provider_list_agentfs() {
 /// Create a clean clone starting point backed by AgentFS and verify metadata.
 #[tokio::test]
 async fn test_host_fs_provider_create_clean_clone_agentfs() {
-    let harness = match try_init_fuse_harness() {
-        Some(h) => h,
+    let (_harness, repo_guard) = match try_init_fuse_harness() {
+        Some(pair) => pair,
         None => return,
     };
 
-    let repo_guard = match harness.prepare_repo("sp-agentfs-clone") {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping AgentFS test: failed to prepare repo: {e}"
-            );
-            return;
-        }
-    };
-
+    // Source repo on the FUSE mount.
     let commit = init_git_repo(repo_guard.path());
     let repo_url = repo_guard.path().to_str().unwrap();
 
@@ -202,22 +207,12 @@ async fn test_host_fs_provider_create_clean_clone_agentfs() {
 /// FUSE (it does not support `Worktree` mode directly).
 #[tokio::test]
 async fn test_host_fs_provider_prepare_workspace_agentfs() {
-    let harness = match try_init_fuse_harness() {
-        Some(h) => h,
+    let (_harness, repo_guard) = match try_init_fuse_harness() {
+        Some(pair) => pair,
         None => return,
     };
 
-    let repo_guard = match harness.prepare_repo("sp-agentfs-ws") {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = writeln!(
-                io::stdout(),
-                "Skipping AgentFS test: failed to prepare repo: {e}"
-            );
-            return;
-        }
-    };
-
+    // Source repo on the FUSE mount.
     let commit = init_git_repo(repo_guard.path());
     let repo_url = repo_guard.path().to_str().unwrap();
 
