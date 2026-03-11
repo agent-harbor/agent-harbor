@@ -202,5 +202,6 @@ async fn main() -> Result<()> {
         Commands::Completions(_) => unreachable!("completions handled before config loading"),
         Commands::Repo(args) => args.run(cli.config.as_deref()).await,
         Commands::StartingPoints(args) => args.run().await,
+        Commands::Vm(args) => args.run(),
     }
 }

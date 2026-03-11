@@ -1,0 +1,645 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! CLI commands for virtual machine management.
+//!
+//! This module implements the `ah vm` subcommand group, providing commands to
+//! list, start, stop, and delete virtual machines across all available
+//! orchestrator backends (Lima, QEMU/KVM, Hyper-V).
+//!
+//! ## Design for testability
+//!
+//! All command handlers accept orchestrators as parameters rather than creating
+//! them internally. This allows tests to inject [`ah_vm::mock::MockVmOrchestrator`]
+//! instances for in-memory testing without any real hypervisor.
+//!
+//! The public entry point [`VmArgs::run`] creates real orchestrators via
+//! [`resolve_orchestrators`] and delegates to the handler functions. Tests call
+//! the handler functions directly with mock orchestrators.
+//!
+//! ## Example usage
+//!
+//! ```sh
+//! # List all VMs across all available orchestrators
+//! ah vm list
+//!
+//! # List VMs with JSON output
+//! ah vm list --json
+//!
+//! # List VMs from a specific orchestrator
+//! ah vm list --orchestrator lima
+//!
+//! # Start a VM
+//! ah vm start my-vm
+//!
+//! # Stop a VM (graceful)
+//! ah vm stop my-vm
+//!
+//! # Stop a VM (forceful)
+//! ah vm stop my-vm --force
+//!
+//! # Delete a VM
+//! ah vm delete my-vm
+//!
+//! # Delete a running VM (force-stop first)
+//! ah vm delete my-vm --force
+//! ```
+
+#![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
+
+use ah_vm::VmOrchestrator;
+use anyhow::{Context, Result, bail};
+use clap::{Args, Subcommand};
+use ratatui::style::{Color, Style};
+use serde_json::json;
+use tracing::debug;
+
+use crate::table_utils::{GridTable, StyledCell};
+
+// ---------------------------------------------------------------------------
+// CLI argument types
+// ---------------------------------------------------------------------------
+
+/// VM management commands.
+///
+/// Provides subcommands for listing, starting, stopping, and deleting virtual
+/// machines across all available orchestrator backends.
+#[derive(Debug, Clone, Args)]
+pub struct VmArgs {
+    /// Select which orchestrator backend to use.
+    ///
+    /// When set to "auto" (the default), all orchestrators available on the
+    /// current platform are queried. Specify a concrete backend name
+    /// (e.g. "lima", "qemu", "hyperv") to restrict operations to that single
+    /// orchestrator.
+    #[arg(long, default_value = "auto", global = true)]
+    pub orchestrator: String,
+
+    /// Output results in JSON format instead of a table.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: VmCommands,
+}
+
+/// Available VM subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum VmCommands {
+    /// List all VMs across orchestrators
+    List(VmListArgs),
+
+    /// Start a stopped VM
+    Start(VmStartArgs),
+
+    /// Stop a running VM
+    Stop(VmStopArgs),
+
+    /// Delete a VM and its resources
+    Delete(VmDeleteArgs),
+}
+
+/// Arguments for `ah vm list`.
+#[derive(Debug, Clone, Args)]
+pub struct VmListArgs {
+    // No additional arguments beyond the global ones (--orchestrator, --json).
+}
+
+/// Arguments for `ah vm start`.
+#[derive(Debug, Clone, Args)]
+pub struct VmStartArgs {
+    /// Name or ID of the VM to start.
+    pub vm: String,
+}
+
+/// Arguments for `ah vm stop`.
+#[derive(Debug, Clone, Args)]
+pub struct VmStopArgs {
+    /// Name or ID of the VM to stop.
+    pub vm: String,
+
+    /// Force-stop the VM (immediate poweroff, equivalent to pulling the power
+    /// cord). Without this flag, a graceful ACPI shutdown is attempted.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `ah vm delete`.
+#[derive(Debug, Clone, Args)]
+pub struct VmDeleteArgs {
+    /// Name or ID of the VM to delete.
+    pub vm: String,
+
+    /// Force-delete a running VM (stops it first). Without this flag,
+    /// attempting to delete a running VM is an error.
+    #[arg(long)]
+    pub force: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator resolution
+// ---------------------------------------------------------------------------
+
+/// Build a list of available orchestrators based on the `--orchestrator` flag.
+///
+/// When `orchestrator_flag` is `"auto"`, all backends that report
+/// [`VmOrchestrator::is_available`] on the current platform are returned.
+/// When a specific backend name is given (e.g. `"lima"`), only that one
+/// backend is returned (if it is available).
+///
+/// # Errors
+///
+/// Returns an error if a specific orchestrator is requested but is not
+/// available, or if no orchestrators are available in auto mode.
+pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOrchestrator>>> {
+    if orchestrator_flag == "auto" {
+        let mut orchestrators: Vec<Box<dyn VmOrchestrator>> = Vec::new();
+
+        // Try all known backends. Construction itself may fail (e.g. the
+        // backend binary is not in PATH), which we treat the same as
+        // "not available" in auto mode.
+        type OrchestratorCtor = fn() -> Result<Box<dyn VmOrchestrator>, ah_vm::VmError>;
+
+        let constructors: Vec<OrchestratorCtor> = vec![
+            || Ok(Box::new(ah_vm::backends::lima::LimaOrchestrator::new()?)),
+            || {
+                Ok(Box::new(
+                    ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new()?,
+                ))
+            },
+            || Ok(Box::new(ah_vm::backends::hyperv::HyperVOrchestrator::new()?)),
+        ];
+
+        for ctor in constructors {
+            match ctor() {
+                Ok(candidate) if candidate.is_available() => {
+                    debug!(
+                        orchestrator_id = candidate.id(),
+                        "auto-detected available orchestrator"
+                    );
+                    orchestrators.push(candidate);
+                }
+                Ok(candidate) => {
+                    debug!(
+                        orchestrator_id = candidate.id(),
+                        "orchestrator constructed but not available"
+                    );
+                }
+                Err(e) => {
+                    debug!(error = %e, "orchestrator construction failed, skipping");
+                }
+            }
+        }
+
+        if orchestrators.is_empty() {
+            bail!(
+                "No VM orchestrators are available on this system. \
+                 Install one of: Lima (macOS), QEMU/KVM (Linux), or Hyper-V (Windows)."
+            );
+        }
+
+        Ok(orchestrators)
+    } else {
+        // User specified a concrete orchestrator name.
+        let orchestrator: Box<dyn VmOrchestrator> = match orchestrator_flag {
+            "lima" => Box::new(
+                ah_vm::backends::lima::LimaOrchestrator::new()
+                    .context("Failed to initialize Lima orchestrator")?,
+            ),
+            "qemu" => Box::new(
+                ah_vm::backends::qemu_kvm::QemuKvmOrchestrator::new()
+                    .context("Failed to initialize QEMU/KVM orchestrator")?,
+            ),
+            "hyperv" => Box::new(
+                ah_vm::backends::hyperv::HyperVOrchestrator::new()
+                    .context("Failed to initialize Hyper-V orchestrator")?,
+            ),
+            other => bail!(
+                "Unknown orchestrator '{}'. Valid options: auto, lima, qemu, hyperv",
+                other
+            ),
+        };
+
+        if !orchestrator.is_available() {
+            bail!(
+                "Orchestrator '{}' ({}) is not available on this system",
+                orchestrator_flag,
+                orchestrator.name()
+            );
+        }
+
+        Ok(vec![orchestrator])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Production entry point
+// ---------------------------------------------------------------------------
+
+impl VmArgs {
+    /// Dispatch to the appropriate subcommand using real orchestrators.
+    ///
+    /// This is the production entry point called from `main.rs`. It resolves
+    /// orchestrators based on the `--orchestrator` flag and delegates to the
+    /// testable handler functions.
+    pub fn run(self) -> Result<()> {
+        let orchestrators = resolve_orchestrators(&self.orchestrator)?;
+        let orch_refs: Vec<&dyn VmOrchestrator> =
+            orchestrators.iter().map(|o| o.as_ref()).collect();
+
+        match self.command {
+            VmCommands::List(_) => {
+                let output = run_vm_list(&orch_refs, self.json)?;
+                print!("{output}");
+            }
+            VmCommands::Start(args) => {
+                let output = run_vm_start(&orch_refs, &args.vm)?;
+                print!("{output}");
+            }
+            VmCommands::Stop(args) => {
+                let output = run_vm_stop(&orch_refs, &args.vm, args.force)?;
+                print!("{output}");
+            }
+            VmCommands::Delete(args) => {
+                let output = run_vm_delete(&orch_refs, &args.vm, args.force)?;
+                print!("{output}");
+            }
+        }
+
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Testable command handlers
+// ---------------------------------------------------------------------------
+
+/// Extended VM info that includes the orchestrator identifier.
+///
+/// When aggregating VMs across multiple orchestrators, each VM needs to be
+/// tagged with the orchestrator that manages it so the user can distinguish
+/// between VMs with the same name on different backends.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VmInfoWithOrchestrator {
+    /// The VM's opaque identifier.
+    pub id: String,
+    /// Human-readable VM name.
+    pub name: String,
+    /// Current lifecycle state (e.g. "running", "stopped").
+    pub state: String,
+    /// Machine-friendly identifier of the managing orchestrator (e.g. "lima").
+    pub orchestrator: &'static str,
+}
+
+/// List VMs across all provided orchestrators and format the output.
+///
+/// When `json` is `true`, returns a JSON array of [`VmInfoWithOrchestrator`]
+/// objects. Otherwise, returns a human-readable table with columns:
+/// ID, NAME, STATE, ORCHESTRATOR.
+///
+/// # Errors
+///
+/// Propagates errors from individual orchestrators. If any orchestrator
+/// fails to list VMs, the error is returned immediately. Consider wrapping
+/// in `Result` collection if partial results are desired in the future.
+pub fn run_vm_list(orchestrators: &[&dyn VmOrchestrator], json: bool) -> Result<String> {
+    let mut all_vms: Vec<VmInfoWithOrchestrator> = Vec::new();
+
+    for orch in orchestrators {
+        let vms = orch
+            .list_vms()
+            .with_context(|| format!("Failed to list VMs from orchestrator '{}'", orch.id()))?;
+
+        for vm in vms {
+            all_vms.push(VmInfoWithOrchestrator {
+                id: vm.id,
+                name: vm.name,
+                state: vm.state.to_string(),
+                orchestrator: orch.id(),
+            });
+        }
+    }
+
+    if json {
+        format_vm_list_json(&all_vms)
+    } else {
+        Ok(format_vm_list_table(&all_vms))
+    }
+}
+
+/// Start a VM identified by name or ID.
+///
+/// Searches all provided orchestrators for a VM matching `vm_name_or_id`
+/// (by ID first, then by name). Once found, starts the VM and returns a
+/// success message.
+///
+/// # Errors
+///
+/// - Returns an error if the VM is not found in any orchestrator.
+/// - Propagates errors from the orchestrator's `start_vm` method.
+pub fn run_vm_start(orchestrators: &[&dyn VmOrchestrator], vm_name_or_id: &str) -> Result<String> {
+    let (orch, vm_id) = find_vm(orchestrators, vm_name_or_id)?;
+
+    orch.start_vm(&vm_id)
+        .with_context(|| format!("Failed to start VM '{}' on {}", vm_name_or_id, orch.name()))?;
+
+    Ok(format!(
+        "VM '{}' started successfully (orchestrator: {})\n",
+        vm_name_or_id,
+        orch.name()
+    ))
+}
+
+/// Stop a VM identified by name or ID.
+///
+/// Searches all provided orchestrators for a VM matching `vm_name_or_id`,
+/// then stops it. When `force` is `true`, the VM is immediately terminated;
+/// otherwise a graceful ACPI shutdown is attempted.
+///
+/// # Errors
+///
+/// - Returns an error if the VM is not found in any orchestrator.
+/// - Propagates errors from the orchestrator's `stop_vm` method.
+pub fn run_vm_stop(
+    orchestrators: &[&dyn VmOrchestrator],
+    vm_name_or_id: &str,
+    force: bool,
+) -> Result<String> {
+    let (orch, vm_id) = find_vm(orchestrators, vm_name_or_id)?;
+
+    orch.stop_vm(&vm_id, force)
+        .with_context(|| format!("Failed to stop VM '{}' on {}", vm_name_or_id, orch.name()))?;
+
+    let mode = if force { "force-stopped" } else { "stopped" };
+    Ok(format!(
+        "VM '{}' {} successfully (orchestrator: {})\n",
+        vm_name_or_id,
+        mode,
+        orch.name()
+    ))
+}
+
+/// Delete a VM identified by name or ID.
+///
+/// Searches all provided orchestrators for a VM matching `vm_name_or_id`,
+/// then deletes it along with all associated resources. When `force` is
+/// `true`, a running VM is stopped first; otherwise attempting to delete
+/// a running VM is an error.
+///
+/// # Errors
+///
+/// - Returns an error if the VM is not found in any orchestrator.
+/// - Propagates errors from the orchestrator's `delete_vm` method.
+pub fn run_vm_delete(
+    orchestrators: &[&dyn VmOrchestrator],
+    vm_name_or_id: &str,
+    force: bool,
+) -> Result<String> {
+    let (orch, vm_id) = find_vm(orchestrators, vm_name_or_id)?;
+
+    orch.delete_vm(&vm_id, force)
+        .with_context(|| format!("Failed to delete VM '{}' on {}", vm_name_or_id, orch.name()))?;
+
+    Ok(format!(
+        "VM '{}' deleted successfully (orchestrator: {})\n",
+        vm_name_or_id,
+        orch.name()
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// VM lookup helper
+// ---------------------------------------------------------------------------
+
+/// Search all orchestrators for a VM matching `vm_name_or_id`.
+///
+/// The search strategy:
+/// 1. Try to find a VM whose **ID** exactly matches `vm_name_or_id` in each
+///    orchestrator.
+/// 2. If no ID match is found, try to find a VM whose **name** matches.
+/// 3. If still not found, return an error listing which orchestrators were
+///    searched.
+///
+/// Returns the orchestrator that owns the VM and the VM's canonical ID.
+fn find_vm<'a>(
+    orchestrators: &[&'a dyn VmOrchestrator],
+    vm_name_or_id: &str,
+) -> Result<(&'a dyn VmOrchestrator, String)> {
+    // Phase 1: Try by exact VM ID (using get_vm which looks up by ID).
+    for orch in orchestrators {
+        match orch.get_vm(&vm_name_or_id.to_string()) {
+            Ok(_info) => {
+                debug!(
+                    vm_id = vm_name_or_id,
+                    orchestrator = orch.id(),
+                    "found VM by ID"
+                );
+                return Ok((*orch, vm_name_or_id.to_string()));
+            }
+            Err(ah_vm::VmError::NotFound(_)) => continue,
+            Err(e) => {
+                // Propagate unexpected errors (I/O, timeout, etc.)
+                return Err(e).with_context(|| {
+                    format!(
+                        "Error looking up VM '{}' in orchestrator '{}'",
+                        vm_name_or_id,
+                        orch.id()
+                    )
+                });
+            }
+        }
+    }
+
+    // Phase 2: Try by VM name (list all VMs and search by name).
+    for orch in orchestrators {
+        let vms = orch.list_vms().with_context(|| {
+            format!(
+                "Failed to list VMs from orchestrator '{}' during name lookup",
+                orch.id()
+            )
+        })?;
+
+        if let Some(vm) = vms.iter().find(|v| v.name == vm_name_or_id) {
+            debug!(
+                vm_name = vm_name_or_id,
+                vm_id = %vm.id,
+                orchestrator = orch.id(),
+                "found VM by name"
+            );
+            return Ok((*orch, vm.id.clone()));
+        }
+    }
+
+    // Not found in any orchestrator.
+    let searched: Vec<&str> = orchestrators.iter().map(|o| o.id()).collect();
+    bail!(
+        "VM '{}' not found in any orchestrator (searched: {})",
+        vm_name_or_id,
+        searched.join(", ")
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+/// Format the VM list as a JSON string.
+///
+/// Returns a JSON object with `"vms"` (array of VM objects) and `"count"`.
+fn format_vm_list_json(vms: &[VmInfoWithOrchestrator]) -> Result<String> {
+    let output = json!({
+        "vms": vms,
+        "count": vms.len(),
+    });
+
+    serde_json::to_string_pretty(&output).context("Failed to serialize VM list as JSON")
+}
+
+/// Format the VM list as a human-readable table.
+///
+/// Uses the [`GridTable`] utility for consistent formatting with other
+/// `ah` CLI commands. Returns the table string including a trailing summary
+/// line with the VM count.
+fn format_vm_list_table(vms: &[VmInfoWithOrchestrator]) -> String {
+    if vms.is_empty() {
+        return "No VMs found.\n".to_string();
+    }
+
+    let mut table = GridTable::new().title("Virtual Machines").headers(vec![
+        "ID",
+        "NAME",
+        "STATE",
+        "ORCHESTRATOR",
+    ]);
+
+    for vm in vms {
+        let state_style = state_style(&vm.state);
+        table = table.row(vec![
+            StyledCell::new(&vm.id),
+            StyledCell::new(&vm.name),
+            StyledCell::styled(&vm.state, state_style),
+            StyledCell::new(vm.orchestrator),
+        ]);
+    }
+
+    let mut output = table.render();
+    output.push_str(&format!("Total: {} VM(s)\n", vms.len()));
+    output
+}
+
+/// Return an ANSI style appropriate for the given VM state string.
+///
+/// - "running" -> green (the VM is healthy and active)
+/// - "stopped" -> dim (the VM is inactive)
+/// - "starting" -> yellow (transitional state)
+/// - "paused" -> cyan (suspended but resumable)
+/// - "error" -> red (needs attention)
+/// - anything else -> default
+fn state_style(state: &str) -> Style {
+    match state {
+        "running" => Style::default().fg(Color::Green),
+        "stopped" => Style::default().fg(Color::Gray),
+        "starting" => Style::default().fg(Color::Yellow),
+        "paused" => Style::default().fg(Color::Cyan),
+        "error" => Style::default().fg(Color::Red),
+        _ => Style::default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify that [`state_style`] returns distinct styles for each known state.
+    #[test]
+    fn test_state_style_coverage() {
+        // Each known state should produce a style with a foreground color.
+        for state in ["running", "stopped", "starting", "paused", "error"] {
+            let style = state_style(state);
+            assert!(
+                style.fg.is_some(),
+                "state '{}' should have a foreground color",
+                state
+            );
+        }
+
+        // Unknown state should produce default (no foreground color).
+        let style = state_style("unknown-state");
+        assert!(
+            style.fg.is_none(),
+            "unknown state should have no foreground color"
+        );
+    }
+
+    /// Verify that [`format_vm_list_table`] produces the empty message when
+    /// no VMs are present.
+    #[test]
+    fn test_format_vm_list_table_empty() {
+        let output = format_vm_list_table(&[]);
+        assert_eq!(output, "No VMs found.\n");
+    }
+
+    /// Verify that [`format_vm_list_table`] includes all expected data.
+    #[test]
+    fn test_format_vm_list_table_with_data() {
+        let vms = vec![
+            VmInfoWithOrchestrator {
+                id: "vm-1".to_string(),
+                name: "test-vm".to_string(),
+                state: "running".to_string(),
+                orchestrator: "mock",
+            },
+            VmInfoWithOrchestrator {
+                id: "vm-2".to_string(),
+                name: "dev-vm".to_string(),
+                state: "stopped".to_string(),
+                orchestrator: "mock",
+            },
+        ];
+
+        let output = format_vm_list_table(&vms);
+        assert!(output.contains("vm-1"), "should contain VM ID");
+        assert!(output.contains("test-vm"), "should contain VM name");
+        assert!(output.contains("running"), "should contain state");
+        assert!(output.contains("mock"), "should contain orchestrator");
+        assert!(output.contains("Total: 2 VM(s)"), "should contain count");
+    }
+
+    /// Verify that [`format_vm_list_json`] produces valid JSON with the
+    /// expected structure.
+    #[test]
+    fn test_format_vm_list_json_structure() {
+        let vms = vec![VmInfoWithOrchestrator {
+            id: "vm-1".to_string(),
+            name: "test-vm".to_string(),
+            state: "running".to_string(),
+            orchestrator: "mock",
+        }];
+
+        let json_str = format_vm_list_json(&vms).expect("should serialize");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("should parse as JSON");
+
+        assert_eq!(parsed["count"], 1);
+        let vm_array = parsed["vms"].as_array().expect("vms should be an array");
+        assert_eq!(vm_array.len(), 1);
+        assert_eq!(vm_array[0]["id"], "vm-1");
+        assert_eq!(vm_array[0]["name"], "test-vm");
+        assert_eq!(vm_array[0]["state"], "running");
+        assert_eq!(vm_array[0]["orchestrator"], "mock");
+    }
+
+    /// Verify that [`format_vm_list_json`] handles empty input correctly.
+    #[test]
+    fn test_format_vm_list_json_empty() {
+        let json_str = format_vm_list_json(&[]).expect("should serialize");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&json_str).expect("should parse as JSON");
+        assert_eq!(parsed["count"], 0);
+        assert!(parsed["vms"].as_array().unwrap().is_empty());
+    }
+}

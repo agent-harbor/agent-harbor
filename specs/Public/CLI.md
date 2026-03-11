@@ -2890,6 +2890,100 @@ Exit codes:
 
 TODO: Use the consistent style used in the rest of the document when describing the commands above.
 
+### 11) VM Management (`ah vm ...`)
+
+VM management commands for listing and controlling virtual machines across all available orchestrator backends (Lima, QEMU/KVM, Hyper-V).
+
+The `ah vm` subcommand auto-detects available orchestrators based on the current platform. Use `--orchestrator` to explicitly select a backend.
+
+#### ah vm list
+
+```text
+ah vm list [OPTIONS]
+
+DESCRIPTION
+  List all virtual machines across all available orchestrators (or a specific
+  one selected via --orchestrator). Displays each VM's ID, name, state, and
+  managing orchestrator.
+
+OPTIONS
+  --orchestrator <NAME>   Orchestrator backend (auto, lima, qemu, hyperv).
+                          Default: auto (detect all available backends).
+  --json                  Output results in JSON format instead of a table.
+```
+
+EXAMPLES:
+
+```bash
+# List all VMs across all orchestrators
+ah vm list
+
+# List VMs from Lima only
+ah vm list --orchestrator lima
+
+# List VMs in JSON format for scripting
+ah vm list --json
+```
+
+#### ah vm start
+
+```text
+ah vm start <VM> [OPTIONS]
+
+DESCRIPTION
+  Start a stopped virtual machine. The VM is identified by name or ID.
+  When multiple orchestrators are available, all are searched to find the VM.
+
+ARGUMENTS
+  <VM>                    Name or ID of the VM to start.
+
+OPTIONS
+  --orchestrator <NAME>   Restrict search to a specific orchestrator.
+```
+
+#### ah vm stop
+
+```text
+ah vm stop <VM> [OPTIONS]
+
+DESCRIPTION
+  Stop a running virtual machine. By default, a graceful ACPI shutdown is
+  attempted. Use --force for immediate termination.
+
+ARGUMENTS
+  <VM>                    Name or ID of the VM to stop.
+
+OPTIONS
+  --orchestrator <NAME>   Restrict search to a specific orchestrator.
+  --force                 Force-stop the VM (immediate poweroff).
+```
+
+#### ah vm delete
+
+```text
+ah vm delete <VM> [OPTIONS]
+
+DESCRIPTION
+  Delete a virtual machine and all its associated resources (disks, snapshots,
+  configuration). By default, a running VM cannot be deleted; use --force to
+  stop it first.
+
+ARGUMENTS
+  <VM>                    Name or ID of the VM to delete.
+
+OPTIONS
+  --orchestrator <NAME>   Restrict search to a specific orchestrator.
+  --force                 Force-delete: stop a running VM before deleting.
+```
+
+ORCHESTRATOR AUTO-DETECTION:
+
+- **macOS**: Lima (requires `limactl` in `$PATH`)
+- **Linux**: QEMU/KVM (requires `qemu-system-*` and `/dev/kvm`)
+- **Windows**: Hyper-V (requires Hyper-V feature and PowerShell module)
+
+When `--orchestrator auto` (the default), all backends available on the current platform are queried. If no orchestrators are available, the command fails with a descriptive error listing installation options.
+
 ### Local State
 
 Local enumeration and management of running sessions is backed by the canonical state database described in [State-Persistence.md](State-Persistence.md). The SQLite database is authoritative; no PID files are used.
