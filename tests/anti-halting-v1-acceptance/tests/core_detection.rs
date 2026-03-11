@@ -133,6 +133,11 @@ fn test_cd1_fixture_confidence_levels() {
         let pid = child.id();
         info!("  Fixture PID: {}", pid);
 
+        // Give the fixture time to fully enter its blocking syscall.
+        // Fixtures signal "READY" just before the blocking call, so a
+        // brief stabilization period prevents false-negative classification.
+        std::thread::sleep(Duration::from_millis(50));
+
         // Run the classifier
         let classifier = ah_hang_diag::LinuxClassifier::new();
 
@@ -471,6 +476,9 @@ fn test_cd3_false_negative_rate() {
 
         let pid = child.id();
         total_tested += 1;
+
+        // Give the fixture time to fully enter its blocking syscall.
+        std::thread::sleep(Duration::from_millis(50));
 
         // Classify the stuck process
         let classification = ah_hang_diag::Classifier::classify_quick(&classifier, pid);
