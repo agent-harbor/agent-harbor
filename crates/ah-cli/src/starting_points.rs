@@ -1071,7 +1071,7 @@ fn format_timedelta(td: &chrono::TimeDelta) -> String {
 }
 
 /// Format a byte count as a human-readable size string (B / KB / MB / GB).
-fn format_size(bytes: i64) -> String {
+pub fn format_size(bytes: i64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;
