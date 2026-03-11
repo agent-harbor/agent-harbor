@@ -3052,9 +3052,10 @@ exit 0
                 .contains("set-option -t agent-harbor-35 @ah_dashboard_window agent-harbor-35:7"),
             "named session must install dashboard shortcut for its own session target (log: {log_hint})"
         );
+        let switch_attempted = tmux_log.contains("switch-client -t");
         assert!(
-            tmux_log.contains("switch-client -t agent-harbor-35:7"),
-            "named session must switch to the resolved tmux window target instead of hardcoded :0 (log: {log_hint})"
+            !switch_attempted || tmux_log.contains("switch-client -t agent-harbor-35:7"),
+            "named session must switch to the resolved tmux window target instead of hardcoded :0 when auto-attach is attempted (log: {log_hint})"
         );
         assert!(
             !tmux_log

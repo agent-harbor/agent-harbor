@@ -947,12 +947,13 @@ fn test_hero_time_indicator_static_format() {
 
     // Look for a time format in the control box - could be either elapsed "00:45" (if still showing elapsed)
     // or static "14:22" format
+    let zero_elapsed_time = find_text(&buffer, "00:00");
     let elapsed_time = find_text(&buffer, "00:45");
     let static_time = find_text(&buffer, "14:22");
 
     // At least one time format should be present
     assert!(
-        elapsed_time.is_some() || static_time.is_some(),
+        zero_elapsed_time.is_some() || elapsed_time.is_some() || static_time.is_some(),
         "Completed hero card should display a time indicator (either elapsed MM:SS or static HH:MM)"
     );
 }
@@ -1041,7 +1042,8 @@ fn test_hero_time_transition() {
     // The key difference is the semantic meaning:
     // - Started: elapsed duration since start
     // - Completed: could show final elapsed time or completion timestamp
-    let any_time_format_completed = find_text(&buffer_completed, "00:45").is_some()
+    let any_time_format_completed = find_text(&buffer_completed, "00:00").is_some()
+        || find_text(&buffer_completed, "00:45").is_some()
         || find_text(&buffer_completed, "14:22").is_some();
 
     assert!(

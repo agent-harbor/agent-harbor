@@ -14,6 +14,9 @@ use crate::view::title_box::TitleBox;
 use crate::view_model::agent_session_model::{
     AgentSessionMouseAction, AgentSessionViewModel, ControlFocus, FocusArea, OutputModalKind,
 };
+use crate::view_model::task_entry::{
+    MIN_TEXTAREA_VISIBLE_LINES, TASK_ENTRY_BOTTOM_STACK_HEIGHT, TASK_ENTRY_TOP_BORDER_HEIGHT,
+};
 use crate::view_model::task_execution::{AgentActivityRow, PipelineMeta, PipelineStatus};
 use ah_domain_types::task::ToolStatus;
 use ratatui::{
@@ -1312,17 +1315,26 @@ pub fn render_agent_session(
     let header_height = 2u16;
     let footer_height = 1u16;
     let min_timeline = CARD_HEADER_HEIGHT + CARD_BOTTOM_HEIGHT + 1;
+    let min_instruction_height = if vm.show_task_entry() {
+        TASK_ENTRY_TOP_BORDER_HEIGHT
+            + TASK_ENTRY_BOTTOM_STACK_HEIGHT
+            + MIN_TEXTAREA_VISIBLE_LINES as u16
+    } else {
+        0
+    };
     let fixed_heights = header_height + hero_height + footer_height;
     if fixed_heights + instruction_height + min_timeline > inner.height {
         let overflow = fixed_heights + instruction_height + min_timeline - inner.height;
         instruction_height = instruction_height
             .saturating_sub(overflow)
-            .max(if vm.show_task_entry() { 3 } else { 0 });
+            .max(min_instruction_height);
     }
-    let timeline_height = inner
-        .height
-        .saturating_sub(fixed_heights + instruction_height)
-        .max(min_timeline);
+    let available_timeline_height = inner.height.saturating_sub(fixed_heights + instruction_height);
+    let timeline_height = if vm.show_task_entry() {
+        available_timeline_height
+    } else {
+        available_timeline_height.max(min_timeline)
+    };
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
@@ -1603,7 +1615,10 @@ pub fn render_agent_session(
 
         let mut lines = Vec::new();
         lines.push(Line::from(vec![Span::styled(header, header_style)]));
-        lines.push(Line::from(vec![Span::raw(modal.title.clone())]));
+        lines.push(Line::from(vec![Span::styled(
+            modal.title.clone(),
+            body_style,
+        )]));
         for chunk in modal.body.lines() {
             lines.push(Line::from(vec![Span::styled(
                 chunk.to_string(),
@@ -1617,7 +1632,7 @@ pub fn render_agent_session(
 
         frame.render_widget(Clear, modal_area);
         frame.render_widget(modal_block, modal_area);
-        frame.render_widget(Paragraph::new(lines).style(body_style), modal_area);
+        frame.render_widget(Paragraph::new(lines), modal_area);
     }
 }
 

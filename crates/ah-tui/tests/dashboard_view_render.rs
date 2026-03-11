@@ -49,6 +49,7 @@ fn make_settings() -> insta::Settings {
 fn create_test_draft_card() -> TaskEntryViewModel {
     let mut textarea = tui_textarea::TextArea::default();
     textarea.insert_str("Implement user authentication with JWT tokens");
+    let height = TaskEntryViewModel::full_height_for_lines(textarea.lines().len());
 
     TaskEntryViewModel {
         id: "draft-1".to_string(),
@@ -69,7 +70,7 @@ fn create_test_draft_card() -> TaskEntryViewModel {
         arena_mode_available: false,
         arena_opponent: None,
         created_at: "2025-01-15T14:00:00Z".to_string(),
-        height: 10,
+        height,
         controls: TaskEntryControlsViewModel {
             repository_button: ButtonViewModel {
                 text: "agent-harbor".to_string(),
@@ -358,17 +359,21 @@ fn render_task_card(
                 theme.dim_border
             };
 
-            // Render top border with integrated title box in single pass (three lines)
+            // Render top border with integrated title box in single pass (five lines)
             let top_y = area.y;
-            let main_y = area.y + 1;
-            let bottom_y = area.y + 2;
+            let line1_y = area.y + 1;
+            let line2_y = area.y + 2;
+            let line3_y = area.y + 3;
+            let line4_y = area.y + 4;
 
             let mut x = area.x;
 
             // 1) Leading corner fragment
             draw_string_at(frame, x, top_y, "  ", border_color);
-            draw_string_at(frame, x, main_y, "╭─", border_color);
-            draw_string_at(frame, x, bottom_y, "│ ", border_color);
+            draw_string_at(frame, x, line1_y, "  ", border_color);
+            draw_string_at(frame, x, line2_y, "╭─", border_color);
+            draw_string_at(frame, x, line3_y, "│ ", border_color);
+            draw_string_at(frame, x, line4_y, "│ ", border_color);
             x += 2;
 
             // 2) Title box
@@ -386,20 +391,24 @@ fn render_task_card(
             let remaining =
                 (area.width as usize).saturating_sub((x - area.x) as usize).saturating_sub(1);
             draw_string_at(frame, x, top_y, &" ".repeat(remaining), border_color);
-            draw_string_at(frame, x, main_y, &"─".repeat(remaining), border_color);
-            draw_string_at(frame, x, bottom_y, &" ".repeat(remaining), border_color);
+            draw_string_at(frame, x, line1_y, &" ".repeat(remaining), border_color);
+            draw_string_at(frame, x, line2_y, &"─".repeat(remaining), border_color);
+            draw_string_at(frame, x, line3_y, &" ".repeat(remaining), border_color);
+            draw_string_at(frame, x, line4_y, &" ".repeat(remaining), border_color);
             x += remaining as u16;
 
             // 4) Closing corner
             draw_string_at(frame, x, top_y, " ", border_color);
-            draw_string_at(frame, x, main_y, "╮", border_color);
-            draw_string_at(frame, x, bottom_y, "│", border_color);
+            draw_string_at(frame, x, line1_y, " ", border_color);
+            draw_string_at(frame, x, line2_y, "╮", border_color);
+            draw_string_at(frame, x, line3_y, "│", border_color);
+            draw_string_at(frame, x, line4_y, "│", border_color);
 
             // Body area (just render left/right borders for simplicity in tests)
-            let body_height = height.saturating_sub(4); // 3 for top, 1 for bottom
+            let body_height = height.saturating_sub(6); // 5 for top, 1 for bottom
             let body_area = Rect {
                 x: area.x,
-                y: area.y + 3,
+                y: area.y + 5,
                 width: area.width,
                 height: body_height,
             };
@@ -413,7 +422,7 @@ fn render_task_card(
             );
 
             // Bottom border
-            let bottom_y = area.y + 3 + body_height;
+            let bottom_y = area.y + 5 + body_height;
             draw_string_at(frame, area.x, bottom_y, "╰", border_color);
             draw_string_at(
                 frame,

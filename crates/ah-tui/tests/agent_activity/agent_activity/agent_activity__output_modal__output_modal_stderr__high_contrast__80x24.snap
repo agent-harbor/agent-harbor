@@ -8,16 +8,16 @@ expression: snapshot
 ║                                                                                ║
 ║                                                                                ║
 ║             STDERR───────────────────────────────────────────────┐             ║
-║             Compilation Errors                                   │             ║
-║             error[E0382]: use of moved value: `x`                │             ║
-║     ╭───────   --> src/main.rs:10:5                              │───────╮     ║
-║   ╭─┤ THOUGH    |                                                │ 14:22 ├─╮   ║
-║   │ ╰───────10  |     println!("{}", x);                         │───────╯ │   ║
-║   │ test row    |                    ^ value used here after move│         │   ║
-║   ╰─────────│                                                    │─────────╯   ║
-║    ╭────────│                                                    │             ║
-║  ╭─┤ New Tas│                                                    │──────────╮  ║
-║  │ ╰────────│                                                    │          │  ║
+║     ╭───────Compilation Errors                                   │───────╮     ║
+║   ╭─┤ THOUGHerror[E0382]: use of moved value: `x`                │ 14:22 ├─╮   ║
+║   │ ╰───────   --> src/main.rs:10:5                              │───────╯ │   ║
+║   │ test row    |                                                │         │   ║
+║   ╰─────────10  |     println!("{}", x);                         │─────────╯   ║
+║                 |                    ^ value used here after move│             ║
+║             │                                                    │             ║
+║  ╭──────────│                                                    │──────────╮  ║
+║  │          │                                                    │          │  ║
+║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║

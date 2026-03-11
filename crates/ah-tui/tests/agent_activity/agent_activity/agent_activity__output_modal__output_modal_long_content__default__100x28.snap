@@ -15,9 +15,9 @@ expression: snapshot
 ║   │ ╰─────────╯Line 4: This is a test line with some content                     │───┴───────╯ │   ║
 ║   │ test row   Line 5: This is a test line with some content                     │             │   ║
 ║   ╰────────────Line 6: This is a test line with some content                     │─────────────╯   ║
-║    ╭──────────╮Line 7: This is a test line with some content                     │                 ║
-║  ╭─┤ New Task ├Line 8: This is a test line with some content                     │──────────────╮  ║
-║  │ ╰──────────╯Line 9: This is a test line with some content                     │              │  ║
+║                Line 7: This is a test line with some content                     │                 ║
+║                Line 8: This is a test line with some content                     │                 ║
+║  ╭─────────────Line 9: This is a test line with some content                     │──────────────╮  ║
 ║  │             Line 10: This is a test line with some content                    │              │  ║
 ║  │             Line 11: This is a test line with some content                    │              │  ║
 ║  │             Line 12: This is a test line with some content                    │              │  ║

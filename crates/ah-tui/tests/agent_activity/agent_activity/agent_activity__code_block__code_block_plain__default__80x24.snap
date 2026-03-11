@@ -1,15 +1,9 @@
 ---
 source: crates/ah-tui/tests/agent_activity/code_block.rs
-assertion_line: 309
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
 ║ Agent Activity  code-plain-snap                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
 ║                                                                                ║
 ║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
 ║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ 14:22 ├─╮   ║
@@ -21,6 +15,11 @@ expression: snapshot
 ║   │                                                                        │   ║
 ║   │ No syntax highlighting for this one.                                   │   ║
 ║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║

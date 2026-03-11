@@ -714,12 +714,12 @@ fn test_render_instructions_card_moved_up_when_space_is_tight() {
     let buffer_tall = render_buffer(&vm, 80, 26, &theme);
     let tall_result = find_text(&buffer_tall, "AGENTS")
         .or_else(|| find_text(&buffer_tall, "GO"))
-        .or_else(|| find_text(&buffer_tall, "New Task"));
+        .or_else(|| find_text(&buffer_tall, "Describe what you want"));
 
     let buffer_short = render_buffer(&vm, 80, 14, &theme);
     let short_result = find_text(&buffer_short, "AGENTS")
         .or_else(|| find_text(&buffer_short, "GO"))
-        .or_else(|| find_text(&buffer_short, "New Task"));
+        .or_else(|| find_text(&buffer_short, "Describe what you want"));
 
     if tall_result.is_none() || short_result.is_none() {
         // Warning: Instructions card not visible in one or both viewports
@@ -875,7 +875,7 @@ fn hero_pinned_above_instructions() {
     // Try multiple search terms to find the instructions card
     let instr_result = find_text(&buffer, "GO")
         .or_else(|| find_text(&buffer, "AGENTS"))
-        .or_else(|| find_text(&buffer, "New Task"));
+        .or_else(|| find_text(&buffer, "Describe what you want"));
 
     if instr_result.is_none() {
         // If instructions not found, this might be expected behavior with limited viewport

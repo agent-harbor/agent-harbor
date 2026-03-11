@@ -539,11 +539,11 @@ fn test_cards_dimmed_when_scrolled_up() {
     let theme = Theme::default();
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    // Find a thought text in the visible area
-    let thought_pos = find_text(&buffer, "Analyzing step");
+    // Find tool text that remains visible after the user scrolls up.
+    let thought_pos = find_text(&buffer, "cargo");
     assert!(
         thought_pos.is_some(),
-        "Should find thought text in rendered buffer"
+        "Should find a visible dimmed card in the rendered buffer"
     );
 
     let (x, y) = thought_pos.unwrap();
