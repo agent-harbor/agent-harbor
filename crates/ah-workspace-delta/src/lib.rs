@@ -21,6 +21,11 @@
 //!   (direct working copy transfer) is safe between two environments, based
 //!   on architecture, OS, and distro compatibility.
 //!
+//! - **Post-delta build execution**: After applying a delta, optionally run
+//!   a user-configured build command to warm build caches. The build command
+//!   is intentionally opaque — the user provides the exact shell command and
+//!   we do not attempt to detect or optimise for any specific build system.
+//!
 //! # Architecture
 //!
 //! All VCS operations go through the `ah-repo` crate's `VcsRepo` abstraction,
@@ -37,6 +42,7 @@
 
 pub mod ancestor;
 pub mod apply;
+pub mod build;
 pub mod compute;
 #[cfg(feature = "remote")]
 pub mod remote;
@@ -46,6 +52,10 @@ pub use ancestor::{
     is_dirty_mode_compatible,
 };
 pub use apply::{DeltaApplicationResult, DeltaApplyError, LayerApplicationResult, apply_delta};
+pub use build::{
+    ApplyAndBuildError, BuildConfig, BuildError, BuildResult, apply_delta_and_build,
+    run_post_delta_build,
+};
 pub use compute::{
     BinaryFileEntry, DeltaComputeError, DeltaConfig, DeltaLayer, UntrackedFile, WorkspaceDelta,
     compute_workspace_delta,
