@@ -9,10 +9,13 @@
 
 use agent_client_protocol::SessionNotification;
 use ah_acp_bridge::{
-    default_uds_path, ensure_uds_parent, notification_envelope, session_event_to_notification,
+    default_uds_path, notification_envelope, session_event_to_notification,
     session_snapshot_to_notification,
 };
+#[cfg(unix)]
+use ah_acp_bridge::ensure_uds_parent;
 use ah_domain_types::AgentChoice;
+#[cfg(unix)]
 use ah_logging::get_standard_log_path_for_component;
 use ah_rest_api_contract::{
     CreateTaskRequest, FilterQuery, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, Session,
@@ -33,6 +36,7 @@ use async_trait::async_trait;
 use clap::ValueEnum;
 use futures_util::{SinkExt, StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,14 +47,17 @@ use std::{
     process::{Command, Stdio},
 };
 use tokio::io::{
-    self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader,
+    self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
+#[cfg(unix)]
+use tokio::io::AsyncRead;
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex as AsyncMutex;
 #[cfg(unix)]
 use tokio::time::{Duration, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+#[cfg(unix)]
 use tracing::warn;
 use url::Url;
 

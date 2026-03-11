@@ -388,6 +388,52 @@ jobs:
           path: dist/*
           retention-days: 1
 
+  # Windows Rust tests (DIY env, no Nix)
+  # Runs the Rust test suite on Windows using the DIY (non-Nix) environment.
+  # The Justfile already excludes ah-cli and ah-tui from Windows tests (OOM with MSVC)
+  # and uses -j 1 to prevent LLVM memory exhaustion.
+  test-rust-windows:
+    name: Rust tests | windows-x64
+    runs-on: windows-latest
+    continue-on-error: true
+
+    env:
+      AH_DEV_MODE: '1'
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Bootstrap Windows DIY environment
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\bootstrap-windows-diy.ps1
+
+      - name: Ensure just is available (DIY env)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "if ! command -v just >/dev/null 2>&1; then cargo install just --locked; fi"
+
+      - name: Ensure cargo-nextest is available (DIY env)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "if ! command -v cargo-nextest >/dev/null 2>&1; then cargo install cargo-nextest --locked; fi"
+
+      - name: Check compilation (cargo build)
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "cargo build"
+
+      - name: Run Rust tests
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "just test-rust"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-windows-x64
+          path: |
+            target/nextest/default/junit.xml
+            .ci-skipped-tests/
+          if-no-files-found: ignore
+          include-hidden-files: true
+
   # Build Linux packages once, then test across multiple distros
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:

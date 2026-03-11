@@ -497,17 +497,30 @@ impl EnrollArgs {
 
         // Set up shutdown signal handling
         let shutdown = async {
-            let ctrl_c = signal::ctrl_c();
-            let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM handler");
+            #[cfg(unix)]
+            {
+                let ctrl_c = signal::ctrl_c();
+                let mut sigterm =
+                    signal::unix::signal(signal::unix::SignalKind::terminate())
+                        .expect("failed to install SIGTERM handler");
 
-            tokio::select! {
-                _ = ctrl_c => {
-                    info!(component = "ah-cli", "received SIGINT, shutting down");
+                tokio::select! {
+                    _ = ctrl_c => {
+                        info!(component = "ah-cli", "received SIGINT, shutting down");
+                    }
+                    _ = sigterm.recv() => {
+                        info!(component = "ah-cli", "received SIGTERM, shutting down");
+                    }
                 }
-                _ = sigterm.recv() => {
-                    info!(component = "ah-cli", "received SIGTERM, shutting down");
-                }
+            }
+            #[cfg(not(unix))]
+            {
+                // Windows does not have SIGTERM; ctrl_c covers Ctrl+C and
+                // console close events.
+                signal::ctrl_c()
+                    .await
+                    .expect("failed to install Ctrl+C handler");
+                info!(component = "ah-cli", "received Ctrl+C, shutting down");
             }
         };
 

@@ -46,6 +46,7 @@ async fn main() -> Result<()> {
     };
 
     // Determine if we should force log-to-file (ACP access point needs clean stdout)
+    #[allow(unused_mut)]
     let mut is_access_point = matches!(
         cli.command,
         Commands::Acp(ref args)

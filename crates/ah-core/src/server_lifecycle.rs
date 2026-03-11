@@ -30,7 +30,9 @@ use crate::error::Error;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
+#[cfg(unix)]
+use tracing::error;
 
 /// Default port for the REST API server.
 pub const DEFAULT_REST_SERVER_PORT: u16 = 3001;
@@ -724,6 +726,7 @@ fn find_ah_executable() -> Result<PathBuf> {
 ///
 /// `Ok(true)` if the server was stopped, `Ok(false)` if no server was running,
 /// or `Err(...)` if stopping failed.
+#[allow(unused_variables)]
 pub async fn stop_server(timeout: Duration) -> Result<bool> {
     let contents = match read_pid_file()? {
         Some(c) => c,
@@ -744,7 +747,7 @@ pub async fn stop_server(timeout: Duration) -> Result<bool> {
 
     info!(pid = contents.pid, "Stopping server");
 
-    // Send termination signal
+    // Send termination signal and wait for exit
     #[cfg(unix)]
     {
         // Send SIGTERM first for graceful shutdown
@@ -757,6 +760,37 @@ pub async fn stop_server(timeout: Duration) -> Result<bool> {
                 contents.pid, err
             )));
         }
+
+        // Wait for process to exit
+        let start_time = std::time::Instant::now();
+        while start_time.elapsed() < timeout {
+            if !is_process_running(contents.pid) {
+                let _ = remove_pid_file();
+                info!(pid = contents.pid, "Server stopped");
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // Force kill if still running
+        warn!(
+            pid = contents.pid,
+            "Server did not stop gracefully, sending SIGKILL"
+        );
+        unsafe { libc::kill(contents.pid as libc::pid_t, libc::SIGKILL) };
+
+        // Give it a moment to die
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        if !is_process_running(contents.pid) {
+            let _ = remove_pid_file();
+            Ok(true)
+        } else {
+            Err(Error::generic(format!(
+                "Failed to stop server (PID {}): process did not exit",
+                contents.pid
+            )))
+        }
     }
 
     #[cfg(not(unix))]
@@ -767,42 +801,8 @@ pub async fn stop_server(timeout: Duration) -> Result<bool> {
             pid = contents.pid,
             "Cannot stop server on this platform; process termination is not supported"
         );
-        return Err(Error::generic(format!(
-            "Cannot stop server (PID {}): process termination not supported on this platform",
-            contents.pid
-        )));
-    }
-
-    // Wait for process to exit
-    let start_time = std::time::Instant::now();
-    while start_time.elapsed() < timeout {
-        if !is_process_running(contents.pid) {
-            let _ = remove_pid_file();
-            info!(pid = contents.pid, "Server stopped");
-            return Ok(true);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    // Force kill if still running
-    #[cfg(unix)]
-    {
-        warn!(
-            pid = contents.pid,
-            "Server did not stop gracefully, sending SIGKILL"
-        );
-        unsafe { libc::kill(contents.pid as libc::pid_t, libc::SIGKILL) };
-    }
-
-    // Give it a moment to die
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    if !is_process_running(contents.pid) {
-        let _ = remove_pid_file();
-        Ok(true)
-    } else {
         Err(Error::generic(format!(
-            "Failed to stop server (PID {}): process did not exit",
+            "Cannot stop server (PID {}): process termination not supported on this platform",
             contents.pid
         )))
     }

@@ -620,7 +620,7 @@ impl SandboxRunArgs {
         let provider_kind = prepared_workspace.provider;
         #[allow(unused)]
         let mut env_vars: Vec<(String, String)> = std::env::vars().collect();
-        #[allow(unused_mut)]
+        #[allow(unused)]
         let mut command = command;
 
         #[cfg(target_os = "linux")]

@@ -481,11 +481,11 @@ impl ClaudeAgent {
     /// Both macOS and Linux: reads from `~/.claude.json`, `~/.claude/.credentials.json`,
     /// or `~/.config/claude/.credentials.json` (Claude Code CLI stores credentials in files).
     /// On macOS: falls back to Keychain for compatibility with the Electron desktop app.
-    async fn retrieve_credentials(&self, home_dir: Option<&Path>) -> AgentResult<Option<String>> {
+    async fn retrieve_credentials(&self, _home_dir: Option<&Path>) -> AgentResult<Option<String>> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             debug!("Retrieving Claude credentials from credentials file");
-            let home = if let Some(h) = home_dir {
+            let home = if let Some(h) = _home_dir {
                 h.to_path_buf()
             } else if let Some(h) = ah_core::resolve_real_user_home() {
                 h

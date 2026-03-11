@@ -391,9 +391,9 @@ impl TaskExecutor {
             let mut guard = self.session_socket_paths.lock().await;
             guard.remove(session_id)
         };
-        if let Some(path) = path {
+        if let Some(_path) = path {
             #[cfg(unix)]
-            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&_path);
         }
     }
 

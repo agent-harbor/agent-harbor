@@ -27,9 +27,10 @@ use agent_client_protocol::{
     ValueDispatcher, WrappedRequest,
 };
 use ah_acp_bridge::{
-    ensure_uds_parent, notification_envelope, session_event_to_notification,
-    value_to_session_notification,
+    notification_envelope, session_event_to_notification, value_to_session_notification,
 };
+#[cfg(unix)]
+use ah_acp_bridge::ensure_uds_parent;
 use axum::{
     Json, Router,
     extract::{
