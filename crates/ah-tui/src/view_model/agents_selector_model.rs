@@ -12326,7 +12326,31 @@ fn lookup_session_pane_from_local_db(session_id: &str) -> Option<String> {
         let db_manager = DatabaseManager::new().await.ok()?;
         let tenant = TenantContext::default();
         let session_store = SessionStore::new(db_manager.database().pool(), &tenant);
-        let session = session_store.get(session_id).await.ok().flatten()?;
+
+        // Prefer tenant-aware store access first.
+        if let Some(session) = session_store.get(session_id).await.ok().flatten() {
+            if let Some(pane) = session
+                .pane_left
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    session
+                        .pane_right
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+            {
+                return Some(pane);
+            }
+        }
+
+        // Fallback: scan visible sessions from the same store scope and match by id.
+        let sessions = session_store.list().await.ok()?;
+        let session = sessions.into_iter().find(|session| session.id == session_id)?;
 
         session
             .pane_left
