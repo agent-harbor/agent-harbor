@@ -170,6 +170,7 @@ function Ensure-VisualStudioComponents {
     "modify",
     "--installPath `"$installPath`"",
     "--passive",
+    "--wait",
     "--norestart",
     "--includeRecommended"
   ) + $componentArgs

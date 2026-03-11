@@ -22,5 +22,5 @@ if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
   $InstallRoot = Get-DefaultInstallRoot
 }
 
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "env\windows-diy-sync.ps1") -InstallRoot $InstallRoot
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "windows-devenv\windows-diy-sync.ps1") -InstallRoot $InstallRoot
 Write-Host "Next step: dot-source scripts/env.ps1 and run cargo build"

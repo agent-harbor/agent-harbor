@@ -495,13 +495,24 @@ if (-not (Test-Path $llvmExe)) {
   throw "clang.exe not found at $llvmExe after LLVM sync."
 }
 $llvmBinDir = Split-Path -Parent $llvmExe
-Ensure-MsvcSdkEnvironment `
-  -RustTarget $targets.Rust `
-  -LlvmBinDir $llvmBinDir `
-  -MsvcToolsVersion $msvcToolsVersion `
-  -WindowsSdkVersion $windowsSdkVersion
-$rustLinkerEnv = "CARGO_TARGET_{0}_LINKER" -f (($targets.Rust -replace "-", "_").ToUpperInvariant())
-Set-Item -Path ("Env:" + $rustLinkerEnv) -Value "lld-link.exe"
+
+# Set up MSVC SDK environment so cargo install can link.
+# In CI, env.ps1 ensures VS components are installed before calling this script.
+# Skip if VS Build Tools with required components are not yet available.
+$syncMsvcOk = $true
+try {
+  Ensure-MsvcSdkEnvironment `
+    -RustTarget $targets.Rust `
+    -LlvmBinDir $llvmBinDir `
+    -MsvcToolsVersion $msvcToolsVersion `
+    -WindowsSdkVersion $windowsSdkVersion
+  $rustLinkerEnv = "CARGO_TARGET_{0}_LINKER" -f (($targets.Rust -replace "-", "_").ToUpperInvariant())
+  Set-Item -Path ("Env:" + $rustLinkerEnv) -Value "lld-link.exe"
+} catch {
+  Write-Host "WARNING: MSVC SDK environment not available yet: $_"
+  Write-Host "Skipping cargo install steps that require a linker."
+  $syncMsvcOk = $false
+}
 
 $cargoExe = Join-Path $cargoHome "bin\cargo.exe"
 if (-not (Test-Path $cargoExe)) {
@@ -544,54 +555,56 @@ if ($needsNextest) {
     throw "Failed to install cargo-nextest $nextestVersion"
   }
 }
-$justExe = Join-Path $cargoHome "bin\just.exe"
-$needsJust = $Force
-if (-not $needsJust) {
-  if (-not (Test-Path $justExe)) {
-    $needsJust = $true
-  } else {
-    $currentJust = cmd /d /c "`"$justExe`" --version 2>nul"
-    $needsJust = ($LASTEXITCODE -ne 0) -or [string]::IsNullOrWhiteSpace($currentJust) -or ($currentJust -notmatch [regex]::Escape("just $justVersion"))
+if ($syncMsvcOk) {
+  $justExe = Join-Path $cargoHome "bin\just.exe"
+  $needsJust = $Force
+  if (-not $needsJust) {
+    if (-not (Test-Path $justExe)) {
+      $needsJust = $true
+    } else {
+      $currentJust = cmd /d /c "`"$justExe`" --version 2>nul"
+      $needsJust = ($LASTEXITCODE -ne 0) -or [string]::IsNullOrWhiteSpace($currentJust) -or ($currentJust -notmatch [regex]::Escape("just $justVersion"))
+    }
   }
-}
-if ($needsJust) {
-  if ([string]::IsNullOrWhiteSpace($justVersion)) {
-    throw "JUST_VERSION is missing from toolchain-versions.env"
+  if ($needsJust) {
+    if ([string]::IsNullOrWhiteSpace($justVersion)) {
+      throw "JUST_VERSION is missing from toolchain-versions.env"
+    }
+    & $cargoExe install --locked just --version $justVersion
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to install just $justVersion"
+    }
   }
-  & $cargoExe install --locked just --version $justVersion
-  if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install just $justVersion"
+  $cargoSortExe = Join-Path $cargoHome "bin\cargo-sort.exe"
+  if ($Force -or -not (Test-Path $cargoSortExe)) {
+    & $cargoExe install --locked cargo-sort --version $cargoSortVersion
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to install cargo-sort $cargoSortVersion"
+    }
   }
-}
-$cargoSortExe = Join-Path $cargoHome "bin\cargo-sort.exe"
-if ($Force -or -not (Test-Path $cargoSortExe)) {
-  & $cargoExe install --locked cargo-sort --version $cargoSortVersion
-  if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install cargo-sort $cargoSortVersion"
+  $taploExe = Join-Path $cargoHome "bin\taplo.exe"
+  if ($Force -or -not (Test-Path $taploExe)) {
+    & $cargoExe install --locked taplo-cli --version $taploCliVersion
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to install taplo-cli $taploCliVersion"
+    }
   }
-}
-$taploExe = Join-Path $cargoHome "bin\taplo.exe"
-if ($Force -or -not (Test-Path $taploExe)) {
-  & $cargoExe install --locked taplo-cli --version $taploCliVersion
-  if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install taplo-cli $taploCliVersion"
+  $nixpkgsFmtRnixExe = Join-Path $cargoHome "bin\nixpkgs-fmt-rnix.exe"
+  if ($Force -or -not (Test-Path $nixpkgsFmtRnixExe)) {
+    & $cargoExe install --locked nixpkgs-fmt-rnix --version $nixpkgsFmtRnixVersion
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to install nixpkgs-fmt-rnix $nixpkgsFmtRnixVersion"
+    }
   }
-}
-$nixpkgsFmtRnixExe = Join-Path $cargoHome "bin\nixpkgs-fmt-rnix.exe"
-if ($Force -or -not (Test-Path $nixpkgsFmtRnixExe)) {
-  & $cargoExe install --locked nixpkgs-fmt-rnix --version $nixpkgsFmtRnixVersion
-  if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install nixpkgs-fmt-rnix $nixpkgsFmtRnixVersion"
+  $ahStatusLintDir = Join-Path $repoRoot "crates\ah-status-lint"
+  $ahStatusLintExe = Join-Path $cargoHome "bin\ah-status-lint.exe"
+  if ($Force -or -not (Test-Path $ahStatusLintExe)) {
+    & $cargoExe install --locked --path $ahStatusLintDir --bin ah-status-lint
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to install ah-status-lint from $ahStatusLintDir"
+    }
   }
-}
-$ahStatusLintDir = Join-Path $repoRoot "crates\ah-status-lint"
-$ahStatusLintExe = Join-Path $cargoHome "bin\ah-status-lint.exe"
-if ($Force -or -not (Test-Path $ahStatusLintExe)) {
-  & $cargoExe install --locked --path $ahStatusLintDir --bin ah-status-lint
-  if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install ah-status-lint from $ahStatusLintDir"
-  }
-}
+} # end if ($syncMsvcOk)
 
 $jqExe = Join-Path $jqDir "jq.exe"
 if ($Force -or -not (Test-Path $jqExe)) {
@@ -718,17 +731,19 @@ if (-not (Test-Path $markdownlintCmd)) {
 if (-not (Test-Path $prettierCmd)) {
   throw "prettier.cmd not found at $prettierCmd after Node tool sync."
 }
-if (-not (Test-Path $cargoSortExe)) {
-  throw "cargo-sort.exe not found at $cargoSortExe after cargo-sort sync."
-}
-if (-not (Test-Path $taploExe)) {
-  throw "taplo.exe not found at $taploExe after taplo sync."
-}
-if (-not (Test-Path $nixpkgsFmtRnixExe)) {
-  throw "nixpkgs-fmt-rnix.exe not found at $nixpkgsFmtRnixExe after nixfmt sync."
-}
-if (-not (Test-Path $ahStatusLintExe)) {
-  throw "ah-status-lint.exe not found at $ahStatusLintExe after ah-status-lint sync."
+if ($syncMsvcOk) {
+  if (-not (Test-Path $cargoSortExe)) {
+    throw "cargo-sort.exe not found at $cargoSortExe after cargo-sort sync."
+  }
+  if (-not (Test-Path $taploExe)) {
+    throw "taplo.exe not found at $taploExe after taplo sync."
+  }
+  if (-not (Test-Path $nixpkgsFmtRnixExe)) {
+    throw "nixpkgs-fmt-rnix.exe not found at $nixpkgsFmtRnixExe after nixfmt sync."
+  }
+  if (-not (Test-Path $ahStatusLintExe)) {
+    throw "ah-status-lint.exe not found at $ahStatusLintExe after ah-status-lint sync."
+  }
 }
 
 Write-Host "DIY toolchain synced under: $InstallRoot"
