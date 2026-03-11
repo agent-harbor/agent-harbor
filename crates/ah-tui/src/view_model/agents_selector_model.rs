@@ -12322,30 +12322,37 @@ fn capture_tmux_lines_for_session(
 }
 
 fn lookup_session_pane_from_local_db(session_id: &str) -> Option<String> {
-    let handle = tokio::runtime::Handle::try_current().ok()?;
-    tokio::task::block_in_place(|| {
-        handle.block_on(async move {
-            let db_manager = DatabaseManager::new().await.ok()?;
-            let tenant = TenantContext::default();
-            let session_store = SessionStore::new(db_manager.database().pool(), &tenant);
-            let session = session_store.get(session_id).await.ok().flatten()?;
+    let lookup = async move {
+        let db_manager = DatabaseManager::new().await.ok()?;
+        let tenant = TenantContext::default();
+        let session_store = SessionStore::new(db_manager.database().pool(), &tenant);
+        let session = session_store.get(session_id).await.ok().flatten()?;
 
-            session
-                .pane_left
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    session
-                        .pane_right
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(ToOwned::to_owned)
-                })
-        })
-    })
+        session
+            .pane_left
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                session
+                    .pane_right
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+    };
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return tokio::task::block_in_place(|| handle.block_on(lookup));
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?
+        .block_on(lookup)
 }
 
 fn resolve_tmux_pane_for_session(session: &SessionRecord) -> Option<String> {
