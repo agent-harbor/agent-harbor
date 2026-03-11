@@ -156,6 +156,7 @@ struct DiscoveredLocalSession {
     session_id: String,
     task_execution: TaskExecution,
     pane_id: Option<String>,
+    window_target: Option<String>,
 }
 
 // Minor mode for model selection dialogs (navigation, count adjustment, and text input)
@@ -3023,6 +3024,40 @@ impl ViewModel {
                 .cloned()
                 .or_else(|| lookup_session_pane_from_local_db(desired_session_id));
 
+            if let Some(known_window_target) =
+                self.discovered_local_session_windows.get(desired_session_id).cloned()
+            {
+                let target_session =
+                    known_window_target.split(':').next().unwrap_or("").trim().to_string();
+                if !target_session.is_empty()
+                    && switch_client_to_session(&target_session).is_ok()
+                    && Self::tmux_command()
+                        .args(["switch-client", "-t", &known_window_target])
+                        .output()
+                        .is_ok_and(|output| output.status.success())
+                {
+                    self.status_bar.error_message = None;
+                    let mut msg = "Focused task window".to_string();
+                    if dashboard_mouse_handoff {
+                        msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
+                    }
+                    self.status_bar.status_message = Some(msg);
+                    if should_zoom {
+                        let _ = ensure_zoomed_single_pane_view();
+                    } else {
+                        let _ = ensure_unzoomed();
+                    }
+                    self.needs_redraw = true;
+                    tracing::debug!(
+                        task_id = %task_id,
+                        session_id = %desired_session_id,
+                        window_target = %known_window_target,
+                        "focus_task_window: Tier 1.4 — focused window via discovered session window cache"
+                    );
+                    return true;
+                }
+            }
+
             if let Some(known_pane_id) = known_pane_id {
                 self.discovered_local_session_panes
                     .insert(desired_session_id.to_string(), known_pane_id.clone());
@@ -4560,6 +4595,7 @@ pub struct ViewModel {
     local_sessions_refresh_interval: Duration,
     discovered_local_session_ids: std::collections::HashSet<String>,
     discovered_local_session_panes: std::collections::HashMap<String, String>,
+    discovered_local_session_windows: std::collections::HashMap<String, String>,
 
     // Service dependencies
     pub workspace_files: Arc<dyn WorkspaceFilesEnumerator>,
@@ -5046,6 +5082,7 @@ impl ViewModel {
             local_sessions_refresh_interval: LOCAL_SESSION_REFRESH_INTERVAL,
             discovered_local_session_ids: std::collections::HashSet::new(),
             discovered_local_session_panes: std::collections::HashMap::new(),
+            discovered_local_session_windows: std::collections::HashMap::new(),
 
             // Service dependencies
             workspace_files: workspace_files.clone(),
@@ -9552,6 +9589,9 @@ impl ViewModel {
             if let Some(pane_id) = discovered.pane_id.clone() {
                 self.discovered_local_session_panes.insert(session_id.clone(), pane_id);
             }
+            if let Some(window_target) = discovered.window_target.clone() {
+                self.discovered_local_session_windows.insert(session_id.clone(), window_target);
+            }
             if let Some(task_id) = self.find_task_id_for_session(&session_id) {
                 updated_any |= self.update_task_card_for_session(
                     &task_id,
@@ -12244,10 +12284,20 @@ async fn build_discovered_local_session(
         working_dir: session.workspace_path.as_ref().map(std::path::PathBuf::from),
     };
 
+    let window_target = if let (Some(session_name), Some(window_index)) = (
+        session.mux_session.as_deref().map(str::trim).filter(|value| !value.is_empty()),
+        session.mux_window,
+    ) {
+        Some(format!("{session_name}:{window_index}"))
+    } else {
+        None
+    };
+
     Some(DiscoveredLocalSession {
         session_id: session.id.clone(),
         task_execution,
         pane_id,
+        window_target,
     })
 }
 
@@ -14250,6 +14300,7 @@ mod tests {
                 working_dir: Some(PathBuf::from("/tmp/example-repo")),
             },
             pane_id: None,
+            window_target: None,
         }
     }
 
