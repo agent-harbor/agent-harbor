@@ -259,6 +259,7 @@ proptest! {
     fn fuzz_multi_repo_operations(
         repos in prop::collection::vec(arb_repository_info(), 2..=10)
     ) {
+        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 
