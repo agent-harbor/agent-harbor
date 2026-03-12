@@ -73,6 +73,10 @@ async fn e2e_live_simple_text_response() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_simple_text_response");
 
+    ci_skip_tracker::skip_in_ci_result!(
+        "Live E2E tests require a running LLM API proxy not available in CI"
+    );
+
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -381,6 +385,10 @@ async fn e2e_live_response_streaming() -> Result<()> {
 async fn e2e_live_stop_reason() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_stop_reason");
+
+    ci_skip_tracker::skip_in_ci_result!(
+        "Live E2E tests require a running LLM API proxy not available in CI"
+    );
 
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");

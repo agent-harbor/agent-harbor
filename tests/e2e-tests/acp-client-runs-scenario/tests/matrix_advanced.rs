@@ -156,6 +156,10 @@ async fn matrix_file_edits() -> Result<()> {
     init_logging();
     info!("Test: matrix_file_edits");
 
+    ci_skip_tracker::skip_in_ci_result!(
+        "Matrix E2E tests require a running LLM API proxy not available in CI"
+    );
+
     // Get scenario file for file edit operations
     let scenario_file = scenarios_dir().join("e2e").join("file_edits.yaml");
     assert!(
@@ -311,6 +315,10 @@ async fn matrix_file_edits() -> Result<()> {
 async fn matrix_permissions() -> Result<()> {
     init_logging();
     info!("Test: matrix_permissions");
+
+    ci_skip_tracker::skip_in_ci_result!(
+        "Matrix E2E tests require a running LLM API proxy not available in CI"
+    );
 
     // Get scenario file for permission request operations
     let scenario_file = scenarios_dir().join("e2e").join("permissions.yaml");
@@ -581,6 +589,10 @@ async fn matrix_cancellation() -> Result<()> {
 async fn matrix_mode_change() -> Result<()> {
     init_logging();
     info!("Test: matrix_mode_change");
+
+    ci_skip_tracker::skip_in_ci_result!(
+        "Matrix E2E tests require a running LLM API proxy not available in CI"
+    );
 
     // Get scenario file for mode change operations
     let scenario_file = scenarios_dir().join("e2e").join("mode_change.yaml");

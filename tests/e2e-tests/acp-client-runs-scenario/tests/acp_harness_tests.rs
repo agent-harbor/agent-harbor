@@ -71,6 +71,10 @@ async fn test_acp_harness_simple_text() -> Result<()> {
     init_logging();
     info!("Test: test_acp_harness_simple_text");
 
+    ci_skip_tracker::skip_in_ci_result!(
+        "ACP harness tests require a running LLM API proxy not available in CI"
+    );
+
     // Check if binaries are available
     skip_if_binary_unavailable!("llm-api-proxy", "ACP harness tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "ACP harness tests require opencode-local");
