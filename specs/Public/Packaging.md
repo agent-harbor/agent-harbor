@@ -548,6 +548,237 @@ sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 
 ---
 
+## First-Run Onboarding and Setup Wizard
+
+### Overview
+
+Agent Harbor provides comprehensive onboarding experiences to guide users through initial setup:
+
+1. **CLI Onboarding** (`ah onboard`): Terminal-based wizard for terminal multiplexer and agent selection
+2. **Electron GUI Wizard**: Multi-step graphical wizard for macOS app users
+3. **Install Script Integration**: Automated daemon installation for scripted installs
+
+The goal is to provide a consistent onboarding experience regardless of installation method, while respecting platform conventions and avoiding redundant prompts.
+
+### Architecture: Shared Onboarding Logic
+
+To maintain consistency across CLI and GUI experiences, onboarding logic should be centralized in `ah-core` and exposed via the REST API.
+
+**Current state (as of M26):**
+
+- `ah onboard` is implemented in `crates/ah-cli/src/onboard/` with direct access to detection and config logic
+- Electron GUI implements separate detection and installation logic
+- No shared API for onboarding operations
+
+**Target architecture:**
+
+- Move onboarding orchestration to `ah-core`
+- Expose onboarding operations via REST API endpoints
+- CLI and Electron GUI become thin clients that call the same backend operations
+- Shared detection logic for multiplexers, agents, daemon status, FSKit extension status
+
+**Benefits:**
+
+- Consistent onboarding experience across platforms
+- Single source of truth for tool detection
+- Easier testing (test the backend once instead of multiple frontends)
+- Electron GUI can leverage existing CLI detection without reimplementing
+
+### CLI Onboarding (`ah onboard`)
+
+**Current implementation** (M26):
+
+Located in `crates/ah-cli/src/onboard/`:
+
+- `detection.rs`: Detects available terminal multiplexers and AI coding agents
+- `wizard.rs`: Ratatui-based interactive wizard UI
+- `config_writer.rs`: Persists selections to user config file
+
+**Workflow:**
+
+1. Print ASCII banner and version
+2. Detect installed multiplexers (tmux, zellij, screen)
+3. Detect installed and authenticated agents (claude-code, codex, copilot, gemini, opencode)
+4. Validate preconditions (at least one multiplexer, at least one authenticated agent)
+5. Launch interactive wizard with current selections pre-populated
+6. User selects multiplexer and one or more agents
+7. Persist selections to config file (`~/.config/agent-harbor/config.toml`)
+8. Print confirmation and next steps
+
+**Validation:**
+
+- Fails gracefully if no multiplexer is installed (prints installation guides)
+- Fails gracefully if no authenticated agent is found (lists unauthenticated agents)
+- Allows cancellation (Esc key)
+- Supports re-running to change selections
+
+### Electron GUI Onboarding Wizard
+
+**Scope:**
+
+The Electron GUI wizard provides a multi-step graphical onboarding experience for users who install via DMG download and drag-to-Applications. It covers:
+
+1. **Welcome screen**: Introduces Agent Harbor and explains what the wizard will do
+2. **LaunchDaemon installation** (macOS only): Prompts to install `ah-fs-snapshots-daemon`
+   - Checks if already installed (plist + socket verification)
+   - Explains why admin privileges are required
+   - Uses osascript to run `daemon install` with sudo
+   - Shows progress while waiting for socket
+   - Handles errors and cancellation gracefully
+3. **FSKit extension activation** (macOS only): Guides user through system extension approval
+   - Checks if extension is already activated
+   - Explains that activation requires System Settings interaction
+   - Spawns `activate-system-extension` utility
+   - Shows instructions for approving in System Settings → Privacy & Security
+   - Polls for extension activation status
+4. **Multiplexer and agent selection**: Same as `ah onboard` CLI experience
+   - Detects available multiplexers and agents
+   - Shows selection UI with checkboxes/radio buttons
+   - Persists selections to config file
+5. **Completion screen**: Shows "You're all set!" with next steps
+
+**Design principles:**
+
+- **Skip already-completed steps**: If daemon is installed, skip step 2. If FSKit is activated, skip step 3.
+- **Optional steps marked clearly**: User can skip non-critical steps ("Skip for Now" button)
+- **Progress indicator**: Show which step the user is on (e.g., "Step 2 of 5")
+- **Restart recovery**: Store wizard state in electron-store so user can resume if app closes
+- **Manual trigger**: Wizard can be re-launched from Settings → Help → "Run Setup Wizard Again"
+
+**Implementation plan:**
+
+1. **Backend API endpoints** (add to `ah-core` REST server):
+   - `GET /api/onboard/status` - Returns wizard completion status and available tools
+   - `GET /api/onboard/multiplexers` - Returns detected multiplexers (same as CLI)
+   - `GET /api/onboard/agents` - Returns detected agents with authentication status
+   - `POST /api/onboard/select` - Persists user selections to config file
+   - `GET /api/onboard/daemon-status` - Returns daemon installation status (macOS)
+   - `GET /api/onboard/fskit-status` - Returns FSKit extension activation status (macOS)
+
+2. **Electron wizard module** (`electron-app/src/main/onboarding-wizard/`):
+   - `wizard-state.ts` - Wizard step management and state persistence
+   - `wizard-window.ts` - Creates and manages wizard window (separate from main window)
+   - `welcome-screen.tsx` - Welcome/introduction step (renderer)
+   - `daemon-install-screen.tsx` - LaunchDaemon installation step (renderer)
+   - `fskit-activation-screen.tsx` - FSKit extension activation step (renderer)
+   - `tool-selection-screen.tsx` - Multiplexer and agent selection (renderer)
+   - `completion-screen.tsx` - Final "you're all set" screen (renderer)
+
+3. **Integration with daemon installer**:
+   - Reuse `daemon-installer.ts` functions: `isDaemonInstalled()`, `installDaemon()`
+   - Wizard calls these functions but displays progress differently (in wizard window)
+   - Store installation result in wizard state
+
+4. **Integration with FSKit extension**:
+   - Add `isFskitExtensionActivated()` detection function
+   - Add `waitForFskitExtensionActivation()` polling function
+   - Show user-friendly instructions for System Settings approval flow
+
+5. **Trigger conditions**:
+   - First launch from `/Applications/` when no config exists
+   - Manual trigger from Settings → Help → "Run Setup Wizard"
+   - After major version upgrade (if breaking config changes)
+
+### Install Script Integration
+
+**Rationale:**
+
+Users who install via `curl -fsSL https://install.agent-harbor.com/install.sh | bash` already provide `sudo` access during installation. The install script should leverage this to perform daemon installation automatically, avoiding redundant privilege prompts later.
+
+**Current state:**
+
+- Linux: Install script calls `setup_snapshot_daemon_systemd_unit_for_nix_profile()` which creates systemd service
+- macOS: Install script does not install LaunchDaemon (left to Electron GUI or manual user action)
+
+**Proposed change (M27):**
+
+Add macOS LaunchDaemon installation to `install/install-nix.sh`:
+
+```bash
+# After installing ah CLI binary to /nix/store or ~/.local/bin
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  # macOS: Install ah-fs-snapshots-daemon as LaunchDaemon
+  local daemon_bin
+  if [[ -n "$store_path" ]] && [[ -x "$store_path/bin/ah-fs-snapshots-daemon" ]]; then
+    daemon_bin="$store_path/bin/ah-fs-snapshots-daemon"
+  elif has_cmd ah-fs-snapshots-daemon; then
+    daemon_bin="$(command -v ah-fs-snapshots-daemon)"
+  else
+    warn "Skipping daemon installation: ah-fs-snapshots-daemon not found"
+    return 0
+  fi
+
+  echo "Installing Agent Harbor daemon as LaunchDaemon (requires sudo)..."
+
+  # Use the daemon's built-in install subcommand
+  # This handles plist creation, launchctl bootstrap, socket verification
+  if sudo "$daemon_bin" install; then
+    info "✓ Daemon installed successfully"
+  else
+    warn "Failed to install daemon. You can install manually later with:"
+    warn "  sudo ah-fs-snapshots-daemon install"
+  fi
+fi
+```
+
+**Benefits:**
+
+- Single privilege prompt during installation
+- Daemon is installed and running immediately after install script completes
+- Electron GUI can skip daemon installation step (already done)
+- Consistent with Linux systemd setup pattern
+
+**Electron GUI behavior after install script:**
+
+- Check if daemon is already installed on first launch
+- If installed: Skip daemon step in wizard, show "✓ Already configured"
+- If not installed: Offer installation (manual DMG install case)
+
+### Testing Strategy
+
+**CLI onboarding:**
+
+- Unit tests for detection logic (`detection.rs`)
+- Integration test that wizard completes without crashing
+- Manual testing: Fresh install on Linux/macOS, run `ah onboard`, verify config written
+
+**Electron wizard:**
+
+- E2E tests with Playwright: Launch wizard, navigate through steps, verify state
+- Mock backend API responses to test UI rendering
+- Manual testing: Fresh install, complete wizard, verify daemon + FSKit + config
+
+**Install script:**
+
+- Add `test_macos_daemon_installation` to `scripts/test-install.sh`
+- Verify daemon binary is invoked with `install` subcommand
+- Verify launchctl shows daemon as running after script completes
+
+### Implementation Files
+
+| File                                                | Purpose                                     |
+| --------------------------------------------------- | ------------------------------------------- |
+| `crates/ah-cli/src/onboard/mod.rs`                  | CLI onboarding command entry point          |
+| `crates/ah-cli/src/onboard/detection.rs`            | Tool detection logic (multiplexers, agents) |
+| `crates/ah-cli/src/onboard/wizard.rs`               | Ratatui wizard UI                           |
+| `crates/ah-cli/src/onboard/config_writer.rs`        | Config file persistence                     |
+| `crates/ah-core/src/onboard.rs` (future)            | Shared onboarding orchestration             |
+| `crates/ah-rest-server/src/onboard.rs` (future)     | REST API endpoints for onboarding           |
+| `electron-app/src/main/onboarding-wizard/` (future) | Electron wizard implementation              |
+| `install/install-nix.sh`                            | Install script with macOS daemon setup      |
+
+### Milestones
+
+See Packaging.status.org:
+
+- **M27**: Install Script macOS Daemon Integration
+- **M28**: Centralize Onboarding Logic in ah-core
+- **M29**: REST API Endpoints for Onboarding Operations
+- **M30**: Electron Multi-Step Onboarding Wizard
+
+---
+
 ## Code Signing and Notarization
 
 ### Signing Order
