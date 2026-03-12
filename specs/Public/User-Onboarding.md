@@ -107,21 +107,43 @@ pub struct OnboardingConfig {
 
 Exposed by `ah-rest-server` at `/api/onboard/*`:
 
-| Method | Endpoint                          | Description                                    |
-| ------ | --------------------------------- | ---------------------------------------------- |
-| GET    | `/api/onboard/status`             | Overall onboarding status and completion state |
-| GET    | `/api/onboard/multiplexers`       | Detected terminal multiplexers                 |
-| GET    | `/api/onboard/agents`             | Detected agents with authentication status     |
-| POST   | `/api/onboard/select`             | Persist user selections to config file         |
-| POST   | `/api/onboard/import-credentials` | Import credentials from system locations       |
-| GET    | `/api/onboard/daemon-status`      | LaunchDaemon installation status (macOS)       |
-| GET    | `/api/onboard/fskit-status`       | FSKit extension activation status (macOS)      |
+#### Initialization Endpoint
 
-**Request/Response Examples:**
+**Single call to get all system state needed to initialize the wizard:**
+
+| Method | Endpoint              | Description                                          |
+| ------ | --------------------- | ---------------------------------------------------- |
+| GET    | `/api/onboard/status` | Comprehensive system state for wizard initialization |
+
+**Response:**
 
 ```json
-// GET /api/onboard/agents
 {
+  "onboarding_completed": false,
+  "platform": "darwin",
+
+  // macOS-specific system setup status
+  "daemon": {
+    "installed": false,
+    "running": false,
+    "plist_path": "/Library/LaunchDaemons/com.agentharbor.daemon.plist",
+    "socket_path": "~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon"
+  },
+  "cli_symlink": {
+    "exists": false,
+    "path": "/usr/local/bin/ah",
+    "target": null
+  },
+  "fskit_extension": {
+    "activated": false,
+    "bundle_id": "com.agentharbor.AgentFSKitExtension"
+  },
+
+  // Detected tools
+  "multiplexers": [
+    { "name": "tmux", "path": "/usr/local/bin/tmux", "version": "3.3a" },
+    { "name": "zellij", "path": "/opt/homebrew/bin/zellij", "version": "0.39.2" }
+  ],
   "agents": [
     {
       "name": "codex",
@@ -135,19 +157,72 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
       "authenticated": false,
       "config_path": null
     }
-  ]
+  ],
+
+  // Current configuration
+  "current_config": {
+    "multiplexer": "tmux", // null if not set
+    "agents": ["codex"] // empty if none selected
+  }
+}
+```
+
+#### Action Endpoints
+
+**Apply user selections/actions at each wizard step:**
+
+| Method | Endpoint                          | Description                                      |
+| ------ | --------------------------------- | ------------------------------------------------ |
+| POST   | `/api/onboard/system-setup`       | Install daemon and/or create CLI symlink (macOS) |
+| POST   | `/api/onboard/select-tools`       | Persist multiplexer and agent selections         |
+| POST   | `/api/onboard/import-credentials` | Import credentials from system locations         |
+| POST   | `/api/onboard/complete`           | Mark onboarding as completed                     |
+
+**Request/Response Examples:**
+
+```json
+// POST /api/onboard/system-setup
+// Request:
+{
+  "install_daemon": true,      // Install if true and not already installed
+  "create_cli_symlink": true   // Create if true and not already exists
+}
+// Response:
+{
+  "daemon_installed": true,
+  "cli_symlink_created": true,
+  "errors": []
 }
 
-// POST /api/onboard/select
+// POST /api/onboard/select-tools
+// Request:
 {
-  "multiplexer": "tmux",  // null for GUI
+  "multiplexer": "tmux",  // null for GUI-only users
   "agents": ["codex", "claude-code"]
+}
+// Response:
+{
+  "success": true,
+  "config_path": "~/.config/agent-harbor/config.toml"
 }
 
 // POST /api/onboard/import-credentials
+// Request:
 {
   "agent": "codex",
   "account_name": "blocksense"
+}
+// Response:
+{
+  "success": true,
+  "imported_from": "/Users/alice/.codex/auth.json"
+}
+
+// POST /api/onboard/complete
+// Response:
+{
+  "success": true,
+  "onboarding_completed_at": "2026-03-11T10:35:00Z"
 }
 ```
 
