@@ -2,20 +2,20 @@
 import PackageDescription
 
 let package = Package(
-    name: "AgentHarbor",
+    name: "AgentHarborFSKitTestHost",
     platforms: [
         .macOS(.v14)
     ],
     products: [
         .executable(
-            name: "AgentHarbor",
-            targets: ["AgentHarbor"]
+            name: "AgentHarborFSKitTestHost",
+            targets: ["AgentHarborFSKitTestHost"]
         )
     ],
     dependencies: [],
     targets: [
         .executableTarget(
-            name: "AgentHarbor",
+            name: "AgentHarborFSKitTestHost",
             dependencies: [],
             path: "AgentHarbor",
             exclude: ["Info.plist"]
