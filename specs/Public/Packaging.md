@@ -571,8 +571,8 @@ Agent Harbor provides onboarding wizards for initial configuration (selecting te
 **Install Scripts:**
 
 - Automated daemon installation during scripted installs
-  - Linux: `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
-  - macOS: `setup_snapshot_daemon_launchd_for_macos()` (delegates to `ah-fs-snapshots-daemon install`)
+- macOS: Prompts to launch GUI app after installation
+- See §Install Script Specification for complete behavior
 
 **Homebrew:**
 
@@ -604,6 +604,253 @@ See Packaging.status.org:
 - **M28**: Centralize Onboarding Logic in ah-core
 - **M29**: REST API Endpoints for Onboarding Operations
 - **M30**: Electron Multi-Step Onboarding Wizard
+
+---
+
+## Install Script Specification
+
+**Script Location:** `install/install-nix.sh`
+
+The install script provides automated setup via `curl | bash`. The script is an implementation of this specification—when this spec changes, the script implementation changes in response.
+
+### Design Principles
+
+- **Leverage existing sudo**: Users already provide `sudo` for system-level tasks; use it to minimize redundant privilege prompts
+- **Platform-aware**: Adapt behavior based on OS (Linux vs macOS)
+- **Idempotent**: Safe to run multiple times; detect and skip existing installations
+- **Graceful degradation**: If optional components fail, continue installation with warnings
+- **Clear next steps**: Guide user to appropriate onboarding flow after installation
+
+### Linux Installation Flow
+
+When the install script runs on Linux:
+
+1. **Check for existing installation**
+   - If `ah` is already in PATH and working: Prompt "Already installed. Reinstall? [y/N]"
+   - Default: Skip installation
+
+2. **Install Nix package manager** (if not present)
+   - Run Nix installer: `sh <(curl -L https://nixos.org/nix/install) --daemon`
+   - Requires `sudo` for multi-user installation
+   - Update PATH to include Nix
+
+3. **Install Agent Harbor CLI from binary cache**
+   - Download pre-built binaries from Cachix binary cache
+   - Install `ah` CLI binary
+   - Install `ah-fs-snapshots-daemon` binary
+   - Set up shell completions (bash, zsh, fish)
+   - Add to PATH
+
+4. **Install daemon as systemd service**
+   - Function: `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
+   - Locate `ah-fs-snapshots-daemon` binary
+   - Generate systemd unit file with paths and permissions:
+
+     ```ini
+     [Unit]
+     Description=Agent Harbor Filesystem Snapshots Daemon
+     After=network.target local-fs.target
+     Wants=zfs.target
+
+     [Service]
+     Type=simple
+     ExecStart=/path/to/ah-fs-snapshots-daemon
+     Restart=on-failure
+     RestartSec=5
+
+     [Install]
+     WantedBy=multi-user.target
+     ```
+
+   - Use `sudo` to copy to `/etc/systemd/system/ah-fs-snapshots-daemon.service`
+   - Run `sudo systemctl daemon-reload`
+
+5. **Install tmux** (if needed)
+   - Check if tmux is installed: `which tmux`
+   - If not found:
+     - Detect package manager (apt, yum, dnf, pacman, apk)
+     - Run: `sudo <pkg-mgr> install tmux` (with user confirmation)
+   - If installation fails: Print warning, continue
+
+6. **Print completion message**
+
+   ```
+   ╭─────────────────────────────────────────╮
+   │  Agent Harbor installation complete! ✅  │
+   ╰─────────────────────────────────────────╯
+
+   Next steps:
+     1. Enable and start the daemon:
+        sudo systemctl enable --now ah-fs-snapshots-daemon
+
+     2. Run onboarding wizard:
+        ah onboard
+
+     3. Launch TUI dashboard:
+        ah tui
+
+   For help: ah --help
+   ```
+
+**Exit status:**
+
+- `0` - Installation succeeded
+- `1` - Installation failed (missing dependencies, download failed, etc.)
+
+### macOS Installation Flow
+
+When the install script runs on macOS:
+
+1. **Check for existing installation**
+   - If `ah` is already in PATH and working: Prompt "Already installed. Reinstall? [y/N]"
+   - Default: Skip installation
+
+2. **Install Nix package manager** (if not present)
+   - Run Nix installer for macOS
+   - Update PATH
+
+3. **Download and install Agent Harbor.app**
+   - Download `Agent Harbor.app` from release artifacts
+   - Verify code signature (if available)
+   - Use `sudo` to copy to `/Applications/Agent Harbor.app`
+   - Set ownership and permissions
+
+4. **Install CLI tools from binary cache**
+   - Install `ah` CLI binary
+   - Install `ah-fs-snapshots-daemon` binary
+   - Set up shell completions
+   - Add to PATH
+
+5. **Install daemon as LaunchDaemon** (using existing sudo)
+   - Function: `setup_snapshot_daemon_launchd_for_macos()`
+   - Locate `ah-fs-snapshots-daemon` binary
+   - Execute: `sudo "$daemon_bin" install`
+     - Delegates to daemon's built-in install subcommand
+     - Creates `/Library/LaunchDaemons/com.agentharbor.daemon.plist`
+     - Runs `launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist`
+     - Waits for daemon socket to appear (30-second timeout)
+   - On success: Print "✓ Daemon installed and running"
+   - On failure: Print warning with manual install instructions:
+     ```
+     Warning: Daemon installation failed
+     You can install it manually later:
+       sudo ah-fs-snapshots-daemon install
+     ```
+
+6. **Install tmux** (if needed)
+   - Check if tmux is installed
+   - If not found and Homebrew is available:
+     - Prompt: "Install tmux via Homebrew? [Y/n]"
+     - Run: `brew install tmux`
+   - If Homebrew not available: Print install instructions for tmux
+
+7. **Prompt to launch GUI app**
+
+   ```
+   ╭──────────────────────────────────────────╮
+   │  Agent Harbor installation complete! ✅   │
+   ╰──────────────────────────────────────────╯
+
+   Agent Harbor has been installed to:
+     /Applications/Agent Harbor.app
+
+   The daemon has been installed and is running.
+
+   Launch Agent Harbor now? [Y/n]:
+   ```
+
+   **User input handling:**
+   - Default choice: **Yes** (pressing Enter launches app)
+   - Accepted inputs for "Yes": `Y`, `y`, `yes`, `YES`, `<Enter>`
+   - Accepted inputs for "No": `N`, `n`, `no`, `NO`
+   - Invalid input: Re-prompt
+
+8a. **If user chooses Yes:**
+
+- Execute: `open -a "Agent Harbor"`
+- Print: "Opening Agent Harbor..."
+- GUI app launches
+- GUI wizard runs remaining onboarding steps:
+  - Daemon installation step is skipped (already installed)
+  - FSKit extension activation (cannot be automated)
+  - Agent setup (credential import, selection)
+  - Completion
+
+8b. **If user chooses No:**
+
+- Print next steps:
+
+  ```
+  You can launch Agent Harbor anytime from:
+    • Applications folder (Finder)
+    • Spotlight (⌘+Space, type "Agent Harbor")
+    • Command line: open -a "Agent Harbor"
+
+  Or run CLI onboarding wizard:
+    ah onboard
+
+  Then launch TUI dashboard:
+    ah tui
+
+  For help: ah --help
+  ```
+
+**Exit status:**
+
+- `0` - Installation succeeded
+- `1` - Installation failed
+
+### GUI Integration After Install Script
+
+When the GUI app is launched (either by install script or manually):
+
+1. **Detect install script completion:**
+   - Check if daemon is running: `GET /api/onboard/daemon-status`
+   - If `installed && running`: Daemon was installed by install script
+
+2. **Adapt wizard flow:**
+   - **Skip daemon installation step**
+   - Show notification: "✓ Daemon configured during installation"
+   - Proceed to FSKit activation (macOS only)
+   - Proceed to agent setup
+
+This prevents redundant daemon installation prompts for install script users.
+
+### Error Handling
+
+**Critical errors** (stop installation):
+
+- Nix installation fails
+- Cannot download binaries from cache
+- Cannot create /Applications directory (macOS)
+
+**Non-critical errors** (warn and continue):
+
+- Daemon installation fails → User can install manually later
+- tmux installation fails → User can install manually
+- GUI launch fails → Print manual launch instructions
+
+**Idempotency:**
+
+- Detect existing installations before overwriting
+- Skip steps that are already complete
+- Safe to re-run after partial installation
+
+### Testing
+
+**Automated tests:**
+
+- `scripts/test-install-nix.sh` - Test install script on Linux/macOS containers
+- Verify all binaries installed
+- Verify daemon running
+- Verify PATH updated
+- Verify shell completions installed
+
+**Manual tests:**
+
+- Fresh macOS VM: Run install script → Verify GUI launches → Complete wizard
+- Fresh Linux VM: Run install script → Run `ah onboard` → Launch `ah tui`
+- Re-run install script: Verify idempotency, no duplicate installations
 
 ---
 
