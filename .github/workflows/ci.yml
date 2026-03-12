@@ -400,7 +400,7 @@ jobs:
 
       - name: Install JS dependencies (DIY env)
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "yarn install --immutable --immutable-cache"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "yarn install --immutable"
 
       - name: Ensure just is available (DIY env)
         run: |
