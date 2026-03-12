@@ -2566,7 +2566,7 @@ deploy-fskit-extension:
     @echo "💡 Or run: just open-fskit-settings"
     @echo ""
     @echo "🚀 Launching Agent Harbor..."
-    @open "/Applications/Agent Harbor.app"
+    open "/Applications/Agent Harbor.app"
 
 # Open System Settings to FSKit extension activation page
 open-fskit-settings:
