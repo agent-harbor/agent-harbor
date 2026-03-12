@@ -3305,6 +3305,30 @@
 
 *** Implementation Details
 
+    *EXISTING CODE (to be refactored):*
+
+    - ~crates/ah-cli/src/onboard/wizard.rs~ (1091 lines)
+      - Complete ratatui TUI implementation
+      - Polished messaging, colors, and UX
+      - *MUST NOT CHANGE* - keep in ah-cli, do not move
+      - Only update imports to use ah-core functions
+
+    - ~crates/ah-cli/src/onboard/detection.rs~ (238 lines)
+      - ~detect_multiplexers()~ - detects tmux/zellij/screen
+      - ~detect_agents()~ - detects agents with auth status
+      - *MOVE TO ah-core* - keep logic identical
+
+    - ~crates/ah-cli/src/onboard/config_writer.rs~
+      - ~persist_selections()~ - writes config.toml
+      - ~read_existing_selections()~ - reads existing config
+      - *MOVE TO ah-core* - keep logic identical
+
+    - ~crates/ah-cli/src/onboard/mod.rs~
+      - Orchestration, precondition checks, header
+      - *UPDATE* - call ah-core functions instead of local ones
+
+    *NEW CODE (to be created):*
+
     New module structure:
 
     #+begin_src
@@ -3333,6 +3357,10 @@
         pub fn read_existing() -> UserSelections;
     }
     #+end_src
+
+    *IMPORTANT:* Preserve existing TUI messaging and UX. The wizard.rs implementation
+    is polished and should not be modified during this refactor except for updating
+    imports to use ah-core functions.
 
 *** Key Source Files
     - crates/ah-core/src/onboard.rs - New orchestration module
@@ -3396,60 +3424,30 @@
 
 *** Implementation Details
 
-    *API Specification:*
+    *EXISTING CODE (reference for data types):*
 
-    ~GET /api/onboard/status~
+    - ~crates/ah-cli/src/onboard/detection.rs~
+      - ~DetectedMultiplexer~ struct: id, display_name, version, available
+      - ~DetectedAgent~ struct: id, display_name, version, available, authenticated
+      - Use these exact types in API responses
 
-    Response:
-    #+begin_src json
-    {
-      "wizard_completed": false,
-      "has_multiplexer_selected": false,
-      "has_agents_selected": false,
-      "daemon_installed": true,
-      "fskit_activated": false
-    }
-    #+end_src
+    *NEW CODE (to be created):*
 
-    ~GET /api/onboard/multiplexers~
+    - ~crates/ah-rest-server/src/onboard.rs~ - API route handlers
+      - Delegate to ~ah-core::onboard~ functions
+      - Serialize ~DetectedMultiplexer~ / ~DetectedAgent~ to JSON
+      - Use same display names as TUI (e.g., "Zellij" not "zellij")
 
-    Response:
-    #+begin_src json
-    {
-      "multiplexers": [
-        {
-          "name": "tmux",
-          "display_name": "tmux",
-          "available": true,
-          "version": "3.3a"
-        },
-        {
-          "name": "zellij",
-          "display_name": "Zellij",
-          "available": false,
-          "version": null
-        }
-      ]
-    }
-    #+end_src
+    *API SPECIFICATION:*
 
-    ~POST /api/onboard/select~
+    See [[file:User-Onboarding.md][User-Onboarding.md]] §Shared Backend Architecture → REST API Endpoints
+    for complete API specification. The REST API uses a single comprehensive
+    initialization endpoint (~GET /api/onboard/status~) that returns all system
+    state in one call, followed by action endpoints for each wizard step.
 
-    Request:
-    #+begin_src json
-    {
-      "multiplexer": "tmux",
-      "agents": ["claude-code", "codex"]
-    }
-    #+end_src
-
-    Response:
-    #+begin_src json
-    {
-      "success": true,
-      "config_path": "/Users/name/.config/agent-harbor/config.toml"
-    }
-    #+end_src
+    *IMPORTANT:* API responses must match TUI data types and messaging exactly.
+    The GUI should display the same multiplexer/agent names and status indicators
+    as the TUI wizard.
 
 *** Key Source Files
     - crates/ah-rest-server/src/onboard.rs - API route handlers
@@ -3480,7 +3478,7 @@
      - [ ] ~wizard-window.ts~ - Creates separate wizard window
      - [ ] ~wizard-api-client.ts~ - Calls REST API endpoints
 
-**** Renderer Components (React/SolidJS)
+**** Renderer Components (SolidJS)
      - [ ] ~welcome-screen.tsx~ - Welcome and introduction
      - [ ] ~system-setup-screen.tsx~ - System setup (daemon + CLI symlink)
      - [ ] ~fskit-activation-screen.tsx~ - FSKit extension activation guide
@@ -3521,6 +3519,27 @@
       status: passing
 
 *** Implementation Details
+
+    *EXISTING CODE (reference for messaging alignment):*
+
+    - ~crates/ah-cli/src/onboard/wizard.rs~ (1091 lines)
+      - Polished TUI wizard with specific messaging
+      - *IMPORTANT:* GUI wizard should align messaging with TUI as much as possible
+      - Key text to reuse in GUI:
+        - "Choose a terminal multiplexer" (heading)
+        - "Select the multiplexer to use with Agent Harbor." (description)
+        - "Set up your coding agents" (heading)
+        - "Select one or more agents to use with Agent Harbor." (description)
+        - "You are all set! ✅" (completion)
+      - Display names: "tmux", "Zellij", "GNU Screen", "Claude Code", "Codex", etc.
+      - Status indicators: "✓ authenticated" (green), "✗ not authenticated" (yellow)
+
+    *NEW CODE (to be created):*
+
+    - ~electron-app/src/renderer/onboarding/~ directory (SolidJS components)
+      - All components written in SolidJS (NOT React)
+      - Fetch data from REST API endpoints
+      - Use same display names and status text as TUI wizard
 
     Wizard flow (see [[file:User-Onboarding.md][User-Onboarding.md]] for complete specification):
 

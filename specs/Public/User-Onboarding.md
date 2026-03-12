@@ -261,60 +261,89 @@ ah onboard
 
 ### Wizard Flow
 
-#### Header (Displayed at Start)
+#### Header (Displayed Before TUI)
+
+The onboarding wizard displays an ASCII logo and version information on stdout before entering the ratatui alternate screen:
 
 ```text
-╭─────────────────────────────────────╮
-│  🚢 Agent Harbor                     │
-│  v0.1.0 (abc1234)                    │
-╰─────────────────────────────────────╯
+    ⬤
+  ⬤ ⬤ ⬤    agent
+⬤ ⬤   ⬤ ⬤  harbor
+  ⬤ ⬤ ⬤
+    ⬤
+
+  v0.1.0 (abc1234)
 ```
 
 **Header Requirements:**
 
-- Includes logo (ASCII art fallback for terminals without image protocol support)
-- Displays version from `ah --version`
-- Shows git commit SHA (short) if embedded at build time
+- Simple ASCII art using Unicode circle characters (⬤)
+- Displays version from `CARGO_PKG_VERSION`
+- Shows git commit SHA (short) if embedded at build time via `GIT_SHA` env var
+- Printed to stdout before terminal UI takes over
 - No network access triggered
+
+**Implementation:** `crates/ah-cli/src/onboard/mod.rs` - `print_header()` function
 
 #### Step 1: Terminal Multiplexer Selection (Mandatory)
 
 **Display:**
 
+The wizard opens in a centered modal with rounded borders. Title shows current step and requirement.
+
 ```text
-╭─ Step 1/2: Choose Terminal Multiplexer (Mandatory) ─╮
+┌─ Onboarding — Step 1/2 (required) ──────────────────┐
 │                                                      │
-│  Select the terminal multiplexer for TUI:           │
+│  Choose a terminal multiplexer                       │
 │                                                      │
-│    ○ tmux (3.3a)                                     │
-│    ● zellij (0.39.2)                                 │
-│    ○ screen (4.9.0)                                  │
+│  Select the multiplexer to use with Agent Harbor.   │
 │                                                      │
-│  [↑/↓: Navigate] [Enter: Select] [Esc: Cancel]      │
-╰──────────────────────────────────────────────────────╯
+│                                                      │
+│  ❯ ○ tmux (v3.3a)                                    │
+│    ◉ Zellij (v0.39.2)                                │
+│    ○ GNU Screen (v4.9.0)                             │
+│                                                      │
+│                                                      │
+│  ↑/↓ navigate  Enter select  Esc cancel              │
+└──────────────────────────────────────────────────────┘
 ```
+
+**Visual Elements:**
+
+- **Cursor:** ❯ indicates current selection (Cyan, bold)
+- **Radio buttons:** ○ (unselected), ◉ (selected)
+- **Installed items:** White text when available
+- **Not installed:** Gray text with "(not installed)" suffix
+- **Version:** Displayed in DarkGray when available
 
 **Behavior:**
 
-- Detect installed multiplexers via `detect_multiplexers()`
-- Show only installed multiplexers
+- Detect installed multiplexers via `detect_multiplexers()` (reuses `ah health` logic)
+- Only installed multiplexers are navigable
 - Radio selection (exactly one required)
-- If none installed: Fail with actionable guidance
+- Cursor wraps through available items only
+- Enter/Space advances to Step 2
+- If none installed: Fails before wizard with actionable guidance
+
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_mux_step()` function
 
 **Error Case (No Multiplexers):**
 
+If no multiplexer is detected, the command fails before the wizard launches:
+
 ```text
-❌ Error: No terminal multiplexer found
+Error: No supported terminal multiplexer found.
 
-Agent Harbor requires a terminal multiplexer for TUI mode.
-Please install one of the following:
+Agent Harbor requires one of: tmux, zellij, or GNU Screen.
+Please install at least one and re-run `ah onboard`.
 
-  • tmux:    brew install tmux (macOS) / apt install tmux (Linux)
-  • zellij:  brew install zellij / cargo install zellij
-  • screen:  brew install screen / apt install screen
-
-After installation, run: ah onboard
+Install guides:
+ • tmux:   https://github.com/tmux/tmux/wiki/Installing
+ • zellij: https://zellij.dev/documentation/installation
+ • screen: available via your system package manager (e.g. apt install screen)
 ```
+
+**Implementation:** `crates/ah-cli/src/onboard/mod.rs:56-67` - Precondition check
 
 **Config Persistence:**
 
@@ -330,37 +359,61 @@ multiplexer = "zellij"
 **Display:**
 
 ```text
-╭─ Step 2/2: Set Up AI Coding Agents (Mandatory) ─────╮
+┌─ Onboarding — Step 2/2 (required) ──────────────────┐
 │                                                      │
-│  Configured Agents:                                  │
-│    ✓ codex (authenticated)                           │
+│  Set up your coding agents                           │
 │                                                      │
-│  Available Agents (select at least one):             │
-│    ☑ claude-code (not authenticated)                 │
-│    ☐ copilot                                         │
-│    ☐ gemini                                          │
+│  Select one or more agents to use with Agent Harbor.│
 │                                                      │
-│  [Space: Toggle] [Enter: Continue] [Esc: Cancel]     │
-╰──────────────────────────────────────────────────────╯
+│                                                      │
+│  ❯ ☑ Claude Code (v1.0) ✓ authenticated             │
+│    ☐ Codex ✓ authenticated                          │
+│    ☐ Copilot (v1.2.3) ✓ authenticated               │
+│      Gemini ✗ not authenticated                      │
+│                                                      │
+│                                                      │
+│  ↑/↓ navigate  Space toggle  Enter confirm  Backspace back │
+└──────────────────────────────────────────────────────┘
 ```
+
+**Visual Elements:**
+
+- **Cursor:** ❯ indicates current selection (Cyan, bold)
+- **Checkboxes:** ☐ (unselected), ☑ (selected)
+- **Selected agents:** Green text, bold
+- **Cursor on unselected:** Cyan text, bold
+- **Not cursor, not selected:** White text
+- **Authenticated:** " ✓ authenticated" suffix in Green
+- **Not authenticated:** " ✗ not authenticated" suffix in Yellow, not selectable
+- **Not installed:** Gray text with "(not installed)" suffix, not selectable
+- **Version:** Displayed in DarkGray when available
 
 **Behavior:**
 
-- Detect agents via `detect_agents()`
-- Show authenticated agents separately (already configured)
-- Multiselect for available agents (checkboxes)
-- Selected agents rendered in distinct color (green + bold)
-- At least one agent must be selected (total, including already configured)
-- If selection empty and no configured agents: Re-prompt with error
+- Detect agents via `detect_agents()` (checks both installation and authentication)
+- **Only authenticated agents are selectable** - this is critical
+- Installed but not authenticated agents are shown but grayed out
+- Multi-select with Space bar (checkboxes)
+- At least one agent must be selected to proceed
+- Enter with no selection shows error: "Please select at least one agent (use Space to toggle)"
+- Backspace returns to Step 1
+- Cursor navigation skips non-selectable (unauthenticated/not installed) agents
 
-**Authentication Flow:**
+**Authentication Requirement:**
 
-For each selected unauthenticated agent:
+Agents must be authenticated **before** running `ah onboard`. The wizard does not handle authentication itself. If no authenticated agents are found, the command fails with:
 
-1. Prompt: "Agent `<name>` requires authentication. Choose an option:"
-   - "Authenticate now" (launches agent's login flow)
-   - "Import existing credentials" (runs `ah credentials import <agent>`)
-   - "Skip for now" (adds agent to config but marks as unauthenticated)
+```text
+Error: No authenticated coding agent found.
+
+The following agents are installed but not authenticated:
+  • Codex
+  • Gemini
+
+Please authenticate at least one agent and re-run `ah onboard`.
+```
+
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs` - `render_agent_step()`, `is_agent_selectable()`
 
 **Config Persistence:**
 
@@ -371,39 +424,72 @@ agents = ["codex", "claude-code"]
 
 #### Completion Screen
 
+After selections are confirmed, the wizard shows a completion screen:
+
 ```text
-╭──────────────────────────────────────────────────────╮
+┌─ Onboarding — Complete ──────────────────────────────┐
+│                                                      │
 │                                                      │
 │  You are all set! ✅                                 │
 │                                                      │
-│  Configuration saved to:                             │
-│    ~/.config/agent-harbor/config.toml                │
+│                                                      │
+│     Multiplexer                                      │
+│        tmux                                          │
+│                                                      │
+│     Agents                                           │
+│        Claude Code                                   │
+│        Codex                                         │
 │                                                      │
 │  Next steps:                                         │
-│    • Run `ah tui` to launch the dashboard            │
-│    • Run `ah agent start codex` to start an agent    │
+│     Run `ah tui`                                     │
 │                                                      │
-╰──────────────────────────────────────────────────────╯
+│                                                      │
+│  Press any key to exit...                            │
+└──────────────────────────────────────────────────────┘
 ```
+
+**Post-Wizard Output:**
+
+After exiting the wizard (pressing any key), the following is printed to stdout:
+
+```text
+
+Configuration saved to /Users/name/.config/agent-harbor/config.toml
+
+You are all set! ✅
+Next steps: Run `ah tui`
+```
+
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs:673-762` - `render_complete()`
 
 ### Re-Running Behavior
 
-Running `ah onboard` after initial setup:
+Running `ah onboard` after initial configuration exists:
 
-- Uses existing config as defaults (pre-selected)
-- Allows changing selections
-- Updates config file on completion
+- Reads existing config and pre-selects previous choices
+- Multiplexer: Pre-selected with ◉ indicator
+- Agents: Previously selected agents have ☑ checkboxes
+- User can change selections freely
+- Updates config file on completion (overwrites previous)
 - Shows same wizard flow with current selections highlighted
+
+**Implementation:** `crates/ah-cli/src/onboard/wizard.rs:58-94` - `WizardState::new()` with defaults
 
 ### Error Handling
 
-| Error Condition          | Behavior                                           |
-| ------------------------ | -------------------------------------------------- |
-| No multiplexer installed | Fail with install guidance (tmux/zellij/screen)    |
-| No agents installed      | Fail with install guidance (list supported agents) |
-| User selects zero agents | Re-prompt (mandatory requirement)                  |
-| Config write failure     | Fail with actionable error (check permissions)     |
-| User presses Esc         | Cancel wizard, exit with message "Setup cancelled" |
+| Error Condition                  | Behavior                                                                                                  |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| No multiplexer installed         | Fail before wizard with install guidance (tmux/zellij/screen) - `mod.rs:56-67`                            |
+| No agents installed              | Fail before wizard with install guidance (list supported agents) - `mod.rs:69-82`                         |
+| No authenticated agents          | Fail before wizard, list installed-but-not-authenticated agents - `mod.rs:84-101`                         |
+| User selects zero agents         | Show error message in red: "Please select at least one agent (use Space to toggle)" - `wizard.rs:298-301` |
+| User presses Esc/Ctrl-C          | Cancel wizard, print "Onboarding cancelled." and exit - `wizard.rs:196-202`, `mod.rs:116-119`             |
+| User presses Backspace on Step 2 | Return to Step 1 (multiplexer selection) - `wizard.rs:307-310`                                            |
+| Config write fails               | Show error with config path and manual edit instructions - `mod.rs:124-130`                               |
+| Terminal too small               | Wizard still renders but may truncate (ratatui handles gracefully)                                        |
+| Non-interactive terminal         | Wizard requires interactive TTY - will fail if stdin is not a terminal                                    |
+| Config write failure             | Fail with actionable error (check permissions)                                                            |
+| User presses Esc                 | Cancel wizard, exit with message "Setup cancelled"                                                        |
 
 ---
 
@@ -429,7 +515,7 @@ The Electron GUI wizard provides a graphical onboarding experience for users who
 - `wizard-state.ts` - Step management, state persistence (electron-store)
 - `wizard-window.ts` - Dedicated wizard window (separate from main window)
 - `wizard-api-client.ts` - REST API client for backend calls
-- **Renderer components (React/SolidJS):**
+- **Renderer components (SolidJS):**
   - `welcome-screen.tsx`
   - `system-setup-screen.tsx` (macOS only - daemon + CLI symlink)
   - `fskit-activation-screen.tsx` (macOS only)
