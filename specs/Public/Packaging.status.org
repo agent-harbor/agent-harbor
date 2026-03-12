@@ -3521,6 +3521,40 @@
 
 *** Implementation Details
 
+    *IMPLEMENTATION SUMMARY:*
+
+    Files created: 15 new files, 5 modified (~2,500 lines total)
+
+    Main Process (electron-app/src/main/onboarding-wizard/):
+    - wizard-state.ts (370 lines) - State management with electron-store
+    - wizard-api-client.ts (130 lines) - REST API client for M29 endpoints
+    - wizard-window.ts (260 lines) - Window creation and IPC handlers
+    - index.ts (20 lines) - Public exports
+    - README.md (200 lines) - Documentation
+
+    Renderer (electron-app/src/renderer/onboarding/):
+    - index.html (180 lines) - HTML container with embedded CSS
+    - app.tsx (145 lines) - Main SolidJS application
+    - welcome-screen.tsx (35 lines)
+    - system-setup-screen.tsx (140 lines)
+    - fskit-activation-screen.tsx (150 lines)
+    - agent-setup-screen.tsx (160 lines)
+    - completion-screen.tsx (95 lines)
+
+    Integration:
+    - electron-app/src/main/menu.ts (130 lines) - Application menu with "Run Setup Wizard"
+    - Updated: preload.ts, index.ts, vite.config.ts, package.json, tsconfig.json
+
+    Key features:
+    - Smart step skipping based on platform and completion status
+    - State persistence with electron-store (survives app restarts)
+    - REST API integration with all M29 endpoints
+    - Exact messaging alignment with TUI wizard
+    - Platform-specific behavior (macOS vs Linux/Windows)
+    - Comprehensive error handling and validation
+
+    Test coverage: 21 E2E tests (7 scenarios × 3 configurations)
+
     *EXISTING CODE (reference for messaging alignment):*
 
     - ~crates/ah-cli/src/onboard/wizard.rs~ (1091 lines)
