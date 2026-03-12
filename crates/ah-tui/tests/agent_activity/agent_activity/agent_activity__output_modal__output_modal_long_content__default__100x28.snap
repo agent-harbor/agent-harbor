@@ -20,7 +20,7 @@ expression: snapshot
 ║  ╭─────────────Line 9: This is a test line with some content                     │──────────────╮  ║
 ║  │             Line 10: This is a test line with some content                    │              │  ║
 ║  │             Line 11: This is a test line with some content                    │              │  ║
-║  │             Line 12: This is a test line with some content                    │              │  ║
+║  │  Describe whLine 12: This is a test line with some content                    │              │  ║
 ║  │             Line 13: This is a test line with some content                    │              │  ║
 ║  │             Line 14: This is a test line with some content                    │              │  ║
 ║  │             Line 15: This is a test line with some content                    │              │  ║

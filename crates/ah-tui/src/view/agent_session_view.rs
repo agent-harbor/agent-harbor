@@ -766,7 +766,10 @@ fn format_command_line(
                     Style::default().fg(cmd_color).add_modifier(Modifier::BOLD),
                 )
             } else if word.starts_with('-') {
-                Span::styled((*word).to_string(), Style::default().fg(theme.accent))
+                Span::styled(
+                    (*word).to_string(),
+                    Style::default().fg(if dimmed { theme.dim_text } else { theme.accent }),
+                )
             } else {
                 Span::styled(
                     (*word).to_string(),
@@ -799,7 +802,9 @@ fn format_command_line(
         if idx + 1 != segments.len() {
             spans.push(Span::styled(
                 "|",
-                Style::default().fg(theme.warning).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(if dimmed { theme.dim_text } else { theme.warning })
+                    .add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::raw(" "));
         }
@@ -822,7 +827,7 @@ fn line_to_content_line(line: Line<'static>) -> ContentLine {
     ContentLine::with_spans(spans)
 }
 
-fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> Card {
+fn format_activity_row(row: &AgentActivityRow, theme: &Theme, dimmed: bool) -> Card {
     match row {
         AgentActivityRow::AgentThought { thought } => {
             // Parse markdown content for thought cards
@@ -1026,7 +1031,7 @@ fn format_activity_row(row: &AgentActivityRow, theme: &Theme, _dimmed: bool) -> 
                     theme,
                     Some(*status),
                     total_size.as_deref(),
-                    false, // not dimmed
+                    dimmed,
                     pipeline.as_ref(),
                 );
                 // Prepend the "$ " prompt with muted styling, then add the colored command
@@ -1631,7 +1636,7 @@ pub fn render_agent_session(
 
         frame.render_widget(Clear, modal_area);
         frame.render_widget(modal_block, modal_area);
-        frame.render_widget(Paragraph::new(lines), modal_area);
+        frame.render_widget(Paragraph::new(lines).style(body_style), modal_area);
     }
 }
 

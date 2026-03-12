@@ -332,6 +332,41 @@ fn find_text(buffer: &Buffer, needle: &str) -> Option<(u16, u16)> {
     None
 }
 
+/// Find all cell-accurate occurrences of text in the buffer.
+fn find_all_text(buffer: &Buffer, needle: &str) -> Vec<(u16, u16)> {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    for y in 0..buffer.area().height {
+        for x in 0..buffer.area().width {
+            let end_x = x as usize + needle_chars.len();
+            if end_x > buffer.area().width as usize {
+                break;
+            }
+
+            let matched = needle_chars.iter().enumerate().all(|(idx, ch)| {
+                buffer
+                    .cell((x + idx as u16, y))
+                    .unwrap()
+                    .symbol()
+                    .chars()
+                    .next()
+                    .unwrap_or(' ')
+                    == *ch
+            });
+
+            if matched {
+                matches.push((x, y));
+            }
+        }
+    }
+
+    matches
+}
+
 /// Helper function to get the foreground color at a position in the buffer.
 fn get_fg_color_at(buffer: &Buffer, x: u16, y: u16) -> Option<Color> {
     buffer.cell((x, y)).and_then(|cell| cell.style().fg)
@@ -537,10 +572,12 @@ fn test_cards_dimmed_when_scrolled_up() {
 
     // Render the buffer and verify dim colors are used
     let theme = Theme::default();
-    let buffer = render_buffer(&vm, 80, 24, &theme);
+    let buffer = render_buffer(&vm, 100, 28, &theme);
 
-    // Find tool text that remains visible after the user scrolls up.
-    let thought_pos = find_text(&buffer, "cargo");
+    // Use a viewport where a dimmed timeline card remains visible above the hero card.
+    let thought_pos = find_all_text(&buffer, "Analyzing step 6")
+        .into_iter()
+        .find(|&(x, y)| get_fg_color_at(&buffer, x, y) == Some(theme.dim_text));
     assert!(
         thought_pos.is_some(),
         "Should find a visible dimmed card in the rendered buffer"

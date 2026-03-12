@@ -1077,7 +1077,7 @@ impl SessionViewerViewModel {
         // Check if the snapshot is visible and there's enough room for the task entry
         let has_room_for_task_entry = if self.task_entry_visible {
             // The task entry starts at the snapshot line and needs task_entry_height lines
-            target_line + task_entry_height <= current_start + viewport_height
+            target_line + task_entry_height < current_start + viewport_height
         } else {
             true
         };
@@ -1536,11 +1536,15 @@ impl SessionViewerViewModel {
     ) -> TaskEntryViewModel {
         use tui_textarea::{CursorMove, TextArea};
 
-        let mut textarea = TextArea::new(vec![existing_instruction.unwrap_or_default()]);
+        let instruction_text = existing_instruction.unwrap_or_default();
+        let mut textarea = TextArea::new(vec![instruction_text.clone()]);
         textarea.set_style(Style::default().bg(theme.bg).remove_modifier(Modifier::UNDERLINED));
         textarea.set_cursor_line_style(Style::default());
         textarea.disable_cursor_rendering();
         textarea.move_cursor(CursorMove::End);
+        if instruction_text.is_empty() {
+            textarea.set_placeholder_text("Describe what you want the agent to do...");
+        }
 
         let visible_lines = textarea
             .lines()
