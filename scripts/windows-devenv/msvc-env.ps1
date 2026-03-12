@@ -32,9 +32,24 @@ function Get-VsInstallCandidates {
   if (-not $vswherePath) {
     throw "vswhere.exe not found."
   }
+
+  # Try component-filtered query first
   $json = & $vswherePath -products * -requires @($RequiresComponents) -format json
+  if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($json)) {
+    try {
+      $result = $json | ConvertFrom-Json
+      if ($result -and $result.Count -gt 0) {
+        return $result
+      }
+    } catch {}
+  }
+
+  # Fall back to finding any VS installation (components may be present
+  # on disk even when vswhere doesn't report them via -requires)
+  Write-Host "WARNING: vswhere component query returned no results; falling back to all installations."
+  $json = & $vswherePath -products * -format json
   if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) {
-    throw "vswhere failed to enumerate Visual Studio Build Tools installations."
+    throw "vswhere failed to enumerate Visual Studio installations."
   }
   try {
     return $json | ConvertFrom-Json
@@ -131,7 +146,7 @@ if ([string]::IsNullOrWhiteSpace($windowsSdkVersion)) {
   throw "WINDOWS_SDK_VERSION is missing from toolchain-versions.env."
 }
 
-$requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools", "Microsoft.VisualStudio.Component.Windows11SDK.26100")
+$requiresComponents = @("Microsoft.VisualStudio.Workload.VCTools")
 if ($TargetArch -eq "arm64") {
   $requiresComponents += "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
 } else {
