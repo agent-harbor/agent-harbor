@@ -1458,8 +1458,7 @@ async fn run_scenario_harness(
         .context("Failed to load scenario")?;
 
     let initial_prompt = scenario
-        .initial_prompt
-        .clone()
+        .effective_initial_prompt()
         .unwrap_or_else(|| "Execute the task".to_string());
 
     info!(
@@ -1666,8 +1665,7 @@ async fn run_scenario_via_rest_api(
         .context("Failed to load scenario")?;
 
     let initial_prompt = scenario
-        .initial_prompt
-        .clone()
+        .effective_initial_prompt()
         .unwrap_or_else(|| "Execute the task".to_string());
 
     info!(
@@ -1882,8 +1880,7 @@ async fn run_scenario_via_native_tui(
     let scenario = ah_scenario_format::Scenario::from_file(scenario_path)
         .context("Failed to load scenario")?;
     let initial_prompt = scenario
-        .initial_prompt
-        .clone()
+        .effective_initial_prompt()
         .unwrap_or_else(|| "Execute the task".to_string());
 
     // Send prompt and collect events
