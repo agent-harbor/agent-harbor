@@ -356,7 +356,7 @@ The Electron GUI wizard provides a graphical onboarding experience for users who
 - `wizard-api-client.ts` - REST API client for backend calls
 - **Renderer components (React/SolidJS):**
   - `welcome-screen.tsx`
-  - `daemon-install-screen.tsx` (macOS only)
+  - `system-setup-screen.tsx` (macOS only - daemon + CLI symlink)
   - `fskit-activation-screen.tsx` (macOS only)
   - `agent-setup-screen.tsx`
   - `completion-screen.tsx`
@@ -365,13 +365,13 @@ The Electron GUI wizard provides a graphical onboarding experience for users who
 
 The wizard adapts based on platform and existing state:
 
-| Step              | Platform | Condition                  | Skippable |
-| ----------------- | -------- | -------------------------- | --------- |
-| 1. Welcome        | All      | Always shown               | No        |
-| 2. Daemon Install | macOS    | If daemon not installed    | No        |
-| 3. FSKit Activate | macOS    | If extension not activated | No        |
-| 4. Agent Setup    | All      | Always shown               | No        |
-| 5. Completion     | All      | Always shown               | No        |
+| Step              | Platform | Condition                                      | Skippable |
+| ----------------- | -------- | ---------------------------------------------- | --------- |
+| 1. Welcome        | All      | Always shown                                   | No        |
+| 2. System Setup   | macOS    | If daemon not installed OR CLI symlink missing | No        |
+| 3. FSKit Activate | macOS    | If extension not activated                     | No        |
+| 4. Agent Setup    | All      | Always shown                                   | No        |
+| 5. Completion     | All      | Always shown                                   | No        |
 
 **Progress Indicator:**
 
@@ -406,48 +406,69 @@ Example:
 - "Get Started" → Proceed to next step
 - "Exit" → Close wizard window
 
-#### Step 2: Daemon Installation (macOS only)
+#### Step 2: System Setup (macOS only)
 
-**Purpose:** Install `ah-fs-snapshots-daemon` as a LaunchDaemon.
+**Purpose:** Install `ah-fs-snapshots-daemon` as a LaunchDaemon and create CLI symlink.
 
 **Trigger Conditions:**
 
 - Platform is macOS
-- Daemon not already installed (checked via REST API: `GET /api/onboard/daemon-status`)
+- Daemon not installed OR CLI symlink missing (checked via REST API: `GET /api/onboard/daemon-status`)
+
+**Detection:**
+
+On step load, check:
+
+1. Daemon status: plist exists and socket responsive
+2. CLI symlink: `/usr/local/bin/ah` exists and points to bundled binary
 
 **UI Elements:**
 
-- **Title:** "Sandbox Daemon Required"
+- **Title:** "System Setup Required"
 - **Description:**
 
-  > Agent Harbor uses a privileged daemon to provide secure sandboxed workspaces. This is a one-time setup that requires your password.
+  > Agent Harbor requires system-level setup. This is a one-time configuration that requires your password.
   >
-  > The daemon:
-  > • Runs in the background (started automatically by macOS)
-  > • Provides isolated filesystem environments for AI agents
-  > • Requires administrator privileges (similar to Docker Desktop)
+  > Setup includes:
+  > • Daemon for sandboxed workspaces (runs in background, started automatically by macOS)
+  > • CLI symlink (`/usr/local/bin/ah` → enables running `ah` from terminal)
   >
-  > You'll be asked for your password to install the daemon.
+  > You'll be asked for your password.
 
 - **Buttons:**
-  - "Install Daemon" (primary action)
+  - "Install" (primary action)
   - "Learn More" (opens documentation URL)
   - "Not Now" (skip and mark as declined)
 
 **Installation Flow:**
 
-1. User clicks "Install Daemon"
-2. Show progress indicator: "Installing daemon..."
-3. Spawn `osascript` to request admin privileges:
+1. User clicks "Install"
+2. Show progress indicator: "Installing system components..."
+3. Build elevated command based on what's needed:
+
    ```bash
-   osascript -e 'do shell script "<daemon_path> install" with administrator privileges'
+   # If daemon not installed:
+   "<app_path>/Contents/Resources/cli/ah-fs-snapshots-daemon-{arch}" install
+
+   # If CLI symlink missing:
+   ln -sf "<app_path>/Contents/Resources/cli/ah-{arch}" /usr/local/bin/ah
+
+   # Combine into single command if both needed
    ```
-4. macOS shows native authentication dialog (system prompt for password)
-5. Wait for daemon socket to appear (30-second timeout with 500ms polling)
-6. On success:
-   - Show success message: "Daemon installed successfully ✅"
+
+4. Spawn `osascript` to request admin privileges for combined operations:
+   ```bash
+   osascript -e 'do shell script "<combined_command>" with administrator privileges'
+   ```
+5. macOS shows native authentication dialog (system prompt for password)
+6. If daemon was installed: Wait for daemon socket to appear (30-second timeout with 500ms polling)
+7. If CLI symlink was created: Verify `/usr/local/bin/ah` exists
+8. On success:
+   - Show success message with what was completed:
+     - "Daemon installed ✅" (if daemon was installed)
+     - "CLI available at /usr/local/bin/ah ✅" (if symlink was created)
    - Proceed to next step
-7. On failure:
+9. On failure:
    - Show error dialog with troubleshooting steps
    - Offer "Retry" and "Skip for Now" options
 
