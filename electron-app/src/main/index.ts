@@ -38,10 +38,13 @@ import {
   showWebuiErrorNotification,
   setupNotificationIpcHandlers,
 } from './notifications';
-import { checkAndPromptForCliSymlink } from './cli-symlink';
-import { checkAndActivateFskitExtension } from './fskit-extension';
-import { checkAndPromptForDaemonInstall } from './daemon-installer';
-import { buildInfo, longVersionString } from './build-info';
+// These imports are commented out because they're replaced by the onboarding wizard
+// import { checkAndPromptForCliSymlink } from './cli-symlink';
+// import { checkAndActivateFskitExtension } from './fskit-extension';
+// import { checkAndPromptForDaemonInstall } from './daemon-installer';
+// import { buildInfo, longVersionString } from './build-info';
+// NOTE: wizard-window is imported dynamically after userData is set (see below)
+import { createApplicationMenu } from './menu';
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
 (globalThis as any).automationShell = automationShell;
@@ -53,6 +56,15 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // When --automation-mode is present, the app runs as an RPC server over stdio
 // and does not create the normal GUI window.
 const isAutomationMode = process.argv.includes('--automation-mode');
+
+// Check for custom user data directory (used in tests)
+const userDataDirArg = process.argv.find(arg => arg.startsWith('--user-data-dir='));
+if (userDataDirArg) {
+  const userDataPath = userDataDirArg.split('=')[1];
+  app.setPath('userData', userDataPath);
+  // Write to stderr to ensure it's captured (stdout might not be connected yet)
+  process.stderr.write(`[main] Set userData path to: ${userDataPath}\n`);
+}
 
 // ============================================================================
 // Protocol Handler Registration (M4)
@@ -150,6 +162,15 @@ function getProfilePathFromArgs(): string | null {
     return profileArg.substring('--profile-path='.length);
   }
   return null;
+}
+
+// Set userData path early if AH_HOME is set (for tests)
+// This ensures electron-store uses the test directory instead of the user's home directory
+if (!isAutomationMode && process.env.AH_HOME) {
+  const ahHome = process.env.AH_HOME;
+  const userDataPath = join(ahHome, '.config', 'agent-harbor-gui');
+  app.setPath('userData', userDataPath);
+  console.log('[main] Using userData path from AH_HOME:', userDataPath);
 }
 
 // Initialize electron-store for persistent configuration (skip in automation mode)
@@ -729,6 +750,10 @@ app.whenReady().then(async () => {
     // Normal mode: create the main window
     createMainWindow();
 
+    // Create application menu
+    createApplicationMenu();
+    console.log('[main] Application menu initialized');
+
     // Initialize system tray (M5)
     // The tray provides quick access to show window, start/stop WebUI, and quit
     const initialStatus = getWebuiStatus();
@@ -798,28 +823,47 @@ app.whenReady().then(async () => {
       console.warn('[main] Some global shortcuts failed to register:', shortcutsResult.results);
     }
 
-    // Prompt to create /usr/local/bin/ah symlink on first macOS launch (M22)
-    // This is a non-blocking async operation that only runs on macOS when the app
-    // is packaged and launched from /Applications. It respects stored preferences
-    // to avoid repeated prompts.
+    // Setup onboarding wizard IPC handlers (M30)
+    // Import wizard-window dynamically after userData is set
+    const wizardModule = await import('./onboarding-wizard/wizard-window');
+    wizardModule.setupWizardIpcHandlers();
+    console.log('[main] Onboarding wizard IPC handlers initialized');
+
+    // Check if onboarding wizard should be shown on first launch (M30)
+    // This replaces the individual prompts for CLI symlink, FSKit, and daemon
+    // with a unified guided setup experience.
+    wizardModule
+      .shouldShowWizardOnLaunch()
+      .then(async shouldShow => {
+        if (shouldShow) {
+          console.log('[main] First launch detected, showing onboarding wizard');
+          // Show wizard after a brief delay to let the main window settle
+          setTimeout(() => {
+            wizardModule.showWizard().catch(error => {
+              console.error('[main] Failed to show onboarding wizard:', error);
+            });
+          }, 500);
+        } else {
+          console.log('[main] Onboarding already completed, skipping wizard');
+        }
+      })
+      .catch(error => {
+        console.error('[main] Failed to check wizard status:', error);
+      });
+
+    // Legacy individual prompts (will be removed once wizard is fully integrated)
+    // These are now replaced by the unified onboarding wizard above
     if (process.platform === 'darwin') {
-      checkAndPromptForCliSymlink().catch(error => {
-        console.error('[main] CLI symlink check failed:', error);
-      });
-
-      // Activate FSKit extension on first launch from /Applications (macOS only)
-      // This triggers the system extension activation flow which prompts the user
-      // to approve the AgentHarborFS extension in System Settings. Runs only once.
-      checkAndActivateFskitExtension().catch(error => {
-        console.error('[main] FSKit extension activation failed:', error);
-      });
-
-      // Prompt to install ah-fs-snapshots-daemon on first launch (macOS only)
-      // The daemon is required for chroot-based sandboxing. This prompts the user
-      // to install it as a LaunchDaemon system service with administrator privileges.
-      checkAndPromptForDaemonInstall().catch(error => {
-        console.error('[main] Daemon installation check failed:', error);
-      });
+      // NOTE: These are commented out as they're now handled by the wizard
+      // checkAndPromptForCliSymlink().catch(error => {
+      //   console.error('[main] CLI symlink check failed:', error);
+      // });
+      // checkAndActivateFskitExtension().catch(error => {
+      //   console.error('[main] FSKit extension activation failed:', error);
+      // });
+      // checkAndPromptForDaemonInstall().catch(error => {
+      //   console.error('[main] Daemon installation check failed:', error);
+      // });
     }
 
     // Check for deep link URL in command line arguments (Windows/Linux)

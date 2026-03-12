@@ -154,6 +154,157 @@ const server = http.createServer((req, res) => {
 
   // API endpoints return mock data with proper structure
   if (pathname.startsWith('/api/')) {
+    // Onboarding API endpoints (M30)
+    if (pathname === '/api/onboard/status') {
+      // Check if a config file exists in AH_HOME (for test simulation)
+      let onboardingCompleted = false;
+      let currentConfig = null;
+
+      if (process.env.AH_HOME) {
+        const configPath = path.join(process.env.AH_HOME, '.config', 'agent-harbor', 'config.toml');
+        log(`Checking for config at: ${configPath}`);
+        try {
+          if (fs.existsSync(configPath)) {
+            const configContent = fs.readFileSync(configPath, 'utf-8');
+            log(`Found config file, checking onboarding status`);
+            // Simple parsing - check for [onboarding] completed = true
+            if (
+              configContent.includes('[onboarding]') &&
+              configContent.includes('completed = true')
+            ) {
+              onboardingCompleted = true;
+              log('Onboarding marked as completed in config');
+            }
+            // Check for agents in config
+            const agentsMatch = configContent.match(/agents\s*=\s*\[([^\]]+)\]/);
+            if (agentsMatch) {
+              const agents = agentsMatch[1].split(',').map(a => a.trim().replace(/"/g, ''));
+              currentConfig = {
+                agents,
+                multiplexer: undefined,
+              };
+              log(`Found agents in config: ${agents.join(', ')}`);
+            }
+          } else {
+            log('Config file does not exist');
+          }
+        } catch (err) {
+          log(`Error reading config: ${err}`);
+          // Ignore errors, treat as no config
+        }
+      } else {
+        log('AH_HOME not set');
+      }
+
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          onboarding_completed: onboardingCompleted,
+          platform: process.platform,
+          daemon: {
+            installed: false,
+            running: false,
+            plist_path: '/Library/LaunchDaemons/com.agent-harbor.daemon.plist',
+            socket_path: '/var/run/agent-harbor-daemon.sock',
+          },
+          cli_symlink: {
+            exists: false,
+            path: '/usr/local/bin/ah',
+            target: null,
+          },
+          fskit_extension: {
+            activated: false,
+            bundle_id: 'com.agent-harbor.fskit',
+          },
+          multiplexers: [
+            { name: 'tmux', path: '/usr/local/bin/tmux', version: '3.3a' },
+            { name: 'zellij', path: '/usr/local/bin/zellij', version: '0.39.0' },
+          ],
+          agents: [
+            {
+              name: 'codex',
+              installed: true,
+              authenticated: false,
+              config_path: null,
+            },
+            {
+              name: 'claude-code',
+              installed: true,
+              authenticated: true,
+              config_path: '~/.config/claude-code/config.json',
+            },
+          ],
+          current_config: currentConfig,
+        }),
+      );
+      return;
+    }
+
+    if (pathname === '/api/onboard/multiplexers') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          multiplexers: [
+            { id: 'tmux', display_name: 'tmux', version: '3.3a', available: true },
+            { id: 'zellij', display_name: 'Zellij', version: '0.39.0', available: true },
+            { id: 'screen', display_name: 'GNU Screen', version: null, available: false },
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (pathname === '/api/onboard/agents') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          agents: [
+            {
+              id: 'codex',
+              display_name: 'Codex',
+              version: '0.1.0',
+              available: true,
+              authenticated: false,
+            },
+            {
+              id: 'claude-code',
+              display_name: 'Claude Code',
+              version: '1.2.3',
+              available: true,
+              authenticated: true,
+            },
+            {
+              id: 'copilot',
+              display_name: 'Copilot',
+              version: null,
+              available: false,
+              authenticated: false,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    if (pathname === '/api/onboard/select-tools' && req.method === 'POST') {
+      let _body = '';
+      req.on('data', chunk => {
+        _body += chunk.toString();
+      });
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, config_path: '/tmp/test-config.toml' }));
+      });
+      return;
+    }
+
+    if (pathname === '/api/onboard/complete' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true }));
+      return;
+    }
+
+    // Existing API endpoints
     res.writeHead(200, { 'Content-Type': 'application/json' });
 
     // Return properly structured mock data for known endpoints

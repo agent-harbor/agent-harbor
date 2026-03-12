@@ -12,7 +12,7 @@
     "generate-build-info": "node scripts/generate-build-info.mjs",
     "dev": "vite",
     "build": "tsc && electron-builder",
-    "build:dev": "vite build || true",
+    "build:dev": "vite build || true && vite build --config vite.onboarding.config.ts",
     "preview": "vite preview",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 10",
     "format": "prettier --write \"src/**/*.{ts,tsx,json}\"",
@@ -27,7 +27,8 @@
   },
   "dependencies": {
     "electron-store": "^10.0.0",
-    "playwright": "1.57.0"
+    "playwright": "1.57.0",
+    "solid-js": "^1.8.15"
   },
   "devDependencies": {
     "@playwright/test": "1.57.0",
@@ -42,7 +43,8 @@
     "typescript": "5.9.3",
     "vite": "^6.0.3",
     "vite-plugin-electron": "^0.28.8",
-    "vite-plugin-electron-renderer": "^0.14.6"
+    "vite-plugin-electron-renderer": "^0.14.6",
+    "vite-plugin-solid": "^2.10.2"
   },
   "engines": {
     "node": ">=18.0.0",

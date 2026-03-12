@@ -14,6 +14,23 @@ contextBridge.exposeInMainWorld('agentHarborConfig', {
   platform: process.platform,
 });
 
+// Expose Electron APIs for onboarding wizard (M30)
+contextBridge.exposeInMainWorld('electron', {
+  wizardGetState: () => ipcRenderer.invoke('wizard:get-state'),
+  wizardNextStep: () => ipcRenderer.invoke('wizard:next-step'),
+  wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),
+  wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) =>
+    ipcRenderer.invoke('wizard:system-setup', installDaemon, createSymlink),
+  wizardFskitActivated: (activated: boolean) =>
+    ipcRenderer.invoke('wizard:fskit-activated', activated),
+  wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) =>
+    ipcRenderer.invoke('wizard:save-agents', multiplexer, agents),
+  wizardImportCredentials: (agent: string, accountName: string) =>
+    ipcRenderer.invoke('wizard:import-credentials', agent, accountName),
+  wizardComplete: () => ipcRenderer.invoke('wizard:complete'),
+  wizardClose: () => ipcRenderer.invoke('wizard:close'),
+});
+
 contextBridge.exposeInMainWorld('electronAPI', {
   // App information
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
@@ -79,6 +96,21 @@ contextBridge.exposeInMainWorld('electronAPI', {
     title?: string,
   ): Promise<{ success: boolean; error?: string }> =>
     ipcRenderer.invoke('notify-task-completion', taskId, title),
+
+  // Onboarding Wizard IPC (M30)
+  wizardGetState: () => ipcRenderer.invoke('wizard:get-state'),
+  wizardNextStep: () => ipcRenderer.invoke('wizard:next-step'),
+  wizardPreviousStep: () => ipcRenderer.invoke('wizard:previous-step'),
+  wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) =>
+    ipcRenderer.invoke('wizard:system-setup', installDaemon, createSymlink),
+  wizardFskitActivated: (activated: boolean) =>
+    ipcRenderer.invoke('wizard:fskit-activated', activated),
+  wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) =>
+    ipcRenderer.invoke('wizard:save-agents', multiplexer, agents),
+  wizardImportCredentials: (agent: string, accountName: string) =>
+    ipcRenderer.invoke('wizard:import-credentials', agent, accountName),
+  wizardComplete: () => ipcRenderer.invoke('wizard:complete'),
+  wizardClose: () => ipcRenderer.invoke('wizard:close'),
 
   // IPC communication channel (for future WebUI integration)
   send: (channel: string, data: any) => {
@@ -179,10 +211,31 @@ declare global {
       onWebuiStatusUpdate: (callback: (update: WebuiStatusUpdate) => void) => () => void;
       // Native OS Notifications (M6)
       notifyTaskCompletion: (taskId: string, title?: string) => Promise<NotificationResult>;
+      // Onboarding Wizard IPC (M30)
+      wizardGetState: () => Promise<any>;
+      wizardNextStep: () => Promise<any>;
+      wizardPreviousStep: () => Promise<any>;
+      wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) => Promise<any>;
+      wizardFskitActivated: (activated: boolean) => Promise<any>;
+      wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) => Promise<any>;
+      wizardImportCredentials: (agent: string, accountName: string) => Promise<any>;
+      wizardComplete: () => Promise<any>;
+      wizardClose: () => Promise<any>;
       // Legacy IPC communication channel
       send: (channel: string, data: any) => void;
       receive: (channel: string, func: (...args: any[]) => void) => void;
       removeAllListeners: (channel: string) => void;
+    };
+    electron: {
+      wizardGetState: () => Promise<any>;
+      wizardNextStep: () => Promise<any>;
+      wizardPreviousStep: () => Promise<any>;
+      wizardSystemSetup: (installDaemon: boolean, createSymlink: boolean) => Promise<any>;
+      wizardFskitActivated: (activated: boolean) => Promise<any>;
+      wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) => Promise<any>;
+      wizardImportCredentials: (agent: string, accountName: string) => Promise<any>;
+      wizardComplete: () => Promise<any>;
+      wizardClose: () => Promise<any>;
     };
   }
 }

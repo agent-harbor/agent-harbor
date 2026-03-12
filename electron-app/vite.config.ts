@@ -12,6 +12,7 @@
 
 import { defineConfig } from 'vite';
 import electron from 'vite-plugin-electron/simple';
+import solid from 'vite-plugin-solid';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
@@ -46,6 +47,7 @@ const electronPath = resolveElectronCli();
 
 export default defineConfig(({ command }) => ({
   plugins: [
+    solid(),
     electron({
       // vite-plugin-electron will spawn this executable
       ...(electronPath ? { electronPath } : {}),
@@ -64,9 +66,11 @@ export default defineConfig(({ command }) => ({
               external: [
                 'electron',
                 '@agent-harbor/gui-core',
+                'chromium-bidi',
+                /^chromium-bidi/,
                 'playwright',
                 'playwright-core',
-                /^chromium-bidi/,
+                /^playwright\//,
               ],
             },
           },
@@ -86,8 +90,21 @@ export default defineConfig(({ command }) => ({
           },
         },
       },
-      // No renderer build needed - WebUI is loaded from mock server / ah webui
-      // renderer: {},
+      // Renderer build for onboarding wizard (M30)
+      // Main WebUI is loaded from mock server / ah webui, but wizard needs its own build
+      renderer: {
+        entry: 'src/renderer/onboarding/index.html',
+        vite: {
+          build: {
+            outDir: 'dist-electron/renderer/onboarding',
+            rollupOptions: {
+              input: {
+                index: 'src/renderer/onboarding/index.html',
+              },
+            },
+          },
+        },
+      },
     }),
   ],
   // Only configure build for development/preview, disable for production build
