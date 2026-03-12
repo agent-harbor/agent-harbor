@@ -1429,6 +1429,63 @@ EOF
   return 0
 }
 
+# Install ah-fs-snapshots-daemon as a LaunchDaemon on macOS.
+# Uses the daemon's built-in `install` subcommand which handles plist creation,
+# launchctl bootstrap, and socket verification.
+# This function follows the same pattern as setup_snapshot_daemon_systemd_unit_for_nix_profile
+# for Linux, leveraging existing sudo access from the install script.
+setup_snapshot_daemon_launchd_for_macos() {
+  local store_path="${1:-}"
+  local os
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+
+  if [[ "$os" != "darwin" ]]; then
+    return 0
+  fi
+
+  local daemon_bin=""
+  if [[ -n "$store_path" ]] && [[ -x "$store_path/bin/ah-fs-snapshots-daemon" ]]; then
+    daemon_bin="$store_path/bin/ah-fs-snapshots-daemon"
+  elif has_cmd ah-fs-snapshots-daemon; then
+    daemon_bin="$(command -v ah-fs-snapshots-daemon)"
+  else
+    warn "Skipping snapshot daemon LaunchDaemon setup: ah-fs-snapshots-daemon not found"
+    return 0
+  fi
+
+  info "Installing Agent Harbor daemon as LaunchDaemon..."
+
+  # Use the daemon's built-in install subcommand
+  # This handles plist creation, launchctl bootstrap, socket verification
+  if is_root; then
+    if "$daemon_bin" install; then
+      info "✓ Daemon installed successfully"
+      return 0
+    else
+      warn "Failed to install daemon. You can install manually later with:"
+      warn "  sudo ah-fs-snapshots-daemon install"
+      return 0
+    fi
+  else
+    if ! has_cmd sudo; then
+      warn "Skipping snapshot daemon LaunchDaemon setup: sudo is required"
+      return 0
+    fi
+    if ! sudo -v >/dev/null 2>&1; then
+      warn "Skipping snapshot daemon LaunchDaemon setup: sudo authentication failed"
+      return 0
+    fi
+    if sudo "$daemon_bin" install; then
+      info "✓ Daemon installed successfully"
+      return 0
+    else
+      warn "Failed to install daemon. You can install manually later with:"
+      warn "  sudo ah-fs-snapshots-daemon install"
+      return 0
+    fi
+  fi
+}
+
 # Note: Git-based flake installation has been removed.
 # The installer only supports binary cache installation via nix-store.
 # This ensures fast, reproducible installs without requiring source builds.
