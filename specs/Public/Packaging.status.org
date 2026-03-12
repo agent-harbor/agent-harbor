@@ -3463,8 +3463,8 @@
    :END:
 
    Implement a multi-step graphical onboarding wizard in the Electron GUI that
-   guides users through LaunchDaemon installation, FSKit extension activation,
-   and tool selection. Uses REST API endpoints from M29.
+   guides users through system setup (daemon + CLI symlink), FSKit extension
+   activation, and agent configuration. Uses REST API endpoints from M29.
 
    See [[file:Packaging.md][Packaging.md]] §First-Run Onboarding and Setup Wizard → Electron GUI Onboarding Wizard
 
@@ -3482,9 +3482,9 @@
 
 **** Renderer Components (React/SolidJS)
      - [ ] ~welcome-screen.tsx~ - Welcome and introduction
-     - [ ] ~daemon-install-screen.tsx~ - LaunchDaemon installation step
+     - [ ] ~system-setup-screen.tsx~ - System setup (daemon + CLI symlink)
      - [ ] ~fskit-activation-screen.tsx~ - FSKit extension activation guide
-     - [ ] ~tool-selection-screen.tsx~ - Multiplexer and agent selection
+     - [ ] ~agent-setup-screen.tsx~ - Agent selection and credential import
      - [ ] ~completion-screen.tsx~ - "You're all set" confirmation
 
 **** Integration
@@ -3522,21 +3522,22 @@
 
 *** Implementation Details
 
-    Wizard flow:
+    Wizard flow (see [[file:User-Onboarding.md][User-Onboarding.md]] for complete specification):
 
     #+begin_src
     1. Welcome Screen
        - Explains what the wizard will do
        - Shows "Get Started" button
 
-    2. LaunchDaemon Installation (macOS only, skip if installed)
+    2. System Setup (macOS only, skip if daemon installed AND CLI symlink exists)
        - Check daemon status via GET /api/onboard/daemon-status
-       - If not installed:
-         - Explain why admin privileges needed
-         - Show "Install Daemon" button
-         - On click: call daemon-installer.ts installDaemon()
+       - Check CLI symlink: /usr/local/bin/ah exists
+       - If either is missing:
+         - Explain what will be installed (daemon and/or CLI symlink)
+         - Show "Install" button
+         - On click: batch both operations in single osascript call
          - Show progress spinner while waiting
-         - Show success or error message
+         - Show success message with what was completed
        - If installed: Show "✓ Already configured" and skip
 
     3. FSKit Extension Activation (macOS only, skip if activated)
