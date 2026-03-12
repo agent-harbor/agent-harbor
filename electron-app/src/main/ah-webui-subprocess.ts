@@ -401,13 +401,20 @@ export async function startAhWebui(isRestart: boolean = false): Promise<string> 
   lastStartTime = Date.now();
   weSpawnedProcess = true;
 
+  // Determine WebUI assets directory
+  // In packaged app, use bundled assets from resources/webui-static
+  // In dev, let the binary use its default (embedded or dev build)
+  const webuiDir = app.isPackaged
+    ? join(process.resourcesPath, 'webui-static')
+    : process.env.AH_WEBUI_DIR;
+
   // Spawn without --port flag; ah webui will find a port and write PID file
   ahProcess = spawn(ahBinary, ['webui', '--host', '127.0.0.1'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env,
-      // Ensure we use embedded webui assets
-      AH_WEBUI_DIR: undefined,
+      // Point to bundled WebUI assets in packaged app
+      AH_WEBUI_DIR: webuiDir,
     },
   });
 
