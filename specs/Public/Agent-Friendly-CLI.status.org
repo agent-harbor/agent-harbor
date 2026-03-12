@@ -144,6 +144,21 @@
       description: Verifies external task launches stay pinned to the explicit named-instance tmux socket instead of drifting to another active Agent Harbor socket.
       status: passing
 
+    - test_name: apply_instance_runtime_env_sets_shared_state_db_path
+      file: crates/ah-cli/src/tui.rs
+      description: Verifies explicit named instances export a shared local state DB path alongside the pinned tmux socket so CLI launches and the running dashboard discover the same sessions even from agent sandbox environments.
+      status: passing
+
+    - test_name: prefers_binary_that_can_talk_to_explicit_socket
+      file: crates/ah-cli/src/tmux_binary.rs
+      description: Verifies named-instance CLI launches prefer a PATH tmux binary that can query the active Agent Harbor socket instead of only passing an isolated-socket health probe.
+      status: passing
+
+    - test_name: explicit_socket_does_not_force_path_rewrite_when_primary_binary_can_query_it
+      file: crates/ah-cli/src/tmux_binary.rs
+      description: Verifies the explicit-socket tmux selection path leaves PATH unchanged when the primary tmux binary is already compatible with the named instance socket.
+      status: passing
+
     - test_name: enter_on_existing_task_uses_local_db_focus_target_without_tmux_client
       file: crates/ah-tui/tests/task_window_focus_keyboard_tests.rs
       description: Verifies pressing Enter on an externally discovered task card can focus the tmux window and pane recorded in the local DB even when tmux has no current client and must fall back to `select-window`.
@@ -176,6 +191,15 @@
     This unlocks the same auto-discovery behavior for dashboards running
     through the local REST bridge so M1 behavior is consistent across CLI- and
     REST-backed control paths.
+
+    The final named-instance gaps were in CLI runtime setup rather than the
+    dashboard model itself. Explicit `--instance-name` commands now export the
+    same shared local state DB path that the dashboard uses, preventing
+    sandboxed agent shells from writing session state into a different DB tree.
+    CLI startup and `ah task create` also re-evaluate tmux compatibility
+    against the resolved named-instance socket, so OpenClaw-style environments
+    with an inherited older tmux client no longer fail with `server exited
+    unexpectedly` before the dashboard can discover the launched task.
 
 *** Key Source Files
     - crates/ah-tui/src/view_model/agents_selector_model.rs - Dashboard session discovery and live refresh logic.
