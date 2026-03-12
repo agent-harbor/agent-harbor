@@ -216,3 +216,10 @@ impl From<crate::acp::AcpError> for ServerError {
         }
     }
 }
+
+/// Convert onboarding config errors into server errors
+impl From<ah_core::onboard::config::OnboardConfigError> for ServerError {
+    fn from(err: ah_core::onboard::config::OnboardConfigError) -> Self {
+        ServerError::Internal(format!("Onboarding configuration error: {}", err))
+    }
+}

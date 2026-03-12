@@ -1,0 +1,397 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Onboarding endpoints for GUI wizard
+//!
+//! These endpoints expose the shared onboarding logic from ah-core via REST API,
+//! allowing the Electron GUI to use the same backend as the CLI wizard.
+
+use crate::ServerResult;
+use ah_core::onboard::{OnboardingState, UserSelections};
+use axum::extract::Json;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+/// Response for GET /api/onboard/status
+///
+/// Returns comprehensive system state needed to initialize the onboarding wizard.
+#[derive(Serialize, ToSchema)]
+pub struct OnboardStatusResponse {
+    /// Whether onboarding has been completed
+    pub onboarding_completed: bool,
+    /// Platform (darwin, linux, windows)
+    pub platform: String,
+    /// macOS daemon status
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daemon: Option<DaemonStatus>,
+    /// CLI symlink status (macOS)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_symlink: Option<CliSymlinkStatus>,
+    /// FSKit extension status (macOS)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fskit_extension: Option<FskitStatus>,
+    /// Detected terminal multiplexers
+    pub multiplexers: Vec<MultiplexerInfo>,
+    /// Detected AI coding agents
+    pub agents: Vec<AgentInfo>,
+    /// Current configuration from config.toml
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_config: Option<CurrentConfig>,
+}
+
+/// Daemon installation status (macOS only)
+#[derive(Serialize, ToSchema)]
+pub struct DaemonStatus {
+    /// Whether the daemon is installed
+    pub installed: bool,
+    /// Whether the daemon is running
+    pub running: bool,
+    /// Path to LaunchDaemon plist
+    pub plist_path: String,
+    /// Path to daemon socket
+    pub socket_path: String,
+}
+
+/// CLI symlink status (macOS only)
+#[derive(Serialize, ToSchema)]
+pub struct CliSymlinkStatus {
+    /// Whether the symlink exists
+    pub exists: bool,
+    /// Path to the symlink
+    pub path: String,
+    /// Target of the symlink (if exists)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// FSKit extension status (macOS only)
+#[derive(Serialize, ToSchema)]
+pub struct FskitStatus {
+    /// Whether the extension is activated
+    pub activated: bool,
+    /// Bundle ID of the extension
+    pub bundle_id: String,
+}
+
+/// Terminal multiplexer information
+#[derive(Serialize, ToSchema)]
+pub struct MultiplexerInfo {
+    /// Identifier (tmux, zellij, screen)
+    pub name: String,
+    /// Full path to the binary
+    pub path: String,
+    /// Version string
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// AI coding agent information
+#[derive(Serialize, ToSchema)]
+pub struct AgentInfo {
+    /// Agent identifier (codex, claude-code, etc.)
+    pub name: String,
+    /// Whether the agent is installed
+    pub installed: bool,
+    /// Whether the agent is authenticated
+    pub authenticated: bool,
+    /// Path to agent config (if available)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+}
+
+/// Current configuration from config.toml
+#[derive(Serialize, ToSchema)]
+pub struct CurrentConfig {
+    /// Selected multiplexer (null if not set)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multiplexer: Option<String>,
+    /// Selected agents
+    pub agents: Vec<String>,
+}
+
+/// Request for POST /api/onboard/system-setup
+#[derive(Deserialize, ToSchema)]
+pub struct SystemSetupRequest {
+    /// Whether to install the daemon
+    pub install_daemon: bool,
+    /// Whether to create the CLI symlink
+    pub create_cli_symlink: bool,
+}
+
+/// Response for POST /api/onboard/system-setup
+#[derive(Serialize, ToSchema)]
+pub struct SystemSetupResponse {
+    /// Whether the daemon was installed
+    pub daemon_installed: bool,
+    /// Whether the CLI symlink was created
+    pub cli_symlink_created: bool,
+    /// Any errors that occurred
+    pub errors: Vec<String>,
+}
+
+/// Request for POST /api/onboard/select-tools
+#[derive(Deserialize, ToSchema)]
+pub struct SelectToolsRequest {
+    /// Selected multiplexer (null for GUI-only users)
+    #[serde(default)]
+    pub multiplexer: Option<String>,
+    /// Selected agents
+    pub agents: Vec<String>,
+}
+
+/// Response for POST /api/onboard/select-tools
+#[derive(Serialize, ToSchema)]
+pub struct SelectToolsResponse {
+    /// Whether the operation succeeded
+    pub success: bool,
+    /// Path to the config file
+    pub config_path: String,
+}
+
+/// Request for POST /api/onboard/import-credentials
+#[derive(Deserialize, ToSchema)]
+pub struct ImportCredentialsRequest {
+    /// Agent identifier (codex, claude-code, etc.)
+    pub agent: String,
+    /// Account name for the credentials
+    pub account_name: String,
+}
+
+/// Response for POST /api/onboard/import-credentials
+#[derive(Serialize, ToSchema)]
+pub struct ImportCredentialsResponse {
+    /// Whether the operation succeeded
+    pub success: bool,
+    /// Path from which credentials were imported
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported_from: Option<String>,
+}
+
+/// Response for POST /api/onboard/complete
+#[derive(Serialize, ToSchema)]
+pub struct CompleteResponse {
+    /// Whether the operation succeeded
+    pub success: bool,
+    /// Timestamp when onboarding was completed
+    pub onboarding_completed_at: String,
+}
+
+/// GET /api/onboard/status - Get comprehensive onboarding status
+///
+/// Returns all information needed to initialize the onboarding wizard, including
+/// detected tools, system status, and current configuration.
+#[utoipa::path(
+    get,
+    path = "/api/onboard/status",
+    responses(
+        (status = 200, description = "Onboarding status", body = OnboardStatusResponse)
+    ),
+    tag = "onboarding"
+)]
+pub async fn get_status() -> ServerResult<Json<OnboardStatusResponse>> {
+    let state = OnboardingState::detect().await?;
+
+    // Determine platform
+    let platform = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "unknown"
+    }
+    .to_string();
+
+    // Convert multiplexers
+    let multiplexers = state
+        .multiplexers
+        .iter()
+        .filter(|m| m.available)
+        .map(|m| MultiplexerInfo {
+            name: m.id.clone(),
+            path: format!("/usr/bin/{}", m.id), // Placeholder - TODO: store actual path
+            version: m.version.clone(),
+        })
+        .collect();
+
+    // Convert agents
+    let agents = state
+        .agents
+        .iter()
+        .map(|a| AgentInfo {
+            name: a.id.clone(),
+            installed: a.available,
+            authenticated: a.authenticated,
+            config_path: None, // TODO: Add config_path to DetectedAgent
+        })
+        .collect();
+
+    // Convert current config
+    let current_config = state.current_selections.as_ref().map(|sel| CurrentConfig {
+        multiplexer: if sel.multiplexer.is_empty() {
+            None
+        } else {
+            Some(sel.multiplexer.clone())
+        },
+        agents: sel.agents.clone(),
+    });
+
+    // macOS-specific status (placeholders for now)
+    let (daemon, cli_symlink, fskit_extension) = if cfg!(target_os = "macos") {
+        (
+            Some(DaemonStatus {
+                installed: state.daemon_installed,
+                running: false, // TODO: Check if daemon is running
+                plist_path: "/Library/LaunchDaemons/com.agentharbor.daemon.plist".to_string(),
+                socket_path: "~/Library/Caches/agent-harbor/run/agentfsd/ah-fs-snapshots-daemon"
+                    .to_string(),
+            }),
+            Some(CliSymlinkStatus {
+                exists: state.cli_symlink_exists,
+                path: "/usr/local/bin/ah".to_string(),
+                target: None, // TODO: Read symlink target
+            }),
+            Some(FskitStatus {
+                activated: state.fskit_activated,
+                bundle_id: "com.agentharbor.AgentFSKitExtension".to_string(),
+            }),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    // TODO: Determine if onboarding is completed
+    let onboarding_completed = current_config.is_some()
+        && current_config.as_ref().map(|c| !c.agents.is_empty()).unwrap_or(false);
+
+    Ok(Json(OnboardStatusResponse {
+        onboarding_completed,
+        platform,
+        daemon,
+        cli_symlink,
+        fskit_extension,
+        multiplexers,
+        agents,
+        current_config,
+    }))
+}
+
+/// POST /api/onboard/system-setup - Install daemon and/or create CLI symlink
+///
+/// Performs macOS-specific system setup operations. This endpoint is only relevant
+/// on macOS platforms.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/system-setup",
+    request_body = SystemSetupRequest,
+    responses(
+        (status = 200, description = "System setup completed", body = SystemSetupResponse),
+        (status = 501, description = "Not implemented on this platform")
+    ),
+    tag = "onboarding"
+)]
+pub async fn system_setup(
+    Json(_req): Json<SystemSetupRequest>,
+) -> ServerResult<Json<SystemSetupResponse>> {
+    // TODO: Implement daemon installation and CLI symlink creation
+    // For now, return unimplemented on all platforms
+    if !cfg!(target_os = "macos") {
+        return Err(crate::ServerError::NotImplemented(
+            "System setup is only available on macOS".to_string(),
+        ));
+    }
+
+    // Placeholder implementation
+    Ok(Json(SystemSetupResponse {
+        daemon_installed: false,
+        cli_symlink_created: false,
+        errors: vec!["System setup not yet implemented".to_string()],
+    }))
+}
+
+/// POST /api/onboard/select-tools - Persist multiplexer and agent selections
+///
+/// Saves user selections to the configuration file.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/select-tools",
+    request_body = SelectToolsRequest,
+    responses(
+        (status = 200, description = "Selections saved", body = SelectToolsResponse),
+        (status = 400, description = "Invalid request")
+    ),
+    tag = "onboarding"
+)]
+pub async fn select_tools(
+    Json(req): Json<SelectToolsRequest>,
+) -> ServerResult<Json<SelectToolsResponse>> {
+    // Validate request
+    if req.agents.is_empty() {
+        return Err(crate::ServerError::BadRequest(
+            "At least one agent must be selected".to_string(),
+        ));
+    }
+
+    // Create UserSelections
+    let selections = UserSelections {
+        multiplexer: req.multiplexer.unwrap_or_default(),
+        agents: req.agents,
+    };
+
+    // Persist selections
+    ah_core::onboard::persist_selections(&selections)?;
+
+    // Get config path
+    let config_path = ah_core::onboard::user_config_path().to_string_lossy().to_string();
+
+    Ok(Json(SelectToolsResponse {
+        success: true,
+        config_path,
+    }))
+}
+
+/// POST /api/onboard/import-credentials - Import credentials from system locations
+///
+/// Attempts to import credentials for the specified agent from known system locations.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/import-credentials",
+    request_body = ImportCredentialsRequest,
+    responses(
+        (status = 200, description = "Credentials imported", body = ImportCredentialsResponse),
+        (status = 404, description = "No credentials found"),
+        (status = 400, description = "Invalid request")
+    ),
+    tag = "onboarding"
+)]
+pub async fn import_credentials(
+    Json(_req): Json<ImportCredentialsRequest>,
+) -> ServerResult<Json<ImportCredentialsResponse>> {
+    // TODO: Implement credential import using ah-credentials
+    // For now, return not implemented
+    Ok(Json(ImportCredentialsResponse {
+        success: false,
+        imported_from: None,
+    }))
+}
+
+/// POST /api/onboard/complete - Mark onboarding as completed
+///
+/// Records that the onboarding process has been completed successfully.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/complete",
+    responses(
+        (status = 200, description = "Onboarding marked complete", body = CompleteResponse)
+    ),
+    tag = "onboarding"
+)]
+pub async fn complete() -> ServerResult<Json<CompleteResponse>> {
+    // TODO: Implement marking onboarding as complete in config
+    // For now, just return success with current timestamp
+    Ok(Json(CompleteResponse {
+        success: true,
+        onboarding_completed_at: chrono::Utc::now().to_rfc3339(),
+    }))
+}

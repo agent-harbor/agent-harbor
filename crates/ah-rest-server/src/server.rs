@@ -304,13 +304,33 @@ impl Server {
                 delete(handlers::starting_points::delete_starting_point),
             );
 
+        // Onboarding routes (separate from /api/v1 namespace)
+        let onboard_routes = Router::new()
+            .route("/onboard/status", get(handlers::onboard::get_status))
+            .route(
+                "/onboard/system-setup",
+                post(handlers::onboard::system_setup),
+            )
+            .route(
+                "/onboard/select-tools",
+                post(handlers::onboard::select_tools),
+            )
+            .route(
+                "/onboard/import-credentials",
+                post(handlers::onboard::import_credentials),
+            )
+            .route("/onboard/complete", post(handlers::onboard::complete));
+
         // OpenAPI routes
         let openapi_routes = Router::new()
             .route("/openapi.json", get(handlers::openapi::openapi_spec))
             .route("/docs/", get(handlers::openapi::swagger_ui));
 
         // Combine all routes
-        let mut router = Router::new().nest("/api/v1", api_routes).nest("/", openapi_routes);
+        let mut router = Router::new()
+            .nest("/api/v1", api_routes)
+            .nest("/api", onboard_routes)
+            .nest("/", openapi_routes);
 
         // Add mock control routes if available (E2E testing)
         if let Some(mock_state) = &state.mock_control_state {
