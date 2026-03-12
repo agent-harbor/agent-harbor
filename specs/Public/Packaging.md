@@ -609,21 +609,281 @@ See Packaging.status.org:
 
 ## Install Script Specification
 
-**Script Location:** `install/install-nix.sh`
+**Canonical Script:** `install/install.sh` (available at `https://install.agent-harbor.com/install.sh`)
 
-The install script provides automated setup via `curl | bash`. The script is an implementation of this specification—when this spec changes, the script implementation changes in response.
+The install script provides automated setup via `curl | bash`. Users choose between **Nix** (binary cache, all agents included) or **native** (system package manager, minimal footprint) installation methods.
+
+The script is an implementation of this specification—when this spec changes, the script implementation changes in response.
 
 ### Design Principles
 
-- **Leverage existing sudo**: Users already provide `sudo` for system-level tasks; use it to minimize redundant privilege prompts
-- **Platform-aware**: Adapt behavior based on OS (Linux vs macOS)
+- **User choice**: Prompt for installation method (Nix vs native) if not specified via flag
+- **Leverage existing sudo**: Use `sudo` for system-level tasks to minimize redundant privilege prompts
+- **Platform-aware**: Adapt behavior based on OS (Linux vs macOS) and chosen method
 - **Idempotent**: Safe to run multiple times; detect and skip existing installations
 - **Graceful degradation**: If optional components fail, continue installation with warnings
 - **Clear next steps**: Guide user to appropriate onboarding flow after installation
 
-### Linux Installation Flow
+### Installation Method Selection
 
-When the install script runs on Linux:
+**Platform-specific behavior:**
+
+- **Linux**: User chooses between Nix (binary cache, all agents) or native (system package manager)
+- **macOS**: Always uses DMG/app bundle (no Nix required, binaries bundled in app)
+
+**Command-line flags (Linux only):**
+
+```bash
+curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix     # Nix installation
+curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --native  # Native packages
+curl -fsSL https://install.agent-harbor.com/install.sh | bash                 # Interactive prompt
+```
+
+**Interactive prompt (Linux, no flag provided):**
+
+```
+Choose installation method:
+
+  1) Nix Installation (recommended)
+     • Fast: Pre-built binaries from cache (seconds, not minutes)
+     • Complete: Includes ALL AI coding agents (Claude Code, Goose, Gemini, OpenCode, etc.)
+     • Isolated: Installed in /nix, doesn't interfere with system packages
+     • Requires: Installing Nix package manager (~1GB storage)
+
+  2) Native Installation
+     • Familiar: Uses your system's package manager (APT, YUM, DNF, etc.)
+     • Minimal: Agent Harbor only, install agents separately
+     • No extra package manager required
+
+Enter choice [1-2]:
+```
+
+Default: Option 1 (Nix)
+
+---
+
+### Nix Installation Flow (Linux Only)
+
+1. **Check for existing installation**
+   - If `ah` is already in PATH and working: Prompt "Already installed. Reinstall? [y/N]"
+   - Default: Skip installation
+
+2. **Install Nix package manager** (if not present)
+   - Run Nix installer: `sh <(curl -L https://nixos.org/nix/install) --daemon`
+   - Requires `sudo` for multi-user installation
+   - Update PATH to include Nix
+
+3. **Install Agent Harbor from binary cache**
+   - Download pre-built binaries from Cachix binary cache
+   - Install `ah` CLI binary
+   - Install `ah-fs-snapshots-daemon` binary
+   - Install all AI coding agents (Claude Code, Goose, Gemini, OpenCode, etc.)
+   - Set up shell completions (bash, zsh, fish)
+   - Add to PATH
+
+4. **Install daemon as systemd service**
+   - Function: `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
+   - Generate systemd unit file
+   - Copy to `/etc/systemd/system/ah-fs-snapshots-daemon.service` with `sudo`
+   - Run `sudo systemctl daemon-reload`
+
+5. **Install tmux** (if needed)
+   - Check if tmux is installed: `which tmux`
+   - If not found: Detect package manager and install via `sudo <pkg-mgr> install tmux` (with user confirmation)
+   - If installation fails: Print warning, continue
+
+6. **Print completion message**
+
+   ```
+   ╭─────────────────────────────────────────╮
+   │  Agent Harbor installation complete! ✅  │
+   ╰─────────────────────────────────────────╯
+
+   Next steps:
+     1. Enable and start the daemon:
+        sudo systemctl enable --now ah-fs-snapshots-daemon
+
+     2. Run onboarding wizard:
+        ah onboard
+
+     3. Launch TUI dashboard:
+        ah tui
+
+   For help: ah --help
+   ```
+
+**Exit status:**
+
+- `0` - Installation succeeded
+- `1` - Installation failed
+
+---
+
+### Native Installation Flow (Option 2)
+
+When user selects native installation, behavior depends on platform and detected package manager.
+
+#### Linux (APT/DNF/YUM/APK/Pacman)
+
+1. **Detect package manager**
+   - Debian/Ubuntu: `apt`
+   - Fedora: `dnf`
+   - RHEL/CentOS/Rocky/AlmaLinux: `yum`
+   - Alpine: `apk`
+   - Arch/Manjaro: `pacman`
+   - openSUSE: `zypper`
+
+2. **Add repository and GPG key**
+   - Download GPG public key from repository URL
+   - Add to system keyring
+   - Add Agent Harbor repository to package manager sources:
+     - APT: `/etc/apt/sources.list.d/agent-harbor.list`
+     - YUM/DNF: `/etc/yum.repos.d/agent-harbor.repo`
+     - APK: `/etc/apk/repositories`
+     - Pacman: `/etc/pacman.conf`
+
+3. **Update package lists**
+   - APT: `sudo apt-get update`
+   - DNF: `sudo dnf makecache`
+   - YUM: `sudo yum makecache`
+   - APK: `sudo apk update`
+   - Pacman: `sudo pacman -Sy`
+
+4. **Install Agent Harbor package**
+   - Install package: `sudo <pkg-mgr> install agent-harbor tmux`
+   - Package includes:
+     - `ah` CLI binary
+     - `ah-fs-snapshots-daemon` binary
+     - Systemd unit file (auto-installed by package manager)
+     - Shell completions
+
+5. **Start daemon**
+   - Systemd unit is installed by package
+   - Daemon can be enabled and started: `sudo systemctl enable --now ah-fs-snapshots-daemon`
+
+6. **Print completion message**
+
+   ```
+   ╭─────────────────────────────────────────╮
+   │  Agent Harbor installation complete! ✅  │
+   ╰─────────────────────────────────────────╯
+
+   Next steps:
+     1. Enable and start the daemon:
+        sudo systemctl enable --now ah-fs-snapshots-daemon
+
+     2. Run onboarding wizard:
+        ah onboard
+
+     3. Launch TUI dashboard:
+        ah tui
+
+   For help: ah --help
+   ```
+
+#### macOS (DMG/App Bundle)
+
+**Note:** macOS installation uses the app bundle approach. CLI binaries (`ah`, `ah-fs-snapshots-daemon`) are bundled inside the app at `/Applications/Agent Harbor.app/Contents/Resources/cli/`. No Nix installation required.
+
+1. **Check prerequisites**
+   - Verify Homebrew is installed (required for tmux)
+   - If not: Print install instructions and exit
+
+2. **Detect architecture**
+   - `arm64` (Apple Silicon) or `x86_64` (Intel)
+
+3. **Download Agent Harbor DMG**
+   - URL: `https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-{arch}.dmg`
+   - Or version-specific: `https://downloads.agent-harbor.com/macos/v{version}/AgentHarbor-{version}-{arch}.dmg`
+   - Save to temp directory
+
+4. **Mount DMG**
+   - Execute: `hdiutil attach /tmp/AgentHarbor.dmg -nobrowse -readonly`
+   - Find mount point
+
+5. **Install app bundle to /Applications**
+   - Copy `Agent Harbor.app` from mounted DMG to `/Applications/`
+   - App bundle contains:
+     - Electron GUI app
+     - CLI binaries in `Contents/Resources/cli/`:
+       - `ah-arm64` / `ah-x64`
+       - `ah-fs-snapshots-daemon-arm64` / `ah-fs-snapshots-daemon-x64`
+     - FSKit extension in `Contents/Extensions/`
+   - Use `sudo` if `/Applications` not writable
+   - Remove existing installation if present
+
+6. **Install daemon as LaunchDaemon** (using existing sudo)
+   - Locate daemon binary from app bundle:
+     - `/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon-{arch}`
+   - Execute: `sudo "$daemon_bin" install`
+     - Daemon handles plist creation
+     - Runs `launchctl bootstrap`
+     - Waits for socket verification (30s timeout)
+   - On success: Daemon installed and running
+   - On failure: Print warning with manual install instructions
+
+7. **Create CLI symlink**
+   - Symlink `ah` binary from app bundle to `/usr/local/bin/ah`:
+     ```bash
+     sudo ln -sf '/Applications/Agent Harbor.app/Contents/Resources/cli/ah-{arch}' /usr/local/bin/ah
+     ```
+   - Allows running `ah` from terminal without full path
+
+8. **Install tmux** (if needed)
+   - Check if tmux is installed: `which tmux`
+   - If not and Homebrew is available: `brew install tmux`
+   - If Homebrew not available: Print install instructions
+
+9. **Unmount DMG**
+   - Execute: `hdiutil detach {mount_point} -quiet`
+
+10. **Prompt to launch GUI app**
+
+    ```
+    ╭──────────────────────────────────────────╮
+    │  Agent Harbor installation complete! ✅   │
+    ╰──────────────────────────────────────────╯
+
+    Agent Harbor has been installed to:
+      /Applications/Agent Harbor.app
+
+    The daemon has been installed and is running.
+    CLI is available at: /usr/local/bin/ah
+
+    Launch Agent Harbor now? [Y/n]:
+    ```
+
+    **User input handling:**
+    - Default choice: **Yes** (pressing Enter launches app)
+    - Accepted inputs for "Yes": `Y`, `y`, `yes`, `YES`, `<Enter>`
+    - Accepted inputs for "No": `N`, `n`, `no`, `NO`
+    - Invalid input: Re-prompt
+
+11a. **If user chooses Yes:** - Execute: `open -a "Agent Harbor"` - Print: "Opening Agent Harbor..." - GUI app launches - GUI wizard runs remaining onboarding steps: - Daemon installation step is skipped (already installed) - FSKit extension activation (cannot be automated) - Agent setup (credential import, selection) - Completion
+
+11b. **If user chooses No:** - Print next steps:
+
+````
+You can launch Agent Harbor anytime from:
+• Applications folder (Finder)
+• Spotlight (⌘+Space, type "Agent Harbor")
+• Command line: open -a "Agent Harbor"
+
+      Or run CLI onboarding wizard:
+        ah onboard
+
+      Then launch TUI dashboard:
+        ah tui
+
+      For help: ah --help
+      ```
+
+**Exit status:**
+
+- `0` - Installation succeeded
+- `1` - Installation failed
+
+---
 
 1. **Check for existing installation**
    - If `ah` is already in PATH and working: Prompt "Already installed. Reinstall? [y/N]"
@@ -702,68 +962,70 @@ When the install script runs on Linux:
 When the install script runs on macOS:
 
 1. **Check for existing installation**
-   - If `ah` is already in PATH and working: Prompt "Already installed. Reinstall? [y/N]"
-   - Default: Skip installation
+- If `ah` is already in PATH and working: Prompt "Already installed. Reinstall? [y/N]"
+- Default: Skip installation
 
 2. **Install Nix package manager** (if not present)
-   - Run Nix installer for macOS
-   - Update PATH
+- Run Nix installer for macOS
+- Update PATH
 
 3. **Download and install Agent Harbor.app**
-   - Download `Agent Harbor.app` from release artifacts
-   - Verify code signature (if available)
-   - Use `sudo` to copy to `/Applications/Agent Harbor.app`
-   - Set ownership and permissions
+- Download `Agent Harbor.app` from release artifacts
+- Verify code signature (if available)
+- Use `sudo` to copy to `/Applications/Agent Harbor.app`
+- Set ownership and permissions
 
 4. **Install CLI tools from binary cache**
-   - Install `ah` CLI binary
-   - Install `ah-fs-snapshots-daemon` binary
-   - Set up shell completions
-   - Add to PATH
+- Install `ah` CLI binary
+- Install `ah-fs-snapshots-daemon` binary
+- Set up shell completions
+- Add to PATH
 
 5. **Install daemon as LaunchDaemon** (using existing sudo)
-   - Function: `setup_snapshot_daemon_launchd_for_macos()`
-   - Locate `ah-fs-snapshots-daemon` binary
-   - Execute: `sudo "$daemon_bin" install`
-     - Delegates to daemon's built-in install subcommand
-     - Creates `/Library/LaunchDaemons/com.agentharbor.daemon.plist`
-     - Runs `launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist`
-     - Waits for daemon socket to appear (30-second timeout)
-   - On success: Print "✓ Daemon installed and running"
-   - On failure: Print warning with manual install instructions:
-     ```
-     Warning: Daemon installation failed
-     You can install it manually later:
-       sudo ah-fs-snapshots-daemon install
-     ```
+- Function: `setup_snapshot_daemon_launchd_for_macos()`
+- Locate `ah-fs-snapshots-daemon` binary
+- Execute: `sudo "$daemon_bin" install`
+  - Delegates to daemon's built-in install subcommand
+  - Creates `/Library/LaunchDaemons/com.agentharbor.daemon.plist`
+  - Runs `launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist`
+  - Waits for daemon socket to appear (30-second timeout)
+- On success: Print "✓ Daemon installed and running"
+- On failure: Print warning with manual install instructions:
+  ```
+  Warning: Daemon installation failed
+  You can install it manually later:
+    sudo ah-fs-snapshots-daemon install
+  ```
 
 6. **Install tmux** (if needed)
-   - Check if tmux is installed
-   - If not found and Homebrew is available:
-     - Prompt: "Install tmux via Homebrew? [Y/n]"
-     - Run: `brew install tmux`
-   - If Homebrew not available: Print install instructions for tmux
+- Check if tmux is installed
+- If not found and Homebrew is available:
+  - Prompt: "Install tmux via Homebrew? [Y/n]"
+  - Run: `brew install tmux`
+- If Homebrew not available: Print install instructions for tmux
 
 7. **Prompt to launch GUI app**
 
-   ```
-   ╭──────────────────────────────────────────╮
-   │  Agent Harbor installation complete! ✅   │
-   ╰──────────────────────────────────────────╯
+````
 
-   Agent Harbor has been installed to:
-     /Applications/Agent Harbor.app
+╭──────────────────────────────────────────╮
+│ Agent Harbor installation complete! ✅ │
+╰──────────────────────────────────────────╯
 
-   The daemon has been installed and is running.
+Agent Harbor has been installed to:
+/Applications/Agent Harbor.app
 
-   Launch Agent Harbor now? [Y/n]:
-   ```
+The daemon has been installed and is running.
 
-   **User input handling:**
-   - Default choice: **Yes** (pressing Enter launches app)
-   - Accepted inputs for "Yes": `Y`, `y`, `yes`, `YES`, `<Enter>`
-   - Accepted inputs for "No": `N`, `n`, `no`, `NO`
-   - Invalid input: Re-prompt
+Launch Agent Harbor now? [Y/n]:
+
+```
+
+**User input handling:**
+- Default choice: **Yes** (pressing Enter launches app)
+- Accepted inputs for "Yes": `Y`, `y`, `yes`, `YES`, `<Enter>`
+- Accepted inputs for "No": `N`, `n`, `no`, `NO`
+- Invalid input: Re-prompt
 
 8a. **If user chooses Yes:**
 
@@ -771,29 +1033,31 @@ When the install script runs on macOS:
 - Print: "Opening Agent Harbor..."
 - GUI app launches
 - GUI wizard runs remaining onboarding steps:
-  - Daemon installation step is skipped (already installed)
-  - FSKit extension activation (cannot be automated)
-  - Agent setup (credential import, selection)
-  - Completion
+- Daemon installation step is skipped (already installed)
+- FSKit extension activation (cannot be automated)
+- Agent setup (credential import, selection)
+- Completion
 
 8b. **If user chooses No:**
 
 - Print next steps:
 
-  ```
-  You can launch Agent Harbor anytime from:
-    • Applications folder (Finder)
-    • Spotlight (⌘+Space, type "Agent Harbor")
-    • Command line: open -a "Agent Harbor"
+```
 
-  Or run CLI onboarding wizard:
-    ah onboard
+You can launch Agent Harbor anytime from:
+• Applications folder (Finder)
+• Spotlight (⌘+Space, type "Agent Harbor")
+• Command line: open -a "Agent Harbor"
 
-  Then launch TUI dashboard:
-    ah tui
+Or run CLI onboarding wizard:
+ah onboard
 
-  For help: ah --help
-  ```
+Then launch TUI dashboard:
+ah tui
+
+For help: ah --help
+
+```
 
 **Exit status:**
 
@@ -805,14 +1069,14 @@ When the install script runs on macOS:
 When the GUI app is launched (either by install script or manually):
 
 1. **Detect install script completion:**
-   - Check if daemon is running: `GET /api/onboard/daemon-status`
-   - If `installed && running`: Daemon was installed by install script
+ - Check if daemon is running: `GET /api/onboard/daemon-status`
+ - If `installed && running`: Daemon was installed by install script
 
 2. **Adapt wizard flow:**
-   - **Skip daemon installation step**
-   - Show notification: "✓ Daemon configured during installation"
-   - Proceed to FSKit activation (macOS only)
-   - Proceed to agent setup
+ - **Skip daemon installation step**
+ - Show notification: "✓ Daemon configured during installation"
+ - Proceed to FSKit activation (macOS only)
+ - Proceed to agent setup
 
 This prevents redundant daemon installation prompts for install script users.
 
@@ -874,20 +1138,20 @@ sign nested bundles and executables first, then the containing bundle. Do **not*
 - **Setup**: `just user-setup` auto-detects the certificate and sets `CODESIGN_IDENTITY`
 - **Signing tool**: `codesign` (Apple's native tool, requires GUI session context)
 - **Notarization**: `just notarize-local` using `rcodesign` with App Store Connect API key
-  - Credentials: `NOTARY_API_KEY` (base64 .p8), `NOTARY_API_KEY_ID`, `NOTARY_API_ISSUER_ID`
-  - Pipeline: build → sign → DMG → `rcodesign notary-submit --staple` → verify
+- Credentials: `NOTARY_API_KEY` (base64 .p8), `NOTARY_API_KEY_ID`, `NOTARY_API_ISSUER_ID`
+- Pipeline: build → sign → DMG → `rcodesign notary-submit --staple` → verify
 
 ### CI (Production)
 
 - **Certificate**: Developer ID Application (from GitHub Secrets, PEM format)
 - **Signing tool**: `rcodesign` (Rust tool — avoids Keychain/GUI session issues on
-  headless nix-darwin CI runners where Apple's `codesign` fails with "no identity found")
+headless nix-darwin CI runners where Apple's `codesign` fails with "no identity found")
 - **Notarization**: `xcrun notarytool submit --wait` (Apple's tool, uses App Store
-  Connect API key from Secrets)
+Connect API key from Secrets)
 - **Stapling**: `xcrun stapler staple` embeds the notarization ticket for offline
-  Gatekeeper verification
+Gatekeeper verification
 - **`--for-notarization` flag**: Tells rcodesign to add hardened runtime + timestamp
-  (equivalent to `codesign --options runtime --timestamp`)
+(equivalent to `codesign --options runtime --timestamp`)
 
 **Note:** There is a plan to unify local and CI pipelines so both use `rcodesign` for
 signing and `rcodesign notary-submit --staple` for notarization. See
@@ -1014,9 +1278,9 @@ guarantee the Nix store-path flow.
 Publishing is handled by `.github/workflows/nix-ci.yml`:
 
 - On `main`, `build-install-script` redeploys the production installer on
-  `https://install.agent-harbor.com`.
+`https://install.agent-harbor.com`.
 - On pull requests, the same job deploys preview installers to
-  `https://agent-harbor-install.pages.dev` and branch-specific preview subdomains.
+`https://agent-harbor-install.pages.dev` and branch-specific preview subdomains.
 
 ---
 
@@ -1041,3 +1305,4 @@ Publishing is handled by `.github/workflows/nix-ci.yml`:
 | `.github/workflows/release.yml`                             | CI release pipeline (all platforms)                                          |
 | `apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift` | First-launch `/usr/local/bin/ah` symlink (SwiftUI, to be ported to Electron) |
 | `adapters/macos/xcode/AgentFSKitExtension/`                 | FSKit extension source and entitlements                                      |
+```
