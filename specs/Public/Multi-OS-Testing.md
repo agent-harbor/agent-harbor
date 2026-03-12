@@ -85,9 +85,79 @@ ah agent followers run --tag os=windows -- build
 ah agent followers run --host win-12 -- lint
 ```
 
+### REST API Integration for Fleet Task Control
+
+The REST API provides comprehensive fleet task control through the `POST /api/v1/tasks` endpoint. See [REST Service API](REST-Service/API.md) for the full specification.
+
+#### Fleet Shape Specification
+
+When creating a task, clients specify fleet requirements via the `fleet` field:
+
+```json
+{
+  "prompt": "Run cross-platform tests",
+  "fleet": {
+    "mode": "multi-os",
+    "shape": {
+      "linux": { "min": 1, "max": 2 },
+      "macos": { "min": 1, "max": 1 },
+      "windows": { "min": 0, "max": 1 }
+    },
+    "requiredHosts": ["linux-build-01"],
+    "leader": { "os": "linux" }
+  }
+}
+```
+
+Fleet configuration options:
+
+- **`mode`**: `"single"` (default) or `"multi-os"` for fleet execution
+- **`shape`**: OS requirements with `min` (hard requirement) and `max` (soft limit) counts
+- **`requiredHosts`**: Specific hosts that MUST participate (hard requirement)
+- **`optionalHosts`**: Specific hosts to include if available (soft requirement)
+- **`leader`**: Leader selection by `os` preference or specific `host`
+
+#### Fleet Assignment
+
+When a task is created successfully, the response includes the fleet assignment:
+
+```json
+{
+  "session_ids": ["01HVZ..."],
+  "fleet": {
+    "leader": { "name": "linux-build-01", "os": "linux", "assignment": "required" },
+    "followers": [{ "name": "macos-arm64-01", "os": "macos", "assignment": "shape" }]
+  }
+}
+```
+
+#### Availability Checking
+
+Before creating a task, clients can check fleet availability:
+
+- `GET /api/v1/executors/fleet-availability` → Current executor status by OS
+- `POST /api/v1/executors/fleet-availability/check` → Validate if a shape can be satisfied
+
+This enables UIs to show users which executors are available and warn if requirements cannot be met.
+
+#### Error Handling
+
+When fleet requirements cannot be satisfied, the server returns `409 Conflict`:
+
+```json
+{
+  "type": "https://docs.agent-harbor.com/errors/fleet-requirements-unmet",
+  "title": "Fleet requirements cannot be satisfied",
+  "status": 409,
+  "detail": "Required minimum of 1 macOS host but none available",
+  "requirements": {
+    "unmet": [{ "os": "macos", "required": 1, "available": 0 }]
+  }
+}
+```
+
 ### REST Observability (control‑plane)
 
-- `GET /api/v1/sessions/{id}/info` → session summary including current fleet membership (server view), health, and endpoints.
 - `GET /api/v1/sessions/{id}/info` → session summary including current fleet membership (server view), health, and endpoints.
 - Control‑plane: the leader uses QUIC to push `fence*` and `host*` events; the server rebroadcasts via the session SSE stream.
 

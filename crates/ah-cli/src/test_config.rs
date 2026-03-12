@@ -126,9 +126,32 @@ pub fn get_zfs_test_mount_point() -> Result<std::path::PathBuf, anyhow::Error> {
 
     if mountpoint.is_empty() || mountpoint == "-" {
         return Err(anyhow::anyhow!(
-            "ZFS dataset {} is not mounted or mountpoint is invalid",
+            "ZFS dataset {} has no mountpoint configured",
             dataset_path
         ));
+    }
+
+    // Verify the dataset is actually mounted, not just that a mountpoint is
+    // configured.  The `mountpoint` property returns a path even when the
+    // dataset is not mounted — if the directory happens to exist on the root
+    // filesystem, the test would silently run against the wrong backend
+    // (e.g., git instead of ZFS).
+    let mounted_output = Command::new("zfs")
+        .args(["get", "-H", "-o", "value", "mounted", &dataset_path])
+        .output()?;
+
+    if mounted_output.status.success() {
+        let mounted = String::from_utf8(mounted_output.stdout)?.trim().to_string();
+        if mounted != "yes" {
+            return Err(anyhow::anyhow!(
+                "ZFS dataset {} has mountpoint {} but is not mounted (mounted={}). \
+                 Run 'sudo zfs mount {}' or 'just create-test-filesystems'",
+                dataset_path,
+                mountpoint,
+                mounted,
+                dataset_path
+            ));
+        }
     }
 
     Ok(std::path::PathBuf::from(mountpoint))

@@ -108,7 +108,12 @@ fn make_registry(rt: &tokio::runtime::Runtime) -> (Arc<RepositoryRegistry>, Name
 
 fn proptest_config() -> ProptestConfig {
     ProptestConfig {
-        cases: std::env::var("PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(256),
+        // Default to 64 cases (not 256) because each case creates a fresh
+        // tokio runtime + on-disk SQLite database with migrations — much
+        // heavier per-case I/O than in-memory fuzz tests.  256 cases took
+        // ~45 s locally but exceeded the 120 s nextest timeout under CI
+        // shard contention.  Override via PROPTEST_CASES for deeper runs.
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|s| s.parse().ok()).unwrap_or(64),
         max_shrink_iters: 2048,
         ..ProptestConfig::default()
     }

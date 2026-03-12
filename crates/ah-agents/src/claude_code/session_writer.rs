@@ -415,9 +415,9 @@ fn format_timestamp(dt: DateTime<Utc>) -> String {
 ///
 /// The encoded path string suitable for use in a directory name.
 fn encode_project_path(path: &Path) -> String {
-    // Convert path to string and replace / with -
+    // Convert path to string and replace path separators and drive letter colons with -
     let path_str = path.to_string_lossy();
-    path_str.replace('/', "-")
+    path_str.replace(['\\', '/', ':'], "-")
 }
 
 /// Generate a tool use ID in the Claude format.
@@ -1240,19 +1240,32 @@ mod tests {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
 
         // Test typical project path
+        // Use forward-slash normalization for cross-platform comparison
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
-        let pattern_str = pattern.to_string_lossy();
-        assert!(pattern_str.ends_with(".claude/projects/-home-user-project"));
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        assert!(
+            pattern_str.ends_with(".claude/projects/-home-user-project"),
+            "Expected pattern ending with .claude/projects/-home-user-project, got: {}",
+            pattern_str,
+        );
 
         // Test root path
         let pattern = writer.storage_pattern(Path::new("/"));
-        let pattern_str = pattern.to_string_lossy();
-        assert!(pattern_str.ends_with(".claude/projects/-"));
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        assert!(
+            pattern_str.ends_with(".claude/projects/-"),
+            "Expected pattern ending with .claude/projects/-, got: {}",
+            pattern_str,
+        );
 
         // Test path with multiple levels
         let pattern = writer.storage_pattern(Path::new("/home/user/code/my-project"));
-        let pattern_str = pattern.to_string_lossy();
-        assert!(pattern_str.ends_with(".claude/projects/-home-user-code-my-project"));
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        assert!(
+            pattern_str.ends_with(".claude/projects/-home-user-code-my-project"),
+            "Expected pattern ending with .claude/projects/-home-user-code-my-project, got: {}",
+            pattern_str,
+        );
     }
 
     /// Test agent type.

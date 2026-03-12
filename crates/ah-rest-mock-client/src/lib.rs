@@ -459,6 +459,7 @@ impl ah_core::RestApiClient for MockRestClient {
                             session_ids.first().unwrap_or(&"unknown".to_string())
                         ),
                     },
+                    fleet: None, // Mock client doesn't support fleet assignment
                 })
             }
             ah_core::TaskLaunchResult::Failure { error } => {

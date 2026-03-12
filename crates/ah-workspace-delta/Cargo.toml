@@ -1,0 +1,38 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-workspace-delta"
+description = "Cross-environment workspace delta computation and ancestor commit search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+remote = ["reqwest"]
+
+[dependencies]
+ah-domain-types = { path = "../ah-domain-types" }
+ah-repo = { path = "../ah-repo" }
+ah-starting-point = { path = "../ah-starting-point" }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ah-rest-server = { path = "../ah-rest-server" }
+ah-starting-point = { path = "../ah-starting-point", features = [
+  "test-support",
+] }
+axum = { version = "0.7" }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }

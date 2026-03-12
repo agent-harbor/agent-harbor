@@ -112,6 +112,10 @@
           # PostgreSQL for multi-tenant development mode
           pkgs.postgresql_16 # PostgreSQL server and client tools
 
+          # Identity provider testing services (M3: Vault, M6: SPIRE)
+          pkgs.vault # HashiCorp Vault for PKI secrets engine tests
+          pkgs.spire # SPIFFE Runtime Environment for SVID provisioning
+
           # ASCII art tools for logo conversion
           pkgs.chafa
 
@@ -458,6 +462,15 @@
       devShells.lean = pkgs.mkShell {
         buildInputs = corePackages;
         shellHook = mkDevShellHook "lean development environment";
+      };
+
+      # Azure devShell: default environment plus the Azure CLI.
+      # Used by release engineers for one-time Azure Artifact Signing setup
+      # (see docs/contributors/how-to-set-up-production-code-signing.md, Part 2).
+      # Usage: nix develop .#azure
+      devShells.azure = pkgs.mkShell {
+        buildInputs = allPackages ++ [ pkgs.azure-cli ];
+        shellHook = mkDevShellHook "development environment (with Azure CLI)";
       };
 
       devShells.hooks = pkgs.mkShell {

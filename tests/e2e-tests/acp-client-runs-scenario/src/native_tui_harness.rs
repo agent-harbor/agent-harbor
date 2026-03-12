@@ -140,6 +140,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -708,8 +709,12 @@ impl NativeTuiHarness {
             AgentType::Codex => {
                 // Codex native mode
                 let base_url = format!("http://localhost:{}/v1", self.proxy_port);
+                let codex_home = self.working_dir.join(".codex");
+                fs::create_dir_all(&codex_home).context("Failed to create CODEX_HOME directory")?;
                 cmd.env("OPENAI_BASE_URL", &base_url);
                 cmd.env("CODEX_API_KEY", "test-session");
+                cmd.env("CODEX_HOME", &codex_home);
+                cmd.env("HOME", &self.working_dir);
             }
             AgentType::ClaudeCode => {
                 // Claude Code native mode - use native `claude` binary

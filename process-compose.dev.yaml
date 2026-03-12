@@ -16,6 +16,14 @@ version: '0.5'
 
 log_level: info
 
+# Inherit environment from parent shell (required for Nix dev shell PATH)
+environment:
+  - PATH
+  - HOME
+  - USER
+  - AH_DEV_PGDATA
+  - AH_DEV_PGPORT
+
 processes:
   # PostgreSQL setup process - runs once to initialize the database if needed
   postgres-init:
@@ -53,7 +61,7 @@ processes:
       success_threshold: 1
       failure_threshold: 30
     shutdown:
-      signal: SIGTERM
+      signal: 15 # SIGTERM
       timeout_seconds: 30
 
   # Database creation process - runs once after postgres is healthy

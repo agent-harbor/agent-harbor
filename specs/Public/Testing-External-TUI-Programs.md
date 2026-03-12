@@ -239,7 +239,7 @@ TestEvent provides protocol-agnostic representation:
 - `FileEdit` / `FileRead` - File operations
 - `Log` - Debug/info messages
 
-See `tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md` for architecture details.
+See `tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md` for architecture details.
 
 ## Golden File Management
 

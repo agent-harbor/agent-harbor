@@ -15,9 +15,22 @@ ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "rt"] }
 tracing = { workspace = true }
 
+# Optional dependencies for real SSH implementation
+ah-remote-exec = { workspace = true, optional = true }
+whoami = { workspace = true, optional = true }
+
 [dev-dependencies]
+ah-remote-exec = { workspace = true }
+chrono = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tracing = { workspace = true }
+
+[features]
+default = []
+# Enable the real SSH bridge implementation using ah-remote-exec
+real-ssh = ["dep:ah-remote-exec", "dep:whoami"]

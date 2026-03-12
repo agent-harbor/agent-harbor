@@ -518,14 +518,20 @@ impl ScenarioRunner {
         }
 
         if golden_path.exists() {
-            let expected = fs::read_to_string(&golden_path).map_err(|e| {
+            let expected_raw = fs::read_to_string(&golden_path).map_err(|e| {
                 ScenarioError::Io(std::io::Error::other(format!(
                     "Failed to read golden file: {}",
                     e
                 )))
             })?;
 
-            if actual != expected {
+            // Normalize line endings for cross-platform comparison.
+            // Golden files may have \r\n (due to git autocrlf on Windows) while
+            // buffer_to_framed_ascii always produces \n.
+            let expected = expected_raw.replace("\r\n", "\n");
+            let actual_normalized = actual.replace("\r\n", "\n");
+
+            if actual_normalized != expected {
                 if self.config.update_goldens {
                     fs::write(&golden_path, actual).map_err(ScenarioError::Io)?;
                     tracing::info!("Updated golden file: {:?}", golden_path);

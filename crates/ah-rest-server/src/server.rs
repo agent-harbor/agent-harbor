@@ -251,6 +251,15 @@ impl Server {
             .route("/agents", get(handlers::capabilities::list_agents))
             .route("/runtimes", get(handlers::capabilities::list_runtimes))
             .route("/executors", get(handlers::capabilities::list_executors))
+            // Fleet availability (M12.3)
+            .route(
+                "/executors/fleet-availability",
+                get(handlers::executors::get_fleet_availability),
+            )
+            .route(
+                "/executors/fleet-availability/check",
+                post(handlers::executors::check_fleet_availability),
+            )
             // Projects and repositories
             .route("/projects", get(handlers::projects::list_projects))
             .route("/repos", get(handlers::projects::list_repositories))
@@ -274,7 +283,26 @@ impl Server {
             .route("/drafts", post(handlers::drafts::create_draft))
             .route("/drafts/:id", get(handlers::drafts::get_draft))
             .route("/drafts/:id", put(handlers::drafts::update_draft))
-            .route("/drafts/:id", delete(handlers::drafts::delete_draft));
+            .route("/drafts/:id", delete(handlers::drafts::delete_draft))
+            // Delta application (M46: cross-environment delta transfer)
+            .route("/delta/apply", post(handlers::delta::apply_delta_handler))
+            // Starting points (M52: session starting point management)
+            .route(
+                "/starting-points",
+                post(handlers::starting_points::create_starting_point),
+            )
+            .route(
+                "/starting-points",
+                get(handlers::starting_points::list_starting_points),
+            )
+            .route(
+                "/starting-points/:id",
+                get(handlers::starting_points::get_starting_point),
+            )
+            .route(
+                "/starting-points/:id",
+                delete(handlers::starting_points::delete_starting_point),
+            );
 
         // OpenAPI routes
         let openapi_routes = Router::new()

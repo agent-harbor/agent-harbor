@@ -154,7 +154,7 @@ async fn test_ensure_in_repository_catalog_populates_catalog() {
 
     let repo = &repos[0];
     let canonical =
-        vcs_repo.root().canonicalize().unwrap_or_else(|_| vcs_repo.root().to_path_buf());
+        dunce::canonicalize(vcs_repo.root()).unwrap_or_else(|_| vcs_repo.root().to_path_buf());
     assert_eq!(
         repo.path,
         canonical.to_string_lossy(),
@@ -280,7 +280,7 @@ async fn test_startup_flow_makes_repo_visible_to_enumerator() {
 
     let repo = &repos[0];
     let canonical =
-        vcs_repo.root().canonicalize().unwrap_or_else(|_| vcs_repo.root().to_path_buf());
+        dunce::canonicalize(vcs_repo.root()).unwrap_or_else(|_| vcs_repo.root().to_path_buf());
 
     // Verify the catalog entry has the correct name (directory basename).
     let expected_name = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("unknown");

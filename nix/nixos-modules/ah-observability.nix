@@ -34,13 +34,15 @@
 # 1. Access Point Overview: Request metrics, latency histograms, error rates
 # 2. PostgreSQL Performance: Connections, query times, replication lag
 # 3. Tenant Activity: Per-tenant request breakdown and resource usage
-# 4. System Overview: CPU, memory, disk, network metrics
+# 4. Auto-Scaler Status: Instance count, scaling events, resource utilization
+# 5. System Overview: CPU, memory, disk, network metrics
 #
 # Alert Rules:
 # - High request latency (p95 > 1s for 5 minutes)
 # - High error rate (> 1% for 5 minutes)
 # - Database connection pool exhaustion (> 90% for 5 minutes)
 # - High CPU/memory usage (> 90% for 10 minutes)
+# - Autoscaler at max capacity (for 5 minutes)
 # - Replication lag > 10s (for 2 minutes)
 # - Service down (for 1 minute)
 #
@@ -392,6 +394,110 @@ let
     }
   );
 
+  # Dashboard: Auto-Scaler Status
+  autoscalerDashboard = pkgs.writeText "autoscaler-dashboard.json" (
+    builtins.toJSON {
+      title = "Agent Harbor - Auto-Scaler Status";
+      uid = "ah-autoscaler";
+      timezone = "browser";
+      schemaVersion = 38;
+      version = 1;
+      refresh = "30s";
+
+      panels = [
+        {
+          id = 1;
+          title = "Instance Count";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 0;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "count(up{job=\"access-point\"} == 1)";
+              legendFormat = "Active Instances";
+            }
+          ];
+        }
+        {
+          id = 2;
+          title = "Scaling Events";
+          type = "graph";
+          gridPos = {
+            x = 12;
+            y = 0;
+            w = 12;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "rate(ah_autoscaler_scale_up_total[5m])";
+              legendFormat = "Scale Up";
+            }
+            {
+              expr = "rate(ah_autoscaler_scale_down_total[5m])";
+              legendFormat = "Scale Down";
+            }
+          ];
+        }
+        {
+          id = 3;
+          title = "Average CPU Usage";
+          type = "graph";
+          gridPos = {
+            x = 0;
+            y = 8;
+            w = 8;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "avg(ah_cpu_percent{job=\"access-point\"})";
+              legendFormat = "CPU %";
+            }
+          ];
+        }
+        {
+          id = 4;
+          title = "Average Memory Usage";
+          type = "graph";
+          gridPos = {
+            x = 8;
+            y = 8;
+            w = 8;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "avg(ah_memory_percent{job=\"access-point\"})";
+              legendFormat = "Memory %";
+            }
+          ];
+        }
+        {
+          id = 5;
+          title = "Total Request Rate";
+          type = "graph";
+          gridPos = {
+            x = 16;
+            y = 8;
+            w = 8;
+            h = 8;
+          };
+          targets = [
+            {
+              expr = "sum(rate(ah_http_requests_total{job=\"access-point\"}[5m]))";
+              legendFormat = "Requests/sec";
+            }
+          ];
+        }
+      ];
+    }
+  );
+
   # Prometheus alerting rules
   # See: https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/
   prometheusAlertRules = pkgs.writeText "ah-alert-rules.yml" ''
@@ -412,7 +518,7 @@ let
               runbook: |
                 1. Check access point logs for errors: journalctl -u agent-harbor-access-point
                 2. Verify database connection pool is not exhausted
-                3. Check if Kubernetes HPA has reached max replicas
+                3. Check if autoscaler has reached max instances
                 4. Review slow queries in PostgreSQL: SELECT * FROM pg_stat_statements ORDER BY mean_exec_time DESC LIMIT 10
                 5. Consider scaling up resources or optimizing queries
 
@@ -526,7 +632,7 @@ let
                 2. Identify CPU-intensive processes: ps aux --sort=-%cpu | head
                 3. Review access point and database performance metrics
                 4. Consider scaling up resources or optimizing workloads
-                5. Check if Kubernetes HPA is at max replicas
+                5. Check if autoscaler is at max capacity
 
           # Alert when memory usage exceeds 90% for 10 minutes
           - alert: HighMemoryUsage
@@ -562,6 +668,27 @@ let
                 4. Check backup repository size
                 5. Clean up old logs, backups, or temporary files
                 6. Consider increasing disk space
+
+      - name: agent-harbor-autoscaler
+        interval: 30s
+        rules:
+          # Alert when autoscaler is at max instances for 5 minutes
+          - alert: AutoscalerAtMaxCapacity
+            expr: count(up{job="access-point"} == 1) >= ${toString cfg.autoscalerMaxInstances}
+            for: 5m
+            labels:
+              severity: warning
+              component: autoscaler
+            annotations:
+              summary: "Autoscaler at maximum capacity"
+              description: "Running {{ $value }} instances (max: ${toString cfg.autoscalerMaxInstances})"
+              runbook: |
+                1. Review current load and request rate
+                2. Check if load is legitimate or due to attack/abuse
+                3. Consider increasing max_instances configuration
+                4. Review rate limiting configuration
+                5. Investigate if specific tenants are causing high load
+                6. Consider scaling infrastructure (bigger instances, more resources)
   '';
 
   # Loki configuration file
@@ -654,6 +781,15 @@ let
             labels:
               job: access-point
               __path__: /var/log/agent-harbor/access-point.log
+
+      # Scrape Agent Harbor autoscaler logs
+      - job_name: agent-harbor-autoscaler
+        static_configs:
+          - targets:
+              - localhost
+            labels:
+              job: autoscaler
+              __path__: /var/log/agent-harbor/autoscaler.log
 
       # Scrape nginx logs
       - job_name: nginx
@@ -924,6 +1060,12 @@ in
           default = true;
           description = "Enable Tenant Activity dashboard";
         };
+
+        autoscaler = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Enable Auto-Scaler dashboard";
+        };
       };
     };
 
@@ -1086,6 +1228,14 @@ in
           Default: 7 days
         '';
       };
+    };
+
+    # Internal option for alert rules (used by autoscaler alerts)
+    autoscalerMaxInstances = lib.mkOption {
+      type = lib.types.int;
+      default = 10;
+      internal = true;
+      description = "Maximum autoscaler instances (for alert rules)";
     };
   };
 
@@ -1390,6 +1540,7 @@ in
       ++ lib.optional cfg.grafana.dashboards.accessPoint "L+ /var/lib/grafana/dashboards/access-point.json - - - - ${accessPointDashboard}"
       ++ lib.optional cfg.grafana.dashboards.postgresql "L+ /var/lib/grafana/dashboards/postgresql.json - - - - ${postgresqlDashboard}"
       ++ lib.optional cfg.grafana.dashboards.tenantActivity "L+ /var/lib/grafana/dashboards/tenant-activity.json - - - - ${tenantActivityDashboard}"
+      ++ lib.optional cfg.grafana.dashboards.autoscaler "L+ /var/lib/grafana/dashboards/autoscaler.json - - - - ${autoscalerDashboard}"
     );
 
     # Loki service configuration

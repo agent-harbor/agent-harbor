@@ -19,8 +19,12 @@ use std::ffi::CString;
 #[cfg(all(unix, any(feature = "btrfs", feature = "zfs")))]
 use std::os::unix::ffi::OsStrExt;
 
-#[cfg(any(feature = "btrfs", feature = "zfs"))]
+#[cfg(all(unix, any(feature = "btrfs", feature = "zfs")))]
 use libc::{EDQUOT, ENOSPC};
+#[cfg(not(all(unix, any(feature = "btrfs", feature = "zfs"))))]
+const ENOSPC: i32 = -1;
+#[cfg(not(all(unix, any(feature = "btrfs", feature = "zfs"))))]
+const EDQUOT: i32 = -1;
 
 #[cfg(any(feature = "btrfs", feature = "zfs"))]
 use std::process::Command;

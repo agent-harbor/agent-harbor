@@ -49,7 +49,9 @@ fn main() {
         Err(e) => {
             // Logging failed to initialize - this could be the bug!
             // Write to a file to leave evidence since we can't use tracing
-            let evidence_path = "/tmp/exec-test-logging-error.txt";
+            let evidence_path = std::env::temp_dir().join("exec-test-logging-error.txt");
+            let evidence_path =
+                evidence_path.to_str().unwrap_or("/tmp/exec-test-logging-error.txt");
             if let Ok(mut f) = std::fs::File::create(evidence_path) {
                 use std::io::Write;
                 let _ = writeln!(f, "CHILD_CLI_ERROR - Failed to initialize logging: {}", e);

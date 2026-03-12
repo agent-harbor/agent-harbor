@@ -35,16 +35,25 @@ agent-client-protocol = { workspace = true }
 
 # AgentFS dependencies
 agentfs-proto = { workspace = true, optional = true }
+ah-access-pointd = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-agents = { workspace = true }
 ah-config-types = { workspace = true }
+ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
+ah-devcontainer = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+ah-fleetctl = { workspace = true }
+ah-followerd = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
+ah-identity-provider = { workspace = true, features = ["spiffe"] }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
+ah-starting-point = { workspace = true }
+ah-vm = { workspace = true }
 
 # UI and TUI dependencies
 ah-mux = { workspace = true }
@@ -78,7 +87,12 @@ dirs = { workspace = true }
 ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 futures-util = "0.3"
+quinn = { workspace = true }
 ratatui = "0.29"
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+rustls-pemfile = { workspace = true }
 
 # HTTP client
 reqwest = { workspace = true }
@@ -94,6 +108,7 @@ schemars = "0.8"
 scopeguard = "1.2.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
 shell-words = "1.1"
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -118,16 +133,32 @@ ah-credentials-tests = { path = "../ah-credentials-tests" }
 ah-scenario-format = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"
+bytes = "1"
 ci-skip-tracker = { workspace = true }
 # T15.3 Schema validation tests - agentfs-proto already in main dependencies
 ethereum_ssz = { workspace = true }
+futures-core = "0.3"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["client"] }
+prost = "0.14"
+prost-types = "0.14"
 serde_yaml = "0.9"
 serial_test = "3"
+spiffe = { version = "0.11", default-features = false, features = [
+  "workload-api",
+] }
 tempdir = "0.3"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+tonic = { version = "0.14", features = ["transport", "codegen"] }
+tonic-prost = "0.14"
+tower = "0.5"
 tui-testing = { workspace = true }
+x509-parser = "0.16"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 ah-fs-snapshots-btrfs = { workspace = true }

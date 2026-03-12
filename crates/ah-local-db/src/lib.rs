@@ -71,6 +71,8 @@ pub use models::{
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
+    // Starting point types (M7 — Session Starting Points)
+    CreateStartingPointParams,
     // Task types (first-class user entity)
     CreateTaskParams,
     // Draft types
@@ -98,6 +100,9 @@ pub use models::{
     RuntimeStore,
     SessionRecord,
     SessionStore,
+    StartingPointFilter,
+    StartingPointRecord,
+    StartingPointStore,
     TaskFilter,
     TaskId,
     TaskLaunchParamsRecord,
@@ -418,5 +423,543 @@ mod integration_tests {
             ..Default::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    // =========================================================================
+    // Starting Point Store Tests (M7 — Session Starting Points)
+    // =========================================================================
+
+    /// Helper: build a `CreateStartingPointParams` with sensible defaults.
+    fn make_starting_point_params(
+        id: &str,
+        kind: &str,
+        repo_url: &str,
+        commit: &str,
+    ) -> CreateStartingPointParams {
+        CreateStartingPointParams {
+            id: Some(id.to_string()),
+            kind: kind.to_string(),
+            repo_url: repo_url.to_string(),
+            base_commit: commit.to_string(),
+            working_copy_patch: None,
+            storage_json: serde_json::json!({
+                "FsSnapshot": {
+                    "snapshot_id": format!("snap-{id}"),
+                    "provider_kind": "Btrfs",
+                    "snapshot_meta": {}
+                }
+            })
+            .to_string(),
+            disk_usage_bytes: 1024,
+            creation_duration_ms: 500,
+        }
+    }
+
+    /// Test: Insert and retrieve a starting point from the database.
+    #[tokio::test]
+    async fn test_db_starting_point_insert() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        let params = CreateStartingPointParams {
+            id: Some("sp-001".to_string()),
+            kind: "clean-clone".to_string(),
+            repo_url: "https://github.com/test/repo.git".to_string(),
+            base_commit: "abc123".to_string(),
+            working_copy_patch: Some(b"diff --git a/foo".to_vec()),
+            storage_json: serde_json::json!({
+                "FsSnapshot": {
+                    "snapshot_id": "snap-1",
+                    "provider_kind": "Btrfs",
+                    "snapshot_meta": {"pool": "tank"}
+                }
+            })
+            .to_string(),
+            disk_usage_bytes: 4096,
+            creation_duration_ms: 1200,
+        };
+
+        let record = store.insert(&params).await.unwrap();
+
+        assert_eq!(record.id, "sp-001");
+        assert_eq!(record.kind, "clean-clone");
+        assert_eq!(record.repo_url, "https://github.com/test/repo.git");
+        assert_eq!(record.base_commit, "abc123");
+        assert_eq!(
+            record.working_copy_patch,
+            Some(b"diff --git a/foo".to_vec())
+        );
+        assert!(record.storage_json.contains("snap-1"));
+        assert_eq!(record.disk_usage_bytes, 4096);
+        assert_eq!(record.creation_duration_ms, 1200);
+        assert_eq!(record.status, "active");
+        assert!(record.tombstoned_at.is_none());
+
+        // Verify we can retrieve the same record via get()
+        let fetched = store.get("sp-001").await.unwrap().expect("record should exist");
+        assert_eq!(fetched.id, record.id);
+        assert_eq!(fetched.base_commit, "abc123");
+    }
+
+    /// Test: Find starting points by repository URL and commit.
+    #[tokio::test]
+    async fn test_db_starting_point_find_by_commit() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        let repo = "https://github.com/test/repo.git";
+        let commit_a = "aaa111";
+        let commit_b = "bbb222";
+
+        // Insert two records for the same repo+commit but different kinds
+        store
+            .insert(&make_starting_point_params(
+                "sp-a1",
+                "clean-clone",
+                repo,
+                commit_a,
+            ))
+            .await
+            .unwrap();
+        store
+            .insert(&make_starting_point_params(
+                "sp-a2", "dirty", repo, commit_a,
+            ))
+            .await
+            .unwrap();
+        // Insert one record for a different commit
+        store
+            .insert(&make_starting_point_params(
+                "sp-b1",
+                "clean-build",
+                repo,
+                commit_b,
+            ))
+            .await
+            .unwrap();
+
+        // Find all starting points for commit_a — should return 2
+        let results = store
+            .find_by_commit(repo, commit_a, &StartingPointFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+
+        // Find only "dirty" kind for commit_a — should return 1
+        let results = store
+            .find_by_commit(
+                repo,
+                commit_a,
+                &StartingPointFilter {
+                    kind: Some("dirty".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].kind, "dirty");
+
+        // Find for commit_b — should return 1
+        let results = store
+            .find_by_commit(repo, commit_b, &StartingPointFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "sp-b1");
+
+        // Find for a non-existent commit — should return 0
+        let results = store
+            .find_by_commit(repo, "nonexistent", &StartingPointFilter::default())
+            .await
+            .unwrap();
+        assert!(results.is_empty());
+    }
+
+    /// Test: Delete a starting point and verify it is removed.
+    #[tokio::test]
+    async fn test_db_starting_point_delete() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        let repo = "https://github.com/test/repo.git";
+        store
+            .insert(&make_starting_point_params(
+                "sp-del",
+                "clean-clone",
+                repo,
+                "abc",
+            ))
+            .await
+            .unwrap();
+
+        // Verify it exists
+        assert!(store.get("sp-del").await.unwrap().is_some());
+
+        // Delete it
+        store.delete("sp-del").await.unwrap();
+
+        // Verify it is gone
+        assert!(store.get("sp-del").await.unwrap().is_none());
+
+        // Deleting a non-existent record should not error
+        store.delete("sp-del").await.unwrap();
+    }
+
+    /// Test: Set tombstone on a record and verify it is marked correctly.
+    #[tokio::test]
+    async fn test_db_starting_point_tombstone_on_missing_snapshot() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        let repo = "https://github.com/test/repo.git";
+        store
+            .insert(&make_starting_point_params(
+                "sp-tomb",
+                "clean-build",
+                repo,
+                "def456",
+            ))
+            .await
+            .unwrap();
+
+        // Simulate snapshot-missing detection: set tombstone
+        store.set_tombstone("sp-tomb").await.unwrap();
+
+        // The record should no longer appear via the normal get() path
+        assert!(store.get("sp-tomb").await.unwrap().is_none());
+
+        // But should still be visible via get_including_tombstoned()
+        let record = store
+            .get_including_tombstoned("sp-tomb")
+            .await
+            .unwrap()
+            .expect("tombstoned record should still exist");
+        assert_eq!(record.status, "tombstone");
+        assert!(
+            record.tombstoned_at.is_some(),
+            "tombstoned_at should be set"
+        );
+    }
+
+    /// Test: Tombstoned records are excluded from list and find operations.
+    #[tokio::test]
+    async fn test_db_starting_point_tombstone_excluded_from_queries() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        let repo = "https://github.com/test/repo.git";
+        let commit = "abc123";
+
+        store
+            .insert(&make_starting_point_params(
+                "sp-active",
+                "clean-clone",
+                repo,
+                commit,
+            ))
+            .await
+            .unwrap();
+        store
+            .insert(&make_starting_point_params(
+                "sp-tombstoned",
+                "dirty",
+                repo,
+                commit,
+            ))
+            .await
+            .unwrap();
+
+        // Tombstone one record
+        store.set_tombstone("sp-tombstoned").await.unwrap();
+
+        // list_by_repo should only return the active record
+        let results = store.list_by_repo(repo).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "sp-active");
+
+        // find_by_commit should only return the active record
+        let results = store
+            .find_by_commit(repo, commit, &StartingPointFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "sp-active");
+
+        // get() for the tombstoned record should return None
+        assert!(store.get("sp-tombstoned").await.unwrap().is_none());
+    }
+
+    /// Test: Tombstoned records older than the retention period are purged.
+    #[tokio::test]
+    async fn test_db_starting_point_purge_expired_tombstones() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        let repo = "https://github.com/test/repo.git";
+
+        // Insert three records
+        store
+            .insert(&make_starting_point_params(
+                "sp-old",
+                "clean-clone",
+                repo,
+                "a1",
+            ))
+            .await
+            .unwrap();
+        store
+            .insert(&make_starting_point_params(
+                "sp-recent",
+                "dirty",
+                repo,
+                "a2",
+            ))
+            .await
+            .unwrap();
+        store
+            .insert(&make_starting_point_params(
+                "sp-active",
+                "clean-build",
+                repo,
+                "a3",
+            ))
+            .await
+            .unwrap();
+
+        // Tombstone the first two
+        store.set_tombstone("sp-old").await.unwrap();
+        store.set_tombstone("sp-recent").await.unwrap();
+
+        // Backdate the "old" tombstone to 60 days ago using raw SQL, so we can test
+        // retention-based purging without waiting.
+        let old_timestamp = (chrono::Utc::now() - chrono::Duration::days(60))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        sqlx::query("UPDATE starting_points SET tombstoned_at = ? WHERE id = ?")
+            .bind(&old_timestamp)
+            .bind("sp-old")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        // Purge tombstones older than 30 days — should remove sp-old only
+        let purged = store.purge_tombstoned(30).await.unwrap();
+        assert_eq!(purged, 1, "only the old tombstone should be purged");
+
+        // sp-recent (tombstoned just now) should still exist
+        let recent = store.get_including_tombstoned("sp-recent").await.unwrap();
+        assert!(
+            recent.is_some(),
+            "recently tombstoned record should survive purge"
+        );
+
+        // sp-old should be gone
+        let old = store.get_including_tombstoned("sp-old").await.unwrap();
+        assert!(old.is_none(), "old tombstone should be purged");
+
+        // sp-active should be unaffected
+        let active = store.get("sp-active").await.unwrap();
+        assert!(active.is_some(), "active record should be unaffected");
+
+        // Purge with retention_days=0 should purge all remaining tombstones
+        let purged_all = store.purge_tombstoned(0).await.unwrap();
+        assert_eq!(
+            purged_all, 1,
+            "remaining tombstone (sp-recent) should be purged"
+        );
+
+        // Now no tombstoned records should remain
+        let recent_after = store.get_including_tombstoned("sp-recent").await.unwrap();
+        assert!(recent_after.is_none(), "all tombstones should be purged");
+    }
+
+    // =========================================================================
+    // Starting Point Usage Tracking Tests (M19 — Usage Statistics)
+    // =========================================================================
+
+    /// Test: Usage statistics (`use_count`, `last_used_at`) are updated on each use.
+    ///
+    /// Verifies that:
+    /// 1. A freshly inserted starting point has `use_count = 0` and `last_used_at = None`.
+    /// 2. After `record_usage()`, `use_count` increments and `last_used_at` is populated.
+    /// 3. Successive calls continue to increment `use_count`.
+    #[tokio::test]
+    async fn test_starting_point_usage_tracking() {
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        // Insert a starting point.
+        let record = store
+            .insert(&CreateStartingPointParams {
+                id: Some("sp-usage-test".to_string()),
+                kind: "clean-clone".to_string(),
+                repo_url: "https://github.com/test/repo.git".to_string(),
+                base_commit: "abc123".to_string(),
+                working_copy_patch: None,
+                storage_json: r#"{"FsSnapshot":{"snapshot_id":"snap-1","provider_kind":"Git","snapshot_meta":{}}}"#.to_string(),
+                disk_usage_bytes: 1024,
+                creation_duration_ms: 100,
+            })
+            .await
+            .unwrap();
+
+        // Initially: use_count should be 0, last_used_at should be None.
+        assert_eq!(record.use_count, 0);
+        assert!(record.last_used_at.is_none());
+
+        // Record first usage.
+        store.record_usage("sp-usage-test").await.unwrap();
+
+        let after_first = store
+            .get("sp-usage-test")
+            .await
+            .unwrap()
+            .expect("record should exist after first usage");
+        assert_eq!(after_first.use_count, 1);
+        assert!(
+            after_first.last_used_at.is_some(),
+            "last_used_at should be set after first usage"
+        );
+        let first_used_at = after_first.last_used_at.clone().unwrap();
+
+        // Record second usage.
+        store.record_usage("sp-usage-test").await.unwrap();
+
+        let after_second = store
+            .get("sp-usage-test")
+            .await
+            .unwrap()
+            .expect("record should exist after second usage");
+        assert_eq!(after_second.use_count, 2);
+        assert!(
+            after_second.last_used_at.is_some(),
+            "last_used_at should still be set after second usage"
+        );
+        // The second last_used_at should be >= the first (timestamps are monotonic).
+        let second_used_at = after_second.last_used_at.unwrap();
+        assert!(
+            second_used_at >= first_used_at,
+            "last_used_at should be monotonically non-decreasing"
+        );
+    }
+
+    /// Test: Migration adds usage columns (`last_used_at`, `use_count`) correctly.
+    ///
+    /// Verifies that:
+    /// 1. The new columns exist with correct defaults after migration.
+    /// 2. The columns can be updated via `record_usage()`.
+    #[tokio::test]
+    async fn test_db_migration_usage_stats() {
+        // Open in-memory database (this runs all migrations including the new one).
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+
+        // Insert a record — the migration should have added the columns with defaults.
+        let record = store
+            .insert(&CreateStartingPointParams {
+                id: Some("sp-migration-test".to_string()),
+                kind: "clean-clone".to_string(),
+                repo_url: "https://github.com/test/repo.git".to_string(),
+                base_commit: "def456".to_string(),
+                working_copy_patch: None,
+                storage_json: r#"{"FsSnapshot":{"snapshot_id":"snap-2","provider_kind":"Git","snapshot_meta":{}}}"#.to_string(),
+                disk_usage_bytes: 2048,
+                creation_duration_ms: 200,
+            })
+            .await
+            .unwrap();
+
+        // Verify the columns exist with correct defaults.
+        assert_eq!(record.use_count, 0, "use_count should default to 0");
+        assert!(
+            record.last_used_at.is_none(),
+            "last_used_at should default to NULL"
+        );
+
+        // Verify the columns can be updated.
+        store.record_usage("sp-migration-test").await.unwrap();
+        let updated = store
+            .get("sp-migration-test")
+            .await
+            .unwrap()
+            .expect("record should exist after usage");
+        assert_eq!(updated.use_count, 1);
+        assert!(updated.last_used_at.is_some());
+    }
+
+    /// Test: Migration adds the starting_points table correctly.
+    #[tokio::test]
+    async fn test_db_migration_starting_points() {
+        // Database::open_in_memory() runs all migrations automatically.
+        let db = Database::open_in_memory().await.unwrap();
+        let tenant_ctx = TenantContext::default();
+
+        // Verify the table is queryable with an empty result set
+        let store = StartingPointStore::new(db.pool(), &tenant_ctx);
+        let results = store.list_by_repo("https://nonexistent.example.com").await.unwrap();
+        assert_eq!(results.len(), 0, "table should exist and be queryable");
+
+        // Verify the table has the expected columns by inserting and reading back
+        // all fields including optional ones.
+        let params = CreateStartingPointParams {
+            id: Some("migration-test-1".to_string()),
+            kind: "dirty".to_string(),
+            repo_url: "https://github.com/migration/test.git".to_string(),
+            base_commit: "deadbeef".to_string(),
+            working_copy_patch: Some(b"patch data".to_vec()),
+            storage_json:
+                r#"{"FsSnapshot":{"snapshot_id":"s1","provider_kind":"Zfs","snapshot_meta":{}}}"#
+                    .to_string(),
+            disk_usage_bytes: 999,
+            creation_duration_ms: 42,
+        };
+        let record = store.insert(&params).await.unwrap();
+
+        // Verify all columns roundtrip correctly
+        assert_eq!(record.id, "migration-test-1");
+        assert_eq!(record.kind, "dirty");
+        assert_eq!(record.repo_url, "https://github.com/migration/test.git");
+        assert_eq!(record.base_commit, "deadbeef");
+        assert_eq!(record.working_copy_patch, Some(b"patch data".to_vec()));
+        assert!(record.storage_json.contains("s1"));
+        assert_eq!(record.disk_usage_bytes, 999);
+        assert_eq!(record.creation_duration_ms, 42);
+        assert_eq!(record.status, "active");
+        assert!(record.tombstoned_at.is_none());
+        // Timestamps should be valid ISO 8601 strings
+        assert!(
+            record.created_at.contains('T'),
+            "created_at should be ISO 8601"
+        );
+        assert!(
+            record.updated_at.contains('T'),
+            "updated_at should be ISO 8601"
+        );
+
+        // Verify the CHECK constraint on `kind` by ensuring valid kinds work.
+        // (Invalid kinds would fail on INSERT; we test valid values above.)
+        for kind in &["clean-clone", "clean-build", "dirty"] {
+            let p = make_starting_point_params(
+                &format!("migration-kind-{kind}"),
+                kind,
+                "https://github.com/migration/test.git",
+                "abc",
+            );
+            store.insert(&p).await.unwrap();
+        }
+
+        // Verify status CHECK constraint by confirming tombstone works
+        store.set_tombstone("migration-test-1").await.unwrap();
+        let tombstoned = store.get_including_tombstoned("migration-test-1").await.unwrap().unwrap();
+        assert_eq!(tombstoned.status, "tombstone");
     }
 }

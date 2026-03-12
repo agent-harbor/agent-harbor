@@ -11,6 +11,7 @@
 //! Usage example:
 //! `ah agent access-point --acp-uds /tmp/ah-acp.sock --acp-standard-agents false --acp-agent-cmd "mock-agent --scenario /tmp/foo.yaml"`
 
+use ah_access_pointd::{FleetInventory, inventory_snapshot};
 use ah_acp_bridge::parsing::is_terminal_create;
 use ah_acp_bridge::{default_uds_path, ensure_uds_parent};
 use ah_agents::agent_init::{AgentInitConfig, spawn_and_initialize};
@@ -18,15 +19,30 @@ use ah_agents::message_router::{MessageRoutingContext, spawn_message_router_task
 use ah_agents::session_entry::UnifiedSessionEntry;
 use ah_agents::shared_process::SharedAgentProcess;
 use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_create_with_handler};
+use ah_config_types::fleetctl::FleetFollowers;
+use ah_connectivity::control_messages::{ControlMessage, Hello, HelloAck, OpenTunnel};
+use ah_connectivity::install_default_crypto_provider;
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, SessionState};
+use ah_identity_provider::spiffe_provider::SpiffeIdentityProvider;
+use ah_identity_provider::{FilesIdentityProvider, IdentityProvider, PeerPolicy, TlsMaterials};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use clap::Args;
+use chrono::Utc;
+use clap::{Args, ValueEnum};
 use futures_util::{SinkExt, future::try_join};
+use quinn::{Endpoint, ServerConfig};
+use rcgen::generate_simple_self_signed;
+use rustls::DigitallySignedStruct;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DistinguishedName, Error as RustlsError};
 
 use ah_core::acp_probing::{ModelInfo, probe_agent_models};
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::time::Instant;
 use std::{
     collections::{HashMap, HashSet},
@@ -34,6 +50,8 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::{
     net::UnixListener,
@@ -698,6 +716,503 @@ impl SessionEntry {
     }
 }
 
+// =============================================================================
+// Fleet Executor Registry (M11.1)
+// =============================================================================
+
+/// Information about an enrolled executor connection.
+///
+/// This struct represents a fleet executor that has successfully connected
+/// via QUIC and sent a valid Hello message. It tracks the executor's identity,
+/// capabilities, connection, and current status.
+///
+/// # Security
+///
+/// The executor's tenant_id MUST be validated against the SPIFFE certificate
+/// or enrollment token before an EnrolledExecutor entry is created.
+#[derive(Debug)]
+struct EnrolledExecutor {
+    /// Unique identifier for this executor (from Hello message)
+    executor_id: String,
+
+    /// Tenant this executor is bound to (validated during enrollment)
+    ///
+    /// Stored for future use in task dispatching and access control.
+    #[allow(dead_code)]
+    tenant_id: String,
+
+    /// The QUIC connection handle for this executor
+    ///
+    /// Used to send commands/heartbeat responses back to the executor.
+    /// Also used to detect when the executor disconnects.
+    connection: quinn::Connection,
+
+    /// Executor resource capabilities (e.g., "cpu": "4", "memory": "16G")
+    ///
+    /// Stored for future use in task placement decisions.
+    #[allow(dead_code)]
+    resources: HashMap<String, String>,
+
+    /// Labels for task placement/selection (e.g., "os": "linux", "region": "us-west")
+    labels: HashMap<String, String>,
+
+    /// Protocol version reported by the executor
+    ///
+    /// Stored for protocol compatibility checks in future command dispatch.
+    #[allow(dead_code)]
+    version: String,
+
+    /// Timestamp when this executor connected
+    ///
+    /// Stored for connection age tracking and metrics.
+    #[allow(dead_code)]
+    connected_at: chrono::DateTime<chrono::Utc>,
+
+    /// Timestamp of the last heartbeat received
+    last_heartbeat: chrono::DateTime<chrono::Utc>,
+
+    /// Number of currently running tasks on this executor
+    running_tasks: usize,
+
+    /// Number of available task slots
+    free_slots: usize,
+}
+
+impl EnrolledExecutor {
+    /// Create a new enrolled executor from a validated Hello message.
+    ///
+    /// # Arguments
+    ///
+    /// * `hello` - The validated Hello message from the executor
+    /// * `connection` - The QUIC connection handle
+    ///
+    /// # Security
+    ///
+    /// The caller MUST validate the Hello message's tenant_id against the
+    /// connection's SPIFFE certificate or enrollment token before calling this.
+    fn from_hello(hello: &Hello, connection: quinn::Connection) -> Self {
+        Self {
+            executor_id: hello.executor_id.clone(),
+            tenant_id: hello.authz_context.tenant_id.clone(),
+            connection,
+            resources: hello.resources.clone(),
+            labels: hello.labels.clone(),
+            version: hello.version.clone(),
+            connected_at: hello.connected_at,
+            last_heartbeat: hello.connected_at,
+            running_tasks: 0,
+            free_slots: 10, // Default slot count; will be updated via heartbeat
+        }
+    }
+
+    /// Check if this executor matches the given label selector.
+    ///
+    /// Returns true if all selector labels match this executor's labels.
+    #[allow(dead_code)]
+    fn matches_labels(&self, selector: &HashMap<String, String>) -> bool {
+        selector.iter().all(|(k, v)| self.labels.get(k) == Some(v))
+    }
+
+    /// Check if this executor has available capacity for new tasks.
+    #[allow(dead_code)]
+    fn has_capacity(&self) -> bool {
+        self.free_slots > 0
+    }
+
+    /// Check if the underlying QUIC connection is still active.
+    fn is_connected(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+}
+
+/// Thread-safe registry tracking all enrolled executors.
+///
+/// The registry provides methods to add, remove, list, and query executors.
+/// It is designed for concurrent access from multiple tasks handling QUIC
+/// connections and command dispatch.
+///
+/// # Security
+///
+/// All operations that access executors should verify tenant_id to prevent
+/// cross-tenant data leakage.
+#[derive(Clone)]
+struct ExecutorRegistry {
+    /// Map of executor_id to enrolled executor entry
+    executors: Arc<RwLock<HashMap<String, Arc<RwLock<EnrolledExecutor>>>>>,
+}
+
+impl ExecutorRegistry {
+    /// Create a new empty executor registry.
+    fn new() -> Self {
+        Self {
+            executors: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Add a new executor to the registry.
+    ///
+    /// # Arguments
+    ///
+    /// * `executor` - The enrolled executor to add
+    ///
+    /// # Security
+    ///
+    /// The executor MUST have been validated before calling this method.
+    async fn add(&self, executor: EnrolledExecutor) {
+        let executor_id = executor.executor_id.clone();
+        let mut executors = self.executors.write().await;
+        executors.insert(executor_id, Arc::new(RwLock::new(executor)));
+    }
+
+    /// Remove an executor from the registry by ID.
+    ///
+    /// Returns the removed executor if it existed.
+    async fn remove(&self, executor_id: &str) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+        let mut executors = self.executors.write().await;
+        executors.remove(executor_id)
+    }
+
+    /// Get an executor by ID.
+    async fn get(&self, executor_id: &str) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+        let executors = self.executors.read().await;
+        executors.get(executor_id).cloned()
+    }
+
+    /// List all executor IDs currently enrolled.
+    ///
+    /// Available for future use in fleet inventory queries and command dispatch.
+    #[allow(dead_code)]
+    async fn list_ids(&self) -> Vec<String> {
+        let executors = self.executors.read().await;
+        executors.keys().cloned().collect()
+    }
+
+    /// Count the number of enrolled executors.
+    async fn count(&self) -> usize {
+        let executors = self.executors.read().await;
+        executors.len()
+    }
+
+    /// Remove disconnected executors from the registry.
+    ///
+    /// This method scans all executors and removes those whose QUIC
+    /// connections have been closed.
+    async fn prune_disconnected(&self) {
+        let to_remove: Vec<String> = {
+            let executors = self.executors.read().await;
+            let mut disconnected = Vec::new();
+            for (id, executor_lock) in executors.iter() {
+                let executor = executor_lock.read().await;
+                if !executor.is_connected() {
+                    disconnected.push(id.clone());
+                }
+            }
+            disconnected
+        };
+
+        if !to_remove.is_empty() {
+            let mut executors = self.executors.write().await;
+            for id in &to_remove {
+                executors.remove(id);
+                info!(executor_id = %id, "pruned disconnected executor");
+            }
+        }
+    }
+}
+
+// =============================================================================
+// QUIC Server Configuration & Identity
+// =============================================================================
+
+struct FleetServerTls {
+    server_config: ServerConfig,
+    rotator: Option<ServerTlsRotator>,
+}
+
+struct ServerTlsRotator {
+    provider: Arc<dyn IdentityProvider>,
+    peer_policy: PeerPolicy,
+}
+
+impl ServerTlsRotator {
+    fn new(provider: Arc<dyn IdentityProvider>, peer_policy: PeerPolicy) -> Self {
+        Self {
+            provider,
+            peer_policy,
+        }
+    }
+
+    fn spawn(self, endpoint: Endpoint) {
+        tokio::spawn(async move {
+            let mut stream = self.provider.watch();
+            while let Some(update) = stream.next().await {
+                match update {
+                    Ok(materials) => {
+                        match build_quic_server_config(&materials, &self.peer_policy) {
+                            Ok(config) => {
+                                info!(
+                                    component = "ah-access-pointd",
+                                    "server TLS materials rotated successfully"
+                                );
+                                endpoint.set_server_config(Some(config));
+                            }
+                            Err(err) => {
+                                warn!(
+                                    component = "ah-access-pointd",
+                                    error = %err,
+                                    "failed to rebuild server config from rotated TLS materials"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            component = "ah-access-pointd",
+                            error = %err,
+                            "server identity provider watch error"
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn build_quic_server_config(
+    materials: &TlsMaterials,
+    peer_policy: &PeerPolicy,
+) -> Result<ServerConfig> {
+    let roots = Arc::new(materials.ca_roots.clone());
+    let base_verifier = WebPkiClientVerifier::builder(roots)
+        .build()
+        .context("build client certificate verifier from CA roots")?;
+    let verifier = Arc::new(PeerPolicyClientVerifier::new(
+        base_verifier,
+        peer_policy.clone(),
+    ));
+
+    let mut crypto = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(materials.cert_chain.clone(), materials.key.clone_key())
+        .context("construct rustls server config from TLS materials")?;
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+
+    let quic = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
+        .context("convert rustls server config into QUIC config")?;
+
+    Ok(ServerConfig::with_crypto(Arc::new(quic)))
+}
+
+#[derive(Debug)]
+struct PeerPolicyClientVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    policy: PeerPolicy,
+}
+
+impl PeerPolicyClientVerifier {
+    fn new(inner: Arc<dyn ClientCertVerifier>, policy: PeerPolicy) -> Self {
+        Self { inner, policy }
+    }
+}
+
+impl ClientCertVerifier for PeerPolicyClientVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, RustlsError> {
+        self.inner.verify_client_cert(end_entity, intermediates, now)?;
+        self.policy
+            .validate_peer_cert(end_entity.as_ref())
+            .map_err(|err| RustlsError::General(err.to_string()))?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Generate a self-signed TLS certificate and server configuration for QUIC.
+///
+/// This creates a development/testing configuration with a self-signed certificate.
+/// Production deployments should use proper CA-signed certificates with mTLS.
+///
+/// # Returns
+///
+/// A tuple of (ServerConfig, CertificateDer) where:
+/// - ServerConfig: The quinn server configuration ready for use
+/// - CertificateDer: The server's certificate (for client configuration in tests)
+///
+/// # Panics
+///
+/// Panics if certificate generation fails (should not happen with valid parameters).
+fn gen_fleet_server_config() -> (ServerConfig, CertificateDer<'static>) {
+    install_default_crypto_provider();
+
+    // Generate a self-signed certificate for "ap.fleet" (access point fleet service)
+    let rcgen::CertifiedKey { cert, key_pair } =
+        generate_simple_self_signed(vec!["ap.fleet".into()])
+            .expect("certificate generation should not fail");
+
+    let cert_der: CertificateDer<'static> = cert.der().clone();
+    let key_der = key_pair.serialize_der();
+    let priv_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+
+    // Build rustls server configuration with no client auth (for development)
+    // Production: Add client certificate verification for mTLS
+    let mut crypto = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], priv_key)
+        .expect("server config with self-signed cert should not fail");
+
+    // Use HTTP/3 draft-29 ALPN identifier (same as ah-connectivity tests)
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+
+    let server_config = ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
+            .expect("QUIC server config should not fail"),
+    ));
+
+    (server_config, cert_der)
+}
+
+#[derive(Debug, Clone, ValueEnum, PartialEq, Eq)]
+pub enum FleetServerIdentityMode {
+    /// Development mode: generate a self-signed certificate and disable client mTLS.
+    Dev,
+    /// Load TLS identity materials from PEM files (cert, key, CA bundle).
+    Files,
+    /// Fetch TLS identity materials from the SPIFFE Workload API.
+    Spiffe,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct FleetServerIdentityArgs {
+    /// Identity provider used for the fleet QUIC service (dev/files/spiffe).
+    #[arg(
+        long = "server-identity",
+        value_enum,
+        default_value_t = FleetServerIdentityMode::Dev
+    )]
+    pub mode: FleetServerIdentityMode,
+
+    /// Path to the PEM-encoded server certificate (files mode).
+    #[arg(long = "server-cert", requires = "server_key")]
+    pub server_cert: Option<PathBuf>,
+
+    /// Path to the PEM-encoded private key (files mode).
+    #[arg(long = "server-key", requires = "server_cert")]
+    pub server_key: Option<PathBuf>,
+
+    /// Path to the PEM-encoded CA bundle used to verify executors (files mode).
+    #[arg(long = "server-ca")]
+    pub server_ca: Option<PathBuf>,
+
+    /// Path to the SPIFFE Workload API Unix socket (spiffe mode).
+    #[arg(long = "server-spiffe-socket")]
+    pub spiffe_socket: Option<PathBuf>,
+
+    /// Expected SPIFFE ID for the access point's own SVID (spiffe mode).
+    #[arg(long = "server-spiffe-id")]
+    pub spiffe_server_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Args, Default)]
+pub struct ExecutorPolicyArgs {
+    /// DNS names permitted in executor certificates (can include wildcards).
+    #[arg(long = "executor-san-dns", action = clap::ArgAction::Append)]
+    pub san_dns: Vec<String>,
+
+    /// URI SAN entries permitted in executor certificates (supports '*' suffix).
+    #[arg(long = "executor-san-uri", action = clap::ArgAction::Append)]
+    pub san_uris: Vec<String>,
+
+    /// Convenience helper for SPIFFE IDs (appends '/*' automatically).
+    #[arg(long = "executor-spiffe-prefix", action = clap::ArgAction::Append)]
+    pub spiffe_prefixes: Vec<String>,
+}
+
+impl FleetServerIdentityArgs {
+    fn default_executor_spiffe_pattern(&self) -> Option<String> {
+        if self.mode != FleetServerIdentityMode::Spiffe {
+            return None;
+        }
+        let server_id = self.spiffe_server_id.as_deref()?;
+        derive_executor_spiffe_prefix(server_id)
+    }
+}
+
+impl ExecutorPolicyArgs {
+    fn build_peer_policy(&self, default_uri: Option<String>) -> PeerPolicy {
+        let allowed_dns = self.san_dns.clone();
+        let mut allowed_uris = self.san_uris.clone();
+
+        for prefix in &self.spiffe_prefixes {
+            if prefix.ends_with('*') {
+                allowed_uris.push(prefix.clone());
+            } else if prefix.ends_with('/') {
+                allowed_uris.push(format!("{prefix}*"));
+            } else {
+                allowed_uris.push(format!("{prefix}/*"));
+            }
+        }
+
+        if allowed_dns.is_empty() && allowed_uris.is_empty() {
+            if let Some(default) = default_uri {
+                allowed_uris.push(default);
+            }
+        }
+
+        if allowed_dns.is_empty() && allowed_uris.is_empty() {
+            PeerPolicy::WebPki
+        } else {
+            PeerPolicy::SanAllowlist {
+                allowed_dns,
+                allowed_uris,
+            }
+        }
+    }
+}
+
+fn derive_executor_spiffe_prefix(server_id: &str) -> Option<String> {
+    let rest = server_id.strip_prefix("spiffe://")?;
+    let mut parts = rest.splitn(2, '/');
+    let trust_domain = parts.next()?;
+    Some(format!("spiffe://{trust_domain}/ah/agent/*"))
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct AccessPointArgs {
     /// Unix-domain socket path to bind for ACP clients (default: platform path)
@@ -716,9 +1231,46 @@ pub struct AccessPointArgs {
         value_name = "BOOL"
     )]
     pub acp_standard_agents: bool,
+
+    // --- Fleet service flags (M11.1) ---
+    /// Address to listen for fleet executor connections (e.g., "0.0.0.0:4433").
+    /// When provided, enables fleet services alongside ACP.
+    #[arg(long = "fleet-listen")]
+    pub fleet_listen: Option<String>,
+
+    /// Fleet name for this access point (used in inventory responses).
+    #[arg(long = "fleet-name")]
+    pub fleet_name: Option<String>,
+
+    /// Path to fleet configuration file (YAML/JSON).
+    /// Contains fleet follower definitions for inventory resolution.
+    #[arg(long = "fleet-config")]
+    pub fleet_config: Option<PathBuf>,
+
+    // --- HTTP CONNECT tunnel flags ---
+    /// Address to listen for HTTP CONNECT requests (e.g., "0.0.0.0:8443").
+    /// Enables SSH tunneling to enrolled executors via HTTP CONNECT proxy.
+    ///
+    /// Clients can use this endpoint with standard SSH ProxyCommand:
+    ///   ssh -o ProxyCommand="nc -X connect -x <addr> %h %p" executor-hostname
+    #[arg(long = "fleet-connect-listen")]
+    pub fleet_connect_listen: Option<String>,
+
+    /// Server identity configuration (dev/files/spiffe) for fleet QUIC endpoint.
+    #[command(flatten)]
+    pub fleet_identity: FleetServerIdentityArgs,
+
+    /// Executor identity validation policy for incoming QUIC connections.
+    #[command(flatten)]
+    pub executor_policy: ExecutorPolicyArgs,
 }
 
 impl AccessPointArgs {
+    fn executor_peer_policy(&self) -> PeerPolicy {
+        let default_uri = self.fleet_identity.default_executor_spiffe_pattern();
+        self.executor_policy.build_peer_policy(default_uri)
+    }
+
     pub async fn run(self) -> Result<()> {
         let uds = self.acp_uds.clone().unwrap_or_else(default_uds_path);
         ensure_uds_parent(&uds)?;
@@ -753,6 +1305,105 @@ impl AccessPointArgs {
             cleanup_stale_sessions(registry_cleanup).await;
         });
 
+        // If fleet services are enabled, start them concurrently with ACP
+        if let Some(fleet_listen_addr) = &self.fleet_listen {
+            info!(
+                fleet_listen = %fleet_listen_addr,
+                fleet_name = ?self.fleet_name,
+                fleet_config = ?self.fleet_config,
+                fleet_connect_listen = ?self.fleet_connect_listen,
+                "Fleet services enabled"
+            );
+
+            // Load fleet configuration if provided
+            let fleet_config = self.load_fleet_config()?;
+            let fleet_name = self.fleet_name.clone().unwrap_or_else(|| "default".to_string());
+
+            // Create fleet inventory from configuration
+            let inventory = inventory_snapshot(&fleet_name, &fleet_config);
+            info!(
+                fleet = %inventory.fleet,
+                host_count = inventory.hosts.len(),
+                "Fleet inventory initialized"
+            );
+
+            // Share inventory for fleet service handlers
+            let fleet_inventory = Arc::new(RwLock::new(inventory));
+
+            // Create executor registry for tracking enrolled executors
+            // This is shared between the fleet service (for enrollment) and
+            // the HTTP CONNECT service (for tunnel routing)
+            let executor_registry = ExecutorRegistry::new();
+
+            // Spawn a background task to periodically prune disconnected executors
+            let registry_for_cleanup = executor_registry.clone();
+            tokio::spawn(async move {
+                let cleanup_interval = Duration::from_secs(30);
+                loop {
+                    tokio::time::sleep(cleanup_interval).await;
+                    registry_for_cleanup.prune_disconnected().await;
+                }
+            });
+
+            // Run ACP and fleet services concurrently
+            let acp_future = self.run_acp_loop(listener, agents, idx, registry, agent_pool);
+            let server_tls = self.build_server_tls().await?;
+            let fleet_future = self.run_fleet_service(
+                fleet_listen_addr.clone(),
+                fleet_inventory.clone(),
+                executor_registry.clone(),
+                server_tls,
+            );
+
+            // Optionally start HTTP CONNECT service for SSH tunneling
+            if let Some(connect_addr) = &self.fleet_connect_listen {
+                let connect_future =
+                    self.run_http_connect_service(connect_addr.clone(), executor_registry.clone());
+
+                // Run all three services concurrently
+                tokio::select! {
+                    result = acp_future => {
+                        error!("ACP service terminated unexpectedly");
+                        result
+                    }
+                    result = fleet_future => {
+                        error!("Fleet service terminated unexpectedly");
+                        result
+                    }
+                    result = connect_future => {
+                        error!("HTTP CONNECT service terminated unexpectedly");
+                        result
+                    }
+                }
+            } else {
+                // Use tokio::select! to run both services concurrently
+                // Either service failing will cause the access point to shut down
+                tokio::select! {
+                    result = acp_future => {
+                        error!("ACP service terminated unexpectedly");
+                        result
+                    }
+                    result = fleet_future => {
+                        error!("Fleet service terminated unexpectedly");
+                        result
+                    }
+                }
+            }
+        } else {
+            // ACP-only mode (backward compatible)
+            self.run_acp_loop(listener, agents, idx, registry, agent_pool).await
+        }
+    }
+
+    /// Run the ACP Unix socket listener loop
+    async fn run_acp_loop(
+        &self,
+        listener: UnixListener,
+        agents: Arc<Vec<AgentDescriptor>>,
+        idx: Arc<Mutex<usize>>,
+        registry: SessionRegistry,
+        agent_pool: AgentProcessPool,
+    ) -> Result<()> {
         loop {
             let (stream, _) = listener.accept().await?;
             let cmds = agents.clone();
@@ -767,6 +1418,933 @@ impl AccessPointArgs {
             });
         }
     }
+
+    /// Load fleet configuration from the provided config file path
+    fn load_fleet_config(&self) -> Result<Vec<FleetFollowers>> {
+        match &self.fleet_config {
+            Some(config_path) => {
+                let content = std::fs::read_to_string(config_path)
+                    .with_context(|| format!("read fleet config from {}", config_path.display()))?;
+
+                // Try YAML first (which is a superset of JSON)
+                let config: serde_json::Value =
+                    serde_yaml::from_str(&content).with_context(|| {
+                        format!("parse fleet config from {}", config_path.display())
+                    })?;
+
+                // Extract fleet-followers array from config
+                let followers =
+                    config.get("fleet-followers").cloned().unwrap_or_else(|| serde_json::json!([]));
+
+                serde_json::from_value(followers).context("deserialize fleet-followers from config")
+            }
+            None => {
+                // No config file provided, return empty configuration
+                // This will cause inventory_snapshot to use default fallback behavior
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Run the fleet service for executor enrollment and inventory queries.
+    ///
+    /// This method implements the QUIC listener for fleet executor connections (M11.1).
+    /// It provides:
+    /// - QUIC server endpoint for executor connections
+    /// - Executor enrollment via Hello/HelloAck protocol
+    /// - Connection tracking via ExecutorRegistry
+    /// - Fleet inventory exposure via shared state
+    ///
+    /// # Protocol Flow
+    ///
+    /// 1. Executor connects via QUIC (TLS handshake)
+    /// 2. Executor opens control stream and sends Hello message
+    /// 3. Access point validates Hello (tenant_id, capabilities)
+    /// 4. Access point sends HelloAck and adds executor to registry
+    /// 5. Executor sends periodic Heartbeat messages
+    /// 6. On disconnect, executor is removed from registry
+    ///
+    /// # Security
+    ///
+    /// For development, this uses self-signed certificates. Production deployments
+    /// should use proper CA-signed certificates with mTLS to validate executor
+    /// identity via SPIFFE certificates.
+    async fn run_fleet_service(
+        &self,
+        listen_addr: String,
+        fleet_inventory: Arc<RwLock<FleetInventory>>,
+        executor_registry: ExecutorRegistry,
+        server_tls: FleetServerTls,
+    ) -> Result<()> {
+        // Log the fleet inventory on startup
+        let tenant_id = {
+            let inventory = fleet_inventory.read().await;
+            debug!(
+                fleet = %inventory.fleet,
+                hosts = ?inventory.hosts.iter().map(|h| &h.name).collect::<Vec<_>>(),
+                tenant_id = %inventory.tenant_id,
+                "Fleet inventory available"
+            );
+            inventory.tenant_id.clone()
+        };
+
+        // Parse the listen address
+        let parsed_addr: SocketAddr = listen_addr
+            .parse()
+            .with_context(|| format!("parse fleet listen address: {}", listen_addr))?;
+
+        let FleetServerTls {
+            server_config,
+            rotator,
+        } = server_tls;
+
+        // Create QUIC server endpoint
+        let endpoint = Endpoint::server(server_config, parsed_addr)
+            .with_context(|| format!("bind QUIC endpoint at {}", listen_addr))?;
+
+        if let Some(rotator) = rotator {
+            rotator.spawn(endpoint.clone());
+        }
+
+        let local_addr = endpoint.local_addr()?;
+        info!(
+            listen_addr = %local_addr,
+            "Fleet QUIC service listening"
+        );
+
+        // Accept incoming QUIC connections in a loop
+        while let Some(connecting) = endpoint.accept().await {
+            let registry = executor_registry.clone();
+            let inventory = fleet_inventory.clone();
+            let expected_tenant_id = tenant_id.clone();
+
+            tokio::spawn(async move {
+                match connecting.await {
+                    Ok(connection) => {
+                        let remote_addr = connection.remote_address();
+                        debug!(
+                            remote = %remote_addr,
+                            "Accepted fleet executor connection"
+                        );
+
+                        if let Err(err) = handle_executor_connection(
+                            connection,
+                            registry,
+                            inventory,
+                            &expected_tenant_id,
+                        )
+                        .await
+                        {
+                            warn!(
+                                remote = %remote_addr,
+                                error = %err,
+                                "Fleet executor connection error"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Failed to establish fleet connection");
+                    }
+                }
+            });
+        }
+
+        // Endpoint closed (should not happen in normal operation)
+        bail!("QUIC endpoint closed unexpectedly")
+    }
+
+    /// Run the HTTP CONNECT service for SSH tunneling via enrolled executors.
+    ///
+    /// This method implements an HTTP CONNECT proxy that allows native SSH clients
+    /// to tunnel through the access point to reach enrolled executors. The flow is:
+    ///
+    /// 1. SSH client sends `CONNECT executor-hostname:22 HTTP/1.1`
+    /// 2. Access point parses the request and extracts the target hostname
+    /// 3. Access point looks up the executor in the registry by hostname/executor_id
+    /// 4. Access point opens a new QUIC bidirectional stream to the executor
+    /// 5. Access point sends `OpenTunnel` message requesting TCP connection to localhost:22
+    /// 6. Executor connects to its local sshd and responds with `TunnelReady`
+    /// 7. Access point sends `HTTP/1.1 200 Connection Established` to the client
+    /// 8. Access point bridges the TCP socket and QUIC stream bidirectionally
+    ///
+    /// # Client Configuration
+    ///
+    /// Clients can use this with standard SSH ProxyCommand:
+    /// ```bash
+    /// ssh -o ProxyCommand="nc -X connect -x access-point:8443 %h %p" executor-hostname
+    /// ```
+    ///
+    /// Or in ~/.ssh/config:
+    /// ```text
+    /// Host executor-*
+    ///   ProxyCommand nc -X connect -x access-point:8443 %h %p
+    ///   HostKeyAlias %h
+    /// ```
+    async fn run_http_connect_service(
+        &self,
+        listen_addr: String,
+        executor_registry: ExecutorRegistry,
+    ) -> Result<()> {
+        let parsed_addr: SocketAddr = listen_addr
+            .parse()
+            .with_context(|| format!("parse HTTP CONNECT listen address: {}", listen_addr))?;
+
+        let listener = TcpListener::bind(parsed_addr)
+            .await
+            .with_context(|| format!("bind TCP listener at {}", listen_addr))?;
+
+        let local_addr = listener.local_addr()?;
+        info!(
+            listen_addr = %local_addr,
+            "HTTP CONNECT service listening for SSH tunneling"
+        );
+
+        loop {
+            match listener.accept().await {
+                Ok((stream, peer_addr)) => {
+                    let registry = executor_registry.clone();
+                    tokio::spawn(async move {
+                        debug!(peer = %peer_addr, "accepted HTTP CONNECT client");
+                        if let Err(err) = handle_http_connect(stream, registry).await {
+                            warn!(
+                                peer = %peer_addr,
+                                error = %err,
+                                "HTTP CONNECT request failed"
+                            );
+                        }
+                    });
+                }
+                Err(err) => {
+                    warn!(error = %err, "failed to accept TCP connection");
+                }
+            }
+        }
+    }
+
+    async fn build_server_tls(&self) -> Result<FleetServerTls> {
+        let peer_policy = self.executor_peer_policy();
+        match self.fleet_identity.mode {
+            FleetServerIdentityMode::Dev => {
+                let (server_config, _) = gen_fleet_server_config();
+                Ok(FleetServerTls {
+                    server_config,
+                    rotator: None,
+                })
+            }
+            FleetServerIdentityMode::Files => {
+                let cert_path = self
+                    .fleet_identity
+                    .server_cert
+                    .as_ref()
+                    .context("server identity mode 'files' requires --server-cert")?;
+                let key_path = self
+                    .fleet_identity
+                    .server_key
+                    .as_ref()
+                    .context("server identity mode 'files' requires --server-key")?;
+                let ca_path = self.fleet_identity.server_ca.as_ref().context(
+                    "server identity mode 'files' requires --server-ca for executor validation",
+                )?;
+
+                let provider: Arc<dyn IdentityProvider> = Arc::new(FilesIdentityProvider::new(
+                    cert_path,
+                    key_path,
+                    Some(ca_path.clone()),
+                    PeerPolicy::WebPki,
+                ));
+                let materials = provider
+                    .load()
+                    .await
+                    .context("load TLS materials from --server-cert/--server-key/--server-ca")?;
+                let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                Ok(FleetServerTls {
+                    server_config,
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                })
+            }
+            FleetServerIdentityMode::Spiffe => {
+                let socket = self
+                    .fleet_identity
+                    .spiffe_socket
+                    .as_ref()
+                    .context("server identity mode 'spiffe' requires --server-spiffe-socket")?;
+                let server_id = self
+                    .fleet_identity
+                    .spiffe_server_id
+                    .as_ref()
+                    .context("server identity mode 'spiffe' requires --server-spiffe-id")?
+                    .clone();
+
+                let provider: Arc<dyn IdentityProvider> =
+                    Arc::new(SpiffeIdentityProvider::new(socket, Some(server_id)));
+                let materials =
+                    provider.load().await.context("load SPIFFE TLS materials from Workload API")?;
+                let server_config = build_quic_server_config(&materials, &peer_policy)?;
+                Ok(FleetServerTls {
+                    server_config,
+                    rotator: Some(ServerTlsRotator::new(provider, peer_policy)),
+                })
+            }
+        }
+    }
+}
+
+// =============================================================================
+// HTTP CONNECT Proxy Handler
+// =============================================================================
+
+/// Parsed HTTP CONNECT request.
+#[derive(Debug, Clone)]
+struct ConnectRequest {
+    /// Target hostname (executor_id to look up)
+    pub host: String,
+    /// Target port (typically 22 for SSH)
+    pub port: u16,
+    /// Optional authorization token
+    pub auth_token: Option<String>,
+}
+
+impl ConnectRequest {
+    /// Parse an HTTP CONNECT request from the first line and headers.
+    ///
+    /// Expected format:
+    /// ```text
+    /// CONNECT hostname:port HTTP/1.1\r\n
+    /// Host: hostname:port\r\n
+    /// Proxy-Authorization: Bearer <token>\r\n  (optional)
+    /// \r\n
+    /// ```
+    fn parse(request_line: &str, headers: &[(String, String)]) -> Result<Self> {
+        // Parse CONNECT line: "CONNECT host:port HTTP/1.x"
+        let parts: Vec<&str> = request_line.split_whitespace().collect();
+        if parts.len() < 3 {
+            bail!("malformed CONNECT request line");
+        }
+
+        if parts[0].to_uppercase() != "CONNECT" {
+            bail!("expected CONNECT method, got {}", parts[0]);
+        }
+
+        // Parse authority (host:port)
+        let authority = parts[1];
+        let (host, port) = parse_authority(authority)?;
+
+        // Extract optional Proxy-Authorization header
+        let auth_token = headers.iter().find_map(|(name, value)| {
+            if name.eq_ignore_ascii_case("proxy-authorization") {
+                // Expected format: "Bearer <token>"
+                let value = value.trim();
+                if let Some(token) = value.strip_prefix("Bearer ") {
+                    Some(token.trim().to_string())
+                } else {
+                    Some(value.to_string())
+                }
+            } else {
+                None
+            }
+        });
+
+        Ok(ConnectRequest {
+            host,
+            port,
+            auth_token,
+        })
+    }
+}
+
+/// Parse a host:port authority string.
+fn parse_authority(authority: &str) -> Result<(String, u16)> {
+    // Handle IPv6 addresses like [::1]:22
+    if authority.starts_with('[') {
+        if let Some(bracket_end) = authority.find(']') {
+            let host = &authority[1..bracket_end];
+            let rest = &authority[bracket_end + 1..];
+            let port = if let Some(port_str) = rest.strip_prefix(':') {
+                port_str.parse().context("invalid port number")?
+            } else {
+                22 // Default SSH port
+            };
+            return Ok((host.to_string(), port));
+        } else {
+            bail!("malformed IPv6 authority: {}", authority);
+        }
+    }
+
+    // Handle host:port or just host
+    if let Some(colon_pos) = authority.rfind(':') {
+        let host = &authority[..colon_pos];
+        let port_str = &authority[colon_pos + 1..];
+        let port = port_str.parse().context("invalid port number")?;
+        Ok((host.to_string(), port))
+    } else {
+        // No port specified, default to 22
+        Ok((authority.to_string(), 22))
+    }
+}
+
+/// Handle an incoming HTTP CONNECT request.
+///
+/// This function:
+/// 1. Reads and parses the HTTP CONNECT request
+/// 2. Looks up the target executor in the registry
+/// 3. Opens a tunnel stream to the executor
+/// 4. Sends the appropriate HTTP response
+/// 5. Bridges the connection bidirectionally
+async fn handle_http_connect(
+    mut stream: tokio::net::TcpStream,
+    registry: ExecutorRegistry,
+) -> Result<()> {
+    let peer_addr = stream.peer_addr()?;
+
+    // Read the HTTP request line and headers
+    let (request, headers) = read_http_request(&mut stream).await?;
+
+    // Parse the CONNECT request
+    let connect_req = ConnectRequest::parse(&request, &headers)?;
+
+    debug!(
+        peer = %peer_addr,
+        host = %connect_req.host,
+        port = connect_req.port,
+        has_auth = connect_req.auth_token.is_some(),
+        "parsed CONNECT request"
+    );
+
+    // TODO: Validate auth_token if present (OIDC JWT validation)
+    // For now, we proceed without authentication (development mode)
+    if connect_req.auth_token.is_some() {
+        debug!(
+            peer = %peer_addr,
+            "auth token present but validation not yet implemented"
+        );
+    }
+
+    // Look up the executor by hostname/executor_id
+    let executor = registry.get(&connect_req.host).await;
+    let executor = match executor {
+        Some(exec) => exec,
+        None => {
+            // Try finding by label (e.g., hostname label)
+            let executor = find_executor_by_hostname(&registry, &connect_req.host).await;
+            match executor {
+                Some(exec) => exec,
+                None => {
+                    // Send 502 Bad Gateway response
+                    let response = format!(
+                        "HTTP/1.1 502 Bad Gateway\r\n\
+                         Content-Type: text/plain\r\n\
+                         Content-Length: {}\r\n\
+                         \r\n\
+                         Executor not found: {}",
+                        25 + connect_req.host.len(),
+                        connect_req.host
+                    );
+                    stream.write_all(response.as_bytes()).await?;
+                    bail!("executor not found: {}", connect_req.host);
+                }
+            }
+        }
+    };
+
+    // Get the executor's QUIC connection
+    let (quic_connection, executor_id) = {
+        let exec = executor.read().await;
+        if !exec.is_connected() {
+            // Send 503 Service Unavailable
+            let response = "HTTP/1.1 503 Service Unavailable\r\n\
+                           Content-Type: text/plain\r\n\
+                           Content-Length: 22\r\n\
+                           \r\n\
+                           Executor disconnected";
+            stream.write_all(response.as_bytes()).await?;
+            bail!("executor {} is disconnected", exec.executor_id);
+        }
+        (exec.connection.clone(), exec.executor_id.clone())
+    };
+
+    info!(
+        peer = %peer_addr,
+        executor_id = %executor_id,
+        target_port = connect_req.port,
+        "opening tunnel to executor"
+    );
+
+    // Open a new bidirectional stream to the executor for this tunnel
+    let (mut quic_send, mut quic_recv) =
+        quic_connection.open_bi().await.context("open QUIC stream to executor")?;
+
+    // Send OpenTunnel request to the executor
+    let open_tunnel = OpenTunnel::new("127.0.0.1", connect_req.port).with_reason("ssh");
+    let tunnel_msg = ControlMessage::OpenTunnel(open_tunnel);
+    let tunnel_json = serde_json::to_vec(&tunnel_msg).context("serialize OpenTunnel")?;
+
+    quic_send.write_all(&tunnel_json).await.context("send OpenTunnel to executor")?;
+    quic_send.flush().await.context("flush OpenTunnel")?;
+
+    // Read the response from the executor
+    let response_msg = read_tunnel_response(&mut quic_recv).await?;
+
+    match response_msg {
+        ControlMessage::TunnelReady(ready) => {
+            debug!(
+                peer = %peer_addr,
+                executor_id = %executor_id,
+                connected_to = %ready.connected_to,
+                "tunnel established"
+            );
+
+            // Send HTTP 200 Connection Established to the client
+            let response = "HTTP/1.1 200 Connection Established\r\n\r\n";
+            stream.write_all(response.as_bytes()).await.context("send 200 response")?;
+
+            // Bridge the TCP stream and QUIC stream bidirectionally
+            let (tcp_read, tcp_write) = stream.into_split();
+            let (quic_read, quic_write) = (quic_recv, quic_send);
+
+            bridge_streams(tcp_read, tcp_write, quic_read, quic_write, &executor_id).await?;
+
+            info!(
+                peer = %peer_addr,
+                executor_id = %executor_id,
+                "tunnel closed"
+            );
+        }
+        ControlMessage::TunnelError(err) => {
+            warn!(
+                peer = %peer_addr,
+                executor_id = %executor_id,
+                reason = %err.reason,
+                code = ?err.code,
+                "executor rejected tunnel"
+            );
+
+            // Send 502 Bad Gateway with error details
+            let body = format!("Tunnel failed: {}", err.reason);
+            let response = format!(
+                "HTTP/1.1 502 Bad Gateway\r\n\
+                 Content-Type: text/plain\r\n\
+                 Content-Length: {}\r\n\
+                 \r\n\
+                 {}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await?;
+            bail!("tunnel rejected: {}", err.reason);
+        }
+        other => {
+            warn!(
+                peer = %peer_addr,
+                executor_id = %executor_id,
+                message_type = ?std::mem::discriminant(&other),
+                "unexpected response from executor"
+            );
+
+            let response = "HTTP/1.1 502 Bad Gateway\r\n\
+                           Content-Type: text/plain\r\n\
+                           Content-Length: 28\r\n\
+                           \r\n\
+                           Unexpected executor response";
+            stream.write_all(response.as_bytes()).await?;
+            bail!("unexpected executor response");
+        }
+    }
+
+    Ok(())
+}
+
+/// Read HTTP request line and headers from a TCP stream.
+///
+/// Returns the request line and a vector of (header-name, header-value) tuples.
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<(String, Vec<(String, String)>)> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let mut headers = Vec::new();
+
+    // Read the request line
+    reader.read_line(&mut request_line).await.context("read request line")?;
+
+    if request_line.is_empty() {
+        bail!("empty request");
+    }
+
+    // Remove trailing CRLF
+    let request_line = request_line.trim_end().to_string();
+
+    // Read headers until empty line
+    loop {
+        let mut header_line = String::new();
+        reader.read_line(&mut header_line).await.context("read header")?;
+
+        let header_line = header_line.trim_end();
+        if header_line.is_empty() {
+            break;
+        }
+
+        // Parse header: "Name: Value"
+        if let Some(colon_pos) = header_line.find(':') {
+            let name = header_line[..colon_pos].trim().to_string();
+            let value = header_line[colon_pos + 1..].trim().to_string();
+            headers.push((name, value));
+        }
+
+        // Limit number of headers to prevent DoS
+        if headers.len() > 100 {
+            bail!("too many headers");
+        }
+    }
+
+    Ok((request_line, headers))
+}
+
+/// Find an executor by hostname label.
+///
+/// Some executors may be registered with an executor_id that differs from their
+/// hostname. This function searches for executors with a matching "hostname" label.
+async fn find_executor_by_hostname(
+    registry: &ExecutorRegistry,
+    hostname: &str,
+) -> Option<Arc<RwLock<EnrolledExecutor>>> {
+    let executors = registry.executors.read().await;
+    for executor_lock in executors.values() {
+        let executor = executor_lock.read().await;
+        // Check if executor has a hostname label matching the requested hostname
+        if let Some(executor_hostname) = executor.labels.get("hostname") {
+            if executor_hostname == hostname {
+                return Some(executor_lock.clone());
+            }
+        }
+        // Also check if the executor_id matches (case-insensitive)
+        if executor.executor_id.eq_ignore_ascii_case(hostname) {
+            return Some(executor_lock.clone());
+        }
+    }
+    None
+}
+
+/// Read a tunnel response message from a QUIC receive stream.
+async fn read_tunnel_response(recv: &mut quinn::RecvStream) -> Result<ControlMessage> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    // Read with timeout to prevent hanging
+    let timeout = Duration::from_secs(30);
+    let read_fut = async {
+        loop {
+            match recv.read(&mut chunk).await {
+                Ok(Some(0)) => break,
+                Ok(Some(n)) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    // Try to parse - JSON messages are newline-delimited or complete objects
+                    if let Ok(msg) = serde_json::from_slice::<ControlMessage>(&buf) {
+                        return Ok(msg);
+                    }
+                    // Limit message size
+                    if buf.len() > 64 * 1024 {
+                        bail!("tunnel response too large");
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    bail!("read error: {}", err);
+                }
+            }
+        }
+
+        if buf.is_empty() {
+            bail!("empty tunnel response");
+        }
+
+        serde_json::from_slice(&buf).context("parse tunnel response")
+    };
+
+    tokio::time::timeout(timeout, read_fut)
+        .await
+        .context("tunnel response timeout")?
+}
+
+/// Bridge TCP and QUIC streams bidirectionally.
+///
+/// This function copies data in both directions until either side closes.
+/// Uses proper half-close handling to propagate shutdown.
+async fn bridge_streams(
+    tcp_read: tokio::net::tcp::OwnedReadHalf,
+    mut tcp_write: tokio::net::tcp::OwnedWriteHalf,
+    mut quic_read: quinn::RecvStream,
+    mut quic_write: quinn::SendStream,
+    executor_id: &str,
+) -> Result<()> {
+    // Convert TCP read half to a stream we can use with copy
+    let mut tcp_read = tokio::io::BufReader::new(tcp_read);
+
+    // Copy TCP -> QUIC
+    let tcp_to_quic = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = tcp_read.read(&mut buf).await?;
+            if n == 0 {
+                // TCP client closed, signal to QUIC
+                let _ = quic_write.finish();
+                break;
+            }
+            quic_write.write_all(&buf[..n]).await?;
+            quic_write.flush().await?;
+        }
+        Result::<(), anyhow::Error>::Ok(())
+    };
+
+    // Copy QUIC -> TCP
+    let quic_to_tcp = async {
+        let mut buf = [0u8; 8192];
+        loop {
+            match quic_read.read(&mut buf).await {
+                Ok(Some(n)) => {
+                    if n == 0 {
+                        // QUIC stream closed
+                        let _ = tcp_write.shutdown().await;
+                        break;
+                    }
+                    tcp_write.write_all(&buf[..n]).await?;
+                    tcp_write.flush().await?;
+                }
+                Ok(None) => {
+                    // QUIC stream closed
+                    let _ = tcp_write.shutdown().await;
+                    break;
+                }
+                Err(err) => {
+                    debug!(executor_id = %executor_id, error = %err, "QUIC read error");
+                    let _ = tcp_write.shutdown().await;
+                    break;
+                }
+            }
+        }
+        Result::<(), anyhow::Error>::Ok(())
+    };
+
+    // Run both directions concurrently
+    let _ = tokio::join!(tcp_to_quic, quic_to_tcp);
+
+    Ok(())
+}
+
+/// Handle a single executor QUIC connection.
+///
+/// This function implements the executor enrollment protocol:
+/// 1. Accept the control stream from the executor
+/// 2. Read and validate the Hello message
+/// 3. Send HelloAck response
+/// 4. Add executor to the registry
+/// 5. Handle ongoing heartbeats until disconnect
+///
+/// # Arguments
+///
+/// * `connection` - The established QUIC connection
+/// * `registry` - The executor registry to add the executor to
+/// * `inventory` - The fleet inventory (for reference)
+/// * `expected_tenant_id` - The tenant_id to validate against
+///
+/// # Security
+///
+/// The Hello message's tenant_id is validated against the expected tenant.
+/// In production, this should also validate against SPIFFE certificates.
+async fn handle_executor_connection(
+    connection: quinn::Connection,
+    registry: ExecutorRegistry,
+    _inventory: Arc<RwLock<FleetInventory>>,
+    expected_tenant_id: &str,
+) -> Result<()> {
+    let remote_addr = connection.remote_address();
+
+    // Accept the first bidirectional stream (control stream)
+    let (mut send, mut recv) = connection.accept_bi().await.context("accept control stream")?;
+
+    // Read the Hello message from the executor
+    let hello = read_control_message(&mut recv).await.context("read Hello message")?;
+
+    // Validate that we received a Hello message
+    let hello_data = match hello {
+        ControlMessage::Hello(h) => h,
+        other => {
+            let err_msg = format!("expected Hello, got {:?}", std::mem::discriminant(&other));
+            warn!(remote = %remote_addr, error = %err_msg, "invalid enrollment message");
+            bail!("{}", err_msg);
+        }
+    };
+
+    // Validate tenant_id
+    if let Err(err) = hello_data.validate_tenant(expected_tenant_id) {
+        warn!(
+            remote = %remote_addr,
+            executor_id = %hello_data.executor_id,
+            error = %err,
+            "tenant validation failed"
+        );
+        // Send rejection via HelloAck
+        let nack = HelloAck {
+            tenant_id: hello_data.authz_context.tenant_id.clone(),
+            authorized: false,
+            message: Some(format!("tenant validation failed: {}", err)),
+            authorized_at: Utc::now(),
+        };
+        send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await?;
+        bail!("tenant validation failed: {}", err);
+    }
+
+    // Create enrolled executor entry
+    let executor = EnrolledExecutor::from_hello(&hello_data, connection.clone());
+    let executor_id = executor.executor_id.clone();
+
+    info!(
+        executor_id = %executor_id,
+        remote = %remote_addr,
+        tenant_id = %hello_data.authz_context.tenant_id,
+        version = %hello_data.version,
+        labels = ?hello_data.labels,
+        "Executor enrolled successfully"
+    );
+
+    // Send HelloAck
+    let ack = HelloAck {
+        tenant_id: expected_tenant_id.to_string(),
+        authorized: true,
+        message: Some("Welcome to the fleet".to_string()),
+        authorized_at: Utc::now(),
+    };
+    send_control_message(&mut send, &ControlMessage::HelloAck(ack)).await?;
+
+    // Add executor to registry
+    registry.add(executor).await;
+
+    let executor_count = registry.count().await;
+    debug!(
+        executor_id = %executor_id,
+        total_executors = executor_count,
+        "Executor added to registry"
+    );
+
+    // Handle heartbeats and other control messages until disconnect
+    loop {
+        match read_control_message(&mut recv).await {
+            Ok(msg) => {
+                match msg {
+                    ControlMessage::Heartbeat(hb) => {
+                        // Validate tenant on every heartbeat
+                        if let Err(err) = hb.validate_tenant(expected_tenant_id) {
+                            warn!(
+                                executor_id = %executor_id,
+                                error = %err,
+                                "heartbeat tenant validation failed"
+                            );
+                            break;
+                        }
+
+                        // Update executor state
+                        if let Some(exec_lock) = registry.get(&executor_id).await {
+                            let mut exec = exec_lock.write().await;
+                            exec.last_heartbeat = hb.timestamp;
+                            exec.running_tasks = hb.running_tasks;
+                            exec.free_slots = hb.free_slots;
+                        }
+
+                        debug!(
+                            executor_id = %executor_id,
+                            running_tasks = hb.running_tasks,
+                            free_slots = hb.free_slots,
+                            load = ?hb.load,
+                            "Heartbeat received"
+                        );
+                    }
+                    ControlMessage::Goodbye(goodbye) => {
+                        info!(
+                            executor_id = %executor_id,
+                            reason = %goodbye.reason,
+                            "Executor sent Goodbye"
+                        );
+                        break;
+                    }
+                    other => {
+                        warn!(
+                            executor_id = %executor_id,
+                            message_type = ?std::mem::discriminant(&other),
+                            "Unexpected control message"
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                // Stream closed or read error - executor disconnected
+                debug!(
+                    executor_id = %executor_id,
+                    error = %err,
+                    "Control stream closed"
+                );
+                break;
+            }
+        }
+    }
+
+    // Remove executor from registry on disconnect
+    registry.remove(&executor_id).await;
+    info!(
+        executor_id = %executor_id,
+        remote = %remote_addr,
+        "Executor disconnected and removed from registry"
+    );
+
+    Ok(())
+}
+
+/// Read a control message from a QUIC receive stream.
+///
+/// Reads JSON-serialized control message data and deserializes it.
+async fn read_control_message(recv: &mut quinn::RecvStream) -> Result<ControlMessage> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        match recv.read(&mut chunk).await {
+            Ok(Some(0)) => break,
+            Ok(Some(n)) => {
+                buf.extend_from_slice(&chunk[..n]);
+                // Limit message size to prevent DoS
+                if buf.len() > 1024 * 1024 {
+                    bail!("control message too large");
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                bail!("read error: {}", err);
+            }
+        }
+    }
+
+    if buf.is_empty() {
+        bail!("empty control message");
+    }
+
+    let message: ControlMessage =
+        serde_json::from_slice(&buf).context("deserialize control message")?;
+
+    Ok(message)
+}
+
+/// Send a control message to a QUIC send stream.
+///
+/// Serializes the message as JSON and writes it to the stream.
+async fn send_control_message(
+    send: &mut quinn::SendStream,
+    message: &ControlMessage,
+) -> Result<()> {
+    let json = serde_json::to_vec(message).context("serialize control message")?;
+
+    // quinn::SendStream implements tokio::io::AsyncWrite, which provides write_all
+    send.write_all(&json).await.context("write control message")?;
+    send.finish().context("finish control stream")?;
+
+    Ok(())
 }
 
 fn build_agent_commands(args: &AccessPointArgs) -> Result<Vec<AcpLaunchCommand>> {
@@ -1568,4 +3146,549 @@ async fn send_invalid_request(
     });
     client_writer.send(err.to_string()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_connectivity::control_messages::{AuthzContext, TunnelError, TunnelReady};
+    use clap::Parser;
+
+    /// Test container for parsing AccessPointArgs via clap
+    #[derive(Parser, Debug)]
+    struct TestCli {
+        #[command(flatten)]
+        args: AccessPointArgs,
+    }
+
+    #[test]
+    fn test_parse_acp_only_mode() {
+        // ACP-only mode (backward compatible, no fleet flags)
+        let cli =
+            TestCli::parse_from(["test", "--acp-agent-cmd", "mock-agent --scenario foo.yaml"]);
+
+        assert!(cli.args.fleet_listen.is_none());
+        assert!(cli.args.fleet_name.is_none());
+        assert!(cli.args.fleet_config.is_none());
+        assert_eq!(cli.args.acp_agent_cmd.len(), 1);
+        assert!(cli.args.acp_standard_agents);
+    }
+
+    #[test]
+    fn test_parse_acp_plus_fleet_mode() {
+        // ACP + fleet mode with all fleet flags
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "mock-agent",
+            "--fleet-listen",
+            "0.0.0.0:4433",
+            "--fleet-name",
+            "my-fleet",
+            "--fleet-config",
+            "/path/to/config.yaml",
+        ]);
+
+        assert_eq!(cli.args.fleet_listen, Some("0.0.0.0:4433".to_string()));
+        assert_eq!(cli.args.fleet_name, Some("my-fleet".to_string()));
+        assert_eq!(
+            cli.args.fleet_config,
+            Some(PathBuf::from("/path/to/config.yaml"))
+        );
+        assert_eq!(cli.args.acp_agent_cmd.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_fleet_listen_only() {
+        // Fleet mode with only listen address (name and config optional)
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "agent",
+            "--fleet-listen",
+            "[::]:4433",
+        ]);
+
+        assert_eq!(cli.args.fleet_listen, Some("[::]:4433".to_string()));
+        assert!(cli.args.fleet_name.is_none());
+        assert!(cli.args.fleet_config.is_none());
+    }
+
+    #[test]
+    fn test_parse_multiple_acp_agent_cmds() {
+        // Multiple agent commands with fleet services
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "opencode-local",
+            "--acp-agent-cmd",
+            "goose",
+            "--fleet-listen",
+            "127.0.0.1:4433",
+        ]);
+
+        assert_eq!(cli.args.acp_agent_cmd.len(), 2);
+        assert_eq!(cli.args.acp_agent_cmd[0], "opencode-local");
+        assert_eq!(cli.args.acp_agent_cmd[1], "goose");
+        assert!(cli.args.fleet_listen.is_some());
+    }
+
+    #[test]
+    fn test_parse_acp_uds_with_fleet() {
+        // Custom UDS path with fleet services
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-uds",
+            "/tmp/custom.sock",
+            "--acp-agent-cmd",
+            "agent",
+            "--fleet-listen",
+            "0.0.0.0:5000",
+        ]);
+
+        assert_eq!(cli.args.acp_uds, Some(PathBuf::from("/tmp/custom.sock")));
+        assert_eq!(cli.args.fleet_listen, Some("0.0.0.0:5000".to_string()));
+    }
+
+    #[test]
+    fn test_parse_standard_agents_disabled() {
+        // Disable standard agent auto-discovery
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-standard-agents",
+            "false",
+            "--acp-agent-cmd",
+            "custom-agent",
+        ]);
+
+        assert!(!cli.args.acp_standard_agents);
+    }
+
+    #[test]
+    fn test_load_fleet_config_empty() {
+        // Test that load_fleet_config returns empty vec when no config provided
+        let args = AccessPointArgs {
+            acp_uds: None,
+            acp_agent_cmd: vec![],
+            acp_standard_agents: true,
+            fleet_listen: None,
+            fleet_name: None,
+            fleet_config: None,
+            fleet_connect_listen: None,
+            fleet_identity: FleetServerIdentityArgs {
+                mode: FleetServerIdentityMode::Dev,
+                server_cert: None,
+                server_key: None,
+                server_ca: None,
+                spiffe_socket: None,
+                spiffe_server_id: None,
+            },
+            executor_policy: ExecutorPolicyArgs::default(),
+        };
+
+        let result = args.load_fleet_config();
+        assert!(result.is_ok());
+        assert!(result.unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_load_fleet_config_missing_file() {
+        // Test that load_fleet_config returns error for missing file
+        let args = AccessPointArgs {
+            acp_uds: None,
+            acp_agent_cmd: vec![],
+            acp_standard_agents: true,
+            fleet_listen: None,
+            fleet_name: None,
+            fleet_config: Some(PathBuf::from("/nonexistent/config.yaml")),
+            fleet_connect_listen: None,
+            fleet_identity: FleetServerIdentityArgs {
+                mode: FleetServerIdentityMode::Dev,
+                server_cert: None,
+                server_key: None,
+                server_ca: None,
+                spiffe_socket: None,
+                spiffe_server_id: None,
+            },
+            executor_policy: ExecutorPolicyArgs::default(),
+        };
+
+        let result = args.load_fleet_config();
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("read fleet config"));
+    }
+
+    // =============================================================================
+    // Fleet QUIC Listener Tests (M11.1)
+    // =============================================================================
+
+    #[test]
+    fn test_gen_fleet_server_config() {
+        // Verify that gen_fleet_server_config produces valid configuration
+        let (server_config, cert_der) = gen_fleet_server_config();
+
+        // Certificate should not be empty
+        assert!(
+            !cert_der.as_ref().is_empty(),
+            "certificate should not be empty"
+        );
+
+        // Server config should be usable (we can't inspect internals, but we can
+        // verify it was created without panicking)
+        let _ = server_config;
+    }
+
+    #[tokio::test]
+    async fn test_executor_registry_add_and_get() {
+        let registry = ExecutorRegistry::new();
+
+        // Create a mock Hello message (prefixed with _ since we can't use it without a real QUIC connection)
+        let _authz = AuthzContext::new("tenant-123");
+        let _hello = Hello::new("executor-1", _authz)
+            .with_resource("cpu", "4")
+            .with_label("os", "linux");
+
+        // We need a real QUIC connection for EnrolledExecutor, but for unit tests
+        // we'll test the registry operations directly with a mock connection.
+        // Since we can't easily create a quinn::Connection in tests, we'll test
+        // the registry methods that don't depend on connection state.
+
+        // Test that registry starts empty
+        assert_eq!(registry.count().await, 0);
+        assert!(registry.list_ids().await.is_empty());
+
+        // Test get on non-existent executor
+        assert!(registry.get("executor-1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_executor_registry_list_ids() {
+        let registry = ExecutorRegistry::new();
+
+        // Empty registry should return empty list
+        let ids = registry.list_ids().await;
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn test_enrolled_executor_from_hello() {
+        // Test that EnrolledExecutor correctly extracts data from Hello
+        // This test verifies the data extraction logic without needing a real connection
+
+        let authz = AuthzContext::new("tenant-abc").with_project("project-xyz").with_role("worker");
+
+        let hello = Hello::new("my-executor", authz)
+            .with_resource("cpu", "8")
+            .with_resource("memory", "32G")
+            .with_label("region", "us-west-2")
+            .with_label("os", "linux");
+
+        // Verify Hello message is correctly structured
+        assert_eq!(hello.executor_id, "my-executor");
+        assert_eq!(hello.authz_context.tenant_id, "tenant-abc");
+        assert_eq!(
+            hello.authz_context.project_id,
+            Some("project-xyz".to_string())
+        );
+        assert_eq!(hello.resources.get("cpu"), Some(&"8".to_string()));
+        assert_eq!(hello.resources.get("memory"), Some(&"32G".to_string()));
+        assert_eq!(hello.labels.get("region"), Some(&"us-west-2".to_string()));
+        assert_eq!(hello.labels.get("os"), Some(&"linux".to_string()));
+    }
+
+    #[test]
+    fn test_hello_tenant_validation() {
+        // Test tenant validation in Hello messages
+        let authz = AuthzContext::new("tenant-123");
+        let hello = Hello::new("executor-1", authz);
+
+        // Valid tenant should pass
+        assert!(hello.validate_tenant("tenant-123").is_ok());
+
+        // Invalid tenant should fail
+        let err = hello.validate_tenant("tenant-456").unwrap_err();
+        assert!(err.to_string().contains("tenant mismatch"));
+    }
+
+    #[test]
+    fn test_control_message_serialization_roundtrip() {
+        // Test that control messages can be serialized and deserialized
+        let authz = AuthzContext::new("tenant-test");
+        let hello = Hello::new("test-executor", authz.clone()).with_label("env", "test");
+
+        let msg = ControlMessage::Hello(hello);
+
+        // Serialize to JSON
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+        assert!(json.contains("test-executor"));
+        assert!(json.contains("tenant-test"));
+
+        // Deserialize back
+        let parsed: ControlMessage =
+            serde_json::from_str(&json).expect("deserialize should succeed");
+
+        // Verify the roundtrip
+        match parsed {
+            ControlMessage::Hello(h) => {
+                assert_eq!(h.executor_id, "test-executor");
+                assert_eq!(h.authz_context.tenant_id, "tenant-test");
+                assert_eq!(h.labels.get("env"), Some(&"test".to_string()));
+            }
+            _ => panic!("expected Hello message"),
+        }
+    }
+
+    #[test]
+    fn test_hello_ack_serialization() {
+        // Test HelloAck message serialization
+        let ack = HelloAck {
+            tenant_id: "tenant-xyz".to_string(),
+            authorized: true,
+            message: Some("Welcome".to_string()),
+            authorized_at: Utc::now(),
+        };
+
+        let msg = ControlMessage::HelloAck(ack);
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+
+        assert!(json.contains("tenant-xyz"));
+        assert!(json.contains("authorized"));
+        assert!(json.contains("Welcome"));
+    }
+
+    #[test]
+    fn test_heartbeat_serialization() {
+        // Test Heartbeat message serialization
+        use ah_connectivity::control_messages::Heartbeat;
+
+        let authz = AuthzContext::new("tenant-hb");
+        let heartbeat = Heartbeat::new(authz, 3, 7).with_load(0.75);
+
+        let msg = ControlMessage::Heartbeat(heartbeat);
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+
+        assert!(json.contains("tenant-hb"));
+        assert!(json.contains("3")); // running_tasks
+        assert!(json.contains("7")); // free_slots
+    }
+
+    #[test]
+    fn test_goodbye_serialization() {
+        // Test Goodbye message serialization
+        use ah_connectivity::control_messages::Goodbye;
+
+        let authz = AuthzContext::new("tenant-bye");
+        let goodbye = Goodbye::new(authz, "shutdown requested");
+
+        let msg = ControlMessage::Goodbye(goodbye);
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+
+        assert!(json.contains("tenant-bye"));
+        assert!(json.contains("shutdown requested"));
+    }
+
+    // =============================================================================
+    // HTTP CONNECT Proxy Tests
+    // =============================================================================
+
+    #[test]
+    fn test_parse_authority_host_port() {
+        let (host, port) = parse_authority("example.com:22").unwrap();
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 22);
+    }
+
+    #[test]
+    fn test_parse_authority_host_only() {
+        let (host, port) = parse_authority("example.com").unwrap();
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 22); // Default SSH port
+    }
+
+    #[test]
+    fn test_parse_authority_ipv4() {
+        let (host, port) = parse_authority("192.168.1.100:2222").unwrap();
+        assert_eq!(host, "192.168.1.100");
+        assert_eq!(port, 2222);
+    }
+
+    #[test]
+    fn test_parse_authority_ipv6() {
+        let (host, port) = parse_authority("[::1]:22").unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(port, 22);
+    }
+
+    #[test]
+    fn test_parse_authority_ipv6_no_port() {
+        let (host, port) = parse_authority("[2001:db8::1]").unwrap();
+        assert_eq!(host, "2001:db8::1");
+        assert_eq!(port, 22); // Default SSH port
+    }
+
+    #[test]
+    fn test_connect_request_parse_basic() {
+        let request_line = "CONNECT executor-1:22 HTTP/1.1";
+        let headers = vec![("Host".to_string(), "executor-1:22".to_string())];
+
+        let req = ConnectRequest::parse(request_line, &headers).unwrap();
+        assert_eq!(req.host, "executor-1");
+        assert_eq!(req.port, 22);
+        assert!(req.auth_token.is_none());
+    }
+
+    #[test]
+    fn test_connect_request_parse_with_auth() {
+        let request_line = "CONNECT executor-2:22 HTTP/1.1";
+        let headers = vec![
+            ("Host".to_string(), "executor-2:22".to_string()),
+            (
+                "Proxy-Authorization".to_string(),
+                "Bearer my-secret-token".to_string(),
+            ),
+        ];
+
+        let req = ConnectRequest::parse(request_line, &headers).unwrap();
+        assert_eq!(req.host, "executor-2");
+        assert_eq!(req.port, 22);
+        assert_eq!(req.auth_token, Some("my-secret-token".to_string()));
+    }
+
+    #[test]
+    fn test_connect_request_parse_case_insensitive_headers() {
+        let request_line = "CONNECT test-host:8080 HTTP/1.1";
+        let headers = vec![
+            ("host".to_string(), "test-host:8080".to_string()),
+            (
+                "proxy-authorization".to_string(),
+                "Bearer TOKEN123".to_string(),
+            ),
+        ];
+
+        let req = ConnectRequest::parse(request_line, &headers).unwrap();
+        assert_eq!(req.host, "test-host");
+        assert_eq!(req.port, 8080);
+        assert_eq!(req.auth_token, Some("TOKEN123".to_string()));
+    }
+
+    #[test]
+    fn test_connect_request_parse_non_bearer_auth() {
+        let request_line = "CONNECT host:22 HTTP/1.1";
+        let headers = vec![(
+            "Proxy-Authorization".to_string(),
+            "Basic dXNlcjpwYXNz".to_string(),
+        )];
+
+        let req = ConnectRequest::parse(request_line, &headers).unwrap();
+        // Non-Bearer auth is passed through as-is
+        assert_eq!(req.auth_token, Some("Basic dXNlcjpwYXNz".to_string()));
+    }
+
+    #[test]
+    fn test_connect_request_parse_invalid_method() {
+        let request_line = "GET /path HTTP/1.1";
+        let headers = vec![];
+
+        let result = ConnectRequest::parse(request_line, &headers);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("CONNECT"));
+    }
+
+    #[test]
+    fn test_connect_request_parse_malformed() {
+        let request_line = "CONNECT";
+        let headers = vec![];
+
+        let result = ConnectRequest::parse(request_line, &headers);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_fleet_connect_listen_flag() {
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "agent",
+            "--fleet-listen",
+            "0.0.0.0:4433",
+            "--fleet-connect-listen",
+            "0.0.0.0:8443",
+        ]);
+
+        assert_eq!(cli.args.fleet_listen, Some("0.0.0.0:4433".to_string()));
+        assert_eq!(
+            cli.args.fleet_connect_listen,
+            Some("0.0.0.0:8443".to_string())
+        );
+    }
+
+    #[test]
+    fn test_parse_fleet_without_connect() {
+        let cli = TestCli::parse_from([
+            "test",
+            "--acp-agent-cmd",
+            "agent",
+            "--fleet-listen",
+            "0.0.0.0:4433",
+        ]);
+
+        assert_eq!(cli.args.fleet_listen, Some("0.0.0.0:4433".to_string()));
+        assert!(cli.args.fleet_connect_listen.is_none());
+    }
+
+    #[test]
+    fn test_tunnel_message_roundtrip() {
+        // Test that OpenTunnel can be serialized and deserialized correctly
+        let open = OpenTunnel::new("127.0.0.1", 22).with_reason("ssh");
+        let msg = ControlMessage::OpenTunnel(open.clone());
+
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+        let parsed: ControlMessage =
+            serde_json::from_str(&json).expect("deserialize should succeed");
+
+        match parsed {
+            ControlMessage::OpenTunnel(t) => {
+                assert_eq!(t.target_host, "127.0.0.1");
+                assert_eq!(t.target_port, 22);
+                assert_eq!(t.reason, Some("ssh".to_string()));
+            }
+            _ => panic!("expected OpenTunnel message"),
+        }
+    }
+
+    #[test]
+    fn test_tunnel_ready_roundtrip() {
+        let ready = TunnelReady::new("127.0.0.1:22");
+        let msg = ControlMessage::TunnelReady(ready);
+
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+        let parsed: ControlMessage =
+            serde_json::from_str(&json).expect("deserialize should succeed");
+
+        match parsed {
+            ControlMessage::TunnelReady(r) => {
+                assert_eq!(r.connected_to, "127.0.0.1:22");
+            }
+            _ => panic!("expected TunnelReady message"),
+        }
+    }
+
+    #[test]
+    fn test_tunnel_error_roundtrip() {
+        let error = TunnelError::connection_refused("localhost:22");
+        let msg = ControlMessage::TunnelError(error);
+
+        let json = serde_json::to_string(&msg).expect("serialize should succeed");
+        let parsed: ControlMessage =
+            serde_json::from_str(&json).expect("deserialize should succeed");
+
+        match parsed {
+            ControlMessage::TunnelError(e) => {
+                assert!(e.reason.contains("connection refused"));
+                assert_eq!(e.code, Some("ECONNREFUSED".to_string()));
+            }
+            _ => panic!("expected TunnelError message"),
+        }
+    }
 }

@@ -17,6 +17,7 @@
 pub mod control_messages;
 
 use ah_domain_types::TransportMethod;
+use ah_identity_provider::PeerPolicy;
 use ah_logging::CliLoggingArgs;
 use ah_ssh_bridge::{SshBridge, SshError, SshErrorKind, SshTarget, TunnelIo};
 use anyhow::Result;
@@ -36,8 +37,6 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::runtime::{Handle, Runtime};
 use tokio::task;
 use tracing::{debug, info, warn};
-use x509_parser::extensions::GeneralName;
-use x509_parser::prelude::FromDer;
 
 /// Path event kinds surfaced to observability consumers.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -315,6 +314,7 @@ pub struct QuicClientParams {
     pub roots: RootCertStore,
     pub expected_spiffe_id: Option<String>,
     pub client_auth: Option<ClientIdentity>,
+    pub peer_policy: Option<PeerPolicy>,
 }
 
 impl QuicClientParams {
@@ -324,6 +324,7 @@ impl QuicClientParams {
             roots,
             expected_spiffe_id: None,
             client_auth: None,
+            peer_policy: None,
         }
     }
 
@@ -334,6 +335,11 @@ impl QuicClientParams {
 
     pub fn with_client_identity(mut self, id: ClientIdentity) -> Self {
         self.client_auth = Some(id);
+        self
+    }
+
+    pub fn with_peer_policy(mut self, policy: PeerPolicy) -> Self {
+        self.peer_policy = Some(policy);
         self
     }
 }
@@ -487,6 +493,31 @@ impl RealQuicBridge {
                 .map_err(|e| SshError::new(SshErrorKind::Disconnected, format!("relay: {e}")))
         };
         task::block_in_place(|| self.handle.block_on(fut))
+    }
+
+    /// Get the underlying QUIC connection for a transport method.
+    ///
+    /// This allows the caller to perform advanced operations on the connection,
+    /// such as accepting incoming bidirectional streams for tunnel handling.
+    ///
+    /// # Arguments
+    ///
+    /// * `method` - The transport method to get the connection for
+    ///
+    /// # Returns
+    ///
+    /// The QUIC connection if one exists for the given method, or an error if
+    /// the connection is not established or has been closed.
+    pub fn get_connection(&self, method: TransportMethod) -> Result<quinn::Connection, SshError> {
+        self.connection_for_method(method)
+    }
+
+    /// Get the tokio runtime handle used by this bridge.
+    ///
+    /// This is useful for spawning tasks that need to run in the same runtime
+    /// as the bridge, especially when accepting incoming QUIC streams.
+    pub fn runtime_handle(&self) -> Handle {
+        self.handle.clone()
     }
 }
 
@@ -713,10 +744,14 @@ impl ah_ssh_bridge::SshSession for QuicSession {
 }
 
 fn build_client_config(params: &QuicClientParams) -> Result<quinn::ClientConfig> {
-    let verifier = Arc::new(SpiffeVerifier::new(
-        params.roots.clone(),
-        params.expected_spiffe_id.clone(),
-    )?);
+    let policy = params.peer_policy.clone().unwrap_or_else(|| {
+        params
+            .expected_spiffe_id
+            .clone()
+            .map(|expected_id| PeerPolicy::SpiffeId { expected_id })
+            .unwrap_or(PeerPolicy::WebPki)
+    });
+    let verifier = Arc::new(PeerPolicyVerifier::new(params.roots.clone(), policy)?);
     let mut tls = match &params.client_auth {
         Some(id) => ClientConfig::builder()
             .with_root_certificates(params.roots.clone())
@@ -732,44 +767,21 @@ fn build_client_config(params: &QuicClientParams) -> Result<quinn::ClientConfig>
 }
 
 #[derive(Debug)]
-struct SpiffeVerifier {
+struct PeerPolicyVerifier {
     inner: Arc<dyn ServerCertVerifier>,
-    expected: Option<String>,
+    policy: PeerPolicy,
 }
 
-impl SpiffeVerifier {
-    fn new(roots: RootCertStore, expected: Option<String>) -> anyhow::Result<Self> {
+impl PeerPolicyVerifier {
+    fn new(roots: RootCertStore, policy: PeerPolicy) -> anyhow::Result<Self> {
         let inner = WebPkiServerVerifier::builder(Arc::new(roots))
             .build()
             .map_err(|e| anyhow::anyhow!("verifier: {e}"))?;
-        Ok(Self { inner, expected })
-    }
-
-    fn validate_spiffe(&self, end_entity: &CertificateDer<'_>) -> Result<(), rustls::Error> {
-        let expected = match &self.expected {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(end_entity.as_ref())
-            .map_err(|_| rustls::Error::General("x509 parse failed".into()))?;
-        let san = cert
-            .subject_alternative_name()
-            .map_err(|_| rustls::Error::General("san parse failed".into()))?
-            .ok_or_else(|| rustls::Error::General("missing SAN".into()))?;
-        let matched = san
-            .value
-            .general_names
-            .iter()
-            .any(|gn| matches!(gn, GeneralName::URI(uri) if uri == expected));
-        if matched {
-            Ok(())
-        } else {
-            Err(rustls::Error::General("SPIFFE ID mismatch".into()))
-        }
+        Ok(Self { inner, policy })
     }
 }
 
-impl ServerCertVerifier for SpiffeVerifier {
+impl ServerCertVerifier for PeerPolicyVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -785,7 +797,9 @@ impl ServerCertVerifier for SpiffeVerifier {
             ocsp_response,
             now,
         )?;
-        self.validate_spiffe(end_entity)?;
+        self.policy
+            .validate_peer_cert(end_entity.as_ref())
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
         Ok(ServerCertVerified::assertion())
     }
 

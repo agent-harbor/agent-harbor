@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#![cfg(unix)]
+
 //! E2E tests for Agent Harbor Access-Point in direct mode (M31).
 //!
 //! These tests verify the access-point's hybrid ACP mode where:

@@ -49,7 +49,11 @@ Ensure-WingetPackage -Id "Ninja-build.Ninja" -CommandName "ninja"
 Ensure-WingetPackage -Id "OpenJS.NodeJS" -CommandName "node"
 Ensure-WingetPackage -Id "Rustlang.Rustup" -CommandName "rustup"
 
-$versions = Get-Versions -Path (Join-Path $PSScriptRoot "toolchain-versions.env")
+$versionsPath = Join-Path $PSScriptRoot "windows-devenv\\toolchain-versions.env"
+if (-not (Test-Path $versionsPath)) {
+  $versionsPath = Join-Path $PSScriptRoot "toolchain-versions.env"
+}
+$versions = Get-Versions -Path $versionsPath
 $rustVersion = $versions["RUST_VERSION"]
 $nextestVersion = $versions["CARGO_NEXTEST_VERSION"]
 $nextestTarget = Get-HostTarget

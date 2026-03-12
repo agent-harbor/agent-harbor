@@ -325,6 +325,8 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         task_executor: None, // Uses default (native for API)
         labels: HashMap::new(),
         webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
     }
 }
 

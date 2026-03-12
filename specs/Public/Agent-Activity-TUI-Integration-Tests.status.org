@@ -441,7 +441,7 @@
 
 *** Key Source Files
     - specs/Public/Scenario-Format.md - 1200+ line scenario specification
-    - tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md - Test architecture
+    - tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md - Test architecture
     - specs/Research/TUI/Testing-with-Ratatui-TestBackend.md - ViewModel patterns
     - crates/ah-test-scenarios/src/lib.rs - Step enum with Snapshot variant
     - crates/tui-testing/src/runner.rs - TestedTerminalProgram, TuiTestRunner
@@ -824,4 +824,4 @@
   - [[file:Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]] - Product requirements
   - [[file:Command-Execution-Tracing.md][Command-Execution-Tracing.md]] - Command tracing design
   - [[file:Scenario-Format.md][Scenario-Format.md]] - Scenario file format specification
-  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][acp-client-runs-scenario/E2E-Test-Design.md]] - E2E test infrastructure design
+  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][acp-client-runs-scenario/ACP-Scenario-Test-Design.md]] - E2E test infrastructure design

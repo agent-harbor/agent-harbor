@@ -107,6 +107,14 @@ install_pixi() {
   powershell.exe -NoProfile -Command "Expand-Archive -Path '${temp_zip}' -DestinationPath '${pixi_bin_windows}' -Force" >/dev/null
 }
 
+resolve_pixi_cmd() {
+  if command -v pixi >/dev/null 2>&1; then
+    echo "pixi"
+    return
+  fi
+  echo "$HOME/.pixi/bin/pixi"
+}
+
 install_direnv() {
   if ! command -v direnv >/dev/null 2>&1; then
     echo "Installing direnv via winget..."
@@ -133,6 +141,14 @@ run_selected_devenv_setup() {
   pixi)
     echo "Selected devenv: pixi"
     install_pixi
+    local pixi_cmd
+    pixi_cmd="$(resolve_pixi_cmd)"
+    if [[ ! -x "$pixi_cmd" ]]; then
+      echo "pixi not found at $pixi_cmd after install." >&2
+      exit 1
+    fi
+    "$pixi_cmd" install --manifest-path "$SCRIPT_DIR/../pixi.toml"
+    "$pixi_cmd" run --manifest-path "$SCRIPT_DIR/../pixi.toml" install-just
     ;;
   winget)
     echo "Selected devenv: winget"

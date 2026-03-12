@@ -1,0 +1,1093 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Followers subcommand group for fleet control operations.
+//!
+//! Implements the `ah agent followers` subcommands which provide fleet control
+//! operations across enrolled followers. All commands delegate to the `ah_fleetctl`
+//! library functions rather than spawning subprocesses.
+//!
+//! # Available Subcommands
+//!
+//! - `run` - Execute commands on fleet followers
+//! - `sync-fence` - Trigger Mutagen sync fence before execution
+//! - `list` - Show enrolled followers and their status
+//! - `slurp` - Fetch file sets from followers
+//!
+//! # Selector Options
+//!
+//! All commands that target followers support consistent selector options:
+//! - `--host` - Explicit host selectors
+//! - `--tag` - Tag selectors (key=value format)
+//! - `--all` - Select all hosts in the fleet
+//! - `--transport` - Transport preference order
+//!
+//! # Output Modes
+//!
+//! All commands support `--json` flag for programmatic consumption.
+//! Exit code is non-zero if any targeted host fails.
+//!
+//! See the Multi-OS-Testing spec for full details:
+//! `specs/Public/Multi-OS-Testing.md`
+
+use ah_access_pointd::FleetInventory;
+use ah_domain_types::{
+    FleetHost, OperatingSystem, RunEverywhereOutcome, RunEverywhereRequest, Tag, TargetSelector,
+    TransportMethod,
+};
+use ah_fleetctl::{
+    DEFAULT_SYNC_FENCE_TIMEOUT_SECS, EffectiveConfig, ExecArgs as FleetctlExecArgs,
+    SyncFenceArgs as FleetctlSyncFenceArgs, fleet_inventory, perform_exec, perform_sync_fence,
+};
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use tracing::{debug, info, warn};
+
+/// Parse a key=value string into a Tag.
+///
+/// Tags are used for filtering followers by metadata. The format is `key=value`
+/// where both key and value are required.
+fn parse_tag(raw: &str) -> Result<Tag> {
+    let parts: Vec<&str> = raw.splitn(2, '=').collect();
+    if parts.len() != 2 {
+        anyhow::bail!("invalid tag format: expected key=value, got: {raw}");
+    }
+    Ok(Tag {
+        key: parts[0].to_string(),
+        value: parts[1].to_string(),
+    })
+}
+
+/// Parse transport method string into TransportMethod enum.
+fn parse_transport(raw: &str) -> Result<TransportMethod> {
+    match raw.to_ascii_lowercase().as_str() {
+        "direct" => Ok(TransportMethod::Direct),
+        "connect" => Ok(TransportMethod::Connect),
+        "relay" => Ok(TransportMethod::Relay),
+        other => anyhow::bail!("unsupported transport: {other}"),
+    }
+}
+
+/// Followers subcommand group for fleet operations.
+///
+/// Provides commands for interacting with fleet followers including executing
+/// commands, synchronizing files, and querying status.
+#[derive(Subcommand, Clone, Debug)]
+pub enum FollowersCommands {
+    /// Execute a command on fleet followers.
+    ///
+    /// Runs the specified command on all matching followers and aggregates
+    /// the results. Exit code is non-zero if any follower fails.
+    ///
+    /// Examples:
+    ///   ah agent followers run -- cargo test
+    ///   ah agent followers run --tag os=linux -- make build
+    ///   ah agent followers run --all --fence -- npm test
+    Run(FollowersRunArgs),
+
+    /// Wait for pending Mutagen sync changes to complete (sync fence).
+    ///
+    /// Triggers a sync-fence operation to ensure all local changes have been
+    /// synced to remote hosts before running subsequent commands.
+    ///
+    /// Examples:
+    ///   ah agent followers sync-fence
+    ///   ah agent followers sync-fence --timeout 60
+    #[command(name = "sync-fence")]
+    SyncFence(FollowersSyncFenceArgs),
+
+    /// List enrolled followers and their status.
+    ///
+    /// Shows all followers enrolled in the fleet with their OS, tags,
+    /// and transport configuration.
+    ///
+    /// Examples:
+    ///   ah agent followers list
+    ///   ah agent followers list --json
+    ///   ah agent followers list --tag os=linux
+    List(FollowersListArgs),
+
+    /// Fetch file sets from followers.
+    ///
+    /// Downloads specified files or directories from matching followers
+    /// to the local machine.
+    ///
+    /// Examples:
+    ///   ah agent followers slurp --path /var/log/app.log
+    ///   ah agent followers slurp --tag os=linux --path ./build/output
+    Slurp(FollowersSlurpArgs),
+}
+
+/// Common selector arguments shared across follower commands.
+///
+/// These options are used consistently across all subcommands to specify
+/// which followers should be targeted.
+#[derive(Parser, Clone, Debug, Default)]
+pub struct SelectorArgs {
+    /// Explicit host selectors.
+    ///
+    /// Specify hosts by name. Can be repeated to select multiple hosts.
+    #[arg(long = "host")]
+    pub hosts: Vec<String>,
+
+    /// Tag selectors (key=value).
+    ///
+    /// Filter hosts by tags. Can be repeated for multiple tag filters.
+    /// All specified tags must match (AND logic).
+    #[arg(long = "tag", value_parser = parse_tag)]
+    pub tags: Vec<Tag>,
+
+    /// Select all hosts in the fleet.
+    ///
+    /// When set, targets all enrolled followers regardless of other selectors.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Transport preference order.
+    ///
+    /// Specify the order of transport methods to try: direct, connect, relay.
+    /// Can be repeated to specify preference order.
+    #[arg(long = "transport", value_parser = parse_transport)]
+    pub transports: Vec<TransportMethod>,
+}
+
+impl SelectorArgs {
+    /// Convert to a TargetSelector for use with the fleetctl library.
+    pub fn to_target_selector(&self) -> TargetSelector {
+        TargetSelector {
+            hosts: self.hosts.clone(),
+            tags: self.tags.clone(),
+            all: self.all,
+        }
+    }
+}
+
+/// Common configuration arguments shared across follower commands.
+#[derive(Parser, Clone, Debug, Default)]
+pub struct ConfigArgs {
+    /// Fleet to target (overrides config default).
+    #[arg(long)]
+    pub fleet: Option<String>,
+
+    /// Configuration file path.
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+
+    /// Repository root path.
+    #[arg(long)]
+    pub repo: Option<PathBuf>,
+
+    /// Use real execution instead of mock mode.
+    ///
+    /// When enabled, commands are executed directly on the local host using
+    /// the appropriate shell. By default, mock execution is used for testing.
+    #[arg(long)]
+    pub real_exec: bool,
+
+    /// Use mock execution (deprecated, default is mock).
+    #[arg(long)]
+    pub mock_exec: Option<bool>,
+}
+
+/// Arguments for `ah agent followers run`.
+///
+/// Executes a command across fleet followers with optional sync-fence
+/// before execution.
+#[derive(Parser, Clone, Debug)]
+pub struct FollowersRunArgs {
+    #[command(flatten)]
+    pub selectors: SelectorArgs,
+
+    #[command(flatten)]
+    pub config: ConfigArgs,
+
+    /// Wait for pending Mutagen sync changes before execution.
+    ///
+    /// When enabled, triggers a sync-fence operation to ensure all local
+    /// changes have been synced to remote hosts before running the command.
+    #[arg(long)]
+    pub fence: bool,
+
+    /// Output results as JSON.
+    ///
+    /// Produces JSON output suitable for programmatic consumption.
+    /// Each line is a separate JSON object: first the request, then the outcome.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Command (passed after `--`).
+    #[arg(trailing_var_arg = true, required = true)]
+    pub command: Vec<String>,
+}
+
+/// Arguments for `ah agent followers sync-fence`.
+///
+/// Triggers a sync-fence operation to ensure all pending Mutagen changes
+/// are synced before proceeding.
+#[derive(Parser, Clone, Debug)]
+pub struct FollowersSyncFenceArgs {
+    #[command(flatten)]
+    pub config: ConfigArgs,
+
+    /// Timeout in seconds for the sync-fence operation.
+    ///
+    /// The operation will fail if the sync does not complete within this time.
+    #[arg(long, default_value_t = DEFAULT_SYNC_FENCE_TIMEOUT_SECS)]
+    pub timeout: u64,
+
+    /// Path to the project directory containing mutagen.yml.
+    ///
+    /// Defaults to the current working directory.
+    #[arg(long)]
+    pub project_dir: Option<PathBuf>,
+
+    /// Output results as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah agent followers list`.
+///
+/// Lists all enrolled followers in the fleet with their status.
+#[derive(Parser, Clone, Debug)]
+pub struct FollowersListArgs {
+    #[command(flatten)]
+    pub selectors: SelectorArgs,
+
+    #[command(flatten)]
+    pub config: ConfigArgs,
+
+    /// Output results as JSON.
+    ///
+    /// Produces JSON output suitable for programmatic consumption.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah agent followers slurp`.
+///
+/// Fetches file sets from followers to the local machine.
+#[derive(Parser, Clone, Debug)]
+pub struct FollowersSlurpArgs {
+    #[command(flatten)]
+    pub selectors: SelectorArgs,
+
+    #[command(flatten)]
+    pub config: ConfigArgs,
+
+    /// Remote path to fetch.
+    ///
+    /// Specify the file or directory path on the remote follower to fetch.
+    #[arg(long, required = true)]
+    pub path: PathBuf,
+
+    /// Local destination path.
+    ///
+    /// Where to store the fetched files locally. Defaults to current directory.
+    #[arg(long)]
+    pub dest: Option<PathBuf>,
+
+    /// Output results as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// JSON output wrapper for run command results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct RunOutput {
+    pub request: RunEverywhereRequest,
+    pub outcome: RunEverywhereOutcome,
+}
+
+/// JSON output wrapper for sync-fence results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SyncFenceOutput {
+    pub success: bool,
+    pub project_dir: PathBuf,
+    pub timeout_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// JSON output wrapper for list command results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ListOutput {
+    pub fleet: String,
+    pub hosts: Vec<FollowerInfo>,
+    pub count: usize,
+}
+
+/// Information about a single follower in the list output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct FollowerInfo {
+    pub name: String,
+    pub os: OperatingSystem,
+    pub tags: Vec<Tag>,
+    pub transports: Vec<TransportMethod>,
+}
+
+impl From<FleetHost> for FollowerInfo {
+    fn from(host: FleetHost) -> Self {
+        Self {
+            name: host.name,
+            os: host.os,
+            tags: host.tags,
+            transports: host.transports,
+        }
+    }
+}
+
+/// Result of slurping files from a single host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct HostSlurpResult {
+    /// The host name from which files were fetched.
+    pub host: String,
+    /// The operating system of the host.
+    pub os: OperatingSystem,
+    /// Whether the slurp operation succeeded for this host.
+    pub success: bool,
+    /// Local destination path where files were saved.
+    pub local_dest: PathBuf,
+    /// Number of bytes fetched, if successful.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes_fetched: Option<u64>,
+    /// Duration of the fetch operation in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Error message if the operation failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// JSON output wrapper for slurp command results.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct SlurpOutput {
+    /// Overall success status (true only if all hosts succeeded).
+    pub success: bool,
+    /// The source path that was fetched from remote hosts.
+    pub source_path: PathBuf,
+    /// The destination path where files are stored locally.
+    pub dest_path: PathBuf,
+    /// Per-host results of the slurp operation.
+    pub results: Vec<HostSlurpResult>,
+    /// Number of hosts that succeeded.
+    pub hosts_succeeded: usize,
+    /// Number of hosts that failed.
+    pub hosts_failed: usize,
+}
+
+/// Load effective configuration from CLI args and config files.
+///
+/// This mirrors the configuration loading in ah-fleetctl but uses the
+/// ah-cli argument structure.
+fn load_config(config_args: &ConfigArgs) -> Result<EffectiveConfig> {
+    // Build a minimal ah_fleetctl::Cli structure for config loading
+    let cli = ah_fleetctl::Cli {
+        config: config_args.config.clone(),
+        repo: config_args.repo.clone(),
+        fleet: config_args.fleet.clone(),
+        mock_exec: config_args.mock_exec,
+        real_exec: config_args.real_exec,
+        non_interactive: None,
+        logging: ah_logging::CliLoggingArgs::default(),
+        command: ah_fleetctl::Commands::Fleet(ah_fleetctl::FleetArgs { json: true }),
+    };
+
+    ah_fleetctl::load_effective_config(&cli)
+}
+
+/// Write JSON line output to stdout.
+///
+/// Helper function that writes a JSON-serialized value followed by a newline.
+fn write_json_line<T: Serialize>(value: &T) -> Result<()> {
+    // CLI primary output: allowed to use println for user-facing JSON line.
+    #[allow(clippy::disallowed_methods)]
+    {
+        serde_json::to_writer(std::io::stdout(), value)?;
+        println!();
+    }
+    Ok(())
+}
+
+impl FollowersRunArgs {
+    /// Execute the followers run command by delegating to ah_fleetctl library.
+    ///
+    /// This refactored implementation uses the library functions directly rather
+    /// than spawning a subprocess to ah-fleetctl.
+    pub async fn run(&self) -> Result<()> {
+        info!(
+            component = "ah-cli",
+            hosts = ?self.selectors.hosts,
+            tags = ?self.selectors.tags,
+            all = self.selectors.all,
+            fence = self.fence,
+            command = ?self.command,
+            "executing followers run"
+        );
+
+        // Load effective configuration
+        let cfg = load_config(&self.config)?;
+
+        debug!(
+            component = "ah-cli",
+            fleet = %cfg.fleet,
+            mock_exec = cfg.mock_exec,
+            "effective config loaded"
+        );
+
+        // If --fence flag is set, perform sync-fence before execution
+        if self.fence {
+            info!(
+                component = "ah-cli",
+                fleet = %cfg.fleet,
+                "performing sync fence before execution"
+            );
+            let fence_args = FleetctlSyncFenceArgs {
+                timeout: DEFAULT_SYNC_FENCE_TIMEOUT_SECS,
+                project_dir: None,
+            };
+            perform_sync_fence(&fence_args).await?;
+        }
+
+        // Build exec args for the fleetctl library
+        let exec_args = FleetctlExecArgs {
+            hosts: self.selectors.hosts.clone(),
+            tags: self.selectors.tags.clone(),
+            all: self.selectors.all,
+            transports: self.selectors.transports.clone(),
+            fence: false, // Already handled above
+            command: self.command.clone(),
+        };
+
+        // Execute the command
+        let (request, outcome) = perform_exec(&cfg, &exec_args)?;
+
+        info!(
+            component = "ah-cli",
+            fleet = %cfg.fleet,
+            hosts = outcome.results.len(),
+            mock_exec = cfg.mock_exec,
+            "run-everywhere execution complete"
+        );
+
+        // Calculate aggregate exit code
+        let any_failed = outcome.results.iter().any(|r| r.exit_code != 0);
+
+        if self.json {
+            // JSON output mode
+            write_json_line(&request)?;
+            write_json_line(&outcome)?;
+        } else {
+            // Human-readable output mode
+            for result in &outcome.results {
+                // CLI primary output: allowed to use println for user-facing output.
+                #[allow(clippy::disallowed_methods)]
+                {
+                    println!(
+                        "[{}] exit_code={} transport={:?}",
+                        result.host.name, result.exit_code, result.transport
+                    );
+                    if let Some(stdout) = &result.stdout {
+                        for line in stdout.lines() {
+                            println!("  {}", line);
+                        }
+                    }
+                    if let Some(stderr) = &result.stderr {
+                        for line in stderr.lines() {
+                            eprintln!("  [stderr] {}", line);
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_failed {
+            let exit_code = outcome
+                .results
+                .iter()
+                .filter(|r| r.exit_code != 0)
+                .map(|r| r.exit_code)
+                .max()
+                .unwrap_or(1);
+            warn!(
+                component = "ah-cli",
+                exit_code = exit_code,
+                "followers run failed on one or more hosts"
+            );
+            std::process::exit(exit_code);
+        }
+
+        info!(component = "ah-cli", "followers run completed successfully");
+        Ok(())
+    }
+}
+
+impl FollowersSyncFenceArgs {
+    /// Execute the sync-fence command.
+    ///
+    /// Triggers a Mutagen sync fence operation to ensure all pending changes
+    /// are synchronized before proceeding.
+    pub async fn run(&self) -> Result<()> {
+        let project_dir = self
+            .project_dir
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        info!(
+            component = "ah-cli",
+            project_dir = %project_dir.display(),
+            timeout_secs = self.timeout,
+            "executing sync-fence"
+        );
+
+        let fence_args = FleetctlSyncFenceArgs {
+            timeout: self.timeout,
+            project_dir: Some(project_dir.clone()),
+        };
+
+        let result = perform_sync_fence(&fence_args).await;
+
+        if self.json {
+            let output = SyncFenceOutput {
+                success: result.is_ok(),
+                project_dir: project_dir.clone(),
+                timeout_secs: self.timeout,
+                error: result.as_ref().err().map(|e| e.to_string()),
+            };
+            write_json_line(&output)?;
+        } else {
+            // CLI primary output: allowed to use println for user-facing output.
+            #[allow(clippy::disallowed_methods)]
+            match &result {
+                Ok(()) => {
+                    println!("Sync fence completed successfully");
+                }
+                Err(e) => {
+                    eprintln!("Sync fence failed: {}", e);
+                }
+            }
+        }
+
+        result
+    }
+}
+
+impl FollowersListArgs {
+    /// Execute the list command.
+    ///
+    /// Lists all enrolled followers in the fleet with their status, OS, and tags.
+    pub async fn run(&self) -> Result<()> {
+        info!(
+            component = "ah-cli",
+            hosts = ?self.selectors.hosts,
+            tags = ?self.selectors.tags,
+            all = self.selectors.all,
+            "listing followers"
+        );
+
+        // Load effective configuration
+        let cfg = load_config(&self.config)?;
+
+        debug!(
+            component = "ah-cli",
+            fleet = %cfg.fleet,
+            "effective config loaded"
+        );
+
+        // Get fleet inventory
+        let inventory: FleetInventory = fleet_inventory(&cfg);
+
+        // Filter hosts based on selectors if provided
+        let selector = self.selectors.to_target_selector();
+        let hosts: Vec<FleetHost> =
+            if selector.hosts.is_empty() && selector.tags.is_empty() && !selector.all {
+                // No selector specified, show all hosts
+                inventory.hosts.clone()
+            } else {
+                // Apply selector filtering - clone the references to owned values
+                selector.select(&inventory.hosts).into_iter().cloned().collect()
+            };
+
+        info!(
+            component = "ah-cli",
+            fleet = %cfg.fleet,
+            hosts = hosts.len(),
+            "fleet inventory retrieved"
+        );
+
+        if self.json {
+            let output = ListOutput {
+                fleet: cfg.fleet.clone(),
+                count: hosts.len(),
+                hosts: hosts.into_iter().map(FollowerInfo::from).collect(),
+            };
+            write_json_line(&output)?;
+        } else {
+            // CLI primary output: allowed to use println for user-facing output.
+            #[allow(clippy::disallowed_methods)]
+            {
+                println!("Fleet: {}", cfg.fleet);
+                println!("Enrolled followers ({}):", inventory.hosts.len());
+                println!();
+
+                for host in &hosts {
+                    println!("  {} ({:?})", host.name, host.os);
+                    if !host.tags.is_empty() {
+                        let tags_str: Vec<String> =
+                            host.tags.iter().map(|t| format!("{}={}", t.key, t.value)).collect();
+                        println!("    Tags: {}", tags_str.join(", "));
+                    }
+                    let transports_str: Vec<&str> = host
+                        .transports
+                        .iter()
+                        .map(|t| match t {
+                            TransportMethod::Direct => "direct",
+                            TransportMethod::Connect => "connect",
+                            TransportMethod::Relay => "relay",
+                        })
+                        .collect();
+                    println!("    Transports: {}", transports_str.join(", "));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+impl FollowersSlurpArgs {
+    /// Execute the slurp command.
+    ///
+    /// Fetches files from followers to the local machine.
+    /// NOTE: This is a stub implementation for now as the full file transfer
+    /// functionality requires additional infrastructure.
+    pub async fn run(&self) -> Result<()> {
+        let dest = self
+            .dest
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        info!(
+            component = "ah-cli",
+            hosts = ?self.selectors.hosts,
+            tags = ?self.selectors.tags,
+            path = %self.path.display(),
+            dest = %dest.display(),
+            "executing slurp"
+        );
+
+        // Load effective configuration
+        let cfg = load_config(&self.config)?;
+
+        debug!(
+            component = "ah-cli",
+            fleet = %cfg.fleet,
+            "effective config loaded"
+        );
+
+        // Get fleet inventory and apply selectors
+        let inventory = fleet_inventory(&cfg);
+        let selector = self.selectors.to_target_selector();
+        let hosts: Vec<FleetHost> =
+            if selector.hosts.is_empty() && selector.tags.is_empty() && !selector.all {
+                // No selector: require explicit selection for slurp
+                anyhow::bail!("slurp requires explicit host selection via --host, --tag, or --all");
+            } else {
+                // Clone the references to owned values
+                selector.select(&inventory.hosts).into_iter().cloned().collect()
+            };
+
+        if hosts.is_empty() {
+            anyhow::bail!("no hosts matched selector");
+        }
+
+        // TODO: Implement actual file transfer using SSH/SCP or Mutagen.
+        // For now, this is a stub that reports what would be fetched.
+        warn!(
+            component = "ah-cli",
+            hosts = hosts.len(),
+            path = %self.path.display(),
+            "slurp not yet fully implemented - showing what would be fetched"
+        );
+
+        // Build per-host results (stub: all fail with not-implemented error)
+        let results: Vec<HostSlurpResult> = hosts
+            .iter()
+            .map(|h| HostSlurpResult {
+                host: h.name.clone(),
+                os: h.os,
+                success: false,
+                local_dest: dest.join(&h.name),
+                bytes_fetched: None,
+                duration_ms: None,
+                error: Some("slurp not yet fully implemented".to_string()),
+            })
+            .collect();
+
+        let hosts_failed = results.len();
+
+        if self.json {
+            let output = SlurpOutput {
+                success: false,
+                source_path: self.path.clone(),
+                dest_path: dest.clone(),
+                results,
+                hosts_succeeded: 0,
+                hosts_failed,
+            };
+            write_json_line(&output)?;
+        } else {
+            // CLI primary output: allowed to use println for user-facing output.
+            #[allow(clippy::disallowed_methods)]
+            {
+                println!("Slurp operation (stub):");
+                println!("  Source: {}", self.path.display());
+                println!("  Destination: {}", dest.display());
+                println!("  Target hosts:");
+                for host in &hosts {
+                    println!("    - {}", host.name);
+                }
+                println!();
+                println!("NOTE: Full slurp functionality not yet implemented.");
+            }
+        }
+
+        // Return error since not fully implemented
+        anyhow::bail!("slurp not yet fully implemented")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// Test container for parsing FollowersRunArgs via clap
+    #[derive(Parser, Debug)]
+    struct TestRunCli {
+        #[command(flatten)]
+        args: FollowersRunArgs,
+    }
+
+    /// Test container for parsing FollowersSyncFenceArgs via clap
+    #[derive(Parser, Debug)]
+    struct TestSyncFenceCli {
+        #[command(flatten)]
+        args: FollowersSyncFenceArgs,
+    }
+
+    /// Test container for parsing FollowersListArgs via clap
+    #[derive(Parser, Debug)]
+    struct TestListCli {
+        #[command(flatten)]
+        args: FollowersListArgs,
+    }
+
+    /// Test container for parsing FollowersSlurpArgs via clap
+    #[derive(Parser, Debug)]
+    struct TestSlurpCli {
+        #[command(flatten)]
+        args: FollowersSlurpArgs,
+    }
+
+    // =========================================================================
+    // Run Command Tests
+    // =========================================================================
+
+    #[test]
+    fn test_parse_run_basic_command() {
+        let cli = TestRunCli::parse_from(["test", "--", "cargo", "test"]);
+
+        assert_eq!(cli.args.command, vec!["cargo", "test"]);
+        assert!(!cli.args.fence);
+        assert!(!cli.args.json);
+    }
+
+    #[test]
+    fn test_parse_run_with_selectors() {
+        let cli = TestRunCli::parse_from([
+            "test", "--host", "linux-vm", "--host", "macos-vm", "--tag", "os=linux", "--tag",
+            "env=test", "--", "make", "build",
+        ]);
+
+        assert_eq!(cli.args.selectors.hosts, vec!["linux-vm", "macos-vm"]);
+        assert_eq!(cli.args.selectors.tags.len(), 2);
+        assert_eq!(cli.args.selectors.tags[0].key, "os");
+        assert_eq!(cli.args.selectors.tags[0].value, "linux");
+        assert_eq!(cli.args.command, vec!["make", "build"]);
+    }
+
+    #[test]
+    fn test_parse_run_with_all_flag() {
+        let cli = TestRunCli::parse_from(["test", "--all", "--", "echo", "hello"]);
+
+        assert!(cli.args.selectors.all);
+    }
+
+    #[test]
+    fn test_parse_run_with_fence() {
+        let cli = TestRunCli::parse_from(["test", "--fence", "--", "npm", "test"]);
+
+        assert!(cli.args.fence);
+    }
+
+    #[test]
+    fn test_parse_run_with_json() {
+        let cli = TestRunCli::parse_from(["test", "--json", "--", "cargo", "build"]);
+
+        assert!(cli.args.json);
+    }
+
+    #[test]
+    fn test_parse_run_with_transports() {
+        let cli = TestRunCli::parse_from([
+            "test",
+            "--transport",
+            "connect",
+            "--transport",
+            "relay",
+            "--",
+            "ls",
+        ]);
+
+        assert_eq!(cli.args.selectors.transports.len(), 2);
+        assert_eq!(cli.args.selectors.transports[0], TransportMethod::Connect);
+        assert_eq!(cli.args.selectors.transports[1], TransportMethod::Relay);
+    }
+
+    #[test]
+    fn test_parse_run_with_config_options() {
+        let cli = TestRunCli::parse_from([
+            "test",
+            "--fleet",
+            "my-fleet",
+            "--config",
+            "/path/to/config.toml",
+            "--real-exec",
+            "--",
+            "test",
+        ]);
+
+        assert_eq!(cli.args.config.fleet, Some("my-fleet".to_string()));
+        assert_eq!(
+            cli.args.config.config,
+            Some(PathBuf::from("/path/to/config.toml"))
+        );
+        assert!(cli.args.config.real_exec);
+    }
+
+    #[test]
+    fn test_run_command_is_required() {
+        let result = TestRunCli::try_parse_from(["test"]);
+        assert!(result.is_err());
+    }
+
+    // =========================================================================
+    // SyncFence Command Tests
+    // =========================================================================
+
+    #[test]
+    fn test_parse_sync_fence_default() {
+        let cli = TestSyncFenceCli::parse_from(["test"]);
+
+        assert_eq!(cli.args.timeout, DEFAULT_SYNC_FENCE_TIMEOUT_SECS);
+        assert!(cli.args.project_dir.is_none());
+        assert!(!cli.args.json);
+    }
+
+    #[test]
+    fn test_parse_sync_fence_with_timeout() {
+        let cli = TestSyncFenceCli::parse_from(["test", "--timeout", "60"]);
+
+        assert_eq!(cli.args.timeout, 60);
+    }
+
+    #[test]
+    fn test_parse_sync_fence_with_project_dir() {
+        let cli = TestSyncFenceCli::parse_from(["test", "--project-dir", "/path/to/project"]);
+
+        assert_eq!(
+            cli.args.project_dir,
+            Some(PathBuf::from("/path/to/project"))
+        );
+    }
+
+    #[test]
+    fn test_parse_sync_fence_with_json() {
+        let cli = TestSyncFenceCli::parse_from(["test", "--json"]);
+
+        assert!(cli.args.json);
+    }
+
+    // =========================================================================
+    // List Command Tests
+    // =========================================================================
+
+    #[test]
+    fn test_parse_list_default() {
+        let cli = TestListCli::parse_from(["test"]);
+
+        assert!(cli.args.selectors.hosts.is_empty());
+        assert!(cli.args.selectors.tags.is_empty());
+        assert!(!cli.args.selectors.all);
+        assert!(!cli.args.json);
+    }
+
+    #[test]
+    fn test_parse_list_with_selectors() {
+        let cli = TestListCli::parse_from(["test", "--tag", "os=linux", "--json"]);
+
+        assert_eq!(cli.args.selectors.tags.len(), 1);
+        assert_eq!(cli.args.selectors.tags[0].key, "os");
+        assert_eq!(cli.args.selectors.tags[0].value, "linux");
+        assert!(cli.args.json);
+    }
+
+    // =========================================================================
+    // Slurp Command Tests
+    // =========================================================================
+
+    #[test]
+    fn test_parse_slurp_with_path() {
+        let cli = TestSlurpCli::parse_from(["test", "--path", "/var/log/app.log"]);
+
+        assert_eq!(cli.args.path, PathBuf::from("/var/log/app.log"));
+        assert!(cli.args.dest.is_none());
+    }
+
+    #[test]
+    fn test_parse_slurp_with_dest() {
+        let cli =
+            TestSlurpCli::parse_from(["test", "--path", "/remote/file", "--dest", "/local/dest"]);
+
+        assert_eq!(cli.args.path, PathBuf::from("/remote/file"));
+        assert_eq!(cli.args.dest, Some(PathBuf::from("/local/dest")));
+    }
+
+    #[test]
+    fn test_parse_slurp_with_selectors() {
+        let cli =
+            TestSlurpCli::parse_from(["test", "--host", "linux-vm", "--path", "/var/log/syslog"]);
+
+        assert_eq!(cli.args.selectors.hosts, vec!["linux-vm"]);
+    }
+
+    #[test]
+    fn test_slurp_path_is_required() {
+        let result = TestSlurpCli::try_parse_from(["test"]);
+        assert!(result.is_err());
+    }
+
+    // =========================================================================
+    // Tag Parsing Tests
+    // =========================================================================
+
+    #[test]
+    fn test_parse_tag_valid() {
+        let tag = parse_tag("os=linux").unwrap();
+        assert_eq!(tag.key, "os");
+        assert_eq!(tag.value, "linux");
+    }
+
+    #[test]
+    fn test_parse_tag_with_equals_in_value() {
+        let tag = parse_tag("key=value=with=equals").unwrap();
+        assert_eq!(tag.key, "key");
+        assert_eq!(tag.value, "value=with=equals");
+    }
+
+    #[test]
+    fn test_parse_tag_invalid_no_equals() {
+        let result = parse_tag("invalid");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_tag_invalid_empty_key() {
+        // This will succeed but with empty key - validation is up to caller
+        let tag = parse_tag("=value").unwrap();
+        assert_eq!(tag.key, "");
+        assert_eq!(tag.value, "value");
+    }
+
+    // =========================================================================
+    // Transport Parsing Tests
+    // =========================================================================
+
+    #[test]
+    fn test_parse_transport_direct() {
+        assert_eq!(parse_transport("direct").unwrap(), TransportMethod::Direct);
+        assert_eq!(parse_transport("DIRECT").unwrap(), TransportMethod::Direct);
+    }
+
+    #[test]
+    fn test_parse_transport_connect() {
+        assert_eq!(
+            parse_transport("connect").unwrap(),
+            TransportMethod::Connect
+        );
+    }
+
+    #[test]
+    fn test_parse_transport_relay() {
+        assert_eq!(parse_transport("relay").unwrap(), TransportMethod::Relay);
+    }
+
+    #[test]
+    fn test_parse_transport_invalid() {
+        assert!(parse_transport("invalid").is_err());
+    }
+
+    // =========================================================================
+    // SelectorArgs Tests
+    // =========================================================================
+
+    #[test]
+    fn test_selector_args_to_target_selector() {
+        let args = SelectorArgs {
+            hosts: vec!["host1".to_string(), "host2".to_string()],
+            tags: vec![Tag {
+                key: "os".to_string(),
+                value: "linux".to_string(),
+            }],
+            all: true,
+            transports: vec![TransportMethod::Direct],
+        };
+
+        let selector = args.to_target_selector();
+        assert_eq!(selector.hosts, args.hosts);
+        assert_eq!(selector.tags, args.tags);
+        assert!(selector.all);
+    }
+
+    // =========================================================================
+    // FollowerInfo Conversion Tests
+    // =========================================================================
+
+    #[test]
+    fn test_follower_info_from_fleet_host() {
+        let host = FleetHost {
+            name: "test-host".to_string(),
+            os: OperatingSystem::Linux,
+            tags: vec![Tag {
+                key: "env".to_string(),
+                value: "prod".to_string(),
+            }],
+            transports: vec![TransportMethod::Direct, TransportMethod::Connect],
+        };
+
+        let info = FollowerInfo::from(host.clone());
+        assert_eq!(info.name, "test-host");
+        assert_eq!(info.os, OperatingSystem::Linux);
+        assert_eq!(info.tags.len(), 1);
+        assert_eq!(info.transports.len(), 2);
+    }
+}

@@ -389,23 +389,32 @@ impl RestTaskHarness {
                 // Use --disable-follower to send raw commands (e.g., sh -c "curl ...")
                 // instead of wrapping them with `ah show-sandbox-execution`, which is
                 // meant for clients (like TUI) to display output, not for server execution.
-                let mut mock_agent_cmd = format!(
-                    "mock-agent --disable-follower --scenario {}",
-                    scenario_path.display()
-                );
+                //
+                // Construct AcpLaunchCommand directly instead of using from_command_string()
+                // to avoid shell_words::split treating Windows backslashes as escape characters.
+                let mut args = vec![
+                    "--disable-follower".to_string(),
+                    "--scenario".to_string(),
+                    scenario_path.to_string_lossy().to_string(),
+                ];
 
                 // Add logging parameters if log_dir is set
                 if let Some(ref log_dir) = self.log_dir {
                     let log_file = log_dir.join("mock-agent.log");
-                    mock_agent_cmd.push_str(&format!(
-                        " --log-level debug --log-file {}",
-                        log_file.display()
-                    ));
+                    args.extend([
+                        "--log-level".to_string(),
+                        "debug".to_string(),
+                        "--log-file".to_string(),
+                        log_file.to_string_lossy().to_string(),
+                    ]);
                 }
 
-                info!("Simulation mode agent command: {}", mock_agent_cmd);
-                AcpLaunchCommand::from_command_string(&mock_agent_cmd)
-                    .map_err(|e| anyhow::anyhow!("Failed to parse mock-agent command: {}", e))
+                let cmd = AcpLaunchCommand {
+                    binary: PathBuf::from("mock-agent"),
+                    args,
+                };
+                info!("Simulation mode agent command: {}", cmd.to_command_string());
+                Ok(cmd)
             }
             SpawnMode::RealAgent { agent_command, .. } => {
                 // Real agent mode: use the configured command
@@ -581,6 +590,8 @@ impl RestTaskHarness {
             task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
         };
 
         // Create task via REST API

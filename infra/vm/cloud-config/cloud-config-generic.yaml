@@ -1,0 +1,39 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Generic cloud-config for provisioning any Linux VM with Agent Harbor.
+#
+# This cloud-init user-data file automates the complete provisioning workflow:
+#   1. Create an `ah` user with sudo access.
+#   2. Install SSH keys for orchestrator access.
+#   3. Update system packages.
+#   4. Download and run the standard AH install script.
+#   5. Verify the installation with `ah health --self-test`.
+#
+# Usage:
+#   - Replace <YOUR-SSH-PUBLIC-KEY> with your actual SSH public key.
+#   - Pass this file to your VM orchestrator's cloud-init / user-data mechanism.
+#   - Works on any Linux distribution supported by the AH install script
+#     (Debian/Ubuntu, Fedora/RHEL/CentOS, Alpine, etc.).
+#
+# References:
+#   - Cloud-init user-data: https://cloudinit.readthedocs.io/en/latest/reference/examples.html
+#   - AH install script: https://install.agent-harbor.com
+
+#cloud-config
+
+users:
+  - name: ah
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    groups: [sudo]
+    ssh_authorized_keys:
+      - <YOUR-SSH-PUBLIC-KEY>
+
+package_update: true
+
+runcmd:
+  # Install Agent Harbor using the standard install script.
+  - curl -fsSL https://install.agent-harbor.com | sh
+  # Verify the installation completed successfully.
+  - su - ah -c 'ah health --self-test'

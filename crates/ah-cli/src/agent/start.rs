@@ -7,6 +7,7 @@ use clap::Args;
 use serde_json::json;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tracing::info;
@@ -15,12 +16,19 @@ use uuid;
 use anyhow::Context;
 use reqwest::Client;
 
+use ah_devcontainer::bootstrap::{BootstrapConfig, bootstrap_access_point};
+use ah_devcontainer::config::DevcontainerConfig;
+use ah_devcontainer::manager::DevcontainerManager;
+use ah_vm::bootstrap::{VmBootstrapConfig, bootstrap_vm_access_point};
+use ah_vm::{VmCreateOptions, VmOrchestrator, VmState};
+
 // Import snapshot types from parent and traits
 use crate::tui::FsSnapshotsType;
 use ah_agents::{AgentExecutor, AgentLaunchConfig, mcp_config::load_mcp_config_file};
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
 use ah_domain_types::AcpLaunchCommand;
+use ah_domain_types::starting_point::StartingPointMode;
 use ah_domain_types::{
     AgentOutputConfig, AgentSoftware, AgentUiStyle, NodejsInterpreter, OutputFormat,
     TaskExecutorConfig, TaskExecutorEngine, WorkspacePrepareOutput,
@@ -150,9 +158,25 @@ pub struct AgentStartArgs {
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
     pub acp_agent_cmd: Option<String>,
 
-    /// Restore workspace from filesystem snapshot (enables fast task launch)
-    #[arg(long)]
+    /// Restore workspace from filesystem snapshot (enables fast task launch).
+    ///
+    /// This is a shorthand for `--starting-point <ID>`. Cannot be combined
+    /// with `--starting-point`.
+    #[arg(long, conflicts_with = "starting_point")]
     pub from_snapshot: Option<String>,
+
+    /// Starting point mode for workspace provisioning.
+    ///
+    /// Controls which starting point is used when provisioning the agent workspace:
+    /// - `auto`: Let the system choose the best starting point (default, same as omitting)
+    /// - `clean`: Use a clean-build starting point
+    /// - `dirty`: Use a dirty capture of the current working copy
+    /// - `<id>`: Use a specific starting point by its ID
+    ///
+    /// See the Session Starting Points specification for full details:
+    /// `specs/Public/Session-Starting-Points.md`
+    #[arg(long = "starting-point", value_name = "MODE|ID")]
+    pub starting_point: Option<StartingPointMode>,
 
     /// Enable sandbox mode
     #[arg(long)]
@@ -161,6 +185,34 @@ pub struct AgentStartArgs {
     /// Sandbox type (when sandbox is enabled)
     #[arg(long, default_value = "local")]
     pub sandbox_type: String,
+
+    /// VM orchestrator backend to use when --sandbox-type vm is specified.
+    ///
+    /// Controls which hypervisor or VM management tool is used for VM-based
+    /// sandboxing. Supported values:
+    /// - `auto`: Auto-detect the best available backend (default). Tries Lima on
+    ///   macOS, QEMU on Linux, Hyper-V on Windows.
+    /// - `lima`: Use Lima (macOS only, requires `limactl` in PATH).
+    /// - `qemu`: Use QEMU/KVM (Linux; not yet implemented).
+    /// - `hyperv`: Use Hyper-V (Windows; not yet implemented).
+    /// - `virtualbox`: Use VirtualBox (cross-platform; not yet implemented).
+    ///
+    /// See the [VM Orchestration spec] for details on each backend.
+    ///
+    /// [VM Orchestration spec]: https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md
+    #[arg(long, default_value = "auto")]
+    pub vm_orchestrator: String,
+
+    /// Name of an existing VM to use for VM-based sandboxing.
+    ///
+    /// When specified, uses the named VM instead of creating a temporary one.
+    /// The VM must already exist in the selected orchestrator backend. If the VM
+    /// is stopped, it will be started automatically before agent execution.
+    ///
+    /// When omitted, a temporary VM is created for the agent session and
+    /// cleaned up after execution completes.
+    #[arg(long)]
+    pub vm_name: Option<String>,
 
     /// Allow network access in sandbox
     #[arg(long, value_parser = parse_bool)]
@@ -331,6 +383,44 @@ fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
+/// Resolve the effective starting point from `ah agent start` CLI flags.
+///
+/// This is the `agent start` counterpart of [`crate::task::resolve_starting_point_from_args`].
+/// The resolved value, when `Some`, is forwarded as `--from-snapshot <id>` to the
+/// `ah agent workspace prepare` subprocess so that workspace provisioning starts
+/// from the requested snapshot.
+///
+/// Resolution priority:
+/// 1. `--from-snapshot <id>` -- pass-through as-is.
+/// 2. `--starting-point <mode|id>`:
+///    - `Auto` => `None` (let the system decide).
+///    - `Clean` => `Some("clean")` (downstream maps this to the clean-build snapshot).
+///    - `Dirty` => `Some("dirty")` (downstream maps this to the dirty snapshot).
+///    - `Specific(id)` => `Some(id)` (verbatim starting-point ID).
+/// 3. Neither flag => `None` (auto behaviour, same as `--starting-point auto`).
+pub(crate) fn resolve_agent_starting_point(
+    from_snapshot: &Option<String>,
+    starting_point: &Option<StartingPointMode>,
+) -> Option<String> {
+    // --from-snapshot takes highest priority.
+    if let Some(id) = from_snapshot {
+        return Some(id.clone());
+    }
+
+    // --starting-point <mode|id>
+    if let Some(mode) = starting_point {
+        return match mode {
+            StartingPointMode::Auto => None,
+            StartingPointMode::Clean => Some("clean".to_string()),
+            StartingPointMode::Dirty => Some("dirty".to_string()),
+            StartingPointMode::Specific(id) => Some(id.as_str().to_owned()),
+        };
+    }
+
+    // Default: auto behaviour.
+    None
+}
+
 impl AgentStartArgs {
     /// Resolve a usable Python interpreter name.
     /// Prefer `python`, fall back to `python3`. Honor `PYTHON` if set.
@@ -404,6 +494,14 @@ impl AgentStartArgs {
         // Add working directory if specified
         if let Some(ref cwd) = self.cwd {
             cmd.arg("--cwd").arg(cwd);
+        }
+
+        // Forward the resolved starting point (if any) so that the workspace
+        // prepare subprocess restores from the requested snapshot.
+        if let Some(ref sp) =
+            resolve_agent_starting_point(&self.from_snapshot, &self.starting_point)
+        {
+            cmd.arg("--from-snapshot").arg(sp);
         }
 
         tracing::debug!("Executing workspace prepare command: {:?}", cmd);
@@ -646,6 +744,32 @@ impl AgentStartArgs {
             config = config.working_dir(workspace.exec_path.clone());
         }
 
+        // Devcontainer sandbox: handle separately from local/VM sandbox paths.
+        // When --sandbox --sandbox-type devcontainer is specified, the agent runs
+        // entirely inside a devcontainer with the REST access point managing execution.
+        if self.sandbox && self.sandbox_type == "devcontainer" {
+            tracing::info!("Devcontainer sandbox mode enabled");
+            let result = self.run_in_devcontainer(config, agent_software).await;
+            // Clean up the prepared workspace after devcontainer execution completes
+            if let Some(workspace) = prepared_workspace {
+                cleanup_prepared_workspace(&workspace);
+            }
+            return result;
+        }
+
+        // VM sandbox: handle separately from local sandbox paths.
+        // When --sandbox --sandbox-type vm is specified, the agent runs inside a
+        // virtual machine with the REST access point managing execution.
+        if self.sandbox && self.sandbox_type == "vm" {
+            tracing::info!("VM sandbox mode enabled");
+            let result = self.run_in_vm(config, agent_software).await;
+            // Clean up the prepared workspace after VM execution completes
+            if let Some(workspace) = prepared_workspace {
+                cleanup_prepared_workspace(&workspace);
+            }
+            return result;
+        }
+
         // Execute the agent (replace current process)
         if self.sandbox {
             tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
@@ -702,10 +826,14 @@ impl AgentStartArgs {
 
                 tracing::debug!("Linux sandbox: starting sandbox setup");
 
-                // Validate sandbox type
+                // Validate sandbox type for Linux namespace sandbox path.
+                // The devcontainer and VM sandbox types are handled in separate code
+                // paths (run_in_devcontainer, run_in_vm) before reaching this block.
                 if self.sandbox_type != "local" {
                     return Err(anyhow::anyhow!(
-                        "Only 'local' sandbox type is currently supported, got '{}'",
+                        "Linux namespace sandbox only supports 'local' type, got '{}'. \
+                         Use --sandbox-type devcontainer for container-based isolation \
+                         or --sandbox-type vm for VM-based isolation.",
                         self.sandbox_type
                     ));
                 }
@@ -1006,6 +1134,35 @@ impl AgentStartArgs {
             }
             Err(e) => {
                 return Err(anyhow::anyhow!("Task executor configuration error: {}", e));
+            }
+        }
+
+        // Validate sandbox type. The supported values are "local" (Linux namespace
+        // sandbox or macOS Seatbelt), "devcontainer" (Docker/Podman container),
+        // and "vm" (virtual machine via VmOrchestrator).
+        if self.sandbox {
+            match self.sandbox_type.as_str() {
+                "local" | "devcontainer" | "vm" => {}
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "Unsupported --sandbox-type '{}'. Supported values: local, devcontainer, vm",
+                        other
+                    ));
+                }
+            }
+
+            // Validate VM orchestrator flag when using VM sandbox type.
+            if self.sandbox_type == "vm" {
+                match self.vm_orchestrator.as_str() {
+                    "auto" | "lima" | "qemu" | "hyperv" | "virtualbox" => {}
+                    other => {
+                        return Err(anyhow::anyhow!(
+                            "Unsupported --vm-orchestrator '{}'. \
+                             Supported values: auto, lima, qemu, hyperv, virtualbox",
+                            other
+                        ));
+                    }
+                }
             }
         }
 
@@ -1413,6 +1570,101 @@ impl AgentStartArgs {
         Ok(())
     }
 
+    /// Execute the agent inside a devcontainer sandbox.
+    ///
+    /// This method provides full container-based isolation for agent execution by:
+    /// 1. Locating the `devcontainer.json` in the workspace (or its parent directories)
+    /// 2. Starting the devcontainer via Docker or Podman
+    /// 3. Bootstrapping the REST access point (`ah webui`) inside the container
+    /// 4. Creating a task via the container's REST API
+    /// 5. Polling task status until completion and streaming output
+    ///
+    /// The container's internal `StartingPointProvider` handles workspace management,
+    /// so no remote provider bridging is needed. The host communicates with the
+    /// containerized agent exclusively through the REST API on the forwarded port.
+    ///
+    /// See <https://containers.dev/implementors/json_reference/> for the devcontainer
+    /// specification and `crates/ah-devcontainer/` for the lifecycle manager.
+    async fn run_in_devcontainer(
+        &self,
+        config: AgentLaunchConfig,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<()> {
+        // Step 1: Locate devcontainer.json in the workspace.
+        let dc_json_path = find_devcontainer_json(&config.working_dir)
+            .context("failed to find devcontainer.json in workspace")?;
+
+        tracing::info!(
+            devcontainer_json = %dc_json_path.display(),
+            "found devcontainer.json"
+        );
+
+        let dc_config = DevcontainerConfig::from_file(&dc_json_path)
+            .context("failed to parse devcontainer.json")?;
+
+        // Step 2: Create and start the DevcontainerManager.
+        let workspace_path = config.working_dir.clone();
+        let mut manager = DevcontainerManager::new(dc_config, workspace_path)
+            .context("failed to create devcontainer manager")?;
+
+        tracing::info!("starting devcontainer");
+        manager.start().await.context("failed to start devcontainer")?;
+        tracing::info!("devcontainer started successfully");
+
+        // Step 3: Bootstrap the REST access point inside the container.
+        // The bootstrap process starts `ah webui` bound to 0.0.0.0, waits for
+        // readiness via the health endpoint, and optionally runs a self-test.
+        let bootstrap_config = BootstrapConfig::default();
+        let bootstrap_result = bootstrap_access_point(&manager, &bootstrap_config)
+            .await
+            .context("failed to bootstrap REST access point in devcontainer")?;
+
+        if !bootstrap_result.success {
+            anyhow::bail!(
+                "REST access point failed to start in devcontainer. Warnings: {:?}",
+                bootstrap_result.warnings
+            );
+        }
+
+        let host_port = bootstrap_result.host_port;
+        tracing::info!(
+            host_port = host_port,
+            "REST access point ready in devcontainer"
+        );
+
+        // Step 4: Create a task via the container's REST API.
+        let task_request = build_devcontainer_task_request(&config, agent_software, self)?;
+
+        tracing::info!(
+            agent = ?agent_software,
+            prompt_len = task_request.prompt.as_deref().map(|s| s.len()).unwrap_or(0),
+            "creating task in devcontainer via REST API"
+        );
+
+        let task_response = create_task_via_rest(host_port, &task_request)
+            .await
+            .context("failed to create task in devcontainer")?;
+
+        tracing::info!(
+            task_id = %task_response.task_id,
+            status = %task_response.status,
+            "task created in devcontainer"
+        );
+
+        // Step 5: Poll task status until completion and stream output.
+        stream_task_output(host_port, &task_response.task_id, self.output_format)
+            .await
+            .context("failed to stream task output from devcontainer")?;
+
+        // Step 6: Stop the devcontainer (the Drop handler also cleans up).
+        tracing::info!("stopping devcontainer after task completion");
+        if let Err(err) = manager.stop().await {
+            tracing::warn!(error = %err, "failed to stop devcontainer gracefully");
+        }
+
+        Ok(())
+    }
+
     /// Run legacy agent implementations (not yet migrated to ah-agents).
     ///
     /// This function is intentionally kept and may not have any current call sites.
@@ -1431,6 +1683,799 @@ impl AgentStartArgs {
             AgentSoftware::Goose => anyhow::bail!("Goose agent is not yet implemented"),
             _ => Ok(()),
         }
+    }
+
+    /// Run the agent inside a virtual machine using the VM orchestrator.
+    ///
+    /// This method follows the same pattern as [`run_in_devcontainer`] but uses
+    /// a [`VmOrchestrator`] backend instead of Docker/Podman. The flow is:
+    ///
+    /// 1. Detect or create the VM orchestrator backend.
+    /// 2. Get an existing VM (by name) or create a temporary one.
+    /// 3. Ensure the VM is running.
+    /// 4. Bootstrap the REST access point inside the VM.
+    /// 5. Create a task via the VM's REST API.
+    /// 6. Stream output until the task completes.
+    /// 7. Clean up the temporary VM if one was created.
+    ///
+    /// The VM's internal `StartingPointProvider` and `FsSnapshotProvider` handle
+    /// workspace management, just like the devcontainer path.
+    ///
+    /// # References
+    ///
+    /// - VM Orchestration spec:
+    ///   [VM-Orchestration-Overview.md](https://github.com/agent-harbor/agent-harbor/blob/main/specs/Public/VM-Orchestration/VM-Orchestration-Overview.md)
+    /// - Devcontainer sandbox (analogous pattern): [`run_in_devcontainer`]
+    async fn run_in_vm(
+        &self,
+        config: AgentLaunchConfig,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<()> {
+        // Step 1: Create the VM orchestrator backend.
+        let orchestrator = self.create_vm_orchestrator()?;
+
+        tracing::info!(
+            orchestrator_id = orchestrator.id(),
+            orchestrator_name = orchestrator.name(),
+            "using VM orchestrator"
+        );
+
+        // Step 2: Get or create the VM.
+        // Track whether we created a temporary VM so we can clean it up later.
+        let (vm_id, is_temporary) = if let Some(ref name) = self.vm_name {
+            // Use an existing VM specified by the user.
+            let vm_info = orchestrator
+                .get_vm(name)
+                .map_err(|e| anyhow::anyhow!("failed to find VM '{}': {}", name, e))?;
+
+            tracing::info!(
+                vm_id = %vm_info.id,
+                vm_state = %vm_info.state,
+                "using existing VM"
+            );
+
+            // Start the VM if it is not already running.
+            if vm_info.state != VmState::Running {
+                tracing::info!(vm_id = %name, "starting stopped VM");
+                orchestrator
+                    .start_vm(name)
+                    .map_err(|e| anyhow::anyhow!("failed to start VM '{}': {}", name, e))?;
+            }
+
+            (name.clone(), false)
+        } else {
+            // Create a temporary VM for this agent session.
+            let vm_name = format!("ah-agent-{}", uuid::Uuid::new_v4().as_simple());
+            tracing::info!(vm_name = %vm_name, "creating temporary VM");
+
+            let opts = VmCreateOptions {
+                name: Some(&vm_name),
+                image: "default",
+                cpus: None,
+                memory_mb: None,
+                disk_gb: None,
+                mounts: vec![],
+                cloud_init: None,
+            };
+
+            let id = orchestrator
+                .create_vm(&opts)
+                .map_err(|e| anyhow::anyhow!("failed to create temporary VM: {}", e))?;
+
+            orchestrator
+                .start_vm(&id)
+                .map_err(|e| anyhow::anyhow!("failed to start temporary VM '{}': {}", id, e))?;
+
+            tracing::info!(vm_id = %id, "temporary VM created and started");
+            (id, true)
+        };
+
+        // Run the main VM execution flow, capturing any error so we can
+        // clean up the temporary VM regardless of success or failure.
+        let result = Self::run_vm_task(&*orchestrator, &vm_id, &config, agent_software, self).await;
+
+        // Step 6: Clean up the temporary VM if we created one.
+        if is_temporary {
+            cleanup_temporary_vm(&*orchestrator, &vm_id);
+        } else {
+            tracing::info!(
+                vm_id = %vm_id,
+                "leaving named VM running after task completion"
+            );
+        }
+
+        result
+    }
+
+    /// Execute the bootstrap, task creation, and streaming phases inside a VM.
+    ///
+    /// This is extracted from [`run_in_vm`] to allow the caller to perform
+    /// cleanup (deleting temporary VMs) regardless of whether this method
+    /// succeeds or fails.
+    ///
+    /// The `vm_id` parameter uses the `VmId` type alias (`String`) because
+    /// [`bootstrap_vm_access_point`] requires `&VmId` (i.e., `&String`).
+    async fn run_vm_task(
+        orchestrator: &dyn VmOrchestrator,
+        vm_id: &ah_vm::VmId,
+        config: &AgentLaunchConfig,
+        agent_software: AgentSoftware,
+        args: &AgentStartArgs,
+    ) -> anyhow::Result<()> {
+        // Step 3: Bootstrap the REST access point inside the VM.
+        // The bootstrap process starts `ah webui` bound to 0.0.0.0, waits for
+        // readiness via the health endpoint, and optionally runs a self-test.
+        let bootstrap_config = VmBootstrapConfig::default();
+        let bootstrap_result = bootstrap_vm_access_point(orchestrator, vm_id, &bootstrap_config)
+            .map_err(|e| anyhow::anyhow!("failed to bootstrap REST access point in VM: {}", e))?;
+
+        if !bootstrap_result.success {
+            anyhow::bail!(
+                "REST access point failed to start in VM. Warnings: {:?}",
+                bootstrap_result.warnings
+            );
+        }
+
+        for warning in &bootstrap_result.warnings {
+            tracing::warn!(warning = %warning, "VM bootstrap warning");
+        }
+
+        let access_url = &bootstrap_result.access_url;
+        tracing::info!(
+            access_url = %access_url,
+            "REST access point ready in VM"
+        );
+
+        // Step 4: Create a task via the VM's REST API.
+        // Reuse the same task request format as the devcontainer path.
+        let task_request = build_devcontainer_task_request(config, agent_software, args)?;
+
+        tracing::info!(
+            agent = ?agent_software,
+            prompt_len = task_request.prompt.as_deref().map(|s| s.len()).unwrap_or(0),
+            "creating task in VM via REST API"
+        );
+
+        let task_response = create_task_via_rest_url(access_url, &task_request)
+            .await
+            .context("failed to create task in VM")?;
+
+        tracing::info!(
+            task_id = %task_response.task_id,
+            status = %task_response.status,
+            "task created in VM"
+        );
+
+        // Step 5: Stream output until the task completes.
+        stream_task_output_url(access_url, &task_response.task_id, args.output_format)
+            .await
+            .context("failed to stream task output from VM")?;
+
+        Ok(())
+    }
+
+    /// Create a VM orchestrator backend based on the `--vm-orchestrator` flag.
+    ///
+    /// When set to `"auto"`, the method tries available backends in order of
+    /// preference for the current platform:
+    /// - macOS: Lima
+    /// - Linux: (QEMU -- not yet implemented)
+    /// - Windows: (Hyper-V -- not yet implemented)
+    ///
+    /// When a specific backend is named (`"lima"`, `"qemu"`, etc.), only that
+    /// backend is tried.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no suitable orchestrator is available on this system,
+    /// or if the requested backend is not yet implemented.
+    pub fn create_vm_orchestrator(&self) -> anyhow::Result<Box<dyn VmOrchestrator>> {
+        match self.vm_orchestrator.as_str() {
+            "auto" => {
+                // Try backends in platform-preference order.
+                #[cfg(target_os = "macos")]
+                {
+                    if let Ok(lima) = ah_vm::backends::lima::LimaOrchestrator::new() {
+                        if lima.is_available() {
+                            tracing::info!("auto-detected Lima VM orchestrator");
+                            return Ok(Box::new(lima));
+                        }
+                    }
+                }
+
+                // On Linux, QEMU/KVM would be tried here once implemented.
+                // On Windows, Hyper-V would be tried here once implemented.
+
+                anyhow::bail!(
+                    "no VM orchestrator available on this platform. \
+                     Install Lima (macOS) or specify a backend with --vm-orchestrator. \
+                     Supported: lima (macOS). Coming soon: qemu (Linux), hyperv (Windows)."
+                )
+            }
+            "lima" => {
+                let lima = ah_vm::backends::lima::LimaOrchestrator::new().map_err(|e| {
+                    anyhow::anyhow!(
+                        "Lima orchestrator not available: {}. \
+                         Install Lima with: brew install lima",
+                        e
+                    )
+                })?;
+                Ok(Box::new(lima))
+            }
+            "qemu" => {
+                anyhow::bail!(
+                    "QEMU orchestrator is not yet implemented. \
+                     Use --vm-orchestrator auto or --vm-orchestrator lima (macOS)."
+                )
+            }
+            "hyperv" => {
+                anyhow::bail!(
+                    "Hyper-V orchestrator is not yet implemented. \
+                     Use --vm-orchestrator auto or --vm-orchestrator lima (macOS)."
+                )
+            }
+            "virtualbox" => {
+                anyhow::bail!(
+                    "VirtualBox orchestrator is not yet implemented. \
+                     Use --vm-orchestrator auto or --vm-orchestrator lima (macOS)."
+                )
+            }
+            other => {
+                anyhow::bail!(
+                    "unknown VM orchestrator '{}'. \
+                     Supported: auto, lima, qemu, hyperv, virtualbox",
+                    other
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// VM sandbox helpers
+// ---------------------------------------------------------------------------
+
+/// Clean up a temporary VM by stopping and deleting it.
+///
+/// This is called after the VM task has completed (or failed) to ensure
+/// temporary VMs do not accumulate. Errors during cleanup are logged as
+/// warnings rather than propagated, since the main operation has already
+/// finished.
+fn cleanup_temporary_vm(orchestrator: &dyn VmOrchestrator, vm_id: &ah_vm::VmId) {
+    tracing::info!(vm_id = %vm_id, "cleaning up temporary VM");
+    if let Err(e) = orchestrator.stop_vm(vm_id, true) {
+        tracing::warn!(
+            vm_id = %vm_id,
+            error = %e,
+            "failed to stop temporary VM during cleanup"
+        );
+    }
+    if let Err(e) = orchestrator.delete_vm(vm_id, true) {
+        tracing::warn!(
+            vm_id = %vm_id,
+            error = %e,
+            "failed to delete temporary VM during cleanup"
+        );
+    }
+}
+
+/// Create a task via a REST access point at the given base URL.
+///
+/// This is a URL-based variant of [`create_task_via_rest`] that accepts a full
+/// base URL (e.g., `http://127.0.0.1:9080`) instead of just a port number.
+/// Used by the VM sandbox path where the access URL may include a non-standard
+/// host or tunneled port.
+///
+/// # Arguments
+///
+/// * `base_url` - The base URL of the REST access point (e.g., `http://127.0.0.1:9080`)
+/// * `request` - The task creation request
+///
+/// # Errors
+///
+/// Returns an error if the HTTP request fails or the response indicates
+/// a server-side error.
+pub async fn create_task_via_rest_url(
+    base_url: &str,
+    request: &DevcontainerTaskRequest,
+) -> anyhow::Result<DevcontainerTaskResponse> {
+    let url = format!("{base_url}/api/v1/tasks");
+    let client = Client::new();
+
+    tracing::debug!(
+        url = %url,
+        agent = %request.agent,
+        "sending task creation request to VM REST access point"
+    );
+
+    let response = client
+        .post(&url)
+        .json(request)
+        .send()
+        .await
+        .context("failed to send task creation request to VM REST API")?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let error_body = response.text().await.unwrap_or_else(|_| "<no response body>".to_string());
+        anyhow::bail!(
+            "VM REST API returned error (HTTP {}): {}",
+            status.as_u16(),
+            error_body
+        );
+    }
+
+    let task_response: DevcontainerTaskResponse = response
+        .json()
+        .await
+        .context("failed to parse task creation response from VM REST API")?;
+
+    Ok(task_response)
+}
+
+/// Poll a REST access point at the given base URL for task status and stream output.
+///
+/// This is a URL-based variant of [`stream_task_output`] that accepts a full
+/// base URL instead of just a port number. Used by the VM sandbox path.
+///
+/// # Arguments
+///
+/// * `base_url` - The base URL of the REST access point (e.g., `http://127.0.0.1:9080`)
+/// * `task_id` - The task ID returned by the creation endpoint
+/// * `output_format` - Controls how status updates are printed
+///
+/// # Errors
+///
+/// Returns an error if polling fails repeatedly or the task enters a failed state.
+async fn stream_task_output_url(
+    base_url: &str,
+    task_id: &str,
+    output_format: OutputFormat,
+) -> anyhow::Result<()> {
+    let client = Client::new();
+    let poll_interval = std::time::Duration::from_secs(2);
+
+    // Terminal statuses that signal the polling loop should exit.
+    const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped"];
+
+    tracing::info!(
+        task_id = %task_id,
+        "polling VM for task completion"
+    );
+
+    loop {
+        tokio::time::sleep(poll_interval).await;
+
+        let url = format!("{base_url}/api/v1/sessions?task_id={task_id}");
+        let response = client.get(&url).send().await;
+
+        match response {
+            Ok(resp) if resp.status().is_success() => {
+                let body: serde_json::Value =
+                    resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+
+                // Extract session status from the response. The sessions endpoint
+                // returns an array; pick the first session's status.
+                let status = body
+                    .get("sessions")
+                    .and_then(|s| s.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|sess| sess.get("status"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("unknown");
+
+                tracing::debug!(
+                    task_id = %task_id,
+                    status = %status,
+                    "polled task status from VM"
+                );
+
+                // Emit status update based on output format.
+                match output_format {
+                    OutputFormat::StreamJson => {
+                        let event = json!({
+                            "type": "status",
+                            "task_id": task_id,
+                            "status": status,
+                        });
+                        let _ = writeln!(
+                            std::io::stdout(),
+                            "{}",
+                            serde_json::to_string(&event).unwrap_or_default()
+                        );
+                    }
+                    OutputFormat::BasicText => {
+                        let _ = writeln!(std::io::stdout(), "[vm] task {task_id}: {status}");
+                    }
+                    _ => {
+                        // text and json formats: minimal output during polling.
+                        tracing::trace!(status = %status, "task polling");
+                    }
+                }
+
+                if TERMINAL_STATUSES.contains(&status) {
+                    if status == "failed" || status == "cancelled" {
+                        anyhow::bail!("task {} ended with status: {}", task_id, status);
+                    }
+                    tracing::info!(
+                        task_id = %task_id,
+                        status = %status,
+                        "task completed in VM"
+                    );
+                    return Ok(());
+                }
+            }
+            Ok(resp) => {
+                tracing::warn!(
+                    status = resp.status().as_u16(),
+                    "unexpected HTTP status while polling VM task"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to poll VM task status (will retry)"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Devcontainer sandbox helpers
+// ---------------------------------------------------------------------------
+
+/// Search for a `devcontainer.json` configuration file in the workspace.
+///
+/// The search follows the [devcontainer specification] conventions, checking
+/// the following locations in order:
+///
+/// 1. `.devcontainer/devcontainer.json` (recommended by the spec)
+/// 2. `.devcontainer.json` (root-level dotfile variant)
+/// 3. `devcontainer.json` (bare filename in the workspace root)
+///
+/// The search starts from `workspace` and walks up parent directories until a
+/// file is found or the filesystem root is reached. This enables monorepo
+/// setups where the devcontainer config lives in a parent directory.
+///
+/// [devcontainer specification]: https://containers.dev/implementors/json_reference/
+///
+/// # Errors
+///
+/// Returns an error if no `devcontainer.json` is found in the workspace or
+/// any of its parent directories.
+pub fn find_devcontainer_json(workspace: &Path) -> anyhow::Result<PathBuf> {
+    /// Candidate relative paths to check within each directory.
+    const CANDIDATES: &[&str] = &[
+        ".devcontainer/devcontainer.json",
+        ".devcontainer.json",
+        "devcontainer.json",
+    ];
+
+    let mut current = workspace.to_path_buf();
+    loop {
+        for candidate in CANDIDATES {
+            let path = current.join(candidate);
+            if path.is_file() {
+                tracing::debug!(
+                    path = %path.display(),
+                    "found devcontainer.json"
+                );
+                return Ok(path);
+            }
+        }
+
+        // Walk up to the parent directory.
+        if !current.pop() {
+            break;
+        }
+    }
+
+    anyhow::bail!(
+        "no devcontainer.json found in {} or its parent directories. \
+         Expected one of: .devcontainer/devcontainer.json, .devcontainer.json, \
+         or devcontainer.json",
+        workspace.display()
+    )
+}
+
+/// Request body for creating a task inside a devcontainer via the REST API.
+///
+/// This is a simplified subset of the full [`CreateTaskRequest`] from
+/// `ah-rest-api-contract`, containing only the fields relevant for
+/// devcontainer-based task creation. The container's REST access point
+/// handles workspace isolation internally.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DevcontainerTaskRequest {
+    /// Agent software type to execute (e.g. "claude", "codex").
+    pub agent: String,
+
+    /// LLM model to use, if specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+
+    /// Prompt text for the agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+
+    /// Starting point mode for workspace provisioning inside the container.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starting_point: Option<String>,
+
+    /// Working directory inside the container (typically `/workspace`).
+    pub working_dir: String,
+
+    /// Whether the agent should run in interactive mode.
+    pub interactive: bool,
+}
+
+/// Response from the container's REST API after task creation.
+///
+/// Contains the task identifier and initial status, which are used to
+/// poll for completion and stream output.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct DevcontainerTaskResponse {
+    /// Unique identifier for the created task.
+    pub task_id: String,
+
+    /// Initial task status (e.g. "queued", "running").
+    pub status: String,
+
+    /// Session IDs associated with this task, if any.
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
+/// Build a [`DevcontainerTaskRequest`] from the agent launch configuration
+/// and CLI arguments.
+///
+/// Maps the agent software type, model, prompt, starting point, and
+/// interactive mode from the CLI args into the simplified request format
+/// understood by the container's REST access point.
+pub fn build_devcontainer_task_request(
+    config: &AgentLaunchConfig,
+    agent_software: AgentSoftware,
+    args: &AgentStartArgs,
+) -> anyhow::Result<DevcontainerTaskRequest> {
+    // Resolve the starting point mode to a string representation.
+    let starting_point = resolve_agent_starting_point(&args.from_snapshot, &args.starting_point);
+
+    Ok(DevcontainerTaskRequest {
+        agent: agent_software.cli_arg().to_string(),
+        model: config.model.clone(),
+        prompt: config.prompt.clone(),
+        starting_point,
+        // Inside the container, the workspace is mounted at /workspace by the
+        // DevcontainerManager (see manager::to_container_config).
+        working_dir: "/workspace".to_string(),
+        interactive: !args.non_interactive,
+    })
+}
+
+/// Create a task via the devcontainer's REST access point.
+///
+/// Sends a POST request to `/api/v1/tasks` on the container's REST server,
+/// converting the [`DevcontainerTaskRequest`] into the format expected by
+/// the access point's task creation endpoint.
+///
+/// # Arguments
+///
+/// * `host_port` - The host-side port where the container's REST API is exposed
+/// * `request` - The task creation request
+///
+/// # Errors
+///
+/// Returns an error if the HTTP request fails or the response indicates
+/// a server-side error.
+async fn create_task_via_rest(
+    host_port: u16,
+    request: &DevcontainerTaskRequest,
+) -> anyhow::Result<DevcontainerTaskResponse> {
+    let url = format!("http://127.0.0.1:{host_port}/api/v1/tasks");
+    let client = Client::new();
+
+    tracing::debug!(
+        url = %url,
+        agent = %request.agent,
+        "sending task creation request to devcontainer"
+    );
+
+    let response = client
+        .post(&url)
+        .json(request)
+        .send()
+        .await
+        .context("failed to send task creation request to devcontainer REST API")?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let error_body = response.text().await.unwrap_or_else(|_| "<no response body>".to_string());
+        anyhow::bail!(
+            "devcontainer REST API returned error (HTTP {}): {}",
+            status.as_u16(),
+            error_body
+        );
+    }
+
+    let task_response: DevcontainerTaskResponse = response
+        .json()
+        .await
+        .context("failed to parse task creation response from devcontainer")?;
+
+    Ok(task_response)
+}
+
+/// Poll the devcontainer's REST API for task status and stream output.
+///
+/// Periodically queries the `/api/v1/sessions/<id>` endpoint to check
+/// whether the task has reached a terminal state (completed, failed, or
+/// cancelled). Depending on the output format, prints status updates to
+/// stdout.
+///
+/// The polling interval starts at 1 second and is bounded by the server's
+/// responsiveness. The loop exits when the session reaches a terminal status.
+///
+/// # Arguments
+///
+/// * `host_port` - The host-side port where the container's REST API is exposed
+/// * `task_id` - The task ID returned by the creation endpoint
+/// * `output_format` - Controls how status updates are printed
+///
+/// # Errors
+///
+/// Returns an error if polling fails repeatedly or the task enters a failed state.
+async fn stream_task_output(
+    host_port: u16,
+    task_id: &str,
+    output_format: OutputFormat,
+) -> anyhow::Result<()> {
+    let client = Client::new();
+    let poll_interval = std::time::Duration::from_secs(2);
+
+    // Terminal statuses that signal the polling loop should exit.
+    const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped"];
+
+    tracing::info!(
+        task_id = %task_id,
+        "polling devcontainer for task completion"
+    );
+
+    loop {
+        tokio::time::sleep(poll_interval).await;
+
+        let url = format!("http://127.0.0.1:{host_port}/api/v1/sessions?task_id={task_id}");
+        let response = client.get(&url).send().await;
+
+        match response {
+            Ok(resp) if resp.status().is_success() => {
+                let body: serde_json::Value =
+                    resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+
+                // Extract session status from the response. The sessions endpoint
+                // returns an array; pick the first session's status.
+                let status = body
+                    .get("sessions")
+                    .and_then(|s| s.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|sess| sess.get("status"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("unknown");
+
+                tracing::debug!(
+                    task_id = %task_id,
+                    status = %status,
+                    "polled task status"
+                );
+
+                // Emit status update based on output format.
+                // Use `writeln!` to stdout (not `println!`) to comply with
+                // the project's logging guidelines which forbid `println!`.
+                match output_format {
+                    OutputFormat::StreamJson => {
+                        let event = serde_json::json!({
+                            "type": "status",
+                            "task_id": task_id,
+                            "status": status,
+                        });
+                        let _ = writeln!(
+                            std::io::stdout(),
+                            "{}",
+                            serde_json::to_string(&event).unwrap_or_default()
+                        );
+                    }
+                    OutputFormat::BasicText => {
+                        let _ =
+                            writeln!(std::io::stdout(), "[devcontainer] task {task_id}: {status}");
+                    }
+                    _ => {
+                        // text and json formats: minimal output during polling.
+                        tracing::trace!(status = %status, "task polling");
+                    }
+                }
+
+                if TERMINAL_STATUSES.contains(&status) {
+                    if status == "failed" || status == "cancelled" {
+                        anyhow::bail!("task {} ended with status: {}", task_id, status);
+                    }
+                    tracing::info!(
+                        task_id = %task_id,
+                        status = %status,
+                        "task completed in devcontainer"
+                    );
+                    return Ok(());
+                }
+            }
+            Ok(resp) => {
+                tracing::warn!(
+                    status = resp.status().as_u16(),
+                    "unexpected HTTP status while polling task"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to poll task status (will retry)"
+                );
+            }
+        }
+    }
+}
+
+/// Clean up a prepared workspace after execution completes.
+///
+/// Looks up the appropriate filesystem snapshot provider based on the
+/// cleanup token prefix and invokes cleanup. Non-fatal errors are logged
+/// as warnings rather than propagated, since the agent execution has
+/// already completed.
+fn cleanup_prepared_workspace(workspace: &PreparedWorkspace) {
+    if workspace.provider == ah_fs_snapshots::SnapshotProviderKind::Disable {
+        tracing::debug!(
+            "skipping cleanup for disabled provider workspace: {}",
+            workspace.exec_path.display()
+        );
+        return;
+    }
+
+    tracing::info!(
+        "cleaning up workspace: {} (token: {})",
+        workspace.exec_path.display(),
+        workspace.cleanup_token
+    );
+
+    let provider: Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider> =
+        if workspace.cleanup_token.starts_with("git:") {
+            Box::new(ah_fs_snapshots::GitProvider::new())
+        } else if workspace.cleanup_token.starts_with("zfs:") {
+            Box::new(ah_fs_snapshots::ZfsProvider::new())
+        } else if workspace.cleanup_token.starts_with("btrfs:") {
+            Box::new(ah_fs_snapshots::BtrfsProvider::new())
+        } else if workspace.cleanup_token.starts_with("agentfs:") {
+            Box::new(ah_fs_snapshots::AgentFsProvider::new())
+        } else {
+            match ah_fs_snapshots::provider_for(&workspace.exec_path) {
+                Ok(p) => p,
+                Err(err) => {
+                    tracing::warn!(
+                        exec_path = %workspace.exec_path.display(),
+                        error = %err,
+                        "failed to get provider for workspace cleanup"
+                    );
+                    return;
+                }
+            }
+        };
+
+    if let Err(err) = provider.cleanup(&workspace.cleanup_token) {
+        tracing::warn!(
+            cleanup_token = %workspace.cleanup_token,
+            error = %err,
+            "failed to cleanup workspace"
+        );
+    } else {
+        tracing::info!(
+            "successfully cleaned up workspace: {}",
+            workspace.exec_path.display()
+        );
     }
 }
 
@@ -2257,6 +3302,7 @@ mod tests {
             cwd: None,
             acp_agent_cmd: None,
             from_snapshot: None,
+            starting_point: None,
             sandbox: false,
             sandbox_type: "local".to_string(),
             allow_network: None,
@@ -2279,6 +3325,8 @@ mod tests {
             session_id: None,
             task_executor: TaskExecutorEngine::Native,
             nodejs_interpreter: "auto".to_string(),
+            vm_orchestrator: "auto".to_string(),
+            vm_name: None,
         };
 
         let result = args.build_agent_config(AgentSoftware::Claude);
@@ -2340,6 +3388,7 @@ mod tests {
             cwd: None,
             acp_agent_cmd: None,
             from_snapshot: None,
+            starting_point: None,
             sandbox: false,
             sandbox_type: "local".to_string(),
             allow_network: None,
@@ -2362,6 +3411,8 @@ mod tests {
             session_id: None,
             task_executor: TaskExecutorEngine::Native,
             nodejs_interpreter: "auto".to_string(),
+            vm_orchestrator: "auto".to_string(),
+            vm_name: None,
         };
 
         let result = args.build_agent_config(AgentSoftware::Claude);
@@ -3170,6 +4221,89 @@ mod tests {
             super::ISOLATION_PATH_PATTERNS.len(),
             5,
             "Should have exactly 5 isolation path patterns"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // M16: --starting-point integration with `ah agent start`
+    // ------------------------------------------------------------------
+
+    /// Verify `--starting-point clean` resolves to `Some("clean")` so that the
+    /// workspace prepare subprocess receives `--from-snapshot clean`.
+    #[test]
+    fn test_cli_agent_start_starting_point_clean() {
+        let result = super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Clean));
+        assert_eq!(
+            result,
+            Some("clean".to_string()),
+            "--starting-point clean should resolve to Some(\"clean\")"
+        );
+    }
+
+    /// Verify `--starting-point dirty` resolves to `Some("dirty")` so that the
+    /// workspace prepare subprocess receives `--from-snapshot dirty`.
+    #[test]
+    fn test_cli_agent_start_starting_point_dirty() {
+        let result = super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Dirty));
+        assert_eq!(
+            result,
+            Some("dirty".to_string()),
+            "--starting-point dirty should resolve to Some(\"dirty\")"
+        );
+    }
+
+    /// Verify the auto-select behaviour: when `--starting-point auto` is
+    /// specified (or when neither `--starting-point` nor `--from-snapshot` is
+    /// provided), the resolver returns `None` so that the workspace prepare
+    /// subprocess uses its own default logic.
+    #[test]
+    fn test_cli_agent_start_starting_point_auto() {
+        // Explicit --starting-point auto
+        let result_auto =
+            super::resolve_agent_starting_point(&None, &Some(StartingPointMode::Auto));
+        assert_eq!(
+            result_auto, None,
+            "--starting-point auto should resolve to None (system default)"
+        );
+
+        // Omitted entirely (both flags None)
+        let result_default = super::resolve_agent_starting_point(&None, &None);
+        assert_eq!(
+            result_default, None,
+            "omitting both flags should resolve to None (auto behaviour)"
+        );
+    }
+
+    /// Verify `--from-snapshot <id>` takes priority over `--starting-point`.
+    /// (clap prevents both from being supplied, but the resolver should still
+    /// be robust to it.)
+    #[test]
+    fn test_cli_agent_start_from_snapshot_priority() {
+        let result = super::resolve_agent_starting_point(
+            &Some("snap-42".to_string()),
+            &Some(StartingPointMode::Clean),
+        );
+        assert_eq!(
+            result,
+            Some("snap-42".to_string()),
+            "--from-snapshot should take priority over --starting-point"
+        );
+    }
+
+    /// Verify `--starting-point <specific-id>` passes through the ID verbatim.
+    #[test]
+    fn test_cli_agent_start_starting_point_specific() {
+        let specific_id = "sp-abc-123-deadbeef";
+        let result = super::resolve_agent_starting_point(
+            &None,
+            &Some(StartingPointMode::Specific(
+                ah_domain_types::starting_point::StartingPointId::new(specific_id),
+            )),
+        );
+        assert_eq!(
+            result,
+            Some(specific_id.to_string()),
+            "--starting-point <id> should pass through the ID verbatim"
         );
     }
 }

@@ -6,6 +6,9 @@
 //! These tests require a running PostgreSQL instance and are only executed
 //! when the test suite is run with the proper database configuration.
 
+// Test code is allowed to use println!/eprintln! per Logging Guidelines
+#![allow(clippy::disallowed_methods)]
+
 #[cfg(test)]
 mod tests {
     use crate::db::partitions::{
@@ -42,7 +45,7 @@ mod tests {
     async fn test_create_tenant_partition_no_partitioned_tables() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
-            tracing::info!(
+            eprintln!(
                 "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
             );
             return;
@@ -81,7 +84,7 @@ mod tests {
     async fn test_drop_tenant_partition_idempotent() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
-            tracing::info!(
+            eprintln!(
                 "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
             );
             return;
@@ -110,7 +113,7 @@ mod tests {
     async fn test_create_and_drop_partition_lifecycle() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
-            tracing::info!(
+            eprintln!(
                 "Skipping PostgreSQL partition test: TEST_DATABASE_URL not set or not PostgreSQL"
             );
             return;

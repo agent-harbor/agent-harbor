@@ -33,6 +33,12 @@ pub enum Transport {
     /// a user-space filesystem without requiring kernel extensions or FUSE.
     /// The AgentFS FSKit extension must be installed and activated.
     FSKit,
+
+    /// WinFSP mode - Windows File System Proxy.
+    ///
+    /// Uses WinFSP to mount a user-space filesystem as a drive letter on Windows.
+    /// The `agentfs-winfsp-host.exe` binary must be built.
+    WinFsp,
 }
 
 impl Transport {
@@ -42,6 +48,7 @@ impl Transport {
             Transport::Interpose => "interpose",
             Transport::Fuse => "fuse",
             Transport::FSKit => "fskit",
+            Transport::WinFsp => "winfsp",
         }
     }
 }
@@ -63,6 +70,7 @@ pub fn requested_transport() -> Transport {
                 "fuse" => Transport::Fuse,
                 "interpose" => Transport::Interpose,
                 "fskit" => Transport::FSKit,
+                "winfsp" => Transport::WinFsp,
                 other => {
                     info!(
                         requested = other,
@@ -95,7 +103,11 @@ fn default_transport_for_platform() -> Transport {
             Transport::Interpose
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        Transport::WinFsp
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         Transport::Interpose
     }
@@ -111,6 +123,7 @@ mod tests {
         assert_eq!(Transport::Interpose.name(), "interpose");
         assert_eq!(Transport::Fuse.name(), "fuse");
         assert_eq!(Transport::FSKit.name(), "fskit");
+        assert_eq!(Transport::WinFsp.name(), "winfsp");
     }
 
     /// Verifies that default_transport_for_platform returns a valid transport.
@@ -131,6 +144,9 @@ mod tests {
                 "macOS default should be Interpose or FSKit"
             );
         }
+
+        #[cfg(target_os = "windows")]
+        assert_eq!(transport, Transport::WinFsp);
     }
 
     /// Verifies that Transport variants implement PartialEq correctly.
@@ -139,8 +155,10 @@ mod tests {
         assert_eq!(Transport::Interpose, Transport::Interpose);
         assert_eq!(Transport::Fuse, Transport::Fuse);
         assert_eq!(Transport::FSKit, Transport::FSKit);
+        assert_eq!(Transport::WinFsp, Transport::WinFsp);
         assert_ne!(Transport::Interpose, Transport::Fuse);
         assert_ne!(Transport::Interpose, Transport::FSKit);
         assert_ne!(Transport::Fuse, Transport::FSKit);
+        assert_ne!(Transport::Fuse, Transport::WinFsp);
     }
 }

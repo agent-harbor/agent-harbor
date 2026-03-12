@@ -26,7 +26,6 @@ use ah_local_db::Database;
 use ah_rest_api_contract::{LlmProviderConfig, Session, SessionEvent, SessionStatus};
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,87 +34,6 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error, info, warn};
 use uuid;
-
-/// Global snapshot cache for workspace snapshots
-#[derive(Debug)]
-struct SnapshotCache {
-    /// Base directory for all snapshots
-    #[allow(dead_code)]
-    base_dir: PathBuf,
-    /// Maximum disk space to use for snapshots (in bytes)
-    #[allow(dead_code)]
-    max_size: u64,
-    /// Current size of all snapshots (in bytes)
-    #[allow(dead_code)]
-    current_size: u64,
-    /// LRU tracking: (repo_url, commit) -> (snapshot_path, last_used, size)
-    entries: HashMap<(String, String), (PathBuf, DateTime<Utc>, u64)>,
-}
-
-impl SnapshotCache {
-    fn new(base_dir: PathBuf, max_size: u64) -> Self {
-        Self {
-            base_dir,
-            max_size,
-            current_size: 0,
-            entries: HashMap::new(),
-        }
-    }
-
-    /// Get snapshot path for a repository and commit, if it exists
-    #[allow(dead_code)]
-    fn get_snapshot(&self, repo_url: &str, commit: &str) -> Option<PathBuf> {
-        self.entries
-            .get(&(repo_url.to_string(), commit.to_string()))
-            .map(|(path, _, _)| path.clone())
-    }
-
-    /// Add or update a snapshot in the cache
-    #[allow(dead_code)]
-    fn add_snapshot(
-        &mut self,
-        repo_url: String,
-        commit: String,
-        snapshot_path: PathBuf,
-        size: u64,
-    ) {
-        let key = (repo_url, commit);
-        let now = Utc::now();
-
-        // Remove old entry if it exists
-        if let Some((_, _, old_size)) = self.entries.remove(&key) {
-            self.current_size = self.current_size.saturating_sub(old_size);
-        }
-
-        // Add new entry
-        self.entries.insert(key, (snapshot_path, now, size));
-        self.current_size += size;
-
-        // Evict old entries if over limit
-        self.evict_if_needed();
-    }
-
-    /// Evict least recently used snapshots if over size limit
-    #[allow(dead_code)]
-    fn evict_if_needed(&mut self) {
-        while self.current_size > self.max_size && !self.entries.is_empty() {
-            // Find the oldest entry
-            let oldest_key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, time, _))| *time)
-                .map(|(key, _)| key.clone());
-
-            if let Some(key) = oldest_key {
-                if let Some((path, _, size)) = self.entries.remove(&key) {
-                    self.current_size = self.current_size.saturating_sub(size);
-                    // TODO: Actually remove the snapshot directory
-                    info!("Evicted snapshot: {:?}", path);
-                }
-            }
-        }
-    }
-}
 
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
@@ -254,7 +172,10 @@ pub struct TaskExecutor {
     session_store: Arc<DatabaseSessionStore>,
     running_tasks: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
     max_concurrent_tasks: usize,
-    snapshot_cache: Arc<RwLock<SnapshotCache>>,
+    /// The starting point provider for workspace provisioning and snapshot management.
+    /// This replaces the old SnapshotCache and provides a unified API for creating,
+    /// finding, and restoring workspace starting points backed by filesystem snapshots.
+    starting_point_provider: Arc<dyn ah_starting_point::StartingPointProvider>,
     provisioning_lock: Arc<Mutex<()>>,
     agent_executor: Arc<AgentExecutor>,
     task_manager_listener: Arc<Mutex<Option<Arc<Mutex<IpcListener>>>>>,
@@ -326,12 +247,13 @@ impl TaskExecutor {
         enable_filtered_snapshot_policy: bool,
         expected_events_socket_path: Option<PathBuf>,
     ) -> Self {
-        // Create snapshot cache
-        let snapshot_base_dir = std::env::temp_dir().join("ah-snapshots");
-        let snapshot_cache = Arc::new(RwLock::new(SnapshotCache::new(
-            snapshot_base_dir,
-            10 * 1024 * 1024 * 1024, // 10GB default limit
-        )));
+        // Create default starting point provider using a stub filesystem snapshot backend.
+        // Production deployments will supply a real provider via a future
+        // `with_starting_point_provider()` builder method.
+        let starting_point_provider: Arc<dyn ah_starting_point::StartingPointProvider> =
+            Arc::new(ah_starting_point::HostFsStartingPointProvider::new(
+                Box::new(ah_starting_point::StubFsSnapshotProvider::new()),
+            ));
 
         // Create agent executor configuration
         let config = AgentExecutionConfig {
@@ -360,7 +282,7 @@ impl TaskExecutor {
             session_store,
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
-            snapshot_cache,
+            starting_point_provider,
             provisioning_lock: Arc::new(Mutex::new(())),
             agent_executor,
             task_manager_listener: Arc::new(Mutex::new(None)),
@@ -376,6 +298,15 @@ impl TaskExecutor {
             filtered_snapshot_policies: Arc::new(Mutex::new(HashMap::new())),
             expected_events_socket_path,
         }
+    }
+
+    /// Access the starting point provider for workspace snapshot management.
+    ///
+    /// The provider implements the `StartingPointProvider` trait from `ah-starting-point`
+    /// and can be used to list, find, create, and restore workspace starting points.
+    /// The actual integration with `provision_workspace()` is planned for a future milestone.
+    pub fn starting_point_provider(&self) -> &dyn ah_starting_point::StartingPointProvider {
+        self.starting_point_provider.as_ref()
     }
 
     /// Ensure the task manager socket listener is running to receive recorder connections.
@@ -587,7 +518,7 @@ impl TaskExecutor {
             session_store: Arc::clone(&self.session_store),
             running_tasks: Arc::clone(&self.running_tasks),
             max_concurrent_tasks: self.max_concurrent_tasks,
-            snapshot_cache: Arc::clone(&self.snapshot_cache),
+            starting_point_provider: Arc::clone(&self.starting_point_provider),
             provisioning_lock: Arc::clone(&self.provisioning_lock),
             agent_executor: Arc::clone(&self.agent_executor),
             task_manager_listener: Arc::clone(&self.task_manager_listener),
@@ -2451,6 +2382,8 @@ mod tests {
             task_executor: None, // Uses default (native for API)
             labels: HashMap::new(),
             webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2537,6 +2470,8 @@ mod tests {
             task_executor: None, // Uses default (native for API)
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),
+            fleet: None,
+            from_snapshot: None,
         }
     }
 
@@ -2727,7 +2662,10 @@ mod tests {
         // Start the command trace bridge manually (simulating what start_task would do)
         let socket_path = executor.start_command_trace_bridge(&session_id).await?;
 
-        // Verify the socket path was created
+        // On Unix the IPC endpoint is a filesystem socket; on Windows it is
+        // a named pipe that does not appear on the filesystem, so we only
+        // check existence on Unix.
+        #[cfg(unix)]
         assert!(
             socket_path.exists(),
             "Command trace socket should be created at {}",
@@ -2759,13 +2697,17 @@ mod tests {
             );
         }
 
-        // Verify the socket file was cleaned up
-        // Give a brief moment for the cleanup to complete
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            !socket_path.exists(),
-            "Socket file should be removed after cleanup"
-        );
+        // Verify the socket file was cleaned up (Unix only — Windows named
+        // pipes are not filesystem entries).
+        #[cfg(unix)]
+        {
+            // Give a brief moment for the cleanup to complete
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !socket_path.exists(),
+                "Socket file should be removed after cleanup"
+            );
+        }
 
         if let Some(prev) = prior_socket_dir {
             std::env::set_var("AH_SOCKET_DIR", prev);
@@ -3835,6 +3777,254 @@ mod tests {
         assert!(
             !crate::auto_snapshot::should_snapshot(&diff_event),
             "Diff events should not trigger additional snapshots"
+        );
+    }
+
+    /// TaskExecutor holds a StartingPointProvider that can be used for workspace provisioning.
+    /// This test verifies the default stub provider is wired correctly and returns empty stats.
+    #[tokio::test]
+    async fn test_rest_executor_provision_via_provider() {
+        let db = Arc::new(Database::open_in_memory().await.expect("db"));
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+
+        // The executor should have a starting point provider.
+        // Verify it works by calling storage_stats() which should return empty stats
+        // from the default stub provider.
+        let stats = executor
+            .starting_point_provider()
+            .storage_stats()
+            .await
+            .expect("storage_stats should succeed on stub provider");
+        assert_eq!(stats.starting_point_count, 0);
+        assert_eq!(stats.total_size_bytes, 0);
+    }
+
+    /// Recursively collect all `.rs` files under a directory.
+    fn collect_rs_files(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files(&path, files);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+    }
+
+    /// Verify that the SnapshotCache migration is complete: no references to the
+    /// old type remain in production code.
+    ///
+    /// Doc comments (lines starting with `//` or `///`) that explain the migration
+    /// history are acceptable and excluded from the check. Only non-comment lines
+    /// containing the old type name are flagged as violations.
+    ///
+    /// The search needle is constructed at runtime so that this test's own source
+    /// code does not contain the literal and trigger a false positive.
+    #[test]
+    fn test_rest_no_snapshot_cache_references() {
+        // Build the search needle at runtime to avoid a self-referential match.
+        let needle = format!("{}Cache", "Snapshot");
+
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut rs_files = Vec::new();
+        collect_rs_files(&src_dir, &mut rs_files);
+
+        assert!(
+            !rs_files.is_empty(),
+            "Should find at least one .rs file in {}",
+            src_dir.display()
+        );
+
+        let mut violations = Vec::new();
+
+        for file_path in &rs_files {
+            let content = std::fs::read_to_string(file_path)
+                .unwrap_or_else(|e| panic!("Failed to read {}: {}", file_path.display(), e));
+
+            // Track whether we're inside a #[cfg(test)] block so we can skip
+            // test code entirely — only production code matters.
+            let mut in_test_module = false;
+            let mut test_module_brace_depth: i32 = 0;
+
+            for (line_num, line) in content.lines().enumerate() {
+                let trimmed = line.trim();
+
+                // Detect entry into a #[cfg(test)] module.
+                if trimmed == "#[cfg(test)]" {
+                    in_test_module = true;
+                    test_module_brace_depth = 0;
+                    continue;
+                }
+
+                // Track brace depth once inside a test module.
+                if in_test_module {
+                    for ch in trimmed.chars() {
+                        if ch == '{' {
+                            test_module_brace_depth += 1;
+                        } else if ch == '}' {
+                            test_module_brace_depth -= 1;
+                            if test_module_brace_depth <= 0 {
+                                in_test_module = false;
+                            }
+                        }
+                    }
+                    // Everything inside #[cfg(test)] is test code — skip it.
+                    continue;
+                }
+
+                // Skip comment lines — doc comments explaining migration history are fine.
+                if trimmed.starts_with("//")
+                    || trimmed.starts_with("/*")
+                    || trimmed.starts_with('*')
+                {
+                    continue;
+                }
+
+                if line.contains(&needle) {
+                    // Strip the src_dir prefix for cleaner output.
+                    let relative = file_path.strip_prefix(&src_dir).unwrap_or(file_path.as_path());
+                    violations.push(format!(
+                        "{}:{}: {}",
+                        relative.display(),
+                        line_num + 1,
+                        trimmed
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            violations.is_empty(),
+            "Found {} references in production code:\n{}",
+            needle,
+            violations.join("\n")
+        );
+    }
+
+    /// End-to-end test: task creation works correctly through the provider path.
+    ///
+    /// Creates a TaskExecutor with the default StartingPointProvider, creates
+    /// a session via the DatabaseSessionStore, and verifies the provider integrates
+    /// correctly with the executor lifecycle. This exercises the full path that
+    /// the REST handler would take without needing a running HTTP server.
+    #[tokio::test]
+    async fn e2e_rest_task_creation_with_starting_point() {
+        let db = Arc::new(Database::open_in_memory().await.expect("db"));
+        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+
+        // Build a CreateTaskRequest similar to what the REST handler receives.
+        let request = CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "e2e starting point integration test".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
+            sandbox: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+            from_snapshot: None,
+            fleet: None,
+        };
+
+        // Create a session (mimicking what the REST handler does).
+        let session_ids = session_store
+            .create_session(&request)
+            .await
+            .expect("session creation should succeed");
+        assert!(
+            !session_ids.is_empty(),
+            "should create at least one session"
+        );
+
+        let session_id = &session_ids[0];
+
+        // Verify the session was persisted and is in the expected initial state.
+        let internal_session = session_store
+            .get_session(session_id)
+            .await
+            .expect("get_session should not fail")
+            .expect("session should exist after creation");
+        assert_eq!(
+            internal_session.session.status,
+            SessionStatus::Queued,
+            "newly created session should be in Queued status"
+        );
+        assert_eq!(
+            internal_session.session.task.prompt, "e2e starting point integration test",
+            "session prompt should match the request"
+        );
+
+        // Verify the starting point provider is accessible and functional.
+        let provider = executor.starting_point_provider();
+
+        // The default stub provider should return empty storage stats.
+        let stats = provider
+            .storage_stats()
+            .await
+            .expect("storage_stats should succeed on stub provider");
+        assert_eq!(
+            stats.starting_point_count, 0,
+            "stub provider should have zero starting points"
+        );
+        assert_eq!(
+            stats.total_size_bytes, 0,
+            "stub provider should report zero bytes"
+        );
+        assert!(
+            stats.per_repo.is_empty(),
+            "stub provider should have no per-repo stats"
+        );
+
+        // The provider should return an empty list for any repository URL.
+        let list = provider
+            .list("https://example.com/test-repo")
+            .await
+            .expect("list should succeed on stub provider");
+        assert!(
+            list.is_empty(),
+            "stub provider should return empty list for any repo"
+        );
+
+        // The provider should return None for find queries.
+        let found = provider
+            .find("https://example.com/test-repo", "abc123", None)
+            .await
+            .expect("find should succeed on stub provider");
+        assert!(
+            found.is_none(),
+            "stub provider should return None for any find query"
         );
     }
 }

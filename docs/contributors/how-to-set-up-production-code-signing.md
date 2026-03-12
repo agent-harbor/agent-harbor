@@ -1,14 +1,18 @@
 # How to Set Up Production Code Signing for GitHub CI
 
-This guide explains how to configure macOS production code signing and
-notarization in GitHub Actions so that release builds of AgentHarbor (including
-the AgentFSKitExtension) are properly signed and pass Gatekeeper on end-user
-machines.
+This guide explains how to configure production code signing for macOS and
+Windows in GitHub Actions so that release builds of AgentHarbor are properly
+signed and pass platform gatekeepers (macOS Gatekeeper, Windows SmartScreen)
+on end-user machines.
 
 **Audience:** Team admins and release engineers setting up the CI/CD pipeline.
 Developers doing local development should see
 [how-to-set-up-code-signing-for-fskit-development.md](how-to-set-up-code-signing-for-fskit-development.md)
-instead.
+instead (macOS-specific).
+
+---
+
+# Part 1 — macOS Code Signing and Notarization
 
 ## Overview
 
@@ -471,7 +475,348 @@ spctl --assess --type execute --verbose /Volumes/AgentHarbor/AgentHarbor.app
 xcrun stapler validate /Volumes/AgentHarbor/AgentHarbor.app
 ```
 
-## References
+---
+
+# Part 2 — Windows Code Signing (Authenticode via Azure Artifact Signing)
+
+## Overview
+
+Windows uses **Microsoft Authenticode** to sign executables (.exe), DLLs,
+and installers (.msi, NSIS .exe). Unsigned installers trigger **Windows
+SmartScreen** warnings that most users will not bypass.
+
+We use **Azure Artifact Signing** (formerly Azure Trusted Signing) —
+Microsoft's managed code signing service. It provides FIPS 140-2 Level 3
+HSM-backed signing at $9.99/month (Basic tier, 5,000 signatures) with
+**immediate SmartScreen base reputation** — no waiting period for new
+certificates to be trusted.
+
+```
+ GitHub Actions Windows runner
+┌───────────────────────────────────────────────────────────────────────────┐
+│ Build Rust CLI  →  Build Electron  →  Sign with azure/artifact-signing   │
+│                    (NSIS + MSI)       -action (Azure Artifact Signing)    │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+For **local development** signing, developers use `just user-setup` to
+generate a self-signed Authenticode certificate. See
+[getting-started-on-windows.md](getting-started-on-windows.md).
+
+## Prerequisites
+
+| Requirement                    | Notes                                                 |
+| ------------------------------ | ----------------------------------------------------- |
+| Azure subscription (paid)      | Free/Trial subscriptions cannot register the provider |
+| Microsoft Entra tenant         | For identity and app registrations                    |
+| GitHub repository admin access | For managing repository secrets                       |
+| Verifiable business (3+ years) | Required for Public Trust certificates (US/CA/EU/UK)  |
+
+## Pricing
+
+| Tier        | Monthly Cost | Signatures/month | Overage     |
+| ----------- | ------------ | ---------------- | ----------- |
+| **Basic**   | $9.99        | 5,000            | $0.005/each |
+| **Premium** | $99.99       | 100,000          | $0.005/each |
+
+## Step 1 — Register the Resource Provider
+
+```bash
+az provider register --namespace "Microsoft.CodeSigning"
+az provider show --namespace "Microsoft.CodeSigning" --query "registrationState"
+```
+
+Wait until `registrationState` shows `"Registered"`.
+
+## Step 2 — Create an Artifact Signing Account
+
+**Azure Portal:**
+
+1. Search for **Artifact Signing Accounts** in the portal
+2. Select **Create**
+3. Choose subscription, resource group, region, and pricing tier (Basic)
+4. Enter a unique account name (3–24 alphanumeric chars)
+5. **Review + Create**
+
+**Azure CLI:**
+
+```bash
+az extension add --name artifact-signing
+
+az group create --name agent-harbor-rg --location eastus
+
+az artifact-signing create \
+  -n ah-code-signing \
+  -l eastus \
+  -g agent-harbor-rg \
+  --sku Basic
+```
+
+Note the **region** — it determines the signing endpoint. For East US:
+`https://eus.codesigning.azure.net`
+
+## Step 3 — Assign Required Roles
+
+On the Artifact Signing Account, go to **Access Control (IAM)** and assign:
+
+1. **Artifact Signing Identity Verifier** — to the person who will create
+   identity validations (Step 4)
+2. **Artifact Signing Certificate Profile Signer** — to the app registration
+   that will sign in CI (Step 5)
+
+> Without the Identity Verifier role, the "New identity" button will be
+> grayed out. This is the most common setup mistake.
+
+## Step 4 — Create an Identity Validation
+
+1. In the Artifact Signing Account, go to **Identity validations**
+2. Select **New identity** → **Public** (for publicly distributed software)
+3. Fill in the required fields:
+   - **Organization Name**: Legal business entity name (will appear in
+     certificate CN/O)
+   - **Website URL**: Business entity's website
+   - **Primary Email**: Individual's email (receives verification link,
+     expires in 7 days)
+   - **Secondary Email**: Must be a different email, domain must match
+     primary for organizations
+   - **Business Identifier**: Tax ID (EIN) or DUNS number
+   - **Address**: Legal business address
+   - **Name**: First/last name of the representative (must match
+     government ID exactly)
+4. Submit and wait for verification — typically **1–7 business days**
+
+The status transitions: In Progress → Action Required → Completed.
+
+## Step 5 — Create a Certificate Profile
+
+1. Go to **Certificate profiles** → **Create**
+2. Select **Public Trust** (for production releases)
+3. Enter a profile name (e.g., `agent-harbor-release`)
+4. Link the completed identity validation from Step 4
+5. Optionally include street address and/or postal code
+
+> CN and O values are set automatically from the validated identity and
+> cannot be customized (CA/Browser Forum requirement).
+
+## Step 6 — Create an App Registration (for CI)
+
+1. In **Microsoft Entra ID** → **App registrations** → **New registration**
+2. Record the **Client ID** (Application ID) and **Tenant ID**
+3. Under **Certificates & secrets**, create a **Client Secret** and record
+   the **secret value**
+4. Go back to the Artifact Signing Account's **Access Control (IAM)** and
+   assign **Artifact Signing Certificate Profile Signer** to this app
+   registration
+
+For OpenID Connect (OIDC) authentication from GitHub Actions (recommended):
+
+1. In the app registration, go to **Certificates & secrets** →
+   **Federated credentials** → **Add credential**
+2. Select **GitHub Actions deploying Azure resources**
+3. Set the organization, repository, and entity type (branch or tag)
+
+## Step 7 — Configure GitHub Secrets
+
+Add these secrets to the GitHub repository (Settings → Secrets and variables →
+Actions):
+
+| Secret                        | Value                                                   |
+| ----------------------------- | ------------------------------------------------------- |
+| `AZURE_TENANT_ID`             | Microsoft Entra tenant ID                               |
+| `AZURE_CLIENT_ID`             | App registration client ID                              |
+| `AZURE_CLIENT_SECRET`         | App registration client secret                          |
+| `AZURE_SUBSCRIPTION_ID`       | Azure subscription ID (needed for OIDC login)           |
+| `AZURE_CODE_SIGNING_ENDPOINT` | `https://eus.codesigning.azure.net` (match your region) |
+| `AZURE_CODE_SIGNING_NAME`     | Artifact Signing Account name (e.g. `ah-code-signing`)  |
+| `AZURE_CERT_PROFILE_NAME`     | Certificate Profile name (e.g. `agent-harbor-release`)  |
+
+## Step 8 — GitHub Actions Release Workflow
+
+```yaml
+# .github/workflows/release.yml (Windows job excerpt)
+build-windows:
+  runs-on: windows-latest
+  permissions:
+    id-token: write # Required for OIDC
+    contents: read
+  steps:
+    - uses: actions/checkout@v4
+
+    - name: Bootstrap Windows DIY environment
+      shell: pwsh
+      run: |
+        & powershell -NoProfile -ExecutionPolicy Bypass `
+          -File .\scripts\bootstrap-windows-diy.ps1
+
+    - name: Install JS dependencies
+      shell: pwsh
+      run: |
+        & .\scripts\env.ps1 "yarn install --immutable"
+
+    - name: Build Rust CLI binaries
+      shell: pwsh
+      run: |
+        & .\scripts\env.ps1 "just build-cli-windows-x64"
+
+    - name: Sign Rust CLI binaries
+      uses: azure/artifact-signing-action@v1
+      with:
+        azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+        azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+        azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+        endpoint: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+        signing-account-name: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+        certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+        files-folder: target\x86_64-pc-windows-msvc\release
+        files-folder-filter: exe
+        file-digest: SHA256
+        timestamp-rfc3161: http://timestamp.acs.microsoft.com
+        timestamp-digest: SHA256
+
+    - name: Build Electron app (NSIS + MSI)
+      shell: pwsh
+      run: |
+        & .\scripts\env.ps1 "just electron-build-webui"
+        cd electron-app
+        & ..\scripts\env.ps1 "yarn build:dev"
+        & ..\scripts\env.ps1 "yarn electron-builder --win --x64"
+
+    - name: Sign Electron installers
+      uses: azure/artifact-signing-action@v1
+      with:
+        azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+        azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+        azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+        endpoint: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
+        signing-account-name: ${{ secrets.AZURE_CODE_SIGNING_NAME }}
+        certificate-profile-name: ${{ secrets.AZURE_CERT_PROFILE_NAME }}
+        files-folder: electron-app\release
+        files-folder-filter: exe,msi
+        files-folder-recurse: true
+        file-digest: SHA256
+        timestamp-rfc3161: http://timestamp.acs.microsoft.com
+        timestamp-digest: SHA256
+
+    - name: Verify signatures
+      shell: pwsh
+      run: |
+        Get-ChildItem -Path electron-app\release -Recurse -Include *.exe,*.msi |
+          ForEach-Object {
+            $sig = Get-AuthenticodeSignature $_.FullName
+            Write-Host "$($sig.Status): $($_.Name)"
+            if ($sig.Status -ne 'Valid') { exit 1 }
+          }
+
+    - name: Upload Windows artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: electron-windows-x64
+        path: |
+          electron-app/release/**/*.exe
+          electron-app/release/**/*.msi
+        retention-days: 7
+```
+
+> **Note:** We sign CLI binaries _before_ the electron-builder step so they
+> are already signed when bundled as extra resources. The second signing step
+> covers the Electron-generated installers and executables.
+
+## Step 9 — Local Production Signing (Optional)
+
+To test the production signing pipeline locally (without self-signed certs),
+set these environment variables in `~/.config/agent-harbor-dev/env` or `.env`:
+
+```bash
+AZURE_TENANT_ID='<your-tenant-id>'
+AZURE_CLIENT_ID='<your-client-id>'
+AZURE_CLIENT_SECRET='<your-client-secret>'
+AZURE_CODE_SIGNING_ENDPOINT='https://eus.codesigning.azure.net'
+AZURE_CODE_SIGNING_NAME='ah-code-signing'
+AZURE_CERT_PROFILE_NAME='agent-harbor-release'
+```
+
+Then run:
+
+```bash
+just sign-windows-local --nsis-only
+```
+
+The signing script detects `AZURE_CODE_SIGNING_ENDPOINT` and uses
+`signtool.exe` with the Azure.CodeSigning.Dlib to sign artifacts via the
+Artifact Signing service.
+
+## Timestamping
+
+**Always timestamp every signature.** Artifact Signing certificates rotate
+daily (3-day validity). Without a timestamp, the signature becomes invalid
+when the certificate expires.
+
+The `azure/artifact-signing-action` timestamps by default. For manual
+signing, use Microsoft's timestamp server:
+
+```
+http://timestamp.acs.microsoft.com
+```
+
+## SmartScreen Reputation
+
+Azure Artifact Signing provides **immediate base reputation** on Windows
+SmartScreen. Unlike traditional OV/EV certificates that require weeks of
+download history to build trust:
+
+- Signed binaries are trusted immediately (no SmartScreen warning)
+- Reputation is tied to publisher identity, not certificate thumbprint
+- Daily certificate rotation does not reset reputation
+- All signatures chain to the **Microsoft Identity Verification Root
+  Certificate Authority 2020**
+
+## Verifying a Signed Windows Build
+
+```powershell
+# Verify Authenticode signature
+signtool.exe verify /pa /v "Agent Harbor Setup 0.2.0.exe"
+
+# Check signature details in PowerShell
+Get-AuthenticodeSignature "Agent Harbor Setup 0.2.0.exe" | Format-List *
+```
+
+Expected output for a properly signed build:
+
+- `Status: Valid`
+- `SignerCertificate`: Shows the certificate subject and thumbprint
+- `TimeStamperCertificate`: Shows the timestamp authority
+
+## Troubleshooting
+
+### "New identity" button is grayed out
+
+The user needs the **Artifact Signing Identity Verifier** role on the
+Artifact Signing Account. Assign it via Access Control (IAM).
+
+### Signing fails with 403 Forbidden
+
+The signing endpoint in your metadata/config must match the region of
+your Artifact Signing Account. East US = `eus.codesigning.azure.net`.
+
+### "No certificates found" with signtool
+
+Make sure the architecture of signtool.exe and Azure.CodeSigning.Dlib.dll
+match (both x64 or both x86). This is the most common signtool integration
+issue.
+
+### electron-builder signs some files but not others
+
+electron-builder calls the sign function for each file individually. If
+some files are skipped, check the console output for errors. Common causes:
+
+- Missing dlib or metadata.json
+- Network timeout reaching the signing endpoint or timestamp server
+
+---
+
+# References
+
+## macOS
 
 - [Apple — Signing Mac Software with Developer ID](https://developer.apple.com/developer-id/)
 - [Apple — Notarizing macOS Software Before Distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
@@ -483,3 +828,17 @@ xcrun stapler validate /Volumes/AgentHarbor/AgentHarbor.app
 - [GitHub Docs — Installing Apple certificates on macOS runners](https://docs.github.com/en/actions/deployment/deploying-xcode-applications/installing-an-apple-certificate-on-macos-runners-for-xcode-development)
 - [Automatic Code-Signing and Notarization with GitHub Actions](https://federicoterzi.com/blog/automatic-code-signing-and-notarization-for-macos-apps-using-github-actions/)
 - [MSicc — Exporting Apple Distribution Certificates for CI/CD](https://msicc.net/exporting-apple-distribution-certificates-for-cicd-the-right-way/)
+
+## Windows
+
+- [Azure Artifact Signing — Product Page](https://azure.microsoft.com/en-us/products/artifact-signing)
+- [Azure Artifact Signing — Documentation](https://learn.microsoft.com/en-us/azure/artifact-signing/)
+- [Azure Artifact Signing — Quickstart](https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart)
+- [Azure Artifact Signing — Pricing](https://azure.microsoft.com/en-us/pricing/details/artifact-signing/)
+- [Azure Artifact Signing — FAQ](https://learn.microsoft.com/en-us/azure/artifact-signing/faq)
+- [azure/artifact-signing-action — GitHub Action](https://github.com/Azure/artifact-signing-action)
+- [Microsoft — Authenticode Code Signing](https://learn.microsoft.com/en-us/windows/win32/seccrypto/cryptography-tools)
+- [Microsoft — signtool.exe Reference](https://learn.microsoft.com/en-us/dotnet/framework/tools/signtool-exe)
+- [electron-builder — Windows Signing Configuration](https://www.electron.build/win.html)
+- [electron-builder — Code Signing Windows](https://www.electron.build/code-signing-win.html)
+- [Melatonin Blog — Azure Trusted Signing](https://melatonin.dev/blog/code-signing-on-windows-with-azure-trusted-signing/)

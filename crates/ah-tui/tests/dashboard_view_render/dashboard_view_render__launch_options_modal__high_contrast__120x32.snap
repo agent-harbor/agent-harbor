@@ -11,13 +11,14 @@ expression: snapshot
 ║│  Describ│                                                          │                                       │         │║
 ║│         │   Sandbox Profile           : disabled                   │ t Launch in new tab                   │         │║
 ║│         │   Working Copy Mode         : in-place                   │ s Launch in split view                │         │║
-║│         │   FS Snapshots              : disable                    │ h Launch in horizontal split          │         │║
-║│         │   Devcontainer Path/Tag     :                            │ v Launch in vertical split            │         │║
-║│ ╭───────│   Allow Egress              : no                         │ ─ Focus variants                      │ ──────╮ │║
-║╰─┤ ⚔ AREN│   Allow Containers          : no                         │ T Launch in new tab and focus         │ TIONS ├─╯║
-║  ╰───────│   Allow VMs                 : no                         │ S Launch in split view and focus      │ ──────╯  ║
-║├─────────│   Allow Web Search          : no                         │ H Launch in horizontal split and focu │ or / ───┤║
-║          │                                                          │ V Launch in vertical split and focus  │          ║
+║│ ╭───────│   FS Snapshots              : disable                    │ h Launch in horizontal split          │ ──────╮ │║
+║╰─┤ ⚔ AREN│   Starting Point            : auto                       │ v Launch in vertical split            │ TIONS ├─╯║
+║  ╰───────│   Devcontainer Path/Tag     :                            │ ─ Focus variants                      │ ──────╯  ║
+║──────────│   Allow Egress              : no                         │ T Launch in new tab and focus         │ ator: all║
+║          │   Allow Containers          : no                         │ S Launch in split view and focus      │          ║
+║          │   Allow VMs                 : no                         │ H Launch in horizontal split and focu │          ║
+║          │   Allow Web Search          : no                         │ V Launch in vertical split and focus  │          ║
+║          │                                                          │                                       │          ║
 ║          │ Agent Configuration                                      │                                       │          ║
 ║          │                                                          │                                       │          ║
 ║          │   Interactive Mode          : yes                        │                                       │          ║
@@ -28,7 +29,6 @@ expression: snapshot
 ║          │   Record Session            : no                         │                                       │          ║
 ║          │   Arena Mode                : Interactive                │                                       │          ║
 ║          │   Timeout                   :                            │                                       │          ║
-║          │   LLM Provider              : None                       │                                       │          ║
 ║          │                                                                                                  │          ║
 ║          │ ENTER Apply • Esc Cancel • SPACE Edit Value                                  ⚙ Advanced Settings │          ║
 ║          │                                                                                                  │          ║

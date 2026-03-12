@@ -1,0 +1,359 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Identity services for Agent Harbor executor enrollment testing.
+#
+# This file defines services needed for testing the identity provider
+# infrastructure (M3: Vault PKI, M6: SPIFFE/SPIRE).
+#
+# Environment variables are set by scripts/dev-identity-setup.sh which
+# provides worktree-isolated data directories.
+#
+# Usage:
+#   just identity-services-start   # Start Vault and SPIRE
+#   just identity-services-stop    # Stop all identity services
+#   just identity-services-logs    # View service logs
+
+version: '0.5'
+
+log_level: info
+
+# Inherit environment from parent shell (required for Nix dev shell PATH)
+environment:
+  - PATH
+  - HOME
+  - USER
+  - AH_IDENTITY_DATA
+  - AH_VAULT_PORT
+  - AH_VAULT_ADDR
+  - AH_VAULT_DEV_ROOT_TOKEN
+  - AH_SPIRE_SERVER_PORT
+  - AH_SPIRE_SOCKET
+  - AH_SPIRE_TRUST_DOMAIN
+
+processes:
+  # ============================================================================
+  # HashiCorp Vault (M3: Vault PKI Provider)
+  # ============================================================================
+  #
+  # Vault runs in dev mode with a predictable root token for testing.
+  # The PKI secrets engine is configured by vault-pki-setup after Vault starts.
+
+  vault:
+    command: |
+      source "$AH_IDENTITY_DATA/.nix-path" 2>/dev/null || true
+      vault server -dev \
+        -dev-root-token-id="$AH_VAULT_DEV_ROOT_TOKEN" \
+        -dev-listen-address="127.0.0.1:$AH_VAULT_PORT" \
+        -dev-no-store-token
+    environment:
+      - VAULT_ADDR=http://127.0.0.1:${AH_VAULT_PORT}
+    readiness_probe:
+      exec:
+        command: bash -c 'source "$AH_IDENTITY_DATA/.nix-path" 2>/dev/null; curl -sf http://127.0.0.1:$AH_VAULT_PORT/v1/sys/health'
+      initial_delay_seconds: 1
+      period_seconds: 1
+      timeout_seconds: 5
+      success_threshold: 1
+      failure_threshold: 30
+    shutdown:
+      signal: 15 # SIGTERM
+      timeout_seconds: 10
+
+  # Configure Vault PKI secrets engine for executor enrollment testing
+  vault-pki-setup:
+    command: |
+      set -e
+      source "$AH_IDENTITY_DATA/.nix-path" 2>/dev/null || true
+      export VAULT_ADDR="http://127.0.0.1:$AH_VAULT_PORT"
+      export VAULT_TOKEN="$AH_VAULT_DEV_ROOT_TOKEN"
+
+      echo "Configuring Vault PKI secrets engine..."
+
+      # Enable PKI secrets engine at pki/
+      vault secrets enable -path=pki pki 2>/dev/null || echo "PKI already enabled"
+
+      # Configure PKI max lease TTL (10 years for root CA)
+      vault secrets tune -max-lease-ttl=87600h pki
+
+      # Generate internal root CA
+      vault write -format=json pki/root/generate/internal \
+        common_name="Agent Harbor Dev Root CA" \
+        issuer_name="ah-dev-root" \
+        ttl=87600h > /dev/null
+
+      # Configure CA and CRL URLs
+      vault write pki/config/urls \
+        issuing_certificates="http://127.0.0.1:$AH_VAULT_PORT/v1/pki/ca" \
+        crl_distribution_points="http://127.0.0.1:$AH_VAULT_PORT/v1/pki/crl"
+
+      # Enable intermediate PKI for executor certificates
+      vault secrets enable -path=pki_int pki 2>/dev/null || echo "PKI intermediate already enabled"
+      vault secrets tune -max-lease-ttl=43800h pki_int
+
+      # Generate intermediate CA CSR
+      vault write -format=json pki_int/intermediate/generate/internal \
+        common_name="Agent Harbor Dev Intermediate CA" \
+        issuer_name="ah-dev-intermediate" \
+        | jq -r '.data.csr' > "$AH_IDENTITY_DATA/intermediate.csr"
+
+      # Sign intermediate with root
+      vault write -format=json pki/root/sign-intermediate \
+        csr=@"$AH_IDENTITY_DATA/intermediate.csr" \
+        format=pem_bundle \
+        ttl=43800h \
+        | jq -r '.data.certificate' > "$AH_IDENTITY_DATA/intermediate.cert.pem"
+
+      # Import signed intermediate
+      vault write pki_int/intermediate/set-signed \
+        certificate=@"$AH_IDENTITY_DATA/intermediate.cert.pem"
+
+      # Create executor role for issuing certificates
+      vault write pki_int/roles/executor \
+        allowed_domains="agent-harbor.local,localhost" \
+        allowed_uri_sans="spiffe://agent-harbor.local/*" \
+        allow_subdomains=true \
+        allow_bare_domains=true \
+        allow_localhost=true \
+        max_ttl=720h \
+        ttl=24h
+
+      # Create access-point role for server certificates
+      vault write pki_int/roles/access-point \
+        allowed_domains="agent-harbor.local,localhost" \
+        allowed_uri_sans="spiffe://agent-harbor.local/ah/serve" \
+        allow_subdomains=true \
+        allow_bare_domains=true \
+        allow_localhost=true \
+        max_ttl=720h \
+        ttl=24h
+
+      # Enable AppRole auth for automated testing
+      vault auth enable approle 2>/dev/null || echo "AppRole already enabled"
+
+      # Create policy for executor cert issuance
+      vault policy write executor-pki - <<POLICY
+      path "pki_int/issue/executor" {
+        capabilities = ["create", "update"]
+      }
+      path "pki_int/issue/access-point" {
+        capabilities = ["create", "update"]
+      }
+      path "pki/cert/ca" {
+        capabilities = ["read"]
+      }
+      POLICY
+
+      # Create AppRole for testing
+      vault write auth/approle/role/executor-test \
+        token_policies="executor-pki" \
+        token_ttl=1h \
+        token_max_ttl=4h
+
+      # Get role_id and secret_id for test configuration
+      ROLE_ID=$(vault read -format=json auth/approle/role/executor-test/role-id | jq -r '.data.role_id')
+      SECRET_ID=$(vault write -format=json -f auth/approle/role/executor-test/secret-id | jq -r '.data.secret_id')
+
+      # Save credentials for tests
+      echo "$ROLE_ID" > "$AH_IDENTITY_DATA/vault-role-id"
+      echo "$SECRET_ID" > "$AH_IDENTITY_DATA/vault-secret-id"
+
+      echo "Vault PKI setup complete."
+      echo "  Root CA: http://127.0.0.1:$AH_VAULT_PORT/v1/pki/ca"
+      echo "  Executor role: pki_int/issue/executor"
+      echo "  AppRole credentials saved to: $AH_IDENTITY_DATA/"
+    depends_on:
+      vault:
+        condition: process_healthy
+    availability:
+      restart: no
+
+  # ============================================================================
+  # SPIFFE Runtime Environment (M6: SPIRE NixOS Modules)
+  # ============================================================================
+  #
+  # SPIRE server and agent for SPIFFE SVID provisioning.
+  # Uses Unix domain sockets for Workload API access.
+
+  spire-server:
+    command: |
+      source "$AH_IDENTITY_DATA/.nix-path" 2>/dev/null || true
+      spire-server run -config "$AH_IDENTITY_DATA/spire-server.conf"
+    depends_on:
+      spire-server-init:
+        condition: process_completed_successfully
+    readiness_probe:
+      exec:
+        command: bash -c 'source "$AH_IDENTITY_DATA/.nix-path" 2>/dev/null; spire-server healthcheck -socketPath "$AH_IDENTITY_DATA/spire-server.sock"'
+      initial_delay_seconds: 2
+      period_seconds: 1
+      timeout_seconds: 5
+      success_threshold: 1
+      failure_threshold: 30
+    shutdown:
+      signal: 15 # SIGTERM
+      timeout_seconds: 10
+
+  # Initialize SPIRE server configuration
+  spire-server-init:
+    command: |
+      set -e
+      mkdir -p "$AH_IDENTITY_DATA/spire-server" "$AH_IDENTITY_DATA/spire-agent"
+
+      # Generate SPIRE server configuration
+      cat > "$AH_IDENTITY_DATA/spire-server.conf" <<EOF
+      server {
+        bind_address = "127.0.0.1"
+        bind_port = "$AH_SPIRE_SERVER_PORT"
+        socket_path = "$AH_IDENTITY_DATA/spire-server.sock"
+        trust_domain = "agent-harbor.local"
+        data_dir = "$AH_IDENTITY_DATA/spire-server"
+        log_level = "INFO"
+        ca_key_type = "ec-p256"
+        default_x509_svid_ttl = "1h"
+        ca_ttl = "24h"
+      }
+
+      plugins {
+        DataStore "sql" {
+          plugin_data {
+            database_type = "sqlite3"
+            connection_string = "$AH_IDENTITY_DATA/spire-server/datastore.sqlite3"
+          }
+        }
+
+        NodeAttestor "join_token" {
+          plugin_data {}
+        }
+
+        KeyManager "disk" {
+          plugin_data {
+            keys_path = "$AH_IDENTITY_DATA/spire-server/keys.json"
+          }
+        }
+      }
+      EOF
+
+      echo "SPIRE server configuration created at $AH_IDENTITY_DATA/spire-server.conf"
+    availability:
+      restart: no
+
+  # Generate join token and agent config (runs before agent starts)
+  spire-server-setup:
+    command: |
+      set -e
+      source "$AH_IDENTITY_DATA/.nix-path" 2>/dev/null || true
+      export SPIRE_SERVER_SOCKET="$AH_IDENTITY_DATA/spire-server.sock"
+
+      echo "Generating join token for SPIRE agent..."
+
+      # Generate join token for agent
+      TOKEN_OUTPUT=$(spire-server token generate \
+        -socketPath "$SPIRE_SERVER_SOCKET" \
+        -ttl 3600)
+      JOIN_TOKEN=$(echo "$TOKEN_OUTPUT" | grep -oP 'Token: \K\S+')
+
+      echo "Join token generated: ${JOIN_TOKEN:0:8}..."
+      echo "$JOIN_TOKEN" > "$AH_IDENTITY_DATA/spire-join-token"
+
+      # Generate SPIRE agent configuration
+      cat > "$AH_IDENTITY_DATA/spire-agent.conf" <<EOF
+      agent {
+        data_dir = "$AH_IDENTITY_DATA/spire-agent"
+        log_level = "INFO"
+        server_address = "127.0.0.1"
+        server_port = "$AH_SPIRE_SERVER_PORT"
+        socket_path = "$AH_IDENTITY_DATA/spire-agent.sock"
+        trust_domain = "agent-harbor.local"
+        join_token = "$JOIN_TOKEN"
+        insecure_bootstrap = true
+      }
+
+      plugins {
+        NodeAttestor "join_token" {
+          plugin_data {}
+        }
+
+        KeyManager "disk" {
+          plugin_data {
+            directory = "$AH_IDENTITY_DATA/spire-agent"
+          }
+        }
+
+        WorkloadAttestor "unix" {
+          plugin_data {}
+        }
+      }
+      EOF
+
+      echo "SPIRE server setup complete."
+      echo "  Workload API socket: $AH_IDENTITY_DATA/spire-agent.sock"
+      echo "  Trust domain: agent-harbor.local"
+    depends_on:
+      spire-server:
+        condition: process_healthy
+    availability:
+      restart: no
+
+  spire-agent:
+    command: |
+      source "$AH_IDENTITY_DATA/.nix-path" 2>/dev/null || true
+      spire-agent run -config "$AH_IDENTITY_DATA/spire-agent.conf"
+    depends_on:
+      spire-server-setup:
+        condition: process_completed_successfully
+    readiness_probe:
+      exec:
+        command: bash -c 'source "$AH_IDENTITY_DATA/.nix-path" 2>/dev/null; spire-agent healthcheck -socketPath "$AH_IDENTITY_DATA/spire-agent.sock"'
+      initial_delay_seconds: 2
+      period_seconds: 1
+      timeout_seconds: 5
+      success_threshold: 1
+      failure_threshold: 30
+    shutdown:
+      signal: 15 # SIGTERM
+      timeout_seconds: 10
+
+  # Register workload entries after agent attests (must run after agent is healthy)
+  spire-workload-setup:
+    command: |
+      set -e
+      source "$AH_IDENTITY_DATA/.nix-path" 2>/dev/null || true
+      export SPIRE_SERVER_SOCKET="$AH_IDENTITY_DATA/spire-server.sock"
+
+      echo "Creating SPIRE workload registration entries..."
+
+      # Get the attested agent's SPIFFE ID
+      AGENT_SPIFFE_ID=$(spire-server agent list -socketPath "$SPIRE_SERVER_SOCKET" | grep -oP 'spiffe://[^\s]+' | head -1)
+
+      if [ -z "$AGENT_SPIFFE_ID" ]; then
+        echo "Error: No attested agent found"
+        exit 1
+      fi
+
+      echo "Found attested agent: $AGENT_SPIFFE_ID"
+
+      # Create registration entry for access-point workload
+      spire-server entry create \
+        -socketPath "$SPIRE_SERVER_SOCKET" \
+        -parentID "$AGENT_SPIFFE_ID" \
+        -spiffeID "spiffe://agent-harbor.local/ah/serve" \
+        -selector "unix:uid:$(id -u)" \
+        2>/dev/null || echo "Access-point entry may already exist"
+
+      # Create registration entry for executor workloads
+      spire-server entry create \
+        -socketPath "$SPIRE_SERVER_SOCKET" \
+        -parentID "$AGENT_SPIFFE_ID" \
+        -spiffeID "spiffe://agent-harbor.local/ah/agent/test-executor" \
+        -selector "unix:uid:$(id -u)" \
+        2>/dev/null || echo "Executor entry may already exist"
+
+      # List created entries
+      echo "Registered workload entries:"
+      spire-server entry show -socketPath "$SPIRE_SERVER_SOCKET"
+    depends_on:
+      spire-agent:
+        condition: process_healthy
+    availability:
+      restart: no

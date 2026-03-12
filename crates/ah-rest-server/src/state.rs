@@ -6,6 +6,7 @@
 use crate::{config::ServerConfig, dependencies::TaskController, models::SessionStore};
 use ah_domain_types::AgentCatalog;
 use ah_local_db::Database;
+use ah_starting_point::StartingPointProvider;
 use std::sync::Arc;
 
 /// Shared server state
@@ -25,6 +26,16 @@ pub struct AppState {
 
     /// Catalog of available agents/models (used for ACP model discovery)
     pub agent_catalog: Arc<AgentCatalog>,
+
     /// Mock control state for E2E testing (optional)
     pub mock_control_state: Option<crate::mock_control::MockControlState>,
+
+    /// Starting point provider for workspace snapshot management.
+    ///
+    /// Provides CRUD operations for session starting points (clean-clone,
+    /// clean-build, dirty snapshots). Exposed via the `/api/v1/starting-points`
+    /// REST endpoints.
+    ///
+    /// When `None`, the starting-points endpoints return 501 Not Implemented.
+    pub starting_point_provider: Option<Arc<dyn StartingPointProvider>>,
 }

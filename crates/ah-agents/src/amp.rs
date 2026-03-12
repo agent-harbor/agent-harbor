@@ -64,6 +64,20 @@ pub fn credential_paths() -> Vec<PathBuf> {
     vec![PathBuf::from(".local/share/amp/secrets.json")]
 }
 
+/// Return the user's home directory.
+///
+/// On Unix `home_dir()` already respects the `HOME` env-var, but on
+/// Windows it calls `SHGetKnownFolderPath` which cannot be overridden via
+/// environment variables. We therefore check `HOME` first so that tests
+/// (and other tools that set `HOME`) work uniformly across platforms.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+}
+
 /// Prepare the session's Amp data directory.
 ///
 /// This function:
@@ -105,7 +119,7 @@ pub async fn prepare_session_amp_home(
 
     // Copy credentials from system home if requested
     if copy_credentials {
-        if let Some(system_home) = dirs::home_dir() {
+        if let Some(system_home) = home_dir() {
             if system_home != session_home {
                 let paths = credential_paths();
                 if let Err(e) =
@@ -257,7 +271,7 @@ impl AmpAgent {
         }
 
         // Check for secrets file
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = home_dir() {
             let secrets_path = home_dir.join(".local/share/amp/secrets.json");
             if secrets_path.exists() {
                 return "Amp secrets file".to_string();
@@ -275,7 +289,7 @@ impl AmpAgent {
         }
 
         // Check for secrets file
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = home_dir() {
             let secrets_path = home_dir.join(".local/share/amp/secrets.json");
             if secrets_path.exists() {
                 return secrets_path.to_string_lossy().to_string();
@@ -606,7 +620,7 @@ impl AgentExecutor for AmpAgent {
 
         // 2. Try to extract from Amp secrets file
         // Format: {"apiKey@<url>": "<key>"}
-        if let Some(home_dir) = dirs::home_dir() {
+        if let Some(home_dir) = home_dir() {
             if let Ok(Some(secrets_json)) = Self::read_secrets_from_home(&home_dir).await {
                 if let Ok(secrets) = serde_json::from_str::<serde_json::Value>(&secrets_json) {
                     if let Some(obj) = secrets.as_object() {
@@ -729,6 +743,7 @@ mod tests {
     use ah_domain_types::AgentOutputConfig;
 
     use super::*;
+    use crate::test_support::HomeGuard;
 
     // ===== Helper Functions =====
 
@@ -1026,7 +1041,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "test-api-key");
 
         let auth_method = agent.detect_auth_method().await;
@@ -1041,7 +1056,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
 
         // Create secrets file
@@ -1065,7 +1080,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "env-key");
 
         // Also create secrets file
@@ -1089,7 +1104,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
 
         let auth_method = agent.detect_auth_method().await;
@@ -1104,7 +1119,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "test-api-key");
 
         let auth_source = agent.detect_auth_source().await;
@@ -1119,7 +1134,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
 
         // Create secrets file
@@ -1132,8 +1147,9 @@ mod tests {
         .unwrap();
 
         let auth_source = agent.detect_auth_source().await;
+        let normalized = auth_source.replace('\\', "/");
         assert!(
-            auth_source.contains(".local/share/amp/secrets.json"),
+            normalized.contains(".local/share/amp/secrets.json"),
             "Auth source should contain secrets.json path: {}",
             auth_source
         );
@@ -1147,7 +1163,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
 
         let auth_source = agent.detect_auth_source().await;
@@ -1178,7 +1194,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "   "); // Whitespace only
 
         let result = agent.get_user_api_key().await;
@@ -1195,7 +1211,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
 
         // Create secrets file with API key
@@ -1220,7 +1236,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
 
         // Create secrets file with different URL patterns
@@ -1245,7 +1261,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::remove("AMP_API_KEY");
 
         let result = agent.get_user_api_key().await;
@@ -1261,7 +1277,7 @@ mod tests {
 
         let agent = AmpAgent::new();
         let temp_home = tempfile::TempDir::new().unwrap();
-        let _home_guard = EnvVarGuard::set("HOME", temp_home.path());
+        let _home_guard = HomeGuard::new(temp_home.path());
         let _amp_api_key_guard = EnvVarGuard::set("AMP_API_KEY", "env-api-key");
 
         // Also create secrets file

@@ -945,7 +945,8 @@ fn e2e_codex_storage_path_pattern() {
     // Test storage_pattern returns correct base path
     let pattern = writer.storage_pattern(Path::new("/home/user/project"));
 
-    let pattern_str = pattern.to_string_lossy();
+    // Use forward-slash normalization for cross-platform comparison
+    let pattern_str = pattern.to_string_lossy().replace('\\', "/");
     assert!(
         pattern_str.ends_with(".codex/sessions"),
         "Storage pattern should end with '.codex/sessions', got: {}",
@@ -995,12 +996,14 @@ fn e2e_codex_full_path_format() {
 
     let full_path = date_path.join(format!("test-session-123.{}", extension));
 
+    // Use forward-slash normalization for cross-platform comparison
+    let full_path_str = full_path.to_string_lossy().replace('\\', "/");
     assert!(
-        full_path.to_string_lossy().contains(".codex/sessions"),
+        full_path_str.contains(".codex/sessions"),
         "Path should contain .codex/sessions"
     );
     assert!(
-        full_path.to_string_lossy().ends_with(".rollout.jsonl"),
+        full_path_str.ends_with(".rollout.jsonl"),
         "Path should end with .rollout.jsonl"
     );
 }

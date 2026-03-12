@@ -111,6 +111,11 @@ pub mod platform {
         cfg!(target_os = "macos")
     }
 
+    /// Returns true if running on Windows
+    pub fn is_windows() -> bool {
+        cfg!(target_os = "windows")
+    }
+
     /// Returns true if the platform supports shim injection
     pub fn supports_shim_injection() -> bool {
         is_linux() || is_macos()
@@ -129,11 +134,11 @@ mod tests {
 
     #[test]
     fn test_platform_detection() {
-        // At least one of these should be true on a Unix-like system
-        let is_unix = platform::is_linux() || platform::is_macos();
+        // At least one of the supported platforms should be detected.
+        let is_supported = platform::is_linux() || platform::is_macos() || platform::is_windows();
         assert!(
-            is_unix,
-            "Expected to be running on Linux or macOS for these tests"
+            is_supported,
+            "Expected to be running on Linux, macOS, or Windows"
         );
     }
 }

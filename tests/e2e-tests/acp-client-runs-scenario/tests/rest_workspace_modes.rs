@@ -243,6 +243,9 @@ fn verify_isolation(source_path: &Path, workspace_path: &Path) -> Result<()> {
 #[tokio::test]
 async fn test_workspace_in_place() -> Result<()> {
     init_tracing();
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server/workspace tests not supported on Windows");
+    }
     let temp_dir = TempDir::new()?;
     info!("Test workspace: {:?}", temp_dir.path());
 
@@ -281,6 +284,9 @@ async fn test_workspace_in_place() -> Result<()> {
 #[tokio::test]
 async fn test_workspace_git_worktree() -> Result<()> {
     init_tracing();
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server/workspace tests not supported on Windows");
+    }
 
     // Create a temporary git repository
     let temp_dir = TempDir::new()?;
@@ -327,6 +333,9 @@ async fn test_workspace_git_worktree() -> Result<()> {
 #[tokio::test]
 async fn test_workspace_git_worktree_isolation() -> Result<()> {
     init_tracing();
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server/workspace tests not supported on Windows");
+    }
 
     // Create source repository
     let source_dir = TempDir::new()?;
@@ -423,6 +432,9 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
 #[tokio::test]
 async fn test_workspace_overlay() -> Result<()> {
     init_tracing();
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server/workspace tests not supported on Windows");
+    }
 
     // Skip in CI - requires AgentFS daemon which is not started in CI environment
     skip_in_ci_result!("AgentFS daemon not available in CI");
@@ -487,6 +499,7 @@ async fn test_workspace_overlay() -> Result<()> {
 ///
 /// The test uses the daemon to perform privileged ZFS operations (snapshot, clone,
 /// destroy) without requiring root access.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_workspace_zfs_snapshot() -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
@@ -589,6 +602,13 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+#[tokio::test]
+async fn test_workspace_zfs_snapshot() -> Result<()> {
+    skip!("ZFS workspace tests require a Unix platform");
+    Ok(())
+}
+
 // =============================================================================
 // Btrfs Snapshot Mode Tests
 // =============================================================================
@@ -603,6 +623,7 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
 ///
 /// The test uses the daemon to perform privileged Btrfs operations (snapshot, delete)
 /// without requiring root access.
+#[cfg(unix)]
 #[tokio::test]
 async fn test_workspace_btrfs_snapshot() -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
@@ -677,6 +698,13 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(unix))]
+#[tokio::test]
+async fn test_workspace_btrfs_snapshot() -> Result<()> {
+    skip!("Btrfs workspace tests require a Unix platform");
+    Ok(())
+}
+
 // =============================================================================
 // Devcontainer Mode Tests
 // =============================================================================
@@ -694,6 +722,9 @@ async fn test_workspace_devcontainer() -> Result<()> {
     skip_in_ci_result!(
         "Devcontainer workspace mode requires Docker/Podman socket not available in CI"
     );
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server/workspace tests not supported on Windows");
+    }
 
     if !is_container_runtime_available() {
         #[cfg(target_os = "linux")]
@@ -802,6 +833,9 @@ async fn test_workspace_devcontainer() -> Result<()> {
 #[tokio::test]
 async fn test_detect_available_modes() {
     init_tracing();
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!("REST server/workspace tests not supported on Windows");
+    }
 
     info!("=== Workspace Mode Availability Report ===");
     info!("");
@@ -896,6 +930,9 @@ async fn test_detect_available_modes() {
 #[tokio::test]
 async fn test_workspace_cleanup() -> Result<()> {
     init_tracing();
+    if cfg!(windows) {
+        ci_skip_tracker::skip!("REST server/workspace tests not supported on Windows");
+    }
 
     let temp_dir = TempDir::new()?;
     init_git_repo(temp_dir.path())?;

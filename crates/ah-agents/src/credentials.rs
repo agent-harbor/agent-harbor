@@ -80,7 +80,11 @@ pub async fn symlink_files(files: &[PathBuf], src_base: &Path, dst_base: &Path) 
             // Create a symlink: dst_path → src_path.
             // We use the absolute src_path so the symlink works regardless of
             // the current working directory.
-            tokio::fs::symlink(&src_path, &dst_path).await.map_err(|e| {
+            #[cfg(unix)]
+            let symlink_result = tokio::fs::symlink(&src_path, &dst_path).await;
+            #[cfg(windows)]
+            let symlink_result = tokio::fs::symlink_file(&src_path, &dst_path).await;
+            symlink_result.map_err(|e| {
                 AgentError::CredentialCopyFailed(format!(
                     "Failed to symlink {:?} → {:?}: {}",
                     dst_path, src_path, e

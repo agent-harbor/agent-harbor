@@ -1,0 +1,44 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-vm-provision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Idempotent VM provisioning over SSH for Agent Harbor fleets"
+
+[lib]
+name = "ah_vm_provision"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-vm-provision"
+path = "src/bin/main.rs"
+
+[dependencies]
+# Workspace dependencies
+ah-domain-types = { workspace = true }
+ah-remote-exec = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true, features = ["serde"] }
+clap = { workspace = true, features = ["derive", "env"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full", "process", "fs", "io-util"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }
+tempfile = { workspace = true }
+tokio-test = "0.4"
+
+[features]
+default = []

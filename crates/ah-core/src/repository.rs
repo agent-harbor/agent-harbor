@@ -775,7 +775,7 @@ impl RepositoryRegistry {
         let path = path.as_ref();
 
         // Try to canonicalize, but don't fail if it doesn't exist
-        let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let canonical_path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
         // Check path index
         let repo_id = {
@@ -935,7 +935,7 @@ impl RepositoryRegistry {
     /// Creates and caches a new instance if not already cached or if expired.
     pub fn get_vcs_repo<P: AsRef<Path>>(&self, path: P) -> Result<Arc<VcsRepo>> {
         let path = path.as_ref();
-        let canonical_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let canonical_path = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
         // Check cache
         {

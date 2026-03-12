@@ -1181,6 +1181,7 @@ OPTIONS
                                Agent credential checking level: skip (don't check), check (standard, default), debug (shows secrets)
   --path <PATH>                Path to analyze for filesystem snapshot provider status (default: current working directory)
   --skip-fs                    Skip filesystem snapshot provider detection
+  --starting-points            Run starting point health diagnostics
 ```
 
 Behavior:
@@ -1202,6 +1203,16 @@ Behavior:
   - `debug`: Check credentials, show full credential information including secrets, and don't exit on authentication failures (WARNING: exposes sensitive information)
 
 - **FS Snapshot Provider Status**: Runs filesystem snapshot provider detection for the specified path (or current working directory) using the standard [FS Snapshot Provider Selection](CLI-FS-Snapshot-Provider-Selection.md) algorithm. Reports the selected provider, capabilities, and mount point information. This is the same detection logic used by `ah agent fs status`, integrated into the unified health check output. Use `--skip-fs` to omit this section.
+
+- **Starting Points Health** (`--starting-points`): Collects diagnostics for the session starting-point cache. Reports:
+  - Number of active and tombstoned (backing snapshot missing) starting points.
+  - Total disk usage of active entries.
+  - Count of stale entries (older than 30 days) and corrupted entries (invalid metadata).
+  - Per-repository breakdown of entry count and disk usage.
+  - Actionable remediation suggestions (e.g. `ah gc starting-points` to clean up).
+  - Overall status: `healthy` (no issues), `warning` (tombstoned, stale, or corrupted entries found), or `unhealthy` (cache inaccessible).
+
+  When combined with `--json`, the starting-points section is emitted as a separate JSON object with fields: `status`, `active_count`, `tombstoned_count`, `total_disk_usage_bytes`, `stale_count`, `corrupted_count`, `per_repo`, `warnings`, and `suggestions`.
 
 Output and exit codes:
 
@@ -1973,8 +1984,8 @@ The `ah agent start` command orchestrates the complete agent execution workflow,
 **Sandbox Environment Setup:**
 
 4. **Sandbox Profile Selection**: Configures the execution environment based on `--sandbox`:
-   - `local`: Process sandbox with namespaces and resource limits
-   - `devcontainer`: Launches inside VS Code devcontainer
+   - `local`: Process sandbox with namespaces and resource limits (Linux: namespaces + seccomp; macOS: Seatbelt profiles)
+   - `devcontainer`: Launches inside a Docker/Podman devcontainer with full container-based isolation. See **Devcontainer Sandbox** below.
    - `vm`: Executes in lightweight virtual machine
    - `disabled`: Direct host execution (policy-gated)
 
@@ -1983,6 +1994,93 @@ The `ah agent start` command orchestrates the complete agent execution workflow,
    - Nested container/VM permissions via `--allow-containers`/`--allow-vms`
    - Resource limits and device access controls
    - Environment variable injection via `--env`
+
+**Devcontainer Sandbox (`--sandbox devcontainer`):**
+
+When `--sandbox-type devcontainer` is specified together with `--sandbox`, the agent execution follows a container-based isolation path:
+
+1. **Locate devcontainer.json**: Searches for a `devcontainer.json` in the workspace directory and its parent directories, checking these paths in order:
+   - `.devcontainer/devcontainer.json` (recommended by the devcontainer specification)
+   - `.devcontainer.json` (root-level dotfile variant)
+   - `devcontainer.json` (bare filename)
+
+2. **Start devcontainer**: Creates and starts a Docker or Podman container using the devcontainer configuration. The workspace directory is bind-mounted into the container at `/workspace`. The REST access point port (default 9080) is always forwarded from the container to the host.
+
+3. **Bootstrap REST access point**: Starts `ah webui --host 0.0.0.0 --port 9080` inside the container as a background daemon. Polls the health endpoint (`/api/v1/healthz`) until the server is ready, then optionally runs `ah health --self-test` for installation verification.
+
+4. **Create task via REST API**: Sends a task creation request to the container's REST API (`POST /api/v1/tasks`) with the agent type, model, prompt, starting point, and interactive mode. The container's internal `StartingPointProvider` and `FsSnapshotProvider` handle workspace management.
+
+5. **Stream output**: Polls the container's REST API for task status until a terminal state is reached (completed, failed, or cancelled). Status updates are emitted according to the `--output-format` setting.
+
+Requirements:
+
+- Docker or Podman must be installed and accessible on the host
+- A `devcontainer.json` file must exist in the workspace or a parent directory
+- The `ah` binary must be available inside the container (typically via image or volume mount)
+
+Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the container's REST API, where the container-local starting point provider resolves them independently.
+
+Example:
+
+```bash
+# Start Claude in a devcontainer sandbox
+ah agent start --agent claude --sandbox --sandbox-type devcontainer \
+  --prompt "Implement the REST API endpoint"
+
+# With a specific starting point
+ah agent start --agent codex --sandbox --sandbox-type devcontainer \
+  --starting-point clean --prompt "Fix the failing tests"
+```
+
+**VM Sandbox (`--sandbox-type vm`):**
+
+When `--sandbox-type vm` is specified together with `--sandbox`, the agent execution follows a virtual-machine-based isolation path. This provides stronger isolation than containers by running the agent inside a full Linux VM managed by a hypervisor.
+
+Additional CLI flags for VM sandbox mode:
+
+- `--vm-orchestrator <auto|lima|qemu|hyperv|virtualbox>`: Select the VM backend (default: `auto`). Auto-detection tries Lima on macOS, QEMU on Linux, Hyper-V on Windows.
+- `--vm-name <NAME>`: Use a specific existing VM instead of creating a temporary one. When omitted, a temporary VM is created and cleaned up after execution.
+
+Execution flow:
+
+1. **Select VM orchestrator**: Detects or creates the orchestrator backend based on `--vm-orchestrator`. Currently supported: Lima (macOS). Coming soon: QEMU/KVM (Linux), Hyper-V (Windows), VirtualBox (cross-platform).
+
+2. **Get or create VM**: If `--vm-name` is specified, uses the named VM (starting it if stopped). Otherwise, creates a temporary VM from the default image and starts it.
+
+3. **Bootstrap REST access point**: Starts `ah webui --host 0.0.0.0 --port 9080` inside the VM as a background daemon. Polls the health endpoint (`/api/v1/healthz`) until the server is ready, then optionally runs `ah health --self-test` for installation verification. Access is either direct (via the VM's routable IP) or tunneled (via SSH local-port-forward).
+
+4. **Create task via REST API**: Sends a task creation request to the VM's REST API (`POST /api/v1/tasks`) with the agent type, model, prompt, starting point, and interactive mode. The VM's internal `StartingPointProvider` and `FsSnapshotProvider` handle workspace management.
+
+5. **Stream output**: Polls the VM's REST API for task status until a terminal state is reached (completed, failed, or cancelled). Status updates are emitted according to the `--output-format` setting.
+
+6. **Cleanup**: If a temporary VM was created, it is stopped and deleted after execution. Named VMs are left running.
+
+Requirements:
+
+- A VM orchestrator must be installed (e.g., Lima via `brew install lima` on macOS)
+- The `ah` binary must be installed inside the VM (via provisioning or pre-built image)
+
+Starting point support: The `--starting-point` and `--from-snapshot` flags are forwarded to the VM's REST API, where the VM-local starting point provider resolves them independently.
+
+Example:
+
+```bash
+# Start Claude in a VM sandbox (auto-detect orchestrator)
+ah agent start --agent claude --sandbox --sandbox-type vm \
+  --prompt "Implement the REST API endpoint"
+
+# Use a specific existing VM
+ah agent start --agent codex --sandbox --sandbox-type vm \
+  --vm-name my-dev-vm --prompt "Fix the failing tests"
+
+# Specify Lima orchestrator explicitly
+ah agent start --agent claude --sandbox --sandbox-type vm \
+  --vm-orchestrator lima --prompt "Add authentication"
+
+# With a starting point inside the VM
+ah agent start --agent codex --sandbox --sandbox-type vm \
+  --starting-point clean --prompt "Run the test suite"
+```
 
 **Agent Execution:**
 
@@ -2214,7 +2312,7 @@ ah agent start --agent claude --prompt "Implement a REST API for user management
 ah agent start --from-snapshot repo@commit-abc123 --agent codex --non-interactive
 
 # Execute with specific agent and devcontainer sandbox
-ah agent start --agent claude --sandbox devcontainer --devcontainer .devcontainer/devcontainer.json --prompt "Add authentication to the API"
+ah agent start --agent claude --sandbox --sandbox-type devcontainer --prompt "Add authentication to the API"
 
 # Run in-place without isolation (policy-gated)
 ah agent start --working-copy in-place --sandbox disabled --agent openhands --prompt "Fix the bug in the login function"
@@ -2802,6 +2900,234 @@ Exit codes:
   - `ah agent fs branch exec <BRANCH_ID> -- <COMMAND> [ARGS...]` — Bind then exec a command within the branch context.
 
 TODO: Use the consistent style used in the rest of the document when describing the commands above.
+
+### 11) VM Management (`ah vm ...`)
+
+VM management commands for listing and controlling virtual machines across all available orchestrator backends (Lima, QEMU/KVM, Hyper-V).
+
+The `ah vm` subcommand auto-detects available orchestrators based on the current platform. Use `--orchestrator` to explicitly select a backend.
+
+#### ah vm list
+
+```text
+ah vm list [OPTIONS]
+
+DESCRIPTION
+  List all virtual machines across all available orchestrators (or a specific
+  one selected via --orchestrator). Displays each VM's ID, name, state, and
+  managing orchestrator.
+
+OPTIONS
+  --orchestrator <NAME>   Orchestrator backend (auto, lima, qemu, hyperv).
+                          Default: auto (detect all available backends).
+  --json                  Output results in JSON format instead of a table.
+```
+
+EXAMPLES:
+
+```bash
+# List all VMs across all orchestrators
+ah vm list
+
+# List VMs from Lima only
+ah vm list --orchestrator lima
+
+# List VMs in JSON format for scripting
+ah vm list --json
+```
+
+#### ah vm start
+
+```text
+ah vm start <VM> [OPTIONS]
+
+DESCRIPTION
+  Start a stopped virtual machine. The VM is identified by name or ID.
+  When multiple orchestrators are available, all are searched to find the VM.
+
+ARGUMENTS
+  <VM>                    Name or ID of the VM to start.
+
+OPTIONS
+  --orchestrator <NAME>   Restrict search to a specific orchestrator.
+```
+
+#### ah vm stop
+
+```text
+ah vm stop <VM> [OPTIONS]
+
+DESCRIPTION
+  Stop a running virtual machine. By default, a graceful ACPI shutdown is
+  attempted. Use --force for immediate termination.
+
+ARGUMENTS
+  <VM>                    Name or ID of the VM to stop.
+
+OPTIONS
+  --orchestrator <NAME>   Restrict search to a specific orchestrator.
+  --force                 Force-stop the VM (immediate poweroff).
+```
+
+#### ah vm delete
+
+```text
+ah vm delete <VM> [OPTIONS]
+
+DESCRIPTION
+  Delete a virtual machine and all its associated resources (disks, snapshots,
+  configuration). By default, a running VM cannot be deleted; use --force to
+  stop it first.
+
+ARGUMENTS
+  <VM>                    Name or ID of the VM to delete.
+
+OPTIONS
+  --orchestrator <NAME>   Restrict search to a specific orchestrator.
+  --force                 Force-delete: stop a running VM before deleting.
+```
+
+ORCHESTRATOR AUTO-DETECTION:
+
+- **macOS**: Lima (requires `limactl` in `$PATH`)
+- **Linux**: QEMU/KVM (requires `qemu-system-*` and `/dev/kvm`)
+- **Windows**: Hyper-V (requires Hyper-V feature and PowerShell module)
+
+When `--orchestrator auto` (the default), all backends available on the current platform are queried. If no orchestrators are available, the command fails with a descriptive error listing installation options.
+
+### 12) Executor Management (`ah executor ...`)
+
+Commands for provisioning and managing remote executor machines. The primary subcommand is `ah executor provision`, which installs Agent Harbor on a remote machine via SSH or WinRM and optionally enrolls it as an executor.
+
+#### ah executor provision
+
+```text
+ah executor provision [OPTIONS]
+
+DESCRIPTION
+  Provision a remote machine with Agent Harbor by connecting via SSH (or WinRM
+  for Windows targets), detecting the remote operating system, installing AH
+  using the appropriate platform-specific method, and optionally enrolling the
+  machine as an executor with an access point.
+
+  The provisioning workflow:
+  1. Connect to the remote machine via SSH or WinRM
+  2. Detect the remote OS (Linux distro/version, macOS, or Windows)
+  3. Install Agent Harbor using the platform-appropriate method
+  4. Optionally set up ZFS or Btrfs for snapshot support
+  5. Optionally enroll the machine as an executor
+  6. Verify the installation with `ah health --self-check`
+
+OPTIONS
+  --host <USER@HOST>          Remote host in user@host or host format (required).
+                              When no user is specified, the current username is used.
+  --port <PORT>               SSH port number (default: 22). Ignored with --winrm.
+  --identity-file <PATH>      Path to the SSH private key file.
+  --winrm                     Use WinRM instead of SSH for Windows targets.
+  --setup-zfs                 Set up ZFS on the remote machine for snapshot support.
+                              Supported on Linux and macOS. Conflicts with --setup-btrfs.
+  --setup-btrfs               Set up Btrfs on the remote machine for snapshot support.
+                              Only supported on Linux. Conflicts with --setup-zfs.
+  --enroll                    Enroll the machine as an executor after provisioning.
+                              Requires --access-point.
+  --access-point <URL>        Access point URL for executor enrollment.
+                              Required when --enroll is specified.
+  --skip-verify               Skip the post-installation `ah health --self-check` step.
+```
+
+SUPPORTED PLATFORMS:
+
+- **Linux**: Debian/Ubuntu (apt), Fedora/RHEL (dnf/yum), SUSE (zypper), Arch (pacman), or generic `curl | sh`
+- **macOS**: `curl | sh` installer
+- **Windows (SSH)**: `winget install` with PowerShell fallback
+- **Windows (WinRM)**: Same installation methods via WinRM transport
+
+TRANSPORT DETAILS:
+
+- **SSH**: Uses the system `ssh` and `scp` commands, inheriting the user's SSH agent, key chain, and `~/.ssh/config` settings. Supports all platforms including Windows with OpenSSH.
+- **WinRM**: Uses `winrs` on Windows hosts or PowerShell `Invoke-Command` for cross-platform WinRM access. Requires WinRM to be enabled on the target.
+
+EXAMPLES:
+
+```bash
+# Provision a Linux machine via SSH
+ah executor provision --host user@192.168.1.100
+
+# Provision with custom SSH port and identity file
+ah executor provision --host user@server.example.com --port 2222 --identity-file ~/.ssh/id_ed25519
+
+# Provision a Windows machine via WinRM
+ah executor provision --host admin@windows-host --winrm
+
+# Provision with ZFS snapshot support
+ah executor provision --host user@host --setup-zfs
+
+# Provision, set up Btrfs, and enroll as executor
+ah executor provision --host user@host --setup-btrfs --enroll --access-point https://ap.example.com
+
+# Provision without post-install verification
+ah executor provision --host user@host --skip-verify
+```
+
+### 13) Garbage Collection (`ah gc ...`)
+
+Commands for garbage-collecting cached resources. Currently supports starting-point cache cleanup.
+
+#### ah gc starting-points
+
+```text
+ah gc starting-points [OPTIONS]
+
+DESCRIPTION
+  Garbage-collect the starting-points cache. Performs a multi-phase cleanup:
+
+  1. Reconciliation sweep: verifies all records against backing snapshots,
+     tombstones any whose snapshot is missing.
+  2. Purge tombstoned records past retention period.
+  3. Remove orphaned starting points (repository no longer known).
+  4. Remove stale starting points exceeding max-age.
+  5. Detect and remove corrupted or incomplete starting points.
+  6. LRU eviction when total cache size exceeds eviction-threshold.
+  7. Per-repo quota eviction for repositories exceeding their size limit.
+
+  Reports space reclaimed broken down by category.
+
+OPTIONS
+  --tombstone-retention <DAYS>   How long to keep tombstoned records before
+                                 purging (default: 30).
+  --max-age <DAYS>               Remove starting points older than this many
+                                 days (default: 90).
+  --eviction-threshold <BYTES>   Total cache size threshold in bytes to trigger
+                                 LRU eviction (default: 53687091200 / 50 GiB).
+  --per-repo-quota <BYTES>       Per-repository size limit in bytes
+                                 (default: 10737418240 / 10 GiB).
+  --dry-run                      Show what would be removed without actually
+                                 removing anything.
+  --json                         Output results in JSON format.
+  --known-repos <URL,...>        Comma-separated list of known repository URLs.
+                                 Starting points for repos not in this list are
+                                 considered orphaned. If omitted, orphan
+                                 detection is skipped.
+```
+
+EXAMPLES:
+
+```bash
+# Run GC with default settings
+ah gc starting-points
+
+# Dry run to preview what would be removed
+ah gc starting-points --dry-run
+
+# Custom retention and age limits
+ah gc starting-points --tombstone-retention 7 --max-age 30
+
+# JSON output for scripting
+ah gc starting-points --json
+
+# Detect and remove orphaned starting points
+ah gc starting-points --known-repos https://github.com/org/repo1.git,https://github.com/org/repo2.git
+```
 
 ### Local State
 

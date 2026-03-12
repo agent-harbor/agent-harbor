@@ -14,6 +14,7 @@ use ah_core::{
     AgentTasks, DatabaseManager, EditorError, PushHandler, PushOptions, TaskLaunchParams,
     TaskLaunchResult, TaskManager as CoreTaskManager, devshell_names, parse_push_to_remote_flag,
 };
+use ah_domain_types::starting_point::StartingPointMode;
 #[allow(unused_imports)]
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_fs_snapshots::PreparedWorkspace;
@@ -398,6 +399,30 @@ pub struct TaskCreateArgs {
     /// Servers from this file are merged with --mcp-server flags
     #[arg(long = "mcp-config", value_name = "PATH")]
     pub mcp_config: Option<PathBuf>,
+
+    /// Starting point mode for workspace provisioning.
+    ///
+    /// Controls which starting point is used when creating the task workspace:
+    /// - `auto`: Let the system choose the best starting point (default)
+    /// - `clean`: Use a clean-build starting point
+    /// - `dirty`: Use a dirty capture of the current working copy
+    /// - `<id>`: Use a specific starting point by its ID
+    ///
+    /// See the Session Starting Points specification for full details:
+    /// `specs/Public/Session-Starting-Points.md`
+    #[arg(long = "starting-point", value_name = "MODE|ID")]
+    pub starting_point: Option<StartingPointMode>,
+
+    /// Launch the task from a specific filesystem snapshot ID.
+    ///
+    /// This is a shorthand for `--starting-point <ID>`. Cannot be combined
+    /// with `--starting-point`.
+    #[arg(
+        long = "from-snapshot",
+        value_name = "ID",
+        conflicts_with = "starting_point"
+    )]
+    pub from_snapshot: Option<String>,
 }
 
 /// Delivery method for task results
@@ -415,6 +440,65 @@ struct AgentSelection {
     version: Option<String>,
     model: Option<String>,
     instances: u32,
+}
+
+/// Resolve the [`StartingPoint`] for task launch from CLI flags.
+///
+/// The resolution priority is:
+/// 1. `--from-snapshot <id>` maps to [`StartingPoint::FilesystemSnapshot`].
+/// 2. `--starting-point <mode|id>` maps according to the [`StartingPointMode`] value:
+///    - `Auto` falls through to the default `RepositoryBranch` path.
+///    - `Clean` / `Dirty` encode the mode as a `FilesystemSnapshot` with a
+///      well-known prefix (`clean:` / `dirty:`) so that the downstream
+///      provisioning layer can recognise it.
+///    - `Specific(id)` maps directly to [`StartingPoint::FilesystemSnapshot`].
+/// 3. When neither flag is present the default is
+///    [`StartingPoint::RepositoryBranch`].
+///
+/// The `repository` and `branch` parameters are used only for the default
+/// `RepositoryBranch` fallback and for the `clean:` / `dirty:` prefix.
+pub(crate) fn resolve_starting_point_from_args(
+    from_snapshot: &Option<String>,
+    starting_point_mode: &Option<StartingPointMode>,
+    repository: &str,
+    branch: &str,
+) -> StartingPoint {
+    // --from-snapshot takes highest priority.
+    if let Some(snapshot_id) = from_snapshot {
+        return StartingPoint::FilesystemSnapshot {
+            snapshot_id: snapshot_id.clone(),
+        };
+    }
+
+    // --starting-point <mode|id>
+    if let Some(mode) = starting_point_mode {
+        match mode {
+            StartingPointMode::Auto => {
+                // Auto falls through to the default RepositoryBranch path.
+            }
+            StartingPointMode::Clean => {
+                return StartingPoint::FilesystemSnapshot {
+                    snapshot_id: format!("clean:{repository}"),
+                };
+            }
+            StartingPointMode::Dirty => {
+                return StartingPoint::FilesystemSnapshot {
+                    snapshot_id: format!("dirty:{repository}"),
+                };
+            }
+            StartingPointMode::Specific(id) => {
+                return StartingPoint::FilesystemSnapshot {
+                    snapshot_id: id.as_str().to_owned(),
+                };
+            }
+        }
+    }
+
+    // Default: start from the repository branch.
+    StartingPoint::RepositoryBranch {
+        repository: repository.to_string(),
+        branch: branch.to_string(),
+    }
 }
 
 impl TaskCommands {
@@ -649,11 +733,15 @@ impl TaskCreateArgs {
             // Prepare launch parameters
             let label_vec: Vec<(String, String)> = labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             let provider_name = Self::provider_name(prepared_workspace.provider.clone());
+            let repo_str = repo.root().to_string_lossy().to_string();
+            let resolved_sp = resolve_starting_point_from_args(
+                &self.from_snapshot,
+                &self.starting_point,
+                &repo_str,
+                &actual_branch_name,
+            );
             let mut launch_params = TaskLaunchParams::builder()
-                .starting_point(StartingPoint::RepositoryBranch {
-                    repository: repo.root().to_string_lossy().to_string(),
-                    branch: actual_branch_name.clone(),
-                })
+                .starting_point(resolved_sp)
                 .working_copy_mode(working_copy_mode)
                 .description(processed_prompt.clone())
                 .agents(agent_choices.clone())
@@ -1591,10 +1679,17 @@ fn get_workspace_root() -> std::path::PathBuf {
         .to_path_buf()
 }
 
-/// Helper function to get the AH binary path for tests
+/// Helper function to get the AH binary path for tests.
+/// Uses the workspace root and appends the platform-correct binary name.
 #[cfg(test)]
-fn get_ah_binary_path() -> std::path::PathBuf {
-    get_workspace_root().join("target/debug/ah")
+pub(crate) fn get_ah_binary_path() -> std::path::PathBuf {
+    get_workspace_root().join("target/debug").join(ah_binary_name())
+}
+
+/// Returns the platform-correct binary name for the `ah` executable.
+#[cfg(test)]
+pub(crate) fn ah_binary_name() -> &'static str {
+    if cfg!(windows) { "ah.exe" } else { "ah" }
 }
 
 impl TaskGetArgs {
@@ -1675,6 +1770,8 @@ mod tests {
             notifications: "yes".to_string(),
             follow: false,
             mcp_config: None,
+            starting_point: None,
+            from_snapshot: None,
         }
     }
 
@@ -2449,6 +2546,8 @@ Ensure MFA is enforced
             notifications: "no".to_string(),
             follow: false,
             mcp_config: Some(PathBuf::from("~/test_mcp_config_task_tilde.json")),
+            starting_point: None,
+            from_snapshot: None,
         };
 
         // Change to repo directory
@@ -2586,6 +2685,8 @@ Ensure MFA is enforced
             notifications: "no".to_string(),
             follow: false,
             mcp_config: Some(config_path.clone()),
+            starting_point: None,
+            from_snapshot: None,
         };
 
         // Change to repo directory
@@ -2895,40 +2996,59 @@ Ensure MFA is enforced
 
         if prompt.is_none() && prompt_file.is_none() {
             _editor_dir = Some(tempfile::TempDir::new()?);
-            let script_path = _editor_dir.as_ref().unwrap().path().join("fake_editor.sh");
             let marker_path = _editor_dir.as_ref().unwrap().path().join("called");
 
-            let script_content = format!(
-                r#"#!/bin/bash
+            #[cfg(unix)]
+            {
+                let script_path = _editor_dir.as_ref().unwrap().path().join("fake_editor.sh");
+                let script_content = format!(
+                    r#"#!/bin/bash
 echo "yes" > "{}"
 cat > "$1" << 'EOF'
 {}
 EOF
 exit {}
 "#,
-                marker_path.to_string_lossy(),
-                editor_lines.join("\n"),
-                editor_exit_code
-            );
+                    marker_path.to_string_lossy(),
+                    editor_lines.join("\n"),
+                    editor_exit_code
+                );
 
-            fs::write(&script_path, script_content)?;
-            Command::new("chmod").args(["+x", &script_path.to_string_lossy()]).output()?;
+                fs::write(&script_path, &script_content)?;
+                Command::new("chmod").args(["+x", &script_path.to_string_lossy()]).output()?;
+                editor_script = Some(script_path);
+            }
 
-            editor_script = Some(script_path);
+            #[cfg(windows)]
+            {
+                let script_path = _editor_dir.as_ref().unwrap().path().join("fake_editor.cmd");
+                // On Windows, %~1 is the first argument with surrounding quotes removed.
+                // We write the marker file and the editor content using cmd.exe builtins.
+                let content_to_write = editor_lines.join("\r\n");
+                let script_content = format!(
+                    "@echo off\r\necho yes > \"{marker}\"\r\n(\r\n{echoes}\r\n) > \"%~1\"\r\nexit /b {exit_code}\r\n",
+                    marker = marker_path.to_string_lossy(),
+                    echoes = if content_to_write.is_empty() {
+                        // Write an empty file by redirecting empty input
+                        "type nul".to_string()
+                    } else {
+                        editor_lines
+                            .iter()
+                            .map(|line| format!("echo {}", line))
+                            .collect::<Vec<_>>()
+                            .join("\r\n")
+                    },
+                    exit_code = editor_exit_code,
+                );
+                fs::write(&script_path, &script_content)?;
+                editor_script = Some(script_path);
+            }
+
             marker_file = Some(marker_path);
         }
 
-        // Build command
-        let cargo_manifest_dir = env!("CARGO_MANIFEST_DIR");
-        // CARGO_MANIFEST_DIR is the crate directory when running individual crate tests,
-        // but workspace root when running --workspace
-        let binary_path = if cargo_manifest_dir.contains("/crates/") {
-            // Running individual crate test - go up to workspace root then to target
-            std::path::Path::new(&cargo_manifest_dir).join("../../target/debug/ah")
-        } else {
-            // Running workspace test - target is directly under workspace
-            std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
-        };
+        // Build command using the shared helper for cross-platform binary path
+        let binary_path = get_ah_binary_path();
 
         let mut cmd = Command::new(&binary_path);
         cmd.args(["task", "create", branch])
@@ -4719,6 +4839,174 @@ exit {}
         eprintln!("   - Replay and branch-points commands work on real agent recordings");
 
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Starting-point flag resolution tests (M15 verification)
+    // -----------------------------------------------------------------------
+
+    /// Verify `--starting-point clean` produces a `FilesystemSnapshot` whose
+    /// ID encodes the "clean" mode for the given repository.
+    #[test]
+    fn test_cli_task_starting_point_clean() {
+        let sp = resolve_starting_point_from_args(
+            &None,
+            &Some(StartingPointMode::Clean),
+            "/repos/my-project",
+            "main",
+        );
+        match sp {
+            StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                assert_eq!(
+                    snapshot_id, "clean:/repos/my-project",
+                    "clean mode should encode the repository path with a 'clean:' prefix"
+                );
+            }
+            other => panic!(
+                "Expected FilesystemSnapshot for --starting-point clean, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    /// Verify `--starting-point dirty` produces a `FilesystemSnapshot` whose
+    /// ID encodes the "dirty" mode for the given repository.
+    #[test]
+    fn test_cli_task_starting_point_dirty() {
+        let sp = resolve_starting_point_from_args(
+            &None,
+            &Some(StartingPointMode::Dirty),
+            "/repos/my-project",
+            "main",
+        );
+        match sp {
+            StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                assert_eq!(
+                    snapshot_id, "dirty:/repos/my-project",
+                    "dirty mode should encode the repository path with a 'dirty:' prefix"
+                );
+            }
+            other => panic!(
+                "Expected FilesystemSnapshot for --starting-point dirty, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    /// Verify `--starting-point <specific-id>` passes the ID through
+    /// as a `FilesystemSnapshot` without modification.
+    #[test]
+    fn test_cli_task_starting_point_specific() {
+        let specific_id = "sp-abc-123-deadbeef";
+        let sp = resolve_starting_point_from_args(
+            &None,
+            &Some(StartingPointMode::Specific(
+                ah_domain_types::starting_point::StartingPointId::new(specific_id),
+            )),
+            "/repos/my-project",
+            "main",
+        );
+        match sp {
+            StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                assert_eq!(
+                    snapshot_id, specific_id,
+                    "specific starting point ID should be passed through verbatim"
+                );
+            }
+            other => panic!(
+                "Expected FilesystemSnapshot for --starting-point <id>, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    /// Verify `--from-snapshot <id>` is equivalent to `--starting-point <id>`
+    /// and produces a `FilesystemSnapshot` with the given ID.
+    #[test]
+    fn test_cli_task_from_snapshot() {
+        let snapshot_id = "snap-999-foobar";
+        let sp = resolve_starting_point_from_args(
+            &Some(snapshot_id.to_string()),
+            &None, // --starting-point not set
+            "/repos/my-project",
+            "main",
+        );
+        match &sp {
+            StartingPoint::FilesystemSnapshot {
+                snapshot_id: actual,
+            } => {
+                assert_eq!(
+                    actual, snapshot_id,
+                    "--from-snapshot should produce FilesystemSnapshot with the given ID"
+                );
+            }
+            other => panic!(
+                "Expected FilesystemSnapshot for --from-snapshot, got: {:?}",
+                other
+            ),
+        }
+
+        // Also verify that --from-snapshot takes precedence even if
+        // --starting-point were somehow present (clap prevents this, but
+        // our resolver should still prefer from_snapshot).
+        let sp_with_both = resolve_starting_point_from_args(
+            &Some(snapshot_id.to_string()),
+            &Some(StartingPointMode::Clean),
+            "/repos/my-project",
+            "main",
+        );
+        match sp_with_both {
+            StartingPoint::FilesystemSnapshot {
+                snapshot_id: actual,
+            } => {
+                assert_eq!(
+                    actual, snapshot_id,
+                    "--from-snapshot should take priority over --starting-point"
+                );
+            }
+            other => panic!(
+                "Expected FilesystemSnapshot when both flags set, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    /// Verify `--starting-point auto` falls back to the default
+    /// `RepositoryBranch` starting point.
+    #[test]
+    fn test_cli_task_starting_point_auto_falls_back_to_repo_branch() {
+        let sp = resolve_starting_point_from_args(
+            &None,
+            &Some(StartingPointMode::Auto),
+            "/repos/my-project",
+            "main",
+        );
+        match sp {
+            StartingPoint::RepositoryBranch { repository, branch } => {
+                assert_eq!(repository, "/repos/my-project");
+                assert_eq!(branch, "main");
+            }
+            other => panic!(
+                "Expected RepositoryBranch for --starting-point auto, got: {:?}",
+                other
+            ),
+        }
+    }
+
+    /// Verify the default (no flags) produces `RepositoryBranch`.
+    #[test]
+    fn test_cli_task_starting_point_default_is_repo_branch() {
+        let sp = resolve_starting_point_from_args(&None, &None, "/repos/my-project", "main");
+        match sp {
+            StartingPoint::RepositoryBranch { repository, branch } => {
+                assert_eq!(repository, "/repos/my-project");
+                assert_eq!(branch, "main");
+            }
+            other => panic!(
+                "Expected RepositoryBranch when no flags set, got: {:?}",
+                other
+            ),
+        }
     }
 }
 

@@ -570,6 +570,8 @@ mod tests {
     }
 
     /// Verifies intercept result contains handler-provided data.
+    /// Requires Unix PTY support (PassthroughRecorder uses Unix domain sockets and PTY).
+    #[cfg(unix)]
     #[test]
     fn test_intercept_result_has_handler_data() {
         // Create a terminal/create message

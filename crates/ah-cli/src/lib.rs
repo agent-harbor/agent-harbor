@@ -17,17 +17,21 @@ pub mod completions;
 pub mod config;
 pub mod config_commands;
 pub mod credentials;
+pub mod executor;
+pub mod gc;
 pub mod health;
 pub mod onboard;
 pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
+pub mod starting_points;
 pub mod table_utils;
 pub mod task;
 pub mod test_config;
 pub(crate) mod tmux_binary;
 pub mod transport;
 pub mod tui;
+pub mod vm;
 pub mod webui;
 
 pub trait SubcommandOverrides {
@@ -104,6 +108,15 @@ pub enum Commands {
     Completions(completions::CompletionsArgs),
     /// Repository management commands
     Repo(repo::RepoArgs),
+    /// Starting-point management commands
+    #[command(name = "starting-points")]
+    StartingPoints(starting_points::StartingPointsArgs),
+    /// Executor management commands
+    Executor(executor::ExecutorArgs),
+    /// Garbage collection commands
+    Gc(gc::GcArgs),
+    /// VM management commands
+    Vm(vm::VmArgs),
 }
 
 #[derive(Subcommand)]
@@ -116,6 +129,11 @@ pub enum AgentCommands {
     Sandbox(sandbox::SandboxRunArgs),
     #[cfg(unix)]
     AccessPoint(agent::access_point::AccessPointArgs),
+    /// Enroll this host as a follower with a remote access point.
+    ///
+    /// Establishes a persistent QUIC connection to the access point and
+    /// maintains it to receive and execute RPC commands.
+    Enroll(agent::enroll::EnrollArgs),
     Start(agent::start::AgentStartArgs),
     /// List available models for an agent
     Models(agent::models::AgentModelsArgs),
@@ -160,6 +178,17 @@ CONFIGURATION:
     AskExpert(cloud_coding::AskExpertArgs),
     /// Query sandbox filesystem access audit logs
     Audit(agent::audit::AuditArgs),
+    /// Fleet follower operations
+    Followers {
+        #[command(subcommand)]
+        subcommand: agent::followers::FollowersCommands,
+    },
+    /// Display session/fleet status
+    ///
+    /// Shows the current status of a session including fleet information
+    /// and per-host execution results. Supports JSON output and live
+    /// event streaming.
+    Status(agent::status::AgentStatusArgs),
 }
 
 impl ToJsonOverrides for Cli {
@@ -203,6 +232,10 @@ impl Cli {
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
+            Commands::Executor(_) => {}
+            Commands::Gc(_) => {}
+            Commands::StartingPoints(_) => {}
+            Commands::Vm(_) => {}
         }
     }
 

@@ -1976,10 +1976,16 @@ controlling TTY is available for tmux.",
         err.chain()
             .find_map(|cause| {
                 cause.downcast_ref::<std::io::Error>().filter(|io_err| {
-                    io_err.kind() == std::io::ErrorKind::PermissionDenied
-                        || io_err.raw_os_error() == Some(libc::EPERM)
-                        || io_err.raw_os_error() == Some(libc::ENOTTY)
-                        || io_err.raw_os_error() == Some(libc::EIO)
+                    io_err.kind() == std::io::ErrorKind::PermissionDenied || {
+                        #[cfg(unix)]
+                        {
+                            io_err.raw_os_error() == Some(libc::EPERM)
+                                || io_err.raw_os_error() == Some(libc::ENOTTY)
+                                || io_err.raw_os_error() == Some(libc::EIO)
+                        }
+                        #[cfg(not(unix))]
+                        false
+                    }
                 })
             })
             .is_some()
@@ -3014,6 +3020,7 @@ exit 0
 
     #[test]
     fn create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target() {
+        ci_skip_tracker::skip_in_ci!("Requires TTY for tmux switch-client path");
         let _env_guard = env_lock().lock().expect("env lock");
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _display_guard =

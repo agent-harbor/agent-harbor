@@ -850,12 +850,16 @@ mod tests {
 
         let agent = CursorAgent::new();
 
-        // Temporarily remove HOME environment variable to simulate no HOME
+        // Temporarily remove HOME environment variable to simulate no HOME.
+        // On Windows, detect_cursor_auth_details reads APPDATA instead of HOME,
+        // so we must remove that too.
         let _home_guard = EnvVarGuard::remove("HOME");
+        #[cfg(windows)]
+        let _appdata_guard = EnvVarGuard::remove("APPDATA");
 
         let (auth_method, auth_source) = agent.detect_cursor_auth_details();
 
-        // Should return Unknown when no HOME is available
+        // Should return Unknown when no HOME/APPDATA is available
         assert_eq!(auth_method, "Unknown");
         assert_eq!(auth_source, "Unknown");
     }

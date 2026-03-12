@@ -42,6 +42,8 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-snapshot-service = { workspace = true }
+ah-starting-point = { workspace = true }
+ah-workspace-delta = { workspace = true }
 
 # Error handling
 anyhow = { workspace = true }
@@ -140,6 +142,7 @@ ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-followerd = { workspace = true }
 ah-rest-client = { workspace = true }
+ah-starting-point = { workspace = true, features = ["test-support"] }
 ci-skip-tracker = { workspace = true }
 mockall = { workspace = true }
 serde_yaml = { workspace = true }

@@ -1614,7 +1614,16 @@ impl InlineAutocomplete {
             trigger,
             Trigger::Slash | Trigger::Tilde | Trigger::At | Trigger::Backtick
         ) {
-            let typed_prefix = format!("{}{}", trigger.as_char(), needle);
+            // On Windows, a Slash trigger from a drive-letter path (e.g. `C:/...`)
+            // already has the full path in the needle, so don't prepend '/'.
+            let typed_prefix = if cfg!(windows)
+                && trigger == Trigger::Slash
+                && looks_like_windows_drive_path(&needle)
+            {
+                needle.to_string()
+            } else {
+                format!("{}{}", trigger.as_char(), needle)
+            };
             if self
                 .last_accepted_trigger_token
                 .as_ref()
@@ -2005,13 +2014,23 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
         token_start_char_idx = char_idx;
     }
 
-    let (trigger, trigger_byte_idx) = match positions.get(token_start_char_idx) {
-        Some((_idx, byte_idx, '@')) => (Trigger::At, *byte_idx),
-        Some((_idx, byte_idx, '/')) => (Trigger::Slash, *byte_idx),
-        Some((_idx, byte_idx, '~')) => (Trigger::Tilde, *byte_idx),
-        Some((_idx, byte_idx, '`')) => (Trigger::Backtick, *byte_idx),
-        _ => return None,
-    };
+    let (trigger, trigger_byte_idx, trigger_query_offset) =
+        match positions.get(token_start_char_idx) {
+            Some((_idx, byte_idx, '@')) => (Trigger::At, *byte_idx, 1),
+            Some((_idx, byte_idx, '/')) => (Trigger::Slash, *byte_idx, 1),
+            Some((_idx, byte_idx, '~')) => (Trigger::Tilde, *byte_idx, 1),
+            Some((_idx, byte_idx, '`')) => (Trigger::Backtick, *byte_idx, 1),
+            // On Windows, recognize drive-letter absolute paths (e.g. `C:/...` or `C:\...`)
+            // as a Slash trigger. The query will include the full path including the drive prefix.
+            Some((_idx, byte_idx, ch))
+                if cfg!(windows)
+                    && ch.is_ascii_alphabetic()
+                    && looks_like_windows_drive_path(&prefix[*byte_idx..]) =>
+            {
+                (Trigger::Slash, *byte_idx, 0)
+            }
+            _ => return None,
+        };
 
     // Ensure this is truly at a token boundary (start of line or preceded by whitespace).
     if token_start_char_idx > 0 {
@@ -2021,7 +2040,7 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
         }
     }
 
-    let query = prefix[trigger_byte_idx + trigger.as_char().len_utf8()..].to_string();
+    let query = prefix[trigger_byte_idx + trigger_query_offset..].to_string();
 
     Some((
         trigger,
@@ -2036,6 +2055,26 @@ fn extract_token(textarea: &TextArea<'_>) -> Option<(Trigger, TokenPosition, Str
 fn is_token_boundary(ch: char) -> bool {
     // Treat opening quotes as boundaries so triggers work inside quotes, e.g. `"/usr"` or `'~/x'`.
     ch.is_whitespace() || matches!(ch, '"' | '\'')
+}
+
+/// Returns `true` when the text starting at the current position looks like a
+/// Windows drive-letter absolute path, e.g. `C:/foo`, `D:\bar`, or `C:\`.
+/// The first character must already be an ASCII letter (caller has checked this).
+fn looks_like_windows_drive_path(text: &str) -> bool {
+    let mut chars = text.chars();
+    // First char: the drive letter (already validated by caller).
+    let Some(drive) = chars.next() else {
+        return false;
+    };
+    if !drive.is_ascii_alphabetic() {
+        return false;
+    }
+    // Second char must be ':'.
+    if chars.next() != Some(':') {
+        return false;
+    }
+    // Third char must be '/' or '\' to form a rooted drive path like `C:/` or `C:\`.
+    matches!(chars.next(), Some('/' | '\\'))
 }
 
 fn extract_plain_prefix(textarea: &TextArea<'_>) -> Option<(TokenPosition, String)> {
@@ -2879,12 +2918,6 @@ struct PathCandidate {
 }
 
 fn complete_absolute_paths(trigger: Trigger, needle: &str) -> Vec<Item> {
-    // OS absolute paths are only meaningful on Unix-like systems here. On non-unix targets,
-    // return no suggestions.
-    if !cfg!(unix) {
-        return Vec::new();
-    }
-
     match trigger {
         Trigger::Slash => complete_slash_paths(needle),
         Trigger::Tilde => complete_tilde_paths(needle),
@@ -2893,6 +2926,13 @@ fn complete_absolute_paths(trigger: Trigger, needle: &str) -> Vec<Item> {
 }
 
 fn complete_slash_paths(needle: &str) -> Vec<Item> {
+    // On Windows, the needle may already be a full drive-letter path like `C:/foo/bar`.
+    // In that case, use it directly as the absolute prefix.
+    if cfg!(windows) && looks_like_windows_drive_path(needle) {
+        let normalized = needle.replace('\\', "/");
+        return complete_from_absolute_prefix(Trigger::Slash, &normalized, None);
+    }
+
     // `//` is treated as an invalid token in our UX spec.
     if needle.starts_with('/') {
         return Vec::new();
@@ -2976,6 +3016,10 @@ fn complete_from_absolute_prefix(
 
         let abs_candidate = dir.join(name_str.as_ref());
         let mut replacement = abs_candidate.to_string_lossy().to_string();
+        // Normalize backslashes to forward slashes for consistent cross-platform UX.
+        if cfg!(windows) {
+            replacement = replacement.replace('\\', "/");
+        }
         if is_dir && !replacement.ends_with('/') {
             replacement.push('/');
         }

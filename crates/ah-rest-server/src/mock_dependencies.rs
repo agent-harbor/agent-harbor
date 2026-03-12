@@ -266,6 +266,7 @@ impl MockServerDependencies {
             task_controller: Some(Arc::new(MockTaskController::default())),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: Some(mock_control_state.clone()),
+            starting_point_provider: None,
         };
 
         Ok(Self {
@@ -1421,6 +1422,7 @@ impl RealAgentDependencies {
             task_controller: Some(Arc::new(MockTaskController::default())),
             agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
             mock_control_state: None,
+            starting_point_provider: None,
         };
 
         Ok(Self {

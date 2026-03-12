@@ -7,6 +7,9 @@ export default {
   index: {
     title: 'Overview',
   },
+  'fleet-quick-start': {
+    title: 'Fleet Quick Start',
+  },
   'long-horizon-tasks': {
     title: 'Long-Horizon Tasks',
   },

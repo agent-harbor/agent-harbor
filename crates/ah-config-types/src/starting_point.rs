@@ -1,0 +1,526 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Configuration for the session starting points subsystem.
+//!
+//! Starting points are pre-built, snapshot-backed workspace states from which
+//! agent sessions can be launched almost instantly. This module defines the
+//! configuration schema that controls how starting points are selected, created,
+//! and cached.
+//!
+//! ## TOML Configuration
+//!
+//! ```toml
+//! [starting-point]
+//! mode = "auto"                    # auto, clean, dirty
+//! build-command = "make -j$(nproc)" # Shell command for clean-build
+//! max-age = "30d"                  # Maximum age before stale warning
+//! include-untracked = false        # Include untracked files in dirty captures
+//! exclude = [".git", "node_modules"] # Paths to exclude from capture
+//!
+//! [starting-point.cost-weights]
+//! time = 1.0
+//! space = 1.0
+//! predictability = 1.0
+//!
+//! [starting-point.cache]
+//! max-size = "10GiB"              # Maximum total cache size
+//! eviction-threshold = "8GiB"     # Start eviction when exceeding this
+//! per-repo-quota = "5GiB"         # Per-repository quota
+//! tombstone-retention = "7d"      # How long to keep tombstone records
+//! ```
+//!
+//! ## Environment Variables
+//!
+//! All fields can be overridden via `AH_STARTING_POINT_*` environment variables:
+//!
+//! ```text
+//! AH_STARTING_POINT_MODE              -> starting-point.mode
+//! AH_STARTING_POINT_BUILD_COMMAND     -> starting-point.build-command
+//! AH_STARTING_POINT_COST_WEIGHTS_TIME -> starting-point.cost-weights.time
+//! AH_STARTING_POINT_COST_WEIGHTS_SPACE -> starting-point.cost-weights.space
+//! AH_STARTING_POINT_COST_WEIGHTS_PREDICTABILITY -> starting-point.cost-weights.predictability
+//! AH_STARTING_POINT_CACHE_MAX_SIZE    -> starting-point.cache.max-size
+//! ```
+//!
+//! ## Precedence (highest to lowest)
+//!
+//! 1. CLI flags (`--cost-weights`)
+//! 2. Environment variables (`AH_STARTING_POINT_*`)
+//! 3. Repo-user config (`.agents/config.user.toml`)
+//! 4. Repo config (`.agents/config.toml`)
+//! 5. User config (`~/.config/agent-harbor/config.toml`)
+//! 6. System defaults
+
+use serde::{Deserialize, Serialize};
+
+/// Configuration for the starting-point subsystem.
+///
+/// Fields are `Option<T>` to support layered config merging -- only explicitly
+/// set values participate in the merge. Unset fields fall back to defaults
+/// via the `effective_*()` accessor methods.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct StartingPointConfig {
+    /// Starting point selection mode: "auto", "clean", or "dirty".
+    ///
+    /// - `auto`: The system picks the optimal starting point based on cost weights.
+    /// - `clean`: Always prefer clean-clone or clean-build starting points.
+    /// - `dirty`: Always prefer dirty (workspace snapshot) starting points.
+    ///
+    /// Default: "auto"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+
+    /// Shell command to run for the build step when creating clean-build starting points.
+    ///
+    /// Examples: `"make -j$(nproc)"`, `"cargo build"`, `"npm ci && npm run build"`
+    ///
+    /// When not set, the `ah repo init` command can auto-detect a build command
+    /// from common build system files (Makefile, Cargo.toml, package.json, etc.).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_command: Option<String>,
+
+    /// Maximum age for starting points before they are considered stale.
+    ///
+    /// Format: duration string (e.g. "30d", "7d", "24h").
+    ///
+    /// Default: "30d"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_age: Option<String>,
+
+    /// Whether to include untracked files when capturing dirty starting points.
+    ///
+    /// Default: false
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_untracked: Option<bool>,
+
+    /// Paths to exclude from starting point capture (glob patterns).
+    ///
+    /// Default: [".git", "node_modules", "target", "__pycache__"]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<Vec<String>>,
+
+    /// Cost function weights for automatic starting point selection.
+    ///
+    /// These weights control the relative importance of time, space, and
+    /// predictability when the mode is "auto". Only the ratios between
+    /// weights matter, not their absolute values.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_weights: Option<CostWeightsConfig>,
+
+    /// Cache management configuration for the starting points subsystem.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheConfig>,
+}
+
+/// Configurable weights for the cost function used in automatic selection.
+///
+/// Each weight controls how much the corresponding dimension contributes
+/// to the overall cost. Only the ratios between weights matter -- e.g.
+/// `time=2.0, space=1.0` means the system values launch speed twice as
+/// much as storage footprint.
+///
+/// All weights default to 1.0 (equal importance) when not explicitly set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct CostWeightsConfig {
+    /// Weight for the time dimension (higher = prefer fast-to-launch starting points).
+    ///
+    /// Default: 1.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<f64>,
+
+    /// Weight for the space dimension (higher = prefer smaller starting points).
+    ///
+    /// Default: 1.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<f64>,
+
+    /// Weight for the predictability dimension (higher = prefer clean starting points).
+    ///
+    /// Default: 1.0
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predictability: Option<f64>,
+}
+
+/// Cache management configuration for starting points.
+///
+/// Controls the total cache footprint, per-repository quotas, and eviction
+/// thresholds. All size fields accept byte strings with IEC binary suffixes
+/// (e.g. "10GiB", "500MiB").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct CacheConfig {
+    /// Maximum total cache size.
+    ///
+    /// Format: byte string (e.g. "10GiB", "500MiB").
+    ///
+    /// Default: "10GiB"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_size: Option<String>,
+
+    /// Start eviction when cache exceeds this threshold.
+    ///
+    /// Should be less than `max-size` to provide a hysteresis buffer.
+    ///
+    /// Format: byte string (e.g. "8GiB").
+    ///
+    /// Default: "8GiB"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eviction_threshold: Option<String>,
+
+    /// Per-repository storage quota.
+    ///
+    /// Format: byte string (e.g. "5GiB").
+    ///
+    /// Default: "5GiB"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_repo_quota: Option<String>,
+
+    /// How long to keep tombstone records before purging.
+    ///
+    /// Tombstones track deleted starting points for diagnostic and audit
+    /// purposes. After this retention period they are permanently removed.
+    ///
+    /// Format: duration string (e.g. "7d").
+    ///
+    /// Default: "7d"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tombstone_retention: Option<String>,
+}
+
+/// Default cost weight value used when no explicit weight is configured.
+const DEFAULT_COST_WEIGHT: f64 = 1.0;
+
+impl StartingPointConfig {
+    /// Resolve the effective time cost weight, falling back to the default (1.0).
+    pub fn effective_cost_weight_time(&self) -> f64 {
+        self.cost_weights.as_ref().and_then(|cw| cw.time).unwrap_or(DEFAULT_COST_WEIGHT)
+    }
+
+    /// Resolve the effective space cost weight, falling back to the default (1.0).
+    pub fn effective_cost_weight_space(&self) -> f64 {
+        self.cost_weights
+            .as_ref()
+            .and_then(|cw| cw.space)
+            .unwrap_or(DEFAULT_COST_WEIGHT)
+    }
+
+    /// Resolve the effective predictability cost weight, falling back to the default (1.0).
+    pub fn effective_cost_weight_predictability(&self) -> f64 {
+        self.cost_weights
+            .as_ref()
+            .and_then(|cw| cw.predictability)
+            .unwrap_or(DEFAULT_COST_WEIGHT)
+    }
+
+    /// Resolve the effective mode, defaulting to "auto".
+    pub fn effective_mode(&self) -> &str {
+        self.mode.as_deref().unwrap_or("auto")
+    }
+
+    /// Resolve the effective build command, if configured.
+    pub fn effective_build_command(&self) -> Option<&str> {
+        self.build_command.as_deref()
+    }
+
+    /// Merge another config into this one, with the other config taking precedence.
+    ///
+    /// Only non-None values from `other` are applied. This is used for config
+    /// layer merging where higher-precedence layers override lower ones.
+    pub fn merge(&mut self, other: &StartingPointConfig) {
+        if other.mode.is_some() {
+            self.mode.clone_from(&other.mode);
+        }
+        if other.build_command.is_some() {
+            self.build_command.clone_from(&other.build_command);
+        }
+        if other.max_age.is_some() {
+            self.max_age.clone_from(&other.max_age);
+        }
+        if other.include_untracked.is_some() {
+            self.include_untracked = other.include_untracked;
+        }
+        if other.exclude.is_some() {
+            self.exclude.clone_from(&other.exclude);
+        }
+        if let Some(ref other_cw) = other.cost_weights {
+            let mut cw = self.cost_weights.clone().unwrap_or_default();
+            if other_cw.time.is_some() {
+                cw.time = other_cw.time;
+            }
+            if other_cw.space.is_some() {
+                cw.space = other_cw.space;
+            }
+            if other_cw.predictability.is_some() {
+                cw.predictability = other_cw.predictability;
+            }
+            self.cost_weights = Some(cw);
+        }
+        if let Some(ref other_cache) = other.cache {
+            let mut cache = self.cache.clone().unwrap_or_default();
+            if other_cache.max_size.is_some() {
+                cache.max_size.clone_from(&other_cache.max_size);
+            }
+            if other_cache.eviction_threshold.is_some() {
+                cache.eviction_threshold.clone_from(&other_cache.eviction_threshold);
+            }
+            if other_cache.per_repo_quota.is_some() {
+                cache.per_repo_quota.clone_from(&other_cache.per_repo_quota);
+            }
+            if other_cache.tombstone_retention.is_some() {
+                cache.tombstone_retention.clone_from(&other_cache.tombstone_retention);
+            }
+            self.cache = Some(cache);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that cost weights are correctly loaded from a TOML config file
+    /// representation. All three weights are explicitly set and the effective
+    /// accessors return the configured values.
+    #[test]
+    fn test_config_cost_weights_from_file() {
+        let toml_str = r#"
+        [cost-weights]
+        time = 2.0
+        space = 0.5
+        predictability = 3.0
+        "#;
+        let config: StartingPointConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.effective_cost_weight_time(), 2.0);
+        assert_eq!(config.effective_cost_weight_space(), 0.5);
+        assert_eq!(config.effective_cost_weight_predictability(), 3.0);
+    }
+
+    /// Simulates the config-core environment variable mapping by deserializing
+    /// from JSON (the intermediate format used by config_core after env var
+    /// expansion). Verifies that partially-set cost weights use defaults for
+    /// unset fields.
+    #[test]
+    fn test_config_cost_weights_from_env() {
+        // Simulate what config_core does: env vars are mapped to JSON paths.
+        // AH_STARTING_POINT_COST_WEIGHTS_TIME=5.0 and
+        // AH_STARTING_POINT_COST_WEIGHTS_SPACE=0.1 would produce this JSON.
+        let json = serde_json::json!({
+            "cost-weights": {
+                "time": 5.0,
+                "space": 0.1
+            }
+        });
+        let config: StartingPointConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.effective_cost_weight_time(), 5.0);
+        assert_eq!(config.effective_cost_weight_space(), 0.1);
+        // predictability not set -> uses default 1.0
+        assert_eq!(config.effective_cost_weight_predictability(), 1.0);
+    }
+
+    /// Verifies full config layering for the starting-point section.
+    ///
+    /// Tests that:
+    /// 1. A base config can be fully parsed from TOML with all fields.
+    /// 2. A partial override config (simulating env or CLI layer) correctly
+    ///    overrides only the specified fields.
+    /// 3. Unset fields in the override fall back to defaults.
+    #[test]
+    fn test_config_starting_point_layering() {
+        // Base config (file)
+        let base_toml = r#"
+        mode = "auto"
+        build-command = "make"
+        max-age = "30d"
+        include-untracked = false
+        exclude = [".git", "node_modules"]
+        [cost-weights]
+        time = 1.0
+        space = 1.0
+        predictability = 1.0
+        [cache]
+        max-size = "10GiB"
+        eviction-threshold = "8GiB"
+        per-repo-quota = "5GiB"
+        tombstone-retention = "7d"
+        "#;
+        let base: StartingPointConfig = toml::from_str(base_toml).unwrap();
+
+        // Verify all fields parsed correctly
+        assert_eq!(base.effective_mode(), "auto");
+        assert_eq!(base.effective_build_command(), Some("make"));
+        assert_eq!(base.max_age.as_deref(), Some("30d"));
+        assert_eq!(base.include_untracked, Some(false));
+        assert!(base.exclude.is_some());
+        assert_eq!(base.effective_cost_weight_time(), 1.0);
+        assert!(base.cache.is_some());
+        let cache = base.cache.as_ref().unwrap();
+        assert_eq!(cache.max_size.as_deref(), Some("10GiB"));
+        assert_eq!(cache.eviction_threshold.as_deref(), Some("8GiB"));
+        assert_eq!(cache.per_repo_quota.as_deref(), Some("5GiB"));
+        assert_eq!(cache.tombstone_retention.as_deref(), Some("7d"));
+
+        // Override with partial config (simulating env/CLI layer)
+        let override_json = serde_json::json!({
+            "mode": "clean",
+            "cost-weights": {
+                "time": 5.0
+            }
+        });
+        let override_cfg: StartingPointConfig = serde_json::from_value(override_json).unwrap();
+        assert_eq!(override_cfg.effective_mode(), "clean");
+        assert_eq!(override_cfg.effective_cost_weight_time(), 5.0);
+        // Space and predictability fall back to defaults
+        assert_eq!(override_cfg.effective_cost_weight_space(), 1.0);
+        assert_eq!(override_cfg.effective_cost_weight_predictability(), 1.0);
+        // Fields not in override are None
+        assert!(override_cfg.build_command.is_none());
+    }
+
+    /// Verifies that the default `StartingPointConfig` has all-None fields
+    /// and effective accessors return the documented default values.
+    #[test]
+    fn test_starting_point_config_defaults() {
+        let config = StartingPointConfig::default();
+        assert_eq!(config.effective_mode(), "auto");
+        assert_eq!(config.effective_build_command(), None);
+        assert_eq!(config.effective_cost_weight_time(), 1.0);
+        assert_eq!(config.effective_cost_weight_space(), 1.0);
+        assert_eq!(config.effective_cost_weight_predictability(), 1.0);
+        assert!(config.mode.is_none());
+        assert!(config.cost_weights.is_none());
+        assert!(config.cache.is_none());
+    }
+
+    /// Verifies that merging configs applies cost weight overrides from the
+    /// overlay while preserving unchanged base values.
+    #[test]
+    fn test_starting_point_config_merge() {
+        let mut base = StartingPointConfig {
+            mode: Some("auto".to_string()),
+            build_command: Some("make".to_string()),
+            cost_weights: Some(CostWeightsConfig {
+                time: Some(1.0),
+                space: Some(1.0),
+                predictability: Some(1.0),
+            }),
+            ..Default::default()
+        };
+
+        let overlay = StartingPointConfig {
+            mode: Some("clean".to_string()),
+            cost_weights: Some(CostWeightsConfig {
+                time: Some(5.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        base.merge(&overlay);
+
+        assert_eq!(base.mode.as_deref(), Some("clean")); // Overridden
+        assert_eq!(base.build_command.as_deref(), Some("make")); // Unchanged
+        assert_eq!(base.effective_cost_weight_time(), 5.0); // Overridden
+        assert_eq!(base.effective_cost_weight_space(), 1.0); // Unchanged
+        assert_eq!(base.effective_cost_weight_predictability(), 1.0); // Unchanged
+    }
+
+    /// Verifies that `StartingPointConfig` round-trips through JSON serialization
+    /// and uses kebab-case field names.
+    #[test]
+    fn test_starting_point_config_serialization() {
+        let config = StartingPointConfig {
+            mode: Some("auto".to_string()),
+            build_command: Some("cargo build".to_string()),
+            max_age: Some("30d".to_string()),
+            include_untracked: Some(false),
+            exclude: Some(vec![".git".to_string(), "target".to_string()]),
+            cost_weights: Some(CostWeightsConfig {
+                time: Some(2.0),
+                space: Some(0.5),
+                predictability: Some(1.5),
+            }),
+            cache: Some(CacheConfig {
+                max_size: Some("10GiB".to_string()),
+                eviction_threshold: Some("8GiB".to_string()),
+                per_repo_quota: Some("5GiB".to_string()),
+                tombstone_retention: Some("7d".to_string()),
+            }),
+        };
+
+        let json = serde_json::to_string_pretty(&config).unwrap();
+        let parsed: StartingPointConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(config, parsed);
+
+        // Verify kebab-case serialization
+        assert!(json.contains("\"build-command\""));
+        assert!(json.contains("\"max-age\""));
+        assert!(json.contains("\"include-untracked\""));
+        assert!(json.contains("\"cost-weights\""));
+        assert!(json.contains("\"max-size\""));
+        assert!(json.contains("\"eviction-threshold\""));
+        assert!(json.contains("\"per-repo-quota\""));
+        assert!(json.contains("\"tombstone-retention\""));
+    }
+
+    /// Verifies that `StartingPointConfig` parses correctly from TOML with
+    /// kebab-case keys.
+    #[test]
+    fn test_starting_point_config_toml_parsing() {
+        let toml_str = r#"
+            mode = "clean"
+            build-command = "make -j$(nproc)"
+            max-age = "7d"
+            include-untracked = true
+            exclude = [".git", "node_modules", "target"]
+
+            [cost-weights]
+            time = 2.0
+            space = 0.5
+            predictability = 3.0
+
+            [cache]
+            max-size = "20GiB"
+            eviction-threshold = "15GiB"
+            per-repo-quota = "10GiB"
+            tombstone-retention = "14d"
+        "#;
+
+        let config: StartingPointConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.mode.as_deref(), Some("clean"));
+        assert_eq!(config.build_command.as_deref(), Some("make -j$(nproc)"));
+        assert_eq!(config.max_age.as_deref(), Some("7d"));
+        assert_eq!(config.include_untracked, Some(true));
+        assert_eq!(
+            config.exclude.as_ref().unwrap(),
+            &vec![
+                ".git".to_string(),
+                "node_modules".to_string(),
+                "target".to_string()
+            ]
+        );
+
+        let cw = config.cost_weights.as_ref().unwrap();
+        assert_eq!(cw.time, Some(2.0));
+        assert_eq!(cw.space, Some(0.5));
+        assert_eq!(cw.predictability, Some(3.0));
+
+        let cache = config.cache.as_ref().unwrap();
+        assert_eq!(cache.max_size.as_deref(), Some("20GiB"));
+        assert_eq!(cache.eviction_threshold.as_deref(), Some("15GiB"));
+        assert_eq!(cache.per_repo_quota.as_deref(), Some("10GiB"));
+        assert_eq!(cache.tombstone_retention.as_deref(), Some("14d"));
+    }
+
+    /// Verifies that None fields are omitted from JSON serialization
+    /// (skip_serializing_if = "Option::is_none").
+    #[test]
+    fn test_starting_point_config_none_omitted_from_json() {
+        let config = StartingPointConfig::default();
+        let json = serde_json::to_string(&config).unwrap();
+        // All fields are None, so the serialized JSON should be an empty object.
+        assert_eq!(json, "{}");
+    }
+}

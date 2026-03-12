@@ -1,0 +1,107 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: timeout_handling
+#
+# Purpose: Verify that when a follower times out, it is properly detected
+# and reported, while other hosts complete successfully.
+#
+# This scenario tests M13.4's sync-fence timeout handling requirement.
+#
+# References:
+# - Multi-OS Testing spec: specs/Public/Multi-OS-Testing.status.md (M13.4)
+
+name: timeout_handling
+description: 'Timeout handling: Slow follower times out, others succeed'
+
+# Fleet configuration
+fleet:
+  hosts:
+    - name: linux-leader
+      os: linux
+      is_leader: true
+      tags:
+        os: linux
+        role: leader
+      response:
+        exit_code: 0
+        stdout: 'Linux leader execution successful'
+        duration_ms: 100
+
+    - name: macos-slow
+      os: macos
+      is_leader: false
+      tags:
+        os: macos
+        role: follower
+        speed: slow
+      response:
+        # This host will timeout
+        exit_code: -1
+        stderr: 'Execution timed out'
+        simulate_timeout: true
+        delay_ms: 60000 # 60 second delay - longer than the 5s timeout
+
+    - name: windows-follower
+      os: windows
+      is_leader: false
+      tags:
+        os: windows
+        role: follower
+      response:
+        exit_code: 0
+        stdout: 'Windows follower execution successful'
+        duration_ms: 150
+
+# Workspace files to create
+workspace:
+  files:
+    - path: '.marker'
+      content: 'timeout-test-marker'
+
+# Test configuration - short timeout to trigger the slow follower timeout
+timeout: 5s
+
+# Expected outcome
+expected:
+  outcome: Timeout
+  timed_out_hosts:
+    - macos-slow
+  validations:
+    - name: timeout_handling
+      description: macOS slow follower should timeout
+    - name: other_hosts_succeed
+      description: Linux leader and Windows follower should succeed
+
+# Expected SSE events
+expected_events:
+  - type: fenceStarted
+  - type: fenceResult
+    fields:
+      success: true # Sync-fence may still succeed even if execution times out
+
+  - type: hostStarted
+    for_each_host: true
+
+  - type: hostExited
+    host: linux-leader
+    fields:
+      code: 0
+
+  - type: hostExited
+    host: windows-follower
+    fields:
+      code: 0
+
+  # The slow host may not emit hostExited if it truly times out
+  # The summary should reflect the timeout
+
+  - type: summary
+    fields:
+      passed:
+        - linux-leader
+        - windows-follower
+      failed:
+        - macos-slow
+      timed_out:
+        - macos-slow

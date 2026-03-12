@@ -135,7 +135,8 @@
     - [ ] Process lifecycle management for test execution
     - [ ] Client library for test runner communication
 
-*** Video Recording/Streaming (Opt-in)
+*** Implementation Details
+    *Video Recording/Streaming (Opt-in)*
 
     Video capture disabled by default. API supports same modes as Linux:
 

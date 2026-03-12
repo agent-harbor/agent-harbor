@@ -1,0 +1,39 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-remote-exec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Reusable SSH execution abstraction for remote host management"
+
+[lib]
+name = "ah_remote_exec"
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies
+ah-domain-types = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full", "process", "fs", "io-util"] }
+tracing = { workspace = true }
+
+# Additional dependencies for SSH execution
+uuid = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }
+tempfile = { workspace = true }
+tokio-test = "0.4"
+tracing-subscriber = { workspace = true }
+
+[features]
+default = []

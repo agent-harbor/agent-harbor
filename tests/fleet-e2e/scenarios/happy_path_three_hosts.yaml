@@ -1,0 +1,99 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: happy_path_three_hosts
+#
+# Purpose: Verify that 3 executors (Linux leader, macOS follower, Windows follower)
+# all succeed in a typical fleet execution.
+#
+# This is the canonical "happy path" scenario for M13.4 E2E testing.
+#
+# References:
+# - Multi-OS Testing spec: specs/Public/Multi-OS-Testing.status.md (M13.4)
+
+name: happy_path_three_hosts
+description: 'Happy path: 3 executors (Linux leader, macOS follower, Windows follower) all succeed'
+
+# Fleet configuration
+fleet:
+  hosts:
+    - name: linux-leader
+      os: linux
+      is_leader: true
+      tags:
+        os: linux
+        role: leader
+      response:
+        exit_code: 0
+        stdout: 'Linux leader execution successful'
+        duration_ms: 100
+
+    - name: macos-follower
+      os: macos
+      is_leader: false
+      tags:
+        os: macos
+        role: follower
+      response:
+        exit_code: 0
+        stdout: 'macOS follower execution successful'
+        duration_ms: 150
+
+    - name: windows-follower
+      os: windows
+      is_leader: false
+      tags:
+        os: windows
+        role: follower
+      response:
+        exit_code: 0
+        stdout: 'Windows follower execution successful'
+        duration_ms: 200
+
+# Workspace files to create
+workspace:
+  files:
+    - path: '.marker'
+      content: 'happy-path-test-marker'
+
+    - path: 'src/main.rs'
+      content: |
+        fn main() {
+            println!("Hello from happy path test!");
+        }
+
+# Test configuration
+timeout: 30s
+
+# Expected outcome
+expected:
+  outcome: AllPass
+  validations:
+    - name: all_hosts_passed
+      description: All hosts should exit with code 0
+
+# Expected SSE events
+expected_events:
+  - type: fenceStarted
+    fields:
+      snapshotId: '*'
+
+  - type: fenceResult
+    fields:
+      success: true
+
+  - type: hostStarted
+    for_each_host: true
+
+  - type: hostExited
+    for_each_host: true
+    fields:
+      code: 0
+
+  - type: summary
+    fields:
+      passed:
+        - linux-leader
+        - macos-follower
+        - windows-follower
+      failed: []

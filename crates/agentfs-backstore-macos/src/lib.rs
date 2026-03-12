@@ -2180,9 +2180,9 @@ fn m7_interpose_fd_open_reflink_1gb_file() -> Result<(), Box<dyn std::error::Err
     );
     match result {
         Ok(fd) => {
-            // Verify fd is valid (fd_open returns i64 raw fd)
-            assert!(fd >= 0);
+            // Verify fd is valid (fd is i64, cast to i32 for libc calls)
             let raw_fd = fd as i32;
+            assert!(raw_fd >= 0);
 
             // Verify file content via direct fd access
             let mut buf = vec![0u8; 1024];

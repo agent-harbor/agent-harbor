@@ -297,8 +297,9 @@ mod tests {
             // Path should not be empty
             prop_assert!(path.components().count() > 0);
 
-            // Path should start with root
-            prop_assert!(path.is_absolute());
+            // Path should be rooted (cross-platform check).
+            // On Windows, paths like "\foo" are rooted but not considered absolute.
+            prop_assert!(path.has_root());
 
             // All components should be valid UTF-8
             for component in path.components() {

@@ -43,6 +43,7 @@ impl SessionService {
                 events: format!("/api/v1/tasks/{}/events", session_ids.join(",")),
                 logs: format!("/api/v1/tasks/{}/logs", session_ids.join(",")),
             },
+            fleet: None, // Fleet assignment is handled in the task handler
         })
     }
 

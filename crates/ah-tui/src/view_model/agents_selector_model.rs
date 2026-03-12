@@ -1876,9 +1876,24 @@ impl ViewModel {
             // Launch the task via task_manager
             let _task_manager = self.task_manager.clone(); // unused: launch uses builder directly
             let starting_point = starting_point.unwrap_or_else(|| {
-                ah_core::task_manager::StartingPoint::RepositoryBranch {
-                    repository: card_repository.clone(),
-                    branch: card_branch.clone(),
+                // Check advanced options for starting point mode (auto/clean/dirty).
+                // "auto" falls through to the default RepositoryBranch behavior.
+                // "clean" and "dirty" create FilesystemSnapshot starting points
+                // that the orchestrator resolves into the appropriate snapshot.
+                let sp_mode =
+                    advanced_options.as_ref().map(|o| o.starting_point.as_str()).unwrap_or("auto");
+                match sp_mode {
+                    "clean" => ah_core::task_manager::StartingPoint::FilesystemSnapshot {
+                        snapshot_id: format!("clean:{}", card_repository),
+                    },
+                    "dirty" => ah_core::task_manager::StartingPoint::FilesystemSnapshot {
+                        snapshot_id: format!("dirty:{}", card_repository),
+                    },
+                    // "auto" or any unknown value: use the repository branch as the starting point
+                    _ => ah_core::task_manager::StartingPoint::RepositoryBranch {
+                        repository: card_repository.clone(),
+                        branch: card_branch.clone(),
+                    },
                 }
             });
 
@@ -4178,6 +4193,10 @@ pub struct AdvancedLaunchOptions {
     /// "cow-overlay" (copy-on-write), "in-place" (⚠️ NOT isolated - modifies current workspace)
     pub working_copy_mode: String,
     pub fs_snapshots: String,
+    /// Starting point mode for the task session: "auto" (default - use repository branch),
+    /// "clean" (start from a clean filesystem snapshot), or "dirty" (start from the current
+    /// dirty working tree state as a snapshot).
+    pub starting_point: String,
     pub devcontainer_path: String,
     pub allow_egress: bool,
     pub allow_containers: bool,
@@ -4229,6 +4248,7 @@ impl Default for AdvancedLaunchOptions {
             sandbox_profile: "disabled".to_string(),
             working_copy_mode: "in-place".to_string(), // In-place mode modifies current workspace directly
             fs_snapshots: "disable".to_string(),
+            starting_point: "auto".to_string(),
             devcontainer_path: "".to_string(),
             allow_egress: DEFAULT_ALLOW_NETWORK,
             allow_containers: false,
@@ -5683,10 +5703,15 @@ impl ViewModel {
                                         3 => {
                                             view_model.config.fs_snapshots = selected_value.clone()
                                         }
-                                        11 => {
-                                            view_model.config.output_format = selected_value.clone()
+                                        // Index 4 is "Starting Point" (auto/clean/dirty)
+                                        4 => {
+                                            view_model.config.starting_point =
+                                                selected_value.clone()
                                         }
                                         12 => {
+                                            view_model.config.output_format = selected_value.clone()
+                                        }
+                                        13 => {
                                             // Convert display name to internal value for Agent UI Style
                                             view_model.config.agent_ui_style =
                                                 match selected_value.as_str() {
@@ -5695,7 +5720,7 @@ impl ViewModel {
                                                     _ => selected_value.clone(),
                                                 }
                                         }
-                                        13 => {
+                                        14 => {
                                             // Convert display name to TaskExecutorEngine
                                             view_model.config.task_executor = match selected_value
                                                 .as_str()
@@ -5709,7 +5734,7 @@ impl ViewModel {
                                                 _ => ah_domain_types::TaskExecutorEngine::Native,
                                             }
                                         }
-                                        14 => {
+                                        15 => {
                                             // Convert display name to NodejsInterpreter
                                             view_model.config.nodejs_interpreter =
                                                 match selected_value.as_str() {
@@ -5722,13 +5747,13 @@ impl ViewModel {
                                                     _ => ah_domain_types::NodejsInterpreter::Auto,
                                                 }
                                         }
-                                        // Index 21 is "Delivery Method"
-                                        21 => {
+                                        // Index 22 is "Delivery Method"
+                                        22 => {
                                             view_model.config.delivery_method =
                                                 selected_value.clone()
                                         }
-                                        // Index 27 is "Fleet"
-                                        27 => view_model.config.fleet = selected_value.clone(),
+                                        // Index 28 is "Fleet"
+                                        28 => view_model.config.fleet = selected_value.clone(),
                                         _ => {}
                                     }
                                     // Close the popup
@@ -5746,74 +5771,75 @@ impl ViewModel {
                                 // 1: Sandbox Profile (enum)
                                 // 2: Working Copy Mode (enum)
                                 // 3: FS Snapshots (enum)
-                                // 4: Devcontainer Path/Tag
-                                // 5: Allow Egress (bool)
-                                // 6: Allow Containers (bool)
-                                // 7: Allow VMs (bool)
-                                // 8: Allow Web Search (bool)
-                                // 9: Agent Configuration header
-                                // 10: Interactive Mode (bool)
-                                // 11: Output Format (enum)
-                                // 12: Agent UI Style (enum)
-                                // 13: Task Executor (enum)
-                                // 14: Node.js Interpreter (enum)
-                                // 15: Record Session (bool)
-                                // 16: Arena Mode (bool)
-                                // 17: Timeout
-                                // 18: LLM Provider
-                                // 19: Environment Variables
-                                // 20: Task Management header
-                                // 21: Delivery Method (enum)
-                                // 22: Target Branch
-                                // 23: Create Task Files (bool)
-                                // 24: Create Metadata Commits (bool)
-                                // 25: Notifications (bool)
-                                // 26: Labels
-                                // 27: Fleet (enum)
+                                // 4: Starting Point (enum)
+                                // 5: Devcontainer Path/Tag
+                                // 6: Allow Egress (bool)
+                                // 7: Allow Containers (bool)
+                                // 8: Allow VMs (bool)
+                                // 9: Allow Web Search (bool)
+                                // 10: Agent Configuration header
+                                // 11: Interactive Mode (bool)
+                                // 12: Output Format (enum)
+                                // 13: Agent UI Style (enum)
+                                // 14: Task Executor (enum)
+                                // 15: Node.js Interpreter (enum)
+                                // 16: Record Session (bool)
+                                // 17: Arena Mode (bool)
+                                // 18: Timeout
+                                // 19: LLM Provider
+                                // 20: Environment Variables
+                                // 21: Task Management header
+                                // 22: Delivery Method (enum)
+                                // 23: Target Branch
+                                // 24: Create Task Files (bool)
+                                // 25: Create Metadata Commits (bool)
+                                // 26: Notifications (bool)
+                                // 27: Labels
+                                // 28: Fleet (enum)
                                 match view_model.selected_option_index {
                                     // Boolean toggles
-                                    5 => {
+                                    6 => {
                                         view_model.config.allow_egress =
                                             !view_model.config.allow_egress
                                     }
-                                    6 => {
+                                    7 => {
                                         view_model.config.allow_containers =
                                             !view_model.config.allow_containers
                                     }
-                                    7 => view_model.config.allow_vms = !view_model.config.allow_vms,
-                                    8 => {
+                                    8 => view_model.config.allow_vms = !view_model.config.allow_vms,
+                                    9 => {
                                         view_model.config.allow_web_search =
                                             !view_model.config.allow_web_search
                                     }
-                                    10 => {
+                                    11 => {
                                         view_model.config.interactive_mode =
                                             !view_model.config.interactive_mode;
                                         view_model.config.non_interactive =
                                             !view_model.config.interactive_mode;
                                     }
-                                    // Index 15 is "Record Session" (was 13)
-                                    15 => {
+                                    // Index 16 is "Record Session"
+                                    16 => {
                                         view_model.config.record_output =
                                             !view_model.config.record_output
                                     }
-                                    // Index 16 is "Arena Mode" — toggles between
+                                    // Index 17 is "Arena Mode" — toggles between
                                     // Interactive and Non-Interactive
-                                    16 => {
+                                    17 => {
                                         view_model.config.arena_non_interactive =
                                             !view_model.config.arena_non_interactive
                                     }
-                                    // Index 23 is "Create Task Files"
-                                    23 => {
+                                    // Index 24 is "Create Task Files"
+                                    24 => {
                                         view_model.config.create_task_files =
                                             !view_model.config.create_task_files
                                     }
-                                    // Index 24 is "Create Metadata Commits"
-                                    24 => {
+                                    // Index 25 is "Create Metadata Commits"
+                                    25 => {
                                         view_model.config.create_metadata_commits =
                                             !view_model.config.create_metadata_commits
                                     }
-                                    // Index 25 is "Notifications"
-                                    25 => {
+                                    // Index 26 is "Notifications"
+                                    26 => {
                                         view_model.config.notifications =
                                             !view_model.config.notifications
                                     }
@@ -5860,7 +5886,27 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    11 => {
+                                    // Index 4 is "Starting Point" (auto/clean/dirty)
+                                    4 => {
+                                        let current_idx =
+                                            match view_model.config.starting_point.as_str() {
+                                                "auto" => 0,
+                                                "clean" => 1,
+                                                "dirty" => 2,
+                                                _ => 0,
+                                            };
+                                        view_model.inline_enum_popup = Some(InlineEnumPopup {
+                                            options: vec![
+                                                "auto".to_string(),
+                                                "clean".to_string(),
+                                                "dirty".to_string(),
+                                            ],
+                                            selected_index: current_idx,
+                                            option_index: view_model.selected_option_index,
+                                        });
+                                        self.exit_confirmation_armed = false;
+                                    }
+                                    12 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec![
                                                 "text".to_string(),
@@ -5871,7 +5917,7 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    12 => {
+                                    13 => {
                                         // Agent UI Style enum popup (display names)
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec![
@@ -5883,7 +5929,7 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    13 => {
+                                    14 => {
                                         // Task Executor enum popup (display names)
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec![
@@ -5898,7 +5944,7 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    14 => {
+                                    15 => {
                                         // Node.js Interpreter enum popup (display names)
                                         // Only show standard options; custom path requires text input
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
@@ -5918,8 +5964,8 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    // Index 21 is "Delivery Method"
-                                    21 => {
+                                    // Index 22 is "Delivery Method"
+                                    22 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec![
                                                 "pr".to_string(),
@@ -5931,8 +5977,8 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    // Index 27 is "Fleet"
-                                    27 => {
+                                    // Index 28 is "Fleet"
+                                    28 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec!["default".to_string()], // TODO: add actual fleet options
                                             selected_index: 0,
@@ -5999,7 +6045,8 @@ impl ViewModel {
                             ..
                         } => {
                             // Apply the selected enum value and return to launch options modal
-                            // Option indices updated after adding Task Executor (13) and Node.js Interpreter (14)
+                            // Option indices updated after adding Starting Point (4),
+                            // Task Executor (14), and Node.js Interpreter (15)
                             if let Some(selected_value) = options.get(*selected_index) {
                                 if let Some(mut launch_vm) = self.temp_launch_options.take() {
                                     // Update the config in the stored launch options
@@ -6013,10 +6060,14 @@ impl ViewModel {
                                                 selected_value.clone()
                                         }
                                         3 => launch_vm.config.fs_snapshots = selected_value.clone(),
-                                        11 => {
+                                        // Index 4 is "Starting Point" (auto/clean/dirty)
+                                        4 => {
+                                            launch_vm.config.starting_point = selected_value.clone()
+                                        }
+                                        12 => {
                                             launch_vm.config.output_format = selected_value.clone()
                                         }
-                                        13 => {
+                                        14 => {
                                             // Task Executor
                                             launch_vm.config.task_executor = match selected_value
                                                 .as_str()
@@ -6030,7 +6081,7 @@ impl ViewModel {
                                                 _ => ah_domain_types::TaskExecutorEngine::Native,
                                             }
                                         }
-                                        14 => {
+                                        15 => {
                                             // Node.js Interpreter
                                             launch_vm.config.nodejs_interpreter =
                                                 match selected_value.as_str() {
@@ -6043,13 +6094,13 @@ impl ViewModel {
                                                     _ => ah_domain_types::NodejsInterpreter::Auto,
                                                 }
                                         }
-                                        // Index 20 is "Delivery Method" (was 17)
-                                        20 => {
+                                        // Index 21 is "Delivery Method"
+                                        21 => {
                                             launch_vm.config.delivery_method =
                                                 selected_value.clone()
                                         }
-                                        // Index 26 is "Fleet" (was 23)
-                                        26 => launch_vm.config.fleet = selected_value.clone(),
+                                        // Index 27 is "Fleet"
+                                        27 => launch_vm.config.fleet = selected_value.clone(),
                                         _ => {}
                                     }
 
@@ -13427,6 +13478,50 @@ mod tests {
         assert!(
             textarea.word_wrap(),
             "Draft card textarea should enable word wrap"
+        );
+    }
+
+    /// M17: Starting point defaults to "auto" in AdvancedLaunchOptions.
+    ///
+    /// The "auto" mode means the task session starts from the repository branch
+    /// (the default behavior before explicit starting point selection was added).
+    #[test]
+    fn test_tui_launch_options_starting_point_default() {
+        let options = AdvancedLaunchOptions::default();
+        assert_eq!(
+            options.starting_point, "auto",
+            "starting point should default to 'auto'"
+        );
+    }
+
+    /// M17: Users can select starting point mode (auto/clean/dirty).
+    ///
+    /// Verifies that the starting_point field on AdvancedLaunchOptions can be
+    /// mutated to each of the three supported modes and the values persist.
+    #[test]
+    fn test_tui_launch_options_starting_point_selection() {
+        let mut options = AdvancedLaunchOptions::default();
+        assert_eq!(options.starting_point, "auto");
+
+        // Selecting "clean" configures the session to start from a clean snapshot
+        options.starting_point = "clean".to_string();
+        assert_eq!(
+            options.starting_point, "clean",
+            "starting point should persist 'clean' after assignment"
+        );
+
+        // Selecting "dirty" configures the session to start from the current dirty state
+        options.starting_point = "dirty".to_string();
+        assert_eq!(
+            options.starting_point, "dirty",
+            "starting point should persist 'dirty' after assignment"
+        );
+
+        // Switching back to "auto" should also work
+        options.starting_point = "auto".to_string();
+        assert_eq!(
+            options.starting_point, "auto",
+            "starting point should persist 'auto' after re-assignment"
         );
     }
 }

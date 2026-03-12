@@ -1108,7 +1108,7 @@ for your agent.
    Create E2E tests using LLM API Proxy with scenario files.
    Validates that message detection works correctly with real agent execution.
 
-   See [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][ACP Client Runs Scenario E2E-Test-Design.md]] for testing architecture
+   See [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP Client Runs Scenario DESIGN.md]] for testing architecture
    and [[file:Scenario-Format.md][Scenario-Format.md]] for scenario file format.
 
 *** Deliverables
@@ -1161,7 +1161,7 @@ for your agent.
   - [[file:Credentials-Management.md][Credentials-Management.md]]: Credential storage architecture and CLI commands
   - [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]]: Native TUI mode event capture pipeline (M7-M8)
   - [[file:Scenario-Format.md][Scenario-Format.md]]: YAML scenario format for E2E tests
-  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md][ACP Client Runs Scenario E2E-Test-Design.md]]: "Mock only the LLM" testing approach
+  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP Client Runs Scenario DESIGN.md]]: "Mock only the LLM" testing approach
   - [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]]: Template for agent spec documents
 
 * Key Implementation References

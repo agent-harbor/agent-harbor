@@ -1,0 +1,654 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Host-filesystem-backed `StartingPointProvider` implementation.
+//!
+//! [`HostFsStartingPointProvider`] is the primary production implementation
+//! of the [`StartingPointProvider`] trait. It wraps a Layer 1
+//! [`FsSnapshotProvider`] (ZFS, Btrfs, AgentFS, or Git) and adds
+//! repository + commit + build lifecycle semantics on top.
+//!
+//! # Milestone scope
+//!
+//! - **M4** (done): Struct definition, in-memory metadata store, type mapping
+//!   functions, and partial trait implementation (metadata-level CRUD).
+//! - **M5** (done): Full VCS cleanup for `create_clean_clone`, build execution
+//!   for `create_clean_build`, real snapshot integration, and `snapshot_meta`
+//!   round-tripping for provider-specific metadata.
+//! - **M7**: Replace in-memory state with SQLite for cross-restart
+//!   durability.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_domain_types::fs_snapshots::WorkingCopyMode;
+use ah_domain_types::starting_point::{
+    BuildConfig, StartingPoint, StartingPointId, StartingPointKind, StorageBackend, StorageStats,
+};
+use ah_fs_snapshots_traits::{FsSnapshotProvider, PreparedWorkspace, SnapshotRef};
+use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
+
+use crate::provider::StartingPointProvider;
+
+// ---------------------------------------------------------------------------
+// Internal state
+// ---------------------------------------------------------------------------
+
+/// In-memory metadata store for starting points.
+///
+/// Protected by `Arc<Mutex<...>>` to satisfy `Send + Sync` requirements.
+/// Will be replaced by SQLite persistence in M7 for cross-restart durability.
+struct HostFsState {
+    /// All known starting points, ordered by insertion time.
+    starting_points: Vec<StartingPoint>,
+}
+
+impl HostFsState {
+    /// Create a new empty state.
+    fn new() -> Self {
+        Self {
+            starting_points: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HostFsStartingPointProvider
+// ---------------------------------------------------------------------------
+
+/// A [`StartingPointProvider`] backed by host filesystem snapshots.
+///
+/// This is the primary production implementation. It wraps a Layer 1
+/// [`FsSnapshotProvider`] (ZFS, Btrfs, AgentFS, or Git) and adds
+/// repository + commit + build lifecycle semantics.
+///
+/// Metadata is currently stored in an in-memory map. M7 will replace
+/// this with SQLite persistence for cross-restart durability.
+pub struct HostFsStartingPointProvider {
+    /// The Layer 1 filesystem snapshot provider.
+    fs_provider: Box<dyn FsSnapshotProvider>,
+    /// In-memory metadata store. Maps starting point IDs to their metadata.
+    /// Will be replaced by SQLite in M7.
+    state: Arc<Mutex<HostFsState>>,
+    /// Monotonic counter for generating unique starting point IDs.
+    /// Lives outside the Mutex to allow lock-free ID generation.
+    next_id: AtomicU64,
+}
+
+impl HostFsStartingPointProvider {
+    /// Create a new `HostFsStartingPointProvider` wrapping the given Layer 1 provider.
+    ///
+    /// The provider starts with an empty metadata store and an ID counter at 1.
+    pub fn new(fs_provider: Box<dyn FsSnapshotProvider>) -> Self {
+        Self {
+            fs_provider,
+            state: Arc::new(Mutex::new(HostFsState::new())),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Generate the next unique starting point ID (e.g. `sp-host-1`, `sp-host-2`).
+    ///
+    /// The `host` infix distinguishes IDs from the in-memory test provider's
+    /// `sp-1`, `sp-2` pattern, making it easy to tell which provider created
+    /// a given starting point during debugging.
+    fn next_id(&self) -> StartingPointId {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        StartingPointId::new(format!("sp-host-{n}"))
+    }
+
+    /// Insert a starting point into the in-memory store and return a clone.
+    fn insert(&self, sp: StartingPoint) -> Result<StartingPoint> {
+        let mut state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+        state.starting_points.push(sp.clone());
+        Ok(sp)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Type mapping: Layer 1 (FsSnapshotProvider) <-> Layer 2 (StartingPointProvider)
+// ---------------------------------------------------------------------------
+
+/// Convert a Layer 1 [`SnapshotRef`] to a Layer 2 [`StartingPoint`].
+///
+/// Used when creating starting points from filesystem snapshots. The caller
+/// must supply the repository URL, commit hash, and kind because these are
+/// Layer 2 concepts that do not exist in the Layer 1 snapshot model.
+///
+/// The generated [`StartingPointId`] is derived from the snapshot's opaque
+/// `id` field with a `sp-` prefix to make the provenance clear.
+fn snapshot_ref_to_starting_point(
+    id: StartingPointId,
+    snap: &SnapshotRef,
+    repo_url: &str,
+    commit: &str,
+    kind: StartingPointKind,
+) -> StartingPoint {
+    StartingPoint {
+        id,
+        kind,
+        repo_url: repo_url.to_owned(),
+        base_commit: commit.to_owned(),
+        working_copy_patch: None,
+        storage: StorageBackend::FsSnapshot {
+            snapshot_id: snap.id.clone(),
+            provider_kind: snap.provider.clone(),
+            snapshot_meta: snap.meta.clone(),
+        },
+        created_at: chrono::Utc::now(),
+        // Disk usage is not known at creation time; will be populated
+        // by Layer 1 queries in a future milestone.
+        disk_usage_bytes: 0,
+        creation_duration: Duration::ZERO,
+        last_used_at: None,
+        use_count: 0,
+    }
+}
+
+/// Extract the Layer 1 snapshot ID from a Layer 2 [`StartingPoint`].
+///
+/// Returns the `snapshot_id` stored in the [`StorageBackend::FsSnapshot`]
+/// variant. Panics if the storage backend is not `FsSnapshot` — this is an
+/// internal invariant: `HostFsStartingPointProvider` only creates starting
+/// points with `FsSnapshot` storage.
+fn starting_point_snapshot_id(sp: &StartingPoint) -> &str {
+    match &sp.storage {
+        StorageBackend::FsSnapshot { snapshot_id, .. } => snapshot_id,
+    }
+}
+
+/// Reconstruct a Layer 1 [`SnapshotRef`] from a [`StartingPoint`]'s storage
+/// metadata.
+///
+/// This is the inverse of the metadata stored by `snapshot_ref_to_starting_point`
+/// and the inline `StorageBackend::FsSnapshot` construction in the `create_*`
+/// methods. The `snapshot_meta` field carries provider-specific metadata
+/// (e.g. the Git provider's `shadow_repo` path) that is required to perform
+/// `branch_from_snapshot()`.
+fn reconstruct_snapshot_ref(sp: &StartingPoint) -> SnapshotRef {
+    match &sp.storage {
+        StorageBackend::FsSnapshot {
+            snapshot_id,
+            provider_kind,
+            snapshot_meta,
+        } => SnapshotRef {
+            id: snapshot_id.clone(),
+            label: None,
+            provider: provider_kind.clone(),
+            meta: snapshot_meta.clone(),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StartingPointProvider implementation
+// ---------------------------------------------------------------------------
+
+#[async_trait]
+impl StartingPointProvider for HostFsStartingPointProvider {
+    // -----------------------------------------------------------------
+    // Read-only operations
+    // -----------------------------------------------------------------
+
+    async fn list(&self, repo_url: &str) -> Result<Vec<StartingPoint>> {
+        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+
+        let mut matched: Vec<StartingPoint> = state
+            .starting_points
+            .iter()
+            .filter(|sp| sp.repo_url == repo_url)
+            .cloned()
+            .collect();
+
+        // Newest first, as specified by the trait contract.
+        matched.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(matched)
+    }
+
+    async fn find(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        kind: Option<StartingPointKind>,
+    ) -> Result<Option<StartingPoint>> {
+        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+
+        let mut matched: Vec<&StartingPoint> = state
+            .starting_points
+            .iter()
+            .filter(|sp| sp.repo_url == repo_url && sp.base_commit == commit)
+            .filter(|sp| kind.is_none_or(|k| sp.kind == k))
+            .collect();
+
+        // Return the newest match.
+        matched.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(matched.first().cloned().cloned())
+    }
+
+    async fn get(&self, id: &StartingPointId) -> Result<StartingPoint> {
+        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+
+        state
+            .starting_points
+            .iter()
+            .find(|sp| sp.id == *id)
+            .cloned()
+            .context(format!("starting point not found: {id}"))
+    }
+
+    async fn storage_stats(&self) -> Result<StorageStats> {
+        let state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+
+        let total_size_bytes: u64 =
+            state.starting_points.iter().map(|sp| sp.disk_usage_bytes).sum();
+        let starting_point_count = state.starting_points.len() as u64;
+
+        // Oldest age: difference between now and the earliest created_at.
+        let oldest_age = state
+            .starting_points
+            .iter()
+            .map(|sp| sp.created_at)
+            .min()
+            .map(|oldest| chrono::Utc::now() - oldest);
+
+        // Per-repository breakdown.
+        let mut per_repo_map = std::collections::HashMap::<String, (u64, u64)>::new();
+        for sp in state.starting_points.iter() {
+            let entry = per_repo_map.entry(sp.repo_url.clone()).or_default();
+            entry.0 += sp.disk_usage_bytes;
+            entry.1 += 1;
+        }
+
+        let per_repo = per_repo_map
+            .into_iter()
+            .map(|(repo_url, (size_bytes, count))| {
+                ah_domain_types::starting_point::RepoStorageStats {
+                    repo_url,
+                    size_bytes,
+                    count,
+                }
+            })
+            .collect();
+
+        Ok(StorageStats {
+            total_size_bytes,
+            starting_point_count,
+            oldest_age,
+            per_repo,
+        })
+    }
+
+    // -----------------------------------------------------------------
+    // Mutating operations (M4 partial scope — metadata-level only)
+    // -----------------------------------------------------------------
+
+    /// Create a clean clone starting point.
+    ///
+    /// Interprets `repo_url` as a local path to a git repository.
+    /// Creates a writable workspace, checks out the specified commit,
+    /// removes all untracked files and build artifacts, snapshots the
+    /// clean state, and cleans up the temporary workspace.
+    async fn create_clean_clone(&self, repo_url: &str, commit: &str) -> Result<StartingPoint> {
+        let start = std::time::Instant::now();
+        let id = self.next_id();
+        let repo_path = std::path::Path::new(repo_url);
+
+        // Step 1: Create a writable workspace from the repository.
+        let workspace = self
+            .fs_provider
+            .prepare_writable_workspace(repo_path, WorkingCopyMode::Auto)
+            .map_err(|e| anyhow::anyhow!("failed to create workspace from {repo_url}: {e}"))?;
+
+        // Step 2: Checkout the specified commit in the workspace.
+        let checkout_output = std::process::Command::new("git")
+            .args(["checkout", commit])
+            .current_dir(&workspace.exec_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .context("failed to run git checkout")?;
+
+        if !checkout_output.status.success() {
+            let stderr = String::from_utf8_lossy(&checkout_output.stderr);
+            // Clean up the workspace before returning the error.
+            let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+            bail!("git checkout failed for commit {commit}: {stderr}");
+        }
+
+        // Step 3: Remove all untracked files and build artifacts.
+        let clean_output = std::process::Command::new("git")
+            .args(["clean", "-fdx"])
+            .current_dir(&workspace.exec_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .context("failed to run git clean")?;
+
+        if !clean_output.status.success() {
+            let stderr = String::from_utf8_lossy(&clean_output.stderr);
+            let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+            bail!("git clean failed: {stderr}");
+        }
+
+        // Step 4: Snapshot the clean workspace state.
+        let snap = self
+            .fs_provider
+            .snapshot_now(&workspace, Some(&format!("clean-clone-{}", id.as_str())))
+            .map_err(|e| {
+                let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+                anyhow::anyhow!("failed to snapshot clean clone: {e}")
+            })?;
+
+        // Step 5: Clean up the temporary workspace (the snapshot persists independently).
+        let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+
+        let creation_duration = start.elapsed();
+        let sp = StartingPoint {
+            id,
+            kind: StartingPointKind::CleanClone,
+            repo_url: repo_url.to_owned(),
+            base_commit: commit.to_owned(),
+            working_copy_patch: None,
+            storage: StorageBackend::FsSnapshot {
+                snapshot_id: snap.id.clone(),
+                provider_kind: snap.provider.clone(),
+                snapshot_meta: snap.meta.clone(),
+            },
+            created_at: chrono::Utc::now(),
+            disk_usage_bytes: 0,
+            creation_duration,
+            last_used_at: None,
+            use_count: 0,
+        };
+
+        self.insert(sp)
+    }
+
+    /// Create a clean build starting point.
+    ///
+    /// Like `create_clean_clone`, but also runs the supplied build command
+    /// after checking out the commit and cleaning the workspace. The
+    /// resulting snapshot includes both the clean source and the build
+    /// artifacts produced by `build_config.build_command`.
+    async fn create_clean_build(
+        &self,
+        repo_url: &str,
+        commit: &str,
+        build_config: &BuildConfig,
+    ) -> Result<StartingPoint> {
+        let start = std::time::Instant::now();
+        let id = self.next_id();
+        let repo_path = std::path::Path::new(repo_url);
+
+        // Create a writable workspace.
+        let workspace = self
+            .fs_provider
+            .prepare_writable_workspace(repo_path, WorkingCopyMode::Auto)
+            .map_err(|e| anyhow::anyhow!("failed to create workspace from {repo_url}: {e}"))?;
+
+        // Checkout the specified commit.
+        let checkout_output = std::process::Command::new("git")
+            .args(["checkout", commit])
+            .current_dir(&workspace.exec_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .context("failed to run git checkout")?;
+
+        if !checkout_output.status.success() {
+            let stderr = String::from_utf8_lossy(&checkout_output.stderr);
+            let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+            bail!("git checkout failed for commit {commit}: {stderr}");
+        }
+
+        // Clean untracked files.
+        let clean_output = std::process::Command::new("git")
+            .args(["clean", "-fdx"])
+            .current_dir(&workspace.exec_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .context("failed to run git clean")?;
+
+        if !clean_output.status.success() {
+            let stderr = String::from_utf8_lossy(&clean_output.stderr);
+            let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+            bail!("git clean failed: {stderr}");
+        }
+
+        // Run the build command (if non-empty).
+        if !build_config.build_command.is_empty() {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", &build_config.build_command])
+                .current_dir(&workspace.exec_path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            // Apply build environment variables.
+            for (key, value) in &build_config.env {
+                cmd.env(key, value);
+            }
+
+            let build_output = cmd.output().context("failed to run build command")?;
+
+            if !build_output.status.success() {
+                let stderr = String::from_utf8_lossy(&build_output.stderr);
+                let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+                bail!("build command failed: {stderr}");
+            }
+        }
+
+        // Snapshot the post-build workspace state.
+        let snap = self
+            .fs_provider
+            .snapshot_now(&workspace, Some(&format!("clean-build-{}", id.as_str())))
+            .map_err(|e| {
+                let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+                anyhow::anyhow!("failed to snapshot clean build: {e}")
+            })?;
+
+        // Clean up the temporary workspace.
+        let _ = self.fs_provider.cleanup(&workspace.cleanup_token);
+
+        let creation_duration = start.elapsed();
+        let sp = StartingPoint {
+            id,
+            kind: StartingPointKind::CleanBuild,
+            repo_url: repo_url.to_owned(),
+            base_commit: commit.to_owned(),
+            working_copy_patch: None,
+            storage: StorageBackend::FsSnapshot {
+                snapshot_id: snap.id.clone(),
+                provider_kind: snap.provider.clone(),
+                snapshot_meta: snap.meta.clone(),
+            },
+            created_at: chrono::Utc::now(),
+            disk_usage_bytes: 0,
+            creation_duration,
+            last_used_at: None,
+            use_count: 0,
+        };
+
+        self.insert(sp)
+    }
+
+    /// Capture a dirty starting point (M4: metadata-level only).
+    ///
+    /// In M4, this creates a `StartingPoint` with `kind = Dirty` by
+    /// snapshotting the given workspace via the Layer 1 provider. This is
+    /// the one mutating operation that CAN delegate to the real filesystem
+    /// provider in M4, since it only needs `snapshot_now()`.
+    async fn capture_dirty(&self, workspace: &PreparedWorkspace) -> Result<StartingPoint> {
+        let id = self.next_id();
+
+        // Delegate to Layer 1 to take a real snapshot of the workspace.
+        let snap = self
+            .fs_provider
+            .snapshot_now(workspace, Some(&format!("dirty-{}", id.as_str())))
+            .map_err(|e| anyhow::anyhow!("failed to snapshot workspace: {e}"))?;
+
+        // Derive repo_url from the workspace path (best effort in M4).
+        let repo_url = workspace.exec_path.display().to_string();
+        let commit = "dirty-capture";
+
+        let sp =
+            snapshot_ref_to_starting_point(id, &snap, &repo_url, commit, StartingPointKind::Dirty);
+
+        self.insert(sp)
+    }
+
+    /// Prepare a workspace from a starting point for agent execution.
+    ///
+    /// Delegates to the Layer 1 provider's `branch_from_snapshot()` to
+    /// create a new writable branch from the starting point's backing
+    /// snapshot. Returns an error if the starting point is not found or
+    /// if the snapshot no longer exists.
+    async fn prepare_workspace(
+        &self,
+        starting_point: &StartingPoint,
+        working_copy_mode: WorkingCopyMode,
+    ) -> Result<PreparedWorkspace> {
+        // Verify the starting point exists in our metadata store.
+        let _sp = self.get(&starting_point.id).await?;
+
+        // Reconstruct the full SnapshotRef (including provider-specific
+        // metadata such as the Git shadow repo path) from the stored
+        // starting point metadata.
+        let snap = reconstruct_snapshot_ref(starting_point);
+
+        // Delegate to Layer 1.
+        let workspace = self
+            .fs_provider
+            .branch_from_snapshot(&snap, working_copy_mode)
+            .map_err(|e| anyhow::anyhow!("failed to branch from snapshot: {e}"))?;
+
+        Ok(workspace)
+    }
+
+    /// Delete a starting point and reclaim storage.
+    ///
+    /// Removes the starting point from the in-memory metadata store and
+    /// performs best-effort Layer 1 cleanup to reclaim the backing
+    /// snapshot's resources.
+    async fn delete(&self, id: &StartingPointId) -> Result<()> {
+        let sp_to_delete;
+        {
+            let mut state = self.state.lock().map_err(|e| anyhow::anyhow!("lock poisoned: {e}"))?;
+
+            let original_len = state.starting_points.len();
+
+            // Find the starting point before removing it so we can clean up Layer 1.
+            sp_to_delete = state.starting_points.iter().find(|sp| sp.id == *id).cloned();
+
+            state.starting_points.retain(|sp| sp.id != *id);
+
+            if state.starting_points.len() == original_len {
+                bail!("starting point not found: {id}");
+            }
+            // Drop the lock before Layer 1 cleanup (which may be slow).
+        }
+
+        // Best-effort Layer 1 cleanup. The snapshot_id serves as the
+        // cleanup token for most providers.
+        if let Some(sp) = sp_to_delete {
+            let snap_id = starting_point_snapshot_id(&sp);
+            if let Err(e) = self.fs_provider.cleanup(snap_id) {
+                tracing::warn!(
+                    starting_point_id = %id,
+                    snapshot_id = %snap_id,
+                    error = %e,
+                    "failed to clean up Layer 1 snapshot (best-effort)"
+                );
+            }
+        }
+
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    use ah_domain_types::fs_snapshots::SnapshotProviderKind;
+
+    /// Verify that `starting_point_snapshot_id` correctly extracts the
+    /// snapshot ID from a `StorageBackend::FsSnapshot` variant.
+    #[test]
+    fn test_starting_point_snapshot_id_extraction() {
+        let sp = StartingPoint {
+            id: StartingPointId::new("sp-test-1"),
+            kind: StartingPointKind::CleanClone,
+            repo_url: "https://github.com/example/repo".to_string(),
+            base_commit: "abc123".to_string(),
+            working_copy_patch: None,
+            storage: StorageBackend::FsSnapshot {
+                snapshot_id: "snap-42".to_string(),
+                provider_kind: SnapshotProviderKind::Git,
+                snapshot_meta: HashMap::new(),
+            },
+            created_at: chrono::Utc::now(),
+            disk_usage_bytes: 0,
+            creation_duration: Duration::ZERO,
+            last_used_at: None,
+            use_count: 0,
+        };
+
+        assert_eq!(starting_point_snapshot_id(&sp), "snap-42");
+    }
+
+    /// Verify that `snapshot_ref_to_starting_point` maps all fields correctly.
+    #[test]
+    fn test_snapshot_ref_to_starting_point_mapping() {
+        let snap = SnapshotRef {
+            id: "snap-original-123".to_string(),
+            label: Some("test label".to_string()),
+            provider: SnapshotProviderKind::Btrfs,
+            meta: std::collections::HashMap::new(),
+        };
+
+        let id = StartingPointId::new("sp-mapped-1");
+        let sp = snapshot_ref_to_starting_point(
+            id.clone(),
+            &snap,
+            "https://github.com/test/repo",
+            "deadbeef",
+            StartingPointKind::CleanBuild,
+        );
+
+        assert_eq!(sp.id, id);
+        assert_eq!(sp.kind, StartingPointKind::CleanBuild);
+        assert_eq!(sp.repo_url, "https://github.com/test/repo");
+        assert_eq!(sp.base_commit, "deadbeef");
+        assert!(sp.working_copy_patch.is_none());
+        assert_eq!(sp.disk_usage_bytes, 0);
+        assert_eq!(sp.creation_duration, Duration::ZERO);
+
+        // Verify storage backend references the original snapshot.
+        match &sp.storage {
+            StorageBackend::FsSnapshot {
+                snapshot_id,
+                provider_kind,
+                snapshot_meta,
+            } => {
+                assert_eq!(snapshot_id, "snap-original-123");
+                assert_eq!(*provider_kind, SnapshotProviderKind::Btrfs);
+                assert!(
+                    snapshot_meta.is_empty(),
+                    "empty meta should round-trip as empty"
+                );
+            }
+        }
+
+        // Verify the round-trip: extracting the snapshot ID from the
+        // created starting point yields the original snapshot's ID.
+        assert_eq!(starting_point_snapshot_id(&sp), "snap-original-123");
+    }
+}

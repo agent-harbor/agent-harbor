@@ -1,0 +1,2889 @@
+#+TITLE: Session Starting Points Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Review spec with stakeholders; begin M0 type extraction from ah-domain-types
+  :last_updated: 2026-02-20
+  :current_milestone: M0
+  :milestone_count: 56
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Generalize task starting point management across all execution contexts (local, REST server, devcontainer, VM)
+  :related_specs: [[file:Session-Starting-Points.md][Session-Starting-Points.md]], [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]], [[file:Sandboxing/Agent-Harbor-Sandboxing-Strategies.md][Sandboxing-Strategies.md]], [[file:VM-Orchestration/VM-Orchestration-Overview.md][VM-Orchestration-Overview.md]], [[file:Nix-Devcontainer/Devcontainer-Design.md][Devcontainer-Design.md]]
+  :END:
+
+  This initiative generalizes the snapshot-based workspace provisioning currently
+  implemented in the REST server to cover all execution contexts.
+
+  Strategy: Extract and generalize what already exists in the REST server's
+  SnapshotCache, then extend to new contexts. Each milestone is designed to
+  leave the system in a working state with all existing tests passing.
+
+  Two distinct layers (do not conflate):
+  - Layer 1 (low-level FS snapshots): FsSnapshotProvider trait in
+    crates/ah-fs-snapshots-traits/src/lib.rs with implementations in
+    crates/ah-fs-snapshots/src/ (ZFS, Btrfs, Git, AgentFS). Pure filesystem
+    operations, no knowledge of repos/commits/builds.
+  - Layer 2 (high-level starting points): Currently SnapshotCache +
+    TaskExecutor::provision_workspace() in crates/ah-rest-server/src/executor.rs
+    (lines 40-118 for cache, 1286-1416 for provisioning) and auto-snapshot
+    logic in crates/ah-rest-server/src/auto_snapshot.rs. This is the code
+    being generalized into the new StartingPointProvider trait.
+
+  Key insight: With the long-lived environment model (VMs and containers stay
+  alive during development), every environment runs its own REST access point
+  with the same StartingPointProvider + FsSnapshotProvider stack internally.
+  The host creates tasks by calling the target environment's REST API.
+  There is no RemoteStartingPointProvider — each environment is self-contained.
+  Environment lifecycle (boot/pause/resume) is managed separately by VM
+  orchestrators or container runtimes (CRIU for container checkpoint/restore).
+
+* Milestones
+
+   ---- Phase 1: Extract and Generalize Existing Code ----
+
+
+   Goal: Extract the REST server's SnapshotCache into reusable abstractions
+   without changing any runtime behavior. All existing tests must pass after
+   each milestone.
+
+** M0: Extract StartingPoint Data Types
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Extract the data types currently embedded in REST server's executor.rs
+    into ah-domain-types. Pure refactoring, no behavior change.
+
+    Existing code to study:
+    - crates/ah-rest-server/src/executor.rs: SnapshotCache struct (lines 40-118)
+      contains the (repo_url, commit) -> (path, timestamp, size) mapping that
+      informs the StartingPoint data model.
+    - crates/ah-fs-snapshots-traits/src/lib.rs: SnapshotRef and SnapshotInfo
+      types (lines 55-76) are the low-level counterparts; StartingPoint adds
+      repo/commit/build awareness on top.
+
+*** Deliverables
+     - [ ] Define StartingPointId type (newtype over String/Ulid)
+     - [ ] Define StartingPointKind enum (CleanClone, CleanBuild, Dirty)
+     - [ ] Define StartingPoint struct with metadata fields
+     - [ ] Define StartingPointRef struct (lightweight reference)
+     - [ ] Define StorageStats struct
+     - [ ] Define BuildConfig struct (build-command, env vars, timeout)
+     - [ ] Define StartingPointMode enum (Auto, Clean, Dirty, Specific(StartingPointId))
+     - [ ] Add types to crates/ah-domain-types/
+
+*** Verification
+     - test_name: test_starting_point_id_serialization
+       description: StartingPointId serializes/deserializes correctly
+       test_type: unit
+       mocks: none
+       status: pending
+
+     - test_name: test_starting_point_kind_variants
+       description: StartingPointKind enum has expected variants
+       test_type: unit
+       mocks: none
+       status: pending
+
+     - test_name: just test-rust
+       description: All existing tests pass (no regressions)
+       test_type: meta (regression gate)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-domain-types/src/starting_point.rs
+
+*** Outstanding Tasks
+
+** M1: Define StartingPointProvider Trait (Read-Only)
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Define the trait interface based on what SnapshotCache already does.
+    Start with read-only operations only to minimize risk.
+
+    This is a Layer 2 trait (repo/build-aware), NOT a Layer 1 trait.
+    It does NOT duplicate FsSnapshotProvider. Instead it wraps
+    FsSnapshotProvider and adds repo+commit+build lifecycle semantics.
+
+    Existing code to study:
+    - crates/ah-rest-server/src/executor.rs: SnapshotCache::get_snapshot()
+      (line 67) and add_snapshot() (line 75) show the current query patterns.
+    - crates/ah-fs-snapshots-traits/src/lib.rs: FsSnapshotProvider trait
+      (lines 92-157) is the low-level layer this builds on.
+
+*** Deliverables
+     - [ ] Create crates/ah-starting-point/ crate
+     - [ ] Define StartingPointProvider trait in ah-starting-point
+     - [ ] Include: list(), find(), get(), storage_stats()
+     - [ ] Do NOT include mutating operations yet
+     - [ ] Depend on ah-fs-snapshots-traits (Layer 1) and ah-domain-types
+     - [ ] Document trait methods with expected semantics
+     - [ ] Document the relationship to FsSnapshotProvider (Layer 1 vs Layer 2)
+
+*** Verification
+     - test_name: test_starting_point_provider_trait_compiles
+       description: Trait definition compiles with all required bounds
+       test_type: unit (compile-time check)
+       mocks: none
+       status: pending
+
+     - test_name: just test-rust
+       description: All existing tests pass (no regressions)
+       test_type: meta (regression gate)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     The ah-starting-point crate is designed for standalone testability: it
+     depends only on ah-fs-snapshots-traits, ah-domain-types, and ah-repo.
+     This allows integration tests with real Git repos and in-memory AgentFS
+     without pulling in the REST server or CLI.
+
+*** Key Source Files
+     - crates/ah-starting-point/src/lib.rs
+     - crates/ah-starting-point/src/provider.rs
+
+*** Outstanding Tasks
+     - [ ] Update specs/Public/Repository-Layout.md with ah-starting-point crate
+
+** M2: In-Memory Test Provider via AgentFS FsCore
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Create a test helper that wires HostFsStartingPointProvider to an
+    AgentFS FsSnapshotProvider backed by AgentFS's in-memory FsCore mode.
+    This is a real integration — not a mock — exercising the full
+    Layer 2 → Layer 1 path with actual snapshot operations, but without
+    touching disk. Fast, deterministic, and runnable anywhere.
+
+*** Deliverables
+     - [ ] Instantiate AgentFS FsCore in memory-backed mode
+     - [ ] Wire AgentFsProvider as the FsSnapshotProvider
+     - [ ] Wire HostFsStartingPointProvider on top
+     - [ ] Expose a test constructor (e.g. StartingPointProvider::in_memory())
+     - [ ] Add to ah-starting-point as #[cfg(test)] or feature-gated test utility
+
+*** Verification
+     - test_name: test_in_memory_provider_list_empty
+       description: Empty provider returns empty list
+       test_type: integration (real in-memory AgentFS FsCore, no disk)
+       mocks: none — uses real AgentFS in-memory mode, not a mock
+       status: pending
+
+     - test_name: test_in_memory_provider_create_and_find
+       description: Creates a starting point and finds it by commit
+       test_type: integration (real in-memory AgentFS FsCore)
+       mocks: none
+       status: pending
+
+     - test_name: test_in_memory_provider_snapshot_round_trip
+       description: Full snapshot → branch → workspace cycle works in memory
+       test_type: integration (real in-memory AgentFS FsCore)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     AgentFS's FsCore supports a fully in-memory mode where all data lives
+     in RAM. This gives real CoW snapshot semantics without requiring ZFS,
+     Btrfs, or even Git on the test host. Living in ah-starting-point means
+     these tests run standalone without the REST server or CLI.
+
+*** Key Source Files
+     - crates/ah-starting-point/src/test_support.rs
+
+*** Outstanding Tasks
+
+** M3: Add Mutating Operations to Trait
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Extend the trait with mutating operations (create, delete, capture).
+
+*** Deliverables
+     - [ ] Add create_clean_clone() to trait (branch + VCS cleanup + snapshot)
+     - [ ] Add create_clean_build() to trait (from clone or prev build + build-command + snapshot)
+     - [ ] Add capture_dirty() to trait
+     - [ ] Add delete() to trait
+     - [ ] Add prepare_workspace() to trait
+     - [ ] Implement in in-memory test provider (ah-starting-point)
+
+*** Verification
+     - test_name: test_in_memory_provider_create_clean_clone
+       description: Provider creates clean clone with no build artifacts
+       test_type: integration (in-memory AgentFS + temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_in_memory_provider_create_clean_build
+       description: Provider creates clean build from clean clone
+       test_type: integration (in-memory AgentFS + temp git repo)
+       mocks: simulated build-command (trivial shell command, e.g. "echo built > flag")
+       status: pending
+
+     - test_name: test_in_memory_provider_capture_dirty
+       description: Provider captures dirty starting point
+       test_type: integration (in-memory AgentFS + temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_in_memory_provider_delete
+       description: Provider deletes starting point and frees resources
+       test_type: integration (in-memory AgentFS)
+       mocks: none
+       status: pending
+
+     - test_name: test_in_memory_provider_prepare_workspace
+       description: Provider prepares workspace from starting point
+       test_type: integration (in-memory AgentFS)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-starting-point/src/provider.rs
+
+*** Outstanding Tasks
+
+** M4: Define HostFsStartingPointProvider Struct
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Define the struct and basic delegation pattern without full implementation.
+    This establishes the bridge between Layer 2 (StartingPointProvider) and
+    Layer 1 (FsSnapshotProvider).
+
+    Existing code to study:
+    - crates/ah-fs-snapshots-traits/src/lib.rs: FsSnapshotProvider trait,
+      SnapshotRef type, PreparedWorkspace type — these are the Layer 1
+      types that HostFsStartingPointProvider wraps.
+    - crates/ah-fs-snapshots/src/lib.rs: provider_for() auto-detection
+      function that selects the best FsSnapshotProvider for a given path.
+
+*** Deliverables
+     - [ ] Define HostFsStartingPointProvider struct in ah-starting-point
+     - [ ] Accept FsSnapshotProvider as constructor parameter
+     - [ ] Define type mapping functions (SnapshotRef <-> StartingPoint)
+     - [ ] Implement list() with direct delegation
+
+*** Verification
+     - test_name: test_host_fs_provider_constructs
+       description: Provider can be constructed with in-memory FsSnapshotProvider (via AgentFS FsCore)
+       test_type: integration (real in-memory AgentFS FsCore)
+       mocks: none — uses real AgentFS in-memory mode
+       status: pending
+
+     - test_name: test_host_fs_provider_type_mapping
+       description: Type mapping functions work correctly
+       test_type: unit
+       mocks: none
+       status: pending
+
+     - test_name: just test-rust
+       description: All existing tests pass (no regressions)
+       test_type: meta (regression gate)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-starting-point/src/host_fs.rs
+
+*** Outstanding Tasks
+
+** M5: HostFsStartingPointProvider with Git Provider
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Complete the HostFsStartingPointProvider implementation using Git provider
+    as baseline. Git is always available, making this testable everywhere.
+
+*** Deliverables
+     - [ ] Implement all trait methods delegating to FsSnapshotProvider
+     - [ ] Integrate with Git provider specifically
+     - [ ] Add integration tests using Git provider
+
+*** Verification
+     - test_name: test_host_fs_provider_list_git
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Provider lists starting points with Git backend
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: none
+       status: pending
+
+     - test_name: test_host_fs_provider_create_clean_clone_git
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Provider creates clean clone (no build artifacts) with Git backend
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: simulated build-command ("echo built > flag")
+       status: pending
+
+     - test_name: test_host_fs_provider_create_clean_build_git
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Provider creates clean build from clean clone with Git backend
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: simulated build-command ("echo built > flag")
+       status: pending
+
+     - test_name: test_host_fs_provider_clean_clone_pristine_git
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Clean clone contains only VCS-tracked files (no build artifacts, editor configs, untracked files)
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: none
+       status: pending
+
+     - test_name: test_host_fs_provider_prepare_workspace_git
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Provider prepares writable workspace with Git backend
+       test_type: integration (real temp git repo + Git FsSnapshotProvider)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-starting-point/src/host_fs.rs
+     - crates/ah-starting-point/tests/host_fs.rs
+
+*** Outstanding Tasks
+
+** M6: HostFsStartingPointProvider with ZFS/Btrfs/AgentFS
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Add integration tests for non-Git providers. These tests are conditional
+    on provider availability.
+
+*** Deliverables
+     - [ ] Add conditional tests for ZFS provider
+     - [ ] Add conditional tests for Btrfs provider
+     - [ ] Add conditional tests for AgentFS provider
+     - [ ] Add CI job for ZFS tests (using ZFS test pool)
+     - [ ] Add CI job for Btrfs tests (using Btrfs loopback)
+
+*** Verification
+     - test_name: test_host_fs_provider_list_zfs
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Provider lists starting points on ZFS (conditional)
+       test_type: platform-conditional integration (requires ZFS test pool)
+       mocks: none
+       status: pending
+
+     - test_name: test_host_fs_provider_create_clean_clone_btrfs
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Provider creates clean clone on Btrfs (conditional)
+       test_type: platform-conditional integration (requires Btrfs loopback)
+       mocks: none
+       status: pending
+
+     - test_name: test_host_fs_provider_agentfs
+       file: crates/ah-starting-point/tests/host_fs.rs
+       description: Provider works with AgentFS backend (conditional)
+       test_type: platform-conditional integration (requires FUSE)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-starting-point/src/host_fs.rs
+     - crates/ah-starting-point/tests/host_fs.rs
+
+*** Outstanding Tasks
+     - [ ] Set up CI environment with ZFS test pool
+     - [ ] Set up CI environment with Btrfs loopback device
+
+** M7: Add StartingPoint Persistence to Local DB
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Store StartingPoint metadata in the local SQLite database for persistence
+    across process restarts. The database is a secondary index over the
+    filesystem provider (ZFS/Btrfs/AgentFS/Git) which remains the source of
+    truth for actual snapshot data. Backing snapshots may disappear at any
+    time (manual deletion, crash, external ZFS destroy, disk failure), so
+    all code that reads starting point records MUST handle missing backing
+    snapshots gracefully.
+
+    Self-healing: When any code path discovers that a starting point's
+    backing snapshot no longer exists, it sets a tombstone on the record
+    (status = 'tombstone', tombstoned_at = now). Tombstoned records are
+    excluded from normal queries but retained for diagnostics and audit.
+    A background retention policy (configurable, default 30 days) purges
+    tombstoned records after their retention period expires.
+
+*** Deliverables
+     - [ ] Add starting_points table to ah-state schema with tombstone support
+           (status column: 'active' | 'tombstone', tombstoned_at nullable timestamp)
+     - [ ] Implement CRUD operations for StartingPoint records
+     - [ ] All read paths must verify backing snapshot exists via FsSnapshotProvider;
+           set tombstone if missing (self-healing)
+     - [ ] Add indexes for efficient lookup by repo_url, commit
+     - [ ] Add retention_days config option (default: 30) for tombstoned records
+     - [ ] Implement purge_tombstoned_records(retention_days) for GC
+     - [ ] Migration script for existing databases
+     - [ ] Update specs/Public/State-Persistence.md with starting_points table
+     - [ ] Update specs/Public/Proposed-Database-Schema.md with starting_points table
+
+*** Verification
+     - test_name: test_db_starting_point_insert
+       file: crates/ah-state/src/starting_points.rs
+       description: Insert and retrieve starting point from database
+       test_type: integration (SQLite in-memory DB)
+       mocks: none
+       status: pending
+
+     - test_name: test_db_starting_point_find_by_commit
+       file: crates/ah-state/src/starting_points.rs
+       description: Find starting points by repository and commit
+       test_type: integration (SQLite in-memory DB)
+       mocks: none
+       status: pending
+
+     - test_name: test_db_starting_point_delete
+       file: crates/ah-state/src/starting_points.rs
+       description: Delete starting point removes record
+       test_type: integration (SQLite in-memory DB)
+       mocks: none
+       status: pending
+
+     - test_name: test_db_starting_point_tombstone_on_missing_snapshot
+       file: crates/ah-state/src/starting_points.rs
+       description: Reading a starting point whose backing snapshot is missing sets tombstone
+       test_type: integration (SQLite in-memory DB + FsSnapshotProvider)
+       mocks: FsSnapshotProvider stub returning "not found" for specific snapshot IDs — needed to simulate missing backing snapshots without real filesystem
+       status: pending
+
+     - test_name: test_db_starting_point_tombstone_excluded_from_queries
+       file: crates/ah-state/src/starting_points.rs
+       description: Tombstoned records are excluded from list/find operations
+       test_type: integration (SQLite in-memory DB)
+       mocks: none — uses tombstoned records created directly in-test via SQL
+       status: pending
+
+     - test_name: test_db_starting_point_purge_expired_tombstones
+       file: crates/ah-state/src/starting_points.rs
+       description: Tombstoned records older than retention period are purged
+       test_type: integration (SQLite in-memory DB)
+       mocks: none — uses artificially backdated tombstoned_at timestamps
+       status: pending
+
+     - test_name: test_db_migration_starting_points
+       file: crates/ah-state/tests/migrations.rs
+       description: Migration adds starting_points table correctly
+       test_type: integration (SQLite in-memory DB + migration runner)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     The starting_points table is a secondary index over the filesystem
+     provider. The provider owns the actual snapshot data; the database
+     stores metadata for fast queries. All read paths (list, find, get,
+     prepare_workspace) must verify the backing snapshot still exists and
+     tombstone the record if it doesn't. This self-healing approach avoids
+     the need for a separate reconciliation process, though ah gc also
+     performs a full reconciliation sweep.
+
+*** Key Source Files
+     - crates/ah-state/src/starting_points.rs
+     - crates/ah-state/migrations/
+
+*** Outstanding Tasks
+     - [ ] Update specs/Public/State-Persistence.md with starting_points table and tombstone semantics
+     - [ ] Update specs/Public/Proposed-Database-Schema.md with starting_points table
+
+** M8: Replace SnapshotCache with StartingPointProvider in REST Server
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Direct migration: replace the REST server's SnapshotCache with the new
+    StartingPointProvider abstraction. The existing test suite validates
+    correct behavior after the switch.
+
+    Existing code to modify:
+    - crates/ah-rest-server/src/executor.rs: TaskExecutor struct (line 251)
+      — replace snapshot_cache field with a StartingPointProvider.
+    - crates/ah-rest-server/src/executor.rs: constructors new()/with_options()
+      (lines 300, 321) — accept a StartingPointProvider instead of building
+      a SnapshotCache internally.
+    - crates/ah-rest-server/src/executor.rs: provision_workspace()
+      (lines 1286-1416) — rewrite to delegate to StartingPointProvider.
+    - crates/ah-rest-server/src/executor.rs: SnapshotCache struct
+      (lines 40-118) — remove entirely; its logic is now in the provider.
+
+*** Deliverables
+     - [ ] Add StartingPointProvider as a required field in TaskExecutor
+     - [ ] Rewrite provision_workspace() to use StartingPointProvider
+     - [ ] Remove SnapshotCache struct and its methods
+     - [ ] Update TaskExecutor constructors and all call sites
+     - [ ] Add ah-starting-point as dependency of ah-rest-server
+     - [ ] Update REST server tests to construct TaskExecutor with a provider
+
+*** Verification
+     - test_name: just test-rest-server
+       description: All existing REST server tests pass with provider-based path
+       test_type: meta (regression gate)
+       mocks: none
+       status: pending
+
+     - test_name: test_rest_executor_provision_via_provider
+       description: TaskExecutor delegates workspace provisioning to StartingPointProvider
+       test_type: integration (REST server + in-memory StartingPointProvider)
+       mocks: none — uses real in-memory StartingPointProvider (via AgentFS FsCore)
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-rest-server/src/executor.rs
+     - crates/ah-rest-server/Cargo.toml
+
+*** Outstanding Tasks
+
+** M9: REST Server Migration Cleanup and E2E Validation
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Verify the migration is complete: no references to the old SnapshotCache
+    remain, and end-to-end task creation works through the new provider path.
+
+*** Deliverables
+     - [ ] Verify no remaining references to SnapshotCache in the codebase
+     - [ ] Clean up any transitional code or TODO comments from M8
+     - [ ] Add end-to-end test for task creation through the provider path
+
+*** Verification
+     - test_name: test_rest_no_snapshot_cache_references
+       description: No references to old SnapshotCache remain in production code
+       test_type: unit (codebase grep/search check)
+       mocks: none
+       status: pending
+
+     - test_name: e2e_rest_task_creation_with_starting_point
+       description: End-to-end task creation works correctly through provider
+       test_type: e2e (full REST server + real filesystem)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-rest-server/src/executor.rs
+
+*** Outstanding Tasks
+
+   ---- Phase 2: Local Mode CLI Support ----
+
+
+   Goal: Expose starting point management through CLI commands for local mode
+   users. Each command is a separate milestone to allow incremental delivery.
+
+** M10: CLI Command - ah starting-points list
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Read-only command to list cached starting points. Minimal risk, good
+    first CLI integration point.
+
+*** Deliverables
+     - [ ] Implement ah starting-points list subcommand
+     - [ ] Display: ID, kind, repo, commit, size, age
+     - [ ] Support --json output format
+     - [ ] Support --repo filter
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_starting_points_list_empty
+       description: Command handles empty cache gracefully
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_starting_points_list_json
+       description: JSON output is valid and contains expected fields
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_starting_points_list_filter_repo
+       description: --repo filter works correctly
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/starting_points/list.rs
+
+*** Outstanding Tasks
+
+** M11: CLI Command - ah starting-points show
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Show detailed information about a specific starting point.
+
+*** Deliverables
+     - [ ] Implement ah starting-points show <ID> subcommand
+     - [ ] Display all metadata fields
+     - [ ] Show storage location and size breakdown
+     - [ ] Support --json output format
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_starting_points_show
+       description: Command displays starting point details
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_starting_points_show_not_found
+       description: Command handles missing starting point gracefully
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/starting_points/show.rs
+
+*** Outstanding Tasks
+
+** M12: CLI Command - ah starting-points create
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Create clean starting points (clone + build) from a commit.
+    By default creates both a clean clone snapshot and a clean build
+    snapshot. With --clone-only, creates only the clean clone.
+
+*** Deliverables
+     - [ ] Implement ah starting-points create subcommand
+     - [ ] Create clean clone snapshot (branch + VCS cleanup)
+     - [ ] Create clean build snapshot (run build-command on clone)
+     - [ ] Support --commit flag (default: HEAD)
+     - [ ] Support --build-command flag (default: from config)
+     - [ ] Support --clone-only flag (skip build, only create clean clone)
+     - [ ] Support --rebuild flag (start from clean clone, not prev build)
+     - [ ] Support --label flag for human-readable name
+     - [ ] Show progress during clone cleanup and build steps
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_starting_points_create_head
+       description: Creates clean clone and build snapshots from HEAD
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command ("echo built > flag")
+       status: pending
+
+     - test_name: test_cli_starting_points_create_specific_commit
+       description: Creates starting point from specific commit
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command
+       status: pending
+
+     - test_name: test_cli_starting_points_create_clone_only
+       description: --clone-only creates clean clone without building
+       test_type: integration (CLI + temp git repo)
+       mocks: none (no build step)
+       status: pending
+
+     - test_name: test_cli_starting_points_create_rebuild
+       description: --rebuild creates clean clone then builds from it
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command
+       status: pending
+
+     - test_name: test_cli_starting_points_create_with_build
+       description: Runs build command during creation
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command
+       status: pending
+
+     - test_name: test_cli_starting_points_create_advance_incremental
+       description: Advancing from commit X to X+N uses incremental build on previous clean build
+       test_type: integration (CLI + temp git repo with multiple commits)
+       mocks: simulated build-command
+       status: pending
+
+     - test_name: test_cli_starting_points_create_advance_clean_rebuild
+       description: --rebuild flag advances via clean clone path (VCS cleanup + fresh build)
+       test_type: integration (CLI + temp git repo with multiple commits)
+       mocks: simulated build-command
+       status: pending
+
+     - test_name: test_cli_starting_points_create_build_failure
+       description: Build-command failure during clean build creation reports error without leaving partial state
+       test_type: integration (CLI + temp git repo)
+       mocks: simulated build-command ("exit 1" — intentional failure)
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/starting_points/create.rs
+
+*** Outstanding Tasks
+
+** M13: CLI Command - ah starting-points delete
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Delete a starting point and reclaim storage.
+
+*** Deliverables
+     - [ ] Implement ah starting-points delete <ID> subcommand
+     - [ ] Support --force flag to skip confirmation
+     - [ ] Prevent deletion of in-use starting points
+     - [ ] Report reclaimed disk space
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_starting_points_delete
+       description: Deletes starting point and reports space reclaimed
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_starting_points_delete_in_use
+       description: Refuses to delete starting point in use by active session
+       test_type: integration (CLI + in-memory provider with active session)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/starting_points/delete.rs
+
+*** Outstanding Tasks
+
+** M14: CLI Command - ah starting-points capture
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Capture a dirty starting point from current working copy.
+
+*** Deliverables
+     - [ ] Implement ah starting-points capture subcommand
+     - [ ] Capture current workspace state including uncommitted changes
+     - [ ] Support --label flag
+     - [ ] Warn about large working copy size
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_starting_points_capture
+       description: Captures current workspace as dirty starting point
+       test_type: integration (CLI + temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_starting_points_capture_includes_uncommitted
+       description: Captured starting point includes uncommitted changes
+       test_type: integration (CLI + temp git repo with uncommitted changes)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_starting_points_capture_excludes_configured_paths
+       description: Dirty capture respects exclude config paths (for copy-based providers like Git)
+       test_type: integration (CLI + Git provider — only Git is affected by excludes)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/starting_points/capture.rs
+
+*** Outstanding Tasks
+
+** M15: Integrate --starting-point with ah task
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Allow task command to specify starting point for workspace provisioning.
+
+*** Deliverables
+     - [ ] Add --starting-point flag to ah task command
+     - [ ] Support values: clean, dirty, auto, <specific-id>
+     - [ ] Pass selection to task execution flow
+     - [ ] Document in CLI help
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_task_starting_point_clean
+       description: Task launches from clean starting point
+       test_type: integration (CLI + temp git repo + REST server)
+       mocks: simulated build-command
+       status: pending
+
+     - test_name: test_cli_task_starting_point_dirty
+       description: Task launches from dirty starting point
+       test_type: integration (CLI + temp git repo + REST server)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_task_starting_point_specific
+       description: Task launches from specific starting point ID
+       test_type: integration (CLI + temp git repo + REST server)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_task_from_snapshot
+       description: --from-snapshot flag launches task from a specific snapshot by ID
+       test_type: integration (CLI + temp git repo + REST server)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/task.rs
+
+*** Outstanding Tasks
+
+** M16: Integrate --starting-point with ah agent start
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Allow ah agent start (the command that launches an agent session directly)
+    to specify which starting point to use for workspace provisioning. This is
+    the local-mode counterpart to M15 (ah task, which goes through the REST
+    server). ah agent start provisions the workspace locally before launching
+    the agent process.
+
+*** Deliverables
+     - [ ] Add --starting-point flag to ah agent start command
+     - [ ] Support values: clean, dirty, auto, <specific-id>
+     - [ ] Provision workspace from selected starting point before launching agent
+     - [ ] Default to auto when flag is omitted
+     - [ ] Document in CLI help
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_agent_start_starting_point_clean
+       description: Agent session starts from clean starting point
+       test_type: integration (CLI + temp git repo + local provider)
+       mocks: simulated build-command
+       status: pending
+
+     - test_name: test_cli_agent_start_starting_point_dirty
+       description: Agent session starts from dirty starting point
+       test_type: integration (CLI + temp git repo + local provider)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_agent_start_starting_point_auto
+       description: Agent session auto-selects starting point by default
+       test_type: integration (CLI + temp git repo + local provider)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/agent/start.rs
+
+*** Outstanding Tasks
+
+** M17: TUI Dashboard - Starting Point Option in Launch Options
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Add a starting point selector to the TUI dashboard's Advanced Launch
+    Options dialog (AdvancedLaunchOptions in ah-tui). When creating a task
+    from the dashboard, users should be able to choose which starting point
+    mode to use (auto/clean/dirty) or select a specific starting point by ID.
+    This is the TUI counterpart to the CLI flags in M15 and M16.
+
+*** Deliverables
+     - [ ] Add starting_point field to AdvancedLaunchOptions struct
+     - [ ] Add starting point selector to launch options modal UI
+     - [ ] Support modes: auto (default), clean, dirty, specific ID
+     - [ ] Wire selected starting point into task launch parameters
+     - [ ] Show available starting points for the selected repo/branch
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_tui_launch_options_starting_point_default
+       description: Starting point defaults to auto in launch options
+       test_type: unit (TUI view model state)
+       mocks: none
+       status: pending
+
+     - test_name: test_tui_launch_options_starting_point_selection
+       description: User can select starting point mode in launch options
+       test_type: unit (TUI view model state transitions)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-tui/src/view_model/agents_selector_model.rs
+     - crates/ah-tui/src/view/launch_options_modal.rs
+     - crates/ah-tui/src/view_model/dashboard_model.rs
+
+*** Outstanding Tasks
+
+** M18: CLI Command - ah starting-points status
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Show cache status and statistics.
+
+*** Deliverables
+     - [ ] Implement ah starting-points status subcommand
+     - [ ] Display total cache size, count, oldest, most used
+     - [ ] Display per-repository breakdown
+     - [ ] Show cache health warnings
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_starting_points_status
+       description: Displays cache statistics
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_starting_points_status_warnings
+       description: Shows warnings for stale or oversized cache
+       test_type: integration (CLI + provider with old/large entries)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/starting_points/status.rs
+
+*** Outstanding Tasks
+
+   ---- Phase 3: Cost-Based Selection ----
+
+
+   Goal: Implement automatic starting point selection based on configurable
+   cost function. This phase can proceed in parallel with Phase 4/5.
+
+** M19: Track Starting Point Usage Statistics
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Extend StartingPoint to track usage for cost calculation.
+
+*** Deliverables
+     - [ ] Add last_used_at field to StartingPoint
+     - [ ] Add use_count field to StartingPoint
+     - [ ] Update statistics on each use
+     - [ ] Add DB columns and migration
+
+*** Verification
+     - test_name: test_starting_point_usage_tracking
+       description: Usage statistics are updated on each use
+       test_type: integration (SQLite in-memory DB)
+       mocks: none
+       status: pending
+
+     - test_name: test_db_migration_usage_stats
+       description: Migration adds usage columns correctly
+       test_type: integration (SQLite in-memory DB + migration runner)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-starting-point/src/usage.rs
+     - crates/ah-state/src/starting_points.rs
+
+*** Outstanding Tasks
+
+** M20: Implement Cost Function (Pure)
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Implement the cost calculation as a pure function for easy testing.
+
+*** Deliverables
+     - [ ] Define CostWeights struct with configurable weights
+     - [ ] Implement compute_cost(starting_point, weights) -> f64
+     - [ ] Document cost formula and weight semantics
+
+*** Verification
+     - test_name: test_cost_function_time_sensitive
+       description: High time weight prefers existing starting points
+       test_type: unit (pure function, no I/O)
+       mocks: none
+       status: pending
+
+     - test_name: test_cost_function_space_sensitive
+       description: High space weight prefers smaller starting points
+       test_type: unit (pure function)
+       mocks: none
+       status: pending
+
+     - test_name: test_cost_function_predictability_sensitive
+       description: High predictability weight prefers clean starting points
+       test_type: unit (pure function)
+       mocks: none
+       status: pending
+
+     - test_name: test_cost_function_weights_normalized
+       description: Cost function handles various weight combinations
+       test_type: unit (pure function)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-starting-point/src/cost.rs
+
+*** Outstanding Tasks
+
+** M21: Implement Auto Selection Algorithm
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Implement the algorithm that selects the best starting point using costs.
+
+*** Deliverables
+     - [ ] Implement select_starting_point_auto() function
+     - [ ] Consider: existing clean, existing dirty, create new clean
+     - [ ] Return selection with explanation (for logging/debugging)
+
+*** Verification
+     - test_name: test_auto_select_uses_existing_clean
+       description: Auto selects existing clean when cost is lowest
+       test_type: unit (algorithm testing)
+       mocks: StartingPointProvider stub — returns pre-configured list of starting points to test selection logic without real snapshots
+       status: pending
+
+     - test_name: test_auto_select_uses_dirty
+       description: Auto selects dirty when time weight is high and dirty exists
+       test_type: unit (algorithm testing)
+       mocks: StartingPointProvider stub
+       status: pending
+
+     - test_name: test_auto_select_creates_new
+       description: Auto triggers clean creation when no good options exist
+       test_type: unit (algorithm testing)
+       mocks: StartingPointProvider stub (returns empty list)
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-starting-point/src/auto_select.rs
+
+*** Outstanding Tasks
+
+** M22: Add Cost Weight Configuration
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Add configuration options for cost weights.
+
+*** Deliverables
+     - [ ] Add [starting-point.cost-weights] to config schema
+     - [ ] Add AH_STARTING_POINT_* environment variables
+     - [ ] Add --cost-weights CLI flag for override
+     - [ ] Document configuration options
+
+*** Verification
+     - test_name: test_config_cost_weights_from_file
+       description: Cost weights loaded from config file
+       test_type: unit (config parsing)
+       mocks: none
+       status: pending
+
+     - test_name: test_config_cost_weights_from_env
+       description: Environment variables override config file
+       test_type: unit (config parsing)
+       mocks: none
+       status: pending
+
+     - test_name: test_config_cost_weights_from_cli
+       description: CLI flags override environment variables
+       test_type: unit (config parsing)
+       mocks: none
+       status: pending
+
+     - test_name: test_config_starting_point_layering
+       description: Full config layering for starting-point section (mode, build-command, max-age, include-untracked, exclude) and cache sub-section (max-size, eviction-threshold, per-repo-quota, tombstone-retention) — config file < env var < CLI flag
+       test_type: unit (config parsing + layering)
+       mocks: none
+       status: pending
+
+     - test_name: test_repo_init_populates_build_command
+       description: ah repo init detects common build systems and populates [starting-point] build-command in the config file
+       test_type: integration (CLI + temp git repo with Makefile/Justfile/package.json)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-config-types/src/starting_point.rs
+     - crates/ah-starting-point/src/cost.rs
+
+*** Outstanding Tasks
+
+** M23: Integrate Auto Selection with Task Flow
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Wire auto selection into task execution flow.
+
+*** Deliverables
+     - [ ] Use auto selection when --starting-point auto (default)
+     - [ ] Log selection decision and reasoning
+     - [ ] Add telemetry for selection statistics
+
+*** Verification
+     - test_name: test_task_auto_selection_integration
+       description: Task execution uses auto selection by default
+       test_type: integration (full task flow + provider)
+       mocks: none
+       status: pending
+
+     - test_name: test_task_auto_selection_logs_decision
+       description: Selection decision is logged with reasoning
+       test_type: integration (task flow + log capture)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-starting-point/src/auto_select.rs
+     - crates/ah-rest-server/src/executor.rs
+     - crates/ah-cli/src/agent/start.rs
+
+*** Outstanding Tasks
+
+   ---- Phase 4: Devcontainer Sandbox Foundation ----
+
+
+   Goal: Develop devcontainer sandbox support for starting points in
+   containerized environments.
+
+   Key insight: Devcontainers just need standard Agent Harbor installation.
+   No special "agent environment" modules are required. The existing `ah`
+   binary includes all agent CLIs, and `ah health --self-check` provides
+   readiness checking.
+
+   Approach:
+   - Use any distro the user prefers (Ubuntu, Alpine, Fedora, etc.)
+   - Run standard AH installation script inside the container
+   - Runtime config (mounts, env vars, SSH forwarding) via devcontainer.json
+   - Health checking via `ah health` and REST API /health endpoints
+
+   Architecture: Each devcontainer runs its own REST access point with the
+   same StartingPointProvider + FsSnapshotProvider stack. The host creates
+   tasks by calling the container's REST API. Container lifecycle
+   (start/stop/pause/resume via CRIU) is managed independently.
+
+   Component layout:
+   - infra/devcontainer/: Reference devcontainer.json and install script
+   - tests/devcontainer-validation/: Integration tests
+
+** M24: Define Container Lifecycle Interface
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Define the abstract interface for managing container lifecycle
+    (start, stop, pause/resume via CRIU). This does NOT manage
+    starting points — the container's internal REST access point
+    handles that. This trait manages the container itself.
+
+*** Deliverables
+     - [ ] Extend ah-container-runtime with ContainerLifecycle trait
+     - [ ] Include: start(), stop(), pause(), resume(), is_running()
+     - [ ] Define ContainerConfig struct (image, mounts, ports, env)
+     - [ ] Support pause/resume via CRIU for checkpoint/restore
+     - [ ] Document trait semantics
+
+*** Verification
+     - test_name: test_container_lifecycle_trait_compiles
+       description: Trait definition compiles with required bounds
+       test_type: unit (compile-time check)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     The ContainerLifecycle trait extends the existing ah-container-runtime
+     abstraction (which already handles Docker/Podman/Incus) with lifecycle
+     management including CRIU-based checkpoint/restore.
+
+*** Key Source Files
+     - crates/ah-container-runtime/src/lifecycle.rs
+
+*** Outstanding Tasks
+
+** M25: Implement DockerContainerManager (Baseline)
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Implement ContainerManager for Docker/Podman. This manages container
+    lifecycle only; starting points are handled by the container's
+    internal REST access point.
+
+*** Deliverables
+     - [ ] Implement DockerContainerManager struct in ah-container-runtime
+     - [ ] Detect container runtime (Docker vs Podman)
+     - [ ] Implement start(), stop() via docker/podman CLI
+     - [ ] Implement pause(), resume() via CRIU (docker checkpoint/restore)
+     - [ ] Implement is_running() health check
+
+*** Verification
+     - test_name: test_docker_container_manager_lifecycle
+       description: Container start/stop works correctly
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: test_docker_container_pause_resume
+       description: CRIU-based pause/resume works
+       test_type: platform-conditional integration (requires Docker + CRIU)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-container-runtime/src/docker.rs
+     - crates/ah-container-runtime/src/lifecycle.rs
+
+*** Outstanding Tasks
+
+** M26: Devcontainer Lifecycle Manager
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Create the ah-devcontainer crate for devcontainer-specific lifecycle
+    management. Handles devcontainer.json parsing, image building, and
+    container lifecycle. Starting points are handled by the container's
+    internal REST access point (see M27).
+
+*** Deliverables
+     - [ ] Create crates/ah-devcontainer/ crate
+     - [ ] Parse devcontainer.json (image, build, containerEnv, mounts)
+     - [ ] Implement DevcontainerManager struct (wraps ContainerLifecycle from ah-container-runtime)
+     - [ ] Build devcontainer image from devcontainer.json spec
+     - [ ] Start container with correct mounts, env, and port forwarding
+     - [ ] Ensure REST access point port is exposed to host
+     - [ ] Cleanup on process exit via drop handler
+
+*** Verification
+     - test_name: test_devcontainer_parse_config
+       description: Parses devcontainer.json fields (unit test, no Docker needed)
+       test_type: unit (pure JSON parsing)
+       mocks: none
+       status: pending
+
+     - test_name: test_devcontainer_runtime_detection
+       description: Detects Docker/Podman correctly
+       test_type: integration (checks system binaries)
+       mocks: none
+       status: pending
+
+     - test_name: test_devcontainer_exec
+       description: Commands execute inside container
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: test_devcontainer_lifecycle
+       description: Container can be started, stopped, and cleaned up
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: test_devcontainer_file_transfer
+       description: Files copied to/from container correctly
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     The ah-devcontainer crate is designed for standalone testability:
+     devcontainer.json parsing is pure and can be unit tested without Docker.
+     Integration tests with real containers are conditional on Docker/Podman
+     availability. Depends on ah-container-runtime for the underlying
+     container operations.
+
+*** Key Source Files
+     - crates/ah-devcontainer/src/lib.rs
+     - crates/ah-devcontainer/src/config.rs
+     - crates/ah-devcontainer/src/manager.rs
+
+*** Outstanding Tasks
+     - [ ] Update specs/Public/Repository-Layout.md with ah-devcontainer crate
+
+** M27: Reference Devcontainer Configuration
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Create reference devcontainer.json that installs Agent Harbor via
+    the standard installation script. No special "agent environment"
+    modules - just standard AH installation.
+
+*** Deliverables
+     - [ ] Create reference devcontainer.json (any base image works)
+     - [ ] postCreateCommand runs standard AH install script
+     - [ ] Document recommended volume mounts for caches
+     - [ ] Document credential propagation via env/mounts
+     - [ ] Document how to verify with `ah health --self-check`
+
+*** Verification
+     - test_name: test_reference_devcontainer_opens
+       description: devcontainer up succeeds
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: test_ah_available_in_container
+       description: ah binary available and functional
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: test_ah_health_in_container
+       description: ah health --self-check passes
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     The reference devcontainer.json demonstrates the "standard installation"
+     approach. Projects can use any base image they prefer (Ubuntu, Alpine,
+     Fedora, etc.) and add AH via the install script. Credentials and caches
+     are runtime configuration via devcontainer.json, not baked into images.
+
+*** Key Source Files
+     - infra/devcontainer/reference/devcontainer.json
+     - scripts/install.sh (existing)
+
+*** Outstanding Tasks
+
+** M28: Devcontainer REST Access Point Bootstrap
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Ensure the REST access point starts automatically inside devcontainers
+    with the same StartingPointProvider + FsSnapshotProvider stack as on
+    bare metal. The host creates tasks by calling this REST API — no
+    RemoteStartingPointProvider is needed.
+
+*** Deliverables
+     - [ ] Configure REST access point auto-start in devcontainer entrypoint
+     - [ ] Verify StartingPointProvider works inside container filesystem
+     - [ ] Expose REST API port from container to host
+     - [ ] Health check via ah health --self-check inside container
+
+*** Verification
+     - test_name: test_devcontainer_access_point_starts
+       description: REST access point starts inside devcontainer
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: test_devcontainer_task_via_rest
+       description: Host can create tasks via container's REST API
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: test_devcontainer_starting_point_lifecycle
+       description: Starting points work inside container filesystem
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     The devcontainer runs the same ah binary with the same REST server.
+     No special remote provider is needed — the container is self-contained.
+
+*** Key Source Files
+     - crates/ah-devcontainer/src/bootstrap.rs
+     - infra/devcontainer/reference/devcontainer.json
+
+*** Outstanding Tasks
+
+** M29: Integrate Devcontainer with ah agent start
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Wire devcontainer sandbox into the agent start flow.
+
+*** Deliverables
+     - [ ] Add --sandbox devcontainer flag to ah agent start
+     - [ ] Ensure devcontainer is running (start if needed)
+     - [ ] Create task via the container's REST access point API
+     - [ ] Container's internal StartingPointProvider handles workspace management
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_agent_start_devcontainer
+       description: Agent starts inside devcontainer
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: test_agent_start_devcontainer_with_starting_point
+       description: Agent uses starting point inside container
+       test_type: platform-conditional integration (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: e2e_devcontainer_task_execution
+       description: Full task execution in devcontainer
+       test_type: platform-conditional e2e (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/agent/start.rs
+
+*** Outstanding Tasks
+
+** M30: Cross-Platform Devcontainer Validation
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Validate devcontainer sandbox on all platforms.
+
+*** Deliverables
+     - [ ] macOS Docker Desktop testing
+     - [ ] Windows WSL2/Docker Desktop testing
+     - [ ] Linux native Docker/Podman testing
+     - [ ] Document known platform quirks
+
+*** Verification
+     - test_name: test_devcontainer_macos
+       description: Devcontainer works on macOS
+       test_type: platform-conditional e2e (macOS + Docker Desktop)
+       mocks: none
+       status: pending
+
+     - test_name: test_devcontainer_windows
+       description: Devcontainer works on Windows WSL2
+       test_type: platform-conditional e2e (Windows + WSL2/Docker Desktop)
+       mocks: none
+       status: pending
+
+     - test_name: test_devcontainer_linux
+       description: Devcontainer works on Linux
+       test_type: platform-conditional e2e (Linux + Docker/Podman)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - tests/integration/devcontainer_validation.rs
+
+*** Outstanding Tasks
+
+   ---- Phase 5: VM Sandbox Foundation ----
+
+
+   Goal: Develop VM sandbox support across multiple orchestrators (Lima, QEMU/KVM,
+   Hyper-V, VirtualBox). Similar to terminal multiplexer support, we define a
+   generic trait and implement backends for each platform.
+
+   Key insight: VMs just need standard Agent Harbor installation, same as
+   devcontainers. Use any distro, run the standard install script, verify
+   with `ah health --self-check`. No special VM-specific "agent environment"
+   modules are required.
+
+   See [[file:VM-Orchestration/VM-Orchestration-Overview.md][VM-Orchestration-Overview.md]] for the full trait design.
+
+   Component layout:
+   - crates/ah-vm/: VmOrchestrator trait and backend implementations
+   - crates/ah-cli/src/vm/: ah vm commands
+   - tests/vm-validation/: Integration tests
+
+** M31: Define VmOrchestrator Trait
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Define the VmOrchestrator trait in ah-vm crate. This is the foundation
+    for all VM backend implementations.
+
+*** Deliverables
+     - [ ] Create crates/ah-vm/ crate
+     - [ ] Define VmOrchestrator trait per VM-Orchestration-Overview.md
+     - [ ] Define VmId, VmInfo, VmState, SshEndpoint types
+     - [ ] Define VmError enum
+     - [ ] Define VmCreateOptions, ExecOptions, ExecResult
+     - [ ] Document trait methods with expected semantics
+
+*** Verification
+     - test_name: test_vm_orchestrator_trait_compiles
+       description: Trait definition compiles with required bounds
+       test_type: unit (compile-time check)
+       mocks: none
+       status: pending
+
+     - test_name: just test-rust
+       description: All existing tests pass (no regressions)
+       test_type: meta (regression gate)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-vm/src/lib.rs
+     - crates/ah-vm/src/orchestrator.rs
+
+*** Outstanding Tasks
+     - [ ] Update specs/Public/Repository-Layout.md with ah-vm crate
+
+** M32: Implement MockVmOrchestrator (Test Helper)
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Implement a mock orchestrator for testing. Similar to InMemoryStartingPointProvider,
+    this enables unit tests without actual VMs.
+
+*** Deliverables
+     - [ ] Implement MockVmOrchestrator
+     - [ ] Simulate VM lifecycle (create, start, stop, delete)
+     - [ ] Simulate exec with configurable responses
+     - [ ] Track method calls for test assertions
+
+*** Verification
+     - test_name: test_mock_vm_orchestrator_lifecycle
+       description: Mock handles VM lifecycle correctly
+       test_type: unit
+       mocks: MockVmOrchestrator — purpose-built test double that simulates VM state transitions in memory; needed because real VM operations are slow and platform-dependent
+       status: pending
+
+     - test_name: test_mock_vm_orchestrator_exec
+       description: Mock exec returns configured responses
+       test_type: unit
+       mocks: MockVmOrchestrator
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-vm/src/mock.rs
+
+*** Outstanding Tasks
+
+** M33: VM Provisioning via Standard Install
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Document how to provision any VM for Agent Harbor using the standard
+    installation script. No special cloud-config or pre-built images required.
+
+*** Deliverables
+     - [ ] Document VM provisioning workflow (any distro + install.sh)
+     - [ ] Provide sample cloud-config that runs standard AH install
+     - [ ] Document SSH key setup for orchestrator access
+     - [ ] Document ZFS/Btrfs setup for snapshot support (optional)
+     - [ ] Verify with `ah health --self-check`
+
+*** Verification
+     - test_name: test_vm_manual_provision_alpine
+       description: Manual provisioning works on Alpine
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
+       status: pending
+
+     - test_name: test_vm_manual_provision_ubuntu
+       description: Manual provisioning works on Ubuntu
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
+       status: pending
+
+     - test_name: test_vm_ah_health_passes
+       description: ah health --self-check passes in VM
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     Users can provision any VM (Alpine, Ubuntu, Fedora, NixOS, etc.) and
+     run the standard AH install script. No pre-built images required,
+     though we may provide them for convenience.
+
+*** Key Source Files
+     - scripts/install.sh (existing)
+     - docs/vm-provisioning.md
+
+*** Outstanding Tasks
+
+*** Lima Backend (macOS)
+
+** M34: Implement LimaOrchestrator
+    :PROPERTIES:
+    :status: planned
+    :platforms: macOS
+    :END:
+
+    Implement VmOrchestrator trait for Lima (macOS). Full implementation
+    including detection, lifecycle, exec, and file transfer.
+
+*** Deliverables
+     - [ ] Implement LimaOrchestrator struct
+     - [ ] Implement is_available() - check for limactl
+     - [ ] Implement list_vms(), get_vm() via limactl list/info
+     - [ ] Implement create_vm(), start_vm(), stop_vm(), delete_vm()
+     - [ ] Implement exec() via limactl shell
+     - [ ] Implement copy_to_vm(), copy_from_vm() via limactl copy
+     - [ ] Implement ssh_endpoint() for direct SSH access
+
+*** Verification
+     - test_name: test_lima_orchestrator_available
+       description: LimaOrchestrator detects Lima installation
+       test_type: platform-conditional unit (macOS only — checks for limactl binary)
+       mocks: none
+       status: pending
+
+     - test_name: test_lima_orchestrator_lifecycle
+       description: VM lifecycle (create, start, stop, delete) works
+       test_type: platform-conditional integration (macOS + Lima)
+       mocks: none
+       status: pending
+
+     - test_name: test_lima_orchestrator_exec
+       description: Commands execute inside Lima VM
+       test_type: platform-conditional integration (macOS + Lima)
+       mocks: none
+       status: pending
+
+     - test_name: test_lima_orchestrator_file_transfer
+       description: Files copied to/from VM correctly
+       test_type: platform-conditional integration (macOS + Lima)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-vm/src/backends/lima.rs
+
+*** Outstanding Tasks
+
+** M35: VM REST Access Point Bootstrap
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Ensure the REST access point starts automatically inside VMs with
+    the same StartingPointProvider + FsSnapshotProvider stack. The host
+    creates tasks by calling the VM's REST API via its network endpoint.
+
+*** Deliverables
+     - [ ] Configure REST access point auto-start after VM provisioning
+     - [ ] Verify StartingPointProvider works inside VM filesystem (ZFS/Btrfs/AgentFS)
+     - [ ] Expose REST API port from VM to host (SSH tunnel or direct)
+     - [ ] Health check via ah health --self-check inside VM
+     - [ ] Works with any VmOrchestrator backend (Lima, QEMU, Hyper-V)
+
+*** Verification
+     - test_name: test_vm_access_point_starts
+       description: REST access point starts inside VM
+       test_type: platform-conditional integration (requires VM orchestrator)
+       mocks: none
+       status: pending
+
+     - test_name: test_vm_task_via_rest
+       description: Host can create tasks via VM's REST API
+       test_type: platform-conditional integration (requires VM orchestrator)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-vm/src/backends/lima.rs
+
+*** Outstanding Tasks
+
+** M36: Integrate VM with ah agent start
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Wire VM sandbox into the agent start flow.
+
+*** Deliverables
+     - [ ] Add --sandbox vm flag to ah agent start
+     - [ ] Add --vm-orchestrator flag (auto-detect or lima/qemu/hyperv)
+     - [ ] Add --vm-name flag to select specific VM
+     - [ ] Ensure VM is running before agent execution
+     - [ ] Create task via the VM's REST access point API
+     - [ ] VM's internal StartingPointProvider handles workspace management
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_agent_start_vm
+       description: Agent starts inside VM
+       test_type: platform-conditional integration (requires VM orchestrator)
+       mocks: none
+       status: pending
+
+     - test_name: test_agent_start_vm_with_starting_point
+       description: Agent uses starting point inside VM
+       test_type: platform-conditional integration (requires VM orchestrator)
+       mocks: none
+       status: pending
+
+     - test_name: e2e_vm_task_execution
+       description: Full task execution in VM
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/agent/start.rs
+
+*** Outstanding Tasks
+
+*** QEMU/KVM Backend (Linux)
+
+** M37: Implement QemuKvmOrchestrator
+    :PROPERTIES:
+    :status: planned
+    :platforms: linux
+    :END:
+
+    Implement VmOrchestrator trait for QEMU/KVM on Linux.
+
+*** Deliverables
+     - [ ] Implement QemuKvmOrchestrator struct
+     - [ ] Implement is_available() - check for qemu-system-* and KVM
+     - [ ] Implement lifecycle (create, start, stop, delete)
+     - [ ] Implement exec() via SSH
+     - [ ] Support cloud-init for provisioning
+
+*** Verification
+     - test_name: test_qemu_orchestrator_available
+       description: QemuKvmOrchestrator detects QEMU/KVM
+       test_type: platform-conditional unit (Linux only — checks for qemu-system-* and /dev/kvm)
+       mocks: none
+       status: pending
+
+     - test_name: test_qemu_orchestrator_lifecycle
+       description: VM lifecycle works
+       test_type: platform-conditional integration (Linux + QEMU/KVM)
+       mocks: none
+       status: pending
+
+     - test_name: test_qemu_orchestrator_exec
+       description: Commands execute inside QEMU VM
+       test_type: platform-conditional integration (Linux + QEMU/KVM)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-vm/src/backends/qemu_kvm.rs
+
+*** Outstanding Tasks
+     - [ ] Decide on libvirt vs direct qemu management
+
+*** Hyper-V Backend (Windows)
+
+** M38: Implement HyperVOrchestrator
+    :PROPERTIES:
+    :status: planned
+    :platforms: windows
+    :END:
+
+    Implement VmOrchestrator trait for Hyper-V on Windows.
+
+*** Deliverables
+     - [ ] Implement HyperVOrchestrator struct
+     - [ ] Implement is_available() - check for Hyper-V cmdlets
+     - [ ] Implement lifecycle via PowerShell (New-VM, Start-VM, Stop-VM, Remove-VM)
+     - [ ] Implement exec() via PowerShell Direct or SSH
+     - [ ] Support cloud-init via ISO injection
+
+*** Verification
+     - test_name: test_hyperv_orchestrator_available
+       description: HyperVOrchestrator detects Hyper-V
+       test_type: platform-conditional unit (Windows only — checks for Hyper-V cmdlets)
+       mocks: none
+       status: pending
+
+     - test_name: test_hyperv_orchestrator_lifecycle
+       description: VM lifecycle works
+       test_type: platform-conditional integration (Windows + Hyper-V)
+       mocks: none
+       status: pending
+
+     - test_name: test_hyperv_orchestrator_exec
+       description: Commands execute inside Hyper-V VM
+       test_type: platform-conditional integration (Windows + Hyper-V)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-vm/src/backends/hyperv.rs
+
+*** Outstanding Tasks
+     - [ ] Research PowerShell Direct vs SSH for exec
+
+*** CLI and Validation
+
+** M39: ah vm CLI Commands
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    CLI commands for VM management.
+
+*** Deliverables
+     - [ ] Implement ah vm list - list VMs across all orchestrators
+     - [ ] Implement ah vm start/stop/delete - lifecycle commands
+     - [ ] Auto-detect orchestrator based on platform
+     - [ ] Support --orchestrator flag for explicit selection
+     - [ ] Support --json output format
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_vm_list
+       description: Lists VMs across orchestrators
+       test_type: integration (CLI + MockVmOrchestrator)
+       mocks: MockVmOrchestrator — verifies CLI output format and orchestrator aggregation without real VMs
+       status: pending
+
+     - test_name: test_cli_vm_lifecycle
+       description: VM lifecycle commands work
+       test_type: integration (CLI + MockVmOrchestrator)
+       mocks: MockVmOrchestrator
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/vm/mod.rs
+
+*** Outstanding Tasks
+
+** M40: Cross-Platform VM Validation
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Validate VM sandbox on all platforms.
+
+*** Deliverables
+     - [ ] Lima validation on macOS
+     - [ ] QEMU/KVM validation on Linux
+     - [ ] Hyper-V validation on Windows
+     - [ ] Verify ah health --self-check passes in all VMs
+     - [ ] Document platform-specific quirks
+
+*** Verification
+     - test_name: test_vm_macos_lima
+       description: VM sandbox works on macOS with Lima
+       test_type: platform-conditional e2e (macOS + Lima)
+       mocks: none
+       status: pending
+
+     - test_name: test_vm_linux_qemu
+       description: VM sandbox works on Linux with QEMU/KVM
+       test_type: platform-conditional e2e (Linux + QEMU/KVM)
+       mocks: none
+       status: pending
+
+     - test_name: test_vm_windows_hyperv
+       description: VM sandbox works on Windows with Hyper-V
+       test_type: platform-conditional e2e (Windows + Hyper-V)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - tests/vm-validation/
+
+*** Outstanding Tasks
+
+*** Remote Provisioning and Pre-built Images
+
+** M41: Remote Provisioning Command
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Implement `ah executor provision` command to install Agent Harbor on
+    remote machines via SSH/WinRM and optionally enroll them as executors.
+
+*** Deliverables
+     - [ ] Implement ah executor provision --host <user@host>
+     - [ ] Detect remote OS (Linux distro, macOS, Windows)
+     - [ ] Install AH via appropriate method (curl | sh, winget, etc.)
+     - [ ] Optional --setup-zfs/--setup-btrfs for snapshot support
+     - [ ] Optional --enroll --access-point <url> for executor enrollment
+     - [ ] Verify with remote `ah health --self-check`
+     - [ ] Support SSH for all platforms (including Windows OpenSSH)
+     - [ ] Support WinRM for Windows targets (--winrm flag)
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_provision_linux_ssh
+       description: Provisions Linux machine via SSH
+       test_type: platform-conditional e2e (requires accessible Linux target)
+       mocks: none
+       status: pending
+
+     - test_name: test_provision_macos_ssh
+       description: Provisions macOS machine via SSH
+       test_type: platform-conditional e2e (requires accessible macOS target)
+       mocks: none
+       status: pending
+
+     - test_name: test_provision_windows_ssh
+       description: Provisions Windows machine via SSH (OpenSSH)
+       test_type: platform-conditional e2e (requires accessible Windows target with OpenSSH)
+       mocks: none
+       status: pending
+
+     - test_name: test_provision_windows_winrm
+       description: Provisions Windows machine via WinRM
+       test_type: platform-conditional e2e (requires accessible Windows target with WinRM)
+       mocks: none
+       status: pending
+
+     - test_name: test_provision_with_enrollment
+       description: Provisions and enrolls as executor
+       test_type: platform-conditional e2e (requires accessible target + REST access point)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     See [[file:Multi-OS-Testing.md][Multi-OS-Testing.md]] for executor enrollment details
+     and [[file:Executor-Enrollment.md][Executor-Enrollment.md]] for enrollment protocol.
+
+*** Key Source Files
+     - crates/ah-cli/src/executor/provision.rs
+
+*** Outstanding Tasks
+
+** M42: Pre-built ZFS Images with Packer
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Create Packer templates for building ZFS-enabled VM images that provide
+    optimal out-of-box experience for users who want fast filesystem snapshots.
+
+*** Deliverables
+     - [ ] Create Packer template for Alpine + ZFS
+     - [ ] Create Packer template for Ubuntu + ZFS
+     - [ ] Output formats: QCOW2, VHD, VMDK
+     - [ ] ZFS pool pre-configured for workspace snapshots
+     - [ ] Agent Harbor pre-installed and verified
+     - [ ] SSH hardened (key-only auth)
+     - [ ] CI workflow to rebuild on each AH release
+     - [ ] Publish to GHCR and direct downloads with SHA256SUMS
+
+*** Verification
+     - test_name: test_packer_build_alpine
+       description: Packer builds Alpine ZFS image
+       test_type: platform-conditional e2e (requires Packer + VM orchestrator)
+       mocks: none
+       status: pending
+
+     - test_name: test_packer_build_ubuntu
+       description: Packer builds Ubuntu ZFS image
+       test_type: platform-conditional e2e (requires Packer + VM orchestrator)
+       mocks: none
+       status: pending
+
+     - test_name: test_image_boots_and_ah_works
+       description: Built image boots and ah health passes
+       test_type: platform-conditional e2e (requires VM orchestrator)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     Images are optional conveniences for users who want optimal snapshot
+     performance without manual ZFS setup. The standard installation
+     approach (any distro + install script) remains the primary method.
+
+*** Key Source Files
+     - infra/packer/alpine-zfs.pkr.hcl
+     - infra/packer/ubuntu-zfs.pkr.hcl
+     - .github/workflows/packer-images.yml
+
+*** Outstanding Tasks
+
+   ---- Phase 6: Cross-Environment Delta Application ----
+
+
+   Goal: Handle scenarios where the execution environment differs
+   significantly from the host in architecture, OS, or distribution
+   (e.g., ARM Mac with x86 Linux VM, macOS host with Linux devcontainer,
+   Ubuntu host with Alpine guest). In these cases, dirty mode cannot be
+   used — only VCS-tracked files are transferred via delta application.
+
+** M43: Implement Ancestor Commit Search
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Create the ah-workspace-delta crate and implement ancestor commit search.
+    This crate handles delta computation and application with excellent
+    standalone testability — tests create temporary git repos with known
+    history and verify round-trip delta application.
+
+    IMPORTANT: All VCS operations in this crate MUST go through the ah-repo
+    crate's VCS abstractions (crates/ah-repo/). Never call git/hg/etc
+    commands directly. This ensures multi-VCS support and testability.
+
+*** Deliverables
+     - [ ] Create crates/ah-workspace-delta/ crate
+     - [ ] Depend on ah-repo for ALL VCS operations, ah-starting-point for provider queries
+     - [ ] Implement find_nearest_ancestor_with_starting_point()
+     - [ ] Use ah-repo's commit traversal for ancestor search
+     - [ ] Handle merge commits (multiple parents)
+     - [ ] Return None if no ancestor has cached starting point
+
+*** Verification
+     - test_name: test_ancestor_search_linear_history
+       description: Finds ancestor in linear git history
+       test_type: integration (temp git repo with known history)
+       mocks: StartingPointProvider stub — returns pre-configured starting points for specific commits to test ancestor traversal without real snapshots
+       status: pending
+
+     - test_name: test_ancestor_search_with_merges
+       description: Handles merge commits correctly
+       test_type: integration (temp git repo with merge history)
+       mocks: StartingPointProvider stub
+       status: pending
+
+     - test_name: test_ancestor_search_no_match
+       description: Returns None when no ancestor has starting point
+       test_type: integration (temp git repo)
+       mocks: StartingPointProvider stub (returns empty for all commits)
+       status: pending
+
+     - test_name: test_cross_env_dirty_mode_rejected
+       description: Dirty mode is rejected when host and target environment differ in arch/OS/distro
+       test_type: unit (environment comparison logic)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     The ah-workspace-delta crate is designed for standalone integration
+     testing: tests create temporary git repos with known commit histories,
+     compute deltas, apply them, and verify the result matches the expected
+     working copy state. No REST server or CLI needed.
+
+*** Key Source Files
+     - crates/ah-workspace-delta/src/lib.rs
+     - crates/ah-workspace-delta/src/ancestor.rs
+
+*** Outstanding Tasks
+     - [ ] Update specs/Public/Repository-Layout.md with ah-workspace-delta crate
+
+** M44: Implement Working Copy Delta Computation
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Compute the delta from ancestor commit to current working copy state.
+    The delta has three (optionally four) layers: committed changes
+    (ancestor..HEAD), staged changes, unstaged changes, and optionally
+    untracked files (controlled by include-untracked config).
+
+    All VCS operations (diff, status, staging area inspection, untracked
+    file enumeration) MUST use the ah-repo crate's VCS abstractions
+    (crates/ah-repo/) — never call git commands directly. This ensures
+    multi-VCS support and testability.
+
+*** Deliverables
+     - [ ] Compute commit delta (ancestor..HEAD) as patch via ah-repo
+     - [ ] Capture staged changes as separate patch layer
+     - [ ] Capture unstaged tracked file changes as separate patch layer
+     - [ ] Optionally enumerate and bundle untracked files (non-VCS-ignored)
+     - [ ] Combine layers into single applicable delta
+     - [ ] Handle binary files appropriately
+     - [ ] Respect include-untracked config option
+
+*** Verification
+     - test_name: test_delta_computation_commits_only
+       description: Computes delta for committed changes only (no working copy modifications)
+       test_type: integration (temp git repo via ah-repo VCS abstractions)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_computation_staged_changes
+       description: Staged changes are captured as a separate delta layer
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_computation_unstaged_changes
+       description: Unstaged tracked file changes are captured as a separate delta layer
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_computation_staged_and_unstaged
+       description: Both staged and unstaged changes are captured correctly when present simultaneously
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_computation_with_untracked_enabled
+       description: Untracked non-ignored files are included when include-untracked is true
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_computation_with_untracked_disabled
+       description: Untracked files are excluded when include-untracked is false (default)
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_computation_multi_commit_gap
+       description: Delta correctly spans multiple commits between ancestor and HEAD
+       test_type: integration (temp git repo with multiple commits)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_round_trip
+       description: Applying delta to ancestor produces working copy state
+       test_type: integration (temp git repo — compute delta, apply to clone, verify match)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_round_trip_staged_unstaged
+       description: Round-trip preserves staged vs unstaged distinction
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     All VCS interactions go through ah-repo VCS abstractions.
+
+*** Key Source Files
+     - crates/ah-workspace-delta/src/compute.rs
+     - crates/ah-repo/src/repo.rs
+
+*** Outstanding Tasks
+
+** M45: Implement Delta Application (Local)
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Apply computed delta to a starting point on the same machine.
+    Application proceeds in order: committed changes first, then staged
+    changes, then unstaged changes, then untracked files.
+
+    All VCS operations (patch application, file operations) MUST use
+    the ah-repo crate's VCS abstractions.
+
+*** Deliverables
+     - [ ] Implement apply_delta_to_starting_point()
+     - [ ] Apply commit patches via ah-repo VCS abstractions
+     - [ ] Apply staged changes patch
+     - [ ] Apply unstaged changes patch
+     - [ ] Copy untracked files (when included in delta)
+     - [ ] Handle conflicts gracefully with per-layer reporting
+
+*** Verification
+     - test_name: test_delta_application_clean
+       description: Delta applies cleanly to ancestor starting point
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_application_multi_commit
+       description: Delta spanning multiple commits applies correctly
+       test_type: integration (temp git repo with multiple commits)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_application_staged_changes
+       description: Staged changes layer applies after committed changes
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_application_unstaged_changes
+       description: Unstaged changes layer applies after staged changes
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_application_untracked_files
+       description: Untracked files are copied when included in delta
+       test_type: integration (temp git repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_application_conflict
+       description: Conflict is reported with useful message indicating which layer failed
+       test_type: integration (temp git repo with conflicting changes)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+     All VCS interactions go through ah-repo VCS abstractions.
+
+*** Key Source Files
+     - crates/ah-workspace-delta/src/apply.rs
+     - crates/ah-repo/src/repo.rs
+
+*** Outstanding Tasks
+
+** M46: Implement Delta Application (Remote)
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Apply delta inside container/VM. The host sends the delta to the
+    environment's REST access point, which applies it locally using
+    the same code path as local delta application.
+
+*** Deliverables
+     - [ ] REST API endpoint for receiving and applying deltas
+     - [ ] Apply delta via ah-repo VCS abstractions inside the environment
+     - [ ] Handle conflicts and report back via REST response
+     - [ ] Clean up after application
+
+*** Verification
+     - test_name: test_delta_application_in_container
+       description: Delta applies inside devcontainer
+       test_type: platform-conditional e2e (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+     - test_name: test_delta_application_in_vm
+       description: Delta applies inside Lima VM
+       test_type: platform-conditional e2e (macOS + Lima)
+       mocks: none
+       status: pending
+
+     - test_name: test_cross_env_delta_application
+       description: Delta from host applies in environment with different OS/arch
+       test_type: platform-conditional e2e (requires cross-architecture VM or container)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-workspace-delta/src/apply.rs
+     - crates/ah-rest-server/src/delta.rs
+
+*** Outstanding Tasks
+
+** M47: Run Build Command After Delta Application
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    After applying a delta to a starting point, run the user-configured
+    build command to warm caches. We do NOT attempt to detect build systems
+    or compute minimal rebuilds — there are too many build systems and the
+    user knows best what command to run. The build command is configured
+    via [starting-point] build-command in the config file, which can be
+    populated by `ah repo init`.
+
+*** Deliverables
+     - [ ] After delta application, run the configured build-command
+     - [ ] Skip if no build-command is configured (delta-only mode)
+     - [ ] Stream build output to log, show progress indicator
+     - [ ] On failure, report error but keep the delta-applied workspace
+     - [ ] Snapshot the result after successful build
+
+*** Verification
+     - test_name: test_delta_then_build_command_runs
+       description: Configured build command runs after delta application
+       test_type: integration (temp git repo + delta apply)
+       mocks: simulated build-command ("echo built > flag")
+       status: pending
+
+     - test_name: test_delta_no_build_command_skips
+       description: No build command configured means delta-only, no error
+       test_type: integration (temp git repo + delta apply)
+       mocks: none (no build-command configured)
+       status: pending
+
+     - test_name: test_delta_build_failure_keeps_workspace
+       description: Build failure does not discard the delta-applied workspace
+       test_type: integration (temp git repo + delta apply)
+       mocks: simulated build-command ("exit 1" — intentional failure)
+       status: pending
+
+*** Implementation Details
+     The build command is intentionally opaque — the user provides the
+     exact command (e.g. "just build", "cargo build", "npm ci && npm run build").
+     Build systems already handle incrementality themselves when caches are
+     warm from the ancestor starting point.
+
+*** Key Source Files
+     - crates/ah-workspace-delta/src/build.rs
+     - crates/ah-starting-point/src/host_fs.rs
+
+*** Outstanding Tasks
+
+   ---- Phase 7: Polish and Documentation ----
+
+
+   Goal: Final polish, comprehensive documentation, and diagnostics.
+
+** M48: CLI Command - ah gc --starting-points
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+*** Deliverables
+     - [ ] Implement ah gc --starting-points subcommand
+     - [ ] Full reconciliation sweep: verify all records against backing snapshots
+           via FsSnapshotProvider, tombstone any with missing snapshots
+     - [ ] Purge tombstoned records past their retention period (calls M7's
+           purge_tombstoned_records with configured tombstone-retention)
+     - [ ] Remove orphaned starting points (no associated repository)
+     - [ ] Remove starting points older than configured max-age
+     - [ ] Detect and remove corrupted or incomplete starting points
+           (e.g. partial snapshots from interrupted create operations)
+     - [ ] Report space reclaimed (broken down by category)
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_gc_starting_points
+       description: Garbage collection removes old starting points
+       test_type: integration (CLI + in-memory provider with expired entries)
+       mocks: none
+       status: pending
+
+     - test_name: test_lru_eviction_enforces_cache_limits
+       description: LRU eviction triggers when cache exceeds eviction-threshold, evicts least-recently-used entries
+       test_type: integration (provider with entries exceeding threshold)
+       mocks: none
+       status: pending
+
+     - test_name: test_gc_skips_in_use_starting_points
+       description: GC and eviction never remove starting points currently in use by active sessions
+       test_type: integration (provider with active session references)
+       mocks: none
+       status: pending
+
+     - test_name: test_gc_removes_stale_by_max_age
+       description: GC removes starting points older than the configured max-age threshold
+       test_type: integration (provider with artificially backdated entries)
+       mocks: none
+       status: pending
+
+     - test_name: test_gc_enforces_per_repo_quota
+       description: Eviction triggers when a single repository's starting points exceed per-repo-quota, evicts oldest entries for that repo
+       test_type: integration (provider with entries exceeding per-repo-quota)
+       mocks: none
+       status: pending
+
+     - test_name: test_gc_purges_expired_tombstones
+       description: GC command purges tombstoned records past the configured tombstone-retention period; records within retention are kept
+       test_type: integration (CLI + provider with tombstoned records at various ages)
+       mocks: none — uses artificially backdated tombstoned_at timestamps
+       status: pending
+
+     - test_name: test_gc_full_sweep_tombstones_missing_snapshots
+       description: GC performs a full reconciliation sweep — checks all active records against backing snapshots via FsSnapshotProvider and tombstones any whose backing snapshot is missing
+       test_type: integration (CLI + provider with records pointing to deleted snapshots)
+       mocks: FsSnapshotProvider stub returning "not found" for specific snapshot IDs — needed to simulate missing backing snapshots without real filesystem deletions
+       status: pending
+
+     - test_name: test_gc_removes_orphaned_starting_points
+       description: GC removes starting points whose associated repository no longer exists in the configuration
+       test_type: integration (CLI + provider with starting points referencing a removed repo)
+       mocks: none
+       status: pending
+
+     - test_name: test_gc_removes_corrupted_starting_points
+       description: GC detects and removes corrupted or incomplete starting points (e.g. partial snapshots from interrupted create operations)
+       test_type: integration (CLI + provider with incomplete snapshot metadata)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/gc.rs
+
+*** Outstanding Tasks
+
+** M49: Extend ah health with --starting-points
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    Extend the existing ah health command with starting point diagnostics.
+    No new command — this adds a flag to the existing health check.
+
+*** Deliverables
+     - [ ] Add --starting-points flag to ah health command
+     - [ ] Check cache directory exists and is writable
+     - [ ] Check provider availability
+     - [ ] Report stale or corrupted starting points
+     - [ ] Provide remediation suggestions
+     - [ ] Update specs/Public/CLI.md
+
+*** Verification
+     - test_name: test_cli_health_starting_points
+       description: Health command reports starting point diagnostics correctly
+       test_type: integration (CLI + in-memory provider)
+       mocks: none
+       status: pending
+
+     - test_name: test_cli_health_starting_points_tombstone_report
+       description: Health check reports count of tombstoned starting points (backing snapshots missing) as a warning
+       test_type: integration (CLI + provider with tombstoned records in DB)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - crates/ah-cli/src/health/mod.rs
+     - crates/ah-cli/src/health/starting_points.rs
+
+*** Outstanding Tasks
+
+** M50: Comprehensive Documentation
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+*** Deliverables
+     - [ ] User guide for starting points
+     - [ ] Configuration reference
+     - [ ] Troubleshooting guide
+     - [ ] Architecture documentation for developers
+
+*** Verification
+     - test_name: verify_docs_links_valid
+       description: All documentation links are valid
+       test_type: unit (link validation — no network, checks relative paths exist)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - docs/starting-points.md
+
+*** Outstanding Tasks
+
+** M51: E2E Test - Local Mode Workflow
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    End-to-end test for local mode starting point workflow.
+
+*** Deliverables
+     - [ ] Test creates starting point from current state
+     - [ ] Test launches task from starting point
+     - [ ] Test verifies workspace isolation
+     - [ ] Test verifies cleanup after task completion
+
+*** Verification
+     - test_name: e2e_starting_points_local_workflow
+       description: Complete local mode starting point workflow
+       test_type: e2e (full CLI + real filesystem)
+       mocks: simulated build-command
+       status: pending
+
+     - test_name: e2e_multi_agent_starting_point_sharing
+       description: Multiple agents launched from the same starting point each get isolated workspace branches; verifies the build command executes only once and all agents share the resulting snapshot
+       test_type: e2e (full CLI + real filesystem + multiple agent processes)
+       mocks: simulated build-command (writes unique marker file — test asserts marker created exactly once)
+       status: pending
+
+     - test_name: e2e_concurrent_starting_point_access
+       description: Concurrent task launches from the same starting point do not corrupt shared state
+       test_type: e2e (full CLI + real filesystem + concurrent processes)
+       mocks: simulated build-command
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - tests/integration/starting_points_local.rs
+
+*** Outstanding Tasks
+
+** M52: E2E Test - REST Server Workflow
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    End-to-end test for REST server starting point workflow.
+
+*** Deliverables
+     - [ ] Test creates starting point via REST API
+     - [ ] Test lists starting points via REST API
+     - [ ] Test creates task with starting point selection
+     - [ ] Test verifies task uses correct starting point
+
+*** Verification
+     - test_name: e2e_starting_points_rest_workflow
+       description: Complete REST server starting point workflow
+       test_type: e2e (full REST server + real filesystem)
+       mocks: simulated build-command
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - tests/integration/starting_points_rest.rs
+
+*** Outstanding Tasks
+
+** M53: E2E Test - Devcontainer Workflow
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    End-to-end test for devcontainer starting point workflow.
+
+*** Deliverables
+     - [ ] Test launches devcontainer
+     - [ ] Test creates starting point inside container
+     - [ ] Test runs task inside container from starting point
+     - [ ] Test verifies container cleanup
+
+*** Verification
+     - test_name: e2e_starting_points_devcontainer_workflow
+       description: Complete devcontainer starting point workflow
+       test_type: platform-conditional e2e (requires Docker or Podman)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - tests/integration/starting_points_devcontainer.rs
+
+*** Outstanding Tasks
+
+** M54: E2E Test - Lima VM Workflow
+    :PROPERTIES:
+    :status: planned
+    :platforms: macOS
+    :END:
+
+    End-to-end test for Lima VM starting point workflow.
+
+*** Deliverables
+     - [ ] Test uses existing Lima VM
+     - [ ] Test creates starting point inside VM
+     - [ ] Test runs task inside VM from starting point
+     - [ ] Test verifies workspace isolation in VM
+
+*** Verification
+     - test_name: e2e_starting_points_vm_workflow
+       description: Complete Lima VM starting point workflow
+       test_type: platform-conditional e2e (macOS + Lima)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - tests/integration/starting_points_vm.rs
+
+*** Outstanding Tasks
+
+** M55: E2E Test - Cross-Environment Workflow
+    :PROPERTIES:
+    :status: planned
+    :platforms: all
+    :END:
+
+    End-to-end test for cross-environment delta application (dirty mode
+    disabled, only VCS-tracked files transferred).
+
+*** Deliverables
+     - [ ] Test runs with host and guest that differ in OS or arch
+     - [ ] Test verifies dirty mode is rejected for cross-environment scenario
+     - [ ] Test computes delta on host (VCS-tracked files only)
+     - [ ] Test applies delta inside target environment
+     - [ ] Test verifies build command runs after delta application
+
+*** Verification
+     - test_name: e2e_starting_points_cross_env_workflow
+       description: Complete cross-environment starting point workflow
+       test_type: platform-conditional e2e (requires cross-architecture VM or container)
+       mocks: none
+       status: pending
+
+*** Implementation Details
+
+*** Key Source Files
+     - tests/integration/starting_points_cross_env.rs
+
+*** Outstanding Tasks
+     - [ ] Set up CI environment for cross-environment testing
+
+* Test Strategy & Tooling
+
+** Test Type Classification
+
+   Every test in this status file is classified with a test_type and mocks field:
+
+   - *unit*: Pure logic, no I/O, no external dependencies. Fast and deterministic.
+   - *integration*: Exercises real components together (DB, filesystem, git repos)
+     but contained within a single process or temp directory.
+   - *e2e*: Full system exercise — CLI → REST server → provider → filesystem.
+   - *platform-conditional*: Requires specific platform resources (Docker, Lima,
+     ZFS, Hyper-V, etc.). Skipped gracefully when unavailable.
+   - *meta*: Regression gates (e.g. "just test-rust") rather than functional tests.
+
+** Mock and Test Double Strategy
+
+   We use three categories of test doubles (prefer real implementations where feasible):
+
+   1. *In-memory AgentFS FsCore*: Real implementation, not a mock. AgentFS's FsCore
+      supports a fully in-memory mode providing real CoW snapshot semantics without
+      requiring ZFS, Btrfs, or disk access. Used throughout M2-M5 for the full
+      Layer 2 → Layer 1 integration path.
+
+   2. *Simulated build-commands*: Trivial shell commands that stand in for real build
+      systems. E.g. "echo built > flag" (success) or "exit 1" (failure). Used to
+      test build-command integration without real compilers.
+
+   3. *Purpose-built stubs/mocks*:
+      - *StartingPointProvider stub*: Returns pre-configured starting point lists
+        for algorithm testing (M21 auto-selection, M43 ancestor search). Needed
+        because these tests verify selection/traversal logic, not snapshot operations.
+      - *MockVmOrchestrator*: Simulates VM state transitions in memory for VM CLI
+        tests (M39). Needed because real VM operations are slow and platform-dependent.
+      - *FsSnapshotProvider stub*: Returns "not found" for specific snapshot IDs
+        to test tombstone self-healing (M7). Needed to simulate missing backing
+        snapshots without deleting real filesystem snapshots.
+
+** Unit Tests
+   - Rust unit tests with cargo test for all core abstractions
+   - Type serialization/deserialization tests
+   - Cost function and selection algorithm tests
+   - Configuration parsing tests
+
+** Integration Tests
+   - HostFsStartingPointProvider with Git backend (always available)
+   - HostFsStartingPointProvider with ZFS/Btrfs/AgentFS (conditional on environment)
+   - REST server integration with StartingPointProvider
+   - CLI command integration tests
+
+** Platform-Specific Tests
+   - Devcontainer tests require Docker or Podman
+   - Lima VM tests require macOS with Lima installed
+   - ZFS tests require ZFS test pool
+   - Btrfs tests require Btrfs loopback device
+
+** Performance Tests
+   - Snapshot creation/restoration latency
+   - Workspace preparation time
+   - Cache eviction efficiency
+   - VM boot time and disk throughput
+
+** Security Tests
+   - Container/VM port exposure validation
+   - SSH hardening verification
+   - Workspace isolation verification
+
+** Tools
+   - cargo test for Rust components
+   - just test-rust for full test suite
+   - pytest for complex test harnesses
+   - nmap for security scanning
+   - GitHub Actions for CI (Linux + macOS runners)
+
+* Risks & Mitigations
+
+** Technical Risks
+
+*** REST Server Migration Risk
+    - Risk: Refactoring SnapshotCache could break existing functionality
+    - Mitigation: Direct replacement validated by existing test suite
+    - Mitigation: The new StartingPointProvider is tested independently (M0-M6) before integration
+
+*** Lima/QEMU Compatibility
+    - Risk: Lima/QEMU version differences across macOS versions
+    - Mitigation: Pin versions in flake.nix
+    - Mitigation: Test against multiple macOS versions in CI
+
+*** Container Runtime Variability
+    - Risk: Docker vs Podman behavior differences
+    - Mitigation: Abstract via ContainerRuntime enum
+    - Mitigation: Test both runtimes in CI
+
+*** ZFS/Btrfs Availability
+    - Risk: Not all test environments have ZFS/Btrfs
+    - Mitigation: Git provider always available as baseline
+    - Mitigation: Conditional tests skip gracefully when unavailable
+
+** Operational Risks
+
+*** macOS CI Resource Constraints
+    - Risk: macOS runners are limited and expensive
+    - Mitigation: Use efficient image compression
+    - Mitigation: Parallelize tests where possible
+    - Mitigation: Cache VM images between runs
+
+*** Network Reliability
+    - Risk: Image downloads may fail
+    - Mitigation: Implement retry logic with exponential backoff
+    - Mitigation: Support offline/cached workflows
+
+* Parallelization Notes
+
+** Independent Tracks
+
+   The following tracks can proceed in parallel:
+
+   - Phase 1 (Extract & Generalize): Foundation work, no external dependencies
+   - Phase 2 (CLI Support): Can start after M5 completes
+   - Phase 3 (Cost Selection): Can proceed independently after M3
+   - Phase 4 (Devcontainer): Requires Phase 1 complete (M0-M9); starts with M24 (container lifecycle trait)
+   - Phase 5 (VM Sandbox): Requires Phase 1 complete; starts with M31 (VmOrchestrator trait)
+
+** Within-Phase Parallelization
+
+   - M4-M6 can be parallelized with M7 (DB persistence)
+   - Lima (M34), QEMU (M37), Hyper-V (M38) backends can proceed in parallel
+   - Alpine and Ubuntu image work can proceed in parallel
+   - CLI commands and TUI (M10-M18) are mostly independent and can be parallelized
+     (M15 and M16 depend on M8-M9 for provider integration)
+   - E2E tests (M51-M55) are independent and can run in parallel
+
+** Critical Path
+
+   M0 → M1 → M3 → M4 → M5 → M7 → M8 → M9
+
+   This is the minimum path to get the REST server migrated to the new abstraction.
+   M2 (in-memory test provider) enables testing but is not on the critical path —
+   it can proceed in parallel with M3/M4. M4 (HostFsStartingPointProvider struct)
+   must precede M5 (Git integration). M7 (persistence) must precede M8 because the
+   REST server requires persisted starting point metadata.
+
+* References
+
+- [[file:Session-Starting-Points.md][Session-Starting-Points.md]] - Main specification
+- [[file:FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]] - Filesystem snapshot providers
+- [[file:VM-Orchestration/VM-Orchestration-Overview.md][VM-Orchestration-Overview.md]] - VM orchestrator trait and backends
+- [[file:Sandboxing/Agent-Harbor-Sandboxing-Strategies.md][Sandboxing-Strategies.md]] - Sandbox strategy requirements
+- [[file:Nix-Devcontainer/Devcontainer-Design.md][Devcontainer-Design.md]] - Layered devcontainer image architecture
+- [[file:Nix-Devcontainer/Devcontainer-Cache-Guidelines.md][Devcontainer-Cache-Guidelines.md]] - Per-language cache patterns
+- [[file:Nix-Devcontainer/Devcontainer-Test-Suite.md][Devcontainer-Test-Suite.md]] - Devcontainer test scenarios
+- [[file:Nix-Devcontainer/Devcontainer-User-Setup.md][Devcontainer-User-Setup.md]] - Healthcheck contract and env setup
+- [[file:REST-Service/API.md][REST-Service/API.md]] - REST server task execution
+- [[file:Status-Files.md][Status-Files.md]] - Status file format specification

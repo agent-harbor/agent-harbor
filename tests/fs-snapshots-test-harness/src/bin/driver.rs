@@ -186,6 +186,20 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                     return Ok(());
                 }
             }
+            Transport::WinFsp => {
+                #[cfg(all(feature = "agentfs", target_os = "windows"))]
+                {
+                    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
+                    std::env::set_var(agentfs::ENV_TRANSPORT, "winfsp");
+                    info!("Running provider matrix with WinFSP transport");
+                }
+
+                #[cfg(not(all(feature = "agentfs", target_os = "windows")))]
+                {
+                    info!("AgentFS WinFSP transport unavailable on this platform");
+                    return Ok(());
+                }
+            }
         }
     }
 

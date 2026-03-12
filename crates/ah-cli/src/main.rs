@@ -129,6 +129,7 @@ async fn main() -> Result<()> {
             }
             #[cfg(unix)]
             AgentCommands::AccessPoint(ref args) => args.clone().run().await,
+            AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
                 let mut args = args.clone();
                 // Apply global --non-interactive flag
@@ -170,6 +171,17 @@ async fn main() -> Result<()> {
                 args.clone().run(config_result.config.research.as_ref()).await
             }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
+            AgentCommands::Followers { ref subcommand } => match subcommand {
+                ah_cli::agent::followers::FollowersCommands::Run(args) => args.clone().run().await,
+                ah_cli::agent::followers::FollowersCommands::SyncFence(args) => {
+                    args.clone().run().await
+                }
+                ah_cli::agent::followers::FollowersCommands::List(args) => args.clone().run().await,
+                ah_cli::agent::followers::FollowersCommands::Slurp(args) => {
+                    args.clone().run().await
+                }
+            },
+            AgentCommands::Status(ref args) => args.clone().run().await,
         },
         Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {
@@ -189,5 +201,9 @@ async fn main() -> Result<()> {
         // for exhaustiveness.
         Commands::Completions(_) => unreachable!("completions handled before config loading"),
         Commands::Repo(args) => args.run(cli.config.as_deref()).await,
+        Commands::Executor(args) => args.run().await,
+        Commands::Gc(args) => args.run().await,
+        Commands::StartingPoints(args) => args.run().await,
+        Commands::Vm(args) => args.run(),
     }
 }

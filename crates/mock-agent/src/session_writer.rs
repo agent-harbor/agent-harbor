@@ -682,7 +682,8 @@ mod tests {
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
 
         // Should end with .mock-agent/sessions
-        let pattern_str = pattern.to_string_lossy();
+        // Use forward-slash normalization for cross-platform comparison
+        let pattern_str = pattern.to_string_lossy().replace('\\', "/");
         assert!(pattern_str.ends_with(".mock-agent/sessions"));
     }
 

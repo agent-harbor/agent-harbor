@@ -130,13 +130,10 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM
 
-RUST_TEST_EXCLUDES_WINDOWS := \
-  "--exclude ah-cli " + \
-  "--exclude agentfs --exclude agentfs-backstore-macos --exclude agentfs-concurrency-stress-tests " + \
-  "--exclude agentfs-client --exclude agentfs-core --exclude agentfs-daemon --exclude agentfs-e2e-tests --exclude agentfs-ffi " + \
-  "--exclude agentfs-fskit-bridge --exclude agentfs-fskit-host --exclude agentfs-fuse-host " + \
-  "--exclude agentfs-fuse-stress --exclude agentfs-interpose-shim --exclude agentfs-winfsp-host " + \
-  "--exclude ah-fs-snapshots-daemon --exclude fs-snapshots-test-harness --exclude tests-agentfs-daemon-backstore-integration"
+# Windows test exclusions: ah-tui and ah-cli are too large for the MSVC
+# toolchain to compile their test binaries without running out of memory,
+# even with -j 1 and debug=0.
+RUST_TEST_EXCLUDES_WINDOWS := "--exclude ah-tui --exclude ah-cli"
 
 # macOS FUSE package exclusions
 # These packages depend on the `fuser` crate which requires macFUSE (an external dependency).
@@ -147,9 +144,22 @@ RUST_TEST_EXCLUDES_MACOS := \
   "--exclude agentfs-fuse " + \
   "--exclude agentfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
 
+# Limit parallel build jobs on Windows to avoid rustc/LLVM OOM.
+# Large test binaries (acp-client-runs-scenario, ah-rest-server) can each
+# consume several GB during compilation/linking with MSVC, so serialise
+# rustc processes to stay within memory budget.
+CARGO_BUILD_JOBS := if os_family() == "windows" { "-j 1" } else { "" }
+
+# Reduce debug info on Windows to lower LLVM memory usage.
+# Full debug info (level 2) causes rustc to OOM on large crates like
+# acp-client-runs-scenario and ah-tui. Disabling debug info entirely
+# (level 0) prevents OOM while still allowing tests to run.
+# On other platforms, use the default (level 2).
+CARGO_DEBUG_ENV := if os_family() == "windows" { "CARGO_PROFILE_DEV_DEBUG=0" } else { "CARGO_PROFILE_DEV_DEBUG=2" }
+
 CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
-RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { "" } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { "" }
-RUST_TEST_SELECTOR_WINDOWS := "-p ah-command-trace-e2e-tests -p ah-command-trace-server -p ah-command-trace-client -p ah-command-trace-proto -p stackable-hooks -p ah-fs-snapshots"
+RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { RUST_TEST_EXCLUDES_WINDOWS } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { "" }
+RUST_TEST_SELECTOR_WINDOWS := "--workspace"
 RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_WINDOWS } else { "--workspace" }
 
 # IMPORTANT: Never use long scripts in Justfile recipes!
@@ -371,10 +381,113 @@ user-setup:
     CONFIG_DIR="${HOME}/.config/agent-harbor-dev"
     CONFIG_FILE="${CONFIG_DIR}/env"
 
-    # Code signing is macOS-only
+    # ---- Windows: self-signed Authenticode certificate ----
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*)
+        echo "Setting up Windows Authenticode code signing..."
+        echo ""
+
+        PFX_PATH="${CONFIG_DIR}/codesign.pfx"
+
+        # Check if a certificate already exists
+        if [ -f "$PFX_PATH" ]; then
+            echo "Found existing certificate: $PFX_PATH"
+            echo ""
+            read -rp "Regenerate certificate? [y/N]: " REGEN
+            if [ "${REGEN,,}" != "y" ]; then
+                echo "Keeping existing certificate."
+                exit 0
+            fi
+        fi
+
+        mkdir -p "$CONFIG_DIR"
+
+        # Generate a random password for the PFX
+        PFX_PASSWORD=$(python -c "import secrets; print(secrets.token_urlsafe(32))")
+
+        # Generate self-signed Authenticode certificate via PowerShell
+        # Use pwsh.exe (PowerShell 7) because the Cert: drive may not be
+        # available in Windows PowerShell 5.1 when PS7 modules shadow
+        # the built-in Security module.
+        echo "Generating self-signed Authenticode certificate..."
+        PWSH=$(command -v pwsh.exe 2>/dev/null || command -v powershell.exe)
+        "$PWSH" -NoProfile -ExecutionPolicy Bypass -Command "
+          \$ErrorActionPreference = 'Stop'
+
+          # Create a code-signing certificate valid for 3 years
+          \$cert = New-SelfSignedCertificate \`
+            -Type CodeSigningCert \`
+            -Subject 'CN=Agent Harbor Developer (Self-Signed)' \`
+            -FriendlyName 'Agent Harbor Dev Signing' \`
+            -CertStoreLocation Cert:\CurrentUser\My \`
+            -NotAfter (Get-Date).AddYears(3) \`
+            -KeyAlgorithm RSA \`
+            -KeyLength 4096 \`
+            -HashAlgorithm SHA256
+
+          Write-Host \"Certificate thumbprint: \$(\$cert.Thumbprint)\"
+
+          # Export to PFX
+          \$pfxPassword = ConvertTo-SecureString -String '${PFX_PASSWORD}' -Force -AsPlainText
+          Export-PfxCertificate -Cert \$cert -FilePath '$(cygpath -w "$PFX_PATH")' -Password \$pfxPassword | Out-Null
+
+          Write-Host 'Certificate exported to PFX.'
+
+          # Also add to Trusted Root (for local testing) — requires elevation
+          # We try but don't fail if the user isn't admin
+          try {
+            \$rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root','CurrentUser')
+            \$rootStore.Open('ReadWrite')
+            \$rootStore.Add(\$cert)
+            \$rootStore.Close()
+            Write-Host 'Certificate added to CurrentUser Trusted Root store.'
+          } catch {
+            Write-Host 'Note: Could not add to trusted root store. Builds will be signed but not trusted locally.'
+          }
+        "
+
+        if [ $? -ne 0 ]; then
+            echo "Error: Certificate generation failed."
+            exit 1
+        fi
+
+        # Convert the PFX path to a format that works for electron-builder
+        # electron-builder on Windows expects a Windows-style path
+        WIN_PFX_PATH=$(cygpath -w "$PFX_PATH")
+
+        # Write/update the env file
+        if [ -f "$CONFIG_FILE" ]; then
+            # Preserve existing settings that aren't related to Windows signing
+            EXISTING=$(grep -v '^WIN_CSC_LINK=' "$CONFIG_FILE" | grep -v '^WIN_CSC_KEY_PASSWORD=' | grep -v '^# Windows Authenticode' | grep -v '^# Auto-generated by.*user-setup.*Windows' || true)
+            if [ -n "$EXISTING" ]; then
+                echo "$EXISTING" > "$CONFIG_FILE"
+            else
+                : > "$CONFIG_FILE"
+            fi
+        fi
+
+        {
+            echo "# Auto-generated by 'just user-setup' on $(date -Iseconds) (Windows)"
+            echo "# Windows Authenticode self-signed certificate for local dev builds"
+            echo "WIN_CSC_LINK='${WIN_PFX_PATH}'"
+            echo "WIN_CSC_KEY_PASSWORD='${PFX_PASSWORD}'"
+        } >> "$CONFIG_FILE"
+
+        echo ""
+        echo "Written to $CONFIG_FILE:"
+        echo "   WIN_CSC_LINK=${WIN_PFX_PATH}"
+        echo "   WIN_CSC_KEY_PASSWORD=<hidden>"
+        echo ""
+        echo "Run 'direnv reload' or 'ah-env reload' to pick up the new values."
+        echo "Then build with: just build-electron-windows-nsis"
+        exit 0
+        ;;
+    esac
+
+    # ---- macOS: Apple Development certificate ----
     if [ "$(uname -s)" != "Darwin" ]; then
-        echo "ℹ️  Code signing setup is only needed on macOS."
-        echo "   No configuration file created."
+        echo "Code signing setup is only available on macOS and Windows."
+        echo "No configuration file created."
         exit 0
     fi
 
@@ -481,7 +594,7 @@ check:
 
 # Build all test binaries needed for Rust workspace tests
 build-rust-test-binaries: build-fuse-test-binaries
-    cargo build {{CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM}}
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM}}
 
 # Clean up the CI skipped tests directory before running tests
 # This ensures we start with a fresh slate for tracking skipped tests
@@ -533,10 +646,10 @@ test-results-output name *args:
 
 # Run Rust tests
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run tests for a single package (avoids `--workspace` enumeration overhead).
 test-rust-package pkg *args: clean-ci-skipped-tests
@@ -553,14 +666,14 @@ test-tui-integration *args: build-rust-test-binaries
     cargo nextest run --test dashboard_integration_tests -p ah-tui {{args}}
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
 # Example: just test-rust-shard 1 3  (runs shard 1 of 3)
 # NOTE: For sharded CI, don't clean skipped tests here - clean once at start of CI run
 test-rust-shard shard total *args: build-rust-test-binaries
-    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
+    "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
@@ -2382,6 +2495,29 @@ notarize-local *args:
     fi
     ./scripts/notarize-local.sh {{ args }}
 
+# Run the local Windows signing pipeline: build → sign → verify
+# Requires WIN_CSC_LINK (local dev) or AZURE_KEY_VAULT_URI (production).
+# Run `just user-setup` first to generate a self-signed certificate.
+sign-windows-local *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*) ;;
+      *) echo "Error: sign-windows-local requires Windows"; exit 1 ;;
+    esac
+    ./scripts/sign-windows-local.sh {{ args }}
+
+# Verify Authenticode signature on a Windows executable or installer
+verify-windows-signing target:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*) ;;
+      *) echo "Error: verify-windows-signing requires Windows"; exit 1 ;;
+    esac
+    PWSH=$(command -v pwsh.exe 2>/dev/null || command -v powershell.exe)
+    "$PWSH" -NoProfile -Command "Get-AuthenticodeSignature '{{ target }}' | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate"
+
 # Generate DMG background image (requires ImageMagick)
 # Creates a simple drag-to-Applications background image
 generate-dmg-background:
@@ -2836,6 +2972,26 @@ repomix-anti-halting-specs *args:
         --include "{{REPOMIX_ANTI_HALTING_PATTERNS}}" \
         {{args}}
 
+# Sandbox specs include patterns (Public specs only, excludes Research)
+REPOMIX_SANDBOX_PATTERNS := replace("""
+specs/Public/Sandbox-Profiles.md
+specs/Public/Sandboxing/**
+specs/Public/ACP-Sandbox-Integration-Gaps.status.org
+specs/Public/Local-Sandboxing-on-macOS.status.md
+""", "\n", ",")
+
+# Create repomix bundle of sandbox-related specs
+repomix-sandbox *args:
+    @echo "📦 Creating Sandbox specs repomix snapshot..."
+    mkdir -p {{REPOMIX_OUT_DIR}}
+    repomix \
+        . \
+        --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-Sandbox-Specs.md \
+        --style markdown \
+        --header-text "Agent Harbor Sandboxing - Specifications and Status" \
+        --include "{{REPOMIX_SANDBOX_PATTERNS}}" \
+        {{args}}
+
 # Inspect AHR recording files
 # Usage: just inspect-ahr <path/to/recording.ahr>
 run-raw-acp-client-opencode:
@@ -3169,6 +3325,69 @@ start-rest-server-multi-tenant:
 # See scripts/test-m12-basic-execution.sh for details
 test-m12-basic-execution:
     ./scripts/test-m12-basic-execution.sh
+
+# ============================================================================
+# Identity Services (M3: Vault PKI, M6: SPIRE)
+# ============================================================================
+# Provides HashiCorp Vault and SPIFFE/SPIRE for testing identity providers.
+# Each git worktree gets its own isolated services and data directories.
+
+# Start Vault and SPIRE identity services for testing
+# Use AH_VAULT_TESTS=1 to enable Vault integration tests after starting.
+# Note: We save the Nix PATH to a file so child processes can access it.
+identity-services-start:
+    @echo "Setting up identity services development environment..."
+    @source ./scripts/dev-identity-setup.sh && \
+        echo "export PATH=\"$PATH\"" > "$AH_IDENTITY_DATA/.nix-path" && \
+        process-compose -f process-compose.identity.yaml up -d --tui=false
+    @echo ""
+    @echo "Identity services started. Use 'just identity-services-logs' to view logs."
+    @echo "To run Vault PKI tests: AH_VAULT_TESTS=1 just test-rust-single test_vault_provider_issues_cert"
+
+# Stop Vault and SPIRE identity services
+identity-services-stop:
+    @source ./scripts/dev-identity-setup.sh && \
+        process-compose -f process-compose.identity.yaml down
+    @echo "Identity services stopped."
+
+# View identity services logs
+identity-services-logs:
+    @source ./scripts/dev-identity-setup.sh && \
+        process-compose -f process-compose.identity.yaml logs -f
+
+# Show identity services status
+identity-services-status:
+    @source ./scripts/dev-identity-setup.sh && \
+        process-compose -f process-compose.identity.yaml ps
+
+# Print Vault connection information for this worktree
+identity-vault-info:
+    @source ./scripts/dev-identity-setup.sh && \
+        echo "Vault Address: $AH_VAULT_ADDR" && \
+        echo "Root Token: $AH_VAULT_DEV_ROOT_TOKEN" && \
+        echo "PKI Role: pki_int/issue/executor" && \
+        echo "" && \
+        echo "Test with:" && \
+        echo "  export VAULT_ADDR=$AH_VAULT_ADDR" && \
+        echo "  export VAULT_TOKEN=$AH_VAULT_DEV_ROOT_TOKEN" && \
+        echo "  vault write pki_int/issue/executor common_name=test.agent-harbor.local"
+
+# Print SPIRE Workload API socket path for this worktree
+identity-spire-info:
+    @source ./scripts/dev-identity-setup.sh && \
+        echo "SPIRE Agent Socket: $AH_SPIRE_SOCKET" && \
+        echo "SPIFFE Endpoint: $SPIFFE_ENDPOINT_SOCKET" && \
+        echo "Trust Domain: $AH_SPIRE_TRUST_DOMAIN" && \
+        echo "" && \
+        echo "Test with:" && \
+        echo "  spire-agent api fetch x509 -socketPath $AH_SPIRE_SOCKET"
+
+# Run Vault PKI integration tests with dev services
+test-vault-pki: identity-services-start
+    @echo "Running Vault PKI integration tests..."
+    @source ./scripts/dev-identity-setup.sh && \
+        AH_VAULT_TESTS=1 cargo nextest run -p ah-identity-provider --test '*vault*' --no-fail-fast
+    @echo "Vault PKI tests completed."
 
 # ============================================================================
 # TypeScript Loop Driver Targets (M13+)

@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M0-M4 complete. Remaining work: fix AcpHarnessBuilder LocalSet issues, extend matrix coverage to advanced scenarios (M4a), vendor Goose (M5-M6)
+  :next_steps: M0-M5 complete. Remaining work: fix AcpHarnessBuilder LocalSet issues, extend matrix coverage to advanced scenarios (M6), vendor Goose (M7-M8)
   :last_updated: 2026-01-19
-  :current_milestone: M4
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -49,7 +49,7 @@
    │  ┌─────────────┐ ┌─────────────┐ ┌─────────────┐       │                  │
    │  │ AcpClient   │ │ LocalTask   │ │ RestTask    │       │                  │
    │  │ Harness     │ │ Harness     │ │ Harness     │       │                  │
-   │  │ (M1)        │ │ (M2)        │ │ (M3)        │       │                  │
+   │  │ (M1)        │ │ (M2)        │ │ (M4)        │       │                  │
    │  └──────┬──────┘ └──────┬──────┘ └──────┬──────┘       │                  │
    │         │               │               │               │                  │
    │         ▼               ▼               ▼               │                  │
@@ -358,7 +358,7 @@
     | File | Purpose | Refactoring Plan |
     |------+---------|------------------|
     | =src/test_template.rs= | Core test orchestration: spawns proxy, agent, ACP client; runs scenario | M1: Wrap in =AcpClientHarness= implementing =TestHarness= trait |
-    | =src/matrix_runner.rs= | Runs tests across multiple agent types with skip/pass/fail aggregation | M4: Extend to support multiple =TestHarness= implementations |
+    | =src/matrix_runner.rs= | Runs tests across multiple agent types with skip/pass/fail aggregation | M5: Extend to support multiple =TestHarness= implementations |
     | =src/agent_types.rs= | =AgentType= enum, =AgentBehavior= trait, agent capabilities | Reuse as-is; =TestHarness= implementations use this |
     | =src/assertions_matrix.rs= | Behavior-aware assertions (=assert_stop_reason_for_agent=) | Reuse as-is; =TestHarness= tests use these |
     | =src/agent_handle.rs= | Manages agent process lifecycle (spawn, kill, env setup) | Reuse in =AcpClientHarness= |
@@ -371,10 +371,10 @@
 
     | File | Purpose | Refactoring Plan |
     |------+---------|------------------|
-    | =tests/matrix_simple.rs= | Matrix test for simple_text scenario across agents | M4: Refactor to use =TestHarness= trait |
-    | =tests/matrix_tools.rs= | Matrix test for tool_call scenarios | M4: Refactor to use =TestHarness= trait |
-    | =tests/matrix_advanced.rs= | Advanced matrix scenarios | M4a: Convert to matrix runner with =AgentBehavior= |
-    | =tests/live_advanced.rs= | Advanced tests (cancellation, modes, permissions) | M4a: Refactor to use matrix runner |
+    | =tests/matrix_simple.rs= | Matrix test for simple_text scenario across agents | M5: Refactor to use =TestHarness= trait |
+    | =tests/matrix_tools.rs= | Matrix test for tool_call scenarios | M5: Refactor to use =TestHarness= trait |
+    | =tests/matrix_advanced.rs= | Advanced matrix scenarios | M6: Convert to matrix runner with =AgentBehavior= |
+    | =tests/live_advanced.rs= | Advanced tests (cancellation, modes, permissions) | M6: Refactor to use matrix runner |
     | =tests/live_simple.rs= | Live E2E tests with real LLM | Keep separate (real LLM, not mock) |
 
 *** Key Refactoring Principle
@@ -661,7 +661,7 @@
     - crates/ah-agents/src/session_entry.rs (potential fixes)
     - crates/mock-agent/src/executor.rs (reference for ACP output)
 
-** M2a: Refactor Task Manager Socket Configuration
+** M3: Refactor Task Manager Socket Configuration
    :PROPERTIES:
    :status: planned
    :depends_on: M2
@@ -783,7 +783,7 @@
     - crates/ah-tui/src/acp_client.rs (use config instead of env var)
     - crates/ah-core/src/agent_executor.rs (pass socket path through)
 
-** M3: RestTaskManager Harness Implementation
+** M4: RestTaskManager Harness Implementation
    :PROPERTIES:
    :status: completed
    :completed_on: 2026-01-17
@@ -947,11 +947,11 @@
     - crates/ah-rest-client/src/lib.rs (potential fixes)
     - crates/ah-core/src/rest_task_manager.rs (reference)
 
-** M4: Matrix Test Integration with Harness Types
+** M5: Matrix Test Integration with Harness Types
    :PROPERTIES:
    :status: completed
    :completed_on: 2026-01-17
-   :depends_on: M3
+   :depends_on: M4
    :notes: Parity tests pass for LocalTask and RestTask harnesses; AcpClient skipped for MockAgent (requires real agents); run_harness_matrix_test() fully implemented
    :END:
 
@@ -990,7 +990,7 @@
     - tests/e2e-tests/acp-client-runs-scenario/src/harness_matrix.rs (new)
     - tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs (new)
 
-** M4a: Advanced Scenario Matrix Coverage
+** M6: Advanced Scenario Matrix Coverage
    :PROPERTIES:
    :status: planned
    :depends_on: M1
@@ -1046,7 +1046,7 @@
     - tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs (potential quirk updates)
     - tests/e2e-tests/acp-client-runs-scenario/src/assertions_matrix.rs (reference)
 
-** M5: Vendor Goose and Build Integration
+** M7: Vendor Goose and Build Integration
    :PROPERTIES:
    :status: planned
    :depends_on: M1
@@ -1115,10 +1115,10 @@
     - crates/llm-api-proxy/src/test_server.rs (potential fixes)
     - crates/llm-api-proxy/src/openai_routes.rs (potential fixes)
 
-** M6: Enable Goose in All Test Matrix Dimensions
+** M8: Enable Goose in All Test Matrix Dimensions
    :PROPERTIES:
    :status: planned
-   :depends_on: M4, M5
+   :depends_on: M5, M7
    :END:
 
    Once Goose is vendored and the unified harness is complete, enable Goose

@@ -552,6 +552,47 @@ pub struct CreateTaskRequest {
     pub labels: HashMap<String, String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub webhooks: Vec<WebhookConfig>,
+    /// Fleet configuration for multi-OS execution.
+    ///
+    /// When specified, enables multi-host fleet execution mode. The fleet config
+    /// defines requirements for host selection (by OS, by name, or both) and
+    /// leader preference.
+    ///
+    /// If not provided, the task runs in single-host mode on the default executor.
+    ///
+    /// Example:
+    /// ```json
+    /// {
+    ///   "fleet": {
+    ///     "mode": "multiOs",
+    ///     "shape": {
+    ///       "linux": { "min": 1, "max": 2 },
+    ///       "macos": { "min": 1 }
+    ///     },
+    ///     "leader": { "os": "linux" }
+    ///   }
+    /// }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[validate(nested)]
+    pub fleet: Option<crate::fleet::FleetConfig>,
+    /// Starting point mode or ID for workspace provisioning.
+    ///
+    /// When set, the task will be launched from a specific starting point
+    /// instead of the default repository branch. Accepted values:
+    /// - `"clean"` : use a clean-build starting point
+    /// - `"dirty"` : use a dirty capture of the current working copy
+    /// - Any other string is treated as a specific starting point ID
+    ///   (e.g. `"sp-abc123"`)
+    ///
+    /// Omit this field (or set to `null`) to let the system choose
+    /// automatically (equivalent to `--starting-point auto`).
+    #[serde(
+        rename = "fromSnapshot",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub from_snapshot: Option<String>,
 }
 
 impl CreateTaskRequest {
@@ -639,13 +680,21 @@ pub struct SessionPromptResponse {
 }
 
 /// Task creation response
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CreateTaskResponse {
     #[serde(rename = "session_ids")]
     pub session_ids: Vec<String>,
     pub status: SessionStatus,
     pub links: TaskLinks,
+    /// Fleet assignment result when fleet configuration was provided.
+    ///
+    /// Contains the actual host assignments (leader and followers) with
+    /// information about why each host was selected.
+    ///
+    /// Only present when the request included a `fleet` configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<crate::fleet::FleetAssignment>,
 }
 
 /// Links for task/session resources
@@ -2739,4 +2788,162 @@ pub struct FeedbackFilterQuery {
     /// Number of results to skip (pagination)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<i64>,
+}
+
+// =============================================================================
+// Fleet Availability API Types (M12.3)
+// =============================================================================
+// These types support fleet availability endpoints for checking executor
+// availability and validating fleet shapes before task creation.
+// See: specs/Public/Multi-OS-Testing.md
+
+/// Availability information for a single operating system.
+///
+/// Used in `FleetAvailabilityResponse` to report per-OS availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct OsAvailability {
+    /// Operating system identifier
+    pub os: ah_domain_types::OperatingSystem,
+
+    /// Total number of registered hosts for this OS
+    pub total: u32,
+
+    /// Number of hosts currently available for assignment
+    pub available: u32,
+
+    /// List of available host names for this OS
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+}
+
+impl OsAvailability {
+    /// Create a new OS availability entry.
+    pub fn new(os: ah_domain_types::OperatingSystem) -> Self {
+        Self {
+            os,
+            total: 0,
+            available: 0,
+            hosts: Vec::new(),
+        }
+    }
+
+    /// Add a host to this OS availability.
+    ///
+    /// Increments total count. If the host is available, also increments
+    /// available count and adds the host name to the list.
+    pub fn add_host(&mut self, name: impl Into<String>, is_available: bool) {
+        self.total += 1;
+        if is_available {
+            self.available += 1;
+            self.hosts.push(name.into());
+        }
+    }
+}
+
+/// Query parameters for filtering fleet availability.
+///
+/// GET /api/v1/executors/fleet-availability query parameters
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FleetAvailabilityQuery {
+    /// Filter by operating system (linux, macos, windows)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+
+    /// Filter by host status (available, unavailable)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+
+    /// Filter by host tag (for future use)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+/// Response from the fleet availability endpoint.
+///
+/// GET /api/v1/executors/fleet-availability response
+///
+/// Returns current executor availability grouped by operating system,
+/// along with aggregate totals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FleetAvailabilityResponse {
+    /// Total number of registered hosts across all OSes
+    pub total_hosts: u32,
+
+    /// Total number of hosts currently available for assignment
+    pub available_hosts: u32,
+
+    /// Per-OS availability breakdown
+    pub by_os: Vec<OsAvailability>,
+}
+
+impl FleetAvailabilityResponse {
+    /// Create a new empty fleet availability response.
+    pub fn new() -> Self {
+        Self {
+            total_hosts: 0,
+            available_hosts: 0,
+            by_os: Vec::new(),
+        }
+    }
+
+    /// Add an OS availability entry and update totals.
+    pub fn add_os(&mut self, os_availability: OsAvailability) {
+        self.total_hosts += os_availability.total;
+        self.available_hosts += os_availability.available;
+        self.by_os.push(os_availability);
+    }
+}
+
+impl Default for FleetAvailabilityResponse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Request body for checking fleet availability.
+///
+/// POST /api/v1/executors/fleet-availability/check request body
+///
+/// Contains the fleet configuration to validate against current availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FleetAvailabilityCheckRequest {
+    /// Fleet configuration to validate
+    #[validate(nested)]
+    pub fleet: crate::fleet::FleetConfig,
+}
+
+/// Response from the fleet availability check endpoint.
+///
+/// POST /api/v1/executors/fleet-availability/check response
+///
+/// Indicates whether the fleet shape can be satisfied with current availability
+/// and provides either a proposed assignment or error details.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FleetAvailabilityCheckResponse {
+    /// Whether the fleet requirements can be satisfied
+    pub satisfied: bool,
+
+    /// Proposed host assignment if requirements are satisfied.
+    ///
+    /// Only present when `satisfied` is true. Contains the leader and
+    /// follower assignments that would be used if a task were created.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposed_assignment: Option<crate::fleet::FleetAssignment>,
+
+    /// Error details if requirements cannot be satisfied.
+    ///
+    /// Only present when `satisfied` is false. Contains information about
+    /// which requirements were unmet and which hosts were unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmet_requirements: Option<crate::fleet::FleetRequirementsError>,
 }

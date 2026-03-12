@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd "$script_dir/../.." && pwd)"
+worktree_env_dir="$repo_root/.windows-diy"
 sync=0
 gc=0
 
@@ -48,20 +50,156 @@ to_windows_path() {
   fi
 }
 
+resolve_powershell_cmd() {
+  if command -v pwsh.exe >/dev/null 2>&1; then
+    echo "pwsh.exe"
+    return
+  fi
+  if command -v pwsh >/dev/null 2>&1; then
+    echo "pwsh"
+    return
+  fi
+  echo "powershell.exe"
+}
+
+run_powershell_file() {
+  local shell_cmd
+  shell_cmd="$(resolve_powershell_cmd)"
+  "$shell_cmd" -NoProfile -ExecutionPolicy Bypass -File "$@"
+}
+
+run_powershell_command() {
+  local shell_cmd
+  shell_cmd="$(resolve_powershell_cmd)"
+  "$shell_cmd" -NoProfile -Command "$@"
+}
+
+detect_windows_arch() {
+  local ps_arch=""
+  if ps_arch="$(run_powershell_command "(Get-CimInstance Win32_ComputerSystem).SystemType" 2>/dev/null)"; then
+    ps_arch="$(echo "$ps_arch" | tr '[:upper:]' '[:lower:]' | tr -d '\r')"
+    case "$ps_arch" in
+    *arm64*)
+      echo "arm64"
+      return
+      ;;
+    *x64* | *x86_64*)
+      echo "x64"
+      return
+      ;;
+    esac
+  fi
+  local uname_arch
+  uname_arch="$(uname -m 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+  case "$uname_arch" in
+  *aarch64* | *arm64*)
+    echo "arm64"
+    return
+    ;;
+  *x86_64* | *amd64*)
+    echo "x64"
+    return
+    ;;
+  esac
+
+  local proc_arch="${PROCESSOR_ARCHITECTURE:-} ${PROCESSOR_ARCHITEW6432:-}"
+  proc_arch="$(echo "$proc_arch" | tr '[:upper:]' '[:lower:]')"
+  case "$proc_arch" in
+  *arm64*)
+    echo "arm64"
+    return
+    ;;
+  *amd64* | *x86_64*)
+    echo "x64"
+    return
+    ;;
+  esac
+
+  echo "Unsupported Windows architecture: $uname_arch / $proc_arch" >&2
+  return 1
+}
+
+ensure_msvc_env() {
+  local msvc_info
+  if ! msvc_info="$(run_powershell_file "$(to_windows_path "$script_dir/msvc-env.ps1")")"; then
+    echo "Failed to resolve MSVC environment; run scripts/windows-devenv/windows-diy-sync.ps1." >&2
+    return 1
+  fi
+  local vc_bin=""
+  local vc_include=""
+  local vc_lib=""
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+    VC_BIN=*) vc_bin="${line#VC_BIN=}" ;;
+    VC_INCLUDE=*) vc_include="${line#VC_INCLUDE=}" ;;
+    VC_LIB=*) vc_lib="${line#VC_LIB=}" ;;
+    esac
+  done <<<"$msvc_info"
+  if [[ -z "$vc_bin" || -z "$vc_include" || -z "$vc_lib" ]]; then
+    echo "MSVC environment discovery returned incomplete data." >&2
+    return 1
+  fi
+  local vc_bin_posix
+  vc_bin_posix="$(cygpath -u "$vc_bin")"
+  export PATH="$vc_bin_posix:$PATH"
+  export INCLUDE="$vc_include"
+  export LIB="$vc_lib"
+  local windows_arch
+  windows_arch="$(detect_windows_arch)"
+  local clang_cl=""
+  if [[ "$windows_arch" == "arm64" ]]; then
+    shopt -s nullglob
+    local clang_candidates=("$install_root"/llvm/"$DIY_LLVM_VERSION"/clang+llvm-"$DIY_LLVM_VERSION"-*/bin/clang-cl.exe)
+    shopt -u nullglob
+    if [[ ${#clang_candidates[@]} -gt 0 ]]; then
+      clang_cl="${clang_candidates[0]}"
+    fi
+  fi
+  if [[ -n "$clang_cl" ]]; then
+    export CC="clang-cl.exe"
+    export CXX="clang-cl.exe"
+  else
+    export CC="cl.exe"
+    export CXX="cl.exe"
+  fi
+}
+
 ensure_synced() {
   local -
   set -euo pipefail
   local rustc="$install_root/cargo/bin/rustc.exe"
-  local node_glob="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-*/node.exe"
-  local yarn_glob="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-*/yarn.cmd"
-  local python_glob="$install_root/python/**/python.exe"
+  local node_exe=""
+  local yarn_cmd=""
+  local python_exe=""
+  local windows_arch
+  windows_arch="$(detect_windows_arch)"
+  case "$windows_arch" in
+  arm64)
+    node_exe="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-win-arm64/node.exe"
+    yarn_cmd="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-win-arm64/yarn.cmd"
+    python_exe="$install_root/python/cpython-$PYTHON_VERSION-$WINDOWS_PYTHON_RUNTIME_ARM64/python.exe"
+    ;;
+  x64)
+    node_exe="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-win-x64/node.exe"
+    yarn_cmd="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-win-x64/yarn.cmd"
+    python_exe="$install_root/python/cpython-$PYTHON_VERSION-$WINDOWS_PYTHON_RUNTIME_X64/python.exe"
+    ;;
+  *)
+    echo "Unsupported Windows architecture: $windows_arch" >&2
+    return 1
+    ;;
+  esac
   local llvm_glob="$install_root/llvm/$DIY_LLVM_VERSION/clang+llvm-$DIY_LLVM_VERSION-*/bin/clang.exe"
   local jq_exe="$install_root/jq/$DIY_JQ_VERSION/jq.exe"
-  local node_tools_dir="$install_root/node-tools"
+  local node_tools_dir="$worktree_env_dir/node-tools"
+  local node_tools_bin="$node_tools_dir/node_modules/.bin"
   local custom_tools_dir="$install_root/bin"
-  local cspell_cmd="$node_tools_dir/cspell.cmd"
-  local markdownlint_cmd="$node_tools_dir/markdownlint-cli2.cmd"
-  local prettier_cmd="$node_tools_dir/prettier.cmd"
+  local python_tools_python="$worktree_env_dir/python-tools/.venv/Scripts/python.exe"
+  local cspell_cmd="$node_tools_bin/cspell.cmd"
+  local markdownlint_cmd="$node_tools_bin/markdownlint-cli2.cmd"
+  local prettier_cmd="$node_tools_bin/prettier.cmd"
+  local nextest_exe="$CARGO_HOME/bin/cargo-nextest.exe"
   local cargo_sort_exe="$install_root/cargo/bin/cargo-sort.exe"
   local taplo_exe="$install_root/cargo/bin/taplo.exe"
   local nixfmt_exe="$install_root/cargo/bin/nixpkgs-fmt-rnix.exe"
@@ -71,61 +209,63 @@ ensure_synced() {
   local neovim_glob="$install_root/neovim/$DIY_NEOVIM_VERSION/**/nvim.exe"
   local wt_glob="$install_root/windows-terminal/$DIY_WINDOWS_TERMINAL_VERSION/**/wt.exe"
   if [[ "$sync" -eq 1 || ! -f "$rustc" ]]; then
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
+    run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
     return
   fi
   shopt -s nullglob
-  local node_matches=($node_glob)
-  local yarn_matches=($yarn_glob)
   shopt -s globstar
-  local python_matches=($python_glob)
   local llvm_matches=($llvm_glob)
   local neovim_matches=($neovim_glob)
   local wt_matches=($wt_glob)
   shopt -u globstar nullglob
-  if [[ ${#node_matches[@]} -eq 0 || ${#yarn_matches[@]} -eq 0 || ${#python_matches[@]} -eq 0 || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
+  if [[ ! -f "$node_exe" || ! -f "$yarn_cmd" || ! -f "$python_exe" || ! -f "$python_tools_python" || ${#llvm_matches[@]} -eq 0 || ! -f "$jq_exe" || ! -f "$cspell_cmd" || ! -f "$markdownlint_cmd" || ! -f "$prettier_cmd" || ! -f "$nextest_exe" || ! -f "$cargo_sort_exe" || ! -f "$taplo_exe" || ! -f "$nixfmt_exe" || ! -f "$ah_status_lint_exe" || ! -f "$shfmt_exe" || ! -f "$addlicense_exe" || ${#neovim_matches[@]} -eq 0 || ${#wt_matches[@]} -eq 0 ]]; then
+    run_powershell_file "$(to_windows_path "$script_dir/windows-diy-sync.ps1")" -InstallRoot "$(to_windows_path "$install_root")"
   fi
 }
 
 activate_env() {
   local -
   set -euo pipefail
-  ensure_synced
   export RUSTUP_HOME="$install_root/rustup"
   export CARGO_HOME="$install_root/cargo"
+  ensure_synced
 
-  shopt -s nullglob
-  local node_matches=("$install_root"/node/"$DIY_NODE_VERSION"/node-v"$DIY_NODE_VERSION"-*)
-  shopt -u nullglob
-  if [[ ${#node_matches[@]} -eq 0 ]]; then
+  local node_dir=""
+  local yarn_cmd=""
+  local python_exe=""
+  local windows_arch
+  windows_arch="$(detect_windows_arch)"
+  case "$windows_arch" in
+  arm64)
+    node_dir="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-win-arm64"
+    yarn_cmd="$node_dir/yarn.cmd"
+    python_exe="$install_root/python/cpython-$PYTHON_VERSION-$WINDOWS_PYTHON_RUNTIME_ARM64/python.exe"
+    ;;
+  x64)
+    node_dir="$install_root/node/$DIY_NODE_VERSION/node-v$DIY_NODE_VERSION-win-x64"
+    yarn_cmd="$node_dir/yarn.cmd"
+    python_exe="$install_root/python/cpython-$PYTHON_VERSION-$WINDOWS_PYTHON_RUNTIME_X64/python.exe"
+    ;;
+  *)
+    echo "Unsupported Windows architecture: $windows_arch" >&2
+    return 1
+    ;;
+  esac
+  if [[ ! -d "$node_dir" ]]; then
     echo "Node directory not found under $install_root/node/$DIY_NODE_VERSION" >&2
     return 1
   fi
-  local node_dir="${node_matches[0]}"
-  local yarn_cmd="$node_dir/yarn.cmd"
   if [[ ! -f "$yarn_cmd" ]]; then
     echo "Yarn $DIY_YARN_VERSION not found under $install_root/node/$DIY_NODE_VERSION" >&2
     return 1
   fi
-  local py_suffixes=("windows-x86_64-none")
-  local system_type
-  system_type="$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_ComputerSystem).SystemType" | tr -d '\r' | tr '[:upper:]' '[:lower:]')"
-  case "$system_type" in
-  *arm64*) py_suffixes=("windows-aarch64-none" "windows-x86_64-none") ;;
-  *x64* | *x86_64*) py_suffixes=("windows-x86_64-none") ;;
-  esac
-  local python_exe=""
-  local suffix
-  for suffix in "${py_suffixes[@]}"; do
-    local candidate="$install_root/python/cpython-$PYTHON_VERSION-$suffix/python.exe"
-    if [[ -f "$candidate" ]]; then
-      python_exe="$candidate"
-      break
-    fi
-  done
-  if [[ -z "$python_exe" ]]; then
+  if [[ ! -f "$python_exe" ]]; then
     echo "Python $PYTHON_VERSION not found under $install_root/python" >&2
+    return 1
+  fi
+  local python_tools_bin="$worktree_env_dir/python-tools/.venv/Scripts"
+  if [[ ! -f "$python_tools_bin/python.exe" ]]; then
+    echo "Python tools venv not found under $worktree_env_dir/python-tools" >&2
     return 1
   fi
   local python_bin
@@ -139,13 +279,17 @@ activate_env() {
   fi
   local clang_bin
   clang_bin="$(dirname "${clang_matches[0]}")"
+  if ! ensure_msvc_env; then
+    return 1
+  fi
   local jq_dir="$install_root/jq/$DIY_JQ_VERSION"
   if [[ ! -f "$jq_dir/jq.exe" ]]; then
     echo "jq $DIY_JQ_VERSION not found under $jq_dir" >&2
     return 1
   fi
-  local node_tools_dir="$install_root/node-tools"
-  if [[ ! -f "$node_tools_dir/cspell.cmd" || ! -f "$node_tools_dir/markdownlint-cli2.cmd" || ! -f "$node_tools_dir/prettier.cmd" ]]; then
+  local node_tools_dir="$worktree_env_dir/node-tools"
+  local node_tools_bin="$node_tools_dir/node_modules/.bin"
+  if [[ ! -f "$node_tools_bin/cspell.cmd" || ! -f "$node_tools_bin/markdownlint-cli2.cmd" || ! -f "$node_tools_bin/prettier.cmd" ]]; then
     echo "Node hook tools not found under $node_tools_dir" >&2
     return 1
   fi
@@ -181,12 +325,33 @@ activate_env() {
   local wt_bin
   wt_bin="$(dirname "${wt_matches[0]}")"
 
-  export PATH="$custom_tools_dir:$node_tools_dir:$CARGO_HOME/bin:$node_dir:$python_bin:$uv_dir:$clang_bin:$jq_dir:$prek_dir:$neovim_bin:$wt_bin:$PATH"
-  export CC="${CC:-clang-cl}"
-  export CXX="${CXX:-clang-cl}"
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null
+  local path_entries=(
+    "$custom_tools_dir"
+    "$node_tools_bin"
+    "$CARGO_HOME/bin"
+    "$node_dir"
+    "$python_tools_bin"
+    "$python_bin"
+    "$uv_dir"
+    "$clang_bin"
+    "$jq_dir"
+    "$prek_dir"
+    "$neovim_bin"
+    "$wt_bin"
+  )
+  local path_prefix
+  path_prefix="$(
+    IFS=':'
+    echo "${path_entries[*]}"
+  )"
+  export PATH="$path_prefix:$PATH"
+  if ! run_powershell_file "$(to_windows_path "$script_dir/windows-diy-mark-used.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null 2>&1; then
+    echo "Skipping windows-diy usage marker: PowerShell runtime unavailable" >&2
+  fi
   if [[ "$gc" -eq 1 ]]; then
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(to_windows_path "$script_dir/windows-diy-gc.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null
+    if ! run_powershell_file "$(to_windows_path "$script_dir/windows-diy-gc.ps1")" -InstallRoot "$(to_windows_path "$install_root")" >/dev/null 2>&1; then
+      echo "Skipping windows-diy gc: PowerShell runtime unavailable" >&2
+    fi
   fi
 }
 

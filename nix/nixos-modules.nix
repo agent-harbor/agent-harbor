@@ -23,9 +23,8 @@
       ah-access-point = import ./nixos-modules/ah-access-point.nix;
       ah-postgresql = import ./nixos-modules/ah-postgresql.nix;
       ah-load-balancer = import ./nixos-modules/ah-load-balancer.nix;
+      ah-autoscaler = import ./nixos-modules/ah-autoscaler.nix;
       ah-observability = import ./nixos-modules/ah-observability.nix;
-      ah-admin-api = import ./nixos-modules/ah-admin-api.nix;
-      ah-webui = import ./nixos-modules/ah-webui.nix;
     };
   };
 
@@ -50,18 +49,13 @@
           inherit pkgs system;
         };
 
+        # Test the autoscaler service module
+        ah-autoscaler-test = import ./nixos-modules/tests/ah-autoscaler-test.nix {
+          inherit pkgs system;
+        };
+
         # Test the observability service module
         ah-observability-test = import ./nixos-modules/tests/ah-observability-test.nix {
-          inherit pkgs system;
-        };
-
-        # Test the admin API service module
-        ah-admin-api-test = import ./nixos-modules/tests/ah-admin-api-test.nix {
-          inherit pkgs system;
-        };
-
-        # Test the WebUI service module
-        ah-webui-test = import ./nixos-modules/tests/ah-webui-test.nix {
           inherit pkgs system;
         };
       };

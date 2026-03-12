@@ -4,6 +4,7 @@
 use crate::pty_utils::PtyMasterHandle;
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct PassthroughRecorderConfig {
@@ -19,6 +20,8 @@ pub struct PassthroughRecorderConfig {
     pub session_socket_max_bytes: usize,
     pub follower_send_timeout_ms: u64,
     pub session_socket_grace_period_ms: u64,
+    /// Optional buffer to capture output content (for programmatic retrieval).
+    pub output_buffer: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl Default for PassthroughRecorderConfig {
@@ -36,6 +39,7 @@ impl Default for PassthroughRecorderConfig {
             session_socket_max_bytes: 4 * 1024 * 1024,
             follower_send_timeout_ms: 500,
             session_socket_grace_period_ms: 5000,
+            output_buffer: None,
         }
     }
 }

@@ -16,6 +16,7 @@ pub mod config;
 pub mod dependencies;
 pub mod error;
 pub mod executor;
+pub mod fleet_assignment;
 pub mod handlers;
 pub mod middleware;
 pub mod mock_control;

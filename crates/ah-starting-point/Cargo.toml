@@ -1,0 +1,107 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-starting-point"
+description = "Starting point management for agent sessions (Layer 2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+test-support = ["dep:agentfs-core", "dep:tempfile"]
+
+[dependencies]
+agentfs-core = { workspace = true, optional = true }
+ah-domain-types = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+
+# Integration test that exercises the InMemoryStartingPointProvider.
+# Requires the `test-support` feature because the provider module is
+# gated behind `#[cfg(any(test, feature = "test-support"))]`.
+# Run with: cargo test -p ah-starting-point --features test-support
+[[test]]
+name = "in_memory_provider"
+required-features = ["test-support"]
+
+# Integration test that exercises the InMemoryAgentFsProvider backed
+# by a real agentfs-core FsCore in InMemory mode.
+# Requires the `test-support` feature for agentfs-core dependency.
+# Run with: cargo test -p ah-starting-point --features test-support
+[[test]]
+name = "agentfs_inmemory_provider"
+required-features = ["test-support"]
+
+# On non-Unix platforms: only the Git provider is available.
+[target.'cfg(not(unix))'.dev-dependencies]
+ah-fs-snapshots = { workspace = true, features = ["git"] }
+
+# On Unix (Linux/macOS): enable all provider features (ZFS, Btrfs, AgentFS)
+# for integration tests. The test code uses runtime availability checks to
+# gracefully skip when the required infrastructure is absent.
+[target.'cfg(unix)'.dev-dependencies]
+ah-fs-snapshots = { workspace = true, features = [
+  "git",
+  "zfs",
+  "btrfs",
+  "agentfs",
+] }
+fs-snapshots-test-harness = { workspace = true, features = [
+  "git",
+  "zfs",
+  "btrfs",
+  "agentfs",
+] }
+
+# Integration test that exercises the HostFsStartingPointProvider
+# backed by a StubFsSnapshotProvider.
+# Requires the `test-support` feature for StubFsSnapshotProvider.
+# Run with: cargo test -p ah-starting-point --features test-support
+[[test]]
+name = "host_fs_provider"
+required-features = ["test-support"]
+
+# Integration test that exercises the HostFsStartingPointProvider
+# with a real Git-backed FsSnapshotProvider (GitProvider from ah-fs-snapshots).
+# Uses real temp git repos, exercises the full Layer 2 -> Layer 1 path.
+# Run with: cargo test -p ah-starting-point --test host_fs_git
+[[test]]
+name = "host_fs_git"
+
+# Integration test: HostFsStartingPointProvider with ZFS backend.
+# Requires ZFS tooling and root privileges; skips gracefully at runtime.
+# Run with: cargo test -p ah-starting-point --test host_fs_zfs
+[[test]]
+name = "host_fs_zfs"
+
+# Integration test: HostFsStartingPointProvider with Btrfs backend.
+# Requires Btrfs tooling and root privileges; skips gracefully at runtime.
+# Run with: cargo test -p ah-starting-point --test host_fs_btrfs
+[[test]]
+name = "host_fs_btrfs"
+
+# Integration test: HostFsStartingPointProvider with AgentFS FUSE backend.
+# Requires a running AgentFS daemon; skips gracefully at runtime.
+# Run with: cargo test -p ah-starting-point --test host_fs_agentfs
+[[test]]
+name = "host_fs_agentfs"
+
+# E2E integration tests for the local-mode starting point workflow.
+# Uses real temp git repos + GitProvider backend (no ZFS/Btrfs/AgentFS needed).
+# Run with: cargo test -p ah-starting-point --test e2e_starting_points_local
+[[test]]
+name = "e2e_starting_points_local"

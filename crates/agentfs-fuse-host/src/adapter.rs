@@ -3346,7 +3346,86 @@ impl fuser::Filesystem for AgentFsFuse {
                     Err(err) => reply.error(errno_from_fs_error(&err)),
                 }
             }
+            ResolvedPath::NotFound | ResolvedPath::Root => {
+                // Path is not in branch structure — try the core filesystem
+                // directly.  This handles directories created at the root
+                // level in overlay mode (e.g., when workspace_roots=["/"] is
+                // configured, or when the test harness creates directories
+                // outside the /branches/<id>/… hierarchy).
+                //
+                // This mirrors how `lookup()` handles non-branch paths by
+                // falling through to `self.core.getattr()`.
+                let client_pid = self.get_client_pid(req);
+                match self.core.opendir(&client_pid, path) {
+                    Ok(handle_id) => {
+                        let mut entries = Vec::new();
+
+                        // Read all entries from the directory.
+                        loop {
+                            match self.core.readdir(&client_pid, handle_id) {
+                                Ok(Some(entry)) => entries.push(entry),
+                                Ok(None) => break,
+                                Err(err) => {
+                                    let _ = self.core.closedir(&client_pid, handle_id);
+                                    reply.error(errno_from_fs_error(&err));
+                                    return;
+                                }
+                            }
+                        }
+
+                        // Close the directory handle.
+                        let _ = self.core.closedir(&client_pid, handle_id);
+
+                        // Convert entries to FUSE format and add to reply.
+                        for (i, entry) in entries.iter().enumerate().skip(offset as usize) {
+                            let mut entry_path = path_bytes.to_vec();
+                            if !entry_path.ends_with(b"/") {
+                                entry_path.push(b'/');
+                            }
+                            entry_path.extend_from_slice(entry.name.as_bytes());
+
+                            let entry_fuse_path = self.path_from_bytes(&entry_path);
+
+                            // Resolve inode for the entry via getattr on the
+                            // core filesystem, just like lookup does.
+                            let entry_ino = match self.core.getattr(&client_pid, entry_fuse_path) {
+                                Ok(_attr) => {
+                                    match self.ensure_inode_for_path(
+                                        &client_pid,
+                                        &entry_path,
+                                        entry_fuse_path,
+                                    ) {
+                                        Ok(ino) => ino,
+                                        Err(_) => continue,
+                                    }
+                                }
+                                Err(_) => continue,
+                            };
+
+                            let file_type = if entry.is_dir {
+                                FileType::Directory
+                            } else if entry.is_symlink {
+                                FileType::Symlink
+                            } else {
+                                FileType::RegularFile
+                            };
+
+                            if reply.add(entry_ino, (i + 1) as i64, file_type, &entry.name) {
+                                reply.ok();
+                                return;
+                            }
+                        }
+
+                        reply.ok();
+                    }
+                    Err(FsError::NotFound) => reply.error(ENOENT),
+                    Err(FsError::NotADirectory) => reply.error(ENOTDIR),
+                    Err(err) => reply.error(errno_from_fs_error(&err)),
+                }
+            }
             _ => {
+                // Other special paths (control dir, branches container) that
+                // should have been handled by the ino-based checks above.
                 reply.error(ENOENT);
             }
         }

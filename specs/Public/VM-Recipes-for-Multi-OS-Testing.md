@@ -26,13 +26,13 @@ This document outlines a comprehensive plan for creating Nix-based VM recipes to
 - Path mapping across OSes (Linux: `/workspaces/proj`, macOS: `/Volumes/ah-overlays/proj`, Windows: `S:\`)
 - FsSnapshot fence integration
 
-### Lima VM Images Spec Requirements (`Lima-VM-Images.md`)
+### VM Orchestration Requirements (`VM-Orchestration/VM-Orchestration-Overview.md`)
 
-- Alpine + Nix variant (minimal footprint)
-- Ubuntu LTS variant (maximum compatibility)
-- ZFS/Btrfs support for snapshots
+- Standard Agent Harbor installation on any Linux distro
+- ZFS/Btrfs support for filesystem snapshots inside VMs
 - SSH access via HTTP CONNECT
-- agent-harbor tools via Nix
+- Remote provisioning via `ah executor provision`
+- Optional pre-built ZFS-enabled images (Alpine, Ubuntu)
 
 ## Architecture Overview
 

@@ -539,6 +539,97 @@ impl VcsRepo {
         }
     }
 
+    // =========================================================================
+    // Commit Ancestry Methods
+    // =========================================================================
+    //
+    // These methods support traversing commit history for ancestor search,
+    // which is used by the cross-environment delta application feature
+    // (ah-workspace-delta crate) to find the nearest ancestor commit
+    // with a cached starting point.
+    //
+    // See: https://git-scm.com/docs/git-rev-parse (parent notation)
+    // See: https://git-scm.com/docs/git-rev-list
+
+    /// List the immediate parent commits of a given commit.
+    ///
+    /// Returns the parent commit hashes. For regular commits this is a
+    /// single parent. For merge commits, returns multiple parents (the
+    /// first parent is the branch being merged into, subsequent parents
+    /// are the branches being merged in). For the root commit, returns
+    /// an empty vec.
+    ///
+    /// # Arguments
+    ///
+    /// * `commit` - A commit hash (full or abbreviated) or ref name
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the commit does not exist.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let parents = repo.parent_commits("HEAD")?;
+    /// println!("HEAD has {} parent(s)", parents.len());
+    /// ```
+    pub fn parent_commits(&self, commit: &str) -> VcsResult<Vec<String>> {
+        match self.vcs_type {
+            VcsType::Git => self.git_parent_commits(commit),
+            _ => Err(VcsError::Other(format!(
+                "parent_commits not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Walk ancestor commits in reverse chronological order using BFS.
+    ///
+    /// Returns a list of commit hashes starting from (and including)
+    /// `from_commit`, walking backwards through history. For merge commits,
+    /// both parents are explored (breadth-first traversal). Each commit
+    /// appears at most once even if reachable through multiple paths.
+    ///
+    /// The `max_depth` parameter limits how many commits to return.
+    /// Passing 0 returns an empty vec. Passing 1 returns only `from_commit`
+    /// itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `from_commit` - The starting commit hash or ref name
+    /// * `max_depth` - Maximum number of commits to return
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the starting commit does not exist.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// // Get up to 100 ancestors of HEAD
+    /// let ancestors = repo.ancestor_commits("HEAD", 100)?;
+    /// for commit in &ancestors {
+    ///     println!("  {}", commit);
+    /// }
+    /// ```
+    pub fn ancestor_commits(&self, from_commit: &str, max_depth: usize) -> VcsResult<Vec<String>> {
+        if max_depth == 0 {
+            return Ok(vec![]);
+        }
+
+        match self.vcs_type {
+            VcsType::Git => self.git_ancestor_commits(from_commit, max_depth),
+            _ => Err(VcsError::Other(format!(
+                "ancestor_commits not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
     /// Get commit message for a hash
     pub fn commit_message(&self, commit_hash: &str) -> VcsResult<Option<String>> {
         if commit_hash.trim().is_empty() {
@@ -1346,6 +1437,385 @@ impl VcsRepo {
     }
 
     // =========================================================================
+    // Diff and Working Copy Methods
+    // =========================================================================
+    //
+    // These methods support computing workspace deltas for the
+    // cross-environment delta application feature (ah-workspace-delta crate).
+    // They provide access to committed diffs, staging area diffs, unstaged
+    // changes, untracked file enumeration, and file content retrieval at
+    // specific commits.
+    //
+    // See: https://git-scm.com/docs/git-diff
+    // See: https://git-scm.com/docs/git-ls-files
+
+    /// Compute a unified diff between two commits.
+    ///
+    /// Returns the diff output as a string. If the commits are identical
+    /// (or no files differ between them), returns an empty string.
+    ///
+    /// # Arguments
+    ///
+    /// * `from` - The base commit hash or ref (older state)
+    /// * `to` - The target commit hash or ref (newer state)
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if either commit does not exist.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let diff = repo.diff_commits("abc123", "HEAD")?;
+    /// println!("Changes:\n{}", diff);
+    /// ```
+    pub fn diff_commits(&self, from: &str, to: &str) -> VcsResult<String> {
+        match self.vcs_type {
+            VcsType::Git => self.git_diff_commits(from, to),
+            _ => Err(VcsError::Other(format!(
+                "diff_commits not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Compute a unified diff of staged (index) changes relative to HEAD.
+    ///
+    /// Returns the diff output for changes that have been `git add`-ed but
+    /// not yet committed. Returns an empty string if the staging area matches
+    /// HEAD exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let staged_diff = repo.diff_staged()?;
+    /// if !staged_diff.is_empty() {
+    ///     println!("Staged changes:\n{}", staged_diff);
+    /// }
+    /// ```
+    pub fn diff_staged(&self) -> VcsResult<String> {
+        match self.vcs_type {
+            VcsType::Git => self.git_diff_staged(),
+            _ => Err(VcsError::Other(format!(
+                "diff_staged not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Compute a unified diff of unstaged changes in tracked files.
+    ///
+    /// Returns the diff output for modifications to tracked files that have
+    /// NOT been `git add`-ed. Untracked files are excluded. Returns an empty
+    /// string if the working tree matches the index exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let unstaged_diff = repo.diff_unstaged()?;
+    /// if !unstaged_diff.is_empty() {
+    ///     println!("Unstaged changes:\n{}", unstaged_diff);
+    /// }
+    /// ```
+    pub fn diff_unstaged(&self) -> VcsResult<String> {
+        match self.vcs_type {
+            VcsType::Git => self.git_diff_unstaged(),
+            _ => Err(VcsError::Other(format!(
+                "diff_unstaged not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// List untracked, non-ignored files in the working copy.
+    ///
+    /// Returns file paths relative to the repository root. Files matched by
+    /// `.gitignore` (or equivalent) are excluded. Directories are NOT listed
+    /// — only leaf files are returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// for path in repo.list_untracked_files()? {
+    ///     println!("Untracked: {}", path);
+    /// }
+    /// ```
+    pub fn list_untracked_files(&self) -> VcsResult<Vec<String>> {
+        match self.vcs_type {
+            VcsType::Git => self.git_list_untracked_files(),
+            _ => Err(VcsError::Other(format!(
+                "list_untracked_files not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Read a file's contents at a specific commit.
+    ///
+    /// Returns the raw bytes of the file as it existed at the given commit.
+    /// This is useful for capturing binary file contents that cannot be
+    /// represented as unified diffs.
+    ///
+    /// # Arguments
+    ///
+    /// * `commit` - A commit hash or ref
+    /// * `path` - The file path relative to the repository root
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the commit or path does not exist.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let content = repo.read_file_at_commit("HEAD", "src/main.rs")?;
+    /// println!("File size: {} bytes", content.len());
+    /// ```
+    pub fn read_file_at_commit(&self, commit: &str, path: &str) -> VcsResult<Vec<u8>> {
+        match self.vcs_type {
+            VcsType::Git => self.git_read_file_at_commit(commit, path),
+            _ => Err(VcsError::Other(format!(
+                "read_file_at_commit not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Check whether a file at a given path appears to contain binary content.
+    ///
+    /// Uses git's built-in binary detection for tracked files. For untracked
+    /// files, inspects the file content for null bytes (a common heuristic
+    /// for binary data).
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file path relative to the repository root
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// if repo.is_binary_file("image.png")? {
+    ///     println!("Binary file detected");
+    /// }
+    /// ```
+    pub fn is_binary_file(&self, path: &str) -> VcsResult<bool> {
+        match self.vcs_type {
+            VcsType::Git => self.git_is_binary_file(path),
+            _ => Err(VcsError::Other(format!(
+                "is_binary_file not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    // =========================================================================
+    // Patch Application Methods
+    // =========================================================================
+    //
+    // These methods support applying workspace deltas by providing patch
+    // application and staging operations. They are used by the
+    // ah-workspace-delta crate's delta application feature to reconstruct
+    // working copy state from a computed delta.
+    //
+    // See: https://git-scm.com/docs/git-apply
+    // See: https://git-scm.com/docs/git-add
+
+    /// Apply a unified diff patch to the working tree.
+    ///
+    /// Applies the patch content to the working tree files without modifying
+    /// the staging area (index). The patch is provided as a string and piped
+    /// to the VCS command via stdin.
+    ///
+    /// Uses `--whitespace=nowarn` to avoid failures from trailing whitespace
+    /// differences and `--allow-empty` to handle empty patches gracefully.
+    ///
+    /// # Arguments
+    ///
+    /// * `patch` - The unified diff patch content to apply
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the patch fails to apply (e.g.,
+    /// due to conflicts or missing context lines).
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let patch = "diff --git a/file.txt b/file.txt\n...";
+    /// repo.apply_patch(patch)?;
+    /// ```
+    pub fn apply_patch(&self, patch: &str) -> VcsResult<()> {
+        match self.vcs_type {
+            VcsType::Git => self.git_apply_patch(patch, false),
+            _ => Err(VcsError::Other(format!(
+                "apply_patch not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Apply a unified diff patch to the staging area (index).
+    ///
+    /// Applies the patch content to the index only, without modifying the
+    /// working tree files. This is the equivalent of `git apply --cached`,
+    /// which updates the staging area to reflect the patch changes.
+    ///
+    /// This is used when reconstructing the staged changes layer of a
+    /// workspace delta — the index should reflect the staged state while
+    /// the working tree may have additional unstaged changes on top.
+    ///
+    /// # Arguments
+    ///
+    /// * `patch` - The unified diff patch content to apply to the index
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the patch fails to apply.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// let patch = "diff --git a/file.txt b/file.txt\n...";
+    /// repo.apply_patch_to_index(patch)?;
+    /// ```
+    pub fn apply_patch_to_index(&self, patch: &str) -> VcsResult<()> {
+        match self.vcs_type {
+            VcsType::Git => self.git_apply_patch(patch, true),
+            _ => Err(VcsError::Other(format!(
+                "apply_patch_to_index not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Stage a specific file or directory in the VCS index.
+    ///
+    /// Adds the specified path to the staging area, equivalent to `git add`.
+    /// This can be used to stage individual files or entire directories.
+    ///
+    /// Note: This differs from `add_file` in that it is specifically
+    /// designed for the delta application workflow and delegates to
+    /// VCS-type-specific implementations.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file or directory path to stage, relative to the
+    ///   repository root. Use `"."` to stage all changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the staging operation fails.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.stage_file("src/main.rs")?;
+    /// ```
+    pub fn stage_file(&self, path: &str) -> VcsResult<()> {
+        let cmd = self.get_add_file_command(path);
+        self.run_command(&cmd)?;
+        Ok(())
+    }
+
+    /// Reset the staging area to match HEAD without modifying the working tree.
+    ///
+    /// This is useful after applying committed patches to move the index
+    /// back to a clean state before applying staged-only changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the reset fails.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.reset_index()?;
+    /// ```
+    pub fn reset_index(&self) -> VcsResult<()> {
+        match self.vcs_type {
+            VcsType::Git => {
+                let cmd = vec!["git".to_string(), "reset".to_string(), "HEAD".to_string()];
+                self.run_command(&cmd)?;
+                Ok(())
+            }
+            _ => Err(VcsError::Other(format!(
+                "reset_index not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    /// Checkout the working tree to match a specific commit.
+    ///
+    /// Moves HEAD to the specified commit in detached HEAD state and
+    /// updates the working tree and index to match.
+    ///
+    /// # Arguments
+    ///
+    /// * `commit` - The commit hash or ref to checkout
+    ///
+    /// # Errors
+    ///
+    /// Returns `VcsError::CommandFailed` if the checkout fails.
+    /// Returns `VcsError::Other` for unsupported VCS types.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let repo = VcsRepo::new(".")?;
+    /// repo.checkout_commit("abc1234")?;
+    /// ```
+    pub fn checkout_commit(&self, commit: &str) -> VcsResult<()> {
+        match self.vcs_type {
+            VcsType::Git => {
+                let cmd = vec![
+                    "git".to_string(),
+                    "checkout".to_string(),
+                    commit.to_string(),
+                ];
+                self.run_command(&cmd)?;
+                Ok(())
+            }
+            _ => Err(VcsError::Other(format!(
+                "checkout_commit not implemented for {}",
+                self.vcs_type
+            ))),
+        }
+    }
+
+    // =========================================================================
     // Git-specific Branch Implementations
     // =========================================================================
     //
@@ -1629,6 +2099,79 @@ impl VcsRepo {
         }
     }
 
+    // =========================================================================
+    // Git-specific Commit Ancestry Implementations
+    // =========================================================================
+    //
+    // These methods implement the commit ancestry APIs for Git repositories.
+    // They use `git rev-parse` for parent lookup and `git rev-list` for
+    // efficient ancestor enumeration.
+
+    /// Git implementation of parent_commits.
+    ///
+    /// Uses `git rev-parse <commit>^@` to list all parents of a commit.
+    /// The `^@` suffix is a Git revision suffix that expands to all parents
+    /// of the specified commit.
+    ///
+    /// For a root commit (no parents), `git rev-parse <commit>^@` outputs
+    /// nothing and exits successfully, so we return an empty vec.
+    ///
+    /// See: https://git-scm.com/docs/git-rev-parse#Documentation/git-rev-parse.txt-emltrevgtlaboraliasemaliasaliasemparent
+    fn git_parent_commits(&self, commit: &str) -> VcsResult<Vec<String>> {
+        // The ^@ suffix expands to all parents of the given commit.
+        // For a root commit it produces no output but still succeeds.
+        let cmd = vec![
+            "git".to_string(),
+            "rev-parse".to_string(),
+            format!("{}^@", commit),
+        ];
+
+        match self.run_command(&cmd) {
+            Ok(output) => {
+                let parents: Vec<String> = output
+                    .lines()
+                    .map(|line| line.trim().to_string())
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                Ok(parents)
+            }
+            // If the commit has no parents (root commit), git rev-parse may
+            // return an error. Treat this as an empty parent list.
+            Err(VcsError::CommandFailed { stderr, .. }) if stderr.contains("unknown revision") => {
+                // The ^@ notation for a root commit might fail in some git versions.
+                // Fall back to returning empty.
+                Ok(vec![])
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Git implementation of ancestor_commits.
+    ///
+    /// Uses `git rev-list --max-count=N <commit>` which outputs commit
+    /// hashes in reverse chronological order, automatically handling
+    /// merge commits by including all reachable ancestors (BFS-like
+    /// traversal that `git rev-list` performs internally using a
+    /// priority queue ordered by commit timestamp).
+    ///
+    /// See: https://git-scm.com/docs/git-rev-list
+    fn git_ancestor_commits(&self, from_commit: &str, max_depth: usize) -> VcsResult<Vec<String>> {
+        let cmd = vec![
+            "git".to_string(),
+            "rev-list".to_string(),
+            format!("--max-count={}", max_depth),
+            from_commit.to_string(),
+        ];
+
+        let output = self.run_command(&cmd)?;
+        let commits: Vec<String> = output
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        Ok(commits)
+    }
+
     /// Determine the lifecycle state of a Git branch.
     ///
     /// Checks if the branch is merged or stale based on its relationship
@@ -1684,5 +2227,273 @@ impl VcsRepo {
         }
 
         Ok(VcsBranchState::Active)
+    }
+
+    // =========================================================================
+    // Git-specific Diff and Working Copy Implementations
+    // =========================================================================
+    //
+    // These methods implement the diff and working copy inspection APIs for
+    // Git repositories. They use `git diff` for patch generation, `git ls-files`
+    // for untracked file enumeration, and `git show` for file content retrieval.
+
+    /// Git implementation of diff_commits.
+    ///
+    /// Uses `git diff <from>..<to>` to produce a unified diff between two
+    /// commits. The `..` range notation shows changes from `from` to `to`.
+    ///
+    /// See: https://git-scm.com/docs/git-diff
+    fn git_diff_commits(&self, from: &str, to: &str) -> VcsResult<String> {
+        let cmd = vec![
+            "git".to_string(),
+            "diff".to_string(),
+            format!("{}..{}", from, to),
+        ];
+        let output = self.run_command(&cmd)?;
+        Ok(output)
+    }
+
+    /// Git implementation of diff_staged.
+    ///
+    /// Uses `git diff --cached` to show the diff between HEAD and the staging
+    /// area (index). The `--cached` flag compares the index against the last
+    /// commit rather than the working tree.
+    ///
+    /// See: https://git-scm.com/docs/git-diff (--cached option)
+    fn git_diff_staged(&self) -> VcsResult<String> {
+        let cmd = vec![
+            "git".to_string(),
+            "diff".to_string(),
+            "--cached".to_string(),
+        ];
+        let output = self.run_command(&cmd)?;
+        Ok(output)
+    }
+
+    /// Git implementation of diff_unstaged.
+    ///
+    /// Uses `git diff` (with no arguments) to show the diff between the index
+    /// (staging area) and the working tree. Only tracked files are included;
+    /// untracked files are not shown.
+    ///
+    /// See: https://git-scm.com/docs/git-diff
+    fn git_diff_unstaged(&self) -> VcsResult<String> {
+        let cmd = vec!["git".to_string(), "diff".to_string()];
+        let output = self.run_command(&cmd)?;
+        Ok(output)
+    }
+
+    /// Git implementation of list_untracked_files.
+    ///
+    /// Uses `git ls-files --others --exclude-standard` to list files that are
+    /// not tracked by git and not ignored by `.gitignore` or global gitignore
+    /// rules. The `--exclude-standard` flag applies all standard exclusion
+    /// rules (`.gitignore`, `.git/info/exclude`, and the global gitignore).
+    ///
+    /// See: https://git-scm.com/docs/git-ls-files
+    fn git_list_untracked_files(&self) -> VcsResult<Vec<String>> {
+        let cmd = vec![
+            "git".to_string(),
+            "ls-files".to_string(),
+            "--others".to_string(),
+            "--exclude-standard".to_string(),
+        ];
+        let output = self.run_command(&cmd)?;
+        let files: Vec<String> = output
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|line| !line.is_empty())
+            .collect();
+        Ok(files)
+    }
+
+    /// Git implementation of read_file_at_commit.
+    ///
+    /// Uses `git show <commit>:<path>` to retrieve the file content as it
+    /// existed at a specific commit. Returns raw bytes to support binary files.
+    ///
+    /// See: https://git-scm.com/docs/git-show
+    fn git_read_file_at_commit(&self, commit: &str, path: &str) -> VcsResult<Vec<u8>> {
+        let cmd = vec![
+            "git".to_string(),
+            "show".to_string(),
+            format!("{}:{}", commit, path),
+        ];
+        // We need raw bytes here, so we use run_command_bytes instead of
+        // run_command which converts to UTF-8.
+        self.run_command_bytes(&cmd)
+    }
+
+    /// Git implementation of is_binary_file.
+    ///
+    /// Uses `git diff --numstat` with `/dev/null` comparison to detect binary
+    /// files. Git reports binary files with `-` in both the additions and
+    /// deletions columns. For files not in the index (untracked), falls back
+    /// to checking for null bytes in the first 8KB of the file content.
+    ///
+    /// See: https://git-scm.com/docs/git-diff (--numstat option)
+    fn git_is_binary_file(&self, path: &str) -> VcsResult<bool> {
+        // First try git's binary detection for tracked/staged files.
+        let cmd = vec![
+            "git".to_string(),
+            "diff".to_string(),
+            "--numstat".to_string(),
+            "--cached".to_string(),
+            "--".to_string(),
+            path.to_string(),
+        ];
+
+        match self.run_command(&cmd) {
+            Ok(output) => {
+                let output = output.trim();
+                if !output.is_empty() {
+                    // Binary files are reported as "-\t-\t<path>"
+                    return Ok(output.starts_with("-\t-\t"));
+                }
+            }
+            Err(_) => {
+                // Command failed, fall through to content inspection.
+            }
+        }
+
+        // Fallback: inspect the file content for null bytes (a standard
+        // heuristic for binary data, used by git itself).
+        let full_path = self.root.join(path);
+        if full_path.exists() {
+            let content = std::fs::read(&full_path).map_err(VcsError::Io)?;
+            // Check the first 8KB for null bytes, matching git's heuristic.
+            // See: https://git-scm.com/docs/gitattributes (binary macro)
+            let check_len = content.len().min(8192);
+            Ok(content[..check_len].contains(&0u8))
+        } else {
+            // File doesn't exist on disk; cannot determine.
+            Ok(false)
+        }
+    }
+
+    // =========================================================================
+    // Git-specific Patch Application Implementations
+    // =========================================================================
+    //
+    // These methods implement patch application for Git repositories.
+    // They use `git apply` with stdin piping to apply unified diff patches
+    // to the working tree or index.
+    //
+    // See: https://git-scm.com/docs/git-apply
+
+    /// Git implementation of apply_patch / apply_patch_to_index.
+    ///
+    /// Uses `git apply` to apply a unified diff patch. When `cached` is true,
+    /// the `--cached` flag is passed to apply the patch to the index only
+    /// (equivalent to staging the changes without modifying the working tree).
+    ///
+    /// The patch content is piped via stdin to avoid shell escaping issues
+    /// and temporary file management. The `--whitespace=nowarn` flag
+    /// suppresses warnings about trailing whitespace that could cause
+    /// spurious failures.
+    ///
+    /// See: https://git-scm.com/docs/git-apply
+    fn git_apply_patch(&self, patch: &str, cached: bool) -> VcsResult<()> {
+        let mut args = vec![
+            "git".to_string(),
+            "apply".to_string(),
+            "--whitespace=nowarn".to_string(),
+        ];
+
+        if cached {
+            args.push("--cached".to_string());
+        }
+
+        // Read patch from stdin (signified by "-").
+        args.push("-".to_string());
+
+        self.run_command_with_stdin(&args, patch.as_bytes())?;
+        Ok(())
+    }
+
+    /// Run a VCS command and return raw bytes (not decoded to UTF-8).
+    ///
+    /// This is needed for operations like `git show <commit>:<path>` where
+    /// the output may contain binary data that is not valid UTF-8.
+    fn run_command_bytes(&self, cmd: &[String]) -> VcsResult<Vec<u8>> {
+        let output = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .current_dir(&self.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "echo")
+            .env("SSH_ASKPASS", "echo")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: -1,
+                stderr: e.to_string(),
+            })?;
+
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: output.status.code().unwrap_or(-1),
+                stderr: stderr.to_string(),
+            })
+        }
+    }
+
+    /// Run a VCS command with data piped to stdin.
+    ///
+    /// This is needed for operations like `git apply -` where patch content
+    /// is provided via stdin rather than as a file argument. The command is
+    /// spawned with a piped stdin, the provided data is written, and then
+    /// the command's exit status is checked.
+    fn run_command_with_stdin(&self, cmd: &[String], stdin_data: &[u8]) -> VcsResult<String> {
+        use std::io::Write;
+
+        let mut child = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .current_dir(&self.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "echo")
+            .env("SSH_ASKPASS", "echo")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: -1,
+                stderr: e.to_string(),
+            })?;
+
+        // Write stdin data and drop the handle to signal EOF.
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(stdin_data).map_err(|e| VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: -1,
+                stderr: format!("failed to write stdin: {}", e),
+            })?;
+            // stdin is dropped here, closing the pipe.
+        }
+
+        let output = child.wait_with_output().map_err(|e| VcsError::CommandFailed {
+            command: cmd.join(" "),
+            exit_code: -1,
+            stderr: format!("failed to wait for command: {}", e),
+        })?;
+
+        if output.status.success() {
+            String::from_utf8(output.stdout).map_err(VcsError::Utf8)
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(VcsError::CommandFailed {
+                command: cmd.join(" "),
+                exit_code: output.status.code().unwrap_or(-1),
+                stderr: stderr.to_string(),
+            })
+        }
     }
 }

@@ -48,6 +48,8 @@ fn make_request() -> CreateTaskRequest {
         task_executor: None, // Uses default (native for API)
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
     }
 }
 

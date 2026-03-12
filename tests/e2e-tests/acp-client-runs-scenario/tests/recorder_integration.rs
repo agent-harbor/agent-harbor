@@ -20,6 +20,7 @@ use acp_client_runs_scenario::prerequisites::verify_ah_agent_record_available;
 use acp_client_runs_scenario::recorder_handle::{
     RecorderBuilder, RecorderOptions, SnapshotResponse,
 };
+use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use tracing::warn;
 
@@ -157,6 +158,8 @@ fn test_ah_agent_record_availability_check() {
 /// This test verifies that `ah agent record` can spawn and manage a mock-agent.
 #[tokio::test]
 async fn test_spawn_recorder_with_mock_agent() -> anyhow::Result<()> {
+    // Skip gracefully if required binaries are not available (cross-platform compat)
+    skip_if_binary_unavailable!("ah", "Recorder tests require the 'ah' CLI binary");
     // Fail-fast if prerequisites not met - missing binaries indicate env setup issues
     verify_ah_agent_record_available()?;
 
@@ -199,6 +202,8 @@ async fn test_spawn_recorder_with_mock_agent() -> anyhow::Result<()> {
 /// The ah binary is a project dependency built with `just build-rust`.
 #[tokio::test]
 async fn test_recorder_handle_debug() -> anyhow::Result<()> {
+    // Skip gracefully if required binaries are not available (cross-platform compat)
+    skip_if_binary_unavailable!("ah", "Recorder tests require the 'ah' CLI binary");
     // Fail-fast if prerequisites not met
     verify_ah_agent_record_available()?;
 

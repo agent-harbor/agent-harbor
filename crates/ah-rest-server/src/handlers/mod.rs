@@ -4,12 +4,15 @@
 //! Request handlers
 
 pub mod capabilities;
+pub mod delta;
 pub mod drafts;
+pub mod executors;
 pub mod feedback;
 pub mod health;
 pub mod openapi;
 pub mod projects;
 pub mod repositories;
 pub mod sessions;
+pub mod starting_points;
 pub mod tasks;
 pub mod workspaces;

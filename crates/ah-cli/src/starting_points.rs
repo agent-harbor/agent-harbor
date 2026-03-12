@@ -1,0 +1,1212 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// CLI commands intentionally print to stdout.
+#![allow(clippy::disallowed_methods)]
+
+//! CLI commands for managing session starting points.
+//!
+//! Starting points are pre-built, snapshot-backed workspace states from which
+//! agent sessions can be launched almost instantly. These commands expose the
+//! starting-point cache managed by the local database.
+//!
+//! ## Example Usage
+//!
+//! ```sh
+//! # List all cached starting points
+//! ah starting-points list
+//!
+//! # List starting points for a specific repository
+//! ah starting-points list --repo https://github.com/org/repo.git
+//!
+//! # Output as JSON for scripting
+//! ah starting-points list --json
+//! ```
+
+use std::path::Path;
+
+use ah_domain_types::fs_snapshots::{SnapshotProviderKind, WorkingCopyMode};
+use ah_domain_types::starting_point::{
+    BuildConfig, StartingPoint, StartingPointKind, StorageStats,
+};
+use ah_fs_snapshots_traits::PreparedWorkspace;
+use ah_local_db::{Database, StartingPointRecord, StartingPointStore, TenantContext};
+use ah_starting_point::StartingPointProvider;
+use anyhow::{Context, Result};
+use chrono::Utc;
+use clap::{Args, Subcommand};
+
+/// Parse cost weights from a "time:space:predictability" string.
+///
+/// The format is three colon-separated floating-point numbers representing
+/// the relative importance of time (launch speed), space (storage footprint),
+/// and predictability (workspace cleanliness) respectively.
+///
+/// # Errors
+///
+/// Returns an error if the string does not contain exactly three colon-separated
+/// values, or if any value cannot be parsed as an `f64`.
+///
+/// # Examples
+///
+/// ```
+/// # use ah_cli::starting_points::parse_cost_weights;
+/// let (t, s, p) = parse_cost_weights("1.0:0.5:2.0").unwrap();
+/// assert_eq!(t, 1.0);
+/// assert_eq!(s, 0.5);
+/// assert_eq!(p, 2.0);
+/// ```
+pub fn parse_cost_weights(s: &str) -> Result<(f64, f64, f64)> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 {
+        anyhow::bail!(
+            "Invalid cost-weights format '{}'. Expected 'time:space:predictability' \
+             (e.g. '1.0:0.5:2.0')",
+            s
+        );
+    }
+    let time: f64 = parts[0]
+        .trim()
+        .parse()
+        .context("Invalid time weight: must be a floating-point number")?;
+    let space: f64 = parts[1]
+        .trim()
+        .parse()
+        .context("Invalid space weight: must be a floating-point number")?;
+    let predictability: f64 = parts[2]
+        .trim()
+        .parse()
+        .context("Invalid predictability weight: must be a floating-point number")?;
+    Ok((time, space, predictability))
+}
+
+/// Starting-point management commands.
+#[derive(Debug, Clone, Args)]
+pub struct StartingPointsArgs {
+    /// Override cost weights for automatic starting point selection.
+    ///
+    /// Format: "time:space:predictability" (e.g. "1.0:0.5:2.0").
+    /// These weights control the relative importance of launch speed,
+    /// storage footprint, and workspace predictability when mode is "auto".
+    #[arg(long)]
+    pub cost_weights: Option<String>,
+
+    #[command(subcommand)]
+    pub command: StartingPointsCommands,
+}
+
+/// Available starting-point subcommands.
+#[derive(Debug, Clone, Subcommand)]
+pub enum StartingPointsCommands {
+    /// List cached starting points
+    List(ListArgs),
+    /// Show detailed information about a specific starting point
+    Show(ShowArgs),
+    /// Create a new starting point from a local git repository
+    Create(CreateArgs),
+    /// Delete a starting point and reclaim disk space
+    Delete(DeleteArgs),
+    /// Capture the current workspace state as a dirty starting point
+    Capture(CaptureArgs),
+    /// Show cache status and statistics
+    Status(StatusArgs),
+}
+
+/// Arguments for `ah starting-points list`.
+#[derive(Debug, Clone, Args)]
+pub struct ListArgs {
+    /// Filter by repository URL (exact match)
+    #[arg(long)]
+    pub repo: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah starting-points show`.
+#[derive(Debug, Clone, Args)]
+pub struct ShowArgs {
+    /// Starting point ID to display
+    pub id: String,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah starting-points delete`.
+#[derive(Debug, Clone, Args)]
+pub struct DeleteArgs {
+    /// Starting point ID to delete
+    pub id: String,
+
+    /// Skip confirmation prompt and delete immediately
+    #[arg(long)]
+    pub force: bool,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah starting-points create`.
+#[derive(Debug, Clone, Args)]
+pub struct CreateArgs {
+    /// Path to the local git repository to create the starting point from
+    pub repo: String,
+
+    /// Commit hash to base the starting point on (default: HEAD of the repo)
+    #[arg(long)]
+    pub commit: Option<String>,
+
+    /// Shell command to run for the build step (e.g. "make -j$(nproc)")
+    #[arg(long)]
+    pub build_command: Option<String>,
+
+    /// Only create a clean clone, skip the build step
+    #[arg(long)]
+    pub clone_only: bool,
+
+    /// Start from a clean clone rather than reusing a previous clean build
+    #[arg(long)]
+    pub rebuild: bool,
+
+    /// Human-readable label or name for the starting point (stored but not yet used)
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah starting-points capture`.
+///
+/// Captures the current workspace state (including uncommitted changes,
+/// build artifacts, and developer-specific files) as a dirty starting
+/// point. This allows agent sessions to be launched from the exact
+/// state of a developer's working copy.
+#[derive(Debug, Clone, Args)]
+pub struct CaptureArgs {
+    /// Path to the workspace to capture (current directory if not specified)
+    pub repo: Option<String>,
+
+    /// Human-readable label for the captured starting point
+    #[arg(long)]
+    pub label: Option<String>,
+
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ah starting-points status`.
+///
+/// Displays cache statistics including total size, entry count, oldest entry
+/// age, per-repository breakdown, and health warnings (stale entries,
+/// oversized cache).
+#[derive(Debug, Clone, Args)]
+pub struct StatusArgs {
+    /// Output in JSON format
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl StartingPointsArgs {
+    /// Dispatch to the appropriate subcommand.
+    pub async fn run(self) -> Result<()> {
+        match self.command {
+            StartingPointsCommands::List(args) => args.run().await,
+            StartingPointsCommands::Show(args) => args.run().await,
+            StartingPointsCommands::Create(args) => args.run().await,
+            StartingPointsCommands::Delete(args) => args.run().await,
+            StartingPointsCommands::Capture(args) => args.run().await,
+            StartingPointsCommands::Status(args) => args.run().await,
+        }
+    }
+}
+
+impl ListArgs {
+    /// Execute the list command, opening the default database.
+    pub async fn run(self) -> Result<()> {
+        let db = Database::open_default().await.context("Failed to open database")?;
+        self.run_with_db(&db).await
+    }
+
+    /// Execute the list command against the given database.
+    ///
+    /// This method is the main entry point for testing: callers can pass an
+    /// in-memory database populated with fixture data instead of requiring
+    /// the real on-disk database.
+    pub async fn run_with_db(&self, db: &Database) -> Result<()> {
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+
+        let records = self.fetch_records(&store).await?;
+
+        if self.json {
+            let output = format_json(&records)?;
+            println!("{output}");
+        } else {
+            let output = format_text(&records);
+            print!("{output}");
+        }
+
+        Ok(())
+    }
+
+    /// Fetch starting-point records, optionally filtered by repository URL.
+    async fn fetch_records(
+        &self,
+        store: &StartingPointStore<'_>,
+    ) -> Result<Vec<StartingPointRecord>> {
+        let records = if let Some(ref repo_filter) = self.repo {
+            store
+                .list_by_repo(repo_filter)
+                .await
+                .context("Failed to list starting points by repo")?
+        } else {
+            store.list_all().await.context("Failed to list all starting points")?
+        };
+        Ok(records)
+    }
+}
+
+impl ShowArgs {
+    /// Execute the show command, opening the default database.
+    pub async fn run(self) -> Result<()> {
+        let db = Database::open_default().await.context("Failed to open database")?;
+        self.run_with_db(&db).await
+    }
+
+    /// Execute the show command against the given database.
+    ///
+    /// This method is the main entry point for testing: callers can pass an
+    /// in-memory database populated with fixture data instead of requiring
+    /// the real on-disk database.
+    pub async fn run_with_db(&self, db: &Database) -> Result<()> {
+        let tenant = TenantContext::default();
+        let store = StartingPointStore::new(db.pool(), &tenant);
+
+        let record = store.get(&self.id).await.context("Failed to look up starting point")?;
+
+        match record {
+            Some(r) => {
+                if self.json {
+                    let output = format_show_json(&r);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&output)
+                            .context("Failed to serialize starting point as JSON")?
+                    );
+                } else {
+                    print!("{}", format_show_text(&r));
+                }
+            }
+            None => {
+                // Check whether the record exists but has been tombstoned, so
+                // we can provide a more informative error message.
+                let tombstoned = store
+                    .get_including_tombstoned(&self.id)
+                    .await
+                    .context("Failed to check tombstoned starting points")?;
+                if tombstoned.is_some() {
+                    anyhow::bail!(
+                        "Starting point '{}' exists but has been tombstoned (backing snapshot missing)",
+                        self.id
+                    );
+                } else {
+                    anyhow::bail!("Starting point '{}' not found", self.id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DeleteArgs {
+    /// Execute the delete command, constructing a default `HostFsStartingPointProvider`.
+    ///
+    /// This is the production entry point. It creates a `GitProvider` with
+    /// default configuration and delegates to [`run_with_provider`].
+    pub async fn run(&self) -> Result<()> {
+        let git_provider = ah_fs_snapshots::GitProvider::default();
+        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
+        self.run_with_provider(&provider).await
+    }
+
+    /// Execute the delete command against the given provider.
+    ///
+    /// This method is the main entry point for testing: callers can pass an
+    /// in-memory provider instead of requiring the default on-disk layout.
+    ///
+    /// The delete flow:
+    /// 1. Look up the starting point by ID to obtain its metadata (disk usage).
+    /// 2. If `--force` is not specified, print a warning about the deletion.
+    /// 3. Call `provider.delete(&id)` to remove the starting point.
+    /// 4. Report the reclaimed disk space.
+    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+        let sp_id = ah_domain_types::starting_point::StartingPointId::new(&self.id);
+
+        // Look up the starting point first to get disk usage for space reporting.
+        let sp = provider
+            .get(&sp_id)
+            .await
+            .with_context(|| format!("Starting point '{}' not found", self.id))?;
+
+        let disk_bytes = sp.disk_usage_bytes;
+
+        // Warn when --force is not specified. The command still proceeds
+        // (no interactive stdin prompt) but prints a notice to stderr so
+        // that the user is aware of what is happening.
+        if !self.force {
+            eprintln!(
+                "Warning: deleting starting point '{}' ({}).",
+                self.id,
+                format_size(disk_bytes as i64)
+            );
+            eprintln!("Use --force to suppress this warning.");
+        }
+
+        // Perform the deletion.
+        provider
+            .delete(&sp_id)
+            .await
+            .with_context(|| format!("Failed to delete starting point '{}'", self.id))?;
+
+        // Report result.
+        if self.json {
+            let output = format_delete_json(&sp);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output)
+                    .context("Failed to serialize delete result as JSON")?
+            );
+        } else {
+            print!("{}", format_delete_text(&sp));
+        }
+
+        Ok(())
+    }
+}
+
+impl CreateArgs {
+    /// Execute the create command, constructing a default `HostFsStartingPointProvider`.
+    ///
+    /// This is the production entry point. It creates a `GitProvider` with
+    /// default configuration and delegates to [`run_with_provider`].
+    pub async fn run(&self) -> Result<()> {
+        let git_provider = ah_fs_snapshots::GitProvider::default();
+        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
+        self.run_with_provider(&provider).await
+    }
+
+    /// Execute the create command against the given provider.
+    ///
+    /// This method is the main entry point for testing: callers can pass a
+    /// provider backed by a temp-dir-configured `GitProvider` instead of
+    /// requiring the default on-disk layout.
+    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+        let repo_path = std::fs::canonicalize(&self.repo)
+            .with_context(|| format!("Failed to resolve repository path: {}", self.repo))?;
+        let repo_str = repo_path.to_str().context("Repository path is not valid UTF-8")?;
+
+        // Resolve the commit hash. If --commit is not specified, resolve HEAD
+        // of the repository via `git rev-parse HEAD`.
+        let commit = match &self.commit {
+            Some(c) => c.clone(),
+            None => resolve_head(&repo_path)?,
+        };
+
+        // If --label is provided, note it in progress output.
+        // The label is stored conceptually but the provider does not use it yet.
+        if let Some(ref label) = self.label {
+            eprintln!("Label: {label}");
+        }
+
+        // Step 1: Always create a clean clone.
+        if self.rebuild {
+            eprintln!("Rebuilding: starting from a fresh clean clone...");
+        }
+        eprintln!("Creating clean clone for {repo_str} at {commit}...");
+        let clone_sp = provider
+            .create_clean_clone(repo_str, &commit)
+            .await
+            .context("Failed to create clean clone")?;
+        eprintln!("Clean clone created: {}", clone_sp.id);
+
+        // Step 2: Unless --clone-only, also create a clean build.
+        let result_sp = if self.clone_only {
+            clone_sp
+        } else {
+            let build_cmd = self.build_command.clone().unwrap_or_default();
+            let build_config = BuildConfig {
+                build_command: build_cmd,
+                env: Default::default(),
+                timeout: None,
+            };
+            eprintln!("Creating clean build...");
+            let build_sp = provider
+                .create_clean_build(repo_str, &commit, &build_config)
+                .await
+                .context("Failed to create clean build")?;
+            eprintln!("Clean build created: {}", build_sp.id);
+            build_sp
+        };
+
+        // Output the resulting starting point info.
+        if self.json {
+            let output = format_create_json(&result_sp);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output)
+                    .context("Failed to serialize starting point as JSON")?
+            );
+        } else {
+            print!("{}", format_create_text(&result_sp));
+        }
+
+        Ok(())
+    }
+}
+
+/// Size threshold (in bytes) above which a warning is emitted about the
+/// working copy being large. Currently set to 1 GiB.
+const LARGE_WORKSPACE_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
+
+impl CaptureArgs {
+    /// Execute the capture command, constructing a default `HostFsStartingPointProvider`.
+    ///
+    /// This is the production entry point. It creates a `GitProvider` with
+    /// default configuration and delegates to [`run_with_provider`].
+    pub async fn run(&self) -> Result<()> {
+        let git_provider = ah_fs_snapshots::GitProvider::default();
+        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
+        self.run_with_provider(&provider).await
+    }
+
+    /// Execute the capture command against the given provider.
+    ///
+    /// This method is the main entry point for testing: callers can pass a
+    /// provider backed by a temp-dir-configured `GitProvider` instead of
+    /// requiring the default on-disk layout.
+    ///
+    /// The capture flow:
+    /// 1. Resolve the workspace path (from args or current directory).
+    /// 2. Warn if the working copy is larger than [`LARGE_WORKSPACE_THRESHOLD_BYTES`].
+    /// 3. Construct an in-place [`PreparedWorkspace`] wrapping the path.
+    /// 4. Call `provider.capture_dirty(&workspace)` to snapshot the current state.
+    /// 5. Output the resulting starting point metadata.
+    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+        // Step 1: Resolve the workspace path.
+        let repo_path = match &self.repo {
+            Some(p) => std::fs::canonicalize(p)
+                .with_context(|| format!("Failed to resolve workspace path: {p}"))?,
+            None => std::env::current_dir().context("Failed to determine current directory")?,
+        };
+
+        // If --label is provided, note it in progress output.
+        if let Some(ref label) = self.label {
+            eprintln!("Label: {label}");
+        }
+
+        // Step 2: Warn about large working copies.
+        // We use a best-effort size check; failures are silently ignored since
+        // the capture should proceed regardless of whether we can measure the size.
+        if let Ok(size) = estimate_directory_size(&repo_path) {
+            if size > LARGE_WORKSPACE_THRESHOLD_BYTES {
+                eprintln!(
+                    "Warning: workspace is large ({}) — capture may take a while.",
+                    format_size(size as i64)
+                );
+            }
+        }
+
+        eprintln!("Capturing workspace at {}...", repo_path.display());
+
+        // Step 3: Construct an in-place PreparedWorkspace.
+        // The provider's `capture_dirty` method calls `snapshot_now` on this
+        // workspace, which snapshots the directory contents as they currently
+        // exist (including uncommitted changes).
+        let workspace = PreparedWorkspace {
+            exec_path: repo_path.to_path_buf(),
+            working_copy: WorkingCopyMode::InPlace,
+            provider: SnapshotProviderKind::Git,
+            cleanup_token: String::new(), // No cleanup needed for in-place workspaces.
+        };
+
+        // Step 4: Capture the dirty starting point.
+        let sp = provider
+            .capture_dirty(&workspace)
+            .await
+            .context("Failed to capture workspace as dirty starting point")?;
+
+        eprintln!("Captured starting point: {}", sp.id);
+
+        // Step 5: Output the result.
+        if self.json {
+            let output = format_create_json(&sp);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output)
+                    .context("Failed to serialize starting point as JSON")?
+            );
+        } else {
+            print!("{}", format_create_text(&sp));
+        }
+
+        Ok(())
+    }
+}
+
+impl StatusArgs {
+    /// Execute the status command, constructing a default `HostFsStartingPointProvider`.
+    ///
+    /// This is the production entry point. It creates a `GitProvider` with
+    /// default configuration and delegates to [`run_with_provider`].
+    pub async fn run(&self) -> Result<()> {
+        let git_provider = ah_fs_snapshots::GitProvider::default();
+        let provider = ah_starting_point::HostFsStartingPointProvider::new(Box::new(git_provider));
+        self.run_with_provider(&provider).await
+    }
+
+    /// Execute the status command against the given provider.
+    ///
+    /// This method is the main entry point for testing: callers can pass a
+    /// provider backed by a temp-dir-configured `GitProvider` instead of
+    /// requiring the default on-disk layout.
+    ///
+    /// The status flow:
+    /// 1. Retrieve storage statistics from the provider.
+    /// 2. Generate health warnings based on configurable thresholds.
+    /// 3. Format and display the results as text or JSON.
+    pub async fn run_with_provider(&self, provider: &dyn StartingPointProvider) -> Result<()> {
+        let stats = provider
+            .storage_stats()
+            .await
+            .context("Failed to retrieve storage statistics")?;
+
+        let warnings = generate_warnings(&stats);
+
+        if self.json {
+            let output = format_status_json(&stats, &warnings)?;
+            println!("{output}");
+        } else {
+            let output = format_status_text(&stats, &warnings);
+            print!("{output}");
+        }
+
+        Ok(())
+    }
+}
+
+/// Estimate the total size (in bytes) of a directory by recursively walking
+/// its contents using `std::fs::read_dir`.
+///
+/// Symbolic links are not followed. Errors for individual entries are
+/// silently skipped — this is a best-effort heuristic used only for the
+/// large-workspace warning, not for correctness-critical code paths.
+fn estimate_directory_size(dir: &Path) -> Result<u64> {
+    let mut total: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(current) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(entries) => entries,
+            Err(_) => continue, // Skip unreadable directories.
+        };
+
+        for entry in entries.flatten() {
+            let ft = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total += meta.len();
+                }
+            } else if ft.is_dir() {
+                stack.push(entry.path());
+            }
+            // Symlinks are intentionally skipped to avoid double-counting.
+        }
+    }
+
+    Ok(total)
+}
+
+/// Resolve the HEAD commit of a local git repository by running
+/// `git rev-parse HEAD` in the repository directory.
+fn resolve_head(repo_path: &Path) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(repo_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .context("Failed to run git rev-parse HEAD")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "git rev-parse HEAD failed in {}: {}",
+            repo_path.display(),
+            stderr
+        );
+    }
+
+    let commit = String::from_utf8(output.stdout)
+        .context("git rev-parse HEAD output is not valid UTF-8")?
+        .trim()
+        .to_string();
+
+    if commit.is_empty() {
+        anyhow::bail!("git rev-parse HEAD returned an empty commit hash");
+    }
+
+    Ok(commit)
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers — public for testability
+// ---------------------------------------------------------------------------
+
+/// Serialize starting-point records as a pretty-printed JSON string.
+///
+/// The output contains a top-level object with `"starting_points"` (array) and
+/// `"count"` (integer). Each element carries the fields required by the spec:
+/// id, kind, repo_url, base_commit, disk_usage_bytes, creation_duration_ms,
+/// created_at, and a human-readable `age` string.
+pub fn format_json(records: &[StartingPointRecord]) -> Result<String> {
+    let items: Vec<serde_json::Value> = records
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "kind": r.kind,
+                "repo_url": r.repo_url,
+                "base_commit": r.base_commit,
+                "disk_usage_bytes": r.disk_usage_bytes,
+                "creation_duration_ms": r.creation_duration_ms,
+                "created_at": r.created_at,
+                "age": format_age(&r.created_at),
+            })
+        })
+        .collect();
+
+    let output = serde_json::json!({
+        "starting_points": items,
+        "count": items.len(),
+    });
+
+    serde_json::to_string_pretty(&output).context("Failed to serialize starting points as JSON")
+}
+
+/// Render starting-point records as a human-readable table string.
+///
+/// Columns: ID, KIND, REPO, COMMIT (truncated to 10 chars), SIZE, AGE.
+/// When no records are present the returned string contains a simple
+/// "No starting points found." message.
+pub fn format_text(records: &[StartingPointRecord]) -> String {
+    if records.is_empty() {
+        return "No starting points found.\n".to_string();
+    }
+
+    let mut out = String::new();
+
+    // Header
+    out.push_str(&format!(
+        "{:<36}  {:<12}  {:<40}  {:<12}  {:>10}  {}\n",
+        "ID", "KIND", "REPO", "COMMIT", "SIZE", "AGE"
+    ));
+    out.push_str(&"-".repeat(120));
+    out.push('\n');
+
+    for r in records {
+        let commit_short = if r.base_commit.len() > 10 {
+            &r.base_commit[..10]
+        } else {
+            &r.base_commit
+        };
+
+        // Truncate long repo URLs with a leading ellipsis so the rightmost
+        // (most-distinguishing) part of the URL is always visible.
+        let repo_display = if r.repo_url.len() > 38 {
+            format!("…{}", &r.repo_url[r.repo_url.len() - 37..])
+        } else {
+            r.repo_url.clone()
+        };
+
+        let size = format_size(r.disk_usage_bytes);
+        let age = format_age(&r.created_at);
+
+        out.push_str(&format!(
+            "{:<36}  {:<12}  {:<40}  {:<12}  {:>10}  {}\n",
+            r.id, r.kind, repo_display, commit_short, size, age
+        ));
+    }
+
+    out.push_str(&format!("\n{} starting point(s)\n", records.len()));
+    out
+}
+
+/// Format a starting point record as detailed JSON for the `show` command.
+///
+/// Returns a `serde_json::Value` containing all metadata fields, human-readable
+/// size and age strings, and the parsed storage JSON (falling back to the raw
+/// string if parsing fails).
+pub fn format_show_json(r: &StartingPointRecord) -> serde_json::Value {
+    serde_json::json!({
+        "id": r.id,
+        "kind": r.kind,
+        "repo_url": r.repo_url,
+        "base_commit": r.base_commit,
+        "created_at": r.created_at,
+        "age": format_age(&r.created_at),
+        "disk_usage_bytes": r.disk_usage_bytes,
+        "disk_usage_human": format_size(r.disk_usage_bytes),
+        "creation_duration_ms": r.creation_duration_ms,
+        "storage": serde_json::from_str::<serde_json::Value>(&r.storage_json)
+            .unwrap_or(serde_json::Value::String(r.storage_json.clone())),
+        "status": r.status,
+        "has_patch": r.working_copy_patch.is_some(),
+        "updated_at": r.updated_at,
+    })
+}
+
+/// Format a starting point record as detailed text for the `show` command.
+///
+/// Produces a multi-line output with all metadata fields, storage details, and
+/// human-readable size/age strings. Designed for direct console display.
+pub fn format_show_text(r: &StartingPointRecord) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Starting Point: {}\n", r.id));
+    out.push_str(&format!("  Kind:              {}\n", r.kind));
+    out.push_str(&format!("  Repository:        {}\n", r.repo_url));
+    out.push_str(&format!("  Base Commit:       {}\n", r.base_commit));
+    out.push_str(&format!(
+        "  Created:           {} ({})\n",
+        r.created_at,
+        format_age(&r.created_at)
+    ));
+    out.push_str(&format!(
+        "  Disk Usage:        {} ({} bytes)\n",
+        format_size(r.disk_usage_bytes),
+        r.disk_usage_bytes
+    ));
+    out.push_str(&format!(
+        "  Creation Duration: {} ms\n",
+        r.creation_duration_ms
+    ));
+    out.push_str(&format!("  Status:            {}\n", r.status));
+    if r.working_copy_patch.is_some() {
+        out.push_str("  Working Copy Patch: yes\n");
+    }
+
+    // Parse and display storage details as indented key-value pairs.
+    if let Ok(storage) = serde_json::from_str::<serde_json::Value>(&r.storage_json) {
+        out.push_str("  Storage:\n");
+        if let Some(obj) = storage.as_object() {
+            for (key, value) in obj {
+                out.push_str(&format!("    {}: {}\n", key, value));
+            }
+        } else {
+            out.push_str(&format!("    {}\n", storage));
+        }
+    }
+
+    out
+}
+
+/// Format a `StartingPoint` (from the provider layer) as JSON for the `create`
+/// command output.
+///
+/// Returns a `serde_json::Value` containing the starting point's metadata fields.
+pub fn format_create_json(sp: &StartingPoint) -> serde_json::Value {
+    let kind_str = match sp.kind {
+        StartingPointKind::CleanClone => "clean-clone",
+        StartingPointKind::CleanBuild => "clean-build",
+        StartingPointKind::Dirty => "dirty",
+    };
+
+    serde_json::json!({
+        "id": sp.id.as_str(),
+        "kind": kind_str,
+        "repo_url": sp.repo_url,
+        "base_commit": sp.base_commit,
+        "created_at": sp.created_at.to_rfc3339(),
+        "disk_usage_bytes": sp.disk_usage_bytes,
+        "creation_duration_ms": sp.creation_duration.as_millis() as u64,
+    })
+}
+
+/// Format a `StartingPoint` (from the provider layer) as human-readable text
+/// for the `create` command output.
+pub fn format_create_text(sp: &StartingPoint) -> String {
+    let kind_str = match sp.kind {
+        StartingPointKind::CleanClone => "clean-clone",
+        StartingPointKind::CleanBuild => "clean-build",
+        StartingPointKind::Dirty => "dirty",
+    };
+
+    let mut out = String::new();
+    out.push_str(&format!("Created starting point: {}\n", sp.id));
+    out.push_str(&format!("  Kind:       {}\n", kind_str));
+    out.push_str(&format!("  Repository: {}\n", sp.repo_url));
+    out.push_str(&format!("  Commit:     {}\n", sp.base_commit));
+    out.push_str(&format!(
+        "  Duration:   {} ms\n",
+        sp.creation_duration.as_millis()
+    ));
+    out
+}
+
+/// Format a `StartingPoint` (from the provider layer) as JSON for the `delete`
+/// command output.
+///
+/// Returns a `serde_json::Value` containing the deleted starting point's ID,
+/// status, and the amount of disk space reclaimed.
+pub fn format_delete_json(sp: &StartingPoint) -> serde_json::Value {
+    serde_json::json!({
+        "id": sp.id.as_str(),
+        "deleted": true,
+        "disk_space_reclaimed_bytes": sp.disk_usage_bytes,
+        "disk_space_reclaimed_human": format_size(sp.disk_usage_bytes as i64),
+    })
+}
+
+/// Format a `StartingPoint` (from the provider layer) as human-readable text
+/// for the `delete` command output.
+///
+/// Reports the starting point ID and the disk space reclaimed by the deletion.
+pub fn format_delete_text(sp: &StartingPoint) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Deleted starting point: {}\n", sp.id));
+    out.push_str(&format!(
+        "  Space reclaimed: {} ({} bytes)\n",
+        format_size(sp.disk_usage_bytes as i64),
+        sp.disk_usage_bytes
+    ));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Status formatting helpers — public for testability
+// ---------------------------------------------------------------------------
+
+/// Threshold for stale starting points (30 days).
+///
+/// Starting points older than this trigger a warning suggesting the user
+/// prune unused entries to reclaim disk space.
+const STALE_THRESHOLD_DAYS: i64 = 30;
+
+/// Threshold for oversized cache (10 GiB).
+///
+/// When the total cache size exceeds this, a warning is emitted suggesting
+/// the user prune unused entries.
+const LARGE_CACHE_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Generate health warnings based on storage statistics and threshold constants.
+///
+/// Currently checks for:
+/// - **Stale entries**: oldest starting point exceeds [`STALE_THRESHOLD_DAYS`].
+/// - **Oversized cache**: total cache exceeds [`LARGE_CACHE_THRESHOLD_BYTES`].
+///
+/// Returns an empty vector when the cache is healthy.
+pub fn generate_warnings(stats: &StorageStats) -> Vec<String> {
+    let mut warnings = Vec::new();
+
+    if let Some(oldest) = &stats.oldest_age {
+        if oldest.num_days() > STALE_THRESHOLD_DAYS {
+            warnings.push(format!(
+                "Oldest starting point is {} days old \
+                 — consider running `ah starting-points delete` to reclaim space",
+                oldest.num_days()
+            ));
+        }
+    }
+
+    if stats.total_size_bytes > LARGE_CACHE_THRESHOLD_BYTES {
+        warnings.push(format!(
+            "Cache size ({}) exceeds {} — consider pruning unused entries",
+            format_bytes(stats.total_size_bytes),
+            format_bytes(LARGE_CACHE_THRESHOLD_BYTES)
+        ));
+    }
+
+    warnings
+}
+
+/// Render storage statistics and warnings as a human-readable text block.
+///
+/// The output includes a header, summary metrics (entry count, total size,
+/// oldest entry age), per-repository breakdown, and any health warnings.
+///
+/// When the cache is empty, a short "No starting points in cache." message
+/// is returned instead of the full table.
+pub fn format_status_text(stats: &StorageStats, warnings: &[String]) -> String {
+    let mut out = String::new();
+
+    out.push_str("Starting Points Cache Status\n");
+    out.push_str("=============================\n\n");
+
+    if stats.starting_point_count == 0 {
+        out.push_str("  No starting points in cache.\n");
+        return out;
+    }
+
+    out.push_str(&format!(
+        "  Total entries:  {}\n",
+        stats.starting_point_count
+    ));
+    out.push_str(&format!(
+        "  Total size:     {}\n",
+        format_bytes(stats.total_size_bytes)
+    ));
+
+    if let Some(oldest) = &stats.oldest_age {
+        out.push_str(&format!("  Oldest entry:   {}\n", format_timedelta(oldest)));
+    }
+
+    // Per-repository breakdown.
+    if !stats.per_repo.is_empty() {
+        out.push_str("\nPer-Repository Breakdown:\n");
+        for repo in &stats.per_repo {
+            out.push_str(&format!("  {}\n", repo.repo_url));
+            out.push_str(&format!(
+                "    Entries: {}    Size: {}\n",
+                repo.count,
+                format_bytes(repo.size_bytes)
+            ));
+        }
+    }
+
+    // Warnings section.
+    if !warnings.is_empty() {
+        out.push_str("\nWarnings:\n");
+        for w in warnings {
+            out.push_str(&format!("  \u{26A0} {w}\n"));
+        }
+    }
+
+    out
+}
+
+/// Render storage statistics and warnings as a pretty-printed JSON string.
+///
+/// The output is a single JSON object containing numeric and human-readable
+/// fields for all metrics, plus a `warnings` array.
+pub fn format_status_json(stats: &StorageStats, warnings: &[String]) -> Result<String> {
+    let oldest_age_str = stats.oldest_age.as_ref().map(format_timedelta);
+
+    let per_repo: Vec<serde_json::Value> = stats
+        .per_repo
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "repo_url": r.repo_url,
+                "size_bytes": r.size_bytes,
+                "size_human": format_bytes(r.size_bytes),
+                "count": r.count,
+            })
+        })
+        .collect();
+
+    let output = serde_json::json!({
+        "total_size_bytes": stats.total_size_bytes,
+        "total_size_human": format_bytes(stats.total_size_bytes),
+        "starting_point_count": stats.starting_point_count,
+        "oldest_age": oldest_age_str,
+        "per_repo": per_repo,
+        "warnings": warnings,
+    });
+
+    serde_json::to_string_pretty(&output).context("Failed to serialize status as JSON")
+}
+
+/// Format a byte count as a human-readable size string using binary prefixes
+/// (B / KiB / MiB / GiB).
+///
+/// This function uses IEC binary prefixes (powers of 1024) to match standard
+/// filesystem tooling conventions.
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Format a `chrono::TimeDelta` as a human-readable relative age string.
+///
+/// Examples: "just now", "5 minutes ago", "3 hours ago", "12 days ago".
+fn format_timedelta(td: &chrono::TimeDelta) -> String {
+    let days = td.num_days();
+    if days > 0 {
+        format!("{days} days ago")
+    } else {
+        let hours = td.num_hours();
+        if hours > 0 {
+            format!("{hours} hours ago")
+        } else {
+            let minutes = td.num_minutes();
+            if minutes > 0 {
+                format!("{minutes} minutes ago")
+            } else {
+                "just now".to_string()
+            }
+        }
+    }
+}
+
+/// Format a byte count as a human-readable size string (B / KB / MB / GB).
+pub fn format_size(bytes: i64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Format an ISO 8601 `created_at` timestamp as a human-readable relative age.
+///
+/// Examples: "just now", "5m ago", "3h ago", "12d ago".
+/// Returns "unknown" if the timestamp cannot be parsed.
+pub fn format_age(created_at: &str) -> String {
+    // Try RFC 3339 first, then a common variant without timezone suffix.
+    let parsed = chrono::DateTime::parse_from_rfc3339(created_at).or_else(|_| {
+        chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%dT%H:%M:%S%.fZ")
+            .map(|ndt| ndt.and_utc().fixed_offset())
+    });
+
+    let Ok(created) = parsed else {
+        return "unknown".to_string();
+    };
+
+    let duration = Utc::now().signed_duration_since(created);
+
+    if duration.num_days() > 0 {
+        format!("{}d ago", duration.num_days())
+    } else if duration.num_hours() > 0 {
+        format!("{}h ago", duration.num_hours())
+    } else if duration.num_minutes() > 0 {
+        format!("{}m ago", duration.num_minutes())
+    } else {
+        "just now".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verify format_size across representative breakpoints.
+    #[test]
+    fn test_format_size() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1024), "1.0 KB");
+        assert_eq!(format_size(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.00 GB");
+    }
+
+    /// Verify format_age handles various timestamp formats.
+    #[test]
+    fn test_format_age_unknown() {
+        assert_eq!(format_age("not-a-timestamp"), "unknown");
+    }
+
+    /// Verify format_text produces the empty-set message.
+    #[test]
+    fn test_format_text_empty() {
+        let output = format_text(&[]);
+        assert_eq!(output, "No starting points found.\n");
+    }
+
+    /// Verify format_json produces valid JSON with expected top-level keys.
+    #[test]
+    fn test_format_json_empty() {
+        let json_str = format_json(&[]).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["count"], 0);
+        assert!(parsed["starting_points"].as_array().unwrap().is_empty());
+    }
+
+    /// Verify format_bytes across representative breakpoints (binary prefixes).
+    #[test]
+    fn test_format_bytes() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    /// Verify format_status_text produces the empty-cache message.
+    #[test]
+    fn test_format_status_text_empty() {
+        use ah_domain_types::starting_point::StorageStats;
+
+        let stats = StorageStats {
+            total_size_bytes: 0,
+            starting_point_count: 0,
+            oldest_age: None,
+            per_repo: vec![],
+        };
+        let output = format_status_text(&stats, &[]);
+        assert!(
+            output.contains("No starting points in cache."),
+            "empty cache should say so: {output}"
+        );
+    }
+
+    /// Verifies that the `--cost-weights` CLI flag is correctly parsed from
+    /// the "time:space:predictability" format. Also checks that invalid
+    /// formats (wrong number of components, non-numeric values) are rejected.
+    #[test]
+    fn test_config_cost_weights_from_cli() {
+        // Valid format: three colon-separated floats.
+        let (t, s, p) = parse_cost_weights("2.5:0.3:4.0").unwrap();
+        assert_eq!(t, 2.5);
+        assert_eq!(s, 0.3);
+        assert_eq!(p, 4.0);
+
+        // Whitespace is trimmed around individual components.
+        let (t, s, p) = parse_cost_weights(" 1.0 : 2.0 : 3.0 ").unwrap();
+        assert_eq!(t, 1.0);
+        assert_eq!(s, 2.0);
+        assert_eq!(p, 3.0);
+
+        // Invalid: too few components.
+        assert!(parse_cost_weights("1.0:2.0").is_err());
+
+        // Invalid: too many components.
+        assert!(parse_cost_weights("1.0:2.0:3.0:4.0").is_err());
+
+        // Invalid: non-numeric value.
+        assert!(parse_cost_weights("abc:1.0:2.0").is_err());
+
+        // Invalid: empty string.
+        assert!(parse_cost_weights("").is_err());
+    }
+}

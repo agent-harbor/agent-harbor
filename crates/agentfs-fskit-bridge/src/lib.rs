@@ -24,6 +24,7 @@ use std::ptr;
 use thiserror::Error;
 
 // Declare extern C functions from agentfs-ffi
+#[cfg(target_os = "macos")]
 extern "C" {
     fn af_fs_create(config_json: *const libc::c_char, out_fs: *mut u64) -> i32;
     fn af_fs_destroy(fs: u64) -> i32;
@@ -68,6 +69,154 @@ extern "C" {
         out_target: *mut libc::c_char,
         target_size: usize,
     ) -> i32;
+}
+
+// Provide stubs on non-macOS targets so the crate can build without FSKit/agentfs-ffi.
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_fs_create(_config_json: *const libc::c_char, out_fs: *mut u64) -> i32 {
+    if !out_fs.is_null() {
+        *out_fs = 0;
+    }
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_fs_destroy(_fs: u64) -> i32 {
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_mkdir(_fs: u64, _path: *const libc::c_char, _mode: u32) -> i32 {
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_snapshot_create(_fs: u64, _name: *const libc::c_char, out_id: *mut u8) -> i32 {
+    if !out_id.is_null() {
+        *out_id = 0;
+    }
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_branch_create_from_snapshot(
+    _fs: u64,
+    _snap: *const u8,
+    _name: *const libc::c_char,
+    out_id: *mut u8,
+) -> i32 {
+    if !out_id.is_null() {
+        *out_id = 0;
+    }
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_bind_process_to_branch_for_interpose(_fs: u64, _pid: u32, _branch: *const u8) -> i32 {
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+unsafe fn af_branch_exists(_fs: u64, _branch: *const u8, out_exists: *mut bool) -> i32 {
+    if !out_exists.is_null() {
+        *out_exists = false;
+    }
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+unsafe fn af_branch_list(_fs: u64, _out_buffer: *mut u8, _buffer_size: usize) -> i32 {
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_open(
+    _fs: u64,
+    _path: *const libc::c_char,
+    _options_json: *const libc::c_char,
+    out_h: *mut u64,
+) -> i32 {
+    if !out_h.is_null() {
+        *out_h = 0;
+    }
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_read(
+    _fs: u64,
+    _h: u64,
+    _off: u64,
+    _buf: *mut u8,
+    _len: u32,
+    out_read: *mut u32,
+) -> i32 {
+    if !out_read.is_null() {
+        *out_read = 0;
+    }
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_write(
+    _fs: u64,
+    _h: u64,
+    _off: u64,
+    _buf: *const u8,
+    _len: u32,
+    out_written: *mut u32,
+) -> i32 {
+    if !out_written.is_null() {
+        *out_written = 0;
+    }
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_close(_fs: u64, _h: u64) -> i32 {
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_control_request(
+    _fs: u64,
+    _request_data: *const u8,
+    _request_len: usize,
+    _response_data: *mut u8,
+    _response_max_len: usize,
+    response_actual_len: *mut usize,
+) -> i32 {
+    if !response_actual_len.is_null() {
+        *response_actual_len = 0;
+    }
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_getattr(
+    _fs: u64,
+    _path: *const libc::c_char,
+    _out_attrs: *mut u8,
+    _attrs_size: usize,
+) -> i32 {
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_rmdir(_fs: u64, _path: *const libc::c_char) -> i32 {
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_unlink(_fs: u64, _path: *const libc::c_char) -> i32 {
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_symlink(
+    _fs: u64,
+    _target: *const libc::c_char,
+    _linkpath: *const libc::c_char,
+) -> i32 {
+    -1
+}
+#[cfg(not(target_os = "macos"))]
+unsafe fn af_readlink(
+    _fs: u64,
+    _path: *const libc::c_char,
+    out_target: *mut libc::c_char,
+    _target_size: usize,
+) -> i32 {
+    if !out_target.is_null() {
+        *out_target = 0;
+    }
+    -1
 }
 
 // ============================================================================

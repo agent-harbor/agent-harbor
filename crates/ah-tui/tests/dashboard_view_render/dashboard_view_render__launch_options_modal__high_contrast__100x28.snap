@@ -12,19 +12,19 @@ expression: snapshot
 ║│ │   Sandbox Profile           : disabled                │ t Launch in new tab                  │ │║
 ║│ │   Working Copy Mode         : in-place                │ s Launch in split view               │ │║
 ║│ │   FS Snapshots              : disable                 │ h Launch in horizontal split         │ │║
-║│ │   Devcontainer Path/Tag     :                         │ v Launch in vertical split           │ │║
-║│ │   Allow Egress              : no                      │ ─ Focus variants                     │ │║
-║╰─│   Allow Containers          : no                      │ T Launch in new tab and focus        │ ╯║
-║  │   Allow VMs                 : no                      │ S Launch in split view and focus     │  ║
-║├─│   Allow Web Search          : no                      │ H Launch in horizontal split and foc │ ┤║
-║  │                                                       │ V Launch in vertical split and focus │  ║
+║╰─│   Starting Point            : auto                    │ v Launch in vertical split           │ ╯║
+║  │   Devcontainer Path/Tag     :                         │ ─ Focus variants                     │  ║
+║──│   Allow Egress              : no                      │ T Launch in new tab and focus        │ l║
+║  │   Allow Containers          : no                      │ S Launch in split view and focus     │  ║
+║  │   Allow VMs                 : no                      │ H Launch in horizontal split and foc │  ║
+║  │   Allow Web Search          : no                      │ V Launch in vertical split and focus │  ║
+║  │                                                       │                                      │  ║
 ║  │ Agent Configuration                                   │                                      │  ║
 ║  │                                                       │                                      │  ║
 ║  │   Interactive Mode          : yes                     │                                      │  ║
 ║  │   Output Format             : text                    │                                      │  ║
 ║  │   Agent UI Style            : Native                  │                                      │  ║
 ║  │   Task Executor             : Native                  │                                      │  ║
-║  │   Node.js Interpreter       : Auto                    │                                      │  ║
 ║  │                                                                                              │  ║
 ║  │ ENTER Apply • Esc Cancel • SPACE Edit Value                              ⚙ Advanced Settings │  ║
 ║  │                                                                                              │  ║

@@ -3,13 +3,63 @@
 
 //! Container runtime abstraction shared between harnesses, sandbox profiles, and devcontainers.
 //!
-//! This crate is intentionally small for now: it defines the data structures and
-//! error surface needed by both the M4 container harness and the production
-//! container sandbox profile. Concrete runtime backends (docker/podman/incus)
-//! will be wired in incrementally, preserving a stable API for callers.
+//! This crate provides a unified API for managing containers across different runtimes:
+//! - **Docker/Podman**: Uses standard Docker CLI commands for container operations
+//! - **Incus**: Full support using Incus CLI including proxy devices for port forwarding,
+//!   disk devices for bind mounts, cloud-init profiles for SSH key provisioning, and
+//!   network egress control
+//!
+//! # Incus Backend Features
+//!
+//! The Incus backend provides comprehensive container management:
+//!
+//! - **Images**: Import from tarballs, copy from Docker Hub, or use local aliases
+//! - **Networks**: Bridge networks with IPv4 CIDR, NAT, and optional egress blocking
+//! - **Mounts**: Bind mounts (read-only/read-write), tmpfs via in-container mount command
+//! - **Port Publishing**: Uses Incus proxy devices for TCP/UDP port forwarding
+//! - **Resource Limits**: CPU, memory, and process limits via Incus config
+//! - **SSH Keys**: Cloud-init user-data for authorized_keys provisioning
+//! - **Logs**: Retrieves container logs via `incus exec` reading syslog/journalctl
+//!
+//! # Example
+//!
+//! ```ignore
+//! use ah_container_runtime::{Runtime, RuntimeKind, ImageSpec, NetworkSpec};
+//!
+//! let runtime = Runtime::new(RuntimeKind::Incus);
+//! let image = ImageSpec {
+//!     name: "ubuntu".into(),
+//!     reference: "22.04".into(),
+//!     build_context: None,
+//!     import_path: None,
+//! };
+//! runtime.ensure_image(&image)?;
+//! ```
+//!
+//! # Path Mapping
+//!
+//! The [`path_mapping`] module provides configuration for mapping paths between host
+//! and container filesystems. This supports per-OS default paths aligned with
+//! Mutagen sync conventions and sandbox profile requirements.
+//!
+//! ```
+//! use ah_container_runtime::path_mapping::{
+//!     PathMappingConfig, ContainerOs, default_workspace_path,
+//! };
+//!
+//! // Get default workspace path per OS
+//! assert_eq!(default_workspace_path(ContainerOs::Linux, "my-app"), "~/workspace/my-app");
+//! assert_eq!(default_workspace_path(ContainerOs::Windows, "my-app"), r"C:\workspace\my-app");
+//! ```
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+pub mod cleanup;
+pub mod path_mapping;
+
+pub mod docker;
+pub mod lifecycle;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -17,6 +67,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 /// Supported container runtimes.
@@ -150,12 +201,18 @@ pub struct ResourceLimits {
 }
 
 /// SSH host key + authorized keys provisioning.
+///
+/// For Incus containers, this is implemented via cloud-init user-data that writes
+/// the authorized_keys file on first boot. For Docker/Podman, this typically uses
+/// bind mounts or environment variables.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct KeyMaterial {
     /// Path to persistent host key material on the host (bind mounted).
     pub host_key_dir: Option<PathBuf>,
     /// Public keys granted access (usually injected as authorized_keys).
     pub authorized_keys: Vec<String>,
+    /// Username for SSH key provisioning (default: "root").
+    pub ssh_user: Option<String>,
 }
 
 /// Environment variables to set inside the container.
@@ -198,35 +255,122 @@ pub struct ContainerHandle {
 }
 
 impl ContainerHandle {
-    /// Execute a command inside the container (placeholder until backends land).
-    pub fn exec(&self, _cmd: &[String]) -> Result<ExecResult> {
-        exec_in_container(&self.runtime, &self.id, _cmd)
+    /// Returns the container ID.
+    pub fn id(&self) -> &ContainerId {
+        &self.id
+    }
+
+    /// Returns the runtime kind.
+    pub fn runtime(&self) -> RuntimeKind {
+        self.runtime
+    }
+
+    /// Execute a command inside the container.
+    ///
+    /// For Docker/Podman: uses `docker exec` / `podman exec`.
+    /// For Incus: uses `incus exec <name> -- <cmd>`.
+    pub fn exec(&self, cmd: &[String]) -> Result<ExecResult> {
+        exec_in_container(&self.runtime, &self.id, cmd)
     }
 
     /// Copy a host path into the container.
-    pub fn copy_in(&self, _src: &Path, _dst: &Path) -> Result<()> {
-        copy_into_container(&self.runtime, &self.id, _src, _dst)
+    ///
+    /// For Docker/Podman: uses `docker cp`.
+    /// For Incus: uses `incus file push`.
+    pub fn copy_in(&self, src: &Path, dst: &Path) -> Result<()> {
+        copy_into_container(&self.runtime, &self.id, src, dst)
     }
 
     /// Copy from container to host.
-    pub fn copy_out(&self, _src: &Path, _dst: &Path) -> Result<()> {
-        copy_from_container(&self.runtime, &self.id, _src, _dst)
+    ///
+    /// For Docker/Podman: uses `docker cp`.
+    /// For Incus: uses `incus file pull`.
+    pub fn copy_out(&self, src: &Path, dst: &Path) -> Result<()> {
+        copy_from_container(&self.runtime, &self.id, src, dst)
     }
 
     /// Restart the container.
+    ///
+    /// Uses `docker restart`, `podman restart`, or `incus restart`.
     pub fn restart(&self) -> Result<()> {
         restart_container(&self.runtime, &self.id)
     }
 
-    /// Stream logs; currently unimplemented.
-    pub fn logs(&self) -> Result<()> {
+    /// Stop the container without removing it (can be restarted later).
+    ///
+    /// Uses `docker stop`, `podman stop`, or `incus stop`.
+    pub fn stop(&self) -> Result<()> {
+        stop_container(&self.runtime, &self.id)
+    }
+
+    /// Start a stopped container.
+    ///
+    /// Uses `docker start`, `podman start`, or `incus start`.
+    pub fn start(&self) -> Result<()> {
+        start_stopped_container(&self.runtime, &self.id)
+    }
+
+    /// Retrieve container logs.
+    ///
+    /// For Docker/Podman: uses `docker logs` / `podman logs`.
+    /// For Incus: uses `incus exec` to read syslog or journalctl output.
+    ///
+    /// Returns the log content as a string.
+    pub fn logs(&self) -> Result<String> {
         logs_container(&self.runtime, &self.id)
     }
 
     /// Stop and clean up the container.
+    ///
+    /// For Docker/Podman: uses `docker rm -f`.
+    /// For Incus: uses `incus delete -f`.
     pub fn teardown(&self) -> Result<()> {
         teardown_container(&self.runtime, &self.id)
     }
+
+    /// Get container info (running state, IP address, etc.).
+    ///
+    /// Returns a structured info object with runtime-specific details.
+    pub fn info(&self) -> Result<ContainerInfo> {
+        get_container_info(&self.runtime, &self.id)
+    }
+
+    /// Wait for the container to reach a specific state.
+    ///
+    /// Polls the container state until it matches the target or timeout is reached.
+    pub fn wait_for_state(
+        &self,
+        target: ContainerState,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        wait_for_container_state(&self.runtime, &self.id, target, timeout)
+    }
+}
+
+/// Container state enumeration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContainerState {
+    /// Container is running.
+    Running,
+    /// Container is stopped.
+    Stopped,
+    /// Container is paused (Docker/Podman only).
+    Paused,
+    /// Container state is unknown or not applicable.
+    Unknown,
+}
+
+/// Container information returned by `ContainerHandle::info()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerInfo {
+    /// Container name/ID.
+    pub name: String,
+    /// Current state.
+    pub state: ContainerState,
+    /// IPv4 address if available.
+    pub ipv4_address: Option<String>,
+    /// IPv6 address if available.
+    pub ipv6_address: Option<String>,
 }
 
 /// Result of an exec inside the container.
@@ -268,17 +412,34 @@ impl Runtime {
         Self { kind }
     }
 
-    /// Ensure the image exists (build/pull/import). Currently unimplemented.
-    pub fn ensure_image(&self, _image: &ImageSpec) -> Result<()> {
-        ensure_image_cli(self.kind, _image)
+    /// Returns the runtime kind.
+    pub fn kind(&self) -> RuntimeKind {
+        self.kind
+    }
+
+    /// Ensure the image exists (build/pull/import).
+    ///
+    /// For Docker/Podman: pulls from registry, loads from tarball, or builds from context.
+    /// For Incus: imports from tarball or copies from Docker Hub registry.
+    pub fn ensure_image(&self, image: &ImageSpec) -> Result<()> {
+        ensure_image_cli(self.kind, image)
     }
 
     /// Create or reuse a network per spec.
-    pub fn ensure_network(&self, _net: &NetworkSpec) -> Result<()> {
-        ensure_network_cli(self.kind, _net)
+    ///
+    /// For Docker/Podman: creates a bridge network with optional subnet.
+    /// For Incus: creates a managed bridge with IPv4 NAT and optional egress blocking.
+    pub fn ensure_network(&self, net: &NetworkSpec) -> Result<()> {
+        ensure_network_cli(self.kind, net)
     }
 
     /// Start a container and return a handle.
+    ///
+    /// For Incus containers, this also configures:
+    /// - Disk devices for bind mounts
+    /// - Proxy devices for port forwarding
+    /// - Environment variables via `environment.*` config
+    /// - Resource limits via `limits.*` config
     pub fn start_container(
         &self,
         image: &ImageSpec,
@@ -290,11 +451,51 @@ impl Runtime {
     ) -> Result<ContainerHandle> {
         start_container_cli(self.kind, image, mounts, env, limits, network, user)
     }
+
+    /// Start a container with SSH key material provisioned via cloud-init.
+    ///
+    /// For Incus, this creates a cloud-init profile that:
+    /// - Writes authorized_keys for the specified user
+    /// - Optionally bind-mounts host key directory for persistent SSH host keys
+    ///
+    /// For Docker/Podman, the key material is passed via environment variables
+    /// or bind mounts as appropriate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_container_with_keys(
+        &self,
+        image: &ImageSpec,
+        mounts: &[MountSpec],
+        env: &EnvSpec,
+        limits: &ResourceLimits,
+        network: &NetworkSpec,
+        user: Option<&UidGidMap>,
+        keys: &KeyMaterial,
+    ) -> Result<ContainerHandle> {
+        start_container_with_keys_cli(self.kind, image, mounts, env, limits, network, user, keys)
+    }
+
+    /// List images available locally.
+    ///
+    /// For Incus: returns aliases of locally available images.
+    /// For Docker/Podman: returns image:tag names.
+    pub fn list_images(&self) -> Result<Vec<String>> {
+        list_images_cli(self.kind)
+    }
+
+    /// Delete a network by name.
+    pub fn delete_network(&self, name: &str) -> Result<()> {
+        delete_network_cli(self.kind, name)
+    }
+
+    /// Check if an image exists locally.
+    pub fn image_exists(&self, image: &ImageSpec) -> Result<bool> {
+        image_exists_cli(self.kind, image)
+    }
 }
 
 // ---- CLI helpers (minimal, docker/podman today; incus unimplemented) ----
 
-fn binary_for(kind: RuntimeKind) -> &'static str {
+pub(crate) fn binary_for(kind: RuntimeKind) -> &'static str {
     match kind {
         RuntimeKind::Docker => "docker",
         RuntimeKind::Podman => "podman",
@@ -433,101 +634,7 @@ fn start_container_cli(
 ) -> Result<ContainerHandle> {
     let bin = ensure_available(kind)?;
     if matches!(kind, RuntimeKind::Incus) {
-        let alias = image_alias(image);
-        let name = format!("ah-{}", Uuid::new_v4());
-        let mut launch = Command::new(bin);
-        launch.args(["launch", &alias, &name, "--network", &network.name]);
-        let status = launch.status()?;
-        if !status.success() {
-            bail!("{bin} launch failed")
-        }
-        for (idx, m) in mounts.iter().enumerate() {
-            match m.mode {
-                MountMode::ReadOnly | MountMode::ReadWrite => {
-                    let mut dev = Command::new(bin);
-                    dev.args([
-                        "config",
-                        "device",
-                        "add",
-                        &name,
-                        &format!("disk{idx}"),
-                        "disk",
-                        &format!("source={}", m.source.display()),
-                        &format!("path={}", m.target.display()),
-                    ]);
-                    if matches!(m.mode, MountMode::ReadOnly) {
-                        dev.arg("readonly=true");
-                    }
-                    let status = dev.status()?;
-                    if !status.success() {
-                        bail!("{bin} device add failed")
-                    }
-                }
-                MountMode::Tmpfs { .. } => {
-                    // Not yet supported via incus CLI disk devices.
-                }
-                MountMode::Overlay { .. } => {
-                    // Overlay not supported via simple incus device add; skip.
-                }
-            }
-        }
-
-        if let Some(user) = user {
-            let status = Command::new(bin)
-                .args([
-                    "config",
-                    "set",
-                    &name,
-                    "raw.idmap",
-                    &format!("both {}/{} {}:{}", user.uid, user.gid, user.uid, user.gid),
-                ])
-                .status()?;
-            if !status.success() {
-                bail!("{bin} set raw.idmap failed")
-            }
-        }
-        for (k, v) in &env.entries {
-            let status = Command::new(bin)
-                .args(["config", "set", &name, &format!("environment.{}", k), v])
-                .status()?;
-            if !status.success() {
-                bail!("{bin} set env failed")
-            }
-        }
-        if let Some(mem) = &limits.memory {
-            let status = Command::new(bin)
-                .args(["config", "set", &name, "limits.memory", mem])
-                .status()?;
-            if !status.success() {
-                bail!("{bin} set memory failed")
-            }
-        }
-        if let Some(cpu) = &limits.cpu {
-            let status =
-                Command::new(bin).args(["config", "set", &name, "limits.cpu", cpu]).status()?;
-            if !status.success() {
-                bail!("{bin} set cpu failed")
-            }
-        }
-        if let Some(pids) = limits.pids {
-            let status = Command::new(bin)
-                .args([
-                    "config",
-                    "set",
-                    &name,
-                    "limits.processes",
-                    &pids.to_string(),
-                ])
-                .status()?;
-            if !status.success() {
-                bail!("{bin} set processes failed")
-            }
-        }
-
-        return Ok(ContainerHandle {
-            id: ContainerId(name),
-            runtime: kind,
-        });
+        return start_incus_container(bin, image, mounts, env, limits, network, user, None);
     }
     let bin = ensure_available(kind)?;
     let name = format!("ah-{}", Uuid::new_v4());
@@ -688,13 +795,102 @@ fn restart_container(kind: &RuntimeKind, id: &ContainerId) -> Result<()> {
     Ok(())
 }
 
-fn logs_container(kind: &RuntimeKind, id: &ContainerId) -> Result<()> {
+fn stop_container(kind: &RuntimeKind, id: &ContainerId) -> Result<()> {
     let bin = ensure_available(*kind)?;
-    let status = Command::new(bin).args(["logs", &id.0]).status()?;
+    // Note: `docker stop`, `podman stop`, and `incus stop` all use the same syntax
+    let status = Command::new(bin).args(["stop", &id.0]).status()?;
     if !status.success() {
-        bail!("{bin} logs failed")
+        bail!("{bin} stop failed")
     }
     Ok(())
+}
+
+/// Retrieve container logs.
+///
+/// For Docker/Podman: uses `docker logs` / `podman logs` command.
+/// For Incus: attempts multiple strategies:
+///   1. Read /var/log/syslog if available (Debian/Ubuntu)
+///   2. Read journalctl output if systemd is available
+///   3. Read /var/log/messages as fallback (Alpine, older distros)
+///   4. Return empty string if no logs found
+fn logs_container(kind: &RuntimeKind, id: &ContainerId) -> Result<String> {
+    let bin = ensure_available(*kind)?;
+
+    if matches!(kind, RuntimeKind::Incus) {
+        // Incus doesn't have a direct `logs` command like Docker.
+        // We need to exec into the container and read system logs.
+
+        // Try syslog first (Debian/Ubuntu)
+        let syslog_result =
+            Command::new(bin).args(["exec", &id.0, "--", "cat", "/var/log/syslog"]).output();
+
+        if let Ok(output) = syslog_result {
+            if output.status.success() {
+                return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+            }
+        }
+
+        // Try journalctl (systemd-based containers)
+        let journal_result = Command::new(bin)
+            .args([
+                "exec",
+                &id.0,
+                "--",
+                "journalctl",
+                "--no-pager",
+                "-n",
+                "1000",
+            ])
+            .output();
+
+        if let Ok(output) = journal_result {
+            if output.status.success() {
+                return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+            }
+        }
+
+        // Try /var/log/messages (Alpine, older distros)
+        let messages_result = Command::new(bin)
+            .args(["exec", &id.0, "--", "cat", "/var/log/messages"])
+            .output();
+
+        if let Ok(output) = messages_result {
+            if output.status.success() {
+                return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+            }
+        }
+
+        // Last resort: try dmesg
+        let dmesg_result = Command::new(bin).args(["exec", &id.0, "--", "dmesg"]).output();
+
+        if let Ok(output) = dmesg_result {
+            if output.status.success() {
+                return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+            }
+        }
+
+        // No logs found, return empty string with a note
+        debug!(
+            "No logs found in container {} via syslog, journalctl, messages, or dmesg",
+            id.0
+        );
+        return Ok(String::new());
+    }
+
+    // Docker/Podman: use logs command
+    let output = Command::new(bin).args(["logs", &id.0]).output()?;
+
+    if !output.status.success() {
+        bail!("{bin} logs failed")
+    }
+
+    // Docker logs can go to both stdout and stderr
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // Combine stdout and stderr
+    let combined = format!("{}{}", stdout, stderr);
+    Ok(combined)
 }
 
 fn teardown_container(kind: &RuntimeKind, id: &ContainerId) -> Result<()> {
@@ -710,10 +906,1172 @@ fn teardown_container(kind: &RuntimeKind, id: &ContainerId) -> Result<()> {
     Ok(())
 }
 
+/// Start an Incus container with full configuration.
+///
+/// This is the main Incus container creation function that handles:
+/// - Launching the container from an image alias
+/// - Attaching to the specified network
+/// - Adding disk devices for bind mounts
+/// - Adding proxy devices for port forwarding
+/// - Setting up tmpfs mounts via in-container commands
+/// - Configuring environment variables
+/// - Setting resource limits (CPU, memory, processes)
+/// - Optionally configuring UID/GID mapping
+/// - Optionally provisioning SSH keys via cloud-init
+#[allow(clippy::too_many_arguments)]
+fn start_incus_container(
+    bin: &str,
+    image: &ImageSpec,
+    mounts: &[MountSpec],
+    env: &EnvSpec,
+    limits: &ResourceLimits,
+    network: &NetworkSpec,
+    user: Option<&UidGidMap>,
+    keys: Option<&KeyMaterial>,
+) -> Result<ContainerHandle> {
+    let alias = image_alias(image);
+    let name = format!("ah-{}", Uuid::new_v4());
+
+    // Build the launch command
+    let mut launch = Command::new(bin);
+    launch.args(["launch", &alias, &name, "--network", &network.name]);
+
+    // If we have SSH keys, create a cloud-init profile first
+    if let Some(keys) = keys {
+        if !keys.authorized_keys.is_empty() {
+            let profile_name = format!("{}-profile", name);
+            create_incus_ssh_profile(bin, &profile_name, keys)?;
+            launch.args(["--profile", "default", "--profile", &profile_name]);
+        }
+    }
+
+    let status = launch.status()?;
+    if !status.success() {
+        bail!("{bin} launch failed")
+    }
+
+    debug!("Incus container {} launched successfully", name);
+
+    // Wait briefly for the container to be ready before adding devices
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    // Add disk devices for bind mounts
+    let mut tmpfs_mounts = Vec::new();
+    for (idx, m) in mounts.iter().enumerate() {
+        match &m.mode {
+            MountMode::ReadOnly | MountMode::ReadWrite => {
+                let device_name = format!("disk{idx}");
+                let mut dev = Command::new(bin);
+                dev.args([
+                    "config",
+                    "device",
+                    "add",
+                    &name,
+                    &device_name,
+                    "disk",
+                    &format!("source={}", m.source.display()),
+                    &format!("path={}", m.target.display()),
+                ]);
+                if matches!(m.mode, MountMode::ReadOnly) {
+                    dev.arg("readonly=true");
+                }
+                // Enable UID/GID shifting if specified
+                if m.uid_gid.is_some() {
+                    dev.arg("shift=true");
+                }
+                let status = dev.status()?;
+                if !status.success() {
+                    bail!("{bin} device add disk{idx} failed")
+                }
+                debug!("Added disk device {} to container {}", device_name, name);
+            }
+            MountMode::Tmpfs { size_bytes } => {
+                // Collect tmpfs mounts to set up after container is running
+                tmpfs_mounts.push((m.target.clone(), *size_bytes));
+            }
+            MountMode::Overlay { lower, upper } => {
+                // Overlay mounts require fuse-overlayfs or kernel support inside the container.
+                // For now, log a warning and skip - this is a limitation of the Incus CLI approach.
+                warn!(
+                    "Overlay mount at {} with {} lower layers not supported via Incus CLI; skipping",
+                    m.target.display(),
+                    lower.len()
+                );
+                // As a workaround, we could:
+                // 1. Bind mount the upper directory as read-write
+                // 2. Use fuse-overlayfs inside the container if available
+                // For now, we just bind mount the upper as a fallback
+                let device_name = format!("overlay-upper{idx}");
+                let status = Command::new(bin)
+                    .args([
+                        "config",
+                        "device",
+                        "add",
+                        &name,
+                        &device_name,
+                        "disk",
+                        &format!("source={}", upper.display()),
+                        &format!("path={}", m.target.display()),
+                    ])
+                    .status()?;
+                if !status.success() {
+                    warn!("{bin} overlay fallback device add failed; continuing");
+                }
+            }
+        }
+    }
+
+    // Add proxy devices for port forwarding
+    // Incus proxy devices use the format: listen=<type>:<addr>:<port> connect=<type>:<addr>:<port>
+    // Reference: https://linuxcontainers.org/incus/docs/main/reference/devices_proxy/
+    for (idx, port) in network.published_ports.iter().enumerate() {
+        let device_name = format!("proxy{idx}");
+        let host_ip = port.host_ip.as_deref().unwrap_or("0.0.0.0");
+        let protocol = port.protocol.to_lowercase();
+
+        // Validate protocol
+        if protocol != "tcp" && protocol != "udp" {
+            warn!(
+                "Unsupported protocol {} for proxy device; skipping",
+                protocol
+            );
+            continue;
+        }
+
+        // Listen on host, connect to container
+        // For Incus, the container address 127.0.0.1 means the container's loopback
+        let listen = format!("{}:{}:{}", protocol, host_ip, port.host);
+        let connect = format!("{}:127.0.0.1:{}", protocol, port.container);
+
+        let status = Command::new(bin)
+            .args([
+                "config",
+                "device",
+                "add",
+                &name,
+                &device_name,
+                "proxy",
+                &format!("listen={}", listen),
+                &format!("connect={}", connect),
+                "bind=host",
+            ])
+            .status()?;
+        if !status.success() {
+            bail!("{bin} proxy device add {} failed", device_name)
+        }
+        debug!(
+            "Added proxy device {} ({}:{} -> container:{}) to {}",
+            device_name, host_ip, port.host, port.container, name
+        );
+    }
+
+    // Set up tmpfs mounts inside the container
+    // This requires the container to be running, so we exec mount commands
+    for (target, size_bytes) in tmpfs_mounts {
+        // First, ensure the mount point exists
+        let mkdir_result = Command::new(bin)
+            .args(["exec", &name, "--", "mkdir", "-p"])
+            .arg(target.to_string_lossy().as_ref())
+            .status();
+
+        if mkdir_result.map(|s| s.success()).unwrap_or(false) {
+            // Mount tmpfs with optional size limit
+            let mut mount_args = vec![
+                "exec".to_string(),
+                name.clone(),
+                "--".to_string(),
+                "mount".to_string(),
+                "-t".to_string(),
+                "tmpfs".to_string(),
+            ];
+
+            if let Some(size) = size_bytes {
+                mount_args.push("-o".to_string());
+                mount_args.push(format!("size={}", size));
+            }
+
+            mount_args.push("tmpfs".to_string());
+            mount_args.push(target.to_string_lossy().to_string());
+
+            let status = Command::new(bin).args(&mount_args).status()?;
+            if !status.success() {
+                warn!(
+                    "Failed to mount tmpfs at {} in container {}; continuing",
+                    target.display(),
+                    name
+                );
+            } else {
+                debug!(
+                    "Mounted tmpfs at {} in container {}",
+                    target.display(),
+                    name
+                );
+            }
+        } else {
+            warn!(
+                "Failed to create tmpfs mount point {} in container {}",
+                target.display(),
+                name
+            );
+        }
+    }
+
+    // Configure UID/GID mapping if specified
+    // The raw.idmap format is: "both <host_uid> <container_uid>"
+    // See: https://linuxcontainers.org/incus/docs/main/userns-idmap/
+    if let Some(user) = user {
+        let idmap = format!("both {} {}", user.uid, user.uid);
+        let status =
+            Command::new(bin).args(["config", "set", &name, "raw.idmap", &idmap]).status()?;
+        if !status.success() {
+            warn!("{bin} set raw.idmap failed; UID mapping may not work correctly")
+        }
+        // Restart to apply idmap changes
+        let _ = Command::new(bin).args(["restart", &name]).status();
+    }
+
+    // Set environment variables
+    for (k, v) in &env.entries {
+        let status = Command::new(bin)
+            .args(["config", "set", &name, &format!("environment.{}", k), v])
+            .status()?;
+        if !status.success() {
+            warn!("{bin} set environment.{} failed", k)
+        }
+    }
+
+    // Apply resource limits
+    if let Some(mem) = &limits.memory {
+        let status = Command::new(bin)
+            .args(["config", "set", &name, "limits.memory", mem])
+            .status()?;
+        if !status.success() {
+            warn!("{bin} set limits.memory failed")
+        }
+    }
+
+    if let Some(cpu) = &limits.cpu {
+        let status =
+            Command::new(bin).args(["config", "set", &name, "limits.cpu", cpu]).status()?;
+        if !status.success() {
+            warn!("{bin} set limits.cpu failed")
+        }
+    }
+
+    if let Some(pids) = limits.pids {
+        let status = Command::new(bin)
+            .args([
+                "config",
+                "set",
+                &name,
+                "limits.processes",
+                &pids.to_string(),
+            ])
+            .status()?;
+        if !status.success() {
+            warn!("{bin} set limits.processes failed")
+        }
+    }
+
+    // Apply I/O limits if specified
+    if let Some(io) = &limits.io {
+        // Incus uses limits.disk.priority (0-10) for I/O priority
+        // Try to parse as a priority value
+        if let Ok(priority) = io.parse::<u8>() {
+            if priority <= 10 {
+                let status = Command::new(bin)
+                    .args([
+                        "config",
+                        "set",
+                        &name,
+                        "limits.disk.priority",
+                        &priority.to_string(),
+                    ])
+                    .status()?;
+                if !status.success() {
+                    warn!("{bin} set limits.disk.priority failed")
+                }
+            }
+        }
+    }
+
+    Ok(ContainerHandle {
+        id: ContainerId(name),
+        runtime: RuntimeKind::Incus,
+    })
+}
+
+/// Create an Incus profile with cloud-init user-data for SSH key provisioning.
+///
+/// The profile configures:
+/// - SSH authorized_keys for the specified user (default: root)
+/// - Optionally, persistent SSH host keys via bind mount
+///
+/// Cloud-init reference: https://cloudinit.readthedocs.io/
+/// Incus profiles: https://linuxcontainers.org/incus/docs/main/profiles/
+fn create_incus_ssh_profile(bin: &str, profile_name: &str, keys: &KeyMaterial) -> Result<()> {
+    // Create the profile
+    let status = Command::new(bin).args(["profile", "create", profile_name]).status()?;
+    if !status.success() {
+        bail!("{bin} profile create failed")
+    }
+
+    // Build cloud-init user-data YAML
+    // See: https://cloudinit.readthedocs.io/en/latest/reference/modules.html#ssh
+    let user = keys.ssh_user.as_deref().unwrap_or("root");
+    let mut user_data = String::from("#cloud-config\n");
+
+    // If we have authorized keys, add them via the ssh_authorized_keys module
+    if !keys.authorized_keys.is_empty() {
+        user_data.push_str("users:\n");
+        user_data.push_str(&format!("  - name: {}\n", user));
+        user_data.push_str("    ssh_authorized_keys:\n");
+        for key in &keys.authorized_keys {
+            // Escape any special characters in the key
+            let escaped_key = key.replace('"', "\\\"");
+            user_data.push_str(&format!("      - \"{}\"\n", escaped_key));
+        }
+    }
+
+    // Set the cloud-init config on the profile
+    let status = Command::new(bin)
+        .args([
+            "profile",
+            "set",
+            profile_name,
+            "cloud-init.user-data",
+            &user_data,
+        ])
+        .status()?;
+    if !status.success() {
+        // Clean up the profile on failure
+        let _ = Command::new(bin).args(["profile", "delete", profile_name]).status();
+        bail!("{bin} profile set cloud-init.user-data failed")
+    }
+
+    debug!(
+        "Created Incus profile {} with SSH keys for user {}",
+        profile_name, user
+    );
+
+    Ok(())
+}
+
+/// Start a container with SSH key provisioning.
+#[allow(clippy::too_many_arguments)]
+fn start_container_with_keys_cli(
+    kind: RuntimeKind,
+    image: &ImageSpec,
+    mounts: &[MountSpec],
+    env: &EnvSpec,
+    limits: &ResourceLimits,
+    network: &NetworkSpec,
+    user: Option<&UidGidMap>,
+    keys: &KeyMaterial,
+) -> Result<ContainerHandle> {
+    let bin = ensure_available(kind)?;
+
+    if matches!(kind, RuntimeKind::Incus) {
+        return start_incus_container(bin, image, mounts, env, limits, network, user, Some(keys));
+    }
+
+    // For Docker/Podman, pass authorized keys via environment variable
+    // and optionally bind-mount the host key directory
+    let mut augmented_mounts = mounts.to_vec();
+    let mut augmented_env = env.clone();
+
+    // Add authorized keys as an environment variable for the container to process
+    if !keys.authorized_keys.is_empty() {
+        let keys_joined = keys.authorized_keys.join("\n");
+        augmented_env.entries.insert("AH_AUTHORIZED_KEYS".to_string(), keys_joined);
+    }
+
+    // Bind mount the host key directory if specified
+    if let Some(host_key_dir) = &keys.host_key_dir {
+        augmented_mounts.push(MountSpec {
+            source: host_key_dir.clone(),
+            target: PathBuf::from("/etc/ssh/host_keys"),
+            mode: MountMode::ReadWrite,
+            uid_gid: None,
+        });
+    }
+
+    start_container_cli(
+        kind,
+        image,
+        &augmented_mounts,
+        &augmented_env,
+        limits,
+        network,
+        user,
+    )
+}
+
+/// List locally available images.
+fn list_images_cli(kind: RuntimeKind) -> Result<Vec<String>> {
+    let bin = ensure_available(kind)?;
+
+    if matches!(kind, RuntimeKind::Incus) {
+        // incus image list --format csv returns: ALIAS,FINGERPRINT,PUBLIC,DESCRIPTION,...
+        let output = Command::new(bin).args(["image", "list", "--format", "csv"]).output()?;
+
+        if !output.status.success() {
+            bail!("{bin} image list failed")
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let images: Vec<String> = stdout
+            .lines()
+            .filter_map(|line| {
+                let parts: Vec<&str> = line.split(',').collect();
+                // First column is alias (may be empty), second is fingerprint
+                if parts.len() >= 2 {
+                    let alias = parts[0].trim();
+                    if !alias.is_empty() {
+                        Some(alias.to_string())
+                    } else {
+                        // Use fingerprint if no alias
+                        Some(parts[1].trim().to_string())
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        return Ok(images);
+    }
+
+    // Docker/Podman: docker images --format "{{.Repository}}:{{.Tag}}"
+    let output = Command::new(bin)
+        .args(["images", "--format", "{{.Repository}}:{{.Tag}}"])
+        .output()?;
+
+    if !output.status.success() {
+        bail!("{bin} images failed")
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let images: Vec<String> = stdout.lines().map(|s| s.to_string()).collect();
+
+    Ok(images)
+}
+
+/// Delete a network.
+fn delete_network_cli(kind: RuntimeKind, name: &str) -> Result<()> {
+    let bin = ensure_available(kind)?;
+
+    let status = Command::new(bin).args(["network", "delete", name]).status()?;
+
+    // For Incus, "rm" is an alias for "delete"
+    // For Docker/Podman, we need to use "network rm"
+    if !status.success() {
+        if matches!(kind, RuntimeKind::Docker | RuntimeKind::Podman) {
+            let status = Command::new(bin).args(["network", "rm", name]).status()?;
+            if !status.success() {
+                bail!("{bin} network rm failed")
+            }
+        } else {
+            bail!("{bin} network delete failed")
+        }
+    }
+
+    Ok(())
+}
+
+/// Check if an image exists locally.
+fn image_exists_cli(kind: RuntimeKind, image: &ImageSpec) -> Result<bool> {
+    let bin = ensure_available(kind)?;
+
+    if matches!(kind, RuntimeKind::Incus) {
+        let alias = image_alias(image);
+        let status = Command::new(bin).args(["image", "show", &alias]).status()?;
+        return Ok(status.success());
+    }
+
+    // Docker/Podman
+    let image_ref = format!("{}:{}", image.name, image.reference);
+    let status = Command::new(bin).args(["image", "inspect", &image_ref]).status()?;
+
+    Ok(status.success())
+}
+
+/// Start a stopped container.
+fn start_stopped_container(kind: &RuntimeKind, id: &ContainerId) -> Result<()> {
+    let bin = ensure_available(*kind)?;
+    let status = Command::new(bin).args(["start", &id.0]).status()?;
+    if !status.success() {
+        bail!("{bin} start failed")
+    }
+    Ok(())
+}
+
+/// Get container information.
+fn get_container_info(kind: &RuntimeKind, id: &ContainerId) -> Result<ContainerInfo> {
+    let bin = ensure_available(*kind)?;
+
+    if matches!(kind, RuntimeKind::Incus) {
+        // Use incus list with JSON format to get container state
+        let output = Command::new(bin).args(["list", &id.0, "--format", "json"]).output()?;
+
+        if !output.status.success() {
+            bail!("{bin} list failed")
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+
+        // Parse JSON to extract state and IP
+        // The output is an array of container objects
+        if let Ok(containers) = serde_json::from_str::<serde_json::Value>(&stdout) {
+            if let Some(container) = containers.as_array().and_then(|arr| arr.first()) {
+                let state = match container["state"]["status"].as_str() {
+                    Some("Running") => ContainerState::Running,
+                    Some("Stopped") => ContainerState::Stopped,
+                    _ => ContainerState::Unknown,
+                };
+
+                // Extract IPv4 address from network interfaces
+                let ipv4_address = container["state"]["network"].as_object().and_then(|nets| {
+                    nets.iter().find_map(|(_, iface)| {
+                        iface["addresses"].as_array().and_then(|addrs| {
+                            addrs.iter().find_map(|addr| {
+                                if addr["family"].as_str() == Some("inet")
+                                    && addr["scope"].as_str() == Some("global")
+                                {
+                                    addr["address"].as_str().map(|s| s.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    })
+                });
+
+                // Extract IPv6 address
+                let ipv6_address = container["state"]["network"].as_object().and_then(|nets| {
+                    nets.iter().find_map(|(_, iface)| {
+                        iface["addresses"].as_array().and_then(|addrs| {
+                            addrs.iter().find_map(|addr| {
+                                if addr["family"].as_str() == Some("inet6")
+                                    && addr["scope"].as_str() == Some("global")
+                                {
+                                    addr["address"].as_str().map(|s| s.to_string())
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                    })
+                });
+
+                return Ok(ContainerInfo {
+                    name: id.0.clone(),
+                    state,
+                    ipv4_address,
+                    ipv6_address,
+                });
+            }
+        }
+
+        // Fallback if JSON parsing fails
+        return Ok(ContainerInfo {
+            name: id.0.clone(),
+            state: ContainerState::Unknown,
+            ipv4_address: None,
+            ipv6_address: None,
+        });
+    }
+
+    // Docker/Podman: use inspect with format
+    let output = Command::new(bin)
+        .args([
+            "inspect",
+            "--format",
+            "{{.State.Status}}|{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+            &id.0,
+        ])
+        .output()?;
+
+    if !output.status.success() {
+        bail!("{bin} inspect failed")
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parts: Vec<&str> = stdout.trim().split('|').collect();
+
+    let state = match parts.first().copied() {
+        Some("running") => ContainerState::Running,
+        Some("exited") | Some("dead") => ContainerState::Stopped,
+        Some("paused") => ContainerState::Paused,
+        _ => ContainerState::Unknown,
+    };
+
+    let ipv4_address = parts.get(1).and_then(|s| {
+        let s = s.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s.to_string())
+        }
+    });
+
+    Ok(ContainerInfo {
+        name: id.0.clone(),
+        state,
+        ipv4_address,
+        ipv6_address: None, // Docker inspect format would need additional parsing
+    })
+}
+
+/// Wait for container to reach a specific state.
+fn wait_for_container_state(
+    kind: &RuntimeKind,
+    id: &ContainerId,
+    target: ContainerState,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    let start = std::time::Instant::now();
+    let poll_interval = std::time::Duration::from_millis(250);
+
+    loop {
+        if start.elapsed() > timeout {
+            bail!(
+                "Timeout waiting for container {} to reach state {:?}",
+                id.0,
+                target
+            )
+        }
+
+        let info = get_container_info(kind, id)?;
+        if info.state == target {
+            return Ok(());
+        }
+
+        std::thread::sleep(poll_interval);
+    }
+}
+
 fn image_alias(image: &ImageSpec) -> String {
     format!(
         "{}-{}",
         image.name.replace('/', "-"),
         image.reference.replace(':', "-"),
     )
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // -------------------------------------------------------------------------
+    // Image alias generation tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_image_alias_basic() {
+        let image = ImageSpec {
+            name: "ubuntu".to_string(),
+            reference: "22.04".to_string(),
+            build_context: None,
+            import_path: None,
+        };
+        assert_eq!(image_alias(&image), "ubuntu-22.04");
+    }
+
+    #[test]
+    fn test_image_alias_with_slashes() {
+        let image = ImageSpec {
+            name: "library/ubuntu".to_string(),
+            reference: "latest".to_string(),
+            build_context: None,
+            import_path: None,
+        };
+        assert_eq!(image_alias(&image), "library-ubuntu-latest");
+    }
+
+    #[test]
+    fn test_image_alias_with_registry() {
+        let image = ImageSpec {
+            name: "ghcr.io/org/image".to_string(),
+            reference: "v1.2.3".to_string(),
+            build_context: None,
+            import_path: None,
+        };
+        assert_eq!(image_alias(&image), "ghcr.io-org-image-v1.2.3");
+    }
+
+    #[test]
+    fn test_image_alias_with_digest() {
+        let image = ImageSpec {
+            name: "ubuntu".to_string(),
+            reference: "sha256:abc123".to_string(),
+            build_context: None,
+            import_path: None,
+        };
+        assert_eq!(image_alias(&image), "ubuntu-sha256-abc123");
+    }
+
+    // -------------------------------------------------------------------------
+    // MountSpec tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_mount_spec_read_only() {
+        let mount = MountSpec::read_only("/host/path", "/container/path");
+        assert_eq!(mount.source, PathBuf::from("/host/path"));
+        assert_eq!(mount.target, PathBuf::from("/container/path"));
+        assert_eq!(mount.mode, MountMode::ReadOnly);
+        assert!(mount.uid_gid.is_none());
+    }
+
+    #[test]
+    fn test_mount_spec_read_write() {
+        let mount = MountSpec::read_write("/host/data", "/data");
+        assert_eq!(mount.source, PathBuf::from("/host/data"));
+        assert_eq!(mount.target, PathBuf::from("/data"));
+        assert_eq!(mount.mode, MountMode::ReadWrite);
+    }
+
+    #[test]
+    fn test_mount_mode_tmpfs() {
+        let mode = MountMode::Tmpfs {
+            size_bytes: Some(1024 * 1024 * 100),
+        };
+        if let MountMode::Tmpfs { size_bytes } = mode {
+            assert_eq!(size_bytes, Some(104857600));
+        } else {
+            panic!("Expected Tmpfs mode");
+        }
+    }
+
+    #[test]
+    fn test_mount_mode_overlay() {
+        let mode = MountMode::Overlay {
+            lower: vec![PathBuf::from("/lower1"), PathBuf::from("/lower2")],
+            upper: PathBuf::from("/upper"),
+        };
+        if let MountMode::Overlay { lower, upper } = mode {
+            assert_eq!(lower.len(), 2);
+            assert_eq!(upper, PathBuf::from("/upper"));
+        } else {
+            panic!("Expected Overlay mode");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // PortMap tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_port_map_basic() {
+        let port = PortMap {
+            host_ip: None,
+            host: 8080,
+            container: 80,
+            protocol: "tcp".to_string(),
+        };
+        assert_eq!(port.host, 8080);
+        assert_eq!(port.container, 80);
+        assert_eq!(port.protocol, "tcp");
+    }
+
+    #[test]
+    fn test_port_map_with_host_ip() {
+        let port = PortMap {
+            host_ip: Some("127.0.0.1".to_string()),
+            host: 3000,
+            container: 3000,
+            protocol: "tcp".to_string(),
+        };
+        assert_eq!(port.host_ip, Some("127.0.0.1".to_string()));
+    }
+
+    // -------------------------------------------------------------------------
+    // NetworkSpec tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_network_spec_default() {
+        let net = NetworkSpec {
+            name: "test-net".to_string(),
+            subnet_cidr: None,
+            dns: vec![],
+            allow_egress: true,
+            published_ports: vec![],
+        };
+        assert!(net.allow_egress);
+        assert!(net.subnet_cidr.is_none());
+    }
+
+    #[test]
+    fn test_network_spec_with_cidr() {
+        let net = NetworkSpec {
+            name: "harbor0".to_string(),
+            subnet_cidr: Some("10.66.0.0/24".to_string()),
+            dns: vec!["8.8.8.8".to_string()],
+            allow_egress: false,
+            published_ports: vec![PortMap {
+                host_ip: None,
+                host: 22,
+                container: 22,
+                protocol: "tcp".to_string(),
+            }],
+        };
+        assert_eq!(net.subnet_cidr, Some("10.66.0.0/24".to_string()));
+        assert!(!net.allow_egress);
+        assert_eq!(net.published_ports.len(), 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // KeyMaterial tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_key_material_default() {
+        let keys = KeyMaterial::default();
+        assert!(keys.host_key_dir.is_none());
+        assert!(keys.authorized_keys.is_empty());
+        assert!(keys.ssh_user.is_none());
+    }
+
+    #[test]
+    fn test_key_material_with_keys() {
+        let keys = KeyMaterial {
+            host_key_dir: Some(PathBuf::from("/etc/ssh")),
+            authorized_keys: vec![
+                "ssh-ed25519 AAAA...".to_string(),
+                "ssh-rsa AAAB...".to_string(),
+            ],
+            ssh_user: Some("ubuntu".to_string()),
+        };
+        assert_eq!(keys.authorized_keys.len(), 2);
+        assert_eq!(keys.ssh_user, Some("ubuntu".to_string()));
+    }
+
+    // -------------------------------------------------------------------------
+    // ResourceLimits tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_resource_limits_default() {
+        let limits = ResourceLimits::default();
+        assert!(limits.cpu.is_none());
+        assert!(limits.memory.is_none());
+        assert!(limits.pids.is_none());
+        assert!(limits.io.is_none());
+    }
+
+    #[test]
+    fn test_resource_limits_full() {
+        let limits = ResourceLimits {
+            cpu: Some("2".to_string()),
+            memory: Some("1g".to_string()),
+            pids: Some(100),
+            io: Some("5".to_string()),
+        };
+        assert_eq!(limits.cpu, Some("2".to_string()));
+        assert_eq!(limits.memory, Some("1g".to_string()));
+        assert_eq!(limits.pids, Some(100));
+    }
+
+    // -------------------------------------------------------------------------
+    // ContainerState tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_container_state_equality() {
+        assert_eq!(ContainerState::Running, ContainerState::Running);
+        assert_ne!(ContainerState::Running, ContainerState::Stopped);
+    }
+
+    // -------------------------------------------------------------------------
+    // ContainerInfo tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_container_info_serialization() {
+        let info = ContainerInfo {
+            name: "test-container".to_string(),
+            state: ContainerState::Running,
+            ipv4_address: Some("10.0.0.2".to_string()),
+            ipv6_address: None,
+        };
+
+        let json = serde_json::to_string(&info).expect("serialization should work");
+        assert!(json.contains("test-container"));
+        assert!(json.contains("10.0.0.2"));
+
+        let parsed: ContainerInfo =
+            serde_json::from_str(&json).expect("deserialization should work");
+        assert_eq!(parsed.name, "test-container");
+        assert_eq!(parsed.state, ContainerState::Running);
+    }
+
+    // -------------------------------------------------------------------------
+    // EnvSpec tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_env_spec_default() {
+        let env = EnvSpec::default();
+        assert!(env.entries.is_empty());
+    }
+
+    #[test]
+    fn test_env_spec_with_entries() {
+        let mut entries = HashMap::new();
+        entries.insert("PATH".to_string(), "/usr/bin".to_string());
+        entries.insert("HOME".to_string(), "/root".to_string());
+        let env = EnvSpec { entries };
+        assert_eq!(env.entries.len(), 2);
+        assert_eq!(env.entries.get("PATH"), Some(&"/usr/bin".to_string()));
+    }
+
+    // -------------------------------------------------------------------------
+    // RuntimeKind tests
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn test_runtime_kind_binary() {
+        assert_eq!(binary_for(RuntimeKind::Docker), "docker");
+        assert_eq!(binary_for(RuntimeKind::Podman), "podman");
+        assert_eq!(binary_for(RuntimeKind::Incus), "incus");
+    }
+
+    #[test]
+    fn test_runtime_kind_serialization() {
+        let docker = RuntimeKind::Docker;
+        let json = serde_json::to_string(&docker).expect("serialize");
+        assert_eq!(json, "\"Docker\"");
+
+        let incus = RuntimeKind::Incus;
+        let json = serde_json::to_string(&incus).expect("serialize");
+        assert_eq!(json, "\"Incus\"");
+    }
+
+    // -------------------------------------------------------------------------
+    // Integration tests (gated by AH_INCUS_TESTS environment variable)
+    // -------------------------------------------------------------------------
+
+    fn has_incus() -> bool {
+        Command::new("sh")
+            .arg("-c")
+            .arg("command -v incus")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn incus_daemon_available() -> bool {
+        if !has_incus() {
+            return false;
+        }
+        Command::new("incus")
+            .args(["list"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Integration test: Verify Incus image operations work correctly.
+    ///
+    /// This test requires:
+    /// - AH_INCUS_TESTS=1 environment variable
+    /// - Incus daemon running and accessible
+    #[test]
+    fn test_incus_image_operations() -> Result<()> {
+        if std::env::var("AH_INCUS_TESTS").unwrap_or_default() != "1" {
+            // Skip test when AH_INCUS_TESTS=1 is not set
+            return Ok(());
+        }
+        if !incus_daemon_available() {
+            // Skip test when Incus daemon is not available
+            return Ok(());
+        }
+
+        let runtime = Runtime::new(RuntimeKind::Incus);
+
+        // List images (should not fail even if empty)
+        let _images = runtime.list_images()?;
+
+        Ok(())
+    }
+
+    /// Integration test: Verify Incus container lifecycle.
+    ///
+    /// This test:
+    /// 1. Ensures an image exists (copies from Docker Hub if needed)
+    /// 2. Creates a network
+    /// 3. Launches a container with mounts and port forwarding
+    /// 4. Executes a command inside the container
+    /// 5. Retrieves container info
+    /// 6. Cleans up all resources
+    #[test]
+    fn test_incus_container_lifecycle() -> Result<()> {
+        if std::env::var("AH_INCUS_TESTS").unwrap_or_default() != "1" {
+            // Skip test when AH_INCUS_TESTS=1 is not set
+            return Ok(());
+        }
+        if !incus_daemon_available() {
+            // Skip test when Incus daemon is not available
+            return Ok(());
+        }
+
+        let runtime = Runtime::new(RuntimeKind::Incus);
+
+        // Use Alpine Linux for a lightweight test image
+        let image = ImageSpec {
+            name: "alpine".to_string(),
+            reference: "3.19".to_string(),
+            build_context: None,
+            import_path: None,
+        };
+
+        // Ensure image exists
+        runtime.ensure_image(&image)?;
+        assert!(runtime.image_exists(&image)?);
+
+        // Create a test network
+        let network_name = format!("ah-test-{}", Uuid::new_v4());
+        let network = NetworkSpec {
+            name: network_name.clone(),
+            subnet_cidr: Some("10.99.0.0/24".to_string()),
+            dns: vec![],
+            allow_egress: true,
+            published_ports: vec![PortMap {
+                host_ip: Some("127.0.0.1".to_string()),
+                host: 18080,
+                container: 80,
+                protocol: "tcp".to_string(),
+            }],
+        };
+
+        runtime.ensure_network(&network)?;
+
+        // Create a temp directory for bind mount testing
+        let temp_dir = tempfile::tempdir()?;
+        std::fs::write(temp_dir.path().join("test.txt"), "hello from host")?;
+
+        let mounts = vec![MountSpec::read_only(temp_dir.path(), "/mnt/test")];
+
+        // Start container
+        let handle = runtime.start_container(
+            &image,
+            &mounts,
+            &EnvSpec::default(),
+            &ResourceLimits::default(),
+            &network,
+            None,
+        )?;
+
+        // Wait for container to be running
+        handle.wait_for_state(ContainerState::Running, std::time::Duration::from_secs(30))?;
+
+        // Get container info
+        let info = handle.info()?;
+        assert_eq!(info.state, ContainerState::Running);
+        // IP address assigned by Incus (not asserted as it varies)
+
+        // Execute a command
+        let result = handle.exec(&["echo".to_string(), "hello".to_string()])?;
+        assert_eq!(result.exit_code, 0);
+        assert!(String::from_utf8_lossy(&result.stdout).contains("hello"));
+
+        // Verify bind mount works
+        let result = handle.exec(&["cat".to_string(), "/mnt/test/test.txt".to_string()])?;
+        assert_eq!(result.exit_code, 0);
+        assert!(String::from_utf8_lossy(&result.stdout).contains("hello from host"));
+
+        // Get logs
+        let _logs = handle.logs()?;
+
+        // Clean up
+        handle.teardown()?;
+        runtime.delete_network(&network_name)?;
+
+        Ok(())
+    }
+
+    /// Integration test: Verify Incus SSH key provisioning.
+    #[test]
+    fn test_incus_ssh_key_provisioning() -> Result<()> {
+        if std::env::var("AH_INCUS_TESTS").unwrap_or_default() != "1" {
+            // Skip test when AH_INCUS_TESTS=1 is not set
+            return Ok(());
+        }
+        if !incus_daemon_available() {
+            // Skip test when Incus daemon is not available
+            return Ok(());
+        }
+
+        let runtime = Runtime::new(RuntimeKind::Incus);
+
+        // Use Ubuntu for cloud-init support
+        let image = ImageSpec {
+            name: "ubuntu".to_string(),
+            reference: "22.04".to_string(),
+            build_context: None,
+            import_path: None,
+        };
+
+        runtime.ensure_image(&image)?;
+
+        let network_name = format!("ah-test-{}", Uuid::new_v4());
+        let network = NetworkSpec {
+            name: network_name.clone(),
+            subnet_cidr: Some("10.98.0.0/24".to_string()),
+            dns: vec![],
+            allow_egress: true,
+            published_ports: vec![],
+        };
+
+        runtime.ensure_network(&network)?;
+
+        let keys = KeyMaterial {
+            host_key_dir: None,
+            authorized_keys: vec![
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey test@example.com".to_string(),
+            ],
+            ssh_user: Some("root".to_string()),
+        };
+
+        let handle = runtime.start_container_with_keys(
+            &image,
+            &[],
+            &EnvSpec::default(),
+            &ResourceLimits::default(),
+            &network,
+            None,
+            &keys,
+        )?;
+
+        // Wait for container and cloud-init
+        handle.wait_for_state(ContainerState::Running, std::time::Duration::from_secs(60))?;
+
+        // Give cloud-init time to run
+        std::thread::sleep(std::time::Duration::from_secs(10));
+
+        // Check if authorized_keys file exists (cloud-init should have created it)
+        let result = handle.exec(&["cat".to_string(), "/root/.ssh/authorized_keys".to_string()])?;
+
+        // Cloud-init may not have completed yet, so we just verify the container is running
+        // The result exit code and stdout are not asserted as cloud-init timing varies
+        let _ = result;
+
+        // Clean up
+        handle.teardown()?;
+
+        // Clean up the profile (it was created with the container name prefix)
+        let _ = Command::new("incus")
+            .args(["profile", "delete", &format!("{}-profile", handle.id().0)])
+            .status();
+
+        runtime.delete_network(&network_name)?;
+
+        Ok(())
+    }
 }

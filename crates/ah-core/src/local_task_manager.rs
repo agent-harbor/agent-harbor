@@ -5855,6 +5855,7 @@ mod tests {
     /// home being writable — on NixOS CI runners, the passwd home may live
     /// on a read-only filesystem (error code 30, EROFS).
     #[test]
+    #[cfg(unix)]
     fn prefer_user_bin_dirs_in_path_promotes_local_bin() {
         let mut log = TestLog::new("prefer_user_bin_dirs_in_path_promotes_local_bin");
 
@@ -5962,7 +5963,7 @@ mod tests {
     async fn recorder_exit_status_marks_session_completed() {
         let mut log = TestLog::new("recorder_exit_status_marks_session_completed");
 
-        let (server, mut client) = tokio::net::UnixStream::pair().expect("unix pair");
+        let (server, mut client) = tokio::io::duplex(4096);
 
         let session_id = "test-session-1".to_string();
         let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
@@ -6018,7 +6019,7 @@ mod tests {
     async fn stop_requested_exit_maps_to_cancelled() {
         let mut log = TestLog::new("stop_requested_exit_maps_to_cancelled");
 
-        let (server, mut client) = tokio::net::UnixStream::pair().expect("unix pair");
+        let (server, mut client) = tokio::io::duplex(4096);
 
         let session_id = "test-session-2".to_string();
         let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
@@ -6083,7 +6084,7 @@ mod tests {
     async fn nonzero_exit_status_marks_session_failed() {
         let mut log = TestLog::new("nonzero_exit_status_marks_session_failed");
 
-        let (server, mut client) = tokio::net::UnixStream::pair().expect("unix pair");
+        let (server, mut client) = tokio::io::duplex(4096);
 
         let session_id = "test-nonzero-exit".to_string();
         let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
@@ -6161,7 +6162,7 @@ mod tests {
     async fn recorder_disconnect_without_exit_marks_failed() {
         let mut log = TestLog::new("recorder_disconnect_without_exit_marks_failed");
 
-        let (server, mut client) = tokio::net::UnixStream::pair().expect("unix pair");
+        let (server, mut client) = tokio::io::duplex(4096);
 
         let session_id = "test-disconnect-no-exit".to_string();
         let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
@@ -6397,7 +6398,7 @@ mod tests {
     async fn recorder_disconnect_marks_session_failed() {
         let mut log = TestLog::new("recorder_disconnect_marks_session_failed");
 
-        let (server, mut client) = tokio::net::UnixStream::pair().expect("unix pair");
+        let (server, mut client) = tokio::io::duplex(4096);
 
         let session_id = "test-session-3".to_string();
         let (tx, mut rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);

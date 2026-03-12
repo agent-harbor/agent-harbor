@@ -713,6 +713,7 @@ mod tests {
                     events: "events".into(),
                     logs: "logs".into(),
                 },
+                fleet: None,
             })
         }
 
@@ -1639,6 +1640,8 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         task_executor: None, // Uses default (native for API)
         labels: Default::default(),
         webhooks: Default::default(),
+        fleet: None,
+        from_snapshot: None,
     })
 }
 

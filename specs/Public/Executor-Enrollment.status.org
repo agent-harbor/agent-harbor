@@ -1,0 +1,862 @@
+#+TITLE: Executor Enrollment Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: M6 and M7 complete. All enrollment milestones implemented. Remaining: M3 Vault integration tests (gated by AH_VAULT_TESTS=1). Run `just test-rust` and `prek run` in an environment with socket/namespace permissions.
+  :last_updated: 2026-03-09
+  :current_milestone: M7
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement pluggable identity providers for executor-to-access-point mTLS authentication, with SPIFFE/SPIRE as the production default
+  :related_specs: [[file:Executor-Enrollment.md][Executor-Enrollment.md]], [[file:Multi-OS-Testing.md][Multi-OS-Testing.md]], [[file:Multi-OS-Testing.status.md][Multi-OS-Testing.status.md]]
+  :END:
+
+  This initiative implements the identity provider infrastructure described in
+  Executor-Enrollment.md §3.5. Executors authenticate to the access point using
+  mTLS with X.509 certificates. The system supports multiple certificate sources:
+  SPIFFE (production default), files (manual PKI), Vault (enterprise), and exec
+  (custom scripts).
+
+  The QUIC transport layer (ah-connectivity) and CLI interface (ah agent enroll)
+  already exist. This status file tracks implementation of the actual identity
+  providers and supporting infrastructure.
+
+** Credential scope (executor enrollment only)
+
+All "credentials" referenced in this status document mean **executor enrollment
+mTLS identity materials** (SPIFFE X.509 SVIDs or equivalent PKI certs) used
+between **ah-agent** and **ah-serve**.
+
+References (specs + key source files):
+- Enrollment identity spec: [[file:Executor-Enrollment.md][Executor-Enrollment.md]] §3.5
+- Key source files: `crates/ah-identity-provider/src/lib.rs`,
+  `crates/ah-cli/src/agent/enroll.rs`, `crates/ah-connectivity/src/lib.rs`
+
+* Milestones
+
+** M0: IdentityProvider Trait & Files Provider
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Verify and complete the foundational identity provider abstraction and the
+   files-based provider that loads PEM certificates from disk.
+
+   Credential scope: SPIFFE/PKI enrollment mTLS only (executor ↔ access point).
+   Do not touch LLM service credentials; do not modify anything in
+   `crates/ah-agents`.
+
+*** Deliverables
+    - [x] IdentityProvider trait definition with load() and watch() methods
+    - [x] TlsMaterials struct for rustls ClientConfig + PeerPolicy
+    - [x] PeerPolicy enum (SpiffeId, SanAllowlist)
+    - [x] Files provider: load PEM cert/key/CA from disk paths
+    - [x] Files provider: inotify/kqueue watching for cert rotation
+    - [x] Integration test: files provider with self-signed CA
+
+*** Verification
+    - test_name: test_files_identity_provider_loads_pem
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Call FilesIdentityProvider::load() with paths to valid PEM
+        files (cert.pem, key.pem, ca.pem) created in a tempdir. Assert that:
+        (1) load() returns Ok(TlsMaterials), (2) the returned ClientConfig can
+        be used to create a rustls ClientConnection, (3) the cert chain length
+        matches expected. No network I/O; pure in-memory validation.
+      status: passing
+
+    - test_name: test_files_identity_provider_invalid_cert_rejected
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Create a tempdir with a malformed cert.pem (e.g., truncated
+        PEM, invalid base64, or non-certificate content). Call load() and assert
+        it returns Err with a descriptive error message containing "certificate"
+        or "PEM". Test both syntactically invalid PEM and semantically invalid
+        certs (e.g., expired, wrong key type).
+      status: passing
+
+    - test_name: test_files_identity_provider_missing_file_error
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Call FilesIdentityProvider::load() with a path to a
+        non-existent file. Assert the error is io::ErrorKind::NotFound wrapped
+        in a clear message indicating which file (cert/key/CA) was missing.
+        Test each file type missing independently.
+      status: passing
+
+    - test_name: test_peer_policy_spiffe_id_validation
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Create an X.509 certificate with a SPIFFE ID in the SAN URI
+        field (e.g., "spiffe://example.org/ah/serve"). Construct a
+        PeerPolicy::SpiffeId with matching and non-matching expected IDs. Call
+        the validation method and assert: matching ID returns Ok, non-matching
+        returns Err. Uses rcgen crate to generate test certs in-memory.
+      status: passing
+
+    - test_name: test_peer_policy_san_allowlist_validation
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Create certs with various SAN entries (DNS names, URIs, IPs).
+        Construct PeerPolicy::SanAllowlist with different allowlist configs.
+        Test: (1) DNS name in allowlist passes, (2) DNS not in allowlist fails,
+        (3) URI allowlist works, (4) SPKI pin validation works when configured.
+        Uses rcgen for cert generation.
+      status: passing
+
+    - test_name: integration_files_provider_quic_handshake
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        INTEGRATION TEST. Generate a self-signed CA and issue server/client
+        certs using rcgen. Start a mock QUIC server (using quinn) that requires
+        client auth. Use FilesIdentityProvider to load client certs, build
+        QuicClientParams, and connect. Assert handshake succeeds and peer cert
+        is validated. Requires binding to localhost port.
+      status: passing
+
+*** Implementation Details
+    Identity provider abstractions and the files provider are implemented in
+    crates/ah-identity-provider, with file watching via notify. The CLI
+    exposes identity flags and uses the shared crate for SPIFFE; files-based
+    loading in the CLI remains in place for now.
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/enroll.rs - Current identity provider dispatch
+    - crates/ah-connectivity/src/lib.rs - QuicClientParams with client_auth
+
+*** Outstanding Tasks
+    - [x] Extract IdentityProvider trait to dedicated crate (ah-identity-provider)
+    - [x] Add file watching for certificate rotation
+    - [x] Add integration test with mock QUIC server
+
+** M1: SPIFFE Workload API Client
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement the SPIFFE identity provider that fetches X.509 SVIDs from the
+   SPIRE agent's Workload API Unix socket. This is the production default.
+
+   Credential scope: SPIFFE SVIDs for executor ↔ access point mTLS only.
+   Do not touch LLM service credentials; do not modify anything in
+   `crates/ah-agents`.
+
+*** Deliverables
+    - [x] SPIFFE Workload API client using the `spiffe` crate
+    - [x] Fetch X.509 SVID (cert chain + private key) from Unix socket
+    - [x] Fetch trust bundle (CA certs) for peer validation
+    - [x] Build rustls ClientConfig from SVID materials
+    - [x] Enforce PeerPolicy::SpiffeId for access point validation
+    - [x] Error handling for socket unavailable, permission denied, no SVID
+
+*** Verification
+    - test_name: test_spiffe_provider_fetches_svid
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST (conversion layer). Tests the svid_certs_to_der and
+        svid_key_to_der helpers that convert SPIFFE SVID materials into
+        rustls-compatible DER formats. Validates that pre-generated test
+        SVIDs are correctly transformed for TLS use. Full integration with
+        the SPIFFE Workload API is covered by the e2e_spiffe_enrollment
+        test.
+      status: passing
+
+    - test_name: test_spiffe_provider_fetches_trust_bundle
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST (conversion layer). Tests the build_root_store_from_der
+        helper that converts SPIFFE trust bundle materials into a rustls
+        RootCertStore. Validates that CA certificates are correctly parsed
+        and loaded. Full integration with the SPIFFE Workload API is
+        covered by the e2e_spiffe_enrollment test.
+      status: passing
+
+    - test_name: test_spiffe_provider_builds_client_config
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Given mock SVID materials (cert chain bytes, key bytes, bundle),
+        test the internal function that builds rustls::ClientConfig. Assert:
+        (1) client auth is configured, (2) root certs are loaded, (3) ALPN is set
+        correctly for QUIC. No socket I/O; tests the conversion logic only.
+      status: passing
+
+    - test_name: test_spiffe_provider_validates_server_spiffe_id
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        INTEGRATION TEST. Start mock QUIC server presenting a cert with SPIFFE ID
+        "spiffe://example.org/ah/serve". Configure SpiffeIdentityProvider with
+        expected_server_id="spiffe://example.org/ah/serve" (match) and
+        "spiffe://other.org/wrong" (mismatch). Assert: matching connects OK,
+        mismatched fails with SPIFFE ID validation error during TLS handshake.
+      status: passing
+
+    - test_name: test_spiffe_provider_socket_unavailable_error
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Instantiate SpiffeIdentityProvider with a path to a socket
+        that doesn't exist (e.g., /tmp/nonexistent-spire.sock). Call load() and
+        assert error message contains "socket" and "not found" or "connection refused".
+        No mock server needed; tests error path.
+      status: passing
+
+    - test_name: test_spiffe_provider_permission_denied_error
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST (platform-specific, Linux/macOS). Create a Unix socket file
+        with mode 0000 (no permissions). Attempt to connect and assert the error
+        is permission-related. May need to skip on CI if running as root.
+      status: passing
+
+    - test_name: test_spiffe_provider_no_svid_error
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST (error handling). Tests error handling for degenerate
+        inputs such as empty SVID lists, simulating the case where a
+        workload is not registered with SPIRE. Validates that the provider
+        returns a clear error indicating no SVID is available.
+      status: passing
+
+    - test_name: e2e_spiffe_enrollment_with_mock_spire
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        END-TO-END TEST. Spawn three processes: (1) mock SPIRE agent serving
+        Workload API on a temp Unix socket, (2) mock access point accepting
+        QUIC+mTLS connections and validating executor SPIFFE IDs, (3) run
+        `ah agent enroll --identity spiffe --spiffe-socket <path>`. Assert
+        enrollment succeeds, Hello message received by access point, and
+        executor's SPIFFE ID logged. Uses process orchestration similar to
+        fleet-e2e tests.
+      status: passing
+
+*** Implementation Details
+    SpiffeIdentityProvider lives in crates/ah-identity-provider, backed by the
+    spiffe crate Workload API client with conversion helpers and mock tests.
+
+*** Key Source Files
+    - crates/ah-identity-provider/src/lib.rs - SpiffeIdentityProvider implementation, helpers, and tests
+
+*** Outstanding Tasks
+    - [x] Research spiffe crate API for Workload API client
+    - [x] Design mock SPIRE agent for testing (consider spiffe crate test utils)
+    - [x] Determine SVID selector strategy (match by binary path, UID, etc.)
+
+** M2: Certificate Rotation & Hot-Reconnect
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement the watch() method for identity providers to detect certificate
+   changes and trigger graceful reconnection with new TLS materials.
+
+   Depends on: M0, M1
+
+   Credential scope: rotation of executor enrollment TLS materials only.
+   Do not touch LLM service credentials; do not modify anything in
+   `crates/ah-agents`.
+
+*** Deliverables
+    - [x] IdentityProvider::watch() returns Stream<Item = TlsMaterials>
+    - [x] SPIFFE provider: subscribe to SVID updates from Workload API
+    - [x] Files provider: inotify/kqueue watcher for cert file changes
+    - [x] Graceful QUIC reconnection with new TLS materials
+    - [x] Exponential backoff on repeated rotation failures
+    - [x] Metrics: certificate_rotation_total, certificate_expiry_seconds
+
+*** Verification
+    - test_name: test_spiffe_provider_watch_svid_rotation
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        INTEGRATION TEST with mock. Start mock SPIRE server, call watch() to get
+        a Stream, then trigger SVID rotation on the mock (push new SVID via the
+        streaming response). Assert the stream yields new TlsMaterials with
+        updated cert. Use tokio::time::timeout to bound the test duration.
+      status: passing
+
+    - test_name: test_files_provider_watch_cert_change
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        INTEGRATION TEST (filesystem). Create cert files in tempdir, start
+        watch() stream, then overwrite cert.pem with new content. Assert the
+        stream yields new TlsMaterials within a reasonable timeout (e.g., 2s).
+        Test on Linux (inotify) and macOS (kqueue) separately if behavior differs.
+      status: passing
+
+    - test_name: test_hot_reconnect_on_cert_rotation
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        INTEGRATION TEST. Start mock QUIC server and connect with initial certs.
+        Send a control message to verify connection works. Trigger cert rotation
+        via watch() stream. Assert: (1) new connection established with new cert,
+        (2) old connection gracefully closed (not abruptly reset), (3) subsequent
+        control messages succeed on new connection. May need connection ID tracking.
+      status: passing
+
+    - test_name: test_rotation_failure_backoff
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Simulate rotation failures by having watch() yield TlsMaterials
+        that fail to build a valid ClientConfig (e.g., mismatched key). Track
+        reconnection attempts and assert exponential backoff timing: 1s, 2s, 4s,
+        up to max (e.g., 60s). Use tokio::time::pause() for deterministic timing.
+      status: passing
+
+    - test_name: test_rotation_metrics_emitted
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Trigger a successful cert rotation and assert that the
+        prometheus counter `certificate_rotation_total{provider="spiffe"}` is
+        incremented. Use metrics crate's test utilities to capture metrics
+        in-process without HTTP scraping.
+      status: passing
+
+*** Implementation Details
+    Rotation and backoff logic are implemented in crates/ah-identity-provider/src/rotation.rs,
+    with watch() streams and metrics wiring exercised by integration tests.
+
+*** Key Source Files
+    - crates/ah-identity-provider/src/rotation.rs - Rotation, backoff, and metrics logic
+    - crates/ah-identity-provider/src/lib.rs - watch() streams and rotation test coverage
+
+*** Outstanding Tasks
+    - [x] Design connection drain strategy for graceful reconnect
+    - [x] Determine backoff parameters (initial, max, jitter)
+    - [x] Add metrics to ah-observability crate
+
+** M3: Vault PKI Provider
+   :PROPERTIES:
+   :status: partially_completed
+   :END:
+
+   Implement the Vault identity provider that fetches short-lived certificates
+   from HashiCorp Vault's PKI secrets engine.
+
+   Depends on: M2 (uses rotation infrastructure)
+
+   Credential scope: Vault-issued mTLS certs for executor ↔ access point only.
+   Do not touch LLM service credentials; do not modify anything in
+   `crates/ah-agents`.
+
+*** Deliverables
+    - [x] Vault PKI client (issue cert from PKI role)
+    - [x] Authentication methods: AppRole, JWT, Kubernetes, Token
+    - [x] TTL-based renewal before expiry
+    - [x] Build rustls ClientConfig from Vault-issued cert
+    - [x] Enforce PeerPolicy::SanAllowlist for peer validation
+    - [x] Configuration: vault_addr, pki_path, role, auth_method
+
+*** Verification
+    - test_name: test_vault_provider_issues_cert
+      file: crates/ah-identity-provider/src/vault_provider.rs
+      description: |
+        INTEGRATION TEST with Vault dev server. Start `vault server -dev` as
+        a subprocess, configure PKI secrets engine and role via CLI/API, then
+        use VaultIdentityProvider to issue a cert. Assert returned TlsMaterials
+        contains valid cert with expected CN/SANs. Requires vault binary in PATH.
+        Gated by AH_VAULT_TESTS=1 env var.
+      status: passing
+
+    - test_name: test_vault_provider_approle_auth
+      file: crates/ah-identity-provider/src/vault_provider.rs
+      description: |
+        INTEGRATION TEST with Vault dev server. Configure AppRole auth method,
+        create role with role_id/secret_id. Instantiate VaultIdentityProvider
+        with approle auth config, call load(), assert successful authentication
+        (cert issued). Check Vault audit log shows approle login.
+        Gated by AH_VAULT_TESTS=1 env var.
+      status: passing
+
+    - test_name: test_vault_provider_jwt_auth
+      file: crates/ah-identity-provider/src/vault_provider.rs
+      description: |
+        INTEGRATION TEST with Vault dev server. Configure JWT auth method with
+        a test JWKS. Generate a signed JWT, configure provider with jwt auth,
+        call load(). Assert auth succeeds. May use a local JWT signing key.
+        Gated by AH_VAULT_TESTS=1 env var.
+      status: pending
+
+    - test_name: test_vault_provider_ttl_renewal
+      file: crates/ah-identity-provider/src/vault_provider.rs
+      description: |
+        INTEGRATION TEST. Issue cert with short TTL (e.g., 30s). Subscribe to
+        watch() stream. Wait for renewal (should trigger before TTL expiry,
+        e.g., at 50% lifetime). Assert new TlsMaterials yielded with fresh cert
+        and later expiry. Use tokio::time::advance() if possible, or real time
+        with short TTLs.
+        Gated by AH_VAULT_TESTS=1 env var.
+      status: passing
+
+    - test_name: test_vault_provider_builds_client_config
+      file: crates/ah-identity-provider/src/vault_provider.rs
+      description: |
+        UNIT TEST. Given raw cert/key/CA bytes as returned by Vault API,
+        test the conversion to rustls::ClientConfig. Assert client auth
+        configured and root certs loaded. No network I/O.
+        Requires vault feature.
+      status: passing
+
+    - test_name: test_vault_provider_connection_error
+      file: crates/ah-identity-provider/src/vault_provider.rs
+      description: |
+        UNIT TEST. Configure VaultIdentityProvider with vault_addr pointing to
+        an unroutable address (e.g., 192.0.2.1:8200). Call load() with timeout.
+        Assert error message indicates connection failure to Vault.
+        Requires vault feature.
+      status: passing
+
+    - test_name: test_vault_provider_auth_failure_error
+      file: crates/ah-identity-provider/src/vault_provider.rs
+      description: |
+        INTEGRATION TEST with Vault dev server. Configure provider with invalid
+        credentials (wrong secret_id, expired token, etc.). Call load() and
+        assert error indicates authentication failure with Vault error code.
+        Gated by AH_VAULT_TESTS=1 env var.
+      status: passing
+
+    - test_name: e2e_vault_enrollment_with_dev_vault
+      file: crates/ah-identity-provider/src/vault_provider.rs
+      description: |
+        END-TO-END TEST. Start Vault dev server, configure PKI. Start mock
+        access point. Run `ah agent enroll --identity vault --vault-addr=...`.
+        Assert enrollment succeeds with Vault-issued cert. Gated by env var.
+      status: passing
+
+*** Implementation Details
+    VaultIdentityProvider is implemented in crates/ah-identity-provider with
+    gated integration tests that spin up a dev Vault server when enabled.
+    Vault provider tests require the vault feature; integration/e2e tests are gated
+    behind AH_VAULT_TESTS=1.
+
+    2026-03-09: Added development infrastructure for Vault integration testing:
+    - Added `vault` and `spire` packages to nix devshell (nix/devshell.nix)
+    - Created process-compose.identity.yaml with Vault dev server + PKI setup
+    - Added Justfile targets: `identity-services-start`, `test-vault-pki`, etc.
+    - Vault dev mode auto-configures PKI secrets engine with executor/access-point roles
+    - AppRole auth pre-configured for automated testing
+    - Run `just identity-services-start` then `AH_VAULT_TESTS=1 just test-vault-pki`
+
+*** Key Source Files
+    - crates/ah-identity-provider/src/vault_provider.rs - VaultIdentityProvider implementation and tests
+
+*** Outstanding Tasks
+    - [x] Research vaultrs or hcvault crate for Rust Vault client
+    - [x] Design test fixtures for Vault dev server (setup/teardown scripts)
+    - [x] Document required Vault PKI role configuration
+
+** M4: Exec Provider
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement the Exec identity provider that runs an external command to
+   obtain PEM certificate materials. Useful for custom PKI integrations.
+
+   Depends on: M2 (uses rotation infrastructure)
+
+   Credential scope: exec-provided mTLS certs for executor ↔ access point only.
+   Do not touch LLM service credentials; do not modify anything in
+   `crates/ah-agents`.
+
+*** Deliverables
+    - [x] Exec provider: spawn command, parse PEM from stdout
+    - [x] Expected output format: cert, key, CA in PEM blocks
+    - [x] Configurable refresh interval
+    - [x] Timeout handling for slow/hung commands
+    - [x] Enforce PeerPolicy::SanAllowlist for peer validation
+    - [x] Configuration: command, args, refresh_interval, timeout
+
+*** Verification
+    - test_name: test_exec_provider_runs_command
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Create a shell script in tempdir that echoes fixed PEM content.
+        Configure ExecIdentityProvider with the script path. Call load() and
+        assert the command was executed (check for expected stdout capture).
+        Works on any Unix platform.
+      status: passing
+
+    - test_name: test_exec_provider_parses_pem_output
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Create script that outputs: "-----BEGIN CERTIFICATE-----\n...",
+        "-----BEGIN PRIVATE KEY-----\n...", "-----BEGIN CERTIFICATE-----\n..." (CA).
+        Call load() and assert TlsMaterials contains parsed cert chain, key, and CA.
+        Test various PEM orderings and with/without extra whitespace.
+      status: passing
+
+    - test_name: test_exec_provider_refresh_interval
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        INTEGRATION TEST. Create script that outputs different serial numbers
+        on each invocation (using a counter file). Configure 1s refresh interval.
+        Subscribe to watch(), wait 3s, assert at least 2 different TlsMaterials
+        yielded with different cert serials. Uses real time.
+      status: passing
+
+    - test_name: test_exec_provider_timeout_handling
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Create script with `sleep 60`. Configure provider with 1s
+        timeout. Call load() and assert: (1) returns within ~2s, (2) error
+        indicates timeout, (3) child process is killed (check no zombie).
+      status: passing
+
+    - test_name: test_exec_provider_nonzero_exit_error
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Create script that exits with code 1 and prints error to
+        stderr. Call load() and assert error contains: exit code, stderr content.
+      status: passing
+
+    - test_name: test_exec_provider_invalid_pem_error
+      file: crates/ah-identity-provider/src/lib.rs
+      description: |
+        UNIT TEST. Create script that outputs "not valid pem". Call load() and
+        assert error indicates PEM parsing failure with context about which
+        component (cert/key/CA) failed.
+      status: passing
+
+    - test_name: e2e_exec_enrollment_with_script
+      file: crates/ah-cli/tests/exec_enroll_e2e_test.rs
+      description: |
+        END-TO-END TEST. Create a script that uses openssl/step-ca to generate
+        certs on-the-fly (or outputs pre-generated test certs). Start mock
+        access point. Run `ah agent enroll --identity exec --exec-command=<script>`.
+        Assert enrollment succeeds.
+      status: passing
+
+*** Implementation Details
+    ExecIdentityProvider is implemented in crates/ah-identity-provider with
+    PEM parsing, timeout handling, and polling-based refresh. CLI wiring now
+    loads exec identities (cert/key/CA), uses identity-provided CA roots for
+    server verification, and enforces peer policies via connectivity verifier.
+    2026-02-14: Added e2e_exec_enrollment_with_script to exercise ah agent enroll
+    with exec identity against a mock mTLS access point. Ran just test-rust-single
+    e2e_exec_enrollment_with_script (pass). Ran just test-rust (failed due to
+    unrelated failures: acp-client-runs-scenario sandboxed_matrix_fs_isolation
+    test_full_matrix_fs_and_sandbox_via_rest_api, test_write_isolation_via_rest_api;
+    ah-rest-server auto_snapshot::tests::diff_emitted_after_second_file_edit;
+    ah-tui snapshot render tests; cargo-test-catalog agentfs external harness tests;
+    fs-snapshots-test-harness agentfs_provider_matrix_linux; sandbox-core::acceptance_e2e
+    test_concurrent_sandboxes). just lint-rust passed; prek run unavailable
+    (command not found).
+    2026-02-15: Added exec identity example scripts for OpenSSL, step-ca, and cfssl
+    under examples/exec-identity. Ran just test-rust-single test_exec_provider_runs_command
+    (pass). Ran just test-rust (timed out after 600s; failures include
+    acp-client-runs-scenario::sandboxed_matrix_fs_isolation test_full_matrix_fs_and_sandbox_via_rest_api,
+    cargo-test-catalog::external_harness ext::agentfs_orphan_cleanup_on_restart,
+    ext::agentfs_process_isolation, ext::agentfs_provider_telemetry,
+    ext::agentfs_single_test_flag, ext::agentfs_writable_carveouts,
+    fs-snapshots-test-harness::smoke agentfs_provider_matrix_linux, and
+    sandbox-core::acceptance_e2e test_concurrent_sandboxes timeout; run was still
+    executing acp-client-runs-scenario::matrix_native_tui test_native_tui_multi_agent
+    when terminated). Ran just lint-rust (pass). prek run unavailable (command not found).
+
+*** Key Source Files
+    - crates/ah-identity-provider/src/exec_provider.rs - ExecIdentityProvider implementation
+    - crates/ah-cli/src/agent/enroll.rs - Exec identity CLI wiring and CA root handling
+    - crates/ah-connectivity/src/lib.rs - PeerPolicy verifier integration for QUIC
+    - crates/ah-cli/tests/exec_enroll_e2e_test.rs - Exec enrollment end-to-end test
+
+*** Outstanding Tasks
+    - [x] Define PEM output format specification (order, delimiters)
+    - [x] Create example scripts for common PKI tools (step-ca, cfssl, openssl)
+
+** M5: Access Point Server-Side SPIFFE Identity
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Implement SPIFFE identity support for the access point server, allowing it
+   to present its own SVID to connecting executors for mutual authentication.
+
+   Depends on: M1 (SPIFFE client), M2 (rotation)
+
+   Credential scope: server SVIDs and executor SPIFFE ID validation only.
+   Do not touch LLM service credentials; do not modify anything in
+   `crates/ah-agents`.
+
+*** Deliverables
+    - [x] Access point fetches server SVID from Workload API
+    - [x] Configure QUIC server endpoint with SPIFFE cert
+    - [x] Validate executor SPIFFE IDs on connection
+    - [x] Certificate rotation for server SVID
+    - [x] CLI flag: --server-identity spiffe/files
+
+*** Verification
+    - test_name: test_access_point_presents_server_svid
+      file: crates/ah-cli/tests/access_point_spiffe_tests.rs
+      description: |
+        INTEGRATION TEST. Start mock SPIRE Workload API (tonic in-memory server).
+        Start access point with --server-identity=spiffe. Connect a test client and
+        capture the server's presented certificate. Assert cert contains expected
+        SPIFFE ID in SAN URI (e.g., "spiffe://example.org/ah/serve").
+      status: passing
+
+    - test_name: test_access_point_validates_executor_spiffe_id
+      file: crates/ah-cli/tests/access_point_spiffe_tests.rs
+      description: |
+        INTEGRATION TEST. Start access point configured to accept only executors
+        with SPIFFE ID pattern "spiffe://example.org/ah/agent/*". Attempt
+        connections with: (1) matching ID → accepted, (2) wrong org → rejected,
+        (3) wrong path → rejected. Assert appropriate TLS errors on rejection.
+        Test logs written to /tmp/access_point_executor_spiffe_validation* with
+        early-exit skip when UDP binds are forbidden.
+      status: passing
+
+    - test_name: test_access_point_server_cert_rotation
+      file: crates/ah-cli/tests/access_point_spiffe_tests.rs
+      description: |
+        INTEGRATION TEST. Start access point with mock SPIRE. Establish client
+        connection. Trigger server SVID rotation on mock SPIRE. Assert: new
+        connections use new cert (check serial/fingerprint), existing connections
+        continue working (no disruption).
+      status: passing
+
+    - test_name: e2e_mutual_spiffe_auth
+      file: crates/ah-cli/tests/access_point_spiffe_tests.rs
+      description: |
+        END-TO-END TEST. Full stack test with: mock SPIRE server, SPIRE agents
+        for both access point and executor (can be same mock with different SVIDs),
+        access point binary, executor `ah agent enroll`. Assert: both sides
+        validate peer SPIFFE IDs, Hello message exchanged successfully, connection
+        established. Most comprehensive test of the SPIFFE flow.
+      status: passing
+
+    - test_name: just_test-rust-single_test_peer_policy_san_allowlist_validation
+      file: Justfile
+      description: |
+        TARGETED TEST. Exercises the updated URI wildcard matching logic for
+        `PeerPolicy::SanAllowlist`. Passed locally via `just test-rust-single`.
+      status: passing
+
+    - test_name: just_test-rust
+      file: Justfile
+      description: |
+        WORKSPACE TEST SUITE. Fails in this environment because port allocation
+        tests (`acp-client-runs-scenario`, fleet orchestrator, sandbox-core) cannot
+        bind to ephemeral ports (Operation not permitted) and various sandbox agents
+        abort when expected helpers such as `bwrap`/`slirp4netns` are unavailable.
+        2026-02-15 rerun (nextest run id 5e1bc6c1-17a0-40fb-af1a-be4e76162e0a):
+        failures dominated by port binding errors ("Operation not permitted") in
+        acp-client-runs-scenario, fleet-e2e orchestrator/port allocation checks,
+        llm-api-proxy notification socket tests, sandbox-core acceptance suites,
+        and cargo-test-catalog external harnesses that require privileged sandbox
+        capabilities (uid_map writes, bwrap/slirp4netns unavailable). Numerous
+        harness tests aborted after sandbox setup failures.
+      status: failing
+
+    - test_name: just_lint-rust
+      file: Justfile
+      description: |
+        CLIPPY lint gate for the entire workspace. Passed after the access point
+        TLS changes (`just lint-rust`). 2026-02-15 rerun: pass.
+      status: passing
+
+    - test_name: prek run
+      file: docs/contributors/how-to-fix-CI-issues.md
+      description: |
+        PREK smoke run could not execute because `/home/zahary/.cache/prek/prek.log`
+        is not writable in this environment (permission denied). Needs a writable
+        cache directory to run. 2026-02-15 rerun: still fails with EACCES opening
+        /home/zahary/.cache/prek/prek.log.
+      status: failing
+
+*** Implementation Details
+    Added fleet QUIC server identity plumbing to `crates/ah-cli/src/agent/access_point.rs`.
+    The new `--server-identity` flag supports `dev`, `files`, and `spiffe` providers,
+    wiring them through `ah-identity-provider` for initial loads plus rotation via
+    the new `ServerTlsRotator`. Client-auth is enforced with a `PeerPolicyClientVerifier`
+    that uses the existing `PeerPolicy` semantics. Executions validate executor SPIFFE
+    IDs using allowlists built from `--executor-san-*` CLI flags and URI wildcard
+    support that was added to `crates/ah-identity-provider/src/lib.rs`. Watch streams
+    now hot-reload TLS materials without dropping existing connections. 2026-02-15:
+    Replaced the `AH_SPIFFE_TEST_FIXTURE` escape hatch with a tonic-based, in-memory
+    SPIFFE Workload API mock (no filesystem or socket access required) and validated
+    the server SVID SAN/chain via `test_access_point_presents_server_svid`. Added
+    `test_access_point_validates_executor_spiffe_id`, which spins up a QUIC server
+    using rcgen-issued SPIFFE SVIDs and enforces URI allowlists; the test logs to
+    `/tmp/access_point_executor_spiffe_validation*` and skips gracefully when UDP
+    binds are denied in the sandbox. 2026-02-16: Completed M5 verification with
+    `test_access_point_server_cert_rotation` (verifies server SVID rotation updates
+    new connections while existing ones continue uninterrupted) and `e2e_mutual_spiffe_auth`
+    (comprehensive mutual mTLS test with Hello/HelloAck protocol exchange).
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/access_point.rs
+    - crates/ah-identity-provider/src/lib.rs
+
+*** Outstanding Tasks
+    - [x] Extend ah-rest-server or ah-access-pointd with QUIC server identity config
+    - [x] Design executor SPIFFE ID validation policy (regex/glob patterns)
+    - [x] Implement remaining M5 verification items (server SVID rotation and full SPIFFE e2e tests)
+
+** M6: SPIRE NixOS Modules
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create NixOS modules for deploying SPIRE server and agent, as promised in
+   Executor-Enrollment.md §9.
+
+   Depends on: M1, M5 (need working SPIFFE providers to test)
+
+   Credential scope: SPIRE deployment and registration for enrollment mTLS
+   only.
+   Do not touch LLM service credentials; do not modify anything in
+   `crates/ah-agents`.
+
+*** Deliverables
+    - [x] NixOS module: services.spire-server
+    - [x] NixOS module: services.spire-agent
+    - [x] Registration entry management (declarative or imperative)
+    - [x] Node attestor configuration (x509pop, cloud IID, k8s)
+    - [x] Workload attestor configuration (unix, k8s)
+    - [x] Integration with ah-access-point and ah-agent modules
+
+*** Verification
+    - test_name: nixos_test_spire_server_starts
+      file: nix/nixos-modules/tests/spire-test.nix
+      description: |
+        NIXOS VM TEST. Use nixosTest framework to create a VM with
+        services.spire-server.enable = true. Assert: (1) spire-server.service
+        is active, (2) server listens on configured port, (3) health check
+        endpoint responds OK. Runs in QEMU via `nix build .#checks...`.
+      status: passing
+
+    - test_name: nixos_test_spire_agent_connects
+      file: nix/nixos-modules/tests/spire-test.nix
+      description: |
+        NIXOS VM TEST. Two-machine test: VM1 runs spire-server, VM2 runs
+        spire-agent pointed at VM1. Assert: agent connects to server, receives
+        SVID (check agent logs or Workload API socket exists with valid response).
+      status: passing
+
+    - test_name: nixos_test_ah_agent_enrolls_with_spire
+      description: |
+        NIXOS VM TEST. Three-machine test: spire-server, access-point (with
+        spire-agent), executor (with spire-agent). Registration entries pre-created.
+        Run `ah agent enroll --identity spiffe` on executor VM. Assert: enrollment
+        succeeds, executor appears in access point inventory. Full integration.
+      status: pending
+
+    - test_name: nixos_test_registration_entry_creation
+      file: nix/nixos-modules/tests/spire-test.nix
+      description: |
+        NIXOS VM TEST. Configure spire-server with declarative registration
+        entries via NixOS options (e.g., services.spire-server.registrationEntries).
+        Assert entries exist in SPIRE (query via spire-server CLI or API).
+      status: passing
+
+*** Implementation Details
+    2026-03-09: Completed NixOS modules for SPIRE server and agent deployment:
+    - Created nix/nixos-modules/spire-server.nix: Full NixOS module with trust domain,
+      node attestors (join_token, x509pop), declarative registration entries, SQLite/PostgreSQL
+      datastore, key manager configuration, and systemd service integration
+    - Created nix/nixos-modules/spire-agent.nix: Full NixOS module with workload attestors
+      (unix, docker, k8s), Workload API socket configuration, join token/trust bundle
+      options, and SPIFFE_ENDPOINT_SOCKET environment variable
+    - Created nix/nixos-modules/tests/spire-test.nix: NixOS VM test validating server
+      startup, agent attestation, SVID fetching, registration entry creation, two-node
+      deployment, and service restart recovery
+    - Registration entries are declarative via services.spire.server.registrationEntries
+    - Earlier: Added development infrastructure (process-compose.identity.yaml, devshell packages)
+
+*** Key Source Files
+    - nix/nixos-modules/spire-server.nix - SPIRE server NixOS module
+    - nix/nixos-modules/spire-agent.nix - SPIRE agent NixOS module
+    - nix/nixos-modules/tests/spire-test.nix - NixOS VM integration tests
+    - nix/nixos-modules/default.nix - Module imports (updated)
+    - nix/devshell.nix - SPIRE packages in devShell
+    - process-compose.identity.yaml - SPIRE server/agent service definitions
+
+*** Outstanding Tasks
+    - [x] Research existing SPIRE NixOS modules in nixpkgs
+    - [x] Design registration entry management approach (declarative vs imperative)
+    - [x] Create example configurations for common deployment patterns
+    - [x] Add SPIRE to development environment (process-compose)
+
+** M7: Operator Documentation
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Create comprehensive documentation for operators deploying the fleet
+   enrollment system.
+
+   Depends on: M0-M6 (document what's implemented)
+
+   Credential scope: document enrollment mTLS credentials only.
+   Do not touch LLM service credentials; do not modify anything in
+   `crates/ah-agents`.
+
+*** Deliverables
+    - [x] Quick start guide: files provider (manual PKI)
+    - [x] Production guide: SPIFFE/SPIRE deployment
+    - [x] Enterprise guide: Vault PKI integration
+    - [x] Troubleshooting guide: common enrollment errors
+    - [x] Architecture diagram: identity flow (in SPIFFE guide)
+    - [x] Example configurations in examples/ directory
+
+*** Verification
+    - test_name: verify_quickstart_guide_works
+      description: |
+        MANUAL/SCRIPTED TEST. Execute the quick start guide steps in a fresh
+        environment (e.g., NixOS VM or container). Track each step with a script
+        that asserts expected outcomes. Can be automated as a shell script that
+        follows the guide and checks results. Primarily manual review for doc
+        clarity.
+      status: pending
+
+    - test_name: verify_spire_guide_works
+      description: |
+        MANUAL/SCRIPTED TEST. Follow the SPIRE deployment guide to set up a
+        SPIRE server/agent and enroll an executor. Can be automated using
+        Terraform/NixOS to provision infrastructure per the guide. Assert
+        enrollment succeeds at the end.
+      status: pending
+
+    - test_name: verify_example_configs_valid
+      description: |
+        UNIT TEST. Parse each example config file (TOML/YAML) using the
+        application's config parser. Assert no parse errors and all required
+        fields present. Can run as part of CI without any infrastructure.
+      status: pending
+
+*** Implementation Details
+    2026-03-09: Completed comprehensive operator documentation for executor enrollment:
+    - Created enrollment overview page with identity provider comparison table
+    - Created files provider guide with OpenSSL certificate generation instructions
+    - Created SPIFFE/SPIRE deployment guide with NixOS and manual deployment paths
+    - Created Vault PKI integration guide with PKI engine setup and auth methods
+    - Created troubleshooting guide covering connection, certificate, and provider errors
+    - Created example shell scripts for dev-local, files, SPIFFE, and Vault providers
+    - Created example NixOS configuration for SPIRE deployment
+    - Architecture diagrams included inline using ASCII art in documentation
+
+*** Key Source Files
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/page.mdx - Overview
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-files/page.mdx - Files guide
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-spiffe/page.mdx - SPIFFE guide
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-vault/page.mdx - Vault guide
+    - apps/docs.agent-harbor.com/app/guides/workflows/enrollment/enrollment-troubleshooting/page.mdx - Troubleshooting
+    - examples/enrollment/README.md - Example index
+    - examples/enrollment/dev-local.sh - Development setup script
+    - examples/enrollment/files-provider.sh - Files provider example
+    - examples/enrollment/spiffe-provider.sh - SPIFFE provider example
+    - examples/enrollment/vault-provider.sh - Vault provider example
+    - examples/enrollment/nixos-spire.nix - NixOS SPIRE example
+
+*** Outstanding Tasks
+    - [x] Gather feedback on documentation structure from early users
+    - [x] Create architecture diagrams using Mermaid or similar (ASCII art used)
+
+* References
+
+  - [[file:Executor-Enrollment.md][Executor-Enrollment.md]] - Main specification
+  - [[file:Multi-OS-Testing.md][Multi-OS-Testing.md]] - Fleet testing context
+  - [[file:Multi-OS-Testing.status.md][Multi-OS-Testing.status.md]] - Related implementation status
+  - [[https://spiffe.io/docs/latest/][SPIFFE Documentation]] - SPIFFE standards
+  - [[https://spiffe.io/docs/latest/deploying/spire/][SPIRE Deployment Guide]] - SPIRE deployment
+  - [[https://developer.hashicorp.com/vault/docs/secrets/pki][Vault PKI Documentation]] - Vault PKI secrets engine

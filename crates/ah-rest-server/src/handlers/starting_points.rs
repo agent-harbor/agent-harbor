@@ -1,0 +1,329 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Starting point management REST API endpoints.
+//!
+//! These handlers expose the [`StartingPointProvider`] trait operations via
+//! REST endpoints under `/api/v1/starting-points`. They support creating,
+//! listing, fetching, and deleting session starting points (clean-clone,
+//! clean-build, dirty snapshots).
+//!
+//! The starting point provider is accessed from [`AppState::starting_point_provider`].
+//! When no provider is configured (field is `None`), all endpoints return
+//! 501 Not Implemented.
+//!
+//! # Endpoints
+//!
+//! | Method | Path                          | Handler                     |
+//! |--------|-------------------------------|-----------------------------|
+//! | POST   | `/api/v1/starting-points`     | [`create_starting_point`]   |
+//! | GET    | `/api/v1/starting-points`     | [`list_starting_points`]    |
+//! | GET    | `/api/v1/starting-points/:id` | [`get_starting_point`]      |
+//! | DELETE | `/api/v1/starting-points/:id` | [`delete_starting_point`]   |
+//!
+//! See the *Session Starting Points* specification for the full design:
+//! `specs/Public/Session-Starting-Points.md`
+
+use crate::error::{ServerError, ServerResult};
+use crate::state::AppState;
+use ah_domain_types::starting_point::{BuildConfig, StartingPointId, StartingPointKind};
+use ah_starting_point::StartingPointProvider;
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tracing::{debug, info};
+
+// ---------------------------------------------------------------------------
+// Request / Response types
+// ---------------------------------------------------------------------------
+
+/// Request body for `POST /api/v1/starting-points`.
+///
+/// Creates a new session starting point by cloning a repository at a given
+/// commit and optionally running a build command.
+#[derive(Debug, Deserialize)]
+pub struct CreateStartingPointRequest {
+    /// Repository URL (local path or remote Git URL).
+    pub repo_url: String,
+
+    /// Commit hash to check out. If omitted, the provider uses the
+    /// repository's current HEAD.
+    pub commit: Option<String>,
+
+    /// Shell command to execute after checkout (only for `clean-build` kind).
+    /// Ignored for `clean-clone` and `dirty` kinds.
+    pub build_command: Option<String>,
+
+    /// The kind of starting point to create.
+    /// Accepted values: `"clean-clone"`, `"clean-build"`, `"dirty"`.
+    pub kind: String,
+}
+
+/// JSON representation of a single starting point returned by the API.
+///
+/// This is a projection of the internal [`StartingPoint`] domain type,
+/// exposing only the fields that are useful to API consumers and formatting
+/// timestamps as ISO 8601 strings.
+#[derive(Debug, Serialize)]
+pub struct StartingPointResponse {
+    /// Unique identifier for this starting point.
+    pub id: String,
+
+    /// Kind of starting point (`"clean-clone"`, `"clean-build"`, `"dirty"`).
+    pub kind: String,
+
+    /// Repository URL this starting point is associated with.
+    pub repo_url: String,
+
+    /// Base commit hash this starting point was created from.
+    pub base_commit: String,
+
+    /// ISO 8601 timestamp of when the starting point was created.
+    pub created_at: String,
+
+    /// Disk space consumed by this starting point (delta from parent), in bytes.
+    pub disk_usage_bytes: u64,
+
+    /// Wall-clock time taken to create this starting point, in milliseconds.
+    pub creation_duration_ms: u64,
+}
+
+/// Response for `GET /api/v1/starting-points` — lists matching starting points.
+#[derive(Debug, Serialize)]
+pub struct ListStartingPointsResponse {
+    /// The matching starting points, ordered newest-first.
+    pub starting_points: Vec<StartingPointResponse>,
+
+    /// Number of starting points in the response.
+    pub count: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Conversions
+// ---------------------------------------------------------------------------
+
+/// Convert a domain [`StartingPoint`] into its API response representation.
+fn to_response(sp: &ah_domain_types::starting_point::StartingPoint) -> StartingPointResponse {
+    // Serialize the kind using serde_json to get the kebab-case string
+    // defined by the `#[serde(rename_all = "kebab-case")]` attribute on
+    // `StartingPointKind`.
+    let kind_str = serde_json::to_value(sp.kind)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_else(|| format!("{:?}", sp.kind));
+
+    StartingPointResponse {
+        id: sp.id.as_str().to_owned(),
+        kind: kind_str,
+        repo_url: sp.repo_url.clone(),
+        base_commit: sp.base_commit.clone(),
+        created_at: sp.created_at.to_rfc3339(),
+        disk_usage_bytes: sp.disk_usage_bytes,
+        creation_duration_ms: sp.creation_duration.as_millis() as u64,
+    }
+}
+
+/// Parse a user-supplied kind string into a [`StartingPointKind`].
+///
+/// Accepted values (case-insensitive):
+/// - `"clean-clone"` or `"clean_clone"` → [`StartingPointKind::CleanClone`]
+/// - `"clean-build"` or `"clean_build"` → [`StartingPointKind::CleanBuild`]
+/// - `"dirty"` → [`StartingPointKind::Dirty`]
+fn parse_kind(kind: &str) -> Result<StartingPointKind, ServerError> {
+    match kind.to_lowercase().replace('_', "-").as_str() {
+        "clean-clone" => Ok(StartingPointKind::CleanClone),
+        "clean-build" => Ok(StartingPointKind::CleanBuild),
+        "dirty" => Ok(StartingPointKind::Dirty),
+        other => Err(ServerError::BadRequest(format!(
+            "invalid starting point kind '{}'; expected one of: clean-clone, clean-build, dirty",
+            other
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helper: extract the provider from AppState
+// ---------------------------------------------------------------------------
+
+/// Extract the starting point provider from `AppState`, returning
+/// 501 Not Implemented if no provider is configured.
+fn get_provider(state: &AppState) -> ServerResult<&Arc<dyn StartingPointProvider>> {
+    state.starting_point_provider.as_ref().ok_or_else(|| {
+        ServerError::NotImplemented(
+            "starting-points: no StartingPointProvider configured".to_string(),
+        )
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Query parameters
+// ---------------------------------------------------------------------------
+
+/// Query parameters for `GET /api/v1/starting-points`.
+#[derive(Debug, Deserialize)]
+pub struct ListStartingPointsQuery {
+    /// Optional filter: only return starting points for this repository URL.
+    pub repo_url: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+/// Create a new starting point.
+///
+/// `POST /api/v1/starting-points`
+///
+/// Depending on the `kind` field in the request body, this handler delegates
+/// to `create_clean_clone`, `create_clean_build`, or `capture_dirty` on the
+/// underlying [`StartingPointProvider`].
+pub async fn create_starting_point(
+    State(state): State<AppState>,
+    Json(request): Json<CreateStartingPointRequest>,
+) -> ServerResult<Json<StartingPointResponse>> {
+    let provider = get_provider(&state)?;
+    let kind = parse_kind(&request.kind)?;
+
+    info!(
+        repo_url = %request.repo_url,
+        commit = ?request.commit,
+        kind = %request.kind,
+        "creating starting point"
+    );
+
+    // Default commit to "HEAD" when not specified — the provider is expected
+    // to resolve HEAD to the actual commit hash when performing the checkout.
+    let commit = request.commit.as_deref().unwrap_or("HEAD");
+
+    let sp = match kind {
+        StartingPointKind::CleanClone => {
+            provider.create_clean_clone(&request.repo_url, commit).await
+        }
+        StartingPointKind::CleanBuild => {
+            let build_config = BuildConfig {
+                build_command: request.build_command.unwrap_or_default(),
+                ..Default::default()
+            };
+            provider.create_clean_build(&request.repo_url, commit, &build_config).await
+        }
+        StartingPointKind::Dirty => {
+            // Dirty capture requires an existing workspace — expose the
+            // repo_url as the workspace exec path for now. Full dirty-capture
+            // support (which needs a PreparedWorkspace handle) will be added
+            // in a future milestone when the REST API supports session-scoped
+            // workspace references.
+            return Err(ServerError::BadRequest(
+                "creating dirty starting points via REST is not yet supported; \
+                 use the CLI or SDK to capture a dirty workspace"
+                    .to_string(),
+            ));
+        }
+    }
+    .map_err(|e| {
+        tracing::error!(error = %e, "failed to create starting point");
+        ServerError::Internal(format!("failed to create starting point: {e}"))
+    })?;
+
+    debug!(id = %sp.id, "starting point created");
+    Ok(Json(to_response(&sp)))
+}
+
+/// List starting points, optionally filtered by repository URL.
+///
+/// `GET /api/v1/starting-points`
+///
+/// When `?repo_url=<url>` is provided, only starting points for that
+/// repository are returned. When omitted, starting points across all
+/// repositories are returned by iterating the storage stats to discover
+/// known repository URLs.
+pub async fn list_starting_points(
+    State(state): State<AppState>,
+    Query(query): Query<ListStartingPointsQuery>,
+) -> ServerResult<Json<ListStartingPointsResponse>> {
+    let provider = get_provider(&state)?;
+
+    let starting_points = if let Some(ref repo_url) = query.repo_url {
+        // Filtered: list starting points for a specific repository.
+        provider
+            .list(repo_url)
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to list starting points: {e}")))?
+    } else {
+        // Unfiltered: discover all known repository URLs from storage stats,
+        // then aggregate their starting points.
+        let stats = provider
+            .storage_stats()
+            .await
+            .map_err(|e| ServerError::Internal(format!("failed to get storage stats: {e}")))?;
+
+        let mut all = Vec::new();
+        for repo_stats in &stats.per_repo {
+            let mut repo_sps = provider.list(&repo_stats.repo_url).await.map_err(|e| {
+                ServerError::Internal(format!("failed to list starting points: {e}"))
+            })?;
+            all.append(&mut repo_sps);
+        }
+        // Sort all results newest-first (each per-repo list is already sorted,
+        // but the combined list needs re-sorting).
+        all.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        all
+    };
+
+    let responses: Vec<StartingPointResponse> = starting_points.iter().map(to_response).collect();
+    let count = responses.len();
+
+    Ok(Json(ListStartingPointsResponse {
+        starting_points: responses,
+        count,
+    }))
+}
+
+/// Get a specific starting point by ID.
+///
+/// `GET /api/v1/starting-points/:id`
+pub async fn get_starting_point(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<StartingPointResponse>> {
+    let provider = get_provider(&state)?;
+
+    let sp_id = StartingPointId::new(id.clone());
+    let sp = provider.get(&sp_id).await.map_err(|e| {
+        // Distinguish "not found" from other errors by checking the message.
+        if e.to_string().contains("not found") {
+            ServerError::BadRequest(format!("starting point not found: {id}"))
+        } else {
+            ServerError::Internal(format!("failed to get starting point: {e}"))
+        }
+    })?;
+
+    Ok(Json(to_response(&sp)))
+}
+
+/// Delete a starting point and reclaim storage.
+///
+/// `DELETE /api/v1/starting-points/:id`
+pub async fn delete_starting_point(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<serde_json::Value>> {
+    let provider = get_provider(&state)?;
+
+    let sp_id = StartingPointId::new(id.clone());
+
+    info!(id = %id, "deleting starting point");
+
+    provider.delete(&sp_id).await.map_err(|e| {
+        if e.to_string().contains("not found") {
+            ServerError::BadRequest(format!("starting point not found: {id}"))
+        } else {
+            ServerError::Internal(format!("failed to delete starting point: {e}"))
+        }
+    })?;
+
+    debug!(id = %id, "starting point deleted");
+    Ok(Json(serde_json::json!({ "deleted": id })))
+}

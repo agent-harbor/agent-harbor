@@ -1,5 +1,12 @@
 # Lima VM Setup — Linux Images for macOS Multi-OS Testing
 
+> **DEPRECATED**: This document has been superseded by
+> [VM-Orchestration-Overview.md](VM-Orchestration/VM-Orchestration-Overview.md).
+> The new approach uses standard Agent Harbor installation on any Linux distro
+> rather than Nix-based layered images. See the VM Orchestration spec for
+> current VM provisioning methods including remote provisioning via
+> `ah executor provision` and optional pre-built ZFS images.
+
 ## Summary
 
 Define Lima VM image variants for agent-harbor multi-OS testing on macOS. All variants use Nix for agent-harbor components to ensure consistency across image types.

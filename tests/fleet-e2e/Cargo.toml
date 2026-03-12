@@ -1,0 +1,66 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "fleet-e2e"
+description = "End-to-end integration test infrastructure for fleet orchestration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "fleet_e2e"
+path = "src/lib.rs"
+
+[[test]]
+name = "orchestrator_tests"
+path = "tests/orchestrator_tests.rs"
+
+[[test]]
+name = "event_collector_tests"
+path = "tests/event_collector_tests.rs"
+
+[[test]]
+name = "leader_execution_tests"
+path = "tests/leader_execution_tests.rs"
+
+[[test]]
+name = "event_verification_tests"
+path = "tests/event_verification_tests.rs"
+
+[[test]]
+name = "full_e2e_scenarios_tests"
+path = "tests/full_e2e_scenarios_tests.rs"
+
+[dependencies]
+# Workspace crates
+ah-domain-types = { workspace = true }
+ah-fleet-orchestrator = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-rest-server = { workspace = true }
+serial_test = { workspace = true }
+
+# Standard dependencies
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+futures = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "time",
+  "sync",
+  "net",
+  "process",
+] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]

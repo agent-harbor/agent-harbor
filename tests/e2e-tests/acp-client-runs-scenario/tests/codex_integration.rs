@@ -835,8 +835,9 @@ fn e2e_codex_session_resume() {
     );
 
     let storage_pattern = writer.storage_pattern(std::path::Path::new(cwd));
+    // Use forward-slash normalization for cross-platform comparison
     assert!(
-        storage_pattern.to_string_lossy().contains(".codex/sessions"),
+        storage_pattern.to_string_lossy().replace('\\', "/").contains(".codex/sessions"),
         "Storage pattern should contain .codex/sessions"
     );
 

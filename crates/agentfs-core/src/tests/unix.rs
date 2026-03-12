@@ -1,0 +1,1336 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use super::*;
+
+fn test_core_posix() -> (FsCore, PID) {
+    let cfg = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy {
+            attr_ttl_ms: 1000,
+            entry_ttl_ms: 1000,
+            negative_ttl_ms: 1000,
+            enable_readdir_plus: true,
+            auto_cache: true,
+            writeback_cache: false,
+        },
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: true,
+        security: crate::config::SecurityPolicy {
+            enforce_posix_permissions: true,
+            default_uid: 0,
+            default_gid: 0,
+            enable_windows_acl_compat: false,
+            root_bypass_permissions: false,
+        },
+        backstore: BackstoreMode::InMemory,
+        overlay: OverlayConfig::default(),
+        interpose: InterposeConfig::default(),
+    };
+    let core = FsCore::new(cfg).unwrap();
+    // Register a neutral bootstrap process ID that will not collide with test-specific PIDs
+    // Many tests register PIDs like 1, 1000, 1001, 1002 etc. Avoid those to keep registration idempotency semantics.
+    let pid = core.register_process(424242, 424242, 0, 0);
+    (core, pid)
+}
+
+/// Tests creating files with non-UTF8 names and readdir_plus_raw.
+#[test]
+fn test_create_with_non_utf8_name_and_readdir_bytes() {
+    let (core, pid) = test_core_posix();
+    core.mkdir(&pid, "/raw".as_ref(), 0o755).unwrap();
+
+    // Percent-encoding path for internal create pathless API is handled via create_child_by_id; here we simulate
+    let (parent_id, _) = core.resolve_path_public(&pid, "/raw".as_ref()).unwrap();
+    let name_bytes = vec![0x66, 0x6F, 0x80, 0x6F]; // "fo\x80o" invalid UTF-8
+    let node_id = core.create_child_by_id(parent_id, &name_bytes, 0, 0o644).unwrap();
+    assert!(node_id > 0);
+
+    // readdir_plus_raw returns the original bytes
+    let entries = core.readdir_plus_raw(&pid, "/raw".as_ref()).unwrap();
+    assert!(entries.iter().any(|(b, _)| b == &name_bytes));
+}
+
+/// Tests owner/group/other permission enforcement for file access.
+#[test]
+fn test_permissions_with_actors_owner_group_other() {
+    let (core, _) = test_core_posix();
+
+    // Register different processes with different identities
+    let owner_pid = core.register_process(1000, 1000, 0, 0); // uid=0, gid=0
+    let group_pid = core.register_process(1001, 1000, 1, 0); // uid=1, gid=0 (in group 0)
+    let other_pid = core.register_process(1002, 1000, 2, 2); // uid=2, gid=2 (not in group 0)
+
+    core.mkdir(&owner_pid, "/p".as_ref(), 0o755).unwrap();
+    let h = core.create(&owner_pid, "/p/file.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&owner_pid, h).unwrap();
+    core.set_mode(&owner_pid, "/p/file.txt".as_ref(), 0o640).unwrap();
+
+    // Owner (uid=0) can read/write
+    let h = core.open(&owner_pid, "/p/file.txt".as_ref(), &rw()).unwrap();
+    core.write(&owner_pid, h, 0, b"ok").unwrap();
+    core.close(&owner_pid, h).unwrap();
+
+    // Group member (uid=1, gid=0) can read but not write
+    let ro_opts = ro();
+    let h = core.open(&group_pid, "/p/file.txt".as_ref(), &ro_opts).unwrap();
+    let mut buf = [0u8; 2];
+    let _ = core.read(&group_pid, h, 0, &mut buf).unwrap();
+    core.close(&group_pid, h).unwrap();
+    // Cannot open for write since group only has read permission
+    assert!(core.open(&group_pid, "/p/file.txt".as_ref(), &rw()).is_err());
+
+    // Other (uid=2, gid=2) has no access
+    assert!(core.open(&other_pid, "/p/file.txt".as_ref(), &ro()).is_err());
+    assert!(core.open(&other_pid, "/p/file.txt".as_ref(), &rw()).is_err());
+}
+
+/// Verifies chown changes which users can access a file.
+#[test]
+fn test_chown_switches_access_rights() {
+    let (core, _) = test_core_posix();
+
+    // Register processes with different identities
+    let owner_pid = core.register_process(1000, 1000, 0, 0); // uid=0, gid=0
+    let old_owner_pid = core.register_process(1001, 1000, 0, 0); // uid=0, gid=0 (same identity as owner)
+    let new_owner_pid = core.register_process(1002, 1000, 1000, 100); // uid=1000, gid=100
+    let other_user_pid = core.register_process(1003, 1000, 2000, 200); // uid=2000, gid=200 (different user)
+
+    core.mkdir(&owner_pid, "/d".as_ref(), 0o755).unwrap();
+    let h = core.create(&owner_pid, "/d/f".as_ref(), &rw_create()).unwrap();
+    core.close(&owner_pid, h).unwrap();
+    core.set_mode(&owner_pid, "/d/f".as_ref(), 0o600).unwrap();
+
+    // Owner uid=0 can open rw
+    assert!(core.open(&owner_pid, "/d/f".as_ref(), &rw()).is_ok());
+
+    // chown to uid=1000,gid=100
+    core.set_owner(&owner_pid, "/d/f".as_ref(), 1000, 100).unwrap();
+
+    // uid=0 denied (no longer owner, file is 0o600)
+    assert!(core.open(&old_owner_pid, "/d/f".as_ref(), &rw()).is_err());
+
+    // uid=1000 allowed (new owner)
+    assert!(core.open(&new_owner_pid, "/d/f".as_ref(), &rw()).is_ok());
+
+    // uid=2000 denied (different user)
+    assert!(core.open(&other_user_pid, "/d/f".as_ref(), &rw()).is_err());
+}
+
+/// Tests FIFO open enforces POSIX read/write permission bits.
+#[test]
+fn test_fifo_open_enforces_posix_permissions() {
+    let (core, _) = test_core_posix();
+    let root_pid = core.register_process(1999, 1999, 0, 0);
+    let owner_pid = core.register_process(2000, 2000, 1000, 1000);
+    core.mkdir(&root_pid, "/sandbox".as_ref(), 0o777).unwrap();
+    core.mkdir(&owner_pid, "/sandbox/pipes".as_ref(), 0o755).unwrap();
+    core.mkfifo(&owner_pid, "/sandbox/pipes/fifo_rw_denied".as_ref(), 0o0400)
+        .unwrap();
+    assert!(matches!(
+        core.open(&owner_pid, "/sandbox/pipes/fifo_rw_denied".as_ref(), &rw()),
+        Err(FsError::AccessDenied)
+    ));
+
+    core.mkfifo(&owner_pid, "/sandbox/pipes/fifo_ro_denied".as_ref(), 0o0200)
+        .unwrap();
+    assert!(matches!(
+        core.open(&owner_pid, "/sandbox/pipes/fifo_ro_denied".as_ref(), &ro()),
+        Err(FsError::AccessDenied)
+    ));
+}
+
+/// Verifies opendir requires read permission on directory.
+#[test]
+fn test_directory_open_requires_read_bits() {
+    let (core, _) = test_core_posix();
+    let root_pid = core.register_process(2999, 2999, 0, 0);
+    let owner_pid = core.register_process(3000, 3000, 1000, 1000);
+    core.mkdir(&root_pid, "/secure-sandbox".as_ref(), 0o777).unwrap();
+    core.mkdir(&owner_pid, "/secure-sandbox/secure".as_ref(), 0o755).unwrap();
+    core.mkdir(
+        &owner_pid,
+        "/secure-sandbox/secure/no_read".as_ref(),
+        0o0200,
+    )
+    .unwrap(); // owner lacks read bit
+
+    assert!(matches!(
+        core.opendir(&owner_pid, "/secure-sandbox/secure/no_read".as_ref()),
+        Err(FsError::AccessDenied)
+    ));
+}
+
+/// Tests root_bypass_permissions allows root to access any file.
+#[test]
+fn test_root_bypass_permissions_flag() {
+    // Build core with POSIX enforcement and root bypass enabled
+    let cfg = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy {
+            attr_ttl_ms: 1000,
+            entry_ttl_ms: 1000,
+            negative_ttl_ms: 1000,
+            enable_readdir_plus: true,
+            auto_cache: true,
+            writeback_cache: false,
+        },
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy {
+            enforce_posix_permissions: true,
+            default_uid: 0,
+            default_gid: 0,
+            enable_windows_acl_compat: false,
+            root_bypass_permissions: true,
+        },
+        backstore: BackstoreMode::InMemory,
+        overlay: OverlayConfig::default(),
+        interpose: InterposeConfig::default(),
+    };
+    let core = FsCore::new(cfg).unwrap();
+
+    let root_pid = core.register_process(1, 1, 0, 0);
+    let _alice_pid = core.register_process(1000, 1, 1000, 1000);
+
+    // Create directory as root, then create file as root and chown to alice with 0600
+    core.mkdir(&root_pid, "/d".as_ref(), 0o711).unwrap(); // allow traversal for root and execute for others
+    let h = core.create(&root_pid, "/d/f".as_ref(), &rw_create()).unwrap();
+    core.close(&root_pid, h).unwrap();
+    core.set_owner(&root_pid, "/d/f".as_ref(), 1000, 1000).unwrap();
+    core.set_mode(&root_pid, "/d/f".as_ref(), 0o600).unwrap();
+
+    // Root bypass enabled: root can open rw despite 0600 owned by alice
+    assert!(core.open(&root_pid, "/d/f".as_ref(), &rw()).is_ok());
+}
+
+/// Verifies sticky bit prevents non-owners from deleting others' files.
+#[test]
+fn test_sticky_directory_restricts_deletion() {
+    let (core, _) = test_core_posix();
+    let root = core.register_process(1, 1, 0, 0);
+    let alice = core.register_process(1000, 1, 1000, 1000);
+    let bob = core.register_process(1001, 1, 1001, 1001);
+
+    core.mkdir(&root, "/tmp".as_ref(), 0o1777).unwrap(); // world-writable + sticky
+
+    // Alice creates a file in /tmp
+    let h = core.create(&alice, "/tmp/a.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&alice, h).unwrap();
+
+    // Bob has w+x on /tmp, but sticky prevents deleting alice's file
+    assert!(core.unlink(&bob, "/tmp/a.txt".as_ref()).is_err());
+
+    // Alice can delete her own file
+    let h2 = core.create(&alice, "/tmp/b.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&alice, h2).unwrap();
+    assert!(core.unlink(&alice, "/tmp/b.txt".as_ref()).is_ok());
+}
+
+/// Tests set_owner clears setuid/setgid bits per POSIX.
+#[test]
+fn test_set_owner_clears_setid_bits() {
+    let (core, _) = test_core_posix();
+    let root = core.register_process(1, 1, 0, 0);
+    let _alice = core.register_process(1000, 1, 1000, 1000);
+
+    let h = core.create(&root, "/suidfile".as_ref(), &rw_create()).unwrap();
+    core.close(&root, h).unwrap();
+    core.set_mode(&root, "/suidfile".as_ref(), 0o6777).unwrap();
+
+    // Change ownership; setuid/setgid should be cleared
+    core.set_owner(&root, "/suidfile".as_ref(), 1000, 1000).unwrap();
+    let attrs = core.getattr(&root, "/suidfile".as_ref()).unwrap();
+    // We don't expose raw mode bits directly; ensure no exec privilege change implied by setid bits
+    // Validate via read/write still allowed by permissions; setid cleared internally (covered by implementation).
+    assert_eq!(attrs.uid, 1000);
+    assert_eq!(attrs.gid, 1000);
+}
+
+/// Verifies readdir requires r+x, directory traversal requires x.
+#[test]
+fn test_readdir_requires_rx_and_traverse_requires_x() {
+    let (core, _) = test_core_posix();
+    let root = core.register_process(1, 1, 0, 0);
+    let bob = core.register_process(1001, 1, 1001, 1001);
+
+    core.mkdir(&root, "/d".as_ref(), 0o700).unwrap();
+    core.mkdir(&root, "/d/sub".as_ref(), 0o700).unwrap();
+    let h = core.create(&root, "/d/sub/f.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&root, h).unwrap();
+
+    // Bob cannot list /d (no r), traversal also fails (no x)
+    assert!(core.readdir_plus(&bob, "/d".as_ref()).is_err());
+    // Bob cannot traverse into /d/sub
+    assert!(core.open(&bob, "/d/sub/f.txt".as_ref(), &ro()).is_err());
+
+    // Grant execute only on /d, still no read for listing
+    core.set_mode(&root, "/d".as_ref(), 0o711).unwrap();
+    assert!(core.readdir_plus(&bob, "/d".as_ref()).is_err());
+    // With x on /d but no x on /d/sub, still cannot traverse to file
+    assert!(core.open(&bob, "/d/sub/f.txt".as_ref(), &ro()).is_err());
+
+    // Grant x on /d/sub, traversal now allowed but listing without r still fails
+    core.set_mode(&root, "/d/sub".as_ref(), 0o711).unwrap();
+    assert!(core.open(&bob, "/d/sub/f.txt".as_ref(), &ro()).is_ok());
+    assert!(core.readdir_plus(&bob, "/d/sub".as_ref()).is_err());
+}
+
+/// Tests comprehensive file permission scenarios across users.
+#[test]
+fn test_comprehensive_file_permissions() {
+    let (core, _) = test_core_posix();
+
+    // Register multiple users with different identities
+    let root_pid = core.register_process(1, 1, 0, 0); // root: uid=0, gid=0
+    let alice_pid = core.register_process(1000, 1, 1000, 1000); // alice: uid=1000, gid=1000
+    let bob_pid = core.register_process(1001, 1, 1001, 1000); // bob: uid=1001, gid=1000 (in alice's group)
+    let charlie_pid = core.register_process(1002, 1, 1002, 1002); // charlie: uid=1002, gid=1002 (no group access)
+
+    // Create directory structure
+    core.mkdir(&root_pid, "/shared".as_ref(), 0o755).unwrap();
+    // Allow group members (gid=1000) to create within /shared (require w+x for directory modification)
+    core.set_owner(&root_pid, "/shared".as_ref(), 0, 1000).unwrap();
+    core.set_mode(&root_pid, "/shared".as_ref(), 0o775).unwrap();
+    core.mkdir(&root_pid, "/private".as_ref(), 0o700).unwrap();
+
+    // Create files with different permissions
+    let h1 = core.create(&root_pid, "/shared/public.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&root_pid, h1).unwrap();
+    core.set_mode(&root_pid, "/shared/public.txt".as_ref(), 0o644).unwrap(); // rw-r--r--
+
+    let h2 = core.create(&alice_pid, "/shared/group.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&alice_pid, h2).unwrap();
+    // Ensure group ownership matches bob's gid so group class applies
+    core.set_owner(&root_pid, "/shared/group.txt".as_ref(), 1000, 1000).unwrap();
+    core.set_mode(&alice_pid, "/shared/group.txt".as_ref(), 0o664).unwrap(); // rw-rw-r--
+
+    let h3 = core.create(&root_pid, "/private/secret.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&root_pid, h3).unwrap();
+    core.set_mode(&root_pid, "/private/secret.txt".as_ref(), 0o600).unwrap(); // rw-------
+
+    // Test 1: Root can access files it owns; does not bypass by default
+    assert!(core.open(&root_pid, "/shared/public.txt".as_ref(), &rw()).is_ok());
+    assert!(core.open(&root_pid, "/shared/group.txt".as_ref(), &ro()).is_ok());
+    assert!(core.open(&root_pid, "/shared/group.txt".as_ref(), &rw()).is_err());
+    assert!(core.open(&root_pid, "/private/secret.txt".as_ref(), &rw()).is_ok());
+
+    // Test 2: Alice (non-owner) can read the public file (rw-r--r--)
+    assert!(core.open(&alice_pid, "/shared/public.txt".as_ref(), &ro()).is_ok());
+
+    // Test 3: Bob (in group) can access group file but not write to public file
+    assert!(core.open(&bob_pid, "/shared/group.txt".as_ref(), &rw()).is_ok());
+    assert!(core.open(&bob_pid, "/shared/public.txt".as_ref(), &rw()).is_err()); // no write permission
+
+    // Test 4: Charlie (other) can only read public file
+    assert!(core.open(&charlie_pid, "/shared/public.txt".as_ref(), &ro()).is_ok());
+    assert!(core.open(&charlie_pid, "/shared/public.txt".as_ref(), &rw()).is_err());
+    assert!(core.open(&charlie_pid, "/shared/group.txt".as_ref(), &ro()).is_ok());
+    assert!(core.open(&charlie_pid, "/shared/group.txt".as_ref(), &rw()).is_err());
+
+    // Test 5: Only root (owner) can access private files; others denied
+    assert!(core.open(&alice_pid, "/private/secret.txt".as_ref(), &ro()).is_err());
+    assert!(core.open(&bob_pid, "/private/secret.txt".as_ref(), &ro()).is_err());
+    assert!(core.open(&charlie_pid, "/private/secret.txt".as_ref(), &ro()).is_err());
+}
+
+/// Verifies ownership changes affect permission enforcement.
+#[test]
+fn test_ownership_changes_and_permissions() {
+    let (core, _) = test_core_posix();
+
+    // Register users
+    let root_pid = core.register_process(1, 1, 0, 0);
+    let alice_pid = core.register_process(1000, 1, 1000, 1000);
+    let bob_pid = core.register_process(1001, 1, 1001, 1001);
+
+    // Create directory and file as root
+    core.mkdir(&root_pid, "/testdir".as_ref(), 0o755).unwrap();
+    let h = core.create(&root_pid, "/testdir/file.txt".as_ref(), &rw_create()).unwrap();
+    core.write(&root_pid, h, 0, b"owned by root").unwrap();
+    core.close(&root_pid, h).unwrap();
+    core.set_mode(&root_pid, "/testdir/file.txt".as_ref(), 0o600).unwrap(); // Initially only root can access
+
+    // Initially, only root can access
+    assert!(core.open(&root_pid, "/testdir/file.txt".as_ref(), &rw()).is_ok());
+    assert!(core.open(&alice_pid, "/testdir/file.txt".as_ref(), &ro()).is_err());
+    assert!(core.open(&bob_pid, "/testdir/file.txt".as_ref(), &ro()).is_err());
+
+    // Change ownership to alice
+    core.set_owner(&root_pid, "/testdir/file.txt".as_ref(), 1000, 1000).unwrap();
+
+    // Now alice can access, root cannot unless policy bypass is enabled, bob cannot
+    assert!(core.open(&root_pid, "/testdir/file.txt".as_ref(), &rw()).is_err());
+    assert!(core.open(&alice_pid, "/testdir/file.txt".as_ref(), &rw()).is_ok());
+    assert!(core.open(&bob_pid, "/testdir/file.txt".as_ref(), &ro()).is_err());
+
+    // Change mode to allow group read
+    core.set_mode(&alice_pid, "/testdir/file.txt".as_ref(), 0o640).unwrap();
+
+    // Now alice and bob (if bob were in alice's group) could access, but bob has gid=1001 != 1000
+    assert!(core.open(&alice_pid, "/testdir/file.txt".as_ref(), &rw()).is_ok());
+    assert!(core.open(&bob_pid, "/testdir/file.txt".as_ref(), &ro()).is_err()); // bob not in group
+
+    // Change group ownership
+    // Changing group requires owner to belong to the target group or root
+    core.set_owner(&root_pid, "/testdir/file.txt".as_ref(), 1000, 1001).unwrap(); // keep alice as owner, set bob's group
+
+    // Now bob can read
+    assert!(core.open(&bob_pid, "/testdir/file.txt".as_ref(), &ro()).is_ok());
+    assert!(core.open(&bob_pid, "/testdir/file.txt".as_ref(), &rw()).is_err()); // but not write
+
+    // Verify ownership actually changed
+    let attrs = core.getattr(&alice_pid, "/testdir/file.txt".as_ref()).unwrap();
+    assert_eq!(attrs.uid, 1000);
+    assert_eq!(attrs.gid, 1001);
+}
+
+/// Tests directory permissions control listing and traversal.
+#[test]
+fn test_directory_permissions_and_traversal() {
+    let (core, _) = test_core_posix();
+
+    // Register users
+    let root_pid = core.register_process(1, 1, 0, 0);
+    let alice_pid = core.register_process(1000, 1, 1000, 1000);
+    let bob_pid = core.register_process(1001, 1, 1001, 1001);
+
+    // Create directory structure
+    core.mkdir(&root_pid, "/top".as_ref(), 0o755).unwrap();
+    core.mkdir(&root_pid, "/top/middle".as_ref(), 0o700).unwrap(); // Only owner can access
+    core.mkdir(&root_pid, "/top/middle/bottom".as_ref(), 0o755).unwrap();
+
+    let h = core
+        .create(
+            &root_pid,
+            "/top/middle/bottom/file.txt".as_ref(),
+            &rw_create(),
+        )
+        .unwrap();
+    core.close(&root_pid, h).unwrap();
+
+    // Change ownership of middle directory to alice
+    core.set_owner(&root_pid, "/top/middle".as_ref(), 1000, 1000).unwrap();
+
+    // Root can list /top, but after chown of /top/middle to alice, root is denied by default policy
+    assert!(core.readdir_plus(&root_pid, "/top".as_ref()).is_ok());
+    assert!(core.readdir_plus(&root_pid, "/top/middle".as_ref()).is_err());
+    assert!(core.open(&root_pid, "/top/middle/bottom/file.txt".as_ref(), &ro()).is_err());
+
+    // Alice can access her directory and below; listing /top may be allowed (755)
+    assert!(core.readdir_plus(&alice_pid, "/top".as_ref()).is_ok()); // parent is 755
+    assert!(core.readdir_plus(&alice_pid, "/top/middle".as_ref()).is_ok()); // she owns it
+    assert!(core.readdir_plus(&alice_pid, "/top/middle/bottom".as_ref()).is_ok());
+    assert!(core.open(&alice_pid, "/top/middle/bottom/file.txt".as_ref(), &ro()).is_ok());
+
+    // Bob cannot access alice's directory
+    assert!(core.readdir_plus(&bob_pid, "/top".as_ref()).is_ok()); // parent is 755
+    assert!(core.readdir_plus(&bob_pid, "/top/middle".as_ref()).is_err()); // no permission
+    assert!(core.open(&bob_pid, "/top/middle/bottom/file.txt".as_ref(), &ro()).is_err());
+    // cannot traverse to it
+}
+
+/// Verifies AccessDenied errors are returned for permission failures.
+#[test]
+fn test_permission_denied_errors_with_details() {
+    let (core, _) = test_core_posix();
+
+    // Register users
+    let root_pid = core.register_process(1, 1, 0, 0);
+    let alice_pid = core.register_process(1000, 1, 1000, 1000);
+
+    // Create restricted file
+    let h = core.create(&root_pid, "/secret.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&root_pid, h).unwrap();
+    core.set_mode(&root_pid, "/secret.txt".as_ref(), 0o600).unwrap(); // Only root can access
+
+    // Alice tries to open - should get permission denied
+    let result = core.open(&alice_pid, "/secret.txt".as_ref(), &ro());
+    assert!(result.is_err());
+    match result.unwrap_err() {
+        FsError::AccessDenied => {} // Expected
+        _ => panic!("Expected AccessDenied error"),
+    }
+
+    // Alice tries to read - should also get permission denied
+    let h = core.create(&root_pid, "/readable.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&root_pid, h).unwrap();
+    core.set_mode(&root_pid, "/readable.txt".as_ref(), 0o444).unwrap(); // Read-only for all
+
+    let h = core.open(&alice_pid, "/readable.txt".as_ref(), &ro()).unwrap();
+    let result = core.write(&alice_pid, h, 0, b"should fail");
+    assert!(result.is_err());
+    match result.unwrap_err() {
+        FsError::AccessDenied => {} // Expected
+        _ => panic!("Expected AccessDenied error"),
+    }
+    core.close(&alice_pid, h).unwrap();
+}
+
+/// Tests setuid/setgid bits interact correctly with permissions.
+#[test]
+fn test_setuid_setgid_permission_interaction() {
+    let core = test_core();
+
+    // Register users
+    let root_pid = core.register_process(1, 1, 0, 0);
+    let alice_pid = core.register_process(1000, 1, 1000, 1000);
+    let bob_pid = core.register_process(1001, 1, 1001, 1000); // bob is in alice's group
+
+    // Create a file with setgid bit
+    let h = core.create(&root_pid, "/setgid_file.txt".as_ref(), &rw_create()).unwrap();
+    core.close(&root_pid, h).unwrap();
+    core.set_mode(&root_pid, "/setgid_file.txt".as_ref(), 0o2770).unwrap(); // rwxrws---
+
+    // Verify the mode was set
+    let attrs = core.getattr(&root_pid, "/setgid_file.txt".as_ref()).unwrap();
+    assert_eq!(
+        attrs.mode_user,
+        FileMode {
+            read: true,
+            write: true,
+            exec: true
+        }
+    );
+    assert_eq!(
+        attrs.mode_group,
+        FileMode {
+            read: true,
+            write: true,
+            exec: true
+        }
+    );
+    assert_eq!(
+        attrs.mode_other,
+        FileMode {
+            read: false,
+            write: false,
+            exec: false
+        }
+    );
+
+    // Both alice and bob should be able to access (alice owns, bob in group)
+    assert!(core.open(&alice_pid, "/setgid_file.txt".as_ref(), &rw()).is_ok());
+    assert!(core.open(&bob_pid, "/setgid_file.txt".as_ref(), &rw()).is_ok());
+}
+
+/// Tests cross-directory operations respect permission checks.
+#[test]
+fn test_cross_directory_permission_checks() {
+    let (core, _) = test_core_posix();
+
+    // Register users
+    let root_pid = core.register_process(1, 1, 0, 0);
+    let alice_pid = core.register_process(1000, 1, 1000, 1000);
+
+    // Create directory structure with restricted access
+    core.mkdir(&root_pid, "/restricted".as_ref(), 0o700).unwrap(); // Only root
+    core.mkdir(&root_pid, "/restricted/subdir".as_ref(), 0o755).unwrap();
+
+    let h = core
+        .create(
+            &root_pid,
+            "/restricted/subdir/file.txt".as_ref(),
+            &rw_create(),
+        )
+        .unwrap();
+    core.close(&root_pid, h).unwrap();
+
+    // Root can do everything
+    assert!(
+        core.rename(
+            &root_pid,
+            "/restricted/subdir/file.txt".as_ref(),
+            "/restricted/subdir/renamed.txt".as_ref()
+        )
+        .is_ok()
+    );
+    core.unlink(&PID::new(1), "/restricted/subdir/renamed.txt".as_ref()).unwrap();
+
+    // Alice cannot list the restricted directory (no r), and cannot traverse it (no x)
+    assert!(core.readdir_plus(&alice_pid, "/restricted".as_ref()).is_err());
+    // Traversal to subdir fails due to missing x on /restricted
+    assert!(core.open(&alice_pid, "/restricted/subdir/file.txt".as_ref(), &ro()).is_err());
+    assert!(core.open(&alice_pid, "/restricted/subdir/file.txt".as_ref(), &ro()).is_err());
+    assert!(
+        core.rename(
+            &alice_pid,
+            "/restricted/subdir/file.txt".as_ref(),
+            "/tmp.txt".as_ref()
+        )
+        .is_err()
+    );
+}
+
+// ===== fd_open tests (use libc directly) =====
+
+/// U18. fd_open Control Plane Logic
+/// Test the interpose fd_open logic with various scenarios
+#[test]
+fn test_u18_fd_open_control_plane_logic() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+
+    // Create lower filesystem with test files
+    let lower_dir = temp_dir.path().join("lower");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::write(lower_dir.join("small.txt"), b"small content").unwrap();
+    std::fs::write(lower_dir.join("large.txt"), vec![b'x'; 100 * 1024 * 1024]).unwrap(); // 100MB
+
+    // Test with interpose enabled - Reflink Success scenario
+    {
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: BackstoreMode::HostFs {
+                root: temp_dir.path().join("backstore1"),
+                prefer_native_snapshots: false,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(lower_dir.clone()),
+                copyup_mode: crate::config::CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 64 * 1024 * 1024, // 64MB
+                require_reflink: false,           // Allow copy fallback
+                allow_windows_reparse: false,
+            },
+        };
+
+        let core = FsCore::new(config).unwrap();
+
+        // Test fd_open on small file (should succeed with copy)
+        // In interpose mode, paths come from real syscalls so we use full host paths
+        let small_path = lower_dir.join("small.txt");
+        let result = core.fd_open(1, &small_path, libc::O_RDONLY as u32, 0o644);
+        match result {
+            Ok(fd) => {
+                // Verify the file was copied to backstore and opened
+                let backstore_path = temp_dir.path().join("backstore1/small.txt");
+                assert!(
+                    backstore_path.exists(),
+                    "File should be copied to backstore"
+                );
+
+                // Verify content
+                let content = std::fs::read_to_string(&backstore_path).unwrap();
+                assert_eq!(content, "small content");
+
+                // Close the file descriptor
+                // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+                let raw_fd = fd as libc::c_int;
+                unsafe { libc::close(raw_fd) };
+            }
+            Err(e) => panic!("fd_open should succeed for small file: {}", e),
+        }
+
+        // Test fd_open on large file (should fail due to size limit)
+        let large_path = lower_dir.join("large.txt");
+        let result = core.fd_open(1, &large_path, libc::O_RDONLY as u32, 0o644);
+        match result {
+            Ok(_) => panic!("fd_open should fail for large file"),
+            Err(e) => assert!(
+                e.contains("too large"),
+                "Should fail with size error: {}",
+                e
+            ),
+        }
+    }
+
+    // Test with require_reflink=true - Forwarding Declined (Policy) scenario
+    {
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: BackstoreMode::HostFs {
+                root: temp_dir.path().join("backstore2"),
+                prefer_native_snapshots: false,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(lower_dir.clone()),
+                copyup_mode: crate::config::CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 64 * 1024 * 1024, // 64MB
+                require_reflink: true,            // Require reflink (which HostFs doesn't support)
+                allow_windows_reparse: false,
+            },
+        };
+
+        let core = FsCore::new(config).unwrap();
+
+        // Test fd_open with require_reflink=true (should fail)
+        let small_path = lower_dir.join("small.txt");
+        let result = core.fd_open(1, &small_path, libc::O_RDONLY as u32, 0o644);
+        match result {
+            Ok(_) => panic!("fd_open should fail when reflink is required but not supported"),
+            Err(e) => assert!(
+                e.contains("Reflink required"),
+                "Should fail with reflink error: {}",
+                e
+            ),
+        }
+    }
+
+    // Test interpose disabled
+    {
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: BackstoreMode::HostFs {
+                root: temp_dir.path().join("backstore3"),
+                prefer_native_snapshots: false,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(lower_dir.clone()),
+                copyup_mode: crate::config::CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: false, // Interpose disabled
+                max_copy_bytes: 64 * 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+            },
+        };
+
+        let core = FsCore::new(config).unwrap();
+
+        // Test fd_open with interpose disabled (should fail)
+        let result = core.fd_open(
+            1,
+            std::path::Path::new("/small.txt"),
+            libc::O_RDONLY as u32,
+            0o644,
+        );
+        match result {
+            Ok(_) => panic!("fd_open should fail when interpose is disabled"),
+            Err(e) => assert!(
+                e.contains("not enabled"),
+                "Should fail with interpose disabled error: {}",
+                e
+            ),
+        }
+    }
+
+    // Test write operations (should succeed for files in workspace)
+    {
+        let config = FsConfig {
+            case_sensitivity: CaseSensitivity::Sensitive,
+            memory: MemoryPolicy {
+                max_bytes_in_memory: Some(1024 * 1024),
+                spill_directory: None,
+            },
+            limits: FsLimits {
+                max_open_handles: 1000,
+                max_branches: 100,
+                max_snapshots: 1000,
+            },
+            cache: CachePolicy {
+                attr_ttl_ms: 1000,
+                entry_ttl_ms: 1000,
+                negative_ttl_ms: 1000,
+                enable_readdir_plus: true,
+                auto_cache: true,
+                writeback_cache: false,
+            },
+            enable_xattrs: true,
+            enable_ads: false,
+            track_events: false,
+            security: crate::config::SecurityPolicy::default(),
+            backstore: BackstoreMode::HostFs {
+                root: temp_dir.path().join("backstore4"),
+                prefer_native_snapshots: false,
+            },
+            overlay: OverlayConfig {
+                enabled: true,
+                lower_root: Some(lower_dir.clone()),
+                copyup_mode: crate::config::CopyUpMode::Lazy,
+                visible_subdir: None,
+                ..Default::default()
+            },
+            interpose: InterposeConfig {
+                enabled: true,
+                max_copy_bytes: 64 * 1024 * 1024,
+                require_reflink: false,
+                allow_windows_reparse: false,
+            },
+        };
+
+        let core = FsCore::new(config).unwrap();
+
+        // Test write operations on file in workspace (should succeed with copy-up)
+        let small_path = lower_dir.join("small.txt");
+        let result = core.fd_open(1, &small_path, libc::O_WRONLY as u32, 0o644);
+        match result {
+            Ok(fd) => {
+                // Write succeeded - verify file was copied to backstore
+                let backstore_path = temp_dir.path().join("backstore4/small.txt");
+                assert!(
+                    backstore_path.exists(),
+                    "File should be copied to backstore for write"
+                );
+                // Close the file descriptor
+                // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+                let raw_fd = fd as libc::c_int;
+                unsafe { libc::close(raw_fd) };
+            }
+            Err(e) => panic!("fd_open should succeed for write operations: {}", e),
+        }
+    }
+}
+
+/// Test fd_open write to existing file in upper layer with truncate flag
+#[test]
+fn test_fd_open_write_existing_upper_truncate() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    let backstore_dir = temp_dir.path().join("backstore");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+
+    let config = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy::default(),
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir.clone(),
+            prefer_native_snapshots: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.clone()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+        },
+    };
+
+    let core = FsCore::new(config).unwrap();
+    let upper_file = backstore_dir.join("existing.txt");
+
+    // Create the file using fd_open with O_CREAT | O_WRONLY
+    let host_path = lower_dir.join("existing.txt");
+    let fd = core
+        .fd_open(
+            1,
+            &host_path,
+            (libc::O_CREAT | libc::O_WRONLY) as u32,
+            0o644,
+        )
+        .expect("fd_open with O_CREAT should succeed");
+
+    // Write initial content
+    // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+    let raw_fd = fd as libc::c_int;
+    let initial_content = b"original content that should be truncated";
+    let bytes_written = unsafe {
+        libc::write(
+            raw_fd,
+            initial_content.as_ptr() as *const _,
+            initial_content.len(),
+        )
+    };
+    assert_eq!(bytes_written as usize, initial_content.len());
+    unsafe { libc::close(raw_fd) };
+
+    // Verify initial content was written
+    let content = std::fs::read(&upper_file).unwrap();
+    assert_eq!(content, initial_content.as_slice());
+
+    // Now reopen with O_WRONLY | O_TRUNC using fd_open
+    let fd = core
+        .fd_open(
+            1,
+            &host_path,
+            (libc::O_WRONLY | libc::O_TRUNC) as u32,
+            0o644,
+        )
+        .expect("fd_open with truncate should succeed");
+
+    // Write new content
+    // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+    let raw_fd = fd as libc::c_int;
+    let new_content = b"new short";
+    let bytes_written =
+        unsafe { libc::write(raw_fd, new_content.as_ptr() as *const _, new_content.len()) };
+    assert_eq!(bytes_written as usize, new_content.len());
+    unsafe { libc::close(raw_fd) };
+
+    // Verify the file was truncated and contains only new content
+    let content = std::fs::read(&upper_file).unwrap();
+    assert_eq!(
+        content, b"new short",
+        "File should be truncated to new content only"
+    );
+}
+
+/// Test fd_open write to existing file in upper layer with append flag
+#[test]
+fn test_fd_open_write_existing_upper_append() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    let backstore_dir = temp_dir.path().join("backstore");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+
+    let config = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy::default(),
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir.clone(),
+            prefer_native_snapshots: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.clone()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+        },
+    };
+
+    let core = FsCore::new(config).unwrap();
+    let upper_file = backstore_dir.join("append_test.txt");
+
+    // Create the file using fd_open with O_CREAT | O_WRONLY
+    let host_path = lower_dir.join("append_test.txt");
+    let fd = core
+        .fd_open(
+            1,
+            &host_path,
+            (libc::O_CREAT | libc::O_WRONLY) as u32,
+            0o644,
+        )
+        .expect("fd_open with O_CREAT should succeed");
+
+    // Write initial content
+    // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+    let raw_fd = fd as libc::c_int;
+    let initial_content = b"initial";
+    let bytes_written = unsafe {
+        libc::write(
+            raw_fd,
+            initial_content.as_ptr() as *const _,
+            initial_content.len(),
+        )
+    };
+    assert_eq!(bytes_written as usize, initial_content.len());
+    unsafe { libc::close(raw_fd) };
+
+    // Verify initial content was written
+    let content = std::fs::read(&upper_file).unwrap();
+    assert_eq!(content, initial_content.as_slice());
+
+    // Now reopen with O_WRONLY | O_APPEND using fd_open
+    let fd = core
+        .fd_open(
+            1,
+            &host_path,
+            (libc::O_WRONLY | libc::O_APPEND) as u32,
+            0o644,
+        )
+        .expect("fd_open with append should succeed");
+
+    // Write appended content
+    // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+    let raw_fd = fd as libc::c_int;
+    let append_content = b"_appended";
+    let bytes_written = unsafe {
+        libc::write(
+            raw_fd,
+            append_content.as_ptr() as *const _,
+            append_content.len(),
+        )
+    };
+    assert_eq!(bytes_written as usize, append_content.len());
+    unsafe { libc::close(raw_fd) };
+
+    // Verify the file contains both initial and appended content
+    let content = std::fs::read(&upper_file).unwrap();
+    assert_eq!(
+        content, b"initial_appended",
+        "File should contain initial + appended content"
+    );
+}
+
+/// Test fd_open write with copy-up from lower layer
+#[test]
+fn test_fd_open_write_copyup_from_lower() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    let backstore_dir = temp_dir.path().join("backstore");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+
+    // Create a file in the LOWER layer only
+    let lower_file = lower_dir.join("lower_only.txt");
+    std::fs::write(&lower_file, b"lower layer content").unwrap();
+
+    let config = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy::default(),
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir.clone(),
+            prefer_native_snapshots: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.clone()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+        },
+    };
+
+    let core = FsCore::new(config).unwrap();
+
+    // Verify the file does NOT exist in backstore yet
+    let upper_file = backstore_dir.join("lower_only.txt");
+    assert!(
+        !upper_file.exists(),
+        "File should not exist in backstore before copy-up"
+    );
+
+    // Open with write access - this should trigger copy-up
+    let host_path = lower_dir.join("lower_only.txt");
+    let fd = core
+        .fd_open(1, &host_path, (libc::O_RDWR) as u32, 0o644)
+        .expect("fd_open for write should trigger copy-up");
+
+    // Verify the file now exists in backstore (copy-up occurred)
+    assert!(
+        upper_file.exists(),
+        "File should exist in backstore after copy-up"
+    );
+
+    // Verify content was copied
+    let copied_content = std::fs::read(&upper_file).unwrap();
+    assert_eq!(
+        copied_content, b"lower layer content",
+        "Copied content should match lower layer"
+    );
+
+    // Write to the file
+    // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+    let raw_fd = fd as libc::c_int;
+    let new_content = b"modified in upper";
+    unsafe {
+        libc::lseek(raw_fd, 0, libc::SEEK_SET);
+        libc::write(raw_fd, new_content.as_ptr() as *const _, new_content.len());
+        libc::close(raw_fd);
+    }
+
+    // Verify upper layer was modified
+    let modified_content = std::fs::read(&upper_file).unwrap();
+    assert!(
+        modified_content.starts_with(b"modified in upper"),
+        "Upper layer should be modified"
+    );
+
+    // Verify lower layer was NOT modified (overlay semantics)
+    let lower_content = std::fs::read(&lower_file).unwrap();
+    assert_eq!(
+        lower_content, b"lower layer content",
+        "Lower layer should remain unchanged"
+    );
+}
+
+/// Test fd_open create new file with write access
+#[test]
+fn test_fd_open_create_new_file_with_write() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    let backstore_dir = temp_dir.path().join("backstore");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+
+    let config = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy::default(),
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir.clone(),
+            prefer_native_snapshots: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.clone()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+        },
+    };
+
+    let core = FsCore::new(config).unwrap();
+
+    // Create a new file with O_CREAT | O_WRONLY
+    let host_path = lower_dir.join("brand_new.txt");
+    let fd = core
+        .fd_open(
+            1,
+            &host_path,
+            (libc::O_CREAT | libc::O_WRONLY) as u32,
+            0o644,
+        )
+        .expect("fd_open with O_CREAT should create new file");
+
+    // Write content
+    // Convert i64 from platform-agnostic core back to i32 for Unix libc syscalls
+    let raw_fd = fd as libc::c_int;
+    let content = b"brand new file content";
+    let bytes_written = unsafe { libc::write(raw_fd, content.as_ptr() as *const _, content.len()) };
+    assert_eq!(bytes_written as usize, content.len());
+    unsafe { libc::close(raw_fd) };
+
+    // Verify file was created in backstore
+    let backstore_file = backstore_dir.join("brand_new.txt");
+    assert!(
+        backstore_file.exists(),
+        "New file should be created in backstore"
+    );
+
+    // Verify content
+    let read_content = std::fs::read(&backstore_file).unwrap();
+    assert_eq!(
+        read_content, content,
+        "Content should match what was written"
+    );
+}
+
+/// Test fd_open write to read-only passthrough path is denied
+#[test]
+fn test_fd_open_write_readonly_passthrough_denied() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    let backstore_dir = temp_dir.path().join("backstore");
+    let outside_dir = temp_dir.path().join("outside");
+    std::fs::create_dir_all(&lower_dir).unwrap();
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Create a file OUTSIDE the workspace
+    let outside_file = outside_dir.join("readonly.txt");
+    std::fs::write(&outside_file, b"read only content").unwrap();
+
+    let config = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy::default(),
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir.clone(),
+            prefer_native_snapshots: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.clone()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+        },
+    };
+
+    let core = FsCore::new(config).unwrap();
+
+    // Try to open the outside file with write access - should fail
+    let result = core.fd_open(1, &outside_file, (libc::O_WRONLY) as u32, 0o644);
+
+    assert!(
+        result.is_err(),
+        "Write to path outside workspace should be denied"
+    );
+    let err = result.unwrap_err();
+    assert!(
+        err.contains("Read-only") || err.contains("cannot write"),
+        "Error should indicate read-only filesystem: {}",
+        err
+    );
+
+    // Verify file was not modified
+    let content = std::fs::read(&outside_file).unwrap();
+    assert_eq!(
+        content, b"read only content",
+        "Outside file should remain unchanged"
+    );
+}

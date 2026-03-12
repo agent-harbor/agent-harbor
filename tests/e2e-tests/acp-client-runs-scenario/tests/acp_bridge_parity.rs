@@ -24,6 +24,7 @@
 use acp_client_runs_scenario::acp_client_handle::{AcpClientBuilder, DaemonizeMode};
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::prerequisites::{verify_ah_acp_available, verify_test_prerequisites};
+use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use tracing::warn;
 
@@ -164,7 +165,9 @@ fn test_prerequisites_check() {
 /// The ah binary is a project dependency built with `just build-rust`.
 #[tokio::test]
 async fn test_bridge_mode_spawn() -> anyhow::Result<()> {
-    // Fail-fast if prerequisites not met - missing binaries indicate env setup issues
+    // Skip gracefully if required binaries are not available (cross-platform compat)
+    skip_if_binary_unavailable!("ah", "Bridge mode tests require the 'ah' CLI binary");
+    skip_if_binary_unavailable!("mock-agent", "Bridge mode tests require mock-agent");
     verify_ah_acp_available()?;
     verify_test_prerequisites(&[AgentType::MockAgent])?;
 

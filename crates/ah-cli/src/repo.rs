@@ -62,6 +62,14 @@ pub enum RepoCommands {
 
     /// Branch management commands
     Branch(BranchArgs),
+
+    /// Initialize starting-point configuration for a repository
+    ///
+    /// Detects common build systems (Makefile, Justfile, Cargo.toml,
+    /// package.json, CMakeLists.txt, build.gradle) and generates
+    /// a `[starting-point]` configuration snippet with the appropriate
+    /// build command.
+    Init(RepoInitArgs),
 }
 
 /// Arguments for `ah repo list`
@@ -146,6 +154,72 @@ pub struct RemoveArgs {
     pub yes: bool,
 }
 
+/// Arguments for `ah repo init`.
+#[derive(Debug, Clone, Args)]
+pub struct RepoInitArgs {
+    /// Path to the repository (default: current directory)
+    pub path: Option<String>,
+}
+
+/// Detect common build systems and return an appropriate build command.
+///
+/// Checks for the presence of well-known build system files in the given
+/// directory and returns a suitable shell command for building the project.
+/// Files are checked in order of specificity: more specialized build systems
+/// (Justfile) take priority over generic ones (Makefile).
+///
+/// Returns `None` if no recognized build system is found.
+pub fn detect_build_command(repo_path: &std::path::Path) -> Option<String> {
+    // Check in order of specificity -- more specialized build systems first.
+    if repo_path.join("Justfile").exists() || repo_path.join("justfile").exists() {
+        return Some("just build".to_string());
+    }
+    if repo_path.join("Makefile").exists() || repo_path.join("makefile").exists() {
+        return Some("make -j$(nproc)".to_string());
+    }
+    if repo_path.join("Cargo.toml").exists() {
+        return Some("cargo build".to_string());
+    }
+    if repo_path.join("package.json").exists() {
+        return Some("npm ci && npm run build".to_string());
+    }
+    if repo_path.join("CMakeLists.txt").exists() {
+        return Some("cmake --build build".to_string());
+    }
+    if repo_path.join("build.gradle").exists() || repo_path.join("build.gradle.kts").exists() {
+        return Some("./gradlew build".to_string());
+    }
+    None
+}
+
+impl RepoInitArgs {
+    /// Execute the init command: detect the build system and output a config snippet.
+    pub async fn run(&self) -> Result<()> {
+        let repo_path = match &self.path {
+            Some(p) => std::fs::canonicalize(p)
+                .with_context(|| format!("Failed to resolve repository path: {p}"))?,
+            None => std::env::current_dir().context("Failed to determine current directory")?,
+        };
+
+        let build_command = detect_build_command(&repo_path);
+
+        if let Some(ref cmd) = build_command {
+            println!("Detected build system: {cmd}");
+        } else {
+            println!("No common build system detected.");
+        }
+
+        // Generate config snippet that the user can copy into their config file.
+        println!("\n[starting-point]");
+        if let Some(ref cmd) = build_command {
+            println!("build-command = \"{}\"", cmd);
+        }
+        println!("mode = \"auto\"");
+
+        Ok(())
+    }
+}
+
 impl RepoArgs {
     /// Execute the repository command.
     pub async fn run(self, config_path: Option<&str>) -> Result<()> {
@@ -192,6 +266,9 @@ impl RepoArgs {
                 }
                 // Pass registry to enable repository name resolution
                 args.run(&registry).await?;
+            }
+            RepoCommands::Init(args) => {
+                args.run().await?;
             }
         }
 
@@ -813,5 +890,115 @@ pub async fn resolve_repository_path(
     } else {
         // Return as-is if it doesn't exist yet (might be used for creation)
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that `detect_build_command` correctly identifies common build systems
+    /// (Makefile, Cargo.toml, package.json, Justfile, CMakeLists.txt, build.gradle)
+    /// and returns `None` when no recognized build system file is present.
+    #[test]
+    fn test_repo_init_populates_build_command() {
+        use tempfile::TempDir;
+
+        // Test Makefile detection
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("Makefile"), "all:\n\techo hello").unwrap();
+        let cmd = detect_build_command(dir.path());
+        assert!(cmd.is_some(), "Should detect Makefile");
+        assert!(
+            cmd.as_ref().unwrap().contains("make"),
+            "Makefile should produce a 'make' command, got: {:?}",
+            cmd
+        );
+
+        // Test Cargo.toml detection
+        let dir2 = TempDir::new().unwrap();
+        std::fs::write(dir2.path().join("Cargo.toml"), "[package]\nname = \"test\"").unwrap();
+        let cmd2 = detect_build_command(dir2.path());
+        assert!(cmd2.is_some(), "Should detect Cargo.toml");
+        assert!(
+            cmd2.as_ref().unwrap().contains("cargo"),
+            "Cargo.toml should produce a 'cargo' command, got: {:?}",
+            cmd2
+        );
+
+        // Test package.json detection
+        let dir3 = TempDir::new().unwrap();
+        std::fs::write(dir3.path().join("package.json"), "{}").unwrap();
+        let cmd3 = detect_build_command(dir3.path());
+        assert!(cmd3.is_some(), "Should detect package.json");
+        assert!(
+            cmd3.as_ref().unwrap().contains("npm"),
+            "package.json should produce an 'npm' command, got: {:?}",
+            cmd3
+        );
+
+        // Test Justfile detection
+        let dir4 = TempDir::new().unwrap();
+        std::fs::write(dir4.path().join("Justfile"), "build:\n    echo hello").unwrap();
+        let cmd4 = detect_build_command(dir4.path());
+        assert!(cmd4.is_some(), "Should detect Justfile");
+        assert!(
+            cmd4.as_ref().unwrap().contains("just"),
+            "Justfile should produce a 'just' command, got: {:?}",
+            cmd4
+        );
+
+        // Test CMakeLists.txt detection
+        let dir5 = TempDir::new().unwrap();
+        std::fs::write(dir5.path().join("CMakeLists.txt"), "project(test)").unwrap();
+        let cmd5 = detect_build_command(dir5.path());
+        assert!(cmd5.is_some(), "Should detect CMakeLists.txt");
+        assert!(
+            cmd5.as_ref().unwrap().contains("cmake"),
+            "CMakeLists.txt should produce a 'cmake' command, got: {:?}",
+            cmd5
+        );
+
+        // Test build.gradle detection
+        let dir6 = TempDir::new().unwrap();
+        std::fs::write(dir6.path().join("build.gradle"), "").unwrap();
+        let cmd6 = detect_build_command(dir6.path());
+        assert!(cmd6.is_some(), "Should detect build.gradle");
+        assert!(
+            cmd6.as_ref().unwrap().contains("gradlew"),
+            "build.gradle should produce a 'gradlew' command, got: {:?}",
+            cmd6
+        );
+
+        // Test build.gradle.kts detection
+        let dir7 = TempDir::new().unwrap();
+        std::fs::write(dir7.path().join("build.gradle.kts"), "").unwrap();
+        let cmd7 = detect_build_command(dir7.path());
+        assert!(cmd7.is_some(), "Should detect build.gradle.kts");
+        assert!(
+            cmd7.as_ref().unwrap().contains("gradlew"),
+            "build.gradle.kts should produce a 'gradlew' command, got: {:?}",
+            cmd7
+        );
+
+        // Test no build system
+        let dir8 = TempDir::new().unwrap();
+        let cmd8 = detect_build_command(dir8.path());
+        assert!(
+            cmd8.is_none(),
+            "Empty directory should not detect any build system"
+        );
+
+        // Test Justfile takes priority over Makefile (specificity order)
+        let dir9 = TempDir::new().unwrap();
+        std::fs::write(dir9.path().join("Justfile"), "build:\n    echo hello").unwrap();
+        std::fs::write(dir9.path().join("Makefile"), "all:\n\techo hello").unwrap();
+        let cmd9 = detect_build_command(dir9.path());
+        assert!(cmd9.is_some(), "Should detect build system");
+        assert!(
+            cmd9.as_ref().unwrap().contains("just"),
+            "Justfile should take priority over Makefile, got: {:?}",
+            cmd9
+        );
     }
 }

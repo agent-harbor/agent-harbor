@@ -8,6 +8,7 @@ pub(crate) mod agents;
 mod formatters;
 mod fs_snapshot;
 mod self_test;
+pub mod starting_points;
 pub(crate) mod terminal;
 mod types;
 
@@ -15,6 +16,8 @@ pub use self_test::{SelfTestReport, run_self_test};
 
 use crate::SubcommandOverrides;
 use crate::tui::FsSnapshotsType;
+use ah_local_db::Database;
+use anyhow::Context;
 use clap::Args;
 use formatters::{HumanReadableFormatter, JsonFormatter};
 use std::path::PathBuf;
@@ -75,6 +78,17 @@ pub struct HealthArgs {
     /// Skip filesystem snapshot provider detection
     #[arg(long, help = "Skip filesystem snapshot provider detection")]
     pub(crate) skip_fs: bool,
+
+    /// Run starting point health diagnostics
+    ///
+    /// Reports the state of the starting-point cache including active and
+    /// tombstoned entries, stale or corrupted records, per-repository
+    /// breakdown, and remediation suggestions.
+    #[arg(
+        long = "starting-points",
+        help = "Run starting point health diagnostics"
+    )]
+    pub(crate) starting_points: bool,
 }
 
 impl HealthArgs {
@@ -156,6 +170,14 @@ impl HealthArgs {
             );
         }
 
+        // Append starting-points health diagnostics when requested.
+        if self.starting_points {
+            let db = Database::open_default()
+                .await
+                .context("Failed to open database for starting-points health check")?;
+            self.run_starting_points_health_with_db(&db).await?;
+        }
+
         // Exit with non-zero code if any requested agent tool is present but unauthenticated
         // unless configured not to exit on auth failures
         if has_auth_issues && exit_on_auth_failures {
@@ -167,6 +189,29 @@ impl HealthArgs {
         }
 
         info!("Health check completed successfully");
+        Ok(())
+    }
+
+    /// Run starting-points health diagnostics against the given database.
+    ///
+    /// This is the main entry point for testing: callers can pass an in-memory
+    /// database populated with fixture data instead of requiring the real
+    /// on-disk database.
+    pub async fn run_starting_points_health_with_db(&self, db: &Database) -> anyhow::Result<()> {
+        info!("Collecting starting-points health diagnostics");
+
+        let report = starting_points::collect_starting_point_health(db).await?;
+
+        if self.json {
+            let json = starting_points::format_starting_point_health_json(&report);
+            println!("{}", serde_json::to_string_pretty(&json)?);
+        } else {
+            print!(
+                "{}",
+                starting_points::format_starting_point_health_text(&report)
+            );
+        }
+
         Ok(())
     }
 
