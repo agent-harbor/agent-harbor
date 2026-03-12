@@ -3020,6 +3020,7 @@ exit 0
 
     #[test]
     fn create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target() {
+        ci_skip_tracker::skip_in_ci!("Requires TTY for tmux switch-client path");
         let _env_guard = env_lock().lock().expect("env lock");
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _display_guard =
