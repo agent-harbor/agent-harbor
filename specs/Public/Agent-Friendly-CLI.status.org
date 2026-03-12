@@ -1,0 +1,247 @@
+#+TITLE: Agent-Friendly CLI Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Start M2 by mirroring the hardened `ah session` lifecycle and external task launch parity through REST endpoints, preserving CLI semantics and dashboard event parity; then reassess whether M3 simulated-input changes are still necessary.
+  :last_updated: 2026-03-12
+  :current_milestone: M2
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make `ah` reliable enough to be driven directly by another running agent, keep session lifecycle control scriptable without UI-only fallbacks, and keep the live dashboard accurate enough for a human and an agent to share the same system state.
+  :related_specs: [[file:CLI.md][CLI.md]], [[file:REST-Service/API.md][REST-Service/API.md]], [[file:TUI-PRD.md][TUI-PRD.md]], [[file:Status-Files.md][Status-Files.md]]
+  :END:
+
+  This status file tracks the agent-friendly CLI initiative that started with
+  the new `ah session ...` lifecycle surface and the hardening work needed to
+  drive live tmux-backed sessions from another agent such as OpenClaw.
+
+* Milestones
+
+** M0: Agent-Driven CLI Session Control
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Define and document `ah session list/show/tail/prompt/stop/pause/resume` as the canonical lifecycle surface for existing sessions.
+    - [x] Make local tmux-backed sessions controllable through the CLI without relying on the dashboard.
+    - [x] Fix `ah task create` launch-path bugs that left session records without a usable tmux pane under OpenClaw-style environments.
+    - [x] Add a direct CLI arena launch path with deterministic split-mode behavior for agent-driven use.
+    - [x] Add broader automated coverage for advanced launch options and agent-driven control flows beyond the focused tmux/session regressions.
+
+*** Verification
+    - test_name: task_manager_launch_repository_uses_prepared_exec_path
+      file: crates/ah-cli/src/task.rs
+      description: Verifies CLI task creation launches the local task manager from the already-prepared execution workspace instead of re-preparing the repository.
+      status: passing
+
+    - test_name: task_manager_launch_repository_keeps_in_place_repo_root
+      file: crates/ah-cli/src/task.rs
+      description: Verifies the CLI forces the downstream launch into in-place mode so OpenClaw-style local sessions do not hit nested workspace-prepare failures.
+      status: passing
+
+    - test_name: local_session_detail_surfaces_tmux_runtime_metadata
+      file: crates/ah-cli/src/session.rs
+      description: Verifies locally stored session details expose tmux runtime metadata needed for agent-driven tail/prompt/pause/stop commands.
+      status: passing
+
+    - test_name: test_parse_task_arena_flags
+      file: crates/ah-cli/src/task.rs
+      description: Verifies `ah task create` exposes explicit CLI arena flags and parses arena workspace/split-mode options.
+      status: passing
+
+    - test_name: test_build_launch_params_threads_agent_friendly_flags
+      file: crates/ah-cli/src/task.rs
+      description: Verifies `ah task create` threads non-interactive mode, sandbox permissions, devcontainer, mount-rw, overlay, split-mode, and arena workspace flags into task launch parameters.
+      status: passing
+
+    - test_name: test_get_agent_command_with_options_emits_task_create_compatible_flags
+      file: crates/ah-core/src/agent_executor.rs
+      description: Verifies nested `ah agent start` commands receive task-create-compatible boolean sandbox flags with explicit values plus devcontainer, mount-rw, overlay, and non-interactive arguments.
+      status: passing
+
+    - test_name: task_help_snapshot
+      file: crates/ah-cli/tests/cli_help_snapshots.rs
+      description: Verifies `ah task create --help` documents the new agent-driven arena and launch-option flags.
+      status: passing
+
+    - test_name: test_parse_agents_from_cli_tokens_preserves_arena_flag_order
+      file: crates/ah-cli/src/task.rs
+      description: Verifies live `ah task create` arena invocations preserve `--agent` and `--model` ordering so each arena participant keeps its pinned model.
+      status: passing
+
+    - test_name: test_agent_choice_conversion_uses_agent_specific_default_models
+      file: crates/ah-cli/src/task.rs
+      description: Verifies task-created agent choices fall back to agent-specific default models instead of the literal string `default`, preventing broken Codex launches.
+      status: passing
+
+*** Implementation Details
+    The CLI now exposes an explicit session-oriented control plane and can tail,
+    prompt, pause, and stop tmux-backed local sessions without a running
+    dashboard. The main hardening fix launches local task-manager work from the
+    already-prepared execution workspace and forces downstream execution into
+    in-place mode so OpenClaw-style environments do not create sessions that are
+    missing tmux pane attachments.
+
+    `ah task create` now also has an explicit arena launch path via `--arena`,
+    `--split-mode`, and `--arena-workspace-mode`. The task launcher now threads
+    real agent-facing launch options into `TaskLaunchParams` instead of silently
+    dropping them, including non-interactive execution, sandbox permissions,
+    seccomp flags, devcontainer selection, writable bind mounts, and overlay
+    paths. Downstream nested `ah agent start` commands now emit boolean sandbox
+    flags in the form their clap parser accepts (`--allow-network true`, etc.),
+    removing a previously broken control path for external agent operators.
+    Arena launches now preserve the original CLI ordering of `--agent`,
+    `--model`, and `--instances` flags so Codex and other arena participants do
+    not silently degrade to the unsupported literal model `default`.
+
+*** Key Source Files
+    - crates/ah-cli/src/task.rs - Local task creation, execution workspace selection, and task-manager launch parameters.
+    - crates/ah-cli/src/session.rs - `ah session` commands, tmux target resolution, and local-session control behavior.
+    - crates/ah-core/src/agent_executor.rs - Nested `ah agent start` command construction for task-manager launches.
+    - crates/ah-cli/src/tmux_socket.rs - Active tmux socket discovery and socket-selection safeguards for local launches.
+    - specs/Public/CLI.md - Public CLI contract for the new session lifecycle surface.
+
+*** Outstanding Tasks
+    - [ ] None.
+
+** M1: Live Dashboard Parity for External Control Paths
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Auto-discover all externally created sessions in a running dashboard, not only sessions launched from that dashboard process.
+    - [x] Refresh the live dashboard when sessions are created or controlled through the CLI.
+    - [x] Refresh the live dashboard when sessions are created or controlled through REST APIs.
+    - [x] Add automated coverage proving discovered external sessions are merged into an already-running dashboard model without restart.
+
+*** Verification
+    - test_name: discovered_local_sessions_add_new_dashboard_cards
+      file: crates/ah-tui/src/view_model/agents_selector_model.rs
+      description: Verifies externally discovered sessions are merged into the running dashboard model as new task cards.
+      status: passing
+
+    - test_name: discovered_local_sessions_refresh_existing_cards_without_duplication
+      file: crates/ah-tui/src/view_model/agents_selector_model.rs
+      description: Verifies external session updates refresh existing cards in place instead of duplicating them.
+      status: passing
+
+    - test_name: discovered_local_sessions_refresh_existing_single_session_dashboard_cards
+      file: crates/ah-tui/src/view_model/agents_selector_model.rs
+      description: Verifies externally controlled single-session tasks (CLI/REST path parity) update existing dashboard cards and preserve task identity/metadata.
+      status: passing
+
+    - test_name: supports_local_session_auto_discovery_for_rest_task_manager
+      file: crates/ah-tui/src/view_model/agents_selector_model.rs
+      description: Verifies REST-backed local dashboards pass the discovery gate and participate in local-session auto-discovery.
+      status: passing
+
+    - test_name: pinned_named_instance_socket_keeps_matching_instance_socket
+      file: crates/ah-cli/src/tmux_socket.rs
+      description: Verifies external task launches stay pinned to the explicit named-instance tmux socket instead of drifting to another active Agent Harbor socket.
+      status: passing
+
+    - test_name: enter_on_existing_task_uses_local_db_focus_target_without_tmux_client
+      file: crates/ah-tui/tests/task_window_focus_keyboard_tests.rs
+      description: Verifies pressing Enter on an externally discovered task card can focus the tmux window and pane recorded in the local DB even when tmux has no current client and must fall back to `select-window`.
+      status: passing
+
+*** Implementation Details
+    Completed. The dashboard now treats externally controlled local sessions as
+    first-class discoverable state and merges them into the live task-card
+    model without requiring a restart. Refresh logic updates cards in place,
+    preserves task identity/metadata for already-managed single-session cards,
+    and avoids duplicate-card churn when repeated discoveries arrive.
+
+    Named-instance focus handoff is now stable enough for attached tmux
+    dashboards as well. The CLI keeps task launches pinned to the explicit
+    `agent-harbor-<instance>` socket when `AH_INSTANCE_NAME` and the derived
+    instance socket agree, preventing socket drift into unrelated active Agent
+    Harbor servers. On the TUI side, externally discovered task cards can now
+    focus directly through the local DB's stored `mux_session`, `mux_window`,
+    and pane IDs, including the detached/no-current-client case where tmux must
+    fall back from `switch-client` to `select-window` before selecting the
+    agent pane.
+
+    The M1 REST-backed parity blocker was the local discovery gate in
+    `supports_local_session_auto_discovery()`. That gate now accepts both local
+    and REST-backed local task-manager descriptions:
+
+    - `Local Task Manager`
+    - `REST API Task Manager`
+
+    This unlocks the same auto-discovery behavior for dashboards running
+    through the local REST bridge so M1 behavior is consistent across CLI- and
+    REST-backed control paths.
+
+*** Key Source Files
+    - crates/ah-tui/src/view_model/agents_selector_model.rs - Dashboard session discovery and live refresh logic.
+    - crates/ah-core/src/session_event.rs - Session event model used across dashboard and backend paths.
+    - specs/Public/TUI-PRD.md - Product expectations for live dashboard parity with external control paths.
+
+*** Outstanding Tasks
+    - [ ] None.
+
+** M2: REST Parity for the Agent-Friendly Session Surface
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Mirror the hardened `ah session` lifecycle surface through REST endpoints with matching semantics and failure modes.
+    - [ ] Ensure REST-triggered lifecycle changes emit the same event patterns the dashboard consumes.
+    - [ ] Document CLI-to-REST command parity in the public API spec.
+
+*** Verification
+    - test_name: e2e_rest_session_tail_prompt_stop_matches_cli_semantics
+      description: Verifies REST lifecycle calls behave like the CLI for inspect, prompt, pause, stop, and resume flows.
+      status: pending
+
+    - test_name: e2e_rest_session_errors_match_cli_contract
+      description: Verifies REST failures are machine-readable and semantically aligned with the CLI contract for external operators.
+      status: pending
+
+*** Implementation Details
+    The public specs already define the intended command-to-endpoint mapping,
+    but the implementation work should begin only after the CLI flows and
+    dashboard discovery path are stable enough to serve as the source of truth.
+
+*** Key Source Files
+    - specs/Public/REST-Service/API.md - Public endpoint mapping for the agent-friendly session surface.
+    - crates/ah-rest-server - REST handlers for session lifecycle operations.
+    - crates/ah-core - Shared session models and event propagation.
+
+*** Outstanding Tasks
+    - [ ] Audit each `ah session` command for the exact semantics that REST must preserve.
+    - [ ] Decide whether any remaining local-only behaviors need a transport-neutral abstraction before REST parity work starts.
+
+** M3: Optional TUI Simulated-Input Friendliness
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Decide whether TUI simulated-input changes are still necessary after CLI and REST parity land.
+    - [ ] If still needed, provide predictable keyboard or click affordances that work through tmux or similar multiplexers.
+    - [ ] Avoid regressing human-first TUI behavior while improving automation control paths.
+
+*** Verification
+    - test_name: e2e_tui_tmux_simulated_input_control
+      description: Verifies a stable subset of TUI interactions can be driven through tmux-simulated keys or clicks when CLI/REST control is insufficient.
+      status: pending
+
+*** Implementation Details
+    Not started. This remains optional and should only proceed if direct CLI or
+    REST controls still leave an important workflow gap for external agent
+    operators such as OpenClaw.
+
+*** Key Source Files
+    - crates/ah-tui - Interactive dashboard and task-window input handling.
+    - crates/ah-cli/src/tui.rs - tmux integration points and dashboard launch behavior.
+    - specs/Public/TUI-PRD.md - Human and automation expectations for dashboard interaction.
+
+*** Outstanding Tasks
+    - [ ] Reassess this milestone after dashboard parity and REST parity are complete.

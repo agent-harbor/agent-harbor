@@ -19,6 +19,7 @@ ah-client-api = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-core = { workspace = true }
@@ -80,6 +81,7 @@ default = []
 acp-raw-log = []
 
 [dev-dependencies]
+ah-local-db = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-test-scenarios = { workspace = true }
 ci-skip-tracker = { workspace = true }

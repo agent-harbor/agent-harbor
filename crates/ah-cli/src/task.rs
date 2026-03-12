@@ -3,9 +3,9 @@
 
 use crate::repo::resolve_repository_path;
 use crate::sandbox::{parse_bool_flag, prepare_workspace_with_fallback};
+use crate::tmux_socket::{candidate_agent_harbor_tmux_sockets, task_launch_tmux_socket_for_repo};
 use ah_agents::mcp_config::load_mcp_config_file;
 use ah_config_types::repositories::RepositoriesConfig;
-use ah_core::WorkingCopyMode;
 use ah_core::editor::edit_content_interactive_with_hint;
 use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_core::task_manager::StartingPoint;
@@ -14,6 +14,7 @@ use ah_core::{
     AgentTasks, DatabaseManager, EditorError, PushHandler, PushOptions, TaskLaunchParams,
     TaskLaunchResult, TaskManager as CoreTaskManager, devshell_names, parse_push_to_remote_flag,
 };
+use ah_core::{SplitMode, WorkingCopyMode};
 #[allow(unused_imports)]
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_fs_snapshots::PreparedWorkspace;
@@ -28,6 +29,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 #[cfg(test)]
 use tui_testing::TestedTerminalProgram;
 
@@ -314,6 +316,10 @@ pub struct TaskCreateArgs {
     #[arg(long = "overlay", value_name = "PATH")]
     pub overlay: Vec<PathBuf>,
 
+    /// Launch two distinct agents side by side for direct comparison
+    #[arg(long = "arena")]
+    pub arena: bool,
+
     /// Agent type and optional version (can be specified multiple times)
     #[arg(long = "agent", value_name = "TYPE[@VERSION]")]
     pub agents: Vec<String>,
@@ -329,6 +335,14 @@ pub struct TaskCreateArgs {
     /// Devcontainer path or image/tag
     #[arg(long = "devcontainer", value_name = "PATH|TAG")]
     pub devcontainer: Option<String>,
+
+    /// Preferred split mode for multi-agent launches
+    #[arg(long = "split-mode", value_enum)]
+    pub split_mode: Option<TaskSplitMode>,
+
+    /// Workspace isolation mode to use for arena launches
+    #[arg(long = "arena-workspace-mode", value_enum)]
+    pub arena_workspace_mode: Option<WorkingCopyMode>,
 
     /// Key-value labels for the task
     #[arg(long = "labels", value_name = "k=v")]
@@ -408,6 +422,26 @@ pub enum DeliveryMethod {
     Patch,
 }
 
+/// Split mode options exposed by `ah task create`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+pub enum TaskSplitMode {
+    None,
+    Horizontal,
+    Vertical,
+    Auto,
+}
+
+impl From<TaskSplitMode> for SplitMode {
+    fn from(value: TaskSplitMode) -> Self {
+        match value {
+            TaskSplitMode::None => SplitMode::None,
+            TaskSplitMode::Horizontal => SplitMode::Horizontal,
+            TaskSplitMode::Vertical => SplitMode::Vertical,
+            TaskSplitMode::Auto => SplitMode::Auto,
+        }
+    }
+}
+
 /// Parsed agent selection with optional model/version and instance count
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentSelection {
@@ -415,6 +449,13 @@ struct AgentSelection {
     version: Option<String>,
     model: Option<String>,
     instances: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentDirective {
+    Agent(String),
+    Model(String),
+    Instances(u32),
 }
 
 impl TaskCommands {
@@ -435,6 +476,175 @@ impl TaskCommands {
 }
 
 impl TaskCreateArgs {
+    fn default_model_for_agent(software: AgentSoftware) -> &'static str {
+        match software {
+            // Keep task-launch defaults aligned with the static catalog defaults so a
+            // missing `--model` does not degrade to the literal string "default".
+            AgentSoftware::Codex => "gpt-5.4",
+            AgentSoftware::Claude => "opus",
+            AgentSoftware::Copilot => "claude-sonnet-4.5",
+            AgentSoftware::Gemini => "gemini-2.5-pro",
+            _ => "default",
+        }
+    }
+
+    fn selections_from_directives(directives: &[AgentDirective]) -> Result<Vec<AgentSelection>> {
+        let mut selections: Vec<AgentSelection> = Vec::new();
+        let mut pending_model: Option<String> = None;
+        let mut pending_instances: Option<u32> = None;
+
+        for directive in directives {
+            match directive {
+                AgentDirective::Agent(agent_str) => {
+                    let (software, version) = if let Some((sw, ver)) = agent_str.split_once('@') {
+                        (sw.to_string(), Some(ver.to_string()))
+                    } else {
+                        (agent_str.clone(), None)
+                    };
+
+                    let mut selection = AgentSelection {
+                        software,
+                        version,
+                        model: None,
+                        instances: 1,
+                    };
+
+                    if let Some(model) = pending_model.take() {
+                        selection.model = Some(model);
+                    }
+                    if let Some(instances) = pending_instances.take() {
+                        selection.instances = instances;
+                    }
+
+                    selections.push(selection);
+                }
+                AgentDirective::Model(value) => {
+                    if let Some(last) = selections.last_mut() {
+                        last.model = Some(value.clone());
+                    } else {
+                        pending_model = Some(value.clone());
+                    }
+                }
+                AgentDirective::Instances(value) => {
+                    if let Some(last) = selections.last_mut() {
+                        last.instances = *value;
+                    } else {
+                        pending_instances = Some(*value);
+                    }
+                }
+            }
+        }
+
+        if selections.is_empty() {
+            let mut default_sel = AgentSelection {
+                software: "codex".to_string(),
+                version: None,
+                model: None,
+                instances: 1,
+            };
+            if let Some(model) = pending_model.take() {
+                default_sel.model = Some(model);
+            }
+            if let Some(instances) = pending_instances.take() {
+                default_sel.instances = instances;
+            }
+            selections.push(default_sel);
+        }
+
+        if let Some(model) = pending_model {
+            if let Some(last) = selections.last_mut() {
+                last.model = Some(model);
+            }
+        }
+        if let Some(instances) = pending_instances {
+            if let Some(last) = selections.last_mut() {
+                last.instances = instances;
+            }
+        }
+
+        Ok(selections)
+    }
+
+    fn parse_agents_from_cli_tokens(tokens: &[String]) -> Result<Option<Vec<AgentSelection>>> {
+        let mut directives = Vec::new();
+        let mut idx = 0;
+
+        while idx < tokens.len() {
+            let token = &tokens[idx];
+            if token == "--" {
+                break;
+            }
+
+            if let Some(value) = token.strip_prefix("--agent=") {
+                directives.push(AgentDirective::Agent(value.to_string()));
+                idx += 1;
+                continue;
+            }
+            if let Some(value) = token.strip_prefix("--model=") {
+                directives.push(AgentDirective::Model(value.to_string()));
+                idx += 1;
+                continue;
+            }
+            if let Some(value) = token.strip_prefix("--instances=") {
+                let parsed = value
+                    .parse::<u32>()
+                    .with_context(|| format!("Invalid value for --instances: {value}"))?;
+                directives.push(AgentDirective::Instances(parsed));
+                idx += 1;
+                continue;
+            }
+
+            match token.as_str() {
+                "--agent" => {
+                    let Some(value) = tokens.get(idx + 1) else {
+                        anyhow::bail!("Missing value for --agent");
+                    };
+                    directives.push(AgentDirective::Agent(value.clone()));
+                    idx += 2;
+                }
+                "--model" => {
+                    let Some(value) = tokens.get(idx + 1) else {
+                        anyhow::bail!("Missing value for --model");
+                    };
+                    directives.push(AgentDirective::Model(value.clone()));
+                    idx += 2;
+                }
+                "--instances" => {
+                    let Some(value) = tokens.get(idx + 1) else {
+                        anyhow::bail!("Missing value for --instances");
+                    };
+                    let parsed = value
+                        .parse::<u32>()
+                        .with_context(|| format!("Invalid value for --instances: {value}"))?;
+                    directives.push(AgentDirective::Instances(parsed));
+                    idx += 2;
+                }
+                _ => {
+                    idx += 1;
+                }
+            }
+        }
+
+        if directives.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(Some(Self::selections_from_directives(&directives)?))
+    }
+
+    fn parse_agents_from_process_args() -> Result<Option<Vec<AgentSelection>>> {
+        let argv: Vec<String> = std::env::args().collect();
+        let Some(start_idx) = argv
+            .windows(2)
+            .position(|window| window == ["task", "create"])
+            .map(|idx| idx + 2)
+        else {
+            return Ok(None);
+        };
+
+        Self::parse_agents_from_cli_tokens(&argv[start_idx..])
+    }
+
     /// Execute the task creation
     pub async fn run(
         self,
@@ -454,6 +664,16 @@ impl TaskCreateArgs {
             .context("Invalid --create-metadata-commits value (expected yes/no/true/false/1/0)")?;
         let notifications_enabled = parse_bool_flag(&self.notifications)
             .context("Invalid --notifications value (expected yes/no/true/false/1/0)")?;
+        let allow_network = parse_bool_flag(&self.allow_network)
+            .context("Invalid --allow-network value (expected yes/no/true/false/1/0)")?;
+        let allow_containers = parse_bool_flag(&self.allow_containers)
+            .context("Invalid --allow-containers value (expected yes/no/true/false/1/0)")?;
+        let allow_kvm = parse_bool_flag(&self.allow_kvm)
+            .context("Invalid --allow-kvm value (expected yes/no/true/false/1/0)")?;
+        let seccomp = parse_bool_flag(&self.seccomp)
+            .context("Invalid --seccomp value (expected yes/no/true/false/1/0)")?;
+        let seccomp_debug = parse_bool_flag(&self.seccomp_debug)
+            .context("Invalid --seccomp-debug value (expected yes/no/true/false/1/0)")?;
 
         self.validate_task_file_options(create_task_files, create_metadata_commits)?;
 
@@ -539,11 +759,15 @@ impl TaskCreateArgs {
                 self.ensure_clean_working_tree(&repo)?;
             }
 
-            if !self.sandbox.eq_ignore_ascii_case("none")
-                && !self.sandbox.eq_ignore_ascii_case("local")
-            {
-                anyhow::bail!("Error: Only 'local' sandbox type is currently supported");
-            }
+            let sandbox_profile = self.normalized_sandbox_profile()?;
+            self.validate_sandbox_options(
+                sandbox_profile.as_deref(),
+                allow_network,
+                allow_containers,
+                allow_kvm,
+                seccomp,
+                seccomp_debug,
+            )?;
 
             // Get task content
             let prompt_content = self.get_prompt_content().await?;
@@ -570,21 +794,34 @@ impl TaskCreateArgs {
                 anyhow::bail!("Aborted: empty task prompt.");
             }
 
+            // Resolve delivery/labels defaults and validate push requirements before any
+            // metadata commits, workspace preparation, or task launch side effects.
+            let delivery = self.resolve_delivery(&resolved_config.json)?;
+            if let Some(message) = self.validate_push_delivery_requirements(
+                &repo,
+                push_preference,
+                delivery.as_str(),
+                self.target_branch.as_deref(),
+            )? {
+                tracing::error!("{message}");
+                std::process::exit(10);
+            }
+            let labels = Self::parse_labels(&self.labels)?;
+
             // When task files are disabled but metadata commits requested, create metadata-only commit
             if !create_task_files && create_metadata_commits {
                 self.commit_metadata_only(&repo, &actual_branch_name)
                     .context("Failed to create metadata-only commit")?;
             }
 
-            // Resolve delivery/labels defaults
-            let delivery = self.resolve_delivery(&resolved_config.json)?;
-            let labels = Self::parse_labels(&self.labels)?;
-
             // Prepare filesystem workspace (records provider/mode for telemetry)
             let prepared_workspace = self
                 .plan_workspace(repo.root(), fs_snapshots.clone())
                 .await?;
-            let working_copy_mode = Self::map_working_copy_mode(prepared_workspace.working_copy);
+            let launch_repository_root =
+                Self::task_manager_launch_repository(repo.root(), &prepared_workspace);
+            let launch_working_copy_mode =
+                Self::task_manager_launch_working_copy_mode(&prepared_workspace);
 
             // Initialize database manager
             let db_manager = DatabaseManager::new().await.context("Failed to initialize database")?;
@@ -605,7 +842,7 @@ impl TaskCreateArgs {
                         software: AgentSoftware::Codex,
                         version: "latest".to_string(),
                     },
-                    model: "default".to_string(),
+                    model: Self::default_model_for_agent(AgentSoftware::Codex).to_string(),
                     count: 1,
                     settings: HashMap::new(),
                     display_name: None,
@@ -647,38 +884,9 @@ impl TaskCreateArgs {
             }
 
             // Prepare launch parameters
-            let label_vec: Vec<(String, String)> = labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let label_vec: Vec<(String, String)> =
+                labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             let provider_name = Self::provider_name(prepared_workspace.provider.clone());
-            let mut launch_params = TaskLaunchParams::builder()
-                .starting_point(StartingPoint::RepositoryBranch {
-                    repository: repo.root().to_string_lossy().to_string(),
-                    branch: actual_branch_name.clone(),
-                })
-                .working_copy_mode(working_copy_mode)
-                .description(processed_prompt.clone())
-                .agents(agent_choices.clone())
-                .agent_type(primary_agent.agent.software)
-                .record(true)
-                .task_id(session_id.clone())
-                .delivery_method(delivery.clone())
-                .create_task_files(create_task_files)
-                .create_metadata_commits(create_metadata_commits)
-                .notifications(notifications_enabled)
-                .labels(label_vec.clone());
-
-            if let Some(target_branch) = &self.target_branch {
-                launch_params = launch_params.target_branch(target_branch.clone());
-            }
-            if let Some(fleet) = &self.fleet {
-                launch_params = launch_params.fleet(fleet.clone());
-            }
-            if let Some(devcontainer) = &self.devcontainer {
-                launch_params = launch_params.devcontainer_path(devcontainer.clone());
-            }
-            if !self.sandbox.eq_ignore_ascii_case("none") {
-                launch_params = launch_params.sandbox_profile(self.sandbox.clone());
-            }
-            launch_params = launch_params.fs_snapshots(provider_name.clone());
 
             let mut mcp_servers = Vec::new();
 
@@ -718,53 +926,118 @@ impl TaskCreateArgs {
                 }
             }
 
-            launch_params = launch_params.mcp_servers(mcp_servers);
+            let launch_params = self.build_launch_params(
+                &actual_branch_name,
+                &processed_prompt,
+                &session_id,
+                &launch_repository_root,
+                launch_working_copy_mode,
+                &agent_choices,
+                primary_agent.agent.software,
+                &delivery,
+                create_task_files,
+                create_metadata_commits,
+                notifications_enabled,
+                &label_vec,
+                provider_name.as_str(),
+                sandbox_profile.as_deref(),
+                allow_network,
+                allow_containers,
+                allow_kvm,
+                seccomp,
+                seccomp_debug,
+                mcp_servers,
+            )?;
 
-            let launch_params = launch_params
-                .build()
-                .map_err(|e| anyhow::anyhow!("Invalid launch parameters: {}", e))?;
+            let launch_tmux_socket = task_launch_tmux_socket_for_repo(repo.root());
+            crate::tmux_binary::prefer_healthy_tmux_binary_for_socket(Some(
+                launch_tmux_socket.as_str(),
+            ));
+            if std::env::var("AH_TMUX_SOCKET").ok().as_deref() != Some(launch_tmux_socket.as_str())
+            {
+                tracing::info!(
+                    repo_root = %repo.root().display(),
+                    tmux_socket = %launch_tmux_socket,
+                    "Using Agent Harbor tmux socket for CLI task launch"
+                );
+                #[allow(clippy::disallowed_methods)]
+                {
+                    std::env::set_var("AH_TMUX_SOCKET", &launch_tmux_socket);
+                }
+            }
 
-            // Launch task via task manager (local with mock fallback)
+            // Launch task via task manager.
             let force_mock = std::env::var("AH_TASK_FORCE_MOCK_MANAGER")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("yes"))
                 .unwrap_or(false);
-            let mut manager: Arc<dyn CoreTaskManager> = if force_mock {
+            let manager: Arc<dyn CoreTaskManager> = if force_mock {
                 Arc::new(MockRestClient::new())
             } else {
                 create_task_manager_no_recording()
                     .await
                     .map_err(|e| anyhow::anyhow!(e))
-                    .unwrap_or_else(|err| {
-                        tracing::warn!(error = %err, "Falling back to mock task manager");
-                        Arc::new(MockRestClient::new()) as Arc<dyn CoreTaskManager>
-                    })
+                    .context("Failed to initialize local task manager")?
             };
 
-            let mut launch_result = manager.launch_task(launch_params.clone()).await;
-            if matches!(launch_result, TaskLaunchResult::Failure { .. }) && !force_mock {
-                let fallback = Arc::new(MockRestClient::new()) as Arc<dyn CoreTaskManager>;
-                launch_result = fallback.launch_task(launch_params.clone()).await;
-                manager = fallback;
+            let launch_result = manager.launch_task(launch_params.clone()).await;
+
+            let launched_working_dir = match &launch_result {
+                TaskLaunchResult::Success {
+                    session_ids,
+                    working_dirs,
+                } if !session_ids.is_empty() => working_dirs.first().cloned(),
+                TaskLaunchResult::Success { .. } => None,
+                TaskLaunchResult::Failure { .. } => None,
+            };
+
+            let session_ids = launched_session_ids(&launch_result)?;
+            let effective_session_id = session_ids
+                .first()
+                .cloned()
+                .context("Task manager returned no session identifiers")?;
+            let mut tmux_match_terms = vec![effective_session_id.clone(), session_id.clone()];
+            if let Some(workspace_path) = launched_working_dir
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_string())
+                .or_else(|| Some(prepared_workspace.exec_path.to_string_lossy().to_string()))
+            {
+                if !workspace_path.trim().is_empty()
+                    && !tmux_match_terms.iter().any(|term| term == &workspace_path)
+                {
+                    tmux_match_terms.push(workspace_path);
+                }
             }
-
-            let session_ids = match launch_result {
-                TaskLaunchResult::Success { ref session_ids, .. } if !session_ids.is_empty() => {
-                    session_ids.clone()
-                }
-                TaskLaunchResult::Success { .. } => vec![session_id.clone()],
-                TaskLaunchResult::Failure { ref error } => {
-                    anyhow::bail!("Failed to launch task via task manager: {}", error);
-                }
-            };
-            let effective_session_id = session_ids.first().cloned().unwrap_or_else(|| session_id.clone());
+            let tmux_match_refs: Vec<&str> = tmux_match_terms.iter().map(String::as_str).collect();
+            let launched_tmux_pane = discover_launched_tmux_pane(&tmux_match_refs);
 
             // Create session record
-            let workspace_meta = serde_json::json!({
+            let mut workspace_meta = serde_json::json!({
                 "provider": provider_name,
                 "working_copy": format!("{:?}", prepared_workspace.working_copy),
                 "cleanup_token": prepared_workspace.cleanup_token,
                 "fs_snapshots_flag": Self::fs_snapshot_flag(fs_snapshots.clone()),
+                "multiplexer": "tmux",
+                "tmux_socket": launched_tmux_pane
+                    .as_ref()
+                    .map(|meta| meta.socket.clone())
+                    .unwrap_or_else(ah_mux::tmux::resolve_tmux_socket),
             });
+            if let (Some(tmux_meta), Some(meta_obj)) =
+                (launched_tmux_pane.as_ref(), workspace_meta.as_object_mut())
+            {
+                meta_obj.insert(
+                    "tmux_session".to_string(),
+                    serde_json::Value::String(tmux_meta.session_name.clone()),
+                );
+                meta_obj.insert(
+                    "tmux_window".to_string(),
+                    serde_json::Value::Number(tmux_meta.window_index.into()),
+                );
+                meta_obj.insert(
+                    "tmux_pane".to_string(),
+                    serde_json::Value::String(tmux_meta.pane_id.clone()),
+                );
+            }
             let agent_meta = serde_json::json!({
                 "delivery": delivery,
                 "notifications": notifications_enabled,
@@ -779,15 +1052,18 @@ impl TaskCreateArgs {
                 workspace_id: None, // No remote workspaces yet
                 agent_id: Some(agent_id),
                 runtime_id: Some(runtime_id),
-                multiplexer_kind: None, // TODO: Set when multiplexer integration is added
-                mux_session: None,
-                mux_window: None,
-                pane_left: None,
+                multiplexer_kind: Some("tmux".to_string()),
+                mux_session: launched_tmux_pane.as_ref().map(|meta| meta.session_name.clone()),
+                mux_window: launched_tmux_pane.as_ref().map(|meta| meta.window_index),
+                pane_left: launched_tmux_pane.as_ref().map(|meta| meta.pane_id.clone()),
                 pane_right: None,
                 pid_agent: None,
                 status: "created".to_string(),
                 log_path: None,
-                workspace_path: Some(prepared_workspace.exec_path.to_string_lossy().to_string()),
+                workspace_path: launched_working_dir
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .or_else(|| Some(prepared_workspace.exec_path.to_string_lossy().to_string())),
                 started_at: chrono::Utc::now().to_rfc3339(),
                 ended_at: None,
                 agent_config: Some(agent_meta.to_string()),
@@ -915,7 +1191,8 @@ impl TaskCreateArgs {
 
     /// Resolve agent selections from CLI flags or config defaults.
     fn resolve_agents(&self, resolved_config: &serde_json::Value) -> Result<Vec<AgentSelection>> {
-        let mut selections = self.parse_agents()?;
+        let mut selections =
+            Self::parse_agents_from_process_args()?.unwrap_or(self.parse_agents()?);
         if self.agents.is_empty() && self.models.is_empty() && self.instances.is_empty() {
             if let Some(cfg_agents) = Self::default_agents_from_config(resolved_config)? {
                 selections = cfg_agents;
@@ -1084,12 +1361,198 @@ impl TaskCreateArgs {
         format!("{:?}", kind).to_lowercase()
     }
 
-    /// Map filesystem working copy to task manager mode.
-    fn map_working_copy_mode(mode: ah_fs_snapshots::WorkingCopyMode) -> WorkingCopyMode {
-        match mode {
-            ah_fs_snapshots::WorkingCopyMode::InPlace => WorkingCopyMode::InPlace,
-            _ => WorkingCopyMode::Auto,
+    fn normalized_sandbox_profile(&self) -> Result<Option<String>> {
+        let sandbox = self.sandbox.trim().to_ascii_lowercase();
+        match sandbox.as_str() {
+            "" | "none" | "disabled" => Ok(None),
+            "local" => Ok(Some("local".to_string())),
+            "devcontainer" => Ok(Some("devcontainer".to_string())),
+            "vm" => Ok(Some("vm".to_string())),
+            other => anyhow::bail!(
+                "Error: Unsupported sandbox type '{}'; expected one of none, local, devcontainer, vm, disabled",
+                other
+            ),
         }
+    }
+
+    fn validate_sandbox_options(
+        &self,
+        sandbox_profile: Option<&str>,
+        allow_network: bool,
+        allow_containers: bool,
+        allow_kvm: bool,
+        seccomp: bool,
+        seccomp_debug: bool,
+    ) -> Result<()> {
+        if sandbox_profile.is_none()
+            && (allow_network
+                || allow_containers
+                || allow_kvm
+                || seccomp
+                || seccomp_debug
+                || !self.mount_rw.is_empty()
+                || !self.overlay.is_empty()
+                || self.devcontainer.is_some())
+        {
+            anyhow::bail!(
+                "Sandbox-specific launch options require `--sandbox local`, `--sandbox devcontainer`, or `--sandbox vm`"
+            );
+        }
+
+        if sandbox_profile != Some("devcontainer") && self.devcontainer.is_some() {
+            anyhow::bail!("`--devcontainer` requires `--sandbox devcontainer`");
+        }
+
+        Ok(())
+    }
+
+    fn validate_arena_agents(&self, agent_choices: &[AgentChoice]) -> Result<()> {
+        if !self.arena {
+            return Ok(());
+        }
+
+        let total_instances: usize = agent_choices.iter().map(|choice| choice.count).sum();
+        let distinct_agents = agent_choices.len() == 2
+            && agent_choices.iter().all(|choice| choice.count == 1)
+            && agent_choices[0].agent.software != agent_choices[1].agent.software;
+
+        if total_instances != 2 || !distinct_agents {
+            anyhow::bail!(
+                "`--arena` requires exactly two distinct `--agent` selections with one instance each"
+            );
+        }
+
+        Ok(())
+    }
+
+    fn resolve_split_mode(&self, agent_choices: &[AgentChoice]) -> Result<SplitMode> {
+        self.validate_arena_agents(agent_choices)?;
+
+        let split_mode = if let Some(split_mode) = self.split_mode {
+            SplitMode::from(split_mode)
+        } else if self.arena {
+            SplitMode::Vertical
+        } else {
+            SplitMode::None
+        };
+
+        if self.arena && split_mode == SplitMode::None {
+            anyhow::bail!("`--arena` requires `--split-mode auto`, `horizontal`, or `vertical`");
+        }
+
+        Ok(split_mode)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_launch_params(
+        &self,
+        branch: &str,
+        prompt: &str,
+        session_id: &str,
+        launch_repository_root: &str,
+        launch_working_copy_mode: WorkingCopyMode,
+        agent_choices: &[AgentChoice],
+        primary_agent: AgentSoftware,
+        delivery: &str,
+        create_task_files: bool,
+        create_metadata_commits: bool,
+        notifications_enabled: bool,
+        labels: &[(String, String)],
+        provider_name: &str,
+        sandbox_profile: Option<&str>,
+        allow_network: bool,
+        allow_containers: bool,
+        allow_kvm: bool,
+        seccomp: bool,
+        seccomp_debug: bool,
+        mcp_servers: Vec<ah_domain_types::McpServerConfig>,
+    ) -> Result<TaskLaunchParams> {
+        let mut launch_params = TaskLaunchParams::builder()
+            .starting_point(StartingPoint::RepositoryBranch {
+                repository: launch_repository_root.to_string(),
+                branch: branch.to_string(),
+            })
+            .working_copy_mode(launch_working_copy_mode)
+            .description(prompt.to_string())
+            .agents(agent_choices.to_vec())
+            .agent_type(primary_agent)
+            .split_mode(self.resolve_split_mode(agent_choices)?)
+            .record(true)
+            .task_id(session_id.to_string())
+            .delivery_method(delivery.to_string())
+            .create_task_files(create_task_files)
+            .create_metadata_commits(create_metadata_commits)
+            .notifications(notifications_enabled)
+            .labels(labels.to_vec())
+            .interactive_mode(!self.non_interactive)
+            .fs_snapshots(provider_name.to_string())
+            .mcp_servers(mcp_servers);
+
+        if let Some(target_branch) = &self.target_branch {
+            launch_params = launch_params.target_branch(target_branch.clone());
+        }
+        if let Some(fleet) = &self.fleet {
+            launch_params = launch_params.fleet(fleet.clone());
+        }
+        if let Some(profile) = sandbox_profile {
+            launch_params = launch_params.sandbox_profile(profile.to_string());
+        }
+        if allow_network {
+            launch_params = launch_params.allow_egress(true);
+        }
+        if allow_containers {
+            launch_params = launch_params.allow_containers(true);
+        }
+        if allow_kvm {
+            launch_params = launch_params.allow_vms(true);
+        }
+        if seccomp {
+            launch_params = launch_params.seccomp(true);
+        }
+        if seccomp_debug {
+            launch_params = launch_params.seccomp_debug(true);
+        }
+        if !self.mount_rw.is_empty() {
+            launch_params = launch_params.mount_rw(self.mount_rw.clone());
+        }
+        if !self.overlay.is_empty() {
+            launch_params = launch_params.overlay_paths(self.overlay.clone());
+        }
+        if let Some(devcontainer) = &self.devcontainer {
+            launch_params = launch_params.devcontainer_path(devcontainer.clone());
+        }
+        if let Some(mode) = self.arena_workspace_mode {
+            launch_params = launch_params.arena_workspace_mode(mode);
+        }
+
+        launch_params
+            .build()
+            .map_err(|e| anyhow::anyhow!("Invalid launch parameters: {}", e))
+    }
+
+    /// Choose the repository root the task manager should launch from.
+    ///
+    /// `ah task create` prepares the workspace before delegating to the local task manager,
+    /// so downstream launches must target the prepared exec path rather than the source repo.
+    fn task_manager_launch_repository(
+        repo_root: &Path,
+        prepared_workspace: &PreparedWorkspace,
+    ) -> String {
+        if prepared_workspace.exec_path == repo_root {
+            repo_root.to_string_lossy().to_string()
+        } else {
+            prepared_workspace.exec_path.to_string_lossy().to_string()
+        }
+    }
+
+    /// The task manager should treat the prepared exec path as the final workspace.
+    ///
+    /// Using `InPlace` here prevents the local task manager and nested `ah agent start`
+    /// launches from trying to snapshot the repository a second time.
+    fn task_manager_launch_working_copy_mode(
+        _prepared_workspace: &PreparedWorkspace,
+    ) -> WorkingCopyMode {
+        WorkingCopyMode::InPlace
     }
 
     /// Convert parsed agent selections to domain AgentChoice entries.
@@ -1101,7 +1564,10 @@ impl TaskCreateArgs {
             .iter()
             .map(|sel| {
                 let software = Self::agent_software_from_str(&sel.software)?;
-                let model = sel.model.clone().unwrap_or_else(|| "default".to_string());
+                let model = sel
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| Self::default_model_for_agent(software).to_string());
                 let version = sel.version.clone().unwrap_or_else(|| "latest".to_string());
                 Ok(AgentChoice {
                     agent: AgentSoftwareBuild { software, version },
@@ -1374,6 +1840,53 @@ impl TaskCreateArgs {
         Ok(())
     }
 
+    fn validate_push_delivery_requirements(
+        &self,
+        repo: &VcsRepo,
+        push_preference: Option<bool>,
+        delivery: &str,
+        target_branch: Option<&str>,
+    ) -> Result<Option<&'static str>> {
+        let remote_available = repo.default_remote_http_url().ok().flatten().is_some();
+
+        if delivery == "pr" && target_branch.is_none() {
+            anyhow::bail!("--delivery pr requires --target-branch to be set");
+        }
+
+        match delivery {
+            "patch" => Ok(None),
+            "pr" => {
+                if !remote_available {
+                    anyhow::bail!("A remote named 'origin' is required for --delivery pr");
+                }
+                match (push_preference, self.non_interactive) {
+                    (Some(false), _) => {
+                        anyhow::bail!("--delivery pr requires pushing to a remote");
+                    }
+                    (None, true) => Ok(Some(
+                        "Non-interactive PR delivery requires --push-to-remote true",
+                    )),
+                    _ => Ok(None),
+                }
+            }
+            _ => {
+                if let Some(true) = push_preference {
+                    if !remote_available {
+                        anyhow::bail!(
+                            "Remote 'origin' is missing; cannot push branch. Configure a remote or omit --push-to-remote."
+                        );
+                    }
+                }
+                match (push_preference, self.non_interactive) {
+                    (None, true) => Ok(Some(
+                        "Non-interactive mode requires --push-to-remote <true|false> or --yes",
+                    )),
+                    _ => Ok(None),
+                }
+            }
+        }
+    }
+
     /// Delivery-aware push handling with non-interactive guardrails and remote validation.
     async fn handle_push_with_delivery(
         &self,
@@ -1383,10 +1896,17 @@ impl TaskCreateArgs {
         delivery: &str,
         target_branch: Option<&str>,
     ) -> Result<()> {
-        let remote_available = repo.default_remote_http_url().ok().flatten().is_some();
-        if delivery == "pr" && target_branch.is_none() {
-            anyhow::bail!("--delivery pr requires --target-branch to be set");
+        if let Some(message) = self.validate_push_delivery_requirements(
+            repo,
+            push_preference,
+            delivery,
+            target_branch,
+        )? {
+            tracing::error!("{message}");
+            std::process::exit(10);
         }
+
+        let remote_available = repo.default_remote_http_url().ok().flatten().is_some();
 
         match delivery {
             "patch" => {
@@ -1478,106 +1998,220 @@ impl TaskCreateArgs {
         Ok(Some(registry))
     }
 
-    /// Parse agent/model/instances flags into structured selections following CLI.md precedence rules.
+    /// Parse agent/model/instances flags into structured selections.
     ///
-    /// Behavior:
-    /// - Each `--agent` starts a new selection (TYPE or TYPE@VERSION).
-    /// - `--model` and `--instances` apply to the most recent selection; if provided before any agent, they apply to the first implicit/default agent later.
-    /// - Instances default to 1.
+    /// Notes:
+    /// - Clap gives us `agents/models/instances` in separate vectors, so flag ordering is
+    ///   not recoverable here. Ordered reconstruction happens via
+    ///   `parse_agents_from_process_args` when possible.
+    /// - This fallback parser keeps legacy behavior for single-value overrides while also
+    ///   supporting positional mapping when counts match (critical for arena use-cases).
     fn parse_agents(&self) -> Result<Vec<AgentSelection>> {
-        let mut selections: Vec<AgentSelection> = Vec::new();
-
-        // Pending model/instances before first agent should attach to the first selection (implicit default)
-        let mut pending_model: Option<String> = None;
-        let mut pending_instances: Option<u32> = None;
-
-        let push_selection = |sel: AgentSelection, selections: &mut Vec<AgentSelection>| {
-            selections.push(sel);
-        };
-
-        // Helper to apply a model/instances to the last selection or pending
-        let apply_model =
-            |value: &str, selections: &mut Vec<AgentSelection>, pending: &mut Option<String>| {
-                if let Some(last) = selections.last_mut() {
-                    last.model = Some(value.to_string());
-                } else {
-                    *pending = Some(value.to_string());
-                }
-            };
-
-        let apply_instances =
-            |value: u32, selections: &mut Vec<AgentSelection>, pending: &mut Option<u32>| {
-                if let Some(last) = selections.last_mut() {
-                    last.instances = value;
-                } else {
-                    *pending = Some(value);
-                }
-            };
-
-        for agent_str in &self.agents {
-            let (software, version) = if let Some((sw, ver)) = agent_str.split_once('@') {
-                (sw.to_string(), Some(ver.to_string()))
-            } else {
-                (agent_str.clone(), None)
-            };
-
-            let mut selection = AgentSelection {
-                software,
-                version,
-                model: None,
-                instances: 1,
-            };
-
-            if let Some(model) = pending_model.take() {
-                selection.model = Some(model);
-            }
-            if let Some(instances) = pending_instances.take() {
-                selection.instances = instances;
-            }
-
-            push_selection(selection, &mut selections);
-        }
-
-        // Apply models in order to last selection; if none exist yet, they get recorded as pending.
-        for model in &self.models {
-            apply_model(model, &mut selections, &mut pending_model);
-        }
-
-        for inst in &self.instances {
-            apply_instances(*inst, &mut selections, &mut pending_instances);
-        }
-
-        // If no agents were specified, create one default selection and attach pending model/instances
-        if selections.is_empty() {
-            let mut default_sel = AgentSelection {
+        let mut selections = if self.agents.is_empty() {
+            vec![AgentSelection {
                 software: "codex".to_string(),
                 version: None,
                 model: None,
                 instances: 1,
-            };
-            if let Some(model) = pending_model.take() {
-                default_sel.model = Some(model);
+            }]
+        } else {
+            self.agents
+                .iter()
+                .map(|agent_str| {
+                    let (software, version) = if let Some((sw, ver)) = agent_str.split_once('@') {
+                        (sw.to_string(), Some(ver.to_string()))
+                    } else {
+                        (agent_str.clone(), None)
+                    };
+                    AgentSelection {
+                        software,
+                        version,
+                        model: None,
+                        instances: 1,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Apply model overrides.
+        if !self.models.is_empty() {
+            if self.models.len() == 1 {
+                if let Some(last) = selections.last_mut() {
+                    last.model = Some(self.models[0].clone());
+                }
+            } else if self.models.len() == selections.len() {
+                for (selection, model) in selections.iter_mut().zip(self.models.iter()) {
+                    selection.model = Some(model.clone());
+                }
+            } else {
+                // Best-effort fallback: apply in order, clamping overflow to the last agent.
+                for (index, model) in self.models.iter().enumerate() {
+                    let target_index = index.min(selections.len().saturating_sub(1));
+                    if let Some(selection) = selections.get_mut(target_index) {
+                        selection.model = Some(model.clone());
+                    }
+                }
             }
-            if let Some(instances) = pending_instances.take() {
-                default_sel.instances = instances;
-            }
-            selections.push(default_sel);
         }
 
-        // If models or instances remain pending, apply to last selection
-        if let Some(model) = pending_model {
-            if let Some(last) = selections.last_mut() {
-                last.model = Some(model);
-            }
-        }
-        if let Some(instances) = pending_instances {
-            if let Some(last) = selections.last_mut() {
-                last.instances = instances;
+        // Apply instance overrides.
+        if !self.instances.is_empty() {
+            if self.instances.len() == 1 {
+                if let Some(last) = selections.last_mut() {
+                    last.instances = self.instances[0];
+                }
+            } else if self.instances.len() == selections.len() {
+                for (selection, instances) in selections.iter_mut().zip(self.instances.iter()) {
+                    selection.instances = *instances;
+                }
+            } else {
+                // Best-effort fallback: apply in order, clamping overflow to the last agent.
+                for (index, instances) in self.instances.iter().enumerate() {
+                    let target_index = index.min(selections.len().saturating_sub(1));
+                    if let Some(selection) = selections.get_mut(target_index) {
+                        selection.instances = *instances;
+                    }
+                }
             }
         }
 
         Ok(selections)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchedTmuxPaneMetadata {
+    socket: String,
+    session_name: String,
+    window_index: i64,
+    pane_id: String,
+}
+
+fn discover_launched_tmux_pane(match_terms: &[&str]) -> Option<LaunchedTmuxPaneMetadata> {
+    let sockets = candidate_agent_harbor_tmux_sockets(Some(&ah_mux::tmux::resolve_tmux_socket()));
+
+    for attempt in 0..20 {
+        for socket in &sockets {
+            match list_tmux_panes_for_launch_metadata(socket) {
+                Ok(panes) => {
+                    if let Some(pane) =
+                        parse_launched_tmux_pane_listing(&panes, socket, match_terms)
+                    {
+                        return Some(pane);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        socket = %socket,
+                        session_id = match_terms.first().copied().unwrap_or(""),
+                        attempt,
+                        "Failed to inspect tmux panes for launched task metadata"
+                    );
+                }
+            }
+        }
+
+        if attempt < 19 {
+            // ZFS/COW launches can take longer to materialize their tmux panes.
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    None
+}
+
+fn launched_session_ids(launch_result: &TaskLaunchResult) -> Result<Vec<String>> {
+    match launch_result {
+        TaskLaunchResult::Success { session_ids, .. } if !session_ids.is_empty() => {
+            Ok(session_ids.clone())
+        }
+        TaskLaunchResult::Success { .. } => {
+            anyhow::bail!("Task manager reported success without launching any sessions")
+        }
+        TaskLaunchResult::Failure { error } => {
+            anyhow::bail!("Failed to launch task via task manager: {}", error)
+        }
+    }
+}
+
+fn list_tmux_panes_for_launch_metadata(socket: &str) -> Result<String> {
+    let output = Command::new("tmux")
+        .args([
+            "-L",
+            socket,
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{window_index}\t#{pane_id}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}\t#{pane_current_path}",
+        ])
+        .output()
+        .with_context(|| format!("Failed to execute tmux on socket {socket}"))?;
+
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    anyhow::bail!(
+        "tmux list-panes failed on socket {}: {}",
+        socket,
+        if stderr.is_empty() {
+            "unknown error"
+        } else {
+            &stderr
+        }
+    );
+}
+
+fn parse_launched_tmux_pane_listing(
+    panes: &str,
+    socket: &str,
+    match_terms: &[&str],
+) -> Option<LaunchedTmuxPaneMetadata> {
+    for line in panes.lines() {
+        let mut parts = line.splitn(8, '\t');
+        let session_name = parts.next()?.trim();
+        let window_index = parts.next()?.trim();
+        let pane_id = parts.next()?.trim();
+        let pane_title = parts.next().unwrap_or_default();
+        let start_command = parts.next().unwrap_or_default();
+        let tagged_task_id = parts.next().unwrap_or_default().trim();
+        let tagged_session_id = parts.next().unwrap_or_default().trim();
+        let current_path = parts.next().unwrap_or_default().trim();
+
+        if session_name.is_empty() || window_index.is_empty() || pane_id.is_empty() {
+            continue;
+        }
+
+        let matches_by_tag = match_terms
+            .iter()
+            .filter(|term| !term.trim().is_empty())
+            .any(|term| *term == tagged_task_id || *term == tagged_session_id);
+        let matches_by_text =
+            match_terms.iter().filter(|term| !term.trim().is_empty()).any(|term| {
+                pane_title.contains(term)
+                    || start_command.contains(term)
+                    || current_path.contains(term)
+            });
+
+        if !(matches_by_tag || matches_by_text) {
+            continue;
+        }
+
+        let Ok(window_index) = window_index.parse::<i64>() else {
+            continue;
+        };
+
+        return Some(LaunchedTmuxPaneMetadata {
+            socket: socket.to_string(),
+            session_name: session_name.to_string(),
+            window_index,
+            pane_id: pane_id.to_string(),
+        });
+    }
+
+    None
 }
 
 /// Helper function to get the workspace root path
@@ -1663,10 +2297,13 @@ mod tests {
             seccomp_debug: "no".to_string(),
             mount_rw: vec![],
             overlay: vec![],
+            arena: false,
             agents: vec![],
             models: vec![],
             instances: vec![],
             devcontainer: None,
+            split_mode: None,
+            arena_workspace_mode: None,
             labels: vec![],
             delivery: None,
             target_branch: None,
@@ -1733,6 +2370,38 @@ mod tests {
                         instances: 2
                     }]
                 );
+            }
+            _ => panic!("Expected task create command"),
+        }
+    }
+
+    #[test]
+    fn test_parse_task_arena_flags() {
+        let cli = crate::Cli::try_parse_from([
+            "ah",
+            "task",
+            "create",
+            "arena-branch",
+            "--arena",
+            "--split-mode",
+            "vertical",
+            "--arena-workspace-mode",
+            "worktree",
+            "--agent",
+            "codex",
+            "--agent",
+            "claude",
+        ])
+        .expect("Failed to parse arena CLI");
+
+        match cli.command {
+            crate::Commands::Task {
+                subcommand: TaskCommands::Create(args),
+            } => {
+                assert!(args.arena);
+                assert_eq!(args.split_mode, Some(TaskSplitMode::Vertical));
+                assert_eq!(args.arena_workspace_mode, Some(WorkingCopyMode::Worktree));
+                assert_eq!(args.agents, vec!["codex".to_string(), "claude".to_string()]);
             }
             _ => panic!("Expected task create command"),
         }
@@ -1821,6 +2490,65 @@ mod tests {
         assert!(parse_push_to_remote_flag("").is_err());
     }
 
+    /// Tests tmux pane discovery prefers explicit Agent Harbor tags when task create launches.
+    #[test]
+    fn launched_tmux_pane_listing_matches_agent_harbor_tags() {
+        let panes = concat!(
+            "agents-first\t1\t%11\tbash\tbash\t\t\t/workspace/repo\n",
+            "agents-first\t2\t%17\tah-task-session-123\tcodex\tbase-task-123\tsession-123\t/workspace/repo\n",
+        );
+
+        let pane = parse_launched_tmux_pane_listing(panes, "agent-harbor-dev", &["session-123"])
+            .expect("pane metadata from tagged listing");
+
+        assert_eq!(
+            pane,
+            LaunchedTmuxPaneMetadata {
+                socket: "agent-harbor-dev".to_string(),
+                session_name: "agents-first".to_string(),
+                window_index: 2,
+                pane_id: "%17".to_string(),
+            }
+        );
+    }
+
+    /// Tests tmux pane discovery falls back to pane title/start command text when tags are absent.
+    #[test]
+    fn launched_tmux_pane_listing_matches_title_without_tags() {
+        let panes = concat!(
+            "agents-first\t1\t%11\tbash\tbash\t\t\t/workspace/repo\n",
+            "agents-first\t4\t%22\tah-task-session-456\tah agent session-456\t\t\t/workspace/repo\n",
+        );
+
+        let pane = parse_launched_tmux_pane_listing(panes, "agent-harbor-dev", &["session-456"])
+            .expect("pane metadata from titled listing");
+
+        assert_eq!(pane.socket, "agent-harbor-dev");
+        assert_eq!(pane.session_name, "agents-first");
+        assert_eq!(pane.window_index, 4);
+        assert_eq!(pane.pane_id, "%22");
+    }
+
+    #[test]
+    fn launched_tmux_pane_listing_matches_workspace_path_without_tags() {
+        let panes = concat!(
+            "agents-first\t1\t%11\tbash\tbash\t\t\t/workspace/repo\n",
+            "agents-first\t6\t%31\tbash\tcodex --cwd /tmp/ah-zfs-clones/repo\t\t\t/tmp/ah-zfs-clones/repo\n",
+        );
+
+        let pane = parse_launched_tmux_pane_listing(
+            panes,
+            "agent-harbor-dev",
+            &["/tmp/ah-zfs-clones/repo"],
+        )
+        .expect("pane metadata from workspace path");
+
+        assert_eq!(pane.socket, "agent-harbor-dev");
+        assert_eq!(pane.session_name, "agents-first");
+        assert_eq!(pane.window_index, 6);
+        assert_eq!(pane.pane_id, "%31");
+    }
+
     /// Tests task create records workspace metadata in database.
     #[tokio::test]
     async fn integration_task_records_workspace_metadata() -> Result<()> {
@@ -1860,6 +2588,39 @@ mod tests {
         assert!(
             runtime_config.contains("provider") && runtime_config.contains("working_copy"),
             "runtime_config should capture workspace provider info: {runtime_config}"
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn integration_non_interactive_requires_push_choice_before_session_creation() -> Result<()>
+    {
+        let ah_home_dir = reset_ah_home()?;
+        let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
+
+        let (status, _output, _editor_called) = run_ah_task_create_integration(
+            repo_dir.path(),
+            "push-choice-branch",
+            Some("preflight push validation"),
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            0,
+            Some(ah_home_dir.path()),
+        )?;
+
+        assert_eq!(status.code(), Some(10), "unexpected status: {status:?}");
+
+        let db = ah_local_db::Database::open_default().await?;
+        let tenant_ctx = ah_local_db::TenantContext::default();
+        let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant_ctx);
+
+        assert!(
+            session_store.list().await?.is_empty(),
+            "session records should not be created before push validation succeeds"
         );
 
         Ok(())
@@ -2048,6 +2809,217 @@ mod tests {
         assert!(!protected.contains(&"develop"));
     }
 
+    #[test]
+    fn task_manager_launch_repository_uses_prepared_exec_path() {
+        let repo_root = Path::new("/repo/source");
+        let prepared_workspace = PreparedWorkspace {
+            exec_path: PathBuf::from("/tmp/ah-prepared/repo/source"),
+            working_copy: ah_fs_snapshots::WorkingCopyMode::CowOverlay,
+            provider: ah_fs_snapshots::SnapshotProviderKind::Zfs,
+            cleanup_token: "cleanup-token".to_string(),
+        };
+
+        let launch_repository =
+            TaskCreateArgs::task_manager_launch_repository(repo_root, &prepared_workspace);
+
+        assert_eq!(launch_repository, "/tmp/ah-prepared/repo/source");
+        assert_eq!(
+            TaskCreateArgs::task_manager_launch_working_copy_mode(&prepared_workspace),
+            WorkingCopyMode::InPlace
+        );
+    }
+
+    #[test]
+    fn task_manager_launch_repository_keeps_in_place_repo_root() {
+        let repo_root = Path::new("/repo/source");
+        let prepared_workspace = PreparedWorkspace {
+            exec_path: repo_root.to_path_buf(),
+            working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
+            provider: ah_fs_snapshots::SnapshotProviderKind::Git,
+            cleanup_token: "cleanup-token".to_string(),
+        };
+
+        let launch_repository =
+            TaskCreateArgs::task_manager_launch_repository(repo_root, &prepared_workspace);
+
+        assert_eq!(launch_repository, "/repo/source");
+        assert_eq!(
+            TaskCreateArgs::task_manager_launch_working_copy_mode(&prepared_workspace),
+            WorkingCopyMode::InPlace
+        );
+    }
+
+    #[test]
+    fn launched_session_ids_rejects_empty_success_results() {
+        let error = launched_session_ids(&TaskLaunchResult::Success {
+            session_ids: Vec::new(),
+            working_dirs: Vec::new(),
+        })
+        .expect_err("empty success should fail");
+
+        assert!(
+            error.to_string().contains("success without launching any sessions"),
+            "unexpected error: {error:#}"
+        );
+    }
+
+    #[test]
+    fn launched_session_ids_returns_reported_ids() {
+        let session_ids = launched_session_ids(&TaskLaunchResult::Success {
+            session_ids: vec!["session-123".to_string()],
+            working_dirs: Vec::new(),
+        })
+        .expect("session ids");
+
+        assert_eq!(session_ids, vec!["session-123"]);
+    }
+
+    #[test]
+    fn test_build_launch_params_threads_agent_friendly_flags() {
+        let args = TaskCreateArgs {
+            non_interactive: true,
+            sandbox: "devcontainer".to_string(),
+            allow_network: "yes".to_string(),
+            allow_containers: "yes".to_string(),
+            allow_kvm: "yes".to_string(),
+            seccomp: "yes".to_string(),
+            seccomp_debug: "yes".to_string(),
+            mount_rw: vec![PathBuf::from("/tmp/cache")],
+            overlay: vec![PathBuf::from("/opt/tools")],
+            devcontainer: Some(".devcontainer/devcontainer.json".to_string()),
+            split_mode: Some(TaskSplitMode::Horizontal),
+            arena_workspace_mode: Some(WorkingCopyMode::Worktree),
+            ..base_task_args()
+        };
+        let temp = TempDir::new().expect("tempdir");
+        let repo_root = temp.path().to_string_lossy().to_string();
+
+        let sandbox_profile = args.normalized_sandbox_profile().expect("sandbox profile");
+        let agent_choices = vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }];
+
+        let params = args
+            .build_launch_params(
+                "topic",
+                "Implement feature",
+                "session-123",
+                &repo_root,
+                WorkingCopyMode::InPlace,
+                &agent_choices,
+                AgentSoftware::Codex,
+                "branch",
+                true,
+                true,
+                true,
+                &[("team".to_string(), "cli".to_string())],
+                "git",
+                sandbox_profile.as_deref(),
+                true,
+                true,
+                true,
+                true,
+                true,
+                vec![],
+            )
+            .expect("launch params");
+
+        assert_eq!(params.split_mode(), &SplitMode::Horizontal);
+        assert_eq!(params.interactive_mode(), Some(false));
+        assert_eq!(params.sandbox_profile(), Some("devcontainer"));
+        assert_eq!(params.allow_egress(), Some(true));
+        assert_eq!(params.allow_containers(), Some(true));
+        assert_eq!(params.allow_vms(), Some(true));
+        assert_eq!(params.seccomp(), Some(true));
+        assert_eq!(params.seccomp_debug(), Some(true));
+        assert_eq!(
+            params.devcontainer_path(),
+            Some(".devcontainer/devcontainer.json")
+        );
+        assert_eq!(params.fs_snapshots(), Some("git"));
+        assert_eq!(params.mount_rw(), Some(&[PathBuf::from("/tmp/cache")][..]));
+        assert_eq!(
+            params.overlay_paths(),
+            Some(&[PathBuf::from("/opt/tools")][..])
+        );
+        assert_eq!(
+            params.arena_workspace_mode(),
+            Some(WorkingCopyMode::Worktree)
+        );
+    }
+
+    #[test]
+    fn test_build_launch_params_defaults_arena_to_vertical() {
+        let args = TaskCreateArgs {
+            arena: true,
+            ..base_task_args()
+        };
+        let agent_choices = vec![
+            AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+            AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".to_string(),
+                },
+                model: "sonnet".to_string(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            },
+        ];
+
+        let split_mode = args.resolve_split_mode(&agent_choices).expect("split mode");
+        assert_eq!(split_mode, SplitMode::Vertical);
+    }
+
+    #[test]
+    fn test_build_launch_params_rejects_invalid_arena_shape() {
+        let args = TaskCreateArgs {
+            arena: true,
+            ..base_task_args()
+        };
+        let single_agent = vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-5".to_string(),
+            count: 2,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }];
+
+        let error = args
+            .resolve_split_mode(&single_agent)
+            .expect_err("arena validation should fail");
+        assert!(
+            error
+                .to_string()
+                .contains("`--arena` requires exactly two distinct `--agent` selections"),
+            "unexpected error: {error}"
+        );
+    }
+
     /// Tests task files and metadata commits options validation.
     #[test]
     fn test_create_task_files_options_validation() {
@@ -2201,6 +3173,96 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_agents_from_cli_tokens_preserves_arena_flag_order() {
+        let tokens = vec![
+            "arena-branch".to_string(),
+            "--arena".to_string(),
+            "--agent".to_string(),
+            "codex".to_string(),
+            "--model".to_string(),
+            "gpt-5.4".to_string(),
+            "--agent".to_string(),
+            "claude".to_string(),
+            "--model".to_string(),
+            "opus".to_string(),
+        ];
+
+        let selections = TaskCreateArgs::parse_agents_from_cli_tokens(&tokens)
+            .expect("ordered parse")
+            .expect("agent directives present");
+
+        assert_eq!(
+            selections,
+            vec![
+                AgentSelection {
+                    software: "codex".to_string(),
+                    version: None,
+                    model: Some("gpt-5.4".to_string()),
+                    instances: 1
+                },
+                AgentSelection {
+                    software: "claude".to_string(),
+                    version: None,
+                    model: Some("opus".to_string()),
+                    instances: 1
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_agents_fallback_maps_models_by_position_when_counts_match() {
+        let args = TaskCreateArgs {
+            agents: vec!["codex".to_string(), "claude".to_string()],
+            models: vec!["gpt-5.4".to_string(), "opus-4.6".to_string()],
+            ..base_task_args()
+        };
+
+        let selections = args.parse_agents().expect("fallback parse");
+
+        assert_eq!(
+            selections,
+            vec![
+                AgentSelection {
+                    software: "codex".to_string(),
+                    version: None,
+                    model: Some("gpt-5.4".to_string()),
+                    instances: 1,
+                },
+                AgentSelection {
+                    software: "claude".to_string(),
+                    version: None,
+                    model: Some("opus-4.6".to_string()),
+                    instances: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_agent_choice_conversion_uses_agent_specific_default_models() {
+        let args = base_task_args();
+        let selections = vec![
+            AgentSelection {
+                software: "codex".to_string(),
+                version: None,
+                model: None,
+                instances: 1,
+            },
+            AgentSelection {
+                software: "claude".to_string(),
+                version: None,
+                model: None,
+                instances: 1,
+            },
+        ];
+
+        let mapped = args.agent_choices_from_selection(&selections).expect("map agents");
+        assert_eq!(mapped[0].model, "gpt-5.4");
+        assert_eq!(mapped[1].model, "opus");
     }
 
     /// Tests default-agents config parsing extracts agent selections.
@@ -2437,10 +3499,13 @@ Ensure MFA is enforced
             seccomp_debug: "no".to_string(),
             mount_rw: vec![],
             overlay: vec![],
+            arena: false,
             agents: vec!["mock".to_string()],
             models: vec![],
             instances: vec![],
             devcontainer: None,
+            split_mode: None,
+            arena_workspace_mode: None,
             labels: vec![],
             delivery: None,
             target_branch: None,
@@ -2574,10 +3639,13 @@ Ensure MFA is enforced
             seccomp_debug: "no".to_string(),
             mount_rw: vec![],
             overlay: vec![],
+            arena: false,
             agents: vec!["mock".to_string()],
             models: vec![],
             instances: vec![],
             devcontainer: None,
+            split_mode: None,
+            arena_workspace_mode: None,
             labels: vec![],
             delivery: None,
             target_branch: None,

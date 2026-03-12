@@ -42,9 +42,23 @@ pub struct AgentCommandContext<'a> {
     pub session_socket_path: Option<&'a Path>,
 }
 
-fn normalize_model_id_for_launch(model_id: &str) -> &str {
+fn normalize_model_id_for_launch(agent_type: &str, model_id: &str) -> String {
     let trimmed = model_id.trim();
-    trimmed.strip_prefix("openai/").unwrap_or(trimmed)
+    let normalized = trimmed.strip_prefix("openai/").unwrap_or(trimmed);
+
+    if agent_type.eq_ignore_ascii_case("claude") {
+        let lower = normalized.to_ascii_lowercase();
+        match lower.as_str() {
+            // Claude CLI accepts canonical families (opus/sonnet/haiku) in this environment,
+            // while some versioned aliases (e.g. opus-4.6) fail.
+            "opus-4.6" | "claude-opus-4.6" | "claude-opus-4-6" => "opus".to_string(),
+            "sonnet-4.5" | "claude-sonnet-4.5" | "claude-sonnet-4-5" => "sonnet".to_string(),
+            "haiku-3.5" | "claude-haiku-3.5" | "claude-haiku-3-5" => "haiku".to_string(),
+            _ => normalized.to_string(),
+        }
+    } else {
+        normalized.to_string()
+    }
 }
 
 /// Get the full path to the `ah` CLI binary.
@@ -352,7 +366,7 @@ impl AgentExecutor {
 
         // Add model argument
         agent_args.push("--model".to_string());
-        agent_args.push(normalize_model_id_for_launch(model).to_string());
+        agent_args.push(normalize_model_id_for_launch(agent_type, model));
 
         // Add workspace path if available
         if let Some(cwd) = cwd {
@@ -631,12 +645,14 @@ impl AgentExecutor {
         if let Some(allow_containers) = params.allow_containers() {
             if allow_containers {
                 agent_args.push("--allow-containers".to_string());
+                agent_args.push("true".to_string());
             }
         }
 
         if let Some(allow_vms) = params.allow_vms() {
             if allow_vms {
                 agent_args.push("--allow-kvm".to_string());
+                agent_args.push("true".to_string());
             }
         }
 
@@ -644,11 +660,46 @@ impl AgentExecutor {
         if let Some(allow_egress) = params.allow_egress() {
             if allow_egress {
                 agent_args.push("--allow-network".to_string());
+                agent_args.push("true".to_string());
+            }
+        }
+
+        if let Some(seccomp) = params.seccomp() {
+            if seccomp {
+                agent_args.push("--seccomp".to_string());
+                agent_args.push("true".to_string());
+            }
+        }
+
+        if let Some(seccomp_debug) = params.seccomp_debug() {
+            if seccomp_debug {
+                agent_args.push("--seccomp-debug".to_string());
+                agent_args.push("true".to_string());
+            }
+        }
+
+        if let Some(devcontainer_path) = params.devcontainer_path() {
+            if !devcontainer_path.is_empty() {
+                agent_args.push("--devcontainer".to_string());
+                agent_args.push(devcontainer_path.to_string());
+            }
+        }
+
+        if let Some(paths) = params.mount_rw() {
+            for path in paths {
+                agent_args.push("--mount-rw".to_string());
+                agent_args.push(path.to_string_lossy().to_string());
+            }
+        }
+
+        if let Some(paths) = params.overlay_paths() {
+            for path in paths {
+                agent_args.push("--overlay".to_string());
+                agent_args.push(path.to_string_lossy().to_string());
             }
         }
 
         // TODO: Add support for the following options when CLI flags are implemented:
-        // - devcontainer_path: --devcontainer-path (devcontainer integration)
         // - fs_snapshots: --fs-snapshots (filesystem snapshot provider selection)
         // - record_output: --no-record-output (disable output recording)
         // - timeout: --timeout (execution timeout setting)
@@ -961,6 +1012,7 @@ impl AgentExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     use ah_rest_api_contract::{SandboxConfig, SandboxLimits, SandboxMode};
 
     #[cfg(unix)]
@@ -1017,6 +1069,34 @@ mod tests {
         assert!(
             args.windows(2).any(|w| w == ["--model", "gpt-5.2-codex/xhigh"]),
             "expected --model gpt-5.2-codex/xhigh, got args={args:?}"
+        );
+    }
+
+    #[test]
+    fn normalize_model_id_for_launch_maps_claude_aliases() {
+        assert_eq!(
+            normalize_model_id_for_launch("claude", "opus-4.6"),
+            "opus".to_string()
+        );
+        assert_eq!(
+            normalize_model_id_for_launch("claude", "claude-opus-4.6"),
+            "opus".to_string()
+        );
+        assert_eq!(
+            normalize_model_id_for_launch("claude", "sonnet-4.5"),
+            "sonnet".to_string()
+        );
+    }
+
+    #[test]
+    fn normalize_model_id_for_launch_keeps_non_claude_models() {
+        assert_eq!(
+            normalize_model_id_for_launch("codex", "openai/gpt-5.4"),
+            "gpt-5.4".to_string()
+        );
+        assert_eq!(
+            normalize_model_id_for_launch("claude", "sonnet"),
+            "sonnet".to_string()
         );
     }
 
@@ -1403,5 +1483,99 @@ mod tests {
         };
         let args = AgentExecutor::sandbox_config_to_cli_args(&config);
         assert!(args.is_empty(), "Empty paths should produce no args");
+    }
+
+    #[test]
+    fn test_get_agent_command_with_options_emits_task_create_compatible_flags() {
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let repo_path = temp.path().to_string_lossy().to_string();
+
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(crate::task_manager::StartingPoint::RepositoryBranch {
+                repository: repo_path.clone(),
+                branch: "topic".to_string(),
+            })
+            .description("Implement feature".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }])
+            .task_id("session-123".to_string())
+            .sandbox_profile("local".to_string())
+            .allow_egress(true)
+            .allow_containers(true)
+            .allow_vms(true)
+            .interactive_mode(false)
+            .seccomp(true)
+            .seccomp_debug(true)
+            .devcontainer_path(".devcontainer/devcontainer.json".to_string())
+            .mount_rw(vec![PathBuf::from("/tmp/cache")])
+            .overlay_paths(vec![PathBuf::from("/opt/tools")])
+            .build()
+            .expect("launch params");
+
+        let args = executor
+            .get_agent_command_with_options(
+                &params,
+                &params.models()[0],
+                AgentCommandContext {
+                    session_id: "session-123",
+                    cwd: Some(temp.path()),
+                    snapshot_id: None,
+                    task_manager_socket_path: Some("/tmp/task-manager.sock"),
+                    session_socket_path: None,
+                },
+            )
+            .expect("command args");
+
+        assert!(
+            args.windows(2).any(|window| window == ["--allow-network", "true"]),
+            "expected --allow-network true in args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window == ["--allow-containers", "true"]),
+            "expected --allow-containers true in args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window == ["--allow-kvm", "true"]),
+            "expected --allow-kvm true in args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window == ["--seccomp", "true"]),
+            "expected --seccomp true in args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window == ["--seccomp-debug", "true"]),
+            "expected --seccomp-debug true in args={args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|window| window == ["--devcontainer", ".devcontainer/devcontainer.json"]),
+            "expected --devcontainer in args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window == ["--mount-rw", "/tmp/cache"]),
+            "expected --mount-rw in args={args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window == ["--overlay", "/opt/tools"]),
+            "expected --overlay in args={args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--non-interactive"),
+            "expected --non-interactive in args={args:?}"
+        );
     }
 }

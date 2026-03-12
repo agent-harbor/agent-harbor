@@ -502,6 +502,84 @@ pub fn derive_instance_socket(name: Option<&str>) -> String {
     }
 }
 
+fn derive_named_instance_state_home(
+    original_home: Option<&str>,
+    explicit_xdg_state_home: Option<&str>,
+    real_home: Option<&Path>,
+) -> Option<PathBuf> {
+    let explicit = explicit_xdg_state_home
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let original_home = original_home
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+
+    if let Some(explicit) = explicit {
+        if let (Some(original_home), Some(real_home)) = (original_home.as_ref(), real_home) {
+            let sandbox_default = original_home.join(".local").join("state");
+            if *original_home != real_home && explicit == sandbox_default {
+                return Some(real_home.join(".local").join("state"));
+            }
+        }
+        return Some(explicit);
+    }
+
+    real_home
+        .map(|home| home.join(".local").join("state"))
+        .or_else(|| original_home.map(|home| home.join(".local").join("state")))
+}
+
+pub fn derive_instance_state_db_path(name: &str) -> Option<PathBuf> {
+    let instance_name = name.trim();
+    if instance_name.is_empty() {
+        return None;
+    }
+
+    let state_home = derive_named_instance_state_home(
+        std::env::var("HOME").ok().as_deref(),
+        std::env::var("XDG_STATE_HOME").ok().as_deref(),
+        ah_core::resolve_real_user_home().as_deref(),
+    )?;
+
+    Some(
+        state_home
+            .join("agent-harbor")
+            .join(format!("instance-{instance_name}"))
+            .join("state.db"),
+    )
+}
+
+pub fn apply_instance_runtime_env(instance_name: &str) -> Result<()> {
+    validate_instance_name(instance_name)?;
+    let socket = derive_instance_socket(Some(instance_name));
+    #[allow(clippy::disallowed_methods)]
+    unsafe {
+        std::env::set_var("AH_TMUX_SOCKET", &socket);
+        std::env::set_var(AH_INSTANCE_NAME_ENV, instance_name);
+    }
+
+    if std::env::var_os(ah_local_db::STATE_DB_PATH_ENV_VAR).is_none() {
+        if let Some(state_db_path) = derive_instance_state_db_path(instance_name) {
+            #[allow(clippy::disallowed_methods)]
+            unsafe {
+                std::env::set_var(ah_local_db::STATE_DB_PATH_ENV_VAR, state_db_path);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Align the current process with a tmux binary that can talk to the active Agent Harbor socket.
+///
+/// Named instances pin `AH_TMUX_SOCKET`, so this is safe to call after instance env setup and
+/// before any command path that may touch tmux.
+pub fn prepare_tmux_runtime_for_current_command() {
+    crate::tmux_binary::prefer_healthy_tmux_binary_on_path();
+}
+
 /// Environment variable holding the active instance name.
 ///
 /// When set, logging and other subsystems append this name to resource
@@ -554,13 +632,7 @@ impl TuiArgs {
                 // parent `ah tui --name`), inject the instance isolation env vars
                 // so that log paths and tmux socket resolution pick them up.
                 if let Some(ref instance_name) = name {
-                    validate_instance_name(instance_name)?;
-                    let socket = derive_instance_socket(Some(instance_name));
-                    #[allow(clippy::disallowed_methods)]
-                    {
-                        std::env::set_var("AH_TMUX_SOCKET", &socket);
-                        std::env::set_var(AH_INSTANCE_NAME_ENV, instance_name);
-                    }
+                    apply_instance_runtime_env(instance_name)?;
                 }
 
                 // Run dashboard directly
@@ -668,13 +740,7 @@ impl TuiArgs {
         // derived socket in all downstream paths. AH_INSTANCE_NAME is read by the
         // logging subsystem to isolate log files.
         if let Some(ref instance_name) = self.name {
-            validate_instance_name(instance_name)?;
-            let socket = derive_instance_socket(Some(instance_name));
-            #[allow(clippy::disallowed_methods)]
-            {
-                std::env::set_var("AH_TMUX_SOCKET", &socket);
-                std::env::set_var(AH_INSTANCE_NAME_ENV, instance_name);
-            }
+            apply_instance_runtime_env(instance_name)?;
         }
 
         // Auto-detect when the default session already exists.
@@ -694,11 +760,7 @@ impl TuiArgs {
                 socket = %socket,
                 "Default dashboard session exists — starting isolated instance"
             );
-            #[allow(clippy::disallowed_methods)]
-            {
-                std::env::set_var("AH_TMUX_SOCKET", &socket);
-                std::env::set_var(AH_INSTANCE_NAME_ENV, &name);
-            }
+            apply_instance_runtime_env(&name)?;
             Some(name)
         } else {
             None
@@ -3652,6 +3714,94 @@ exit 0
         assert_eq!(
             derive_instance_socket(None),
             ah_mux::tmux::DEFAULT_TMUX_SOCKET
+        );
+    }
+
+    #[test]
+    fn derive_instance_state_db_path_prefers_real_home_for_named_instances() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let sandbox_home = tempfile::tempdir().expect("sandbox home");
+        let real_home = tempfile::tempdir().expect("real home");
+        let _home_guard = EnvVarGuard::set("HOME", sandbox_home.path().to_string_lossy().as_ref());
+        let _test_home_guard =
+            EnvVarGuard::set("_AH_TEST_HOME", real_home.path().to_string_lossy().as_ref());
+        let _xdg_guard = EnvVarGuard::unset("XDG_STATE_HOME");
+
+        let path = derive_instance_state_db_path("agents-first-codex20")
+            .expect("named instance state db path");
+
+        assert_eq!(
+            path,
+            real_home
+                .path()
+                .join(".local")
+                .join("state")
+                .join("agent-harbor")
+                .join("instance-agents-first-codex20")
+                .join("state.db")
+        );
+    }
+
+    #[test]
+    fn derive_instance_state_db_path_preserves_explicit_xdg_state_home() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let sandbox_home = tempfile::tempdir().expect("sandbox home");
+        let real_home = tempfile::tempdir().expect("real home");
+        let explicit_state = tempfile::tempdir().expect("explicit state home");
+        let _home_guard = EnvVarGuard::set("HOME", sandbox_home.path().to_string_lossy().as_ref());
+        let _test_home_guard =
+            EnvVarGuard::set("_AH_TEST_HOME", real_home.path().to_string_lossy().as_ref());
+        let _xdg_guard = EnvVarGuard::set(
+            "XDG_STATE_HOME",
+            explicit_state.path().to_string_lossy().as_ref(),
+        );
+
+        let path = derive_instance_state_db_path("agents-first-codex20")
+            .expect("named instance state db path");
+
+        assert_eq!(
+            path,
+            explicit_state
+                .path()
+                .join("agent-harbor")
+                .join("instance-agents-first-codex20")
+                .join("state.db")
+        );
+    }
+
+    #[test]
+    fn apply_instance_runtime_env_sets_shared_state_db_path() {
+        let _env_guard = env_lock().lock().expect("env lock");
+        let sandbox_home = tempfile::tempdir().expect("sandbox home");
+        let real_home = tempfile::tempdir().expect("real home");
+        let _home_guard = EnvVarGuard::set("HOME", sandbox_home.path().to_string_lossy().as_ref());
+        let _test_home_guard =
+            EnvVarGuard::set("_AH_TEST_HOME", real_home.path().to_string_lossy().as_ref());
+        let _xdg_guard = EnvVarGuard::unset("XDG_STATE_HOME");
+        let _state_guard = EnvVarGuard::unset(ah_local_db::STATE_DB_PATH_ENV_VAR);
+
+        apply_instance_runtime_env("agents-first-codex20").expect("apply instance env");
+
+        let state_db_path =
+            std::env::var(ah_local_db::STATE_DB_PATH_ENV_VAR).expect("shared state db env");
+        assert_eq!(
+            state_db_path,
+            real_home
+                .path()
+                .join(".local")
+                .join("state")
+                .join("agent-harbor")
+                .join("instance-agents-first-codex20")
+                .join("state.db")
+                .to_string_lossy()
+        );
+        assert_eq!(
+            std::env::var("AH_TMUX_SOCKET").ok().as_deref(),
+            Some("agent-harbor-agents-first-codex20")
+        );
+        assert_eq!(
+            std::env::var(AH_INSTANCE_NAME_ENV).ok().as_deref(),
+            Some("agents-first-codex20")
         );
     }
 

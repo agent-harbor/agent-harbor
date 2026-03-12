@@ -1766,6 +1766,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-fs-snapshots-traits",
+ "ah-local-db",
  "ah-logging",
  "ah-mux",
  "ah-mux-core",

@@ -114,6 +114,10 @@ pub struct TaskLaunchParams {
     allow_vms: Option<bool>,
     allow_web_search: Option<bool>,
     interactive_mode: Option<bool>,
+    seccomp: Option<bool>,
+    seccomp_debug: Option<bool>,
+    mount_rw: Option<Vec<PathBuf>>,
+    overlay_paths: Option<Vec<PathBuf>>,
     record_output: Option<bool>,
     timeout: Option<String>,
     llm_provider: Option<String>,
@@ -165,6 +169,10 @@ pub struct TaskLaunchParamsBuilder {
     allow_vms: Option<bool>,
     allow_web_search: Option<bool>,
     interactive_mode: Option<bool>,
+    seccomp: Option<bool>,
+    seccomp_debug: Option<bool>,
+    mount_rw: Option<Vec<PathBuf>>,
+    overlay_paths: Option<Vec<PathBuf>>,
     record_output: Option<bool>,
     timeout: Option<String>,
     llm_provider: Option<String>,
@@ -285,6 +293,22 @@ impl TaskLaunchParams {
 
     pub fn interactive_mode(&self) -> Option<bool> {
         self.interactive_mode
+    }
+
+    pub fn seccomp(&self) -> Option<bool> {
+        self.seccomp
+    }
+
+    pub fn seccomp_debug(&self) -> Option<bool> {
+        self.seccomp_debug
+    }
+
+    pub fn mount_rw(&self) -> Option<&[PathBuf]> {
+        self.mount_rw.as_deref()
+    }
+
+    pub fn overlay_paths(&self) -> Option<&[PathBuf]> {
+        self.overlay_paths.as_deref()
     }
 
     /// Get the output configuration
@@ -410,6 +434,10 @@ impl TaskLaunchParamsBuilder {
             allow_vms: None,
             allow_web_search: None,
             interactive_mode: None,
+            seccomp: None,
+            seccomp_debug: None,
+            mount_rw: None,
+            overlay_paths: None,
             record_output: None,
             timeout: None,
             llm_provider: None,
@@ -557,6 +585,26 @@ impl TaskLaunchParamsBuilder {
     /// Set interactive mode
     pub fn interactive_mode(mut self, interactive_mode: bool) -> Self {
         self.interactive_mode = Some(interactive_mode);
+        self
+    }
+
+    pub fn seccomp(mut self, seccomp: bool) -> Self {
+        self.seccomp = Some(seccomp);
+        self
+    }
+
+    pub fn seccomp_debug(mut self, seccomp_debug: bool) -> Self {
+        self.seccomp_debug = Some(seccomp_debug);
+        self
+    }
+
+    pub fn mount_rw(mut self, mount_rw: Vec<PathBuf>) -> Self {
+        self.mount_rw = Some(mount_rw);
+        self
+    }
+
+    pub fn overlay_paths(mut self, overlay_paths: Vec<PathBuf>) -> Self {
+        self.overlay_paths = Some(overlay_paths);
         self
     }
 
@@ -796,6 +844,10 @@ impl TaskLaunchParamsBuilder {
             allow_vms: self.allow_vms,
             allow_web_search: self.allow_web_search,
             interactive_mode: self.interactive_mode,
+            seccomp: self.seccomp,
+            seccomp_debug: self.seccomp_debug,
+            mount_rw: self.mount_rw,
+            overlay_paths: self.overlay_paths,
             record_output: self.record_output,
             timeout: self.timeout,
             llm_provider: self.llm_provider,

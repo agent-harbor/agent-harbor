@@ -19,8 +19,8 @@ use tracing::warn;
 
 // Re-export workspace path utilities from the centralized location
 pub use ah_domain_types::workspace::{
-    DaemonPaths, detect_workspace_root, get_worktree_suffix, is_dev_mode, path_hash,
-    workspace_identifier,
+    DaemonPaths, detect_workspace_root, get_default_socket_paths, get_worktree_suffix, is_dev_mode,
+    path_hash, workspace_identifier,
 };
 
 /// Default path to the daemon socket on Linux.
@@ -81,13 +81,29 @@ pub fn get_default_log_dir() -> String {
 #[derive(Clone, Debug)]
 pub struct DaemonClient {
     socket_path: String,
+    fallback_socket_paths: Vec<String>,
 }
 
 impl DaemonClient {
     /// Create a new daemon client with the default socket path.
+    ///
+    /// In dev mode, the preferred socket remains worktree-isolated. If that daemon is not
+    /// reachable, requests fall back to the shared machine-wide daemon socket when present.
     pub fn new() -> Self {
+        let mut socket_paths = get_default_socket_paths()
+            .into_iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect::<Vec<_>>();
+        let socket_path = socket_paths.first().cloned().unwrap_or_else(get_default_socket_path);
+        let fallback_socket_paths = if socket_paths.len() > 1 {
+            socket_paths.split_off(1)
+        } else {
+            Vec::new()
+        };
+
         Self {
-            socket_path: get_default_socket_path(),
+            socket_path,
+            fallback_socket_paths,
         }
     }
 
@@ -95,12 +111,18 @@ impl DaemonClient {
     pub fn with_socket_path<P: AsRef<Path>>(socket_path: P) -> Self {
         Self {
             socket_path: socket_path.as_ref().to_string_lossy().to_string(),
+            fallback_socket_paths: Vec::new(),
         }
+    }
+
+    fn candidate_socket_paths(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.socket_path.as_str())
+            .chain(self.fallback_socket_paths.iter().map(std::string::String::as_str))
     }
 
     /// Check if the daemon socket exists.
     pub fn socket_exists(&self) -> bool {
-        Path::new(&self.socket_path).exists()
+        self.candidate_socket_paths().any(|socket_path| Path::new(socket_path).exists())
     }
 
     /// Send a request to the daemon and wait for a response.
@@ -114,14 +136,48 @@ impl DaemonClient {
         request: Request,
         fds: &[std::os::unix::io::RawFd],
     ) -> Result<Response, DaemonError> {
+        let mut last_connection_error = None;
+
+        for (index, socket_path) in self.candidate_socket_paths().enumerate() {
+            match self.send_request_to_socket_path(socket_path, &request, fds) {
+                Ok(response) => {
+                    if index > 0 {
+                        warn!(
+                            primary_socket = %self.socket_path,
+                            fallback_socket = %socket_path,
+                            "Primary daemon socket unavailable, using fallback socket"
+                        );
+                    }
+                    return Ok(response);
+                }
+                Err(DaemonError::ConnectionError(err)) => {
+                    last_connection_error = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Err(DaemonError::ConnectionError(
+            last_connection_error.unwrap_or_else(|| {
+                format!("Failed to connect to daemon socket {}", self.socket_path)
+            }),
+        ))
+    }
+
+    fn send_request_to_socket_path(
+        &self,
+        socket_path: &str,
+        request: &Request,
+        fds: &[std::os::unix::io::RawFd],
+    ) -> Result<Response, DaemonError> {
         use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
         use std::io::IoSlice;
         use std::os::unix::io::AsRawFd;
 
-        let stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+        let stream = UnixStream::connect(socket_path).map_err(|e| {
             DaemonError::ConnectionError(format!(
                 "Failed to connect to daemon socket {}: {}",
-                self.socket_path, e
+                socket_path, e
             ))
         })?;
         let mut stream = stream;
@@ -545,10 +601,68 @@ pub enum DaemonError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use once_cell::sync::Lazy;
+    use std::ffi::OsString;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    static ENV_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+
+    struct EnvGuard {
+        vars: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self {
+                vars: keys.iter().map(|key| (*key, std::env::var_os(key))).collect(),
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.vars {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn spawn_ping_server(socket_path: &Path) -> std::thread::JoinHandle<()> {
+        let socket_path = socket_path.to_path_buf();
+        std::thread::spawn(move || {
+            let listener = UnixListener::bind(&socket_path).expect("bind fallback socket");
+            let (mut stream, _) = listener.accept().expect("accept client connection");
+            let mut reader =
+                BufReader::new(stream.try_clone().expect("clone accepted stream for reading"));
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).expect("read ping request");
+
+            let request_bytes = hex::decode(request_line.trim()).expect("decode request hex");
+            let request = Request::from_ssz_bytes(&request_bytes).expect("decode SSZ request");
+            assert!(matches!(request, Request::Ping(_)));
+
+            let response_hex = hex::encode(Response::success().as_ssz_bytes());
+            stream
+                .write_all(format!("{}\n", response_hex).as_bytes())
+                .expect("write ping response");
+        })
+    }
 
     /// Verifies that DaemonClient uses default and overridden socket paths correctly.
     #[test]
     fn test_client_creation() {
+        let _env_lock = ENV_LOCK.lock().expect("lock env");
+        let _env_guard = EnvGuard::capture(&[
+            "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+            "AH_DEV_MODE",
+            "XDG_RUNTIME_DIR",
+        ]);
+
         std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
         std::env::remove_var("AH_DEV_MODE");
 
@@ -565,6 +679,7 @@ mod tests {
         std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", "/tmp/custom.sock");
         let override_client = DaemonClient::new();
         assert_eq!(override_client.socket_path, "/tmp/custom.sock");
+        assert!(override_client.fallback_socket_paths.is_empty());
         std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
 
         // Test custom path via constructor
@@ -582,7 +697,61 @@ mod tests {
             "dev socket path should end with ah-fs-snapshots-daemon, got: {}",
             dev_client.socket_path
         );
+        assert!(
+            dev_client.fallback_socket_paths.len() <= 1,
+            "expected at most one shared fallback socket, got: {:?}",
+            dev_client.fallback_socket_paths
+        );
         std::env::remove_var("AH_DEV_MODE");
+    }
+
+    /// Verifies that the client falls back to the shared daemon socket when the
+    /// preferred dev-mode worktree socket is unavailable.
+    #[test]
+    fn test_client_ping_falls_back_to_shared_socket_when_dev_socket_missing() {
+        let _env_lock = ENV_LOCK.lock().expect("lock env");
+        let _env_guard = EnvGuard::capture(&[
+            "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
+            "AH_DEV_MODE",
+            "XDG_RUNTIME_DIR",
+        ]);
+
+        let runtime_dir = tempdir().expect("temp runtime dir");
+        std::env::remove_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET");
+        std::env::set_var("AH_DEV_MODE", "1");
+        std::env::set_var("XDG_RUNTIME_DIR", runtime_dir.path());
+
+        let socket_paths = get_default_socket_paths();
+        if socket_paths.len() < 2 {
+            return;
+        }
+
+        let preferred_socket = &socket_paths[0];
+        let fallback_socket = &socket_paths[1];
+        std::fs::create_dir_all(
+            fallback_socket.parent().expect("fallback socket parent directory"),
+        )
+        .expect("create fallback socket directory");
+
+        let server = spawn_ping_server(fallback_socket);
+        let client = DaemonClient::new();
+
+        assert_eq!(client.socket_path, preferred_socket.to_string_lossy());
+        assert_eq!(
+            client.fallback_socket_paths,
+            vec![fallback_socket.to_string_lossy().to_string()]
+        );
+        assert!(
+            !preferred_socket.exists(),
+            "test expects the preferred dev socket to be absent"
+        );
+        assert!(
+            client.socket_exists(),
+            "fallback socket should make the daemon appear available"
+        );
+        client.ping().expect("client should fall back to the shared socket");
+
+        server.join().expect("join ping server");
     }
 
     /// Verifies that Request constructors create correct variant types.

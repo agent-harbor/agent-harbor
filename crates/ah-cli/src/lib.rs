@@ -21,11 +21,13 @@ pub mod health;
 pub mod onboard;
 pub mod repo;
 pub mod sandbox;
+pub mod session;
 pub mod show_execution;
 pub mod table_utils;
 pub mod task;
 pub mod test_config;
 pub(crate) mod tmux_binary;
+pub(crate) mod tmux_socket;
 pub mod transport;
 pub mod tui;
 pub mod webui;
@@ -56,6 +58,13 @@ pub struct Cli {
     pub repo: Option<String>,
     #[arg(long = "fs-snapshots", value_enum, global = true)]
     pub fs_snapshots: Option<tui::FsSnapshotsType>,
+
+    /// Explicit Agent Harbor instance name used for multi-dashboard isolation.
+    ///
+    /// Equivalent to exporting `AH_INSTANCE_NAME`, but ergonomic for one-off
+    /// CLI commands that should target a named dashboard/session namespace.
+    #[arg(long = "instance-name", global = true, value_name = "NAME")]
+    pub instance_name: Option<String>,
     #[arg(long = "experimental-features", value_enum, num_args = 1.., value_delimiter = ',')]
     pub experimental_features: Option<Vec<ExperimentalFeature>>,
 
@@ -83,6 +92,10 @@ pub enum Commands {
     Task {
         #[command(subcommand)]
         subcommand: task::TaskCommands,
+    },
+    Session {
+        #[command(subcommand)]
+        subcommand: session::SessionCommands,
     },
     Agent {
         #[command(subcommand)]
@@ -211,6 +224,7 @@ impl Cli {
             Commands::Health(args) => self.merge_subcommand_config(map, args),
             Commands::Acp(_) => {}
             Commands::Task { .. } => {}
+            Commands::Session { .. } => {}
             Commands::Agent { .. } => {}
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}

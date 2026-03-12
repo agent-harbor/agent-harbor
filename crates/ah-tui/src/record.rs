@@ -21,8 +21,10 @@ use crate::viewer::{
     ViewerConfig, build_session_viewer_view_model, handle_mouse_click_for_view,
     launch_task_from_instruction, render_view_frame, update_row_metadata_with_autofollow,
 };
+use ah_core::DatabaseManager;
 use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_domain_types::TaskState;
 use ah_recorder::{
     AhrWriter, InMemoryLineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession,
     TerminalState, WriterConfig,
@@ -289,6 +291,67 @@ async fn send_sse_event(sender: &mut Option<OwnedWriteHalf>, event: SessionEvent
         debug!("send_sse_event: no sender available, event not sent");
     }
     Ok(())
+}
+
+fn local_session_status_for_task_state(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Draft | TaskState::Queued | TaskState::Provisioning => "created",
+        TaskState::Running | TaskState::Resuming | TaskState::Stopping => "running",
+        TaskState::Pausing | TaskState::Paused => "paused",
+        TaskState::Stopped | TaskState::Cancelled => "cancelled",
+        TaskState::Completed | TaskState::Merged => "completed",
+        TaskState::Failed => "failed",
+    }
+}
+
+fn local_session_status_ended_at(state: TaskState) -> Option<String> {
+    matches!(
+        state,
+        TaskState::Stopped
+            | TaskState::Cancelled
+            | TaskState::Completed
+            | TaskState::Failed
+            | TaskState::Merged
+    )
+    .then(|| chrono::Utc::now().to_rfc3339())
+}
+
+fn task_state_from_exit_code(code: Option<u32>) -> TaskState {
+    match code {
+        Some(0) => TaskState::Completed,
+        Some(130 | 131 | 137 | 143) => TaskState::Cancelled,
+        _ => TaskState::Failed,
+    }
+}
+
+async fn persist_local_session_status(
+    db_manager: Option<&DatabaseManager>,
+    session_id: Option<&str>,
+    status: TaskState,
+) {
+    let Some(db_manager) = db_manager else {
+        return;
+    };
+    let Some(session_id) = session_id else {
+        return;
+    };
+
+    let ended_at = local_session_status_ended_at(status);
+    if let Err(error) = db_manager
+        .update_session_status(
+            session_id,
+            local_session_status_for_task_state(status),
+            ended_at.as_deref(),
+        )
+        .await
+    {
+        warn!(
+            session_id,
+            status = local_session_status_for_task_state(status),
+            error = %error,
+            "Failed to persist local session status from recorder"
+        );
+    }
 }
 
 /// Build the byte payload to forward pasted text to an agent's PTY.
@@ -1237,19 +1300,46 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         None
     };
 
+    let session_db = if args.session_id.is_some() {
+        match DatabaseManager::new().await {
+            Ok(manager) => Some(manager),
+            Err(error) => {
+                warn!(error = %error, "Failed to open local session database in recorder");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Give IPC server time to start accepting connections
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
     // Spawn command in PTY
-    let (mut recorder, rx) = PtyRecorder::spawn(&args.command, &args.args, pty_config.clone())
-        .context("Failed to spawn command in PTY")?;
+    let (mut recorder, rx) = match PtyRecorder::spawn(&args.command, &args.args, pty_config.clone())
+    {
+        Ok(result) => result,
+        Err(error) => {
+            persist_local_session_status(
+                session_db.as_ref(),
+                args.session_id.as_deref(),
+                TaskState::Failed,
+            )
+            .await;
+            return Err(error).context("Failed to spawn command in PTY");
+        }
+    };
 
     info!("Command spawned, starting capture");
+    persist_local_session_status(
+        session_db.as_ref(),
+        args.session_id.as_deref(),
+        TaskState::Running,
+    )
+    .await;
 
     // Send initial status event if SSE streaming is enabled
     if events_sender.is_some() {
-        use ah_domain_types::TaskState;
-        use ah_rest_api_contract::types::SessionEvent;
         let status_event = SessionEvent::status(
             TaskState::Running.into(),
             chrono::Utc::now().timestamp() as u64,
@@ -2083,15 +2173,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             let _ = sock.tx.send(framed);
                         }
 
+                        let status = task_state_from_exit_code(code);
+                        persist_local_session_status(
+                            session_db.as_ref(),
+                            args.session_id.as_deref(),
+                            status,
+                        )
+                        .await;
+
                         // Send exit status event if SSE streaming is enabled
                         if events_sender.is_some() {
-                            use ah_rest_api_contract::types::SessionEvent;
-                            use ah_domain_types::TaskState;
-                            let status = if code == Some(0) {
-                                TaskState::Completed
-                            } else {
-                                TaskState::Failed
-                            };
                             let status_event = SessionEvent::status(
                                 status.into(),
                                 chrono::Utc::now().timestamp() as u64,
@@ -2199,6 +2290,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             // Best-effort: ensure the task doesn't remain stuck in a running state
                             // if the PTY event stream closes without delivering an Exit event.
                             let exit_code = u32::MAX;
+                            persist_local_session_status(
+                                session_db.as_ref(),
+                                args.session_id.as_deref(),
+                                task_state_from_exit_code(None),
+                            )
+                            .await;
 
                             if let Some(sender) = events_sender.as_mut() {
                                 let msg = TaskManagerMessage::ExitStatus(exit_code);
@@ -3345,6 +3442,125 @@ mod paste_payload_tests {
         );
 
         writeln!(log, "PASS: large paste completed in {:?}", total_elapsed).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod session_status_persistence_tests {
+    use super::{persist_local_session_status, task_state_from_exit_code};
+    use ah_core::DatabaseManager;
+    use ah_domain_types::TaskState;
+    use ah_local_db::{Database, PoolConfig, SessionStore, TenantContext, models::SessionRecord};
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_tui_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            dir.push(format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            ));
+
+            let file = std::fs::File::create(&dir).expect("create log file");
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_local_session_status_updates_running_and_completed_states() {
+        let mut log =
+            TestLog::new("persist_local_session_status_updates_running_and_completed_states");
+
+        let temp_dir = tempfile::TempDir::new().expect("temp db dir");
+        let db_path = temp_dir.path().join("state.db");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let db_manager = DatabaseManager::with_path(&db_url).await.expect("open db manager");
+        let db = Database::open(&db_url, &PoolConfig::default()).await.expect("open db");
+        let tenant = TenantContext::default();
+        let sessions = SessionStore::new(db.pool(), &tenant);
+        let session_id = "record-status-persisted";
+
+        db_manager
+            .create_session(&SessionRecord {
+                id: session_id.to_string(),
+                task_id: None,
+                repo_id: None,
+                workspace_id: None,
+                agent_id: None,
+                runtime_id: None,
+                multiplexer_kind: Some("tmux".to_string()),
+                mux_session: Some("ah".to_string()),
+                mux_window: Some(1),
+                pane_left: Some("%1".to_string()),
+                pane_right: None,
+                pid_agent: None,
+                status: "created".to_string(),
+                log_path: None,
+                workspace_path: Some("/tmp/ah-record-test".to_string()),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                ended_at: None,
+                agent_config: None,
+                runtime_config: None,
+            })
+            .await
+            .expect("insert session");
+
+        persist_local_session_status(Some(&db_manager), Some(session_id), TaskState::Running).await;
+        let running = sessions
+            .get(session_id)
+            .await
+            .expect("load running session")
+            .expect("session present");
+        let _ = writeln!(log.file, "running={running:?}");
+        assert_eq!(running.status, "running");
+        assert!(running.ended_at.is_none());
+
+        persist_local_session_status(Some(&db_manager), Some(session_id), TaskState::Completed)
+            .await;
+        let completed = sessions
+            .get(session_id)
+            .await
+            .expect("load completed session")
+            .expect("session present");
+        let _ = writeln!(log.file, "completed={completed:?}");
+        assert_eq!(completed.status, "completed");
+        assert!(completed.ended_at.is_some());
+    }
+
+    #[test]
+    fn task_state_from_exit_code_maps_signal_exits_to_cancelled() {
+        let mut log = TestLog::new("task_state_from_exit_code_maps_signal_exits_to_cancelled");
+        let status = task_state_from_exit_code(Some(130));
+        let _ = writeln!(log.file, "status={status:?}");
+        assert_eq!(status, TaskState::Cancelled);
     }
 }
 

@@ -308,8 +308,11 @@ mod fuse_impl {
             .daemon_socket
             .clone()
             .unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
-
-        let client = DaemonClient::with_socket_path(&socket_path);
+        let client = config
+            .daemon_socket
+            .as_ref()
+            .map(DaemonClient::with_socket_path)
+            .unwrap_or_default();
 
         if !client.socket_exists() {
             return Err(AgentFsError::DaemonError(format!(

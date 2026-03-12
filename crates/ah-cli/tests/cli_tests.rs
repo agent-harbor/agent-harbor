@@ -130,3 +130,23 @@ fn test_cli_invalid_command() {
 
     assert!(Cli::try_parse_from(args).is_err());
 }
+
+/// Tests CLI parses global `--instance-name` for non-TUI commands.
+#[test]
+fn test_cli_parsing_global_instance_name() {
+    let args = vec![
+        "ah",
+        "--instance-name",
+        "agents-first-codex5",
+        "task",
+        "create",
+        "branch-name",
+        "--prompt",
+        "hello",
+        "--yes",
+    ];
+
+    let cli = Cli::try_parse_from(args).unwrap();
+    assert_eq!(cli.instance_name.as_deref(), Some("agents-first-codex5"));
+    assert!(matches!(cli.command, Commands::Task { .. }));
+}

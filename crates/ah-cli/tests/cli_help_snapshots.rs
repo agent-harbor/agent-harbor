@@ -5,7 +5,7 @@
 
 use assert_cmd::assert::OutputAssertExt;
 
-/// Tests task help output includes expected flags like --agent, --delivery.
+/// Tests task help output includes expected agent-driven launch flags.
 #[test]
 fn task_help_snapshot() {
     let bin = option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah");
@@ -15,8 +15,11 @@ fn task_help_snapshot() {
     let help = String::from_utf8_lossy(&output);
     for needle in [
         "--agent",
+        "--arena",
+        "--split-mode",
         "--delivery",
         "--follow",
+        "--mount-rw",
         "--create-task-files",
         "--notifications",
     ] {

@@ -34,6 +34,36 @@ use std::str::FromStr;
 use std::sync::Once;
 use std::time::Duration;
 
+/// Environment variable that overrides the exact local state database file.
+///
+/// This is narrower than `AH_HOME`: it pins SQLite persistence to one file
+/// without changing other Agent Harbor paths such as agent home directories.
+pub const STATE_DB_PATH_ENV_VAR: &str = "AH_STATE_DB_PATH";
+
+/// Environment variable carrying the active named dashboard instance.
+///
+/// When set, local-db paths are namespaced to avoid cross-instance leakage.
+pub const INSTANCE_NAME_ENV_VAR: &str = "AH_INSTANCE_NAME";
+
+fn explicit_state_db_path(value: Option<&str>) -> Option<PathBuf> {
+    value.map(str::trim).filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+fn explicit_instance_name(value: Option<&str>) -> Option<String> {
+    value.map(str::trim).filter(|value| !value.is_empty()).map(|value| {
+        value
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    })
+}
+
 // Ensure sqlx drivers are installed exactly once
 static INSTALL_DRIVERS: Once = Once::new();
 
@@ -380,7 +410,18 @@ impl Database {
         // Get platform-specific base directory
         let base_dir = Self::platform_base_dir()?;
 
-        // In dev mode, add worktree isolation suffix
+        // Named-instance isolation must be explicit and stable across
+        // environments, including production/non-dev shells. When an instance
+        // name is set, it becomes the namespace root and does not depend on
+        // AH_DEV_MODE/worktree suffix behavior.
+        if let Some(instance_name) =
+            explicit_instance_name(std::env::var(INSTANCE_NAME_ENV_VAR).ok().as_deref())
+        {
+            return Ok(base_dir.join(format!("instance-{instance_name}")));
+        }
+
+        // Without an explicit instance, keep the legacy dev-mode worktree
+        // isolation semantics.
         if let Some(suffix) = ah_domain_types::get_worktree_suffix() {
             Ok(base_dir.join(suffix))
         } else {
@@ -432,7 +473,16 @@ impl Database {
     ///    - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/state.db`
     ///    - macOS: `~/Library/Application Support/agent-harbor/state.db`
     ///    - Windows: `%LOCALAPPDATA%\agent-harbor\state.db`
+    ///
+    /// If `AH_STATE_DB_PATH` is set, it overrides the exact SQLite file path
+    /// without affecting other Agent Harbor directories.
     pub fn default_path() -> crate::Result<PathBuf> {
+        if let Some(path) =
+            explicit_state_db_path(std::env::var(STATE_DB_PATH_ENV_VAR).ok().as_deref())
+        {
+            return Ok(path);
+        }
+
         Ok(Self::default_base_dir()?.join("state.db"))
     }
 
@@ -1115,5 +1165,67 @@ mod tests {
         };
 
         assert!(!unhealthy_result.is_healthy());
+    }
+
+    #[test]
+    fn test_explicit_state_db_path_parses_trimmed_values() {
+        assert_eq!(
+            explicit_state_db_path(Some(" /tmp/agent-harbor-state.db ")),
+            Some(PathBuf::from("/tmp/agent-harbor-state.db"))
+        );
+        assert_eq!(explicit_state_db_path(Some("   ")), None);
+        assert_eq!(explicit_state_db_path(None), None);
+    }
+
+    #[test]
+    fn test_explicit_instance_name_parses_and_sanitizes() {
+        assert_eq!(
+            explicit_instance_name(Some(" agents-first-codex6 ")),
+            Some("agents-first-codex6".to_string())
+        );
+        assert_eq!(
+            explicit_instance_name(Some("prod instance!*")),
+            Some("prod_instance__".to_string())
+        );
+        assert_eq!(explicit_instance_name(Some("   ")), None);
+        assert_eq!(explicit_instance_name(None), None);
+    }
+
+    #[test]
+    fn test_default_base_dir_uses_instance_namespace_independent_of_dev_mode() {
+        let prev_instance = std::env::var(INSTANCE_NAME_ENV_VAR).ok();
+        let prev_dev_mode = std::env::var("AH_DEV_MODE").ok();
+
+        unsafe {
+            std::env::set_var(INSTANCE_NAME_ENV_VAR, "agents-first-codex6");
+            std::env::remove_var("AH_DEV_MODE");
+        }
+        let base_no_dev = Database::default_base_dir().expect("base dir without dev mode");
+
+        unsafe {
+            std::env::set_var("AH_DEV_MODE", "1");
+        }
+        let base_with_dev = Database::default_base_dir().expect("base dir with dev mode");
+
+        assert_eq!(
+            base_no_dev, base_with_dev,
+            "instance namespace should be stable regardless of AH_DEV_MODE"
+        );
+        assert!(
+            base_with_dev.to_string_lossy().contains("instance-agents-first-codex6"),
+            "instance namespace segment should be present in base dir: {}",
+            base_with_dev.display()
+        );
+
+        unsafe {
+            match prev_instance {
+                Some(value) => std::env::set_var(INSTANCE_NAME_ENV_VAR, value),
+                None => std::env::remove_var(INSTANCE_NAME_ENV_VAR),
+            }
+            match prev_dev_mode {
+                Some(value) => std::env::set_var("AH_DEV_MODE", value),
+                None => std::env::remove_var("AH_DEV_MODE"),
+            }
+        }
     }
 }

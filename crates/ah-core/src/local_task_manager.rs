@@ -1315,6 +1315,32 @@ fn unique_task_manager_socket_path() -> std::path::PathBuf {
     socket_dir().join(format!("task-manager-{}-{}.sock", pid, nonce))
 }
 
+fn inherited_xdg_state_home(
+    original_home: Option<&str>,
+    explicit_xdg_state_home: Option<&str>,
+    real_home: Option<&Path>,
+) -> Option<PathBuf> {
+    let explicit = explicit_xdg_state_home
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if explicit.is_some() {
+        return explicit;
+    }
+
+    let original_home = original_home
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    let real_home = real_home?;
+
+    if original_home == real_home {
+        return None;
+    }
+
+    Some(original_home.join(".local").join("state"))
+}
+
 const TMUX_TASKS_WINDOW_TITLE: &str = "ah-tasks";
 const TMUX_TASKS_WINDOW_BG_STYLE: &str = "bg=colour238";
 const TMUX_TASKS_HISTORY_LIMIT: &str = "200000";
@@ -1773,6 +1799,7 @@ where
         let recorder_senders = Arc::clone(&self.recorder_senders);
         let stop_requested_sessions = Arc::clone(&self.stop_requested_sessions);
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
+        let db_manager = self.db_manager.clone();
 
         // Start the accept loop
         let handle = tokio::spawn(async move {
@@ -1783,6 +1810,7 @@ where
                 recorder_senders,
                 stop_requested_sessions,
                 accept_loop_running,
+                db_manager,
             )
             .await;
         });
@@ -1804,6 +1832,7 @@ where
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
         accept_loop_running: Arc<Mutex<bool>>,
+        db_manager: DatabaseManager,
     ) {
         // Accept connections and spawn handlers concurrently so multiple sessions can stream
         // events at the same time.
@@ -1826,6 +1855,7 @@ where
                     let status_watchers = Arc::clone(&status_watchers);
                     let recorder_senders = Arc::clone(&recorder_senders);
                     let stop_requested_sessions = Arc::clone(&stop_requested_sessions);
+                    let db_manager = db_manager.clone();
 
                     // Handle this connection concurrently by spawning a new task
                     tokio::spawn(Self::handle_recorder_connection(
@@ -1834,6 +1864,7 @@ where
                         status_watchers,
                         recorder_senders,
                         stop_requested_sessions,
+                        Some(db_manager),
                     ));
                 }
                 Some(Err(e)) => {
@@ -1886,6 +1917,7 @@ where
         status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
+        db_manager: Option<DatabaseManager>,
     ) {
         // First, read the session ID (length-prefixed)
         let session_id = match Self::read_session_id(&mut stream).await {
@@ -1943,6 +1975,13 @@ where
         }
 
         let sender = sender.unwrap();
+        sync_local_session_status(
+            db_manager.as_ref(),
+            &status_watchers,
+            &session_id,
+            TaskState::Running,
+        )
+        .await;
         let mut pty_lines = PtyLineExtractor::default();
         let mut pty_classifier = PtyStatusClassifier::new(TaskState::Running);
         let mut exit_status_reported = false;
@@ -2024,12 +2063,13 @@ where
                                     guard.remove(&session_id);
                                 }
                             }
-                            // Update the watch channel so lagged receivers can recover
-                            if let Ok(watchers) = status_watchers.lock() {
-                                if let Some(watch_tx) = watchers.get(&session_id) {
-                                    let _ = watch_tx.send(*status);
-                                }
-                            }
+                            sync_local_session_status(
+                                db_manager.as_ref(),
+                                &status_watchers,
+                                &session_id,
+                                *status,
+                            )
+                            .await;
                         }
                         let _ = sender.send(task_event);
                     }
@@ -2077,11 +2117,13 @@ where
                                 prev_line = %prev_for_diag,
                                 "PTY status transition (full line)"
                             );
-                            if let Ok(watchers) = status_watchers.lock() {
-                                if let Some(watch_tx) = watchers.get(&session_id) {
-                                    let _ = watch_tx.send(new_state);
-                                }
-                            }
+                            sync_local_session_status(
+                                db_manager.as_ref(),
+                                &status_watchers,
+                                &session_id,
+                                new_state,
+                            )
+                            .await;
                             let _ = sender.send(SessionEvent::Status {
                                 status: new_state,
                                 ts: Utc::now(),
@@ -2129,11 +2171,13 @@ where
                                 prev_line = %prev_for_diag,
                                 "PTY status transition (partial line)"
                             );
-                            if let Ok(watchers) = status_watchers.lock() {
-                                if let Some(watch_tx) = watchers.get(&session_id) {
-                                    let _ = watch_tx.send(new_state);
-                                }
-                            }
+                            sync_local_session_status(
+                                db_manager.as_ref(),
+                                &status_watchers,
+                                &session_id,
+                                new_state,
+                            )
+                            .await;
                             let _ = sender.send(SessionEvent::Status {
                                 status: new_state,
                                 ts: Utc::now(),
@@ -2216,11 +2260,13 @@ where
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
-                        if let Ok(watchers) = status_watchers.lock() {
-                            if let Some(watch_tx) = watchers.get(&session_id) {
-                                let _ = watch_tx.send(status);
-                            }
-                        }
+                        sync_local_session_status(
+                            db_manager.as_ref(),
+                            &status_watchers,
+                            &session_id,
+                            status,
+                        )
+                        .await;
                         let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
@@ -2295,11 +2341,13 @@ where
                             tool_execution_id: None,
                             ts: Utc::now(),
                         });
-                        if let Ok(watchers) = status_watchers.lock() {
-                            if let Some(watch_tx) = watchers.get(&session_id) {
-                                let _ = watch_tx.send(status);
-                            }
-                        }
+                        sync_local_session_status(
+                            db_manager.as_ref(),
+                            &status_watchers,
+                            &session_id,
+                            status,
+                        )
+                        .await;
                         let _ = sender.send(SessionEvent::Status {
                             status,
                             ts: Utc::now(),
@@ -2381,6 +2429,8 @@ where
                 tool_execution_id: None,
                 ts: Utc::now(),
             });
+            sync_local_session_status(db_manager.as_ref(), &status_watchers, &session_id, status)
+                .await;
             let _ = sender.send(SessionEvent::Status {
                 status,
                 ts: Utc::now(),
@@ -2411,6 +2461,63 @@ where
         stream.read_exact(&mut id_buf).await?;
 
         String::from_utf8(id_buf).map_err(|e| anyhow::anyhow!("Invalid UTF-8 in session ID: {}", e))
+    }
+}
+
+fn local_session_status_for_task_state(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Draft | TaskState::Queued | TaskState::Provisioning => "created",
+        TaskState::Running | TaskState::Resuming | TaskState::Stopping => "running",
+        TaskState::Pausing | TaskState::Paused => "paused",
+        TaskState::Stopped | TaskState::Cancelled => "cancelled",
+        TaskState::Completed | TaskState::Merged => "completed",
+        TaskState::Failed => "failed",
+    }
+}
+
+fn local_session_status_ended_at(state: TaskState) -> Option<String> {
+    matches!(
+        state,
+        TaskState::Stopped
+            | TaskState::Completed
+            | TaskState::Failed
+            | TaskState::Cancelled
+            | TaskState::Merged
+    )
+    .then(|| Utc::now().to_rfc3339())
+}
+
+async fn sync_local_session_status(
+    db_manager: Option<&DatabaseManager>,
+    status_watchers: &Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
+    session_id: &str,
+    status: TaskState,
+) {
+    if let Ok(watchers) = status_watchers.lock() {
+        if let Some(watch_tx) = watchers.get(session_id) {
+            let _ = watch_tx.send(status);
+        }
+    }
+
+    let Some(db_manager) = db_manager else {
+        return;
+    };
+
+    let ended_at = local_session_status_ended_at(status);
+    if let Err(error) = db_manager
+        .update_session_status(
+            session_id,
+            local_session_status_for_task_state(status),
+            ended_at.as_deref(),
+        )
+        .await
+    {
+        tracing::warn!(
+            session_id = %session_id,
+            status = local_session_status_for_task_state(status),
+            error = %error,
+            "Failed to persist local session status"
+        );
     }
 }
 
@@ -2973,17 +3080,43 @@ where
         // These are intentionally explicit to avoid passing the entire environment through to tmux,
         // but still cover common agent CLIs and auth flows.
 
+        let launch_home = std::env::var("HOME").ok();
+        let real_home = crate::user_home::resolve_real_user_home();
+
         // Resolve the real user HOME from the OS passwd database, not from $HOME.
         // When Agent Harbor is launched inside a sandboxed environment (e.g., Claude Code
         // sets HOME to its agent sandbox), $HOME points to the sandbox directory rather
         // than the real OS user home. Forwarding the real home ensures agent CLIs can
         // find their stored credentials and that build_home_dir() in start.rs creates
         // agent homes under the correct ~/.agent-harbor/.
-        if let Some(real_home) = crate::user_home::resolve_real_user_home() {
+        if let Some(real_home) = real_home.as_ref() {
             push_env("HOME", real_home.to_string_lossy().to_string());
-        } else if let Ok(env_home) = std::env::var("HOME") {
+        } else if let Some(env_home) = launch_home.clone() {
             // Fall back to $HOME if passwd lookup fails entirely.
             push_env("HOME", env_home);
+        }
+
+        // Preserve the launcher's state root when HOME is rewritten for credentials. Without
+        // this, short-lived launchers such as `ah task create` create the session row under the
+        // sandbox HOME, but `ah agent record` reopens the database under the real HOME and the
+        // session status appears stuck at `created`.
+        if let Some(state_home) = inherited_xdg_state_home(
+            launch_home.as_deref(),
+            std::env::var("XDG_STATE_HOME").ok().as_deref(),
+            real_home.as_deref(),
+        ) {
+            push_env("XDG_STATE_HOME", state_home.to_string_lossy().to_string());
+        }
+
+        // Pin recorder-side session updates to the launcher's exact SQLite file.
+        // Prepared exec workspaces can resolve a different dev-mode worktree suffix,
+        // so HOME/XDG_STATE_HOME alone is not enough to keep parent and child writes
+        // in the same local state database.
+        if let Ok(state_db_path) = ah_local_db::Database::default_path() {
+            push_env(
+                ah_local_db::STATE_DB_PATH_ENV_VAR,
+                state_db_path.to_string_lossy().to_string(),
+            );
         }
 
         for key in [
@@ -4031,13 +4164,16 @@ mod tests {
     };
     use crate::SessionEvent;
     use crate::agent_executor::AgentExecutor;
+    use crate::db::DatabaseManager;
     use crate::task_manager::TaskManager;
     use crate::task_manager_wire::TaskManagerMessage;
     use ah_domain_types::TaskState;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use ah_local_db::{Database, PoolConfig, SessionStore, TenantContext, models::SessionRecord};
     use ah_mux_core::{
         CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
     };
+    use chrono::Utc;
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -4108,6 +4244,26 @@ mod tests {
                 std::env::remove_var(self.key);
             }
         }
+    }
+
+    #[test]
+    fn inherited_xdg_state_home_prefers_launcher_home_when_home_is_rewritten() {
+        let mut log =
+            TestLog::new("inherited_xdg_state_home_prefers_launcher_home_when_home_is_rewritten");
+
+        let inherited = super::inherited_xdg_state_home(
+            Some("/tmp/ah-launcher-home"),
+            None,
+            Some(std::path::Path::new("/home/georgizlatarev")),
+        );
+        let _ = writeln!(log.file, "inherited={inherited:?}");
+
+        assert_eq!(
+            inherited,
+            Some(std::path::PathBuf::from(
+                "/tmp/ah-launcher-home/.local/state"
+            ))
+        );
     }
 
     #[test]
@@ -5634,6 +5790,7 @@ mod tests {
         let _ah_var = EnvVarGuard::new("AH_TEST_ENV", Some("ah-test-value"));
         let _home = EnvVarGuard::new("HOME", Some("/tmp/ah-test-home"));
         let _xdg_config = EnvVarGuard::new("XDG_CONFIG_HOME", Some("/tmp/ah-test-config"));
+        let _xdg_state = EnvVarGuard::new("XDG_STATE_HOME", Some("/tmp/ah-test-state"));
         let _claude_var = EnvVarGuard::new("CLAUDE_TEST_ENV", Some("claude-test-value"));
         let _dbus = EnvVarGuard::new(
             "DBUS_SESSION_BUS_ADDRESS",
@@ -5787,9 +5944,16 @@ mod tests {
         let _ = writeln!(log.file, "split_env: {split_env:?}");
 
         let contains = |env: &[(String, String)], key: &str| env.iter().any(|(k, _)| k == key);
+        let env_value = |env: &[(String, String)], key: &str| -> Option<String> {
+            env.iter().find_map(|(k, v)| (k == key).then(|| v.clone()))
+        };
 
         let window_env = window_env.expect("window env should be set");
         let split_env = split_env.expect("split env should be set");
+        let expected_db_path = ah_local_db::Database::default_path()
+            .expect("resolve launcher db path")
+            .to_string_lossy()
+            .into_owned();
         assert!(
             contains(&window_env, "OPENAI_API_KEY"),
             "window env missing OPENAI_API_KEY"
@@ -5845,6 +6009,24 @@ mod tests {
             "window env missing DISPLAY"
         );
         assert!(contains(&split_env, "DISPLAY"), "split env missing DISPLAY");
+        assert!(
+            contains(&window_env, ah_local_db::STATE_DB_PATH_ENV_VAR),
+            "window env missing {}",
+            ah_local_db::STATE_DB_PATH_ENV_VAR
+        );
+        assert!(
+            contains(&split_env, ah_local_db::STATE_DB_PATH_ENV_VAR),
+            "split env missing {}",
+            ah_local_db::STATE_DB_PATH_ENV_VAR
+        );
+        assert_eq!(
+            env_value(&window_env, ah_local_db::STATE_DB_PATH_ENV_VAR),
+            Some(expected_db_path.clone())
+        );
+        assert_eq!(
+            env_value(&split_env, ah_local_db::STATE_DB_PATH_ENV_VAR),
+            Some(expected_db_path)
+        );
     }
 
     /// Verifies that prefer_user_bin_dirs_in_path() promotes the user's
@@ -5983,6 +6165,7 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
                 std::sync::Arc::clone(&stop_requested),
+                None,
             ),
         );
 
@@ -6016,6 +6199,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recorder_connection_persists_session_status_to_db() {
+        let mut log = TestLog::new("recorder_connection_persists_session_status_to_db");
+
+        let temp_dir = tempfile::TempDir::new().expect("temp db dir");
+        let db_path = temp_dir.path().join("state.db");
+        let db_url = format!("sqlite:{}", db_path.display());
+        let db_manager = DatabaseManager::with_path(&db_url).await.expect("open db manager");
+        let db = Database::open(&db_url, &PoolConfig::default()).await.expect("open db");
+        let tenant = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant);
+
+        let session_id = "persisted-session-status".to_string();
+        db_manager
+            .create_session(&SessionRecord {
+                id: session_id.clone(),
+                task_id: None,
+                repo_id: None,
+                workspace_id: None,
+                agent_id: None,
+                runtime_id: None,
+                multiplexer_kind: Some("tmux".to_string()),
+                mux_session: Some("ah".to_string()),
+                mux_window: Some(1),
+                pane_left: Some("%1".to_string()),
+                pane_right: None,
+                pid_agent: None,
+                status: "created".to_string(),
+                log_path: None,
+                workspace_path: Some("/tmp/ah-test-workspace".to_string()),
+                started_at: Utc::now().to_rfc3339(),
+                ended_at: None,
+                agent_config: None,
+                runtime_config: None,
+            })
+            .await
+            .expect("insert session");
+
+        let (server, mut client) = tokio::net::UnixStream::pair().expect("unix pair");
+        let (tx, _rx) = tokio::sync::broadcast::channel::<crate::task_manager::SessionEvent>(16);
+        let event_senders = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::from([(session_id.clone(), tx)]),
+        ));
+        let recorder_senders =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let stop_requested = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashSet::<String>::new(),
+        ));
+
+        let handler = tokio::spawn(
+            super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
+                Box::new(server),
+                std::sync::Arc::clone(&event_senders),
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+                std::sync::Arc::clone(&recorder_senders),
+                std::sync::Arc::clone(&stop_requested),
+                Some(db_manager.clone()),
+            ),
+        );
+
+        client
+            .write_all(&(session_id.len() as u32).to_le_bytes())
+            .await
+            .expect("write len");
+        client.write_all(session_id.as_bytes()).await.expect("write id");
+
+        let running = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let current = session_store
+                    .get(&session_id)
+                    .await
+                    .expect("load running session")
+                    .expect("session present");
+                let _ = writeln!(log.file, "intermediate status: {}", current.status);
+                if current.status == "running" {
+                    break current;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("running status timeout");
+        assert_eq!(running.status, "running");
+        assert!(
+            running.ended_at.is_none(),
+            "running session should not be ended"
+        );
+
+        client
+            .write_all(&TaskManagerMessage::ExitStatus(0).to_length_prefixed_bytes())
+            .await
+            .expect("write exit status");
+        drop(client);
+        handler.await.expect("handler join");
+
+        let completed = session_store
+            .get(&session_id)
+            .await
+            .expect("load completed session")
+            .expect("session present after completion");
+        let _ = writeln!(
+            log.file,
+            "completed status: {} ended_at={:?}",
+            completed.status, completed.ended_at
+        );
+        assert_eq!(completed.status, "completed");
+        assert!(
+            completed.ended_at.is_some(),
+            "completed session should persist ended_at"
+        );
+    }
+
+    #[tokio::test]
     async fn stop_requested_exit_maps_to_cancelled() {
         let mut log = TestLog::new("stop_requested_exit_maps_to_cancelled");
 
@@ -6040,6 +6335,7 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
                 std::sync::Arc::clone(&stop_requested),
+                None,
             ),
         );
 
@@ -6104,6 +6400,7 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
                 std::sync::Arc::clone(&stop_requested),
+                None,
             ),
         );
 
@@ -6182,6 +6479,7 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
                 std::sync::Arc::clone(&stop_requested),
+                None,
             ),
         );
 
@@ -6418,6 +6716,7 @@ mod tests {
                 std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 std::sync::Arc::clone(&recorder_senders),
                 std::sync::Arc::clone(&stop_requested),
+                None,
             ),
         );
 

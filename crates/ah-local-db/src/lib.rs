@@ -50,7 +50,8 @@ impl Error {
 
 /// Database connection and management.
 pub use connection::{
-    Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig, SslMode,
+    Database, DatabaseBackend, HealthCheckResult, PoolConfig, PoolStats, PostgresConfig,
+    STATE_DB_PATH_ENV_VAR, SslMode,
 };
 
 /// Database models and operations.

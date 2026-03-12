@@ -56,6 +56,7 @@
 
 use crate::Settings;
 use crate::settings::{KeyboardOperation, KeyboardShortcut};
+use crate::view::text_utils::sanitize_display_text;
 use crate::view_model::autocomplete::{AutocompleteAcceptance, InlineAutocomplete};
 use crate::view_model::input::{InputMinorMode, minor_modes};
 use crate::view_model::task_entry::{
@@ -67,6 +68,7 @@ use crate::view_model::{
     TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
     TaskMetadataViewModel,
 };
+use ah_core::DatabaseManager;
 use ah_core::agent_executor::{AgentExecutor, ah_full_path};
 use ah_core::branches_enumerator::BranchesEnumerator;
 use ah_core::repositories_enumerator::RepositoriesEnumerator;
@@ -78,6 +80,7 @@ use ah_domain_types::{
     DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT, DeliveryStatus,
     DraftTask, TaskExecution, TaskInfo, TaskState,
 };
+use ah_local_db::{RepoStore, SessionRecord, SessionStore, TaskLaunchParamsStore, TenantContext};
 use ah_workflows::WorkspaceWorkflowsEnumerator;
 use chrono;
 use crossbeam_channel::Sender as UiSender;
@@ -101,11 +104,13 @@ type RepositoryLoadResult = (
     std::collections::HashMap<String, (String, String)>,
     Vec<ah_domain_types::Repository>,
 );
+type LocalSessionRefreshResult = Vec<DiscoveredLocalSession>;
 
 const ESC_CONFIRMATION_MESSAGE: &str = "Press Esc again to quit";
 const REPOSITORY_PATH_HINT_MESSAGE: &str = "Tip: type any directory path and press Enter to use it";
 const AUTO_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const AGENTS_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const LOCAL_SESSION_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const TMUX_SHARED_TASKS_WINDOW_TITLE: &str = "ah-tasks";
 const TMUX_TASK_WINDOW_PREFIX: &str = "ah-task-";
 // Column width for labels in the Task Info modal so that values line up
@@ -145,6 +150,14 @@ static MODAL_NAVIGATION_MODE: InputMinorMode = InputMinorMode::new(&[
     KeyboardOperation::IncrementValue,
     KeyboardOperation::DecrementValue,
 ]);
+
+#[derive(Debug, Clone)]
+struct DiscoveredLocalSession {
+    session_id: String,
+    task_execution: TaskExecution,
+    pane_id: Option<String>,
+    window_target: Option<String>,
+}
 
 // Minor mode for model selection dialogs (navigation, count adjustment, and text input)
 static MODEL_SELECTION_MODE: InputMinorMode = InputMinorMode::new(&[
@@ -2738,6 +2751,39 @@ impl ViewModel {
             ))
         };
 
+        let focus_window_target = |window_target: &str| -> Result<(), String> {
+            let switch_output = Self::tmux_command()
+                .args(["switch-client", "-t", window_target])
+                .output()
+                .map_err(|err| {
+                    format!(
+                        "Failed to execute tmux switch-client -t {}: {}",
+                        window_target, err
+                    )
+                })?;
+
+            if switch_output.status.success() {
+                return Ok(());
+            }
+
+            let stderr = String::from_utf8_lossy(&switch_output.stderr).trim().to_string();
+            let stderr_lc = stderr.to_ascii_lowercase();
+            if stderr_lc.contains("no current client") || stderr_lc.contains("no client") {
+                // Detached/no-client case: still attempt direct window selection.
+                return tmux_ok(&["select-window", "-t", window_target]);
+            }
+
+            Err(format!(
+                "tmux switch-client -t {} failed: {}",
+                window_target,
+                if stderr.is_empty() {
+                    "unknown error"
+                } else {
+                    &stderr
+                }
+            ))
+        };
+
         let window_zoomed_flag = || -> Result<bool, String> {
             match tmux_stdout(&["display-message", "-p", "#{window_zoomed_flag}"])?.as_str() {
                 "1" => Ok(true),
@@ -2779,6 +2825,21 @@ impl ViewModel {
         // When tasks are launched in split-view mode, there may be no task-specific window name,
         // so we fall back to locating the pane by matching the (recorded) session IDs in the
         // pane start command.
+        let pane_window_target = |pane_id: &str| -> Result<Option<String>, String> {
+            let output = tmux_stdout(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane_id,
+                "#{session_name}:#{window_index}",
+            ])?;
+            let output = output.trim();
+            if output.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(output.to_string()))
+        };
+
         let find_pane_for_session_in_window = |window_target: &str,
                                                desired_session_id: &str|
          -> Result<Option<String>, String> {
@@ -2986,6 +3047,139 @@ impl ViewModel {
         for id in &session_ids {
             if !match_terms.contains(id) {
                 match_terms.push(id.clone());
+            }
+        }
+
+        if let Some(desired_session_id) = focused_session_id.as_deref() {
+            if let Some((db_window_target, db_pane_id)) =
+                lookup_session_focus_target_from_local_db(desired_session_id)
+            {
+                let target_session =
+                    db_window_target.split(':').next().unwrap_or("").trim().to_string();
+                if !target_session.is_empty()
+                    && switch_client_to_session(&target_session).is_ok()
+                    && focus_window_target(&db_window_target).is_ok()
+                    && match db_pane_id.as_deref() {
+                        Some(pane_id) => Self::tmux_command()
+                            .args(["select-pane", "-t", pane_id])
+                            .output()
+                            .is_ok_and(|output| output.status.success()),
+                        None => true,
+                    }
+                {
+                    self.status_bar.error_message = None;
+                    let mut msg = "Focused task pane".to_string();
+                    if dashboard_mouse_handoff {
+                        msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
+                    }
+                    self.status_bar.status_message = Some(msg);
+                    if should_zoom {
+                        let _ = ensure_zoomed_single_pane_view();
+                    } else {
+                        let _ = ensure_unzoomed();
+                    }
+                    self.needs_redraw = true;
+                    tracing::debug!(
+                        task_id = %task_id,
+                        session_id = %desired_session_id,
+                        window_target = %db_window_target,
+                        pane_id = ?db_pane_id,
+                        "focus_task_window: Tier 1.35 — focused via local-db session target"
+                    );
+                    return true;
+                }
+            }
+
+            let known_pane_id = self
+                .discovered_local_session_panes
+                .get(desired_session_id)
+                .cloned()
+                .or_else(|| lookup_session_pane_from_local_db(desired_session_id));
+
+            let known_window_target = self
+                .discovered_local_session_windows
+                .get(desired_session_id)
+                .cloned()
+                .or_else(|| lookup_session_window_from_local_db(desired_session_id));
+
+            if let Some(known_window_target) = known_window_target {
+                let target_session =
+                    known_window_target.split(':').next().unwrap_or("").trim().to_string();
+                if !target_session.is_empty()
+                    && switch_client_to_session(&target_session).is_ok()
+                    && focus_window_target(&known_window_target).is_ok()
+                {
+                    self.status_bar.error_message = None;
+                    let mut msg = "Focused task window".to_string();
+                    if dashboard_mouse_handoff {
+                        msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
+                    }
+                    self.status_bar.status_message = Some(msg);
+                    if should_zoom {
+                        let _ = ensure_zoomed_single_pane_view();
+                    } else {
+                        let _ = ensure_unzoomed();
+                    }
+                    self.needs_redraw = true;
+                    tracing::debug!(
+                        task_id = %task_id,
+                        session_id = %desired_session_id,
+                        window_target = %known_window_target,
+                        "focus_task_window: Tier 1.4 — focused window via discovered session window cache"
+                    );
+                    return true;
+                }
+            }
+
+            if let Some(known_pane_id) = known_pane_id {
+                self.discovered_local_session_panes
+                    .insert(desired_session_id.to_string(), known_pane_id.clone());
+
+                match pane_window_target(&known_pane_id) {
+                    Ok(Some(window_target)) => {
+                        let target_session =
+                            window_target.split(':').next().unwrap_or("").trim().to_string();
+                        if !target_session.is_empty()
+                            && switch_client_to_session(&target_session).is_ok()
+                            && focus_window_target(&window_target).is_ok()
+                            && Self::tmux_command()
+                                .args(["select-pane", "-t", &known_pane_id])
+                                .output()
+                                .is_ok_and(|output| output.status.success())
+                        {
+                            self.status_bar.error_message = None;
+                            let mut msg = "Focused task pane".to_string();
+                            if dashboard_mouse_handoff {
+                                msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
+                            }
+                            self.status_bar.status_message = Some(msg);
+                            if should_zoom {
+                                let _ = ensure_zoomed_single_pane_view();
+                            } else {
+                                let _ = ensure_unzoomed();
+                            }
+                            self.needs_redraw = true;
+                            tracing::debug!(
+                                task_id = %task_id,
+                                session_id = %desired_session_id,
+                                pane_id = %known_pane_id,
+                                window_target = %window_target,
+                                "focus_task_window: Tier 1.5 — focused pane via cached/db session pane"
+                            );
+                            return true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(
+                            task_id = %task_id,
+                            session_id = %desired_session_id,
+                            pane_id = %known_pane_id,
+                            error = %error,
+                            "focus_task_window: Tier 1.5 window lookup failed"
+                        );
+                    }
+                }
             }
         }
 
@@ -4464,8 +4658,14 @@ pub struct ViewModel {
     pub loading_repositories: bool,
     pub loading_branches: bool,
     pub loading_models: bool,
+    loading_local_sessions: bool,
     last_agents_refresh_at: Option<Instant>,
     agents_refresh_interval: Duration,
+    last_local_sessions_refresh_at: Option<Instant>,
+    local_sessions_refresh_interval: Duration,
+    discovered_local_session_ids: std::collections::HashSet<String>,
+    discovered_local_session_panes: std::collections::HashMap<String, String>,
+    discovered_local_session_windows: std::collections::HashMap<String, String>,
 
     // Service dependencies
     pub workspace_files: Arc<dyn WorkspaceFilesEnumerator>,
@@ -4528,6 +4728,7 @@ pub struct ViewModel {
     pub repositories_receiver: Option<oneshot::Receiver<RepositoryLoadResult>>,
     pub branches_receiver: Option<oneshot::Receiver<Vec<ah_domain_types::Branch>>>,
     pub agents_receiver: Option<oneshot::Receiver<Vec<AgentChoice>>>,
+    local_sessions_receiver: Option<oneshot::Receiver<LocalSessionRefreshResult>>,
     save_request_counter: u64,
     ui_tx: UiSender<Msg>,
 
@@ -4881,6 +5082,7 @@ impl ViewModel {
             repositories_receiver,
             branches_receiver,
             agents_receiver,
+            local_sessions_receiver: None,
             save_request_counter: 0,
             ui_tx: ui_tx.clone(),
 
@@ -4943,8 +5145,14 @@ impl ViewModel {
             loading_repositories: false,
             loading_branches: false,
             loading_models: false,
+            loading_local_sessions: false,
             last_agents_refresh_at: None,
             agents_refresh_interval: AGENTS_REFRESH_INTERVAL,
+            last_local_sessions_refresh_at: None,
+            local_sessions_refresh_interval: LOCAL_SESSION_REFRESH_INTERVAL,
+            discovered_local_session_ids: std::collections::HashSet::new(),
+            discovered_local_session_panes: std::collections::HashMap::new(),
+            discovered_local_session_windows: std::collections::HashMap::new(),
 
             // Service dependencies
             workspace_files: workspace_files.clone(),
@@ -5214,6 +5422,7 @@ impl ViewModel {
             }
             Msg::Tick => {
                 self.maybe_refresh_agents_catalog();
+                self.maybe_refresh_local_sessions();
                 // Handle periodic updates (activity simulation, etc.)
                 let had_activity_changes = self.update_active_task_activities();
                 let autocomplete_changed = self.autocomplete.tick();
@@ -9321,6 +9530,25 @@ impl ViewModel {
                 }
             }
         }
+
+        if let Some(receiver) = self.local_sessions_receiver.as_mut() {
+            match receiver.try_recv() {
+                Ok(discovered_sessions) => {
+                    self.loading_local_sessions = false;
+                    self.local_sessions_receiver = None;
+                    self.last_local_sessions_refresh_at = Some(Instant::now());
+                    if self.merge_discovered_local_sessions(discovered_sessions) {
+                        self.needs_redraw = true;
+                    }
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    self.loading_local_sessions = false;
+                    self.local_sessions_receiver = None;
+                    self.last_local_sessions_refresh_at = Some(Instant::now());
+                }
+            }
+        }
     }
 
     fn trigger_agents_catalog_refresh(&mut self) {
@@ -9383,6 +9611,177 @@ impl ViewModel {
         }
 
         self.trigger_agents_catalog_refresh();
+    }
+
+    fn supports_local_session_auto_discovery(&self) -> bool {
+        let description = self.task_manager.description();
+
+        // M1 expects dashboard parity for externally-controlled local sessions,
+        // including dashboards running through the local REST bridge.
+        description.starts_with("Local Task Manager")
+            || description.starts_with("REST API Task Manager")
+    }
+
+    fn maybe_refresh_local_sessions(&mut self) {
+        if !self.supports_local_session_auto_discovery() || self.loading_local_sessions {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+
+        if let Some(last_refresh) = self.last_local_sessions_refresh_at {
+            if last_refresh.elapsed() < self.local_sessions_refresh_interval {
+                return;
+            }
+        }
+
+        let (sender, receiver) = oneshot::channel();
+        let activity_rows = self.settings.activity_rows();
+        self.loading_local_sessions = true;
+        self.local_sessions_receiver = Some(receiver);
+
+        tokio::spawn(async move {
+            let discovered_sessions = load_discovered_local_sessions(activity_rows).await;
+            let _ = sender.send(discovered_sessions);
+        });
+    }
+
+    fn merge_discovered_local_sessions(
+        &mut self,
+        discovered_sessions: Vec<DiscoveredLocalSession>,
+    ) -> bool {
+        let mut added_any = false;
+        let mut updated_any = false;
+
+        for discovered in discovered_sessions {
+            let session_id = discovered.session_id.clone();
+            if let Some(pane_id) = discovered.pane_id.clone() {
+                self.discovered_local_session_panes.insert(session_id.clone(), pane_id);
+            }
+            if let Some(window_target) = discovered.window_target.clone() {
+                self.discovered_local_session_windows.insert(session_id.clone(), window_target);
+            }
+            if let Some(task_id) = self.find_task_id_for_session(&session_id) {
+                updated_any |= self.update_task_card_for_session(
+                    &task_id,
+                    &session_id,
+                    &discovered.task_execution,
+                );
+                continue;
+            }
+
+            let task_card =
+                create_task_card_from_execution(discovered.task_execution.clone(), &self.settings);
+            self.task_cards.insert(0, Arc::new(Mutex::new(task_card)));
+            self.task_session_ids.insert(session_id.clone(), vec![session_id.clone()]);
+            self.task_focus_session_cursor.insert(session_id.clone(), 0);
+            self.discovered_local_session_ids.insert(session_id);
+            added_any = true;
+        }
+
+        if added_any || updated_any {
+            self.rebuild_task_search_filter();
+        }
+        if added_any {
+            self.needs_full_clear = true;
+        }
+
+        added_any || updated_any
+    }
+
+    fn find_task_id_for_session(&self, session_id: &str) -> Option<String> {
+        self.task_session_ids.iter().find_map(|(task_id, session_ids)| {
+            session_ids.iter().any(|known| known == session_id).then(|| task_id.clone())
+        })
+    }
+
+    fn update_task_card_for_session(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+        refreshed_execution: &TaskExecution,
+    ) -> bool {
+        let session_count = self.task_session_ids.get(task_id).map_or(0, std::vec::Vec::len);
+        if session_count > 1 {
+            tracing::debug!(
+                task_id = %task_id,
+                session_id = %session_id,
+                session_count,
+                "Skipping partial dashboard refresh for multi-session task"
+            );
+            return false;
+        }
+
+        self.update_task_card_from_execution(task_id, refreshed_execution)
+    }
+
+    fn update_task_card_from_execution(
+        &mut self,
+        task_id: &str,
+        refreshed_execution: &TaskExecution,
+    ) -> bool {
+        let Some(task_card_arc) = self
+            .task_cards
+            .iter()
+            .find(|task_card| task_card.lock().is_ok_and(|card| card.id == task_id))
+        else {
+            return false;
+        };
+
+        let Ok(mut existing_card) = task_card_arc.lock() else {
+            return false;
+        };
+
+        let show_logs = existing_card.show_logs;
+        let focus_element = existing_card.focus_element;
+        let launch_command = existing_card.launch_command.clone();
+        let battle_complete = existing_card.battle_complete;
+        let arena_originated = existing_card.arena_originated;
+        let previous_task = existing_card.task.clone();
+        let previous_models = existing_card.metadata.models.clone();
+        let previous_agent = existing_card.info.agent.clone();
+        let previous_model = existing_card.info.model.clone();
+        let previous_arena = existing_card.arena.clone();
+        let refreshed =
+            create_task_card_from_execution(refreshed_execution.clone(), &self.settings);
+
+        existing_card.task.repository = refreshed.task.repository;
+        existing_card.task.branch = refreshed.task.branch;
+        if !refreshed.task.agents.is_empty() {
+            existing_card.task.agents = refreshed.task.agents;
+        }
+        existing_card.task.state = refreshed.task.state;
+        existing_card.task.timestamp = refreshed.task.timestamp;
+        existing_card.task.activity = refreshed.task.activity;
+        existing_card.task.delivery_status = refreshed.task.delivery_status;
+        existing_card.task.working_dir = refreshed.task.working_dir;
+        existing_card.task.id = previous_task.id;
+        existing_card.title = refreshed.title;
+        existing_card.metadata = refreshed.metadata;
+        if existing_card.metadata.models.is_empty() && !previous_models.is_empty() {
+            existing_card.metadata.models = previous_models;
+        }
+        existing_card.info = refreshed.info;
+        if existing_card.info.agent.is_none() {
+            existing_card.info.agent = previous_agent;
+        }
+        if existing_card.info.model.is_none() {
+            existing_card.info.model = previous_model;
+        }
+        existing_card.card_type = refreshed.card_type;
+        existing_card.recent_output = refreshed.recent_output;
+        existing_card.arena = refreshed.arena.or(previous_arena);
+        existing_card.started_at = refreshed.started_at;
+        existing_card.stopped_at = refreshed.stopped_at;
+        existing_card.show_logs = show_logs;
+        existing_card.focus_element = focus_element;
+        existing_card.launch_command = launch_command;
+        existing_card.battle_complete = battle_complete;
+        existing_card.arena_originated = arena_originated;
+        existing_card.needs_redraw = true;
+
+        true
     }
 
     pub fn set_agents_refresh_interval(&mut self, interval: Duration) {
@@ -11237,6 +11636,16 @@ impl ViewModel {
             self.task_session_ids
                 .insert(task_execution.id.clone(), vec![task_execution.id.clone()]);
         }
+
+        if self.supports_local_session_auto_discovery() {
+            let discovered_sessions =
+                load_discovered_local_sessions(self.settings.activity_rows()).await;
+            self.last_local_sessions_refresh_at = Some(Instant::now());
+            if self.merge_discovered_local_sessions(discovered_sessions) {
+                self.needs_redraw = true;
+            }
+        }
+
         self.rebuild_task_search_filter();
 
         // UI is already updated since we pushed the cards directly
@@ -11841,6 +12250,394 @@ pub fn create_draft_card_from_task(
 }
 
 /// Create a task card from a TaskExecution
+async fn load_discovered_local_sessions(activity_rows: usize) -> LocalSessionRefreshResult {
+    let db_manager = match DatabaseManager::new().await {
+        Ok(manager) => manager,
+        Err(error) => {
+            tracing::debug!(error = %error, "Local session auto-discovery skipped: DB unavailable");
+            return Vec::new();
+        }
+    };
+    let db = db_manager.database();
+    let tenant = TenantContext::default();
+    let session_store = SessionStore::new(db.pool(), &tenant);
+    let repo_store = RepoStore::new(db.pool(), &tenant);
+    let params_store = TaskLaunchParamsStore::new(db.pool(), &tenant);
+
+    let sessions = match session_store.list().await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::warn!(error = %error, "Failed to list local sessions for dashboard auto-discovery");
+            return Vec::new();
+        }
+    };
+
+    let mut discovered = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        if let Some(snapshot) =
+            build_discovered_local_session(&repo_store, &params_store, &session, activity_rows)
+                .await
+        {
+            discovered.push(snapshot);
+        }
+    }
+
+    discovered
+}
+
+async fn build_discovered_local_session(
+    repo_store: &RepoStore<'_>,
+    params_store: &TaskLaunchParamsStore<'_>,
+    session: &SessionRecord,
+    activity_rows: usize,
+) -> Option<DiscoveredLocalSession> {
+    let launch_params = match params_store.get_by_session(&session.id).await {
+        Ok(params) => params,
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session.id,
+                error = %error,
+                "Failed to resolve launch parameters for discovered local session"
+            );
+            None
+        }
+    };
+
+    let prompt = launch_params
+        .as_ref()
+        .map(|params| params.prompt.trim())
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    let branch = launch_params
+        .as_ref()
+        .and_then(|params| params.branch.clone())
+        .unwrap_or_default();
+
+    let repository = match session.repo_id {
+        Some(repo_id) => match repo_store.get_by_id(repo_id).await {
+            Ok(Some(repo)) => {
+                repo.root_path.or(repo.remote_url).or_else(|| session.workspace_path.clone())
+            }
+            Ok(None) => session.workspace_path.clone(),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session.id,
+                    repo_id,
+                    error = %error,
+                    "Failed to resolve repository for discovered local session"
+                );
+                session.workspace_path.clone()
+            }
+        },
+        None => session.workspace_path.clone(),
+    }
+    .unwrap_or_else(|| "unknown".to_string());
+
+    let pane_id = resolve_tmux_pane_for_session(session);
+    let (output_lines, pane_live) = discover_local_session_output(session, activity_rows);
+    let has_output = !output_lines.is_empty();
+    let mut activity = Vec::new();
+    if let Some(prompt) = prompt {
+        activity.push(prompt);
+    }
+    activity.extend(output_lines);
+
+    let task_execution = TaskExecution {
+        id: session.id.clone(),
+        repository,
+        branch,
+        agents: Vec::new(),
+        state: discovered_local_session_state(session, pane_live, has_output),
+        timestamp: session.started_at.clone(),
+        activity,
+        delivery_status: Vec::new(),
+        working_dir: session.workspace_path.as_ref().map(std::path::PathBuf::from),
+    };
+
+    let window_target = if let (Some(session_name), Some(window_index)) = (
+        session.mux_session.as_deref().map(str::trim).filter(|value| !value.is_empty()),
+        session.mux_window,
+    ) {
+        Some(format!("{session_name}:{window_index}"))
+    } else {
+        None
+    };
+
+    Some(DiscoveredLocalSession {
+        session_id: session.id.clone(),
+        task_execution,
+        pane_id,
+        window_target,
+    })
+}
+
+fn discovered_local_session_state(
+    session: &SessionRecord,
+    pane_live: bool,
+    has_activity: bool,
+) -> TaskState {
+    match session.status.trim().to_ascii_lowercase().as_str() {
+        "queued" => TaskState::Queued,
+        "provisioning" => TaskState::Provisioning,
+        "running" => TaskState::Running,
+        "pausing" => TaskState::Pausing,
+        "paused" => TaskState::Paused,
+        "resuming" => TaskState::Resuming,
+        "stopping" => TaskState::Stopping,
+        "stopped" => TaskState::Stopped,
+        "completed" => TaskState::Completed,
+        "failed" => TaskState::Failed,
+        "cancelled" => TaskState::Cancelled,
+        "created" if pane_live || has_activity => TaskState::Running,
+        "created" => TaskState::Queued,
+        _ if session.ended_at.is_some() => TaskState::Stopped,
+        _ if pane_live => TaskState::Running,
+        _ => TaskState::Queued,
+    }
+}
+
+fn discover_local_session_output(
+    session: &SessionRecord,
+    activity_rows: usize,
+) -> (Vec<String>, bool) {
+    let (tmux_lines, pane_live) = capture_tmux_lines_for_session(session, activity_rows);
+    if !tmux_lines.is_empty() || pane_live {
+        return (tmux_lines, pane_live);
+    }
+
+    let log_lines = session
+        .log_path
+        .as_deref()
+        .and_then(|path| tail_sanitized_lines_from_file(std::path::Path::new(path), activity_rows))
+        .unwrap_or_default();
+
+    (log_lines, false)
+}
+
+fn capture_tmux_lines_for_session(
+    session: &SessionRecord,
+    activity_rows: usize,
+) -> (Vec<String>, bool) {
+    let Some(pane_id) = resolve_tmux_pane_for_session(session) else {
+        return (Vec::new(), false);
+    };
+
+    let pane_live = tmux_pane_is_live(&pane_id);
+    let start = format!("-{}", activity_rows.max(1));
+    let output = ViewModel::tmux_command()
+        .args(["capture-pane", "-p", "-J", "-S", &start, "-t", &pane_id])
+        .output();
+
+    let Ok(output) = output else {
+        return (Vec::new(), pane_live);
+    };
+    if !output.status.success() {
+        return (Vec::new(), pane_live);
+    }
+
+    (
+        sanitize_recent_output(&String::from_utf8_lossy(&output.stdout), activity_rows),
+        pane_live,
+    )
+}
+
+fn lookup_session_focus_target_from_local_db(session_id: &str) -> Option<(String, Option<String>)> {
+    let lookup = async move {
+        let db_manager = DatabaseManager::new().await.ok()?;
+        let tenant = TenantContext::default();
+        let session_store = SessionStore::new(db_manager.database().pool(), &tenant);
+
+        let session = if let Some(session) = session_store.get(session_id).await.ok().flatten() {
+            session
+        } else {
+            session_store
+                .list()
+                .await
+                .ok()
+                .and_then(|sessions| sessions.into_iter().find(|s| s.id == session_id))?
+        };
+
+        let mux_session = session
+            .mux_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?;
+        let mux_window = session.mux_window?;
+        let window_target = format!("{mux_session}:{mux_window}");
+        let pane_id = session
+            .pane_left
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                session
+                    .pane_right
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+
+        Some((window_target, pane_id))
+    };
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return tokio::task::block_in_place(|| handle.block_on(lookup));
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?
+        .block_on(lookup)
+}
+
+fn lookup_session_window_from_local_db(session_id: &str) -> Option<String> {
+    lookup_session_focus_target_from_local_db(session_id).map(|(window_target, _)| window_target)
+}
+
+fn lookup_session_pane_from_local_db(session_id: &str) -> Option<String> {
+    let lookup = async move {
+        let db_manager = DatabaseManager::new().await.ok()?;
+        let tenant = TenantContext::default();
+        let session_store = SessionStore::new(db_manager.database().pool(), &tenant);
+
+        // Prefer tenant-aware store access first.
+        if let Some(session) = session_store.get(session_id).await.ok().flatten() {
+            if let Some(pane) = session
+                .pane_left
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    session
+                        .pane_right
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+            {
+                return Some(pane);
+            }
+        }
+
+        // Fallback: scan visible sessions from the same store scope and match by id.
+        let sessions = session_store.list().await.ok()?;
+        let session = sessions.into_iter().find(|session| session.id == session_id)?;
+
+        session
+            .pane_left
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                session
+                    .pane_right
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+    };
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return tokio::task::block_in_place(|| handle.block_on(lookup));
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?
+        .block_on(lookup)
+}
+
+fn resolve_tmux_pane_for_session(session: &SessionRecord) -> Option<String> {
+    if let Some(pane_id) =
+        session.pane_left.as_deref().map(str::trim).filter(|value| !value.is_empty())
+    {
+        return Some(pane_id.to_string());
+    }
+
+    let output = ViewModel::tmux_command()
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_id}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let mut match_terms = vec![session.id.clone()];
+    if let Some(task_id) = &session.task_id {
+        if !match_terms.iter().any(|term| term == task_id) {
+            match_terms.push(task_id.clone());
+        }
+    }
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.splitn(5, '\t');
+        let pane_id = parts.next().unwrap_or("").trim();
+        let pane_title = parts.next().unwrap_or("");
+        let start_command = parts.next().unwrap_or("");
+        let tagged_task_id = parts.next().unwrap_or("").trim();
+        let tagged_session_id = parts.next().unwrap_or("").trim();
+
+        if pane_id.is_empty() {
+            continue;
+        }
+
+        let matched_by_tags = match_terms
+            .iter()
+            .any(|term| tagged_task_id == term || tagged_session_id == term);
+        let matched_by_text = match_terms
+            .iter()
+            .any(|term| pane_title.contains(term) || start_command.contains(term));
+
+        if matched_by_tags || matched_by_text {
+            return Some(pane_id.to_string());
+        }
+    }
+
+    None
+}
+
+fn tmux_pane_is_live(pane_id: &str) -> bool {
+    let output = ViewModel::tmux_command()
+        .args(["display-message", "-p", "-t", pane_id, "#{pane_dead}"])
+        .output();
+
+    match output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim() == "0"
+        }
+        _ => false,
+    }
+}
+
+fn tail_sanitized_lines_from_file(path: &std::path::Path, max_lines: usize) -> Option<Vec<String>> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    Some(sanitize_recent_output(&contents, max_lines))
+}
+
+fn sanitize_recent_output(raw: &str, max_lines: usize) -> Vec<String> {
+    let lines = raw
+        .lines()
+        .map(|line| sanitize_display_text(line.trim_end(), None))
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    let keep = max_lines.max(1);
+    let start = lines.len().saturating_sub(keep);
+    lines[start..].to_vec()
+}
+
 fn create_task_card_from_execution(
     task: TaskExecution,
     settings: &Settings,
@@ -11901,7 +12698,11 @@ fn create_task_card_from_execution(
         .unwrap_or((None, None));
 
     let mut info = TaskExecutionInfoViewModel {
-        working_dir: Some(task.repository.clone()),
+        working_dir: task
+            .working_dir
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .or(Some(task.repository.clone())),
         project_workspace: Some(task.repository.clone()),
         source_branch: Some(task.branch.clone()),
         agent: agent_name,
@@ -13237,6 +14038,14 @@ fn create_status_bar_view_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_core::agent_catalog::{MockAgentsEnumerator, RemoteAgentCatalog};
+    use ah_core::{
+        EmptyWorkspaceFilesEnumerator, MockWorkspaceTermsEnumerator, TaskLaunchParams,
+        TaskLaunchResult,
+    };
+    use ah_domain_types::{Branch, Repository};
+    use ah_workflows::{WorkflowCommand, WorkflowError, WorkspaceWorkflowsEnumerator};
+    use std::path::PathBuf;
 
     /// Regression test for DS-160: tests must never operate on the production
     /// tmux server.
@@ -13427,6 +14236,357 @@ mod tests {
         assert!(
             textarea.word_wrap(),
             "Draft card textarea should enable word wrap"
+        );
+    }
+
+    #[derive(Clone)]
+    struct NoopTaskManager;
+
+    #[async_trait::async_trait]
+    impl TaskManager for NoopTaskManager {
+        fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
+
+        async fn launch_task(
+            &self,
+            _params: ah_core::TaskLaunchParams,
+        ) -> ah_core::TaskLaunchResult {
+            ah_core::TaskLaunchResult::Failure {
+                error: "not used in test".to_string(),
+            }
+        }
+
+        fn task_events_receiver(
+            &self,
+            _task_id: &str,
+        ) -> tokio::sync::broadcast::Receiver<SessionEvent> {
+            let (tx, rx) = tokio::sync::broadcast::channel(1);
+            drop(tx);
+            rx
+        }
+
+        async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
+            (Vec::new(), Vec::new())
+        }
+
+        async fn save_draft_task(
+            &self,
+            _draft_id: &str,
+            _description: &str,
+            _repository: &str,
+            _branch: &str,
+            _models: &[AgentChoice],
+        ) -> SaveDraftResult {
+            SaveDraftResult::Success
+        }
+
+        async fn stop_task(&self, _task_id: &str) -> TaskStopResult {
+            TaskStopResult::Success
+        }
+
+        fn description(&self) -> &str {
+            "Local Task Manager - test"
+        }
+    }
+
+    #[derive(Clone)]
+    struct RestLikeTaskManager;
+
+    #[async_trait::async_trait]
+    impl TaskManager for RestLikeTaskManager {
+        fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
+
+        async fn launch_task(&self, _params: TaskLaunchParams) -> TaskLaunchResult {
+            TaskLaunchResult::Success {
+                session_ids: vec!["noop-rest".to_string()],
+                working_dirs: Vec::new(),
+            }
+        }
+
+        fn task_events_receiver(
+            &self,
+            _task_id: &str,
+        ) -> tokio::sync::broadcast::Receiver<SessionEvent> {
+            let (_sender, receiver) = tokio::sync::broadcast::channel(1);
+            receiver
+        }
+
+        async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
+            (Vec::new(), Vec::new())
+        }
+
+        async fn save_draft_task(
+            &self,
+            _draft_id: &str,
+            _description: &str,
+            _repository: &str,
+            _branch: &str,
+            _models: &[AgentChoice],
+        ) -> SaveDraftResult {
+            SaveDraftResult::Success
+        }
+
+        async fn stop_task(&self, _task_id: &str) -> TaskStopResult {
+            TaskStopResult::Success
+        }
+
+        fn description(&self) -> &str {
+            "REST API Task Manager (generic implementation)"
+        }
+    }
+
+    #[derive(Clone)]
+    struct NoopRepositoriesEnumerator;
+
+    #[async_trait::async_trait]
+    impl RepositoriesEnumerator for NoopRepositoriesEnumerator {
+        async fn list_repositories(&self) -> Vec<Repository> {
+            Vec::new()
+        }
+
+        fn description(&self) -> &str {
+            "noop-repositories"
+        }
+    }
+
+    #[derive(Clone)]
+    struct NoopBranchesEnumerator;
+
+    #[async_trait::async_trait]
+    impl BranchesEnumerator for NoopBranchesEnumerator {
+        async fn list_branches(&self, _repository_id: &str) -> Vec<Branch> {
+            Vec::new()
+        }
+
+        fn description(&self) -> &str {
+            "noop-branches"
+        }
+    }
+
+    #[derive(Clone)]
+    struct NoopWorkflowsEnumerator;
+
+    #[async_trait::async_trait]
+    impl WorkspaceWorkflowsEnumerator for NoopWorkflowsEnumerator {
+        async fn enumerate_workflow_commands(
+            &self,
+        ) -> std::result::Result<Vec<WorkflowCommand>, WorkflowError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn build_test_view_model_with_task_manager(task_manager: Arc<dyn TaskManager>) -> ViewModel {
+        let workspace_files: Arc<dyn WorkspaceFilesEnumerator> =
+            Arc::new(EmptyWorkspaceFilesEnumerator);
+        let workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator> =
+            Arc::new(NoopWorkflowsEnumerator);
+        let workspace_terms: Arc<dyn WorkspaceTermsEnumerator> =
+            Arc::new(MockWorkspaceTermsEnumerator::new(["src/main.rs"]));
+        let repositories_enumerator: Arc<dyn RepositoriesEnumerator> =
+            Arc::new(NoopRepositoriesEnumerator);
+        let branches_enumerator: Arc<dyn BranchesEnumerator> = Arc::new(NoopBranchesEnumerator);
+        let agents_enumerator: Arc<dyn ah_core::AgentsEnumerator> = Arc::new(
+            MockAgentsEnumerator::new(RemoteAgentCatalog::default_catalog()),
+        );
+        let (ui_tx, _ui_rx) = crossbeam_channel::unbounded();
+
+        ViewModel::new(
+            workspace_files,
+            workspace_workflows,
+            workspace_terms,
+            task_manager,
+            repositories_enumerator,
+            branches_enumerator,
+            agents_enumerator,
+            Settings::default(),
+            crate::tui_config::TuiConfig::default(),
+            ui_tx,
+        )
+    }
+
+    fn build_test_view_model() -> ViewModel {
+        build_test_view_model_with_task_manager(Arc::new(NoopTaskManager))
+    }
+
+    fn discovered_session_snapshot(
+        session_id: &str,
+        state: TaskState,
+        activity: Vec<&str>,
+    ) -> DiscoveredLocalSession {
+        DiscoveredLocalSession {
+            session_id: session_id.to_string(),
+            task_execution: TaskExecution {
+                id: session_id.to_string(),
+                repository: "/tmp/example-repo".to_string(),
+                branch: "main".to_string(),
+                agents: Vec::new(),
+                state,
+                timestamp: "2026-03-10T00:00:00Z".to_string(),
+                activity: activity.into_iter().map(str::to_string).collect(),
+                delivery_status: Vec::new(),
+                working_dir: Some(PathBuf::from("/tmp/example-repo")),
+            },
+            pane_id: None,
+            window_target: None,
+        }
+    }
+
+    fn managed_task_execution(
+        task_id: &str,
+        state: TaskState,
+        activity: Vec<&str>,
+    ) -> TaskExecution {
+        TaskExecution {
+            id: task_id.to_string(),
+            repository: "/tmp/example-repo".to_string(),
+            branch: "main".to_string(),
+            agents: vec![AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software: ah_domain_types::AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-5.4".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            state,
+            timestamp: "2026-03-10T00:00:00Z".to_string(),
+            activity: activity.into_iter().map(str::to_string).collect(),
+            delivery_status: Vec::new(),
+            working_dir: Some(PathBuf::from("/tmp/example-repo")),
+        }
+    }
+
+    #[test]
+    fn supports_local_session_auto_discovery_for_rest_task_manager() {
+        let view_model = build_test_view_model_with_task_manager(Arc::new(RestLikeTaskManager));
+        assert!(
+            view_model.supports_local_session_auto_discovery(),
+            "REST-backed local dashboard should support local session auto-discovery"
+        );
+    }
+
+    #[test]
+    fn discovered_local_sessions_add_new_dashboard_cards() {
+        let mut view_model = build_test_view_model();
+
+        let changed =
+            view_model.merge_discovered_local_sessions(vec![discovered_session_snapshot(
+                "session-ext-1",
+                TaskState::Running,
+                vec!["Investigate dashboard sync", "READY"],
+            )]);
+
+        assert!(
+            changed,
+            "adding a new external session should change the dashboard"
+        );
+        assert_eq!(
+            view_model.task_cards.len(),
+            1,
+            "expected one discovered task card"
+        );
+        assert_eq!(
+            view_model.task_session_ids.get("session-ext-1"),
+            Some(&vec!["session-ext-1".to_string()]),
+            "dashboard should map the discovered card to its session ID"
+        );
+        assert!(
+            view_model.discovered_local_session_ids.contains("session-ext-1"),
+            "discovered session should be tracked for later refreshes"
+        );
+
+        let card = view_model.task_cards[0].lock().expect("lock task card");
+        assert_eq!(card.id, "session-ext-1");
+        assert_eq!(card.metadata.state, TaskState::Running);
+        assert_eq!(card.title, "Investigate dashboard sync");
+    }
+
+    #[test]
+    fn discovered_local_sessions_refresh_existing_cards_without_duplication() {
+        let mut view_model = build_test_view_model();
+        let _ = view_model.merge_discovered_local_sessions(vec![discovered_session_snapshot(
+            "session-ext-2",
+            TaskState::Running,
+            vec!["Collect logs", "READY"],
+        )]);
+
+        let changed =
+            view_model.merge_discovered_local_sessions(vec![discovered_session_snapshot(
+                "session-ext-2",
+                TaskState::Completed,
+                vec!["Collect logs", "DONE"],
+            )]);
+
+        assert!(
+            changed,
+            "refreshing a discovered session should update its card"
+        );
+        assert_eq!(
+            view_model.task_cards.len(),
+            1,
+            "refreshing an existing discovered session must not duplicate cards"
+        );
+
+        let card = view_model.task_cards[0].lock().expect("lock task card");
+        assert_eq!(card.metadata.state, TaskState::Completed);
+        assert_eq!(
+            card.recent_output.back().map(String::as_str),
+            Some("DONE"),
+            "latest discovered output should replace the stale snapshot"
+        );
+    }
+
+    #[test]
+    fn discovered_local_sessions_refresh_existing_single_session_dashboard_cards() {
+        let mut view_model = build_test_view_model();
+        let existing = managed_task_execution(
+            "task-managed-1",
+            TaskState::Running,
+            vec!["Original title", "still running"],
+        );
+        let card = create_task_card_from_execution(existing, &view_model.settings);
+        view_model.task_cards.push(Arc::new(Mutex::new(card)));
+        view_model.task_session_ids.insert(
+            "task-managed-1".to_string(),
+            vec!["session-managed-1".to_string()],
+        );
+
+        let changed =
+            view_model.merge_discovered_local_sessions(vec![discovered_session_snapshot(
+                "session-managed-1",
+                TaskState::Completed,
+                vec!["Original title", "DONE"],
+            )]);
+
+        assert!(
+            changed,
+            "existing single-session task cards should refresh from external session updates"
+        );
+        assert_eq!(
+            view_model.task_cards.len(),
+            1,
+            "refreshing an existing task should not create duplicate cards"
+        );
+        assert!(
+            view_model.find_task_card_info("task-managed-1").is_some(),
+            "refresh should preserve the dashboard task identifier"
+        );
+
+        let card = view_model.task_cards[0].lock().expect("lock task card");
+        assert_eq!(card.id, "task-managed-1");
+        assert_eq!(card.task.id, "task-managed-1");
+        assert_eq!(card.metadata.state, TaskState::Completed);
+        assert_eq!(
+            card.metadata.models.first().map(|agent| agent.model.as_str()),
+            Some("gpt-5.4"),
+            "refresh should preserve the existing agent metadata"
+        );
+        assert_eq!(
+            card.recent_output.back().map(String::as_str),
+            Some("DONE"),
+            "refresh should pull the newest external output into the card"
         );
     }
 }

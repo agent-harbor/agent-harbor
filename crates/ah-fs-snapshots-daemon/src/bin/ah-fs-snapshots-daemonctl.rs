@@ -254,10 +254,19 @@ mod unix_only {
     fn run() -> Result<()> {
         let cli = Cli::parse();
 
-        // Use provided socket path or compute the default (which includes worktree isolation)
-        let socket_path =
-            cli.socket_path.unwrap_or_else(|| PathBuf::from(get_default_socket_path()));
-        let client = DaemonClient::with_socket_path(&socket_path);
+        // Use the explicit socket path when provided. Otherwise, let the client probe the
+        // preferred worktree-isolated socket first and fall back to the shared daemon socket.
+        let (socket_path, client) = match cli.socket_path {
+            Some(socket_path) => {
+                let client = DaemonClient::with_socket_path(&socket_path);
+                (socket_path, client)
+            }
+            None => {
+                let socket_path = PathBuf::from(get_default_socket_path());
+                let client = DaemonClient::new();
+                (socket_path, client)
+            }
+        };
 
         // If no command is given, default to ping
         let command = cli.command.unwrap_or(Command::Ping);

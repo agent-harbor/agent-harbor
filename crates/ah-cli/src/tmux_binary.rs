@@ -20,9 +20,18 @@ pub(crate) const AH_TMUX_SOCKET_ENV: &str = "AH_TMUX_SOCKET";
 /// This function is best-effort and never fails hard. If no healthy candidate is found,
 /// PATH remains unchanged and later command invocations report their own errors.
 pub(crate) fn prefer_healthy_tmux_binary_on_path() {
-    if std::env::var_os(AH_TMUX_SOCKET_ENV).is_some() {
-        return;
-    }
+    let target_socket = std::env::var(AH_TMUX_SOCKET_ENV).ok();
+    prefer_healthy_tmux_binary_for_socket(target_socket.as_deref());
+}
+
+/// Prefer a healthy tmux binary from PATH for a specific tmux socket.
+///
+/// When `target_socket` points at a live tmux server, this prefers a PATH tmux binary that can
+/// actually talk to that server. This is important for named-instance workflows where an older
+/// tmux client can still create isolated sockets successfully, yet fail with `server exited
+/// unexpectedly` when targeting the long-running Agent Harbor server socket.
+pub(crate) fn prefer_healthy_tmux_binary_for_socket(target_socket: Option<&str>) {
+    let target_socket = target_socket.map(str::trim).filter(|value| !value.is_empty());
 
     let path = match std::env::var_os("PATH") {
         Some(path) => path,
@@ -34,31 +43,23 @@ pub(crate) fn prefer_healthy_tmux_binary_on_path() {
         return;
     }
 
+    if let Some(socket) = target_socket {
+        if let Some(selected) = select_tmux_binary_for_socket(&candidates, socket) {
+            apply_selected_tmux_binary(&path, &candidates, selected);
+            return;
+        }
+    }
+
     if let Some(selected) = select_healthy_tmux_binary(&candidates) {
-        if candidates.first().is_some_and(|first| first == &selected) {
-            tracing::debug!(tmux_bin = %selected.display(), "Primary PATH tmux binary is healthy");
-            return;
-        }
+        apply_selected_tmux_binary(&path, &candidates, selected);
+        return;
+    }
 
-        let Some(selected_dir) = selected.parent() else {
-            return;
-        };
-
-        match prepend_dir_to_path(&path, selected_dir) {
-            Some(updated_path) => {
-                std::env::set_var("PATH", &updated_path);
-                tracing::warn!(
-                    selected_tmux = %selected.display(),
-                    "Primary tmux binary is unhealthy; preferring alternate PATH tmux binary"
-                );
-            }
-            None => {
-                tracing::warn!(
-                    selected_tmux = %selected.display(),
-                    "Found healthy tmux binary but failed to update PATH"
-                );
-            }
-        }
+    if target_socket.is_some() {
+        tracing::warn!(
+            tmux_socket = target_socket.unwrap_or_default(),
+            "No PATH tmux binary could communicate with the requested tmux socket"
+        );
         return;
     }
 
@@ -76,8 +77,42 @@ pub(crate) fn prefer_healthy_tmux_binary_on_path() {
     tracing::warn!("No healthy tmux binary found on PATH candidates");
 }
 
+fn apply_selected_tmux_binary(path: &OsStr, candidates: &[PathBuf], selected: PathBuf) {
+    if candidates.first().is_some_and(|first| first == &selected) {
+        tracing::debug!(tmux_bin = %selected.display(), "Primary PATH tmux binary is healthy");
+        return;
+    }
+
+    let Some(selected_dir) = selected.parent() else {
+        return;
+    };
+
+    match prepend_dir_to_path(path, selected_dir) {
+        Some(updated_path) => {
+            std::env::set_var("PATH", &updated_path);
+            tracing::warn!(
+                selected_tmux = %selected.display(),
+                "Primary tmux binary is unhealthy; preferring alternate PATH tmux binary"
+            );
+        }
+        None => {
+            tracing::warn!(
+                selected_tmux = %selected.display(),
+                "Found healthy tmux binary but failed to update PATH"
+            );
+        }
+    }
+}
+
 fn select_healthy_tmux_binary(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|candidate| tmux_binary_is_healthy(candidate)).cloned()
+}
+
+fn select_tmux_binary_for_socket(candidates: &[PathBuf], socket: &str) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|candidate| tmux_binary_can_query_socket(candidate, socket))
+        .cloned()
 }
 
 fn select_socket_fallback_tmux_binary(candidates: &[PathBuf]) -> Option<PathBuf> {
@@ -85,6 +120,18 @@ fn select_socket_fallback_tmux_binary(candidates: &[PathBuf]) -> Option<PathBuf>
         .iter()
         .find(|candidate| tmux_binary_supports_isolated_socket(candidate))
         .cloned()
+}
+
+fn tmux_binary_can_query_socket(tmux_bin: &Path, socket: &str) -> bool {
+    if !tmux_binary_reports_version(tmux_bin) {
+        return false;
+    }
+
+    Command::new(tmux_bin)
+        .args(["-L", socket, "list-sessions"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 fn tmux_binary_is_healthy(tmux_bin: &Path) -> bool {
@@ -223,6 +270,7 @@ fn prepend_dir_to_path(existing_path: &OsStr, preferred_dir: &Path) -> Option<Os
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -308,6 +356,29 @@ exit 0
 "#
     }
 
+    fn fake_tmux_socket_mismatch_script() -> &'static str {
+        r#"#!/usr/bin/env bash
+if [ "$1" = "-V" ]; then
+  echo "tmux 3.5a"
+  exit 0
+fi
+if [ "$1" = "-L" ] && [ "$3" = "list-sessions" ]; then
+  echo "server exited unexpectedly" >&2
+  exit 1
+fi
+if [ "$1" = "list-sessions" ]; then
+  exit 0
+fi
+if [ "$1" = "-L" ] && [ "$3" = "kill-server" ]; then
+  exit 0
+fi
+if [[ "$*" == *"new-session"* ]]; then
+  exit 0
+fi
+exit 0
+"#
+    }
+
     fn fake_tmux_only_isolated_socket_script() -> &'static str {
         r#"#!/usr/bin/env bash
 if [ "$1" = "-V" ]; then
@@ -326,6 +397,29 @@ if [[ "$*" == *"new-session"* ]]; then
 fi
 exit 0
 "#
+    }
+
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<OsStr>) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value.as_ref());
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(value) = self.original.take() {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
     }
 
     #[test]
@@ -453,6 +547,77 @@ exit 0
         let selected = select_socket_fallback_tmux_binary(&candidates)
             .expect("should choose isolated-socket fallback candidate");
         assert_eq!(selected, first_tmux);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn prefers_binary_that_can_talk_to_explicit_socket() {
+        let temp_root = unique_temp_dir("socket_specific_selection");
+        let first_dir = temp_root.join("first");
+        let second_dir = temp_root.join("second");
+        std::fs::create_dir_all(&first_dir).expect("create first dir");
+        std::fs::create_dir_all(&second_dir).expect("create second dir");
+
+        let first_tmux = first_dir.join("tmux");
+        let second_tmux = second_dir.join("tmux");
+        write_executable_script(&first_tmux, fake_tmux_socket_mismatch_script());
+        write_executable_script(&second_tmux, fake_tmux_success_script());
+
+        let mut path_entries = vec![first_dir.clone(), second_dir.clone()];
+        path_entries.extend(
+            std::env::var_os("PATH")
+                .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        );
+        let path = std::env::join_paths(path_entries).expect("join path list");
+        let _path_guard = EnvVarGuard::set("PATH", &path);
+        let _socket_guard = EnvVarGuard::set(AH_TMUX_SOCKET_ENV, "agent-harbor-agents-first");
+
+        prefer_healthy_tmux_binary_on_path();
+
+        let resolved_path = std::env::var_os("PATH").expect("resolved path");
+        let resolved_dirs: Vec<PathBuf> = std::env::split_paths(&resolved_path).collect();
+        assert_eq!(resolved_dirs.first(), Some(&second_dir));
+        assert_eq!(
+            std::env::var(AH_TMUX_SOCKET_ENV).ok().as_deref(),
+            Some("agent-harbor-agents-first"),
+            "explicit socket should remain unchanged"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn explicit_socket_does_not_force_path_rewrite_when_primary_binary_can_query_it() {
+        let temp_root = unique_temp_dir("socket_specific_primary_ok");
+        let first_dir = temp_root.join("first");
+        let second_dir = temp_root.join("second");
+        std::fs::create_dir_all(&first_dir).expect("create first dir");
+        std::fs::create_dir_all(&second_dir).expect("create second dir");
+
+        let first_tmux = first_dir.join("tmux");
+        let second_tmux = second_dir.join("tmux");
+        write_executable_script(&first_tmux, fake_tmux_success_script());
+        write_executable_script(&second_tmux, fake_tmux_failure_script());
+
+        let mut path_entries = vec![first_dir.clone(), second_dir.clone()];
+        path_entries.extend(
+            std::env::var_os("PATH")
+                .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        );
+        let path = std::env::join_paths(path_entries).expect("join path list");
+        let _path_guard = EnvVarGuard::set("PATH", &path);
+        let _socket_guard = EnvVarGuard::set(AH_TMUX_SOCKET_ENV, "agent-harbor-agents-first");
+
+        prefer_healthy_tmux_binary_on_path();
+
+        let resolved_path = std::env::var_os("PATH").expect("resolved path");
+        let resolved_dirs: Vec<PathBuf> = std::env::split_paths(&resolved_path).collect();
+        assert_eq!(resolved_dirs.first(), Some(&first_dir));
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

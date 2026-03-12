@@ -17,6 +17,10 @@ Backends:
 
 - REST: Connect to a remote REST service and mirror the WebUI experience for task creation, with windows created locally (or remotely via SSH) for launched tasks.
 - Local: Operate in the current directory/repo using the SQLite state database for discovery and status.
+- In both modes, the dashboard must discover sessions created outside the
+  current dashboard process (for example by `ah session`, `ah agent start`,
+  another dashboard instance, ACP, or REST clients) and keep them visible
+  without requiring a restart.
 
 ## Terminal State Management
 
@@ -468,7 +472,7 @@ When running in local mode with SQLite database:
 3. **Multiplexer Integration**: Upon successful task creation, TUI creates new multiplexer window with split panes:
    - **Left Pane**: Terminal/editor attached to workspace (may run shell or configured editor)
    - **Right Pane**: Executes `ah agent record` wrapping `ah agent start <task_id>` to launch and record the agent (see [ah-agent-record.md](ah-agent-record.md) for recording details)
-4. **Session Monitoring**: Task card in dashboard shows real-time updates via local state and SSE streams
+4. **Session Monitoring**: Task card in dashboard shows real-time updates via local state and SSE streams. The dashboard monitors every session visible in the local SQLite state, not only sessions launched by the current dashboard instance.
 5. **Window Management**: Multiplexer provides windowing environment; TUI coordinates task creation and monitoring across windows
 
 ##### Remote Mode (REST API)
@@ -480,7 +484,7 @@ When running in remote mode with REST service:
 3. **Multiplexer Integration**: Upon successful task creation, TUI may create local multiplexer windows or attach to remote sessions:
    - For local execution: Creates split-pane windows as in local mode
    - For remote execution: May attach to remote multiplexer sessions via SSH
-4. **Session Monitoring**: Task card in dashboard shows real-time updates via SSE streams from remote server
+4. **Session Monitoring**: Task card in dashboard shows real-time updates via SSE streams from remote server. The dashboard auto-discovers sessions created by other dashboards, CLI commands, or REST/ACP clients on the same server and merges them into the same live task list.
 5. **Window Management**: Multiplexer provides windowing environment; TUI coordinates task creation and monitoring across local/remote windows
 
 This dual-mode architecture enables the TUI to work seamlessly with both local SQLite-based workflows and remote REST service deployments, while providing a unified dashboard experience that leverages the existing `ah agent start` command infrastructure.

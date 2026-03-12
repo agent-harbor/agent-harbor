@@ -1,7 +1,15 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ah_cli::{AgentCommands, Cli, Commands, acp::AcpConfigDefaults, config};
+use ah_cli::{
+    AgentCommands, Cli, Commands,
+    acp::AcpConfigDefaults,
+    config,
+    tui::{
+        apply_instance_runtime_env, prepare_tmux_runtime_for_current_command,
+        validate_instance_name,
+    },
+};
 use ah_logging::{CliLogLevel, get_standard_log_path_for_component};
 use ah_tui::view::TuiDependencies;
 use anyhow::Result;
@@ -19,6 +27,12 @@ async fn main() -> Result<()> {
         ah_cli::completions::run(args);
         return Ok(());
     }
+
+    if let Some(ref instance_name) = cli.instance_name {
+        validate_instance_name(instance_name)?;
+        apply_instance_runtime_env(instance_name)?;
+    }
+    prepare_tmux_runtime_for_current_command();
 
     // Load configuration from all sources (system, user, repo, repo-user, env, CLI)
     // Convert CLI arguments to JSON overrides following TOML naming conventions
@@ -119,6 +133,7 @@ async fn main() -> Result<()> {
             let fs_snapshots = cli.fs_snapshots.clone().unwrap_or_default();
             subcommand.run(cli.config.as_deref(), cli.repo.clone(), fs_snapshots).await
         }
+        Commands::Session { subcommand } => subcommand.run(&config_result.config).await,
         Commands::Agent { ref subcommand } => match subcommand.as_ref() {
             AgentCommands::Fs {
                 subcommand: ref cmd,
