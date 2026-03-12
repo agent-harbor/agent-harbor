@@ -110,9 +110,21 @@ function Get-VsInstallCandidates {
   if (-not $vswherePath) {
     throw "vswhere.exe not found. Install Visual Studio Build Tools first."
   }
+  # Try component-filtered query first
   $json = & $vswherePath -products * -requires @($RequiresComponents) -format json
+  if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($json)) {
+    try {
+      $result = $json | ConvertFrom-Json
+      if ($result -and $result.Count -gt 0) {
+        return $result
+      }
+    } catch {}
+  }
+  # Fall back to finding any VS installation (some runners register components
+  # differently but still have the required tools on disk)
+  $json = & $vswherePath -products * -format json
   if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) {
-    throw "vswhere failed to enumerate Visual Studio Build Tools installations."
+    throw "vswhere failed to enumerate Visual Studio installations."
   }
   try {
     return $json | ConvertFrom-Json
