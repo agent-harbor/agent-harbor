@@ -27,6 +27,7 @@ pub mod local_repositories_enumerator;
 pub mod local_task_manager;
 pub mod nodejs_interpreter;
 pub mod observed_events;
+pub mod onboard;
 pub mod push;
 pub mod remote_branches_enumerator;
 pub mod remote_repositories_enumerator;

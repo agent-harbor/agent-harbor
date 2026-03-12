@@ -1,0 +1,106 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Shared data types for the onboarding flow.
+
+use serde::{Deserialize, Serialize};
+
+/// A terminal multiplexer detected on the local system.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedMultiplexer {
+    /// Canonical identifier used in configuration (e.g. "tmux", "zellij", "screen").
+    pub id: String,
+    /// Human-readable display name (e.g. "tmux", "Zellij", "GNU Screen").
+    pub display_name: String,
+    /// Version string when available.
+    pub version: Option<String>,
+    /// Whether the multiplexer binary is installed and functional.
+    pub available: bool,
+}
+
+/// An agent tool detected on the local system.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedAgent {
+    /// Canonical identifier stored in configuration (e.g. "claude-code", "codex").
+    pub id: String,
+    /// Human-readable display name (e.g. "Claude Code", "Codex").
+    pub display_name: String,
+    /// Version string when available.
+    pub version: Option<String>,
+    /// Whether the agent binary is installed and runnable.
+    pub available: bool,
+    /// Whether the agent is authenticated (has valid credentials).
+    pub authenticated: bool,
+}
+
+/// User selections made during the onboarding wizard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSelections {
+    /// The chosen terminal multiplexer identifier (e.g. "tmux").
+    pub multiplexer: String,
+    /// The chosen agent identifiers (e.g. ["codex", "claude-code"]).
+    pub agents: Vec<String>,
+}
+
+/// Complete onboarding state including detected tools and current configuration.
+///
+/// This struct aggregates all information needed to render an onboarding wizard
+/// (TUI or GUI) and provides methods for updating the configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnboardingState {
+    /// Detected terminal multiplexers.
+    pub multiplexers: Vec<DetectedMultiplexer>,
+    /// Detected coding agents.
+    pub agents: Vec<DetectedAgent>,
+    /// Whether the snapshot daemon is installed (macOS only).
+    pub daemon_installed: bool,
+    /// Whether the CLI symlink exists at /usr/local/bin/ah (macOS only).
+    pub cli_symlink_exists: bool,
+    /// Whether the FSKit extension is activated (macOS only).
+    pub fskit_activated: bool,
+    /// Currently configured selections (from existing config.toml).
+    pub current_selections: Option<UserSelections>,
+}
+
+impl OnboardingState {
+    /// Detect the current onboarding state by checking installed tools and
+    /// reading existing configuration.
+    ///
+    /// This is the primary entry point for initializing the onboarding flow.
+    pub async fn detect() -> anyhow::Result<Self> {
+        let multiplexers = super::detect_multiplexers();
+        let agents = super::detect_agents().await;
+
+        let (default_mux, default_agents) = super::read_existing_selections();
+        let current_selections = if default_mux.is_some() || !default_agents.is_empty() {
+            Some(UserSelections {
+                multiplexer: default_mux.unwrap_or_default(),
+                agents: default_agents,
+            })
+        } else {
+            None
+        };
+
+        // TODO: Implement macOS-specific status checks
+        let daemon_installed = false;
+        let cli_symlink_exists = false;
+        let fskit_activated = false;
+
+        Ok(Self {
+            multiplexers,
+            agents,
+            daemon_installed,
+            cli_symlink_exists,
+            fskit_activated,
+            current_selections,
+        })
+    }
+
+    /// Persist user selections to the configuration file.
+    pub fn persist_selections(&self, selections: &UserSelections) -> anyhow::Result<()> {
+        // TODO: Uncomment once persist_selections is implemented
+        // super::persist_selections(selections)?;
+        let _ = selections;
+        unimplemented!("TODO: Implement persist_selections")
+    }
+}

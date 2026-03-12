@@ -1,0 +1,45 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Shared onboarding orchestration logic for Agent Harbor.
+//!
+//! This module provides the core onboarding functionality used by both the CLI
+//! (via ratatui wizard) and the Electron GUI (via REST API). It centralizes
+//! tool detection, configuration persistence, and system status checks to ensure
+//! consistent behavior across all interfaces.
+//!
+//! # Architecture
+//!
+//! The onboarding logic is split into several submodules:
+//! - `detection`: Detects installed multiplexers and agents
+//! - `config`: Persists user selections to config.toml
+//! - `types`: Shared data types used across the onboarding flow
+//!
+//! # Usage
+//!
+//! ```no_run
+//! use ah_core::onboard::{OnboardingState, UserSelections};
+//!
+//! # async fn example() -> anyhow::Result<()> {
+//! // Detect current system state
+//! let state = OnboardingState::detect().await?;
+//!
+//! // User makes selections (via TUI or GUI)
+//! let selections = UserSelections {
+//!     multiplexer: "tmux".to_string(),
+//!     agents: vec!["codex".to_string(), "claude-code".to_string()],
+//! };
+//!
+//! // Persist selections to config
+//! state.persist_selections(&selections)?;
+//! # Ok(())
+//! # }
+//! ```
+
+pub mod config;
+pub mod detection;
+pub mod types;
+
+pub use config::{persist_selections, read_existing_selections, user_config_path};
+pub use detection::{detect_agents, detect_multiplexers};
+pub use types::{DetectedAgent, DetectedMultiplexer, OnboardingState, UserSelections};
