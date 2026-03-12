@@ -29,6 +29,10 @@ fn which(bin: &str) -> bool {
 /// Tests access-point merges models from multiple agents with prefixes.
 #[tokio::test]
 async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
+    ci_skip_tracker::skip_in_ci_result!(
+        "Access-point model merge test requires running agents not available in CI"
+    );
+
     if !which("opencode-local") {
         tracing::info!("skipping: opencode-local not on PATH");
         return Ok(());

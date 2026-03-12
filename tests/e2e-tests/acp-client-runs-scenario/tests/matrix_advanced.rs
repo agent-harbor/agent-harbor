@@ -446,6 +446,10 @@ async fn matrix_cancellation() -> Result<()> {
     init_logging();
     info!("Test: matrix_cancellation");
 
+    ci_skip_tracker::skip_in_ci_result!(
+        "Matrix E2E tests require a running LLM API proxy not available in CI"
+    );
+
     // Get scenario file for cancellation operations
     let scenario_file = scenarios_dir().join("e2e").join("cancellation.yaml");
     assert!(

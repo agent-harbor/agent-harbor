@@ -125,6 +125,10 @@ async fn matrix_simple_text() -> Result<()> {
     init_logging();
     info!("Test: matrix_simple_text");
 
+    ci_skip_tracker::skip_in_ci_result!(
+        "Matrix E2E tests require a running LLM API proxy not available in CI"
+    );
+
     // Get scenario file
     let scenario_file = scenarios_dir().join("e2e").join("simple_text.yaml");
     assert!(
