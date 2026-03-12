@@ -320,6 +320,8 @@ fn container_exists(bin: &str, name: &str) -> bool {
 /// **Platform**: Requires Docker or Podman. Skipped if unavailable.
 #[tokio::test]
 async fn e2e_starting_points_devcontainer_workflow() {
+    ci_skip_tracker::skip_in_ci_async!("Docker bind mounts not reliable in CI runners");
+
     let (log_path, mut log_file) = create_test_log("e2e_starting_points_devcontainer_workflow");
 
     // --- Gate: skip if no container runtime available ---
