@@ -550,17 +550,24 @@ sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 
 ## First-Run Onboarding and Setup Wizard
 
+**Complete Specification:** See [User-Onboarding.md](User-Onboarding.md) for comprehensive onboarding architecture, wizard flows, and implementation details.
+
 ### Overview
 
 Agent Harbor provides onboarding experiences tailored to each installation method:
 
-1. **CLI Onboarding** (`ah onboard`): Interactive terminal wizard for TUI users (see [CLI.md](CLI.md) §`ah onboard`)
-2. **GUI Onboarding Wizard**: Multi-step graphical wizard for Electron app users
+1. **TUI Onboarding** (`ah onboard`): Terminal-based interactive wizard for CLI users
+2. **GUI Onboarding Wizard**: Graphical multi-step wizard for Electron app users
 3. **Install Script Integration**: Automated daemon installation during scripted installs
 
-### Architecture: Shared Backend Logic
+All onboarding experiences share the same backend logic in `ah-core`, ensuring consistency across platforms.
 
-Onboarding logic is centralized in `ah-core` and exposed via REST API endpoints. CLI and GUI are thin clients that call the same backend operations.
+### Shared Architecture
+
+Onboarding logic is centralized in `ah-core` and exposed via:
+
+- **Public Rust API**: Direct function calls for CLI (in-process)
+- **REST API**: HTTP endpoints for Electron GUI (out-of-process)
 
 **Shared Components:**
 
@@ -570,128 +577,72 @@ Onboarding logic is centralized in `ah-core` and exposed via REST API endpoints.
 - Daemon installation status (macOS)
 - FSKit extension activation status (macOS)
 
-**Benefits:**
+### TUI Onboarding
 
-- Consistent experience across platforms
-- Single source of truth for tool detection
-- Easier testing (test backend once)
-- Reduced code duplication
+See [User-Onboarding.md](User-Onboarding.md) §TUI Onboarding and [CLI.md](CLI.md) §`ah onboard`.
 
-### CLI Onboarding
+**Summary:** Terminal-based `ratatui` wizard with two mandatory steps:
 
-See [CLI.md](CLI.md) §`ah onboard` for complete specification.
-
-**Summary:** Terminal-based ratatui wizard that guides users through:
-
-1. Terminal multiplexer selection (tmux, zellij, or screen) — required for TUI
-2. Agent selection (claude-code, codex, copilot, gemini, opencode) — multiselect, at least one required
-3. Agent authentication/credential import
+1. Terminal multiplexer selection (tmux, zellij, or screen)
+2. Agent selection (claude-code, codex, copilot, gemini, opencode)
 
 ### GUI Onboarding Wizard
 
-The Electron GUI wizard guides users through platform-specific setup and agent configuration. Steps are tailored to GUI usage (no terminal multiplexer required).
+See [User-Onboarding.md](User-Onboarding.md) §GUI Onboarding for complete specification.
 
-**Wizard Flow:**
+**Summary:** Graphical wizard with platform-adaptive steps:
 
-1. **Welcome Screen**
-   - Introduces Agent Harbor
-   - Explains setup steps
-   - "Get Started" button proceeds to next step
+1. Welcome Screen
+2. Daemon Installation (macOS only, skipped if installed)
+3. FSKit Extension Activation (macOS only, skipped if activated)
+4. Agent Setup (no terminal multiplexer required)
+5. Completion Screen
 
-2. **Daemon Installation** (macOS only, skipped if already installed)
-   - Detects daemon status via plist and socket check
-   - Explains daemon purpose: sandboxed workspaces require privileged service
-   - Shows admin privilege prompt (osascript)
-   - Displays progress while daemon starts
-   - Handles errors with troubleshooting guidance
+**Key Features:**
 
-3. **FSKit Extension Activation** (macOS only, skipped if already activated)
-   - Detects activation status
-   - Explains: System extension provides filesystem isolation
-   - Spawns activation utility
-   - Displays System Settings approval instructions
-   - Polls for activation completion
-
-4. **Agent Setup**
-   - Detects available agents on system
-   - Shows multiselect list (at least one required)
-   - For unauthenticated agents: offers credential import
-     - Codex: Import from `~/.codex/auth.json` or `$CODEX_HOME`
-     - Claude: Import from macOS Keychain or `~/.config/claude/`
-     - Cursor: Import from application database
-   - For agents without credentials: links to authentication docs
-   - Persists selections to config file
-
-5. **Completion Screen**
-   - Confirms setup complete
-   - Shows "You're all set! ✅"
-   - Suggests next actions (create workspace, launch agent)
-
-**Design Principles:**
-
-- **Smart skipping**: Already-completed steps (daemon installed, FSKit activated) are skipped automatically
-- **Platform-aware**: macOS-only steps hidden on other platforms
-- **Resumable**: Wizard state persisted; can resume after app restart
-- **Manual trigger**: Available via Settings → Help → "Run Setup Wizard"
-- **Progress indication**: Clear "Step X of Y" display
-
-**Backend REST API:**
-
-- `GET /api/onboard/status` - Wizard completion status and available tools
-- `GET /api/onboard/agents` - Detected agents with authentication status
-- `POST /api/onboard/select` - Persist agent selections to config file
-- `POST /api/onboard/import-credentials` - Import credentials from system locations
-- `GET /api/onboard/daemon-status` - Daemon installation status (macOS)
-- `GET /api/onboard/fskit-status` - FSKit extension activation status (macOS)
-
-**Electron Wizard Module** (`electron-app/src/main/onboarding-wizard/`):
-
-- `wizard-state.ts` - Step management and state persistence
-- `wizard-window.ts` - Dedicated wizard window (separate from main)
-- Renderer components: welcome, daemon-install, fskit-activation, agent-setup, completion
-- Integration with `daemon-installer.ts` for macOS setup
-- Integration with FSKit extension activation utility
-
-**Trigger Conditions:**
-
-- First launch from `/Applications/` with no user config
-- Manual: Settings → Help → "Run Setup Wizard"
-- After major version upgrade requiring reconfiguration
+- Smart skipping of already-completed steps
+- Platform-aware (macOS-only steps hidden on other platforms)
+- Resumable (state persisted across app restarts)
+- Manual trigger via Settings → Help → "Run Setup Wizard"
 
 ### Install Script Integration
 
-The install script leverages its existing `sudo` access to perform automated daemon installation on macOS, matching the Linux systemd pattern.
+The install script leverages its existing `sudo` access to perform automated daemon installation, matching the systemd pattern on Linux.
 
-**Linux:** Install script creates systemd service via `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
+**Linux:** Creates systemd service via `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
 
-**macOS:** Install script installs LaunchDaemon via daemon's `install` subcommand:
+**macOS:** Installs LaunchDaemon via daemon's `install` subcommand:
 
-- Locates `ah-fs-snapshots-daemon` binary (Nix store or `~/.local/bin`)
-- Executes `sudo "$daemon_bin" install` (handles plist, launchctl, socket verification)
-- On failure: warns user and suggests manual installation
+```bash
+sudo "$daemon_bin" install
+```
 
-**Integration with GUI:**
+**GUI Integration:**
 
-GUI wizard checks daemon status on first launch:
+GUI wizard checks daemon status on first launch and skips installation step if already installed by the install script.
 
-- If already installed: Skip daemon step, show "✓ Configured by install script"
-- If not installed: Offer installation (manual DMG install scenario)
+### Packaging Impact
+
+**macOS DMG:**
+
+- Includes Electron onboarding wizard module
+- Daemon installer accessible from Settings
+- FSKit extension activation utility bundled
+
+**Linux Packages:**
+
+- Systemd unit file included in `.deb`/`.rpm`
+- Onboarding logic in `ah-core` crate
+- CLI wizard available via `ah onboard`
+
+**Homebrew:**
+
+- Formula includes daemon installation step
+- CLI-only (no GUI wizard)
 
 ### Testing Strategy
 
-**CLI onboarding:**
-
-- Unit tests for detection logic (`detection.rs`)
-- Integration test that wizard completes without crashing
-- Manual testing: Fresh install on Linux/macOS, run `ah onboard`, verify config written
-
-**Electron wizard:**
-
-- E2E tests with Playwright: Launch wizard, navigate through steps, verify state
-- Mock backend API responses to test UI rendering
-- Manual testing: Fresh install, complete wizard, verify daemon + FSKit + config
-
-**Install script:**
+See [User-Onboarding.md](User-Onboarding.md) §Testing Strategy for complete test coverage.
 
 - Add `test_macos_daemon_installation` to `scripts/test-install.sh`
 - Verify daemon binary is invoked with `install` subcommand

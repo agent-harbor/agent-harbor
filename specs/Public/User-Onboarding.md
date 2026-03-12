@@ -1,0 +1,1098 @@
+# User Onboarding
+
+**Status:** Specification
+**Audience:** Developers, Product
+**Related Specs:** [CLI.md](CLI.md), [Credentials-Management.md](Credentials-Management.md), [Packaging.md](Packaging.md)
+
+---
+
+## Overview
+
+User onboarding configures Agent Harbor for first-time use by:
+
+1. Detecting available tools (terminal multiplexers, AI coding agents)
+2. Configuring platform-specific components (daemon, FSKit extension on macOS)
+3. Setting up agent authentication and credentials
+4. Persisting user preferences to configuration file
+
+Agent Harbor provides two onboarding experiences:
+
+- **TUI Onboarding** (`ah onboard`): Terminal-based interactive wizard for CLI users
+- **GUI Onboarding**: Graphical multi-step wizard for Electron app users
+
+Both experiences share the same backend logic in `ah-core` and differ only in presentation and platform-specific requirements.
+
+---
+
+## Architecture: Shared Backend
+
+### Design Principle
+
+Onboarding logic is centralized in `ah-core` and exposed via:
+
+1. **Public Rust API**: Direct function calls for CLI (in-process)
+2. **REST API**: HTTP endpoints for Electron GUI (out-of-process)
+
+This architecture provides:
+
+- **Consistency**: Same detection logic, same configuration format
+- **Testability**: Test backend once, not each frontend
+- **Maintainability**: Single source of truth for tool detection and config persistence
+- **Reusability**: Future frontends (web UI, mobile) use same backend
+
+### Shared Components
+
+Located in `crates/ah-core/src/onboard.rs`:
+
+#### Detection Functions
+
+```rust
+/// Detect installed terminal multiplexers (tmux, zellij, screen)
+pub fn detect_multiplexers() -> Result<Vec<MultiplexerInfo>>;
+
+/// Detect installed AI coding agents with authentication status
+pub fn detect_agents() -> Result<Vec<AgentInfo>>;
+
+/// Check macOS LaunchDaemon installation status (macOS only)
+pub fn detect_daemon_status() -> Result<DaemonStatus>;
+
+/// Check FSKit extension activation status (macOS only)
+pub fn detect_fskit_extension() -> Result<FskitStatus>;
+```
+
+#### Configuration Functions
+
+```rust
+/// Persist user selections to config file
+pub fn persist_selections(config: OnboardingConfig) -> Result<()>;
+
+/// Read existing onboarding selections from config
+pub fn read_existing_selections() -> Result<Option<OnboardingConfig>>;
+```
+
+#### Data Structures
+
+```rust
+pub struct MultiplexerInfo {
+    pub name: String,              // "tmux", "zellij", "screen"
+    pub path: PathBuf,             // /usr/bin/tmux
+    pub version: Option<String>,   // "3.3a"
+}
+
+pub struct AgentInfo {
+    pub name: String,              // "codex", "claude-code", etc.
+    pub installed: bool,           // Binary found on system
+    pub authenticated: bool,       // Valid credentials available
+    pub config_path: Option<PathBuf>, // Where credentials are stored
+}
+
+pub struct DaemonStatus {
+    pub installed: bool,           // LaunchDaemon plist exists
+    pub running: bool,             // Socket exists and responsive
+    pub socket_path: PathBuf,      // Expected socket location
+}
+
+pub struct FskitStatus {
+    pub activated: bool,           // System extension approved
+    pub extension_bundle_id: String, // com.agentharbor.AgentFSKitExtension
+}
+
+pub struct OnboardingConfig {
+    pub multiplexer: Option<String>,  // TUI only
+    pub agents: Vec<String>,          // Selected agent names
+}
+```
+
+### REST API Endpoints
+
+Exposed by `ah-rest-server` at `/api/onboard/*`:
+
+| Method | Endpoint                          | Description                                    |
+| ------ | --------------------------------- | ---------------------------------------------- |
+| GET    | `/api/onboard/status`             | Overall onboarding status and completion state |
+| GET    | `/api/onboard/multiplexers`       | Detected terminal multiplexers                 |
+| GET    | `/api/onboard/agents`             | Detected agents with authentication status     |
+| POST   | `/api/onboard/select`             | Persist user selections to config file         |
+| POST   | `/api/onboard/import-credentials` | Import credentials from system locations       |
+| GET    | `/api/onboard/daemon-status`      | LaunchDaemon installation status (macOS)       |
+| GET    | `/api/onboard/fskit-status`       | FSKit extension activation status (macOS)      |
+
+**Request/Response Examples:**
+
+```json
+// GET /api/onboard/agents
+{
+  "agents": [
+    {
+      "name": "codex",
+      "installed": true,
+      "authenticated": true,
+      "config_path": "/Users/alice/.codex/auth.json"
+    },
+    {
+      "name": "claude-code",
+      "installed": true,
+      "authenticated": false,
+      "config_path": null
+    }
+  ]
+}
+
+// POST /api/onboard/select
+{
+  "multiplexer": "tmux",  // null for GUI
+  "agents": ["codex", "claude-code"]
+}
+
+// POST /api/onboard/import-credentials
+{
+  "agent": "codex",
+  "account_name": "blocksense"
+}
+```
+
+---
+
+## TUI Onboarding (`ah onboard`)
+
+### Command Specification
+
+```bash
+ah onboard
+```
+
+**Purpose:** Configure Agent Harbor for first-time use via interactive terminal wizard.
+
+**Requirements:**
+
+- Terminal with UTF-8 support
+- At least one terminal multiplexer installed (tmux, zellij, screen)
+- At least one AI coding agent installed (claude-code, codex, copilot, gemini, opencode)
+
+### Wizard Implementation
+
+**Technology Stack:**
+
+- `ratatui` Rust crate for terminal UI
+- Charm-style bordered modal with rounded corners
+- Icon + label format for each field
+- Muted colors for values, default colors for labels
+
+**Detection Rules:**
+
+- Reuses `ah health` detection routines
+- Operates offline (no network access required for `ah` itself)
+- All diagnostic logs routed to log file (no DEBUG/INFO/WARN in wizard UI)
+
+### Wizard Flow
+
+#### Header (Displayed at Start)
+
+```text
+╭─────────────────────────────────────╮
+│  🚢 Agent Harbor                     │
+│  v0.1.0 (abc1234)                    │
+╰─────────────────────────────────────╯
+```
+
+**Header Requirements:**
+
+- Includes logo (ASCII art fallback for terminals without image protocol support)
+- Displays version from `ah --version`
+- Shows git commit SHA (short) if embedded at build time
+- No network access triggered
+
+#### Step 1: Terminal Multiplexer Selection (Mandatory)
+
+**Display:**
+
+```text
+╭─ Step 1/2: Choose Terminal Multiplexer (Mandatory) ─╮
+│                                                      │
+│  Select the terminal multiplexer for TUI:           │
+│                                                      │
+│    ○ tmux (3.3a)                                     │
+│    ● zellij (0.39.2)                                 │
+│    ○ screen (4.9.0)                                  │
+│                                                      │
+│  [↑/↓: Navigate] [Enter: Select] [Esc: Cancel]      │
+╰──────────────────────────────────────────────────────╯
+```
+
+**Behavior:**
+
+- Detect installed multiplexers via `detect_multiplexers()`
+- Show only installed multiplexers
+- Radio selection (exactly one required)
+- If none installed: Fail with actionable guidance
+
+**Error Case (No Multiplexers):**
+
+```text
+❌ Error: No terminal multiplexer found
+
+Agent Harbor requires a terminal multiplexer for TUI mode.
+Please install one of the following:
+
+  • tmux:    brew install tmux (macOS) / apt install tmux (Linux)
+  • zellij:  brew install zellij / cargo install zellij
+  • screen:  brew install screen / apt install screen
+
+After installation, run: ah onboard
+```
+
+**Config Persistence:**
+
+Saves to `~/.config/agent-harbor/config.toml`:
+
+```toml
+[general]
+multiplexer = "zellij"
+```
+
+#### Step 2: Agent Selection (Mandatory)
+
+**Display:**
+
+```text
+╭─ Step 2/2: Set Up AI Coding Agents (Mandatory) ─────╮
+│                                                      │
+│  Configured Agents:                                  │
+│    ✓ codex (authenticated)                           │
+│                                                      │
+│  Available Agents (select at least one):             │
+│    ☑ claude-code (not authenticated)                 │
+│    ☐ copilot                                         │
+│    ☐ gemini                                          │
+│                                                      │
+│  [Space: Toggle] [Enter: Continue] [Esc: Cancel]     │
+╰──────────────────────────────────────────────────────╯
+```
+
+**Behavior:**
+
+- Detect agents via `detect_agents()`
+- Show authenticated agents separately (already configured)
+- Multiselect for available agents (checkboxes)
+- Selected agents rendered in distinct color (green + bold)
+- At least one agent must be selected (total, including already configured)
+- If selection empty and no configured agents: Re-prompt with error
+
+**Authentication Flow:**
+
+For each selected unauthenticated agent:
+
+1. Prompt: "Agent `<name>` requires authentication. Choose an option:"
+   - "Authenticate now" (launches agent's login flow)
+   - "Import existing credentials" (runs `ah credentials import <agent>`)
+   - "Skip for now" (adds agent to config but marks as unauthenticated)
+
+**Config Persistence:**
+
+```toml
+[general]
+agents = ["codex", "claude-code"]
+```
+
+#### Completion Screen
+
+```text
+╭──────────────────────────────────────────────────────╮
+│                                                      │
+│  You are all set! ✅                                 │
+│                                                      │
+│  Configuration saved to:                             │
+│    ~/.config/agent-harbor/config.toml                │
+│                                                      │
+│  Next steps:                                         │
+│    • Run `ah tui` to launch the dashboard            │
+│    • Run `ah agent start codex` to start an agent    │
+│                                                      │
+╰──────────────────────────────────────────────────────╯
+```
+
+### Re-Running Behavior
+
+Running `ah onboard` after initial setup:
+
+- Uses existing config as defaults (pre-selected)
+- Allows changing selections
+- Updates config file on completion
+- Shows same wizard flow with current selections highlighted
+
+### Error Handling
+
+| Error Condition          | Behavior                                           |
+| ------------------------ | -------------------------------------------------- |
+| No multiplexer installed | Fail with install guidance (tmux/zellij/screen)    |
+| No agents installed      | Fail with install guidance (list supported agents) |
+| User selects zero agents | Re-prompt (mandatory requirement)                  |
+| Config write failure     | Fail with actionable error (check permissions)     |
+| User presses Esc         | Cancel wizard, exit with message "Setup cancelled" |
+
+---
+
+## GUI Onboarding (Electron Wizard)
+
+### Overview
+
+The Electron GUI wizard provides a graphical onboarding experience for users who install via DMG download or `brew install --cask`. It handles platform-specific setup (daemon, FSKit) in addition to agent configuration.
+
+**Key Differences from TUI:**
+
+- **No terminal multiplexer**: GUI doesn't use TUI dashboard
+- **Platform-specific setup**: Daemon and FSKit extension (macOS only)
+- **Visual design**: Graphical buttons, progress bars, native dialogs
+- **Resumable**: State persisted across app restarts
+
+### Wizard Module Structure
+
+**Location:** `electron-app/src/main/onboarding-wizard/`
+
+**Files:**
+
+- `wizard-state.ts` - Step management, state persistence (electron-store)
+- `wizard-window.ts` - Dedicated wizard window (separate from main window)
+- `wizard-api-client.ts` - REST API client for backend calls
+- **Renderer components (React/SolidJS):**
+  - `welcome-screen.tsx`
+  - `daemon-install-screen.tsx` (macOS only)
+  - `fskit-activation-screen.tsx` (macOS only)
+  - `agent-setup-screen.tsx`
+  - `completion-screen.tsx`
+
+### Wizard Flow
+
+The wizard adapts based on platform and existing state:
+
+| Step              | Platform | Condition                  | Skippable |
+| ----------------- | -------- | -------------------------- | --------- |
+| 1. Welcome        | All      | Always shown               | No        |
+| 2. Daemon Install | macOS    | If daemon not installed    | No        |
+| 3. FSKit Activate | macOS    | If extension not activated | No        |
+| 4. Agent Setup    | All      | Always shown               | No        |
+| 5. Completion     | All      | Always shown               | No        |
+
+**Progress Indicator:**
+
+Displays "Step X of Y" where Y is calculated dynamically based on platform and skip conditions.
+
+Example:
+
+- macOS (full flow): "Step 1 of 5", "Step 2 of 5", ..., "Step 5 of 5"
+- macOS (daemon already installed): "Step 1 of 4", "Step 2 of 4" (skips daemon), ..., "Step 4 of 4"
+- Linux: "Step 1 of 3" (skips daemon and FSKit)
+
+### Step-by-Step Details
+
+#### Step 1: Welcome Screen
+
+**Purpose:** Introduce Agent Harbor and explain setup process.
+
+**UI Elements:**
+
+- Agent Harbor logo (centered)
+- Welcome message: "Welcome to Agent Harbor"
+- Brief description: "Let's set up your AI coding environment. This wizard will guide you through:"
+  - Platform setup (macOS only)
+  - Agent configuration
+  - Credential management
+- "Get Started" button (primary action)
+- "Exit" button (secondary action)
+
+**Behavior:**
+
+- No detection or configuration
+- "Get Started" → Proceed to next step
+- "Exit" → Close wizard window
+
+#### Step 2: Daemon Installation (macOS only)
+
+**Purpose:** Install `ah-fs-snapshots-daemon` as a LaunchDaemon.
+
+**Trigger Conditions:**
+
+- Platform is macOS
+- Daemon not already installed (checked via REST API: `GET /api/onboard/daemon-status`)
+
+**UI Elements:**
+
+- **Title:** "Sandbox Daemon Required"
+- **Description:**
+
+  > Agent Harbor uses a privileged daemon to provide secure sandboxed workspaces. This is a one-time setup that requires your password.
+  >
+  > The daemon:
+  > • Runs in the background (started automatically by macOS)
+  > • Provides isolated filesystem environments for AI agents
+  > • Requires administrator privileges (similar to Docker Desktop)
+  >
+  > You'll be asked for your password to install the daemon.
+
+- **Buttons:**
+  - "Install Daemon" (primary action)
+  - "Learn More" (opens documentation URL)
+  - "Not Now" (skip and mark as declined)
+
+**Installation Flow:**
+
+1. User clicks "Install Daemon"
+2. Show progress indicator: "Installing daemon..."
+3. Spawn `osascript` to request admin privileges:
+   ```bash
+   osascript -e 'do shell script "<daemon_path> install" with administrator privileges'
+   ```
+4. macOS shows native authentication dialog (system prompt for password)
+5. Wait for daemon socket to appear (30-second timeout with 500ms polling)
+6. On success:
+   - Show success message: "Daemon installed successfully ✅"
+   - Proceed to next step
+7. On failure:
+   - Show error dialog with troubleshooting steps
+   - Offer "Retry" and "Skip for Now" options
+
+**Error Handling:**
+
+| Error Condition              | User Message                                            |
+| ---------------------------- | ------------------------------------------------------- |
+| User cancels password prompt | Silent (wizard stays on same step, allows retry)        |
+| Installation command fails   | "Installation failed. Check logs at /Library/Logs/..."  |
+| Socket timeout (30s)         | "Daemon installed but not running. Try restarting Mac." |
+| Daemon binary not found      | "Missing daemon binary. Reinstall Agent Harbor."        |
+
+**State Persistence:**
+
+Stored in electron-store:
+
+```json
+{
+  "onboarding": {
+    "daemonInstallAttempted": true,
+    "daemonInstallSucceeded": true,
+    "lastCheckTime": "2026-03-11T10:30:00Z"
+  }
+}
+```
+
+#### Step 3: FSKit Extension Activation (macOS only)
+
+**Purpose:** Guide user through FSKit system extension activation.
+
+**Trigger Conditions:**
+
+- Platform is macOS 15.4+
+- FSKit extension not activated (checked via REST API: `GET /api/onboard/fskit-status`)
+
+**UI Elements:**
+
+- **Title:** "Filesystem Extension Required"
+- **Description:**
+
+  > Agent Harbor uses a filesystem extension to provide isolated workspaces.
+  >
+  > macOS requires manual approval for system extensions. We'll guide you through the activation process.
+
+- **Instructions (Step-by-step):**
+  1. Click "Activate Extension" below
+  2. macOS will show a notification or redirect to System Settings
+  3. In **System Settings → Privacy & Security**:
+     - Scroll to the "Security" section
+     - Click "Allow" next to "System software from Schelling Point Labs Inc"
+  4. Return to this wizard once approved
+
+- **Buttons:**
+  - "Activate Extension" (primary action, spawns activation utility)
+  - "Learn More" (opens documentation)
+  - "I've Already Activated" (re-checks activation status)
+
+**Activation Flow:**
+
+1. User clicks "Activate Extension"
+2. Spawn activation utility: `<app-bundle>/Contents/MacOS/activate-system-extension`
+3. Show polling UI: "Waiting for extension activation..."
+4. Poll activation status every 2 seconds (up to 5 minutes timeout)
+5. Display visual feedback:
+   - Animated spinner
+   - Instruction reminder: "Check System Settings → Privacy & Security"
+6. On success:
+   - Show success message: "Extension activated ✅"
+   - Proceed to next step
+7. On timeout:
+   - Offer "Continue Checking" or "Skip for Now"
+
+**Why Manual Activation?**
+
+macOS security model prevents programmatic activation of system extensions. Even with `sudo`, user must manually approve in System Settings. This is by design (Apple security requirement).
+
+**State Persistence:**
+
+```json
+{
+  "onboarding": {
+    "fskitActivationAttempted": true,
+    "fskitActivated": true
+  }
+}
+```
+
+#### Step 4: Agent Setup
+
+**Purpose:** Detect and configure AI coding agents.
+
+**UI Elements:**
+
+- **Title:** "Set Up AI Coding Agents"
+- **Description:**
+
+  > Select the AI coding agents you want to use with Agent Harbor.
+  > At least one agent is required.
+
+- **Agent List (Multiselect Checkboxes):**
+
+  For each detected agent:
+
+  ```
+  ☑ Codex                           [Authenticated ✓]
+  ☐ Claude Code                     [Not authenticated] [Import Credentials]
+  ☐ GitHub Copilot                  [Not installed]
+  ☐ Gemini Code Assist              [Not authenticated] [Authenticate]
+  ```
+
+  **Status Indicators:**
+  - **Authenticated ✓** (green): Agent installed and credentials available
+  - **Not authenticated**: Agent installed but no credentials
+  - **Not installed** (gray): Agent binary not found on system
+
+- **Action Buttons (Per Agent):**
+  - **Import Credentials**: Shows if agent not authenticated and credentials exist in system
+    - Codex: Check `~/.codex/auth.json` or `$CODEX_HOME`
+    - Claude: Check macOS Keychain or `~/.config/claude/`
+    - Cursor: Check application database
+  - **Authenticate**: Shows if agent not authenticated and no system credentials
+    - Opens external authentication flow (browser, agent's native login)
+
+- **Bottom Bar:**
+  - Selected count: "2 agents selected"
+  - "Continue" button (disabled if zero agents selected)
+  - "Back" button
+
+**Behavior:**
+
+1. On load: Call `GET /api/onboard/agents` to populate list
+2. Pre-select agents that are already authenticated
+3. User toggles checkboxes to select agents
+4. For unauthenticated agents:
+   - **Import Credentials** button: Calls `POST /api/onboard/import-credentials`
+     - Success: Updates checkbox to show "Authenticated ✓"
+     - Failure: Shows error dialog with manual auth instructions
+   - **Authenticate** button: Opens agent's authentication flow
+     - Implementation-defined per agent (launches agent CLI, opens browser, etc.)
+     - On return: Re-query `GET /api/onboard/agents` to check if now authenticated
+5. User clicks "Continue": Validate at least one agent selected
+6. Call `POST /api/onboard/select` with selected agent list
+7. Proceed to completion screen
+
+**Credential Import Details:**
+
+| Agent  | Import Source                                   | Command Equivalent             |
+| ------ | ----------------------------------------------- | ------------------------------ |
+| Codex  | `$CODEX_HOME/auth.json` or `~/.codex/auth.json` | `ah credentials import codex`  |
+| Claude | macOS Keychain or `~/.config/claude/`           | `ah credentials import claude` |
+| Cursor | Application SQLite database                     | `ah credentials import cursor` |
+
+**Validation:**
+
+| Condition            | Error Message                                    |
+| -------------------- | ------------------------------------------------ |
+| Zero agents selected | "Please select at least one agent to continue."  |
+| No agents installed  | "No AI coding agents found. Please install one." |
+
+**State Persistence:**
+
+```json
+{
+  "onboarding": {
+    "selectedAgents": ["codex", "claude-code"],
+    "agentSetupComplete": true
+  }
+}
+```
+
+#### Step 5: Completion Screen
+
+**Purpose:** Confirm setup complete and suggest next actions.
+
+**UI Elements:**
+
+- **Icon:** Large checkmark ✅
+- **Message:** "You're all set!"
+- **Summary:**
+
+  > Agent Harbor has been configured successfully.
+  >
+  > Configuration saved to:
+  > `~/.config/agent-harbor/config.toml`
+  >
+  > Selected agents:
+  > • Codex (authenticated)
+  > • Claude Code (authenticated)
+
+- **Next Steps:**
+
+  > Get started with:
+  > • Create a new workspace
+  > • Launch an agent session
+  > • Explore the documentation
+
+- **Buttons:**
+  - "Launch Agent Harbor" (primary action, opens main window)
+  - "Close" (secondary action, closes wizard window)
+
+**Behavior:**
+
+- Mark onboarding as complete in electron-store
+- "Launch Agent Harbor" → Close wizard, open main window
+- "Close" → Close wizard window only
+
+**State Persistence:**
+
+```json
+{
+  "onboarding": {
+    "completed": true,
+    "completedAt": "2026-03-11T10:35:00Z"
+  }
+}
+```
+
+### Design Principles
+
+1. **Smart Skipping**: Already-completed steps are automatically skipped
+   - Daemon installed → Skip daemon step
+   - FSKit activated → Skip FSKit step
+   - Config exists → Pre-populate selections
+
+2. **Platform-Aware**: macOS-only steps hidden on Linux/Windows
+   - Daemon installation: macOS only
+   - FSKit activation: macOS 15.4+ only
+
+3. **Resumable**: Wizard state persisted in electron-store
+   - User can close wizard and resume later
+   - Progress preserved across app restarts
+   - "Resume Setup" option in Settings
+
+4. **Manual Trigger**: Wizard can be re-launched
+   - Settings → Help → "Run Setup Wizard"
+   - Re-runs wizard with current config as defaults
+   - Allows changing selections
+
+5. **Progress Indication**: Clear "Step X of Y" display
+   - Dynamic step count based on platform and skip conditions
+   - Visual progress bar optional
+
+6. **Error Recovery**: Graceful handling of failures
+   - Non-fatal errors allow retry or skip
+   - Fatal errors provide troubleshooting guidance
+   - Logs written to app data directory
+
+### Trigger Conditions
+
+The wizard launches automatically when:
+
+1. **First Launch**: App launched from `/Applications/` with no user config
+   - Check: `~/.config/agent-harbor/config.toml` does not exist
+   - Check: Onboarding not marked complete in electron-store
+
+2. **Manual Trigger**: User clicks "Run Setup Wizard" in Settings
+   - Always launches regardless of completion status
+   - Allows reconfiguration
+
+3. **Version Upgrade** (future): Major version requires reconfiguration
+   - Check: Config version mismatch
+   - Prompt user: "Agent Harbor has been updated. Re-run setup?"
+
+### State Management
+
+**Wizard State** (stored in electron-store):
+
+```typescript
+interface WizardState {
+  currentStep: number;
+  totalSteps: number;
+  completed: boolean;
+  completedAt?: string;
+  daemonInstallAttempted: boolean;
+  daemonInstallSucceeded: boolean;
+  fskitActivationAttempted: boolean;
+  fskitActivated: boolean;
+  selectedAgents: string[];
+  agentSetupComplete: boolean;
+  lastCheckTime?: string;
+}
+```
+
+**Persistence:**
+
+- Stored in electron-store (JSON file in app data directory)
+- Survives app restarts
+- Cleared on successful completion (optional retention for debugging)
+
+---
+
+## Install Script Automation
+
+### Purpose
+
+Users who install via `curl | bash` already provide `sudo` access. The install script leverages this to install the daemon automatically, avoiding redundant privilege prompts later.
+
+### Linux: Systemd Service
+
+**Function:** `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
+
+**Location:** `install/lib/common.sh`
+
+**Behavior:**
+
+1. Detect OS (early return if not Linux)
+2. Locate daemon binary (`$store_path/bin/ah-fs-snapshots-daemon` or `which ah-fs-snapshots-daemon`)
+3. Generate systemd unit file
+4. Copy to `/etc/systemd/system/ah-fs-snapshots-daemon.service`
+5. Run `systemctl daemon-reload`
+6. Print instructions: `systemctl enable --now ah-fs-snapshots-daemon`
+
+**Result:** Daemon ready for use, user can enable/start with systemctl.
+
+### macOS: LaunchDaemon
+
+**Function:** `setup_snapshot_daemon_launchd_for_macos()`
+
+**Location:** `install/lib/common.sh`
+
+**Behavior:**
+
+1. Detect OS (early return if not macOS)
+2. Locate daemon binary (`$store_path/bin/ah-fs-snapshots-daemon` or `which ah-fs-snapshots-daemon`)
+3. Run `sudo "$daemon_bin" install` (delegates to daemon's built-in install subcommand)
+4. Wait for socket verification (handled by daemon install command)
+5. On success: Print "✓ Daemon installed successfully"
+6. On failure: Print warning with manual install instructions
+
+**Result:** Daemon installed and running immediately after install script completes.
+
+### Integration with GUI
+
+The Electron GUI wizard checks daemon status on first launch:
+
+```typescript
+const daemonStatus = await fetch('/api/onboard/daemon-status').then(r => r.json());
+
+if (daemonStatus.installed && daemonStatus.running) {
+  // Skip daemon installation step
+  // Show brief notification: "✓ Daemon configured by install script"
+} else {
+  // Show daemon installation step
+}
+```
+
+**User Experience:**
+
+- **Install script user**: Single `sudo` prompt during installation → Daemon ready → GUI skips daemon step
+- **Manual DMG user**: No install script → GUI prompts for daemon installation
+
+---
+
+## Credential Management Integration
+
+### Overview
+
+Onboarding integrates with Agent Harbor's credential management system (see [Credentials-Management.md](Credentials-Management.md)) to:
+
+1. Import existing credentials from system locations
+2. Avoid re-authentication when credentials already exist
+3. Provide seamless onboarding for users switching from standalone agents
+
+### Import Sources
+
+| Agent       | System Location                                     | Command                        |
+| ----------- | --------------------------------------------------- | ------------------------------ |
+| Codex       | `$CODEX_HOME/auth.json` or `~/.codex/auth.json`     | `ah credentials import codex`  |
+| Claude Code | macOS Keychain (`claude.ai`) or `~/.config/claude/` | `ah credentials import claude` |
+| Cursor      | Application SQLite database in app data directory   | `ah credentials import cursor` |
+
+### Onboarding Workflow
+
+#### TUI Onboarding
+
+After agent selection, for each unauthenticated agent:
+
+```text
+╭─ Agent: claude-code ─────────────────────────────────╮
+│                                                      │
+│  Claude Code requires authentication.               │
+│                                                      │
+│  Options:                                            │
+│    1. Import existing credentials from system       │
+│    2. Authenticate now (opens browser)              │
+│    3. Skip for now (configure later)                │
+│                                                      │
+│  Enter choice [1-3]: _                               │
+╰──────────────────────────────────────────────────────╯
+```
+
+**Option 1 behavior:**
+
+```bash
+# Internally runs:
+ah credentials import claude-code default
+
+# On success: Marks agent as authenticated, proceeds
+# On failure: Offers option 2 or 3
+```
+
+#### GUI Onboarding
+
+In Agent Setup step, each unauthenticated agent shows:
+
+- **Import Credentials** button (if system credentials detected)
+- **Authenticate** button (if no system credentials)
+
+**Import flow:**
+
+1. User clicks "Import Credentials"
+2. Call `POST /api/onboard/import-credentials` with `{ "agent": "claude-code", "account_name": "default" }`
+3. Backend delegates to `ah credentials import claude-code default`
+4. On success:
+   - Update UI: Show "Authenticated ✓"
+   - Mark agent as authenticated in state
+5. On failure:
+   - Show error dialog: "Could not import credentials. Authenticate manually?"
+   - Offer "Authenticate Now" or "Skip"
+
+### Benefits
+
+- **Zero-friction onboarding**: Users with existing agent installs don't re-authenticate
+- **Unified credential storage**: All credentials in Agent Harbor's registry
+- **Cross-platform**: Works on macOS (Keychain) and Linux (config files)
+
+---
+
+## Testing Strategy
+
+### TUI Onboarding Tests
+
+**Unit Tests** (`crates/ah-core/src/onboard.rs`):
+
+- `test_detect_multiplexers_returns_expected_format`
+- `test_detect_agents_with_authentication_check`
+- `test_persist_selections_writes_config_file`
+- `test_config_roundtrip_idempotent`
+
+**Integration Tests** (`tests/integration/cli_onboard_test.rs`):
+
+- `test_onboard_wizard_completes_without_crash`
+- `test_onboard_with_no_multiplexers_fails_gracefully`
+- `test_onboard_with_no_agents_fails_gracefully`
+- `test_onboard_config_persistence`
+
+**Manual Testing:**
+
+1. Fresh install on Linux/macOS
+2. Run `ah onboard`
+3. Verify wizard completes
+4. Check `~/.config/agent-harbor/config.toml` written correctly
+5. Re-run `ah onboard` → Verify defaults pre-selected
+
+### GUI Onboarding Tests
+
+**Unit Tests** (TypeScript):
+
+- `wizard-state.test.ts` - State transitions, persistence
+- `wizard-api-client.test.ts` - API client calls, error handling
+
+**Integration Tests** (Playwright E2E):
+
+- `test_wizard_flow_macos_fresh_install`
+  - Launch app → Wizard opens automatically
+  - Navigate through all steps
+  - Verify daemon installation dialog
+  - Verify FSKit activation polling
+  - Complete agent setup
+  - Check config file written
+- `test_wizard_skip_completed_steps`
+  - Pre-install daemon manually
+  - Launch wizard → Daemon step skipped
+  - Verify step numbering adjusted
+- `test_wizard_resume_after_restart`
+  - Start wizard, complete daemon step
+  - Close app
+  - Reopen → Wizard resumes at FSKit step
+
+**Mock Backend Tests:**
+
+- Mock REST API responses (`/api/onboard/*`)
+- Test UI rendering for various agent states (installed, authenticated, missing)
+- Test error handling (network failure, timeout, invalid response)
+
+**Manual Testing:**
+
+1. Fresh install via DMG on macOS
+2. Complete wizard → Verify daemon + FSKit + agents configured
+3. Re-run wizard from Settings → Verify current config pre-populated
+4. Test "Not Now" on daemon step → Verify wizard doesn't prompt again
+
+### Install Script Tests
+
+**Automated Tests** (`scripts/test-install-nix.sh`):
+
+- `test_install_creates_daemon_unit_linux`
+  - Run install script on Linux container
+  - Verify systemd unit created at `/etc/systemd/system/ah-fs-snapshots-daemon.service`
+- `test_install_invokes_daemon_install_macos`
+  - Run install script on macOS (with mock sudo)
+  - Verify `ah-fs-snapshots-daemon install` called
+- `test_daemon_running_after_install`
+  - Run install script
+  - Check daemon process running
+  - Verify socket exists
+
+**Manual Testing:**
+
+1. Fresh macOS VM
+2. Run `curl -fsSL https://install.agent-harbor.com | bash`
+3. Verify daemon installed during script execution
+4. Launch Electron app → Verify wizard skips daemon step
+
+---
+
+## Configuration File Format
+
+Onboarding persists selections to `~/.config/agent-harbor/config.toml`:
+
+```toml
+[general]
+# Terminal multiplexer (TUI only, null for GUI users)
+multiplexer = "tmux"
+
+# Selected AI coding agents
+agents = ["codex", "claude-code", "copilot"]
+
+[onboarding]
+# Metadata for tracking onboarding completion
+completed = true
+completed_at = "2026-03-11T10:35:00Z"
+version = "0.1.0"
+```
+
+**Field Descriptions:**
+
+- `multiplexer`: String (`"tmux"`, `"zellij"`, `"screen"`) or null for GUI users
+- `agents`: Array of agent names (strings)
+- `onboarding.completed`: Boolean flag (prevents re-prompting)
+- `onboarding.completed_at`: ISO 8601 timestamp
+- `onboarding.version`: Config schema version (for future migrations)
+
+---
+
+## UX Design Principles
+
+### 1. **Progressive Disclosure**
+
+Don't overwhelm users with all options at once:
+
+- TUI: Two clear steps (multiplexer, agents)
+- GUI: Guided flow with distinct screens for each concern
+
+### 2. **Smart Defaults**
+
+Reduce cognitive load:
+
+- Pre-select authenticated agents
+- Pre-select most popular multiplexer if multiple installed
+- Re-running wizard: Use current config as defaults
+
+### 3. **Actionable Errors**
+
+Every error provides next steps:
+
+```text
+❌ No multiplexer found
+→ Install tmux: brew install tmux
+→ Then run: ah onboard
+```
+
+### 4. **Platform Awareness**
+
+Respect platform conventions:
+
+- macOS: Use native authentication dialogs (osascript)
+- Linux: Use systemd for daemon management
+- Terminology: "LaunchDaemon" on macOS, "systemd service" on Linux
+
+### 5. **Resumability**
+
+Respect user's time:
+
+- Save progress automatically
+- Allow wizard to be closed and resumed
+- Don't force re-completion if interrupted
+
+### 6. **Skippability**
+
+Don't block progress unnecessarily:
+
+- Daemon installation: Can skip on first launch (prompt again later)
+- FSKit activation: Can skip (limits functionality but doesn't block)
+- Authentication: Can skip per agent (configure later)
+
+### 7. **Consistency**
+
+Same backend logic, different presentation:
+
+- TUI and GUI use identical detection routines
+- Same configuration file format
+- Same credential import mechanism
+
+---
+
+## Future Enhancements
+
+### Planned Improvements
+
+1. **Web-Based Onboarding** (remote sessions)
+   - Browser-based wizard for cloud deployments
+   - Uses same REST API backend
+   - No Electron dependency
+
+2. **Organization Presets**
+   - Pre-configured agent selections for teams
+   - Downloadable JSON preset files
+   - `ah onboard --preset=company.json`
+
+3. **Automatic Agent Detection Improvements**
+   - Detect more agents (Tabnine, Codeium, Amazon Q)
+   - Detect agent versions
+   - Warn about outdated agents
+
+4. **Credential Sync**
+   - Sync credentials across machines (encrypted cloud storage)
+   - Team credential sharing (with access control)
+
+5. **Telemetry** (opt-in)
+   - Track onboarding completion rates
+   - Identify common failure points
+   - Improve wizard based on data
+
+### Open Questions
+
+- Should wizard offer to install missing agents? (e.g., `brew install codex`)
+- Should daemon installation be mandatory or optional?
+- Should wizard support offline mode (no REST API calls)?
+
+---
+
+## References
+
+- [CLI.md](CLI.md) - `ah onboard` command specification
+- [Credentials-Management.md](Credentials-Management.md) - Credential import details
+- [Packaging.md](Packaging.md) - Installation methods and packaging
+- [Packaging.status.org](Packaging.status.org) - Implementation milestones (M27-M30)
