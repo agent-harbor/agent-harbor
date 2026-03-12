@@ -2545,16 +2545,10 @@ deploy-fskit-extension:
     @echo "📦 Installing Agent Harbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
     -pkill -9 agent-harbor-gui 2>/dev/null || true
+    @echo "🗑️  Removing old version from /Applications..."
+    -rm -rf "/Applications/Agent Harbor.app" 2>/dev/null || true
     @echo "📋 Copying app bundle to /Applications..."
-    @set -e; \
-    APP_PATH=$$(find electron-app/release -name 'Agent Harbor.app' -type d | head -1); \
-    if [ -z "$$APP_PATH" ]; then \
-        echo "❌ Could not find built Agent Harbor.app"; \
-        echo "   Expected in: electron-app/release/*/mac/"; \
-        exit 1; \
-    fi; \
-    cp -R "$$APP_PATH" /Applications/
-    @echo "✅ Agent Harbor installed to /Applications"
+    ./scripts/install-electron-app.sh
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
