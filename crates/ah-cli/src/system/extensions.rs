@@ -1,27 +1,43 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! System Extension activation for macOS FSKit extensions
+//! System extension activation
 //!
-//! This module provides functionality to request activation of FSKit filesystem
-//! extensions using a helper binary that calls the macOS SystemExtensions framework.
-//! FSKit extensions must be programmatically activated before they appear in
-//! System Settings and can be used.
+//! This module provides functionality to activate system-level extensions:
+//! - macOS: FSKit filesystem extensions via SystemExtensions framework
+//! - Other platforms: Currently no-op (reserved for future use)
 
 use anyhow::Result;
 use clap::Args;
-use std::path::PathBuf;
-use std::process::Command;
 
 #[derive(Args)]
-pub struct ActivateFSKitExtensionArgs {
-    /// Bundle identifier of the FSKit extension to activate
+pub struct ActivateExtensionsArgs {
+    /// Bundle identifier of the extension to activate (macOS only)
     #[arg(long, default_value = "com.agentharbor.AgentHarbor.AgentHarborFS")]
     pub extension_id: String,
 }
 
-/// Activate a FSKit extension by launching the host app which will trigger activation
-pub async fn activate_fskit_extension(args: ActivateFSKitExtensionArgs) -> Result<()> {
+/// Activate system extensions (platform-specific implementation)
+pub async fn activate_extensions(args: ActivateExtensionsArgs) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        activate_extensions_macos(args).await
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = args; // Suppress unused variable warning
+        println!("ℹ️  System extension activation is only available on macOS");
+        println!("   No action needed on this platform.");
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn activate_extensions_macos(args: ActivateExtensionsArgs) -> Result<()> {
+    use std::path::PathBuf;
+    use std::process::Command;
+
     println!(
         "🔧 Requesting FSKit extension activation: {}",
         args.extension_id

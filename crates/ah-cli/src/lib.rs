@@ -20,13 +20,12 @@ pub mod credentials;
 pub mod executor;
 pub mod gc;
 pub mod health;
-#[cfg(target_os = "macos")]
-pub mod macos;
 pub mod onboard;
 pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
 pub mod starting_points;
+pub mod system;
 pub mod table_utils;
 pub mod task;
 pub mod test_config;
@@ -119,11 +118,10 @@ pub enum Commands {
     Gc(gc::GcArgs),
     /// VM management commands
     Vm(vm::VmArgs),
-    /// macOS-specific commands (FSKit extension activation, etc.)
-    #[cfg(target_os = "macos")]
-    MacOS {
+    /// System-level commands (extension activation, etc.)
+    System {
         #[command(subcommand)]
-        subcommand: macos::MacOSCommands,
+        subcommand: system::SystemCommands,
     },
 }
 
@@ -244,8 +242,7 @@ impl Cli {
             Commands::Gc(_) => {}
             Commands::StartingPoints(_) => {}
             Commands::Vm(_) => {}
-            #[cfg(target_os = "macos")]
-            Commands::MacOS { .. } => {}
+            Commands::System { .. } => {}
         }
     }
 
