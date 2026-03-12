@@ -1332,38 +1332,13 @@ NOTES
 
 ## ARGUMENTS
   No arguments.
+
+## EXIT STATUS
+  0   Onboarding completed successfully
+  1   Onboarding failed (missing requirements, user cancelled, or config write error)
 ```
 
-**Complete Specification:** See [User-Onboarding.md](User-Onboarding.md) §TUI Onboarding for detailed wizard flow, UI requirements, error handling, and configuration persistence.
-
-**Summary:**
-
-The `ah onboard` command provides a terminal-based interactive wizard built with `ratatui` that guides users through:
-
-1. **Terminal Multiplexer Selection** (mandatory)
-   - Detects installed multiplexers: tmux, zellij, screen
-   - Radio selection (exactly one required)
-   - Fails with install guidance if none found
-
-2. **Agent Setup** (mandatory)
-   - Detects installed AI coding agents: claude-code, codex, copilot, gemini, opencode
-   - Multiselect (at least one required)
-   - Offers credential import for unauthenticated agents
-   - Triggers agent-specific authentication flows
-
-**Configuration Persistence:**
-
-Writes selections to `~/.config/agent-harbor/config.toml`:
-
-```toml
-[general]
-multiplexer = "tmux"
-agents = ["codex", "claude-code"]
-```
-
-**Re-running Behavior:**
-
-Running `ah onboard` after initial setup re-runs the wizard with existing config as defaults, allowing users to change selections.
+**Complete Specification:** See [User-Onboarding.md](User-Onboarding.md) §TUI Onboarding.
 
 ## Examples
 

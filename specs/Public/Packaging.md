@@ -550,99 +550,34 @@ sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
 
 ## First-Run Onboarding and Setup Wizard
 
-**Complete Specification:** See [User-Onboarding.md](User-Onboarding.md) for comprehensive onboarding architecture, wizard flows, and implementation details.
+**Complete Specification:** See [User-Onboarding.md](User-Onboarding.md).
 
-### Overview
+Agent Harbor provides onboarding wizards for initial configuration (selecting terminal multiplexer, configuring AI agents, importing credentials). Some onboarding steps may be performed automatically during installation (e.g., daemon installation), while others require user interaction (e.g., FSKit extension activation on macOS).
 
-Agent Harbor provides onboarding experiences tailored to each installation method:
-
-1. **TUI Onboarding** (`ah onboard`): Terminal-based interactive wizard for CLI users
-2. **GUI Onboarding Wizard**: Graphical multi-step wizard for Electron app users
-3. **Install Script Integration**: Automated daemon installation during scripted installs
-
-All onboarding experiences share the same backend logic in `ah-core`, ensuring consistency across platforms.
-
-### Shared Architecture
-
-Onboarding logic is centralized in `ah-core` and exposed via:
-
-- **Public Rust API**: Direct function calls for CLI (in-process)
-- **REST API**: HTTP endpoints for Electron GUI (out-of-process)
-
-**Shared Components:**
-
-- Agent detection and authentication status checking
-- Credential import from system locations (see [Credentials-Management.md](Credentials-Management.md) §`ah credentials import`)
-- Configuration persistence to user config file
-- Daemon installation status (macOS)
-- FSKit extension activation status (macOS)
-
-### TUI Onboarding
-
-See [User-Onboarding.md](User-Onboarding.md) §TUI Onboarding and [CLI.md](CLI.md) §`ah onboard`.
-
-**Summary:** Terminal-based `ratatui` wizard with two mandatory steps:
-
-1. Terminal multiplexer selection (tmux, zellij, or screen)
-2. Agent selection (claude-code, codex, copilot, gemini, opencode)
-
-### GUI Onboarding Wizard
-
-See [User-Onboarding.md](User-Onboarding.md) §GUI Onboarding for complete specification.
-
-**Summary:** Graphical wizard with platform-adaptive steps:
-
-1. Welcome Screen
-2. Daemon Installation (macOS only, skipped if installed)
-3. FSKit Extension Activation (macOS only, skipped if activated)
-4. Agent Setup (no terminal multiplexer required)
-5. Completion Screen
-
-**Key Features:**
-
-- Smart skipping of already-completed steps
-- Platform-aware (macOS-only steps hidden on other platforms)
-- Resumable (state persisted across app restarts)
-- Manual trigger via Settings → Help → "Run Setup Wizard"
-
-### Install Script Integration
-
-The install script leverages its existing `sudo` access to perform automated daemon installation, matching the systemd pattern on Linux.
-
-**Linux:** Creates systemd service via `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
-
-**macOS:** Installs LaunchDaemon via daemon's `install` subcommand:
-
-```bash
-sudo "$daemon_bin" install
-```
-
-**GUI Integration:**
-
-GUI wizard checks daemon status on first launch and skips installation step if already installed by the install script.
-
-### Packaging Impact
+### Packaging-Specific Requirements
 
 **macOS DMG:**
 
-- Includes Electron onboarding wizard module
-- Daemon installer accessible from Settings
-- FSKit extension activation utility bundled
+- Bundle Electron onboarding wizard module (`electron-app/src/main/onboarding-wizard/`)
+- Include daemon installer for GUI access
+- Bundle FSKit extension activation utility
 
 **Linux Packages:**
 
-- Systemd unit file included in `.deb`/`.rpm`
-- Onboarding logic in `ah-core` crate
-- CLI wizard available via `ah onboard`
+- Include systemd unit file in `.deb`/`.rpm` packages
+- Install `ah-core` crate (contains shared onboarding logic)
+- Ensure `ah onboard` CLI command available post-install
+
+**Install Scripts:**
+
+- Automated daemon installation during scripted installs
+  - Linux: `setup_snapshot_daemon_systemd_unit_for_nix_profile()`
+  - macOS: `setup_snapshot_daemon_launchd_for_macos()` (delegates to `ah-fs-snapshots-daemon install`)
 
 **Homebrew:**
 
 - Formula includes daemon installation step
 - CLI-only (no GUI wizard)
-
-### Testing Strategy
-
-See [User-Onboarding.md](User-Onboarding.md) §Testing Strategy for complete test coverage.
 
 - Add `test_macos_daemon_installation` to `scripts/test-install.sh`
 - Verify daemon binary is invoked with `install` subcommand
