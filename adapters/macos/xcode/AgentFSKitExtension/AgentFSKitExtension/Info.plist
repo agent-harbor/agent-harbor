@@ -24,12 +24,18 @@
 		<string>com.apple.fskit.fsmodule</string>
 		<key>EXExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).AgentFSKitExtension</string>
-		<key>FSName</key>
-		<string>AgentHarborFS</string>
 		<key>FSShortName</key>
 		<string>AgentHarborFS</string>
 		<key>FSSupportsBlockResources</key>
 		<true/>
+		<key>FSPersonalities</key>
+		<dict>
+			<key>AgentHarborFSPersonality</key>
+			<dict>
+				<key>FSName</key>
+				<string>AgentHarborFS</string>
+			</dict>
+		</dict>
 	</dict>
 </dict>
 </plist>

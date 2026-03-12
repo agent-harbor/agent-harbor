@@ -186,12 +186,18 @@ cat >"$SCRIPT_DIR/AgentFSKitExtension.appex/Contents/Info.plist" <<EOF
 		<string>com.apple.fskit.fsmodule</string>
 		<key>EXExtensionPrincipalClass</key>
 		<string>AgentFSKitExtension.AgentFSKitExtension</string>
-		<key>FSName</key>
-		<string>AgentHarborFS</string>
 		<key>FSShortName</key>
 		<string>AgentHarborFS</string>
 		<key>FSSupportsBlockResources</key>
 		<true/>
+		<key>FSPersonalities</key>
+		<dict>
+			<key>AgentHarborFSPersonality</key>
+			<dict>
+				<key>FSName</key>
+				<string>AgentHarborFS</string>
+			</dict>
+		</dict>
 	</dict>
 </dict>
 </plist>
