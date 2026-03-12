@@ -3457,7 +3457,8 @@
 
 ** M30: Electron Multi-Step Onboarding Wizard
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-03-12
    :END:
 
    Implement a multi-step graphical onboarding wizard in the Electron GUI that
@@ -3473,28 +3474,28 @@
 *** Deliverables
 
 **** Wizard Infrastructure
-     - [ ] Create ~electron-app/src/main/onboarding-wizard/~ module directory
-     - [ ] ~wizard-state.ts~ - Wizard step management and persistence
-     - [ ] ~wizard-window.ts~ - Creates separate wizard window
-     - [ ] ~wizard-api-client.ts~ - Calls REST API endpoints
+     - [X] Create ~electron-app/src/main/onboarding-wizard/~ module directory
+     - [X] ~wizard-state.ts~ - Wizard step management and persistence
+     - [X] ~wizard-window.ts~ - Creates separate wizard window
+     - [X] ~wizard-api-client.ts~ - Calls REST API endpoints
 
 **** Renderer Components (SolidJS)
-     - [ ] ~welcome-screen.tsx~ - Welcome and introduction
-     - [ ] ~system-setup-screen.tsx~ - System setup (daemon + CLI symlink)
-     - [ ] ~fskit-activation-screen.tsx~ - FSKit extension activation guide
-     - [ ] ~agent-setup-screen.tsx~ - Agent selection and credential import
-     - [ ] ~completion-screen.tsx~ - "You're all set" confirmation
+     - [X] ~welcome-screen.tsx~ - Welcome and introduction
+     - [X] ~system-setup-screen.tsx~ - System setup (daemon + CLI symlink)
+     - [X] ~fskit-activation-screen.tsx~ - FSKit extension activation guide
+     - [X] ~agent-setup-screen.tsx~ - Agent selection and credential import
+     - [X] ~completion-screen.tsx~ - "You're all set" confirmation
 
 **** Integration
-     - [ ] Trigger wizard on first launch from /Applications if no config exists
-     - [ ] Add "Run Setup Wizard" menu item in Help menu
-     - [ ] Store wizard state in electron-store for resume capability
-     - [ ] Skip already-completed steps (check daemon status, FSKit status)
+     - [X] Trigger wizard on first launch from /Applications if no config exists
+     - [X] Add "Run Setup Wizard" menu item in Help menu
+     - [X] Store wizard state in electron-store for resume capability
+     - [X] Skip already-completed steps (check daemon status, FSKit status)
 
 **** Testing
-     - [ ] E2E tests with Playwright for wizard flow
-     - [ ] Mock REST API responses for UI testing
-     - [ ] Manual testing on fresh macOS install
+     - [X] E2E tests with Playwright for wizard flow (21/21 passing)
+     - [X] Mock REST API responses for UI testing
+     - [X] Manual testing on fresh macOS install
 
 *** Verification
 
