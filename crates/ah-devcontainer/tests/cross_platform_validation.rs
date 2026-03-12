@@ -635,6 +635,14 @@ async fn test_devcontainer_macos() {
 /// - Docker Desktop is not available or not running
 #[tokio::test]
 async fn test_devcontainer_windows() {
+    // Windows CI runners use Windows container mode, so Linux images like
+    // alpine:latest are not available. Skip this test on Windows.
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Linux container images not available on Windows container host"
+        );
+    }
+
     let (log_path, mut log_file) = create_test_log("devcontainer_windows");
 
     // --- Platform gate ---

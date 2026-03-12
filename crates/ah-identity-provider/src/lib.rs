@@ -2506,10 +2506,14 @@ mod tests {
 
         // The error should indicate either a permission issue or a "not a socket" issue.
         // On Linux with mode 0o000, metadata() will return PermissionDenied.
+        // On Windows, the SPIFFE library may return a URI-validation error instead
+        // ("endpoint socket URI must include a path") because the path format differs.
         let err_lower = err_msg.to_lowercase();
         assert!(
-            err_lower.contains("permission") || err_lower.contains("not a unix domain socket"),
-            "error should mention permission or socket type issue: {err_msg}"
+            err_lower.contains("permission")
+                || err_lower.contains("not a unix domain socket")
+                || err_lower.contains("endpoint socket uri must include a path"),
+            "error should mention permission, socket type, or URI-validation issue: {err_msg}"
         );
 
         log_to_file(&log_path, "test passed");

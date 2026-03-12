@@ -600,7 +600,7 @@ async fn e2e_starting_points_cross_env_workflow() {
     // running on the guest's native toolchain.
     let build_config = BuildConfig {
         build_command: Some(
-            "echo 'cross-env-built' > build-marker.txt && echo 'Build completed successfully'"
+            "echo cross-env-built > build-marker.txt && echo Build completed successfully"
                 .to_string(),
         ),
         working_dir: Some(guest_path.clone()),

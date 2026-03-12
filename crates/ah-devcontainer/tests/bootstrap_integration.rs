@@ -219,6 +219,12 @@ fn clear_container_id(manager: &mut DevcontainerManager) {
 /// Skipped at runtime if no Docker/Podman is available.
 #[tokio::test]
 async fn test_devcontainer_access_point_starts() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Linux container images not available on Windows container host"
+        );
+    }
+
     let (log_path, mut log_file) = create_test_log("devcontainer_access_point_starts");
 
     // --- Part 1: Config validation (no Docker needed) ---
@@ -516,6 +522,12 @@ fn test_devcontainer_task_via_rest() {
 /// The Docker integration parts are skipped if no Docker/Podman is available.
 #[tokio::test]
 async fn test_devcontainer_starting_point_lifecycle() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Linux container images not available on Windows container host"
+        );
+    }
+
     let (log_path, mut log_file) = create_test_log("devcontainer_starting_point_lifecycle");
 
     // --- Part 1: Verify bootstrap config includes necessary paths ---

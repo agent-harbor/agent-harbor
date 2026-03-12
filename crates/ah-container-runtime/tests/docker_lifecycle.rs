@@ -140,6 +140,12 @@ fn test_container_config(name: &str) -> ContainerConfig {
 /// Skipped at runtime if no Docker/Podman is available.
 #[tokio::test]
 async fn test_docker_container_manager_lifecycle() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Linux container images not available on Windows container host"
+        );
+    }
+
     let (log_path, mut log_file) = create_test_log("docker_container_manager_lifecycle");
 
     if !docker_or_podman_available() {
@@ -295,6 +301,12 @@ async fn test_docker_container_manager_lifecycle() {
 /// test pause/resume through the manager.
 #[tokio::test]
 async fn test_docker_container_pause_resume() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Linux container images not available on Windows container host"
+        );
+    }
+
     let (log_path, mut log_file) = create_test_log("docker_container_pause_resume");
 
     if !docker_or_podman_available() {

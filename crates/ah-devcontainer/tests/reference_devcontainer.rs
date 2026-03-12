@@ -162,6 +162,12 @@ const REST_ACCESS_POINT_PORT: u16 = 9080;
 /// Skipped at runtime if no Docker/Podman is available.
 #[tokio::test]
 async fn test_reference_devcontainer_opens() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Linux container images not available on Windows container host"
+        );
+    }
+
     let (log_path, mut log_file) = create_test_log("reference_devcontainer_opens");
 
     if !docker_or_podman_available() {

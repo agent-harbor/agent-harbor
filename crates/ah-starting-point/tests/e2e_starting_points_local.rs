@@ -292,6 +292,12 @@ async fn e2e_starting_points_local_workflow() {
 ///            increments an external counter.
 #[tokio::test]
 async fn e2e_multi_agent_starting_point_sharing() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Build command uses Unix shell features (cat, /tmp paths) not available on Windows"
+        );
+    }
+
     let log_path = setup_test_log("e2e_multi_agent_starting_point_sharing");
     log_to_file(&log_path, "=== e2e_multi_agent_starting_point_sharing ===");
 

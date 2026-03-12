@@ -258,6 +258,12 @@ async fn test_devcontainer_runtime_detection() {
 /// cleans up. Skipped if no Docker/Podman is available.
 #[tokio::test]
 async fn test_devcontainer_exec() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Linux container images not available on Windows container host"
+        );
+    }
+
     let (log_path, mut log_file) = create_test_log("devcontainer_exec");
 
     if !docker_or_podman_available() {
@@ -327,6 +333,12 @@ async fn test_devcontainer_exec() {
 /// Skipped if no Docker/Podman is available.
 #[tokio::test]
 async fn test_devcontainer_lifecycle() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Linux container images not available on Windows container host"
+        );
+    }
+
     let (log_path, mut log_file) = create_test_log("devcontainer_lifecycle");
 
     if !docker_or_podman_available() {
@@ -417,6 +429,12 @@ async fn test_devcontainer_lifecycle() {
 /// Skipped if no Docker/Podman is available.
 #[tokio::test]
 async fn test_devcontainer_file_transfer() {
+    if cfg!(windows) {
+        ci_skip_tracker::skip_void!(
+            "Linux container images not available on Windows container host"
+        );
+    }
+
     let (log_path, mut log_file) = create_test_log("devcontainer_file_transfer");
 
     if !docker_or_podman_available() {

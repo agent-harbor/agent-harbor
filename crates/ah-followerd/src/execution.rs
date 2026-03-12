@@ -448,6 +448,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_local_backend_timeout() {
+        if cfg!(windows) {
+            ci_skip_tracker::skip_void!(
+                "Timeout mechanism relies on Unix signals; different error variant on Windows"
+            );
+        }
+
         let backend = LocalBackend::new();
         // Use Linux for this test since we're testing timeout behavior
         let host = test_host("localhost", OperatingSystem::Linux);
