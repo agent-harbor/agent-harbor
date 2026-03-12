@@ -3161,7 +3161,7 @@
 
 ** M27: Install Script macOS Daemon Integration
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :END:
 
    Integrate LaunchDaemon installation into the macOS install script flow so that
@@ -3174,11 +3174,11 @@
 
 *** Deliverables
 
-    - [ ] Add ~setup_snapshot_daemon_launchd_for_macos()~ to ~install/lib/common.sh~
-    - [ ] Function locates ~ah-fs-snapshots-daemon~ binary (from Nix store or ~/.local/bin)
-    - [ ] Function calls ~sudo "$daemon_bin" install~ to perform installation
-    - [ ] Handle errors gracefully (print warning, suggest manual install)
-    - [ ] Integrate into ~install/install-nix.sh~ after CLI binary installation
+    - [X] Add ~setup_snapshot_daemon_launchd_for_macos()~ to ~install/lib/common.sh~
+    - [X] Function locates ~ah-fs-snapshots-daemon~ binary (from Nix store or ~/.local/bin)
+    - [X] Function calls ~sudo "$daemon_bin" install~ to perform installation
+    - [X] Handle errors gracefully (print warning, suggest manual install)
+    - [X] Integrate into ~install/install-nix.sh~ after CLI binary installation
     - [ ] Add ~test_macos_daemon_installation~ to ~scripts/test-install.sh~
     - [ ] Update ~install/README.md~ to document macOS daemon setup
 
