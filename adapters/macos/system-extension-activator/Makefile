@@ -14,10 +14,12 @@ all: $(TARGET)-arm64 $(TARGET)-x64
 
 $(TARGET)-arm64: $(SOURCE)
 	$(CC) $(CFLAGS) -arch arm64 $(FRAMEWORKS) -o $@ $<
+	strip $@
 	codesign -s - $@ || true
 
 $(TARGET)-x64: $(SOURCE)
 	$(CC) $(CFLAGS) -arch x86_64 $(FRAMEWORKS) -o $@ $<
+	strip $@
 	codesign -s - $@ || true
 
 # Universal binary (optional, currently we ship separate binaries)
