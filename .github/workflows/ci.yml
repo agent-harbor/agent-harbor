@@ -507,6 +507,18 @@ jobs:
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "if ! command -v cargo-nextest >/dev/null 2>&1; then cargo install cargo-nextest --locked; fi"
 
+      - name: Cache Cargo build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry\index
+            ~\.cargo\registry\cache
+            ~\.cargo\git\db
+            target
+          key: cargo-windows-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-windows-${{ runner.arch }}-
+
       - name: Check compilation (cargo build)
         run: |
           & powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\env.ps1 "cargo build"
