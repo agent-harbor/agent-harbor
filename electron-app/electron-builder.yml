@@ -30,6 +30,9 @@ mac:
   gatekeeperAssess: false
   entitlements: build-resources/entitlements.mac.plist
   entitlementsInherit: build-resources/entitlements.mac.plist
+  # Declare embedded FSKit extension so macOS can discover it
+  extendInfo:
+    NSSystemExtensionUsageDescription: 'Agent Harbor uses a filesystem extension to provide snapshot-based isolated workspaces'
   # Code signing configuration (uses environment variables)
   # Set APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID for notarization
   #
