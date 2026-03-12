@@ -20,6 +20,8 @@ use tracing::{debug, error, info};
 #[cfg(unix)]
 mod fuse_manager;
 #[cfg(unix)]
+mod install;
+#[cfg(unix)]
 mod interpose_manager;
 #[cfg(unix)]
 mod operations;
@@ -39,15 +41,18 @@ use server::{DaemonServer, DaemonState};
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Path to the Unix socket for listening.
     ///
     /// When running inside a git worktree, defaults to a worktree-specific path
     /// to prevent socket conflicts between multiple worktrees.
-    #[arg(long)]
+    #[arg(long, global = true)]
     socket_path: Option<PathBuf>,
 
     /// Run in stdin mode (read SSZ commands from stdin instead of socket)
-    #[arg(long)]
+    #[arg(long, global = true)]
     stdin_mode: bool,
 
     #[command(flatten)]
@@ -55,24 +60,77 @@ struct Args {
 }
 
 #[cfg(unix)]
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// Install the daemon as a macOS LaunchDaemon system service (requires root)
+    Install,
+
+    /// Uninstall the daemon and remove LaunchDaemon configuration (requires root)
+    Uninstall,
+
+    /// Check installation and runtime status
+    Status,
+
+    /// Start the daemon in server mode (invoked by launchd)
+    Start,
+}
+
+#[cfg(unix)]
 #[tokio::main]
 async fn main() -> Result<()> {
-    let Args {
-        socket_path,
-        stdin_mode,
-        logging,
-    } = Args::parse();
+    let args = Args::parse();
+
+    // Handle subcommands first (install, uninstall, status)
+    match args.command {
+        Some(Command::Install) => {
+            #[cfg(target_os = "macos")]
+            {
+                return install::install();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                eprintln!("The 'install' subcommand is only supported on macOS.");
+                std::process::exit(1);
+            }
+        }
+        Some(Command::Uninstall) => {
+            #[cfg(target_os = "macos")]
+            {
+                return install::uninstall();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                eprintln!("The 'uninstall' subcommand is only supported on macOS.");
+                std::process::exit(1);
+            }
+        }
+        Some(Command::Status) => {
+            #[cfg(target_os = "macos")]
+            {
+                return install::status();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                eprintln!("The 'status' subcommand is only supported on macOS.");
+                std::process::exit(1);
+            }
+        }
+        Some(Command::Start) | None => {
+            // Continue with normal daemon startup (socket/stdin mode)
+        }
+    }
 
     // Use provided socket path or compute the default (which includes worktree isolation)
-    let socket_path =
-        socket_path.unwrap_or_else(|| PathBuf::from(client::get_default_socket_path()));
+    let socket_path = args
+        .socket_path
+        .unwrap_or_else(|| PathBuf::from(client::get_default_socket_path()));
 
     // Initialize logging - fs-snapshots-daemon is not a TUI app.
     // It logs to console by default, or to file when --log-file/--log-dir is specified.
-    let log_level = logging.log_level.unwrap_or(CliLogLevel::Info);
+    let log_level = args.logging.log_level.unwrap_or(CliLogLevel::Info);
     let log_level_str = log_level.to_string();
-    let should_log_to_file = logging.log_file.is_some() || logging.log_dir.is_some();
-    let (log_dir_for_agentfs, daemon_log_path) = resolve_daemon_logging_paths(&logging);
+    let should_log_to_file = args.logging.log_file.is_some() || args.logging.log_dir.is_some();
+    let (log_dir_for_agentfs, daemon_log_path) = resolve_daemon_logging_paths(&args.logging);
 
     if should_log_to_file {
         let level = log_level.into();
@@ -92,7 +150,8 @@ async fn main() -> Result<()> {
             "Logging initialized to file"
         );
     } else {
-        logging.init_with_default_level("ah-fs-snapshots-daemon", false, CliLogLevel::Info)?;
+        args.logging
+            .init_with_default_level("ah-fs-snapshots-daemon", false, CliLogLevel::Info)?;
     }
 
     // Create a span that sets the component field for all log messages in this daemon
@@ -103,7 +162,7 @@ async fn main() -> Result<()> {
     debug!(
         operation = "daemon_startup",
         socket_path = %socket_path.display(),
-        stdin_mode,
+        stdin_mode = args.stdin_mode,
         "Daemon startup parameters"
     );
 
@@ -117,7 +176,7 @@ async fn main() -> Result<()> {
         "Daemon state initialized successfully"
     );
 
-    if stdin_mode {
+    if args.stdin_mode {
         info!("Running in stdin mode");
         run_stdin_mode(daemon_state.clone()).await?;
     } else {

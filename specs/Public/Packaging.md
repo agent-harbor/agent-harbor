@@ -321,6 +321,231 @@ On first launch, the host app offers to create `/usr/local/bin/ah` symlinked to
 
 Implementation: `apps/macos/AgentHarbor/AgentHarbor/CLISymlinkHelper.swift`
 
+### LaunchDaemon Installation
+
+The `ah-fs-snapshots-daemon` is **required** for sandbox functionality on macOS (chroot
+operations require root privileges). The daemon installation follows a pattern similar to
+Docker Desktop and Tailscale: install a privileged helper on first use with user consent.
+
+#### Architecture Decision
+
+**Chosen Approach:** Self-installing daemon with osascript privilege escalation
+
+- **Alternative 1 (SMAppService)**: Modern macOS 13+ framework, but requires Swift/Objective-C
+  code and significant complexity for Electron apps.
+- **Alternative 2 (electron-sudo package)**: Third-party npm dependency with maintenance risk.
+- **Chosen approach**: Daemon binary includes `install` subcommand; Electron app uses
+  `osascript` to request privileges (same pattern as CLI symlink helper).
+
+**Rationale:**
+
+- Minimal dependencies (no third-party packages)
+- Consistent with existing CLI symlink implementation
+- User sees standard macOS authentication dialog
+- Works across all macOS versions (not limited to 13+)
+- Self-contained: all installation logic in the daemon binary
+
+#### Installation Flow
+
+**1. Daemon Binary Capabilities**
+
+The `ah-fs-snapshots-daemon` binary provides these subcommands:
+
+```bash
+# Install the LaunchDaemon (requires root via sudo)
+ah-fs-snapshots-daemon install
+
+# Uninstall the LaunchDaemon (requires root via sudo)
+ah-fs-snapshots-daemon uninstall
+
+# Check installation status (no root required)
+ah-fs-snapshots-daemon status
+
+# Run as daemon (invoked by launchd)
+ah-fs-snapshots-daemon start
+```
+
+**The `install` subcommand performs these steps:**
+
+1. Verify it's running from `/Applications/Agent Harbor.app/Contents/Resources/cli/`
+2. Detect current architecture (arm64 or x86_64) and create symlink:
+   ```bash
+   ln -sf ah-fs-snapshots-daemon-{arch} ah-fs-snapshots-daemon
+   ```
+3. Copy plist from app bundle to system location:
+   ```bash
+   cp "/Applications/Agent Harbor.app/Contents/Resources/daemons/com.agentharbor.daemon.plist" \
+      /Library/LaunchDaemons/
+   chmod 644 /Library/LaunchDaemons/com.agentharbor.daemon.plist
+   chown root:wheel /Library/LaunchDaemons/com.agentharbor.daemon.plist
+   ```
+4. Create log directory:
+   ```bash
+   mkdir -p /Library/Logs/AgentHarbor
+   chmod 755 /Library/Logs/AgentHarbor
+   ```
+5. Bootstrap the LaunchDaemon (modern approach):
+   ```bash
+   launchctl bootstrap system /Library/LaunchDaemons/com.agentharbor.daemon.plist
+   ```
+   Falls back to legacy `launchctl load` on older macOS versions.
+6. Wait for daemon socket to appear (verify successful start)
+7. Exit with code 0 on success, non-zero on failure with descriptive stderr
+
+**2. Electron App Detection and Installation**
+
+**Trigger points:**
+
+- On first launch (check during app initialization)
+- When sandbox features are accessed but daemon is not running
+- Manual trigger via Settings → Advanced → "Install Sandbox Daemon"
+
+**Detection logic:**
+
+```typescript
+async function isDaemonInstalled(): Promise<boolean> {
+  // Check if plist exists
+  const plistExists = existsSync('/Library/LaunchDaemons/com.agentharbor.daemon.plist');
+
+  // Check if daemon is running (socket exists)
+  const socketPath = join(
+    os.homedir(),
+    'Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock',
+  );
+  const socketExists = existsSync(socketPath);
+
+  return plistExists && socketExists;
+}
+```
+
+**Installation prompt:**
+
+When daemon is not installed, the Electron app shows a dialog:
+
+```
+Title: "Agent Harbor Requires Sandbox Daemon"
+
+Message:
+Agent Harbor uses a privileged daemon to provide secure sandboxed
+workspaces. This is a one-time setup that requires your password.
+
+The daemon:
+• Runs in the background (started automatically by macOS)
+• Provides isolated filesystem environments for AI agents
+• Requires administrator privileges (similar to Docker Desktop)
+
+[Learn More]  [Not Now]  [Install Daemon]
+```
+
+**Installation execution:**
+
+```typescript
+async function installDaemon(): Promise<void> {
+  const daemonPath = resolveDaemonBinaryPath(); // arch-specific resolution
+  const shellCmd = `"${daemonPath}" install`;
+
+  // Use osascript to request admin privileges (same as CLI symlink helper)
+  const escapedCmd = shellCmd.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const osaArgs = ['-e', `do shell script "${escapedCmd}" with administrator privileges`];
+
+  try {
+    execSync(`osascript ${osaArgs.map(a => `'${a}'`).join(' ')}`, {
+      stdio: 'pipe',
+      timeout: 120_000, // 2 minutes for user to authenticate
+    });
+
+    // Verify installation succeeded
+    await waitForDaemonSocket(30_000); // 30s timeout
+
+    showSuccessDialog();
+  } catch (error) {
+    handleInstallationError(error);
+  }
+}
+```
+
+**Error handling:**
+
+- **User cancelled**: Log and return silently (don't nag)
+- **Installation failed**: Show error dialog with troubleshooting steps
+- **Daemon won't start**: Show logs location and suggest manual verification
+
+**3. User Preference Storage**
+
+Store installation state in `electron-store`:
+
+```typescript
+interface DaemonConfig {
+  installationAttempted: boolean; // User saw the prompt
+  installationSucceeded: boolean; // Daemon was successfully installed
+  userDeclined: boolean; // User clicked "Don't Ask Again"
+  lastCheckTime: string; // ISO timestamp of last status check
+}
+```
+
+**4. Uninstallation**
+
+When user uninstalls Agent Harbor (drags to Trash), the daemon remains installed.
+This is intentional for safety (avoid breaking active sessions).
+
+**Manual uninstallation:**
+
+```bash
+# Via daemon binary
+sudo /Applications/Agent\ Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon uninstall
+
+# Or manually
+sudo launchctl bootout system /Library/LaunchDaemons/com.agentharbor.daemon.plist
+sudo rm /Library/LaunchDaemons/com.agentharbor.daemon.plist
+```
+
+**Settings UI option:** "Uninstall Sandbox Daemon" button in Settings → Advanced
+(uses same osascript privilege escalation to call `daemon uninstall`)
+
+#### Security Considerations
+
+**Privilege escalation safety:**
+
+- Installation only works when app is in `/Applications/` (prevent malicious copies)
+- Daemon binary verifies its own path before installing
+- LaunchDaemon plist has hardcoded path to app bundle (can't be hijacked)
+- osascript shows standard macOS authentication dialog (user sees what's being run)
+
+**Daemon safety:**
+
+- Runs as root but immediately drops privileges after chroot
+- Communicates via Unix socket with user-specific permissions
+- No network access (loopback only if needed for sandbox networking features)
+- Logs all privileged operations to system logs
+
+#### Implementation Files
+
+| File                                                                | Purpose                              |
+| ------------------------------------------------------------------- | ------------------------------------ |
+| `crates/ah-fs-snapshots-daemon/src/install.rs`                      | Install/uninstall/status subcommands |
+| `electron-app/src/main/daemon-installer.ts`                         | Electron app installation logic      |
+| `electron-app/build-resources/daemons/com.agentharbor.daemon.plist` | LaunchDaemon configuration           |
+| `docs/macOS-Daemon-Installation.md`                                 | User-facing documentation            |
+
+#### Testing Strategy
+
+**Unit tests:**
+
+- Daemon `install` subcommand logic (mock filesystem/launchctl)
+- Electron detection logic
+
+**Integration tests:**
+
+- Full installation flow on clean macOS VM
+- Verify daemon socket appears after installation
+- Test uninstallation cleanup
+
+**Manual testing:**
+
+- Test on macOS 12, 13, 14, 15 (launchctl compatibility)
+- Test with SIP enabled/disabled
+- Test installation failure scenarios (disk full, permissions denied)
+
 ---
 
 ## Code Signing and Notarization

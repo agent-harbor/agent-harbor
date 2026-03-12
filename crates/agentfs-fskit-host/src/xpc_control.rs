@@ -79,7 +79,6 @@ impl XpcControlService {
             )
             .as_ssz_bytes()),
             Request::BranchCreate((_, req)) => self.handle_branch_create(req).await,
-            Request::BranchList(_) => todo!("BranchList not implemented for XPC control"),
             // M5: BranchBind removed - use branch directories (/branches/<id>/...) instead
             Request::BranchBind((_, _)) => Ok(Response::error(
                 "BranchBind is not supported by FSKit adapter. Use branch directories (/branches/<id>/...) instead.".into(),

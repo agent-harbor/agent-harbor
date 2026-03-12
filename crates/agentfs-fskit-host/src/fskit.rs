@@ -6,7 +6,6 @@
 use super::{FsKitAdapter, FsKitConfig};
 use agentfs_core::error::FsResult;
 use agentfs_core::{Attributes, BranchId, FileMode, FileTimes, OpenOptions};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};

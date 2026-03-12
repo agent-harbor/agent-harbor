@@ -9,6 +9,10 @@
 	<array>
 		<string>/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon</string>
 		<string>start</string>
+		<string>--log-dir</string>
+		<string>/Library/Logs/AgentHarbor</string>
+		<string>--log-level</string>
+		<string>info</string>
 	</array>
 
 	<key>RunAtLoad</key>
