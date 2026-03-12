@@ -138,11 +138,6 @@ fn scenarios_dir() -> PathBuf {
 async fn matrix_tool_call_read() -> Result<()> {
     init_logging();
     info!("Test: matrix_tool_call_read");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Matrix E2E tests require a running LLM API proxy not available in CI"
-    );
-
     // Get scenario file for file read tool calls
     let scenario_file = scenarios_dir().join("e2e").join("tool_read_file.yaml");
     assert!(
@@ -279,11 +274,6 @@ async fn matrix_tool_call_read() -> Result<()> {
 async fn matrix_tool_call_write() -> Result<()> {
     init_logging();
     info!("Test: matrix_tool_call_write");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Matrix E2E tests require a running LLM API proxy not available in CI"
-    );
-
     // Get scenario file for file write tool calls
     let scenario_file = scenarios_dir().join("e2e").join("tool_write_file.yaml");
     assert!(
@@ -399,11 +389,6 @@ async fn matrix_tool_call_write() -> Result<()> {
 async fn matrix_tool_call_terminal() -> Result<()> {
     init_logging();
     info!("Test: matrix_tool_call_terminal");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Matrix E2E tests require a running LLM API proxy not available in CI"
-    );
-
     // Get scenario file for terminal tool calls
     let scenario_file = scenarios_dir().join("e2e").join("tool_terminal.yaml");
     assert!(

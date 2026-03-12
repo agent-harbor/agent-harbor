@@ -944,10 +944,6 @@ async fn test_native_tui_acp_parity() -> Result<()> {
 
     // CI runners have the binaries (built by Nix) but no functional LLM proxy,
     // so the test hangs waiting for agent output until the timeout fires.
-    ci_skip_tracker::skip_in_ci_result!(
-        "Native TUI/ACP parity requires a running LLM API proxy not available in CI"
-    );
-
     // Skip on non-Unix (no PTY support)
     if !cfg!(unix) {
         skip!("PTY support requires Unix-like platform");
@@ -1052,10 +1048,6 @@ async fn test_opencode_harness_parity() -> Result<()> {
 
     // CI runners have the binaries (built by Nix) but no functional LLM proxy,
     // so the test hangs waiting for agent output until the timeout fires.
-    ci_skip_tracker::skip_in_ci_result!(
-        "OpenCode E2E parity requires a running LLM API proxy not available in CI"
-    );
-
     // Skip on non-Unix
     if !cfg!(unix) {
         skip!("PTY support requires Unix-like platform");

@@ -103,11 +103,6 @@ fn scenarios_dir() -> PathBuf {
 async fn e2e_live_openai_api_style() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_openai_api_style");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -265,11 +260,6 @@ async fn e2e_live_openai_api_style() -> Result<()> {
 async fn e2e_live_anthropic_api_style() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_anthropic_api_style");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -426,11 +416,6 @@ async fn e2e_live_anthropic_api_style() -> Result<()> {
 async fn e2e_live_api_style_tool_translation() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_api_style_tool_translation");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     const MAX_ATTEMPTS: usize = 2;
     let mut last_error: Option<anyhow::Error> = None;
 
@@ -698,11 +683,6 @@ async fn e2e_live_api_style_tool_translation_once() -> Result<()> {
 async fn e2e_live_anthropic_thinking_blocks() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_anthropic_thinking_blocks");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     const MAX_ATTEMPTS: usize = 2;
     let mut last_error: Option<anyhow::Error> = None;
 

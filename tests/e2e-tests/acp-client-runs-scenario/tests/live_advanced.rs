@@ -83,11 +83,6 @@ fn scenarios_dir() -> PathBuf {
 async fn e2e_live_session_load() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_session_load");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -306,11 +301,6 @@ async fn e2e_live_session_load() -> Result<()> {
 async fn e2e_live_cancellation() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_cancellation");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -567,11 +557,6 @@ async fn e2e_live_cancellation() -> Result<()> {
 async fn e2e_live_permission_request() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_permission_request");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -784,11 +769,6 @@ async fn e2e_live_permission_request() -> Result<()> {
 async fn e2e_live_mode_change() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_mode_change");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -1061,11 +1041,6 @@ async fn e2e_live_mode_change() -> Result<()> {
 async fn e2e_live_plan_updates() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_plan_updates");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -1231,11 +1206,6 @@ async fn e2e_live_plan_updates() -> Result<()> {
 async fn e2e_live_thinking_blocks() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_thinking_blocks");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Live E2E tests require a running LLM API proxy not available in CI"
-    );
-
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 

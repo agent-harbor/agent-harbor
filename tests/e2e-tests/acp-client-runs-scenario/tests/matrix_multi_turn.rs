@@ -138,11 +138,6 @@ fn scenarios_dir() -> PathBuf {
 async fn matrix_multi_turn_basic() -> Result<()> {
     init_logging();
     info!("Test: matrix_multi_turn_basic");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Matrix E2E tests require a running LLM API proxy not available in CI"
-    );
-
     // Get scenario file for basic multi-turn conversation
     let scenario_file = scenarios_dir().join("e2e").join("multi_turn_basic.yaml");
     assert!(
@@ -293,11 +288,6 @@ async fn matrix_multi_turn_basic() -> Result<()> {
 async fn matrix_multi_turn_context() -> Result<()> {
     init_logging();
     info!("Test: matrix_multi_turn_context");
-
-    ci_skip_tracker::skip_in_ci_result!(
-        "Matrix E2E tests require a running LLM API proxy not available in CI"
-    );
-
     // Get scenario file for context-aware multi-turn conversation
     let scenario_file = scenarios_dir().join("e2e").join("multi_turn_context.yaml");
     assert!(

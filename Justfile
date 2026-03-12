@@ -83,6 +83,7 @@ CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
 CARGO_BUILD_MOCK_TUI_DASHBOARD := "-p mock-tui-dashboard"
+CARGO_BUILD_LLM_API_PROXY := "-p llm-api-proxy"
 CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
@@ -117,7 +118,8 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_CLI + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
-  CARGO_BUILD_MOCK_TUI_DASHBOARD
+  CARGO_BUILD_MOCK_TUI_DASHBOARD + " " + \
+  CARGO_BUILD_LLM_API_PROXY
 
 # Windows currently excludes AgentFS/FUSE-oriented packages until AgentFS core
 # platform abstraction is completed.
