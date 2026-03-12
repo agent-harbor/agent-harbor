@@ -40,6 +40,7 @@ import {
 } from './notifications';
 import { checkAndPromptForCliSymlink } from './cli-symlink';
 import { checkAndActivateFskitExtension } from './fskit-extension';
+import { checkAndPromptForDaemonInstall } from './daemon-installer';
 import { buildInfo, longVersionString } from './build-info';
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
@@ -811,6 +812,13 @@ app.whenReady().then(async () => {
       // to approve the AgentHarborFS extension in System Settings. Runs only once.
       checkAndActivateFskitExtension().catch(error => {
         console.error('[main] FSKit extension activation failed:', error);
+      });
+
+      // Prompt to install ah-fs-snapshots-daemon on first launch (macOS only)
+      // The daemon is required for chroot-based sandboxing. This prompts the user
+      // to install it as a LaunchDaemon system service with administrator privileges.
+      checkAndPromptForDaemonInstall().catch(error => {
+        console.error('[main] Daemon installation check failed:', error);
       });
     }
 

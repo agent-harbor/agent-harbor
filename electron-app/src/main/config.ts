@@ -109,6 +109,41 @@ export interface CliSymlinkConfig {
 }
 
 /**
+ * Daemon installation configuration options.
+ * These track the installation state of the ah-fs-snapshots-daemon LaunchDaemon
+ * on macOS.
+ */
+export interface DaemonConfig {
+  /**
+   * Whether the user has already been asked about installing the daemon.
+   * Prevents repeated prompts after the user responds or cancels the admin auth.
+   * @default false
+   */
+  installationAttempted: boolean;
+
+  /**
+   * Whether the daemon was successfully installed.
+   * Set to true after successful installation and socket verification.
+   * @default false
+   */
+  installationSucceeded: boolean;
+
+  /**
+   * Whether the user explicitly chose "Don't Ask Again" or "Not Now".
+   * When true, automatic daemon prompts will be suppressed.
+   * @default false
+   */
+  userDeclined: boolean;
+
+  /**
+   * ISO timestamp of last installation status check.
+   * Used to throttle status checks and avoid hammering the filesystem.
+   * @default undefined
+   */
+  lastCheckTime?: string;
+}
+
+/**
  * Complete application configuration schema.
  * This extends as new configuration sections are added.
  */
@@ -116,6 +151,7 @@ export interface AppConfig {
   webui: WebuiConfig;
   shortcuts: ShortcutsConfig;
   cliSymlink: CliSymlinkConfig;
+  daemon: DaemonConfig;
   // Window state is managed separately in index.ts for historical reasons,
   // but could be moved here in the future.
 }
@@ -147,6 +183,17 @@ export const DEFAULT_WEBUI_CONFIG: WebuiConfig = {
 export const DEFAULT_CLI_SYMLINK_CONFIG: CliSymlinkConfig = {
   hasAsked: false,
   userDeclined: false,
+};
+
+/**
+ * Default daemon configuration values.
+ * On fresh install, no installation has been attempted or succeeded.
+ */
+export const DEFAULT_DAEMON_CONFIG: DaemonConfig = {
+  installationAttempted: false,
+  installationSucceeded: false,
+  userDeclined: false,
+  lastCheckTime: undefined,
 };
 
 /**
@@ -188,6 +235,7 @@ function getStore(): Store<AppConfig> {
         webui: DEFAULT_WEBUI_CONFIG,
         shortcuts: DEFAULT_SHORTCUTS_CONFIG,
         cliSymlink: DEFAULT_CLI_SYMLINK_CONFIG,
+        daemon: DEFAULT_DAEMON_CONFIG,
       },
     });
   }
@@ -417,6 +465,74 @@ export function setCliSymlinkConfigValue<K extends keyof CliSymlinkConfig>(
 export function getConfigPath(): string {
   const store = getStore();
   return store.path;
+}
+
+// ============================================================================
+// Daemon Configuration API
+// ============================================================================
+
+/**
+ * Get the complete daemon configuration with defaults applied.
+ * Missing or undefined values are replaced with defaults.
+ *
+ * @returns Complete daemon configuration object
+ */
+export function getDaemonConfig(): DaemonConfig {
+  const store = getStore();
+  const storedConfig = (store.get('daemon') ?? {}) as Partial<DaemonConfig>;
+
+  // Merge with defaults to ensure all fields are present
+  return {
+    ...DEFAULT_DAEMON_CONFIG,
+    ...storedConfig,
+  };
+}
+
+/**
+ * Get a single daemon configuration value.
+ *
+ * @param key - The configuration key to retrieve
+ * @returns The configuration value, or the default if not set
+ */
+export function getDaemonConfigValue<K extends keyof DaemonConfig>(key: K): DaemonConfig[K] {
+  const store = getStore();
+  const value = store.get(`daemon.${key}`) as DaemonConfig[K] | undefined;
+
+  if (value === undefined) {
+    return DEFAULT_DAEMON_CONFIG[key];
+  }
+
+  return value;
+}
+
+/**
+ * Update a single daemon configuration value.
+ *
+ * @param key - The configuration key to update
+ * @param value - The new value
+ */
+export function setDaemonConfigValue<K extends keyof DaemonConfig>(
+  key: K,
+  value: DaemonConfig[K],
+): void {
+  const store = getStore();
+  store.set(`daemon.${key}`, value);
+}
+
+/**
+ * Update multiple daemon configuration values at once.
+ *
+ * @param config - Partial configuration object with values to update
+ */
+export function setDaemonConfig(config: Partial<DaemonConfig>): void {
+  const store = getStore();
+  const currentConfig = getDaemonConfig();
+
+  // Merge with current config and store
+  store.set('daemon', {
+    ...currentConfig,
+    ...config,
+  });
 }
 
 // ============================================================================
