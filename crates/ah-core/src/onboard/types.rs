@@ -98,9 +98,7 @@ impl OnboardingState {
 
     /// Persist user selections to the configuration file.
     pub fn persist_selections(&self, selections: &UserSelections) -> anyhow::Result<()> {
-        // TODO: Uncomment once persist_selections is implemented
-        // super::persist_selections(selections)?;
-        let _ = selections;
-        unimplemented!("TODO: Implement persist_selections")
+        super::persist_selections(selections)?;
+        Ok(())
     }
 }
