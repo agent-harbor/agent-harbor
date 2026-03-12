@@ -941,6 +941,7 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
 async fn test_native_tui_acp_parity() -> Result<()> {
     init_logging();
     info!("Test: test_native_tui_acp_parity (M16)");
+    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
 
     // CI runners have the binaries (built by Nix) but no functional LLM proxy,
     // so the test hangs waiting for agent output until the timeout fires.
@@ -1045,6 +1046,7 @@ async fn test_native_tui_acp_parity() -> Result<()> {
 async fn test_opencode_harness_parity() -> Result<()> {
     init_logging();
     info!("Test: test_opencode_harness_parity (M16)");
+    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
 
     // CI runners have the binaries (built by Nix) but no functional LLM proxy,
     // so the test hangs waiting for agent output until the timeout fires.

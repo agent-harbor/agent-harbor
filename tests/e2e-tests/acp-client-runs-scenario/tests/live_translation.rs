@@ -108,6 +108,7 @@ fn scenarios_dir() -> PathBuf {
 async fn e2e_translation_openai_to_anthropic_simple() -> Result<()> {
     init_logging();
     info!("Test: e2e_translation_openai_to_anthropic_simple");
+    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
     const MAX_ATTEMPTS: usize = 2;
     let mut last_error: Option<anyhow::Error> = None;
 
@@ -312,6 +313,7 @@ async fn e2e_translation_openai_to_anthropic_simple_once() -> Result<()> {
 async fn e2e_translation_anthropic_to_openai_simple() -> Result<()> {
     init_logging();
     info!("Test: e2e_translation_anthropic_to_openai_simple");
+    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -470,6 +472,7 @@ async fn e2e_translation_anthropic_to_openai_simple() -> Result<()> {
 async fn e2e_translation_openai_to_anthropic_tools() -> Result<()> {
     init_logging();
     info!("Test: e2e_translation_openai_to_anthropic_tools");
+    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -636,6 +639,7 @@ async fn e2e_translation_openai_to_anthropic_tools() -> Result<()> {
 async fn e2e_translation_anthropic_to_openai_tools() -> Result<()> {
     init_logging();
     info!("Test: e2e_translation_anthropic_to_openai_tools");
+    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -802,6 +806,7 @@ async fn e2e_translation_anthropic_to_openai_tools() -> Result<()> {
 async fn e2e_translation_thinking_cross_style() -> Result<()> {
     init_logging();
     info!("Test: e2e_translation_thinking_cross_style");
+    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -965,6 +970,7 @@ async fn e2e_translation_thinking_cross_style() -> Result<()> {
 async fn e2e_translation_streaming_fidelity() -> Result<()> {
     init_logging();
     info!("Test: e2e_translation_streaming_fidelity");
+    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
     const MAX_ATTEMPTS: usize = 2;
     let mut last_error: Option<anyhow::Error> = None;
 

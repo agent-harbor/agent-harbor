@@ -154,7 +154,10 @@ async fn matrix_tool_call_read() -> Result<()> {
     // Goose tool calls is incomplete and causes hangs. This matches the behavior of
     // the old e2e_goose_tool_call test which was effectively skipped because
     // tool_call.yaml didn't exist.
-    let agents = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
+        .into_iter()
+        .filter(|a| a.is_testable())
+        .collect();
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -289,7 +292,10 @@ async fn matrix_tool_call_write() -> Result<()> {
     // Goose tool calls is incomplete and causes hangs. This matches the behavior of
     // the old e2e_goose_tool_call test which was effectively skipped because
     // tool_call.yaml didn't exist.
-    let agents = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
+        .into_iter()
+        .filter(|a| a.is_testable())
+        .collect();
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -404,7 +410,10 @@ async fn matrix_tool_call_terminal() -> Result<()> {
     // Goose tool calls is incomplete and causes hangs. This matches the behavior of
     // the old e2e_goose_tool_call test which was effectively skipped because
     // tool_call.yaml didn't exist.
-    let agents = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
+        .into_iter()
+        .filter(|a| a.is_testable())
+        .collect();
 
     info!(
         "Running matrix test across {} agent types: {:?}",

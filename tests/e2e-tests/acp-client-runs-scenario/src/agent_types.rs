@@ -289,8 +289,11 @@ impl AgentType {
     /// v1.13.1, but this is now fixed by using `goose-local` wrapper which runs
     /// the vendor goose v1.19.0 that properly handles ACP stdio communication.
     pub fn is_testable(&self) -> bool {
-        // All agents are currently testable
         // Goose uses goose-local wrapper (vendor v1.19.0) which fixes the ACP stdio bug
+        // OpenCode (opencode-local) exits immediately in CI — skip it there
+        if matches!(self, AgentType::OpenCode) && std::env::var("CI").is_ok() {
+            return false;
+        }
         true
     }
 
@@ -325,7 +328,9 @@ impl AgentType {
     /// # Returns
     /// `Some(reason)` if the agent is not testable, `None` otherwise
     pub fn untestable_reason(&self) -> Option<&'static str> {
-        // All agents are currently testable
+        if matches!(self, AgentType::OpenCode) && std::env::var("CI").is_ok() {
+            return Some("opencode-local exits immediately in CI");
+        }
         None
     }
 

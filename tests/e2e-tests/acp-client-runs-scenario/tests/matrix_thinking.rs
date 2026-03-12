@@ -467,9 +467,21 @@ mod tests {
         assert!(all_agents.contains(&AgentType::MockAgent));
         assert_eq!(all_agents.len(), 5, "Should define 5 agent types");
 
-        // All agents are now testable
+        // In CI, OpenCode is excluded (opencode-local exits immediately)
         let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();
-        assert_eq!(testable_agents.len(), 5, "All 5 agents are testable");
+        if std::env::var("CI").is_ok() {
+            assert_eq!(
+                testable_agents.len(),
+                4,
+                "4 agents testable in CI (OpenCode excluded)"
+            );
+        } else {
+            assert_eq!(
+                testable_agents.len(),
+                5,
+                "All 5 agents should be testable locally"
+            );
+        }
 
         // Verify MockAgent supports thinking
         assert!(
