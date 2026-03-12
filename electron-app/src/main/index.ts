@@ -7,7 +7,6 @@ import { app, BrowserWindow, ipcMain } from 'electron';
 import { join, dirname, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import Store from 'electron-store';
-import guiCore from '@agent-harbor/gui-core';
 import { automationShell } from './browser-automation/automation-shell';
 import { startAutomationRpcServer } from './automation-rpc';
 import {
@@ -42,7 +41,6 @@ import {
 import { checkAndPromptForCliSymlink } from './cli-symlink';
 import { checkAndActivateFskitExtension } from './fskit-extension';
 import { buildInfo, longVersionString } from './build-info';
-const { helloFromRust, getPlatform } = guiCore;
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
 (globalThis as any).automationShell = automationShell;
@@ -479,14 +477,7 @@ function processPendingDeepLink(): void {
 
 // Test native addon functionality on startup (skip verbose logging in automation mode)
 if (!isAutomationMode) {
-  console.log('Testing native addon...');
-  try {
-    const helloMessage = helloFromRust();
-    const rustPlatform = getPlatform();
-    console.log('Native addon test:', { helloMessage, rustPlatform });
-  } catch (error) {
-    console.error('Native addon test failed:', error);
-  }
+  console.log('Skipping native addon test (addon removed)');
 }
 
 // IPC handlers for renderer process communication
@@ -499,18 +490,11 @@ ipcMain.handle('get-platform', () => {
 });
 
 ipcMain.handle('test-native-addon', () => {
-  try {
-    return {
-      success: true,
-      helloMessage: helloFromRust(),
-      rustPlatform: getPlatform(),
-    };
-  } catch (error) {
-    return {
-      success: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
+  // Native addon removed - no longer needed
+  return {
+    success: true,
+    message: 'Native addon removed',
+  };
 });
 
 ipcMain.handle('minimize-window', () => {

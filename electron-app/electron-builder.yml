@@ -11,7 +11,6 @@ directories:
 files:
   - dist-electron
   - resources/**/*
-  - node_modules/@agent-harbor/gui-core/**/*
   - '!node_modules'
   - '!src'
   - '!*.md'
@@ -74,6 +73,16 @@ mac:
       to: cli/claude-code-acp-x64
       filter:
         - '**/*'
+    # Privileged sandbox daemon (required for chroot-based isolation)
+    # Built by: cargo build --release --target aarch64-apple-darwin -p ah-fs-snapshots-daemon
+    - from: ../target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon
+      to: cli/ah-fs-snapshots-daemon-x64
+      filter:
+        - '**/*'
     # System extension activator utility for FSKit extension activation
     # Built by: cd adapters/macos/system-extension-activator && make
     - from: ../adapters/macos/system-extension-activator/activate-system-extension-arm64
@@ -102,6 +111,12 @@ mac:
   extraFiles:
     - from: ../adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex
       to: Extensions/AgentFSKitExtension.appex
+      filter:
+        - '**/*'
+    # LaunchDaemon plist for ah-fs-snapshots-daemon
+    # Users will need to manually install this to /Library/LaunchDaemons/
+    - from: build-resources/daemons/com.agentharbor.daemon.plist
+      to: Resources/daemons/com.agentharbor.daemon.plist
       filter:
         - '**/*'
 

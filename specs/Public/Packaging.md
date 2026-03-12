@@ -19,17 +19,17 @@ Agent Harbor ships on three platforms:
 
 Every distributable artifact is composed from these components:
 
-| Component                   | Description                               | Platforms        | Notes                                                                   |
-| --------------------------- | ----------------------------------------- | ---------------- | ----------------------------------------------------------------------- |
-| `ah` CLI                    | Main CLI tool with embedded webui         | All              | Standalone binary; webui assets embedded via `rust-embed`               |
-| `agentfs-fuse`              | FUSE filesystem host                      | Linux            | Mounts agent workspaces via FUSE; requires `fuse3` at runtime           |
-| `ah-fs-snapshots-daemon`    | ZFS/Btrfs snapshot management daemon      | All              | Standard on Linux (system service); optional on macOS                   |
-| `sandbox-tools`             | Non-SIP GNU tools for interpose shims     | macOS only       | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale) |
-| Agent Harbor Electron app   | Desktop GUI (electron-builder)            | Linux, macOS     | On macOS, serves as the host app bundle for the FSKit extension         |
-| `AgentFSKitExtension.appex` | FSKit filesystem extension                | macOS            | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app |
-| SwiftUI AgentHarbor.app     | Native SwiftUI application                | macOS (dev only) | Development playground; **not** shipped to end users                    |
-| AI coding agents            | Bundled codex, codex-acp, claude-code-acp | Linux, macOS     | Linux: separate package; macOS: in app bundle Resources                 |
-| Shell completions           | bash/zsh/fish completions                 | All              | Generated via `clap_complete` at build time                             |
+| Component                   | Description                               | Platforms        | Notes                                                                     |
+| --------------------------- | ----------------------------------------- | ---------------- | ------------------------------------------------------------------------- |
+| `ah` CLI                    | Main CLI tool with embedded webui         | All              | Standalone binary; webui assets embedded via `rust-embed`                 |
+| `agentfs-fuse`              | FUSE filesystem host                      | Linux            | Mounts agent workspaces via FUSE; requires `fuse3` at runtime             |
+| `ah-fs-snapshots-daemon`    | Privileged sandbox daemon                 | All              | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS |
+| `sandbox-tools`             | Non-SIP GNU tools for interpose shims     | macOS only       | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)   |
+| Agent Harbor Electron app   | Desktop GUI (electron-builder)            | Linux, macOS     | On macOS, serves as the host app bundle for the FSKit extension           |
+| `AgentFSKitExtension.appex` | FSKit filesystem extension                | macOS            | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app   |
+| SwiftUI AgentHarbor.app     | Native SwiftUI application                | macOS (dev only) | Development playground; **not** shipped to end users                      |
+| AI coding agents            | Bundled codex, codex-acp, claude-code-acp | Linux, macOS     | Linux: separate package; macOS: in app bundle Resources                   |
+| Shell completions           | bash/zsh/fish completions                 | All              | Generated via `clap_complete` at build time                               |
 
 ---
 
@@ -78,11 +78,14 @@ The `agent-harbor-cli` package declares both hard and soft dependencies on syste
 For nfpm configs, this maps to `recommends:` (deb/rpm) and `suggests:` or manual
 `optdepends` entries (Arch). Alpine users must install `zellij` manually.
 
-**`ah-fs-snapshots-daemon` on Linux:** This daemon is part of the standard `agent-harbor-cli`
-(and `agent-harbor`) packages because ZFS and Btrfs are popular filesystem choices on Linux.
-The daemon runs as a system service (systemd unit) to allow regular users to execute
-privileged operations such as mounting ZFS/Btrfs snapshots. The nfpm package configs should
-install the systemd service unit and enable it on package installation.
+**`ah-fs-snapshots-daemon`:** This daemon is **required on all platforms** for sandbox
+functionality. It runs as a privileged service (root) and handles chroot-based isolation,
+privilege dropping, Seatbelt policy application (macOS), and PTY forwarding.
+
+- **Linux**: Part of `agent-harbor-cli` package; installed as systemd unit; also handles
+  ZFS/Btrfs snapshot management for filesystem-based isolation.
+- **macOS**: Bundled in app Resources; installed as LaunchDaemon; essential for chroot
+  operations which require root privileges. See Local-Sandboxing-on-macOS.md §10.0.
 
 **`sandbox-tools` on Linux:** Not needed. The `sandbox-tools` package exists solely to work
 around macOS SIP restrictions on `DYLD_INSERT_LIBRARIES`. On Linux, `LD_PRELOAD` works on
@@ -215,14 +218,18 @@ Agent Harbor.app/                    # Electron app bundle (arch-specific)
     Resources/
       cli/
         ah-arm64                     # CLI binary (with embedded webui) — in arm64 bundle
+        ah-fs-snapshots-daemon-arm64 # Privileged sandbox daemon (required) — in arm64 bundle
         codex-arm64                  # AI coding agent — in arm64 bundle
         codex-acp-arm64              # AI coding agent (ACP variant) — in arm64 bundle
         claude-code-acp-arm64        # AI coding agent (ACP variant) — in arm64 bundle
+        activate-system-extension-arm64 # FSKit extension activator utility
       sandbox-tools/                 # Non-SIP GNU tools (see Sandbox Tools Rationale)
         bin/
           bash, grep, sed, ...       # GNU alternatives not protected by SIP
         lib/
           libgmp.10.dylib, ...       # Bundled dylibs (portable, no /nix/store refs)
+      daemons/
+        com.agentharbor.daemon.plist # LaunchDaemon plist for ah-fs-snapshots-daemon
     Info.plist
     embedded.provisionprofile        # Production only (Developer ID builds)
 ```
@@ -279,11 +286,10 @@ interpose shims to work.
 
 ### What Goes in the DMG vs. What's Separate
 
-| Distribution Channel              | Contents                                                            | Target User                                  |
-| --------------------------------- | ------------------------------------------------------------------- | -------------------------------------------- |
-| **DMG** (primary)                 | `AgentHarbor.app` (Electron) containing GUI + CLI + FSKit extension | Typical macOS users                          |
-| **Homebrew** (CLI-only)           | `ah` binary + shell completions                                     | Developers who don't need GUI/FSKit          |
-| **Separate** (Homebrew or direct) | `ah-fs-snapshots-daemon`                                            | OpenZFS users (very small minority on macOS) |
+| Distribution Channel    | Contents                                                                        | Target User                         |
+| ----------------------- | ------------------------------------------------------------------------------- | ----------------------------------- |
+| **DMG** (primary)       | `AgentHarbor.app` (Electron) containing GUI + CLI + daemon + FSKit extension    | Typical macOS users                 |
+| **Homebrew** (CLI-only) | `ah` binary + `ah-fs-snapshots-daemon` + shell completions + LaunchDaemon plist | Developers who don't need GUI/FSKit |
 
 ### DMG Distribution
 

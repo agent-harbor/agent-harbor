@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.agentharbor.daemon</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Applications/Agent Harbor.app/Contents/Resources/cli/ah-fs-snapshots-daemon</string>
+		<string>start</string>
+	</array>
+
+	<key>RunAtLoad</key>
+	<true/>
+
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+
+	<key>StandardOutPath</key>
+	<string>/Library/Logs/AgentHarbor/daemon.log</string>
+
+	<key>StandardErrorPath</key>
+	<string>/Library/Logs/AgentHarbor/daemon-error.log</string>
+
+	<key>UserName</key>
+	<string>root</string>
+
+	<key>GroupName</key>
+	<string>wheel</string>
+
+	<key>ProcessType</key>
+	<string>Background</string>
+
+	<key>ThrottleInterval</key>
+	<integer>60</integer>
+
+	<key>Comment</key>
+	<string>Agent Harbor privileged sandbox daemon for chroot-based isolation</string>
+</dict>
+</plist>
