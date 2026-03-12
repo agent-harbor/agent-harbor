@@ -666,6 +666,7 @@ log-level = "debug"  # overrides system
             logging: logging_with_level(ah_logging::CliLogLevel::Debug),
             repo: None,
             fs_snapshots: Some(crate::tui::FsSnapshotsType::Git),
+            instance_name: None,
             experimental_features: Some(vec![ah_domain_types::ExperimentalFeature::Gemini]),
             non_interactive: false,
             json: false,
@@ -699,6 +700,7 @@ log-level = "debug"  # overrides system
             logging: logging_args(),
             repo: None,
             fs_snapshots: None,
+            instance_name: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -728,7 +730,8 @@ log-level = "debug"  # overrides system
             logging: logging_with_level(ah_logging::CliLogLevel::Info),
             repo: Some("/path/to/repo".to_string()), // This should be skipped
             fs_snapshots: None,                      // Not provided
-            experimental_features: Some(vec![]),     // Empty vec provided
+            instance_name: None,
+            experimental_features: Some(vec![]), // Empty vec provided
             non_interactive: false,
             json: false,
             command: Commands::Config {
@@ -1088,6 +1091,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Debug), // Should override env
             repo: Some(repo_dir.to_string_lossy().to_string()),
             fs_snapshots: Some(crate::tui::FsSnapshotsType::Git), // Should add new setting
+            instance_name: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1150,6 +1154,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Info),
             repo: None,
             fs_snapshots: None,
+            instance_name: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1205,6 +1210,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Debug),
             repo: None,
             fs_snapshots: None,
+            instance_name: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1248,6 +1254,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Info),
             repo: None,
             fs_snapshots: None,
+            instance_name: None,
             experimental_features: None,
             non_interactive: false,
             json: false,
@@ -1289,6 +1296,7 @@ editor = "vim"
             logging: logging_with_level(ah_logging::CliLogLevel::Warn),
             repo: None,
             fs_snapshots: None,
+            instance_name: None,
             experimental_features: None,
             non_interactive: false,
             json: false,

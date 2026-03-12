@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Start M2 by mirroring the hardened `ah session` lifecycle and external task launch parity through REST endpoints, preserving CLI semantics and dashboard event parity; then reassess whether M3 simulated-input changes are still necessary.
-  :last_updated: 2026-03-11
+  :last_updated: 2026-03-12
   :current_milestone: M2
   :END:
 
@@ -139,12 +139,32 @@
       description: Verifies REST-backed local dashboards pass the discovery gate and participate in local-session auto-discovery.
       status: passing
 
+    - test_name: pinned_named_instance_socket_keeps_matching_instance_socket
+      file: crates/ah-cli/src/tmux_socket.rs
+      description: Verifies external task launches stay pinned to the explicit named-instance tmux socket instead of drifting to another active Agent Harbor socket.
+      status: passing
+
+    - test_name: enter_on_existing_task_uses_local_db_focus_target_without_tmux_client
+      file: crates/ah-tui/tests/task_window_focus_keyboard_tests.rs
+      description: Verifies pressing Enter on an externally discovered task card can focus the tmux window and pane recorded in the local DB even when tmux has no current client and must fall back to `select-window`.
+      status: passing
+
 *** Implementation Details
     Completed. The dashboard now treats externally controlled local sessions as
     first-class discoverable state and merges them into the live task-card
     model without requiring a restart. Refresh logic updates cards in place,
     preserves task identity/metadata for already-managed single-session cards,
     and avoids duplicate-card churn when repeated discoveries arrive.
+
+    Named-instance focus handoff is now stable enough for attached tmux
+    dashboards as well. The CLI keeps task launches pinned to the explicit
+    `agent-harbor-<instance>` socket when `AH_INSTANCE_NAME` and the derived
+    instance socket agree, preventing socket drift into unrelated active Agent
+    Harbor servers. On the TUI side, externally discovered task cards can now
+    focus directly through the local DB's stored `mux_session`, `mux_window`,
+    and pane IDs, including the detached/no-current-client case where tmux must
+    fall back from `switch-client` to `select-window` before selecting the
+    agent pane.
 
     The M1 REST-backed parity blocker was the local discovery gate in
     `supports_local_session_auto_discovery()`. That gate now accepts both local

@@ -3051,6 +3051,45 @@ impl ViewModel {
         }
 
         if let Some(desired_session_id) = focused_session_id.as_deref() {
+            if let Some((db_window_target, db_pane_id)) =
+                lookup_session_focus_target_from_local_db(desired_session_id)
+            {
+                let target_session =
+                    db_window_target.split(':').next().unwrap_or("").trim().to_string();
+                if !target_session.is_empty()
+                    && switch_client_to_session(&target_session).is_ok()
+                    && focus_window_target(&db_window_target).is_ok()
+                    && match db_pane_id.as_deref() {
+                        Some(pane_id) => Self::tmux_command()
+                            .args(["select-pane", "-t", pane_id])
+                            .output()
+                            .is_ok_and(|output| output.status.success()),
+                        None => true,
+                    }
+                {
+                    self.status_bar.error_message = None;
+                    let mut msg = "Focused task pane".to_string();
+                    if dashboard_mouse_handoff {
+                        msg.push_str(" • draft mouse actions suspended (F2 to re-enable)");
+                    }
+                    self.status_bar.status_message = Some(msg);
+                    if should_zoom {
+                        let _ = ensure_zoomed_single_pane_view();
+                    } else {
+                        let _ = ensure_unzoomed();
+                    }
+                    self.needs_redraw = true;
+                    tracing::debug!(
+                        task_id = %task_id,
+                        session_id = %desired_session_id,
+                        window_target = %db_window_target,
+                        pane_id = ?db_pane_id,
+                        "focus_task_window: Tier 1.35 — focused via local-db session target"
+                    );
+                    return true;
+                }
+            }
+
             let known_pane_id = self
                 .discovered_local_session_panes
                 .get(desired_session_id)
@@ -12402,7 +12441,7 @@ fn capture_tmux_lines_for_session(
     )
 }
 
-fn lookup_session_window_from_local_db(session_id: &str) -> Option<String> {
+fn lookup_session_focus_target_from_local_db(session_id: &str) -> Option<(String, Option<String>)> {
     let lookup = async move {
         let db_manager = DatabaseManager::new().await.ok()?;
         let tenant = TenantContext::default();
@@ -12411,7 +12450,6 @@ fn lookup_session_window_from_local_db(session_id: &str) -> Option<String> {
         let session = if let Some(session) = session_store.get(session_id).await.ok().flatten() {
             session
         } else {
-            // Fallback: scan visible sessions from same store scope.
             session_store
                 .list()
                 .await
@@ -12425,7 +12463,23 @@ fn lookup_session_window_from_local_db(session_id: &str) -> Option<String> {
             .map(str::trim)
             .filter(|value| !value.is_empty())?;
         let mux_window = session.mux_window?;
-        Some(format!("{mux_session}:{mux_window}"))
+        let window_target = format!("{mux_session}:{mux_window}");
+        let pane_id = session
+            .pane_left
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                session
+                    .pane_right
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+
+        Some((window_target, pane_id))
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -12437,6 +12491,10 @@ fn lookup_session_window_from_local_db(session_id: &str) -> Option<String> {
         .build()
         .ok()?
         .block_on(lookup)
+}
+
+fn lookup_session_window_from_local_db(session_id: &str) -> Option<String> {
+    lookup_session_focus_target_from_local_db(session_id).map(|(window_target, _)| window_target)
 }
 
 fn lookup_session_pane_from_local_db(session_id: &str) -> Option<String> {

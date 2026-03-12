@@ -44,6 +44,16 @@ pub(crate) fn task_launch_tmux_socket_for_repo(repo_root: &Path) -> String {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+
+    // Named instance flows must stay pinned to the explicit instance socket so
+    // dashboard focus/discovery operates in a single tmux namespace.
+    if let Some(pinned_socket) = pinned_named_instance_socket(
+        std::env::var("AH_INSTANCE_NAME").ok().as_deref(),
+        inherited_socket.as_deref(),
+    ) {
+        return pinned_socket;
+    }
+
     let inherited_valid = inherited_socket
         .as_deref()
         .map(|socket| socket_is_valid_task_launch_target(socket, repo_root))
@@ -55,6 +65,16 @@ pub(crate) fn task_launch_tmux_socket_for_repo(repo_root: &Path) -> String {
         inherited_valid,
         auto_selected_socket.as_deref(),
     )
+}
+
+fn pinned_named_instance_socket(
+    instance_name: Option<&str>,
+    inherited_socket: Option<&str>,
+) -> Option<String> {
+    let instance_name = instance_name.map(str::trim).filter(|value| !value.is_empty())?;
+    let inherited_socket = inherited_socket.map(str::trim).filter(|value| !value.is_empty())?;
+    let expected_instance_socket = crate::tui::derive_instance_socket(Some(instance_name));
+    (inherited_socket == expected_instance_socket).then(|| inherited_socket.to_string())
 }
 
 fn select_active_tmux_socket_for_repo(repo_root: &Path) -> Option<String> {
@@ -261,7 +281,8 @@ fn discovered_tmux_socket_names() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SocketCandidate, choose_task_launch_socket, path_matches_repo_root, select_best_socket,
+        SocketCandidate, choose_task_launch_socket, path_matches_repo_root,
+        pinned_named_instance_socket, select_best_socket,
     };
     use std::path::Path;
 
@@ -331,5 +352,18 @@ mod tests {
     fn choose_task_launch_socket_falls_back_to_default_when_needed() {
         let selected = choose_task_launch_socket(Some("agent-harbor-api123"), false, None);
         assert_eq!(selected, ah_mux::tmux::DEFAULT_TMUX_SOCKET);
+    }
+
+    #[test]
+    fn pinned_named_instance_socket_keeps_matching_instance_socket() {
+        let pinned =
+            pinned_named_instance_socket(Some("focus-repro"), Some("agent-harbor-focus-repro"));
+        assert_eq!(pinned.as_deref(), Some("agent-harbor-focus-repro"));
+    }
+
+    #[test]
+    fn pinned_named_instance_socket_ignores_non_matching_socket() {
+        let pinned = pinned_named_instance_socket(Some("focus-repro"), Some("agent-harbor-api123"));
+        assert!(pinned.is_none());
     }
 }
