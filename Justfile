@@ -49,7 +49,7 @@ APPLE_DEVELOPMENT_TEAM := env('APPLE_DEVELOPMENT_TEAM', '22N368X833')
 APPLE_CODE_SIGN_IDENTITY := env('APPLE_CODE_SIGN_IDENTITY', 'Apple Development')
 
 # Provisioning profile specifier for manual signing
-APPLE_PROVISIONING_PROFILE := env('APPLE_PROVISIONING_PROFILE', 'Agent Harbor Development')
+APPLE_PROVISIONING_PROFILE := env('APPLE_PROVISIONING_PROFILE', 'Agent_Harbor_Development')
 
 # Cargo Build Variables
 #
@@ -597,7 +597,7 @@ user-setup:
     echo "   CODESIGN_IDENTITY=$SHA1"
     echo ""
     echo "💡 Run 'direnv reload' or re-enter the directory to pick up the new value."
-    echo "   Then you can build with: just build-agent-harbor"
+    echo "   Then you can build with: just build-fskit-test-host"
 
 # Check Rust code for compilation errors
 check:
@@ -2258,7 +2258,7 @@ build-agentfs-extension-universal:
 
 # Build the AgentHarbor Xcode project (includes embedded AgentFSKitExtension)
 build-agent-harbor-xcode:
-    @echo "🔨 Building AgentHarbor macOS app with proper code signing..."
+    @echo "🔨 Building AgentHarborFSKitTestHost macOS app with proper code signing..."
     just build-agentfs-extension-debug
     cd apps/macos/AgentHarbor && (test -d AgentHarbor.xcodeproj || (echo "❌ Xcode project not found at apps/macos/AgentHarbor/AgentHarbor.xcodeproj" && echo "💡 Run 'just setup-agent-harbor-xcode' to create it" && exit 1))
     @echo "🔐 Building with Manual signing and provisioning profile..."
@@ -2281,27 +2281,27 @@ setup-agent-harbor-xcode:
     @echo ""
     @echo "✅ Xcode project generated successfully!"
     @echo "You can now open AgentHarbor.xcodeproj in Xcode or run:"
-    @echo "  just build-agent-harbor"
+    @echo "  just build-fskit-test-host"
 
-# Build the complete AgentHarbor macOS app (debug build for development)
-build-agent-harbor:
+# Build the FSKit test host app (debug build for development)
+build-fskit-test-host:
     just build-agentfs-extension-debug
-    @echo "🔨 Building AgentHarbor macOS app with Swift Package Manager (debug)..."
+    @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (debug)..."
     cd apps/macos/AgentHarbor && swift build --configuration debug
     @echo "📦 Creating proper app bundle structure..."
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/MacOS"
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Resources"
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/MacOS"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Resources"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Extensions"
     @echo "📝 Copying executable to app bundle..."
-    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/MacOS/"
+    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/MacOS/"
     @echo "📦 Copying extension to app bundle..."
     # FSKit extensions should be in Extensions/, not PlugIns/
-    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/"
+    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
-    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
-        -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarborFSKitTestHost/g' \
+        -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarborFSKitTestHost/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
-        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Info.plist"
+        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Info.plist"
     @if [ "{{ SKIP_CODESIGN }}" = "1" ]; then \
         echo "⏭️  Skipping code signing (SKIP_CODESIGN=1)"; \
     elif [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
@@ -2316,37 +2316,37 @@ build-agent-harbor:
             --timestamp \
             --options runtime \
             --deep \
-            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"; \
         echo "🔐 Signing app bundle..."; \
         codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
             --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
             --timestamp \
             --options runtime \
             --deep \
-            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"; \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app"; \
     fi
-    @echo "✅ AgentHarbor (debug) built and signed successfully!"
-    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
+    @echo "✅ AgentHarborFSKitTestHost (debug) built and signed successfully!"
+    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app"
 
-# Build the complete AgentHarbor macOS app (release build)
-build-agent-harbor-release:
+# Build the complete AgentHarborFSKitTestHost macOS app (release build)
+build-fskit-test-host-release:
     just build-agentfs-extension-release
-    @echo "🔨 Building AgentHarbor macOS app with Swift Package Manager (release)..."
+    @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (release)..."
     cd apps/macos/AgentHarbor && swift build --configuration release
     @echo "📦 Creating proper app bundle structure..."
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/MacOS"
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Resources"
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Resources"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions"
     @echo "📝 Copying executable to app bundle..."
-    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/MacOS/"
+    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS/"
     @echo "📦 Copying extension to app bundle..."
     # FSKit extensions should be in Extensions/, not PlugIns/
-    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/"
+    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
     sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
-        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Info.plist"
+        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
     @if [ "{{ SKIP_CODESIGN }}" = "1" ]; then \
         echo "⏭️  Skipping code signing (SKIP_CODESIGN=1, signing handled externally)"; \
     elif [ -z "{{ CODESIGN_IDENTITY }}" ]; then \
@@ -2361,49 +2361,86 @@ build-agent-harbor-release:
             --timestamp \
             --options runtime \
             --deep \
-            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"; \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"; \
         echo "🔐 Signing app bundle..."; \
         codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
             --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
             --timestamp \
             --options runtime \
             --deep \
-            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"; \
+            "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"; \
     fi
-    @echo "✅ AgentHarbor (release) built successfully!"
-    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+    @echo "✅ AgentHarborFSKitTestHost (release) built successfully!"
+    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
 
-# Build AgentHarbor (release) with ad-hoc signing for local development
-build-agent-harbor-release-adhoc:
+# Build AgentHarborFSKitTestHost (release) with ad-hoc signing for local development
+build-fskit-test-host-release-adhoc:
     just build-agentfs-extension-release
-    @echo "🔨 Building AgentHarbor macOS app with Swift Package Manager (release)..."
+    @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (release)..."
     cd apps/macos/AgentHarbor && swift build --configuration release
     @echo "📦 Creating proper app bundle structure..."
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/MacOS"
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Resources"
-    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Resources"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions"
     @echo "📝 Copying executable to app bundle..."
-    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/MacOS/"
+    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS/"
     @echo "📦 Copying extension to app bundle..."
-    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/"
+    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
     @echo "📝 Processing and copying Info.plist..."
     sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
-        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Info.plist"
+        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
     @echo "🔐 Signing extension bundle with ad-hoc signature (local development)..."
     codesign --force --sign - \
         --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
         --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"
     @echo "🔐 Signing app bundle with ad-hoc signature..."
     codesign --force --sign - \
         --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
         --deep \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
     @echo "✅ AgentHarbor (release, ad-hoc signed) built successfully!"
-    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
     @echo "⚠️  Note: Ad-hoc signed apps only work on this machine for local development"
+
+# Build AgentHarborFSKitTestHost (release) with Apple Development signing and provisioning profile for FSKit development
+build-fskit-test-host-release-dev:
+    just build-agentfs-extension-release
+    @echo "🔨 Building AgentHarborFSKitTestHost macOS app with Swift Package Manager (release)..."
+    cd apps/macos/AgentHarbor && swift build --configuration release
+    @echo "📦 Creating proper app bundle structure..."
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Resources"
+    mkdir -p "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions"
+    @echo "📝 Copying executable to app bundle..."
+    cp "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/MacOS/"
+    @echo "📦 Copying extension to app bundle..."
+    cp -R "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension.appex" "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/"
+    @echo "📝 Processing and copying Info.plist..."
+    sed -e 's/{{ "$" }}(EXECUTABLE_NAME)/AgentHarbor/g' \
+        -e 's/{{ "$" }}(PRODUCT_NAME)/AgentHarbor/g' \
+        -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
+        "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
+    @echo "📦 Embedding provisioning profile..."
+    @cp "$HOME/Library/MobileDevice/Provisioning Profiles/{{ APPLE_PROVISIONING_PROFILE }}.provisionprofile" \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/embedded.provisionprofile"
+    @echo "🧹 Removing existing signature from extension..."
+    @codesign --remove-signature "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex" || true
+    @echo "🔐 Signing extension bundle with Apple Development certificate..."
+    codesign --sign "{{ CODESIGN_IDENTITY }}" \
+        --entitlements "adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFSKitExtension.entitlements" \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex"
+    @echo "🔐 Signing app bundle with Apple Development certificate..."
+    codesign --force --sign "{{ CODESIGN_IDENTITY }}" \
+        --entitlements "apps/macos/AgentHarbor/AgentHarbor/AgentHarbor.entitlements" \
+        --deep \
+        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
+    @echo "✅ AgentHarbor (release, development signed) built successfully!"
+    @echo "📱 App bundle location: apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
+    @echo "🔐 Signed with: {{ CODESIGN_IDENTITY }} (Apple Development)"
+    @echo "📋 Provisioning profile: {{ APPLE_PROVISIONING_PROFILE }}"
 
 # Sign a DMG file using the configured codesign identity.
 # Uses the same keychain unlock + codesign pattern as the app signing recipe,
@@ -2441,53 +2478,53 @@ sign-dmg dmg_path:
         "{{ dmg_path }}"
     @echo "✅ DMG signed successfully: {{ dmg_path }}"
 
-# Test the AgentHarbor macOS app (builds and validates extension)
-test-agent-harbor:
-    @echo "🧪 Testing AgentHarbor macOS app..."
-    just build-agent-harbor-xcode || (echo "⚠️  Xcode build failed (likely environment issue), checking for existing app..." && find ~/Library/Developer/Xcode/DerivedData/AgentHarbor-*/Build/Products/Debug -name "AgentHarbor.app" -type d -exec echo "📱 Using existing built app at {}" \;)
+# Test the AgentHarborFSKitTestHost macOS app (builds and validates extension)
+test-fskit-test-host:
+    @echo "🧪 Testing AgentHarborFSKitTestHost macOS app..."
+    just build-fskit-test-host-xcode || (echo "⚠️  Xcode build failed (likely environment issue), checking for existing app..." && find ~/Library/Developer/Xcode/DerivedData/AgentHarbor-*/Build/Products/Debug -name "AgentHarborFSKitTestHost.app" -type d -exec echo "📱 Using existing built app at {}" \;)
 
 # Launch the debug build of AgentHarbor
-launch-agent-harbor-debug:
+launch-fskit-test-host-debug:
     @echo "🚀 Launching AgentHarbor (debug build)..."
-    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
+    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app"
 
 # Launch the release build of AgentHarbor
-launch-agent-harbor-release:
+launch-fskit-test-host-release:
     @echo "🚀 Launching AgentHarbor (release build)..."
-    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app"
+    open "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app"
 
 # Install AgentHarbor to /Applications (required for FSKit extensions)
-install-agent-harbor: build-agent-harbor
+install-fskit-test-host: build-fskit-test-host
     @echo "📦 Installing AgentHarbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarbor 2>/dev/null || true
+    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
     @echo "📋 Copying app bundle to /Applications..."
-    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app" /Applications/
+    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarborFSKitTestHost.app" /Applications/
     @echo "✅ AgentHarbor installed to /Applications"
     @echo "🚀 Launching from /Applications..."
-    open /Applications/AgentHarbor.app
+    open /Applications/AgentHarborFSKitTestHost.app
 
 # Install AgentHarbor release build to /Applications
-install-agent-harbor-release: build-agent-harbor-release
-    @echo "📦 Installing AgentHarbor (release) to /Applications..."
+install-fskit-test-host-release: build-fskit-test-host-release
+    @echo "📦 Installing AgentHarborFSKitTestHost (release) to /Applications..."
     @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarbor 2>/dev/null || true
+    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
     @echo "📋 Copying app bundle to /Applications..."
-    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app" /Applications/
-    @echo "✅ AgentHarbor (release) installed to /Applications"
+    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" /Applications/
+    @echo "✅ AgentHarborFSKitTestHost (release) installed to /Applications"
     @echo "🚀 Launching from /Applications..."
-    open /Applications/AgentHarbor.app
+    open /Applications/AgentHarborFSKitTestHost.app
 
-# Deploy latest FSKit extension with ad-hoc signing (for local development/testing)
+# Deploy latest FSKit extension with development signing and provisioning profile
 deploy-fskit-extension-dev:
-    @echo "🔨 Building and deploying AgentHarbor with ad-hoc signing (development)..."
-    @just build-agent-harbor-release-adhoc
+    @echo "🔨 Building and deploying AgentHarbor with development signing (Apple Development + provisioning profile)..."
+    @just build-fskit-test-host-release-dev
     @echo "📦 Installing AgentHarbor to /Applications..."
     @echo "⚠️  Killing any running instances..."
-    -pkill -9 AgentHarbor 2>/dev/null || true
+    -pkill -9 AgentHarborFSKitTestHost 2>/dev/null || true
     @echo "📋 Copying app bundle to /Applications..."
-    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app" /Applications/
-    @echo "✅ AgentHarbor (ad-hoc signed) installed to /Applications"
+    cp -R "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app" /Applications/
+    @echo "✅ AgentHarbor (development signed) installed to /Applications"
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
@@ -2500,8 +2537,24 @@ deploy-fskit-extension-dev:
     @echo ""
     @just verify-fskit-extension
 
-# Deploy latest FSKit extension: build release, install to /Applications, and show activation instructions
-deploy-fskit-extension: install-agent-harbor-release
+# Deploy production Electron app with FSKit extension to /Applications
+deploy-fskit-extension:
+    @echo "🔨 Building Agent Harbor Electron app with FSKit extension..."
+    just build-electron-macos
+    @echo ""
+    @echo "📦 Installing Agent Harbor to /Applications..."
+    @echo "⚠️  Killing any running instances..."
+    -pkill -9 "Agent Harbor" 2>/dev/null || true
+    @echo "📋 Copying app bundle to /Applications..."
+    @# Find the built app (version is dynamic)
+    @APP_PATH=$$(find electron-app/release -name "Agent Harbor.app" -type d | head -1); \
+    if [ -z "$$APP_PATH" ]; then \
+        echo "❌ Could not find built Agent Harbor.app"; \
+        echo "   Expected in: electron-app/release/*/mac/"; \
+        exit 1; \
+    fi; \
+    cp -R "$$APP_PATH" /Applications/
+    @echo "✅ Agent Harbor installed to /Applications"
     @echo ""
     @echo "📋 FSKit Extension Deployment Complete!"
     @echo ""
@@ -2512,7 +2565,8 @@ deploy-fskit-extension: install-agent-harbor-release
     @echo ""
     @echo "💡 Or run: just open-fskit-settings"
     @echo ""
-    @just verify-fskit-extension
+    @echo "🚀 Launching Agent Harbor..."
+    @open "/Applications/Agent Harbor.app"
 
 # Open System Settings to FSKit extension activation page
 open-fskit-settings:
@@ -2523,19 +2577,19 @@ open-fskit-settings:
 verify-fskit-extension:
     @echo "🔍 Verifying FSKit Extension Installation..."
     @echo ""
-    @if [ ! -d "/Applications/AgentHarbor.app" ]; then \
-        echo "❌ AgentHarbor.app not found in /Applications"; \
+    @if [ ! -d "/Applications/Agent Harbor.app" ]; then \
+        echo "❌ Agent Harbor.app not found in /Applications"; \
         echo "   Run: just deploy-fskit-extension"; \
         exit 1; \
     fi
-    @if [ ! -d "/Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex" ]; then \
+    @if [ ! -d "/Applications/Agent Harbor.app/Contents/Extensions/AgentFSKitExtension.appex" ]; then \
         echo "❌ AgentFSKitExtension.appex not found in app bundle"; \
-        echo "   Extension path: /Applications/AgentHarbor.app/Contents/Extensions/"; \
+        echo "   Extension path: /Applications/Agent Harbor.app/Contents/Extensions/"; \
         echo "   Run: just deploy-fskit-extension"; \
         exit 1; \
     fi
-    @echo "✅ AgentHarbor.app installed at: /Applications/AgentHarbor.app"
-    @echo "✅ FSKit extension bundle found at: /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex"
+    @echo "✅ Agent Harbor.app installed at: /Applications/Agent Harbor.app"
+    @echo "✅ FSKit extension bundle found at: /Applications/Agent Harbor.app/Contents/Extensions/AgentFSKitExtension.appex"
     @echo ""
     @echo "🔍 Checking extension registration with system..."
     @pluginkit -m -v 2>/dev/null | grep -A 3 "AgentFSKitExtension" || \
@@ -2595,7 +2649,7 @@ verify-macos-bundle bundle_path="apps/macos/AgentHarbor/.build/arm64-apple-macos
 #   CODESIGN_IDENTITY: Signing identity for DMG (optional)
 # Example: just build-dmg
 # Example: just build-dmg "apps/macos/AgentHarbor/.build/arm64-apple-macosx/debug/AgentHarbor.app"
-build-dmg app_path="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarbor.app":
+build-dmg app_path="apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app":
     @if [ "$(uname -s)" != "Darwin" ]; then \
         echo "Error: build-dmg requires macOS"; \
         exit 1; \
