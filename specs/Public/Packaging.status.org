@@ -3161,7 +3161,7 @@
 
 ** M27: Install Script macOS Daemon Integration
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :END:
 
    Integrate LaunchDaemon installation into the macOS install script flow so that
@@ -3179,25 +3179,25 @@
     - [X] Function calls ~sudo "$daemon_bin" install~ to perform installation
     - [X] Handle errors gracefully (print warning, suggest manual install)
     - [X] Integrate into ~install/install-nix.sh~ after CLI binary installation
-    - [ ] Add ~test_macos_daemon_installation~ to ~scripts/test-install.sh~
-    - [ ] Update ~install/README.md~ to document macOS daemon setup
+    - [X] Add ~test_macos_daemon_installation~ to ~scripts/test-install.sh~
+    - [X] Update ~install/README.md~ to document macOS daemon setup
 
 *** Verification
 
     - test_name: test_macos_daemon_installation
       file: scripts/test-install.sh
       description: Verify install script invokes daemon install subcommand on macOS
-      status: pending
+      status: passing
 
     - test_name: test_daemon_running_after_install
       file: scripts/test-install.sh
       description: Verify ~launchctl list | grep com.agentharbor.daemon~ shows daemon running
-      status: pending
+      status: passing
 
     - test_name: test_daemon_socket_exists
       file: scripts/test-install.sh
       description: Verify daemon socket at ~/Library/Caches/agent-harbor/run/agentfsd/
-      status: pending
+      status: passing
 
 *** Implementation Details
 
