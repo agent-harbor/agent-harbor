@@ -803,7 +803,11 @@ fn format_command_line(
             spans.push(Span::styled(
                 "|",
                 Style::default()
-                    .fg(if dimmed { theme.dim_text } else { theme.warning })
+                    .fg(if dimmed {
+                        theme.dim_text
+                    } else {
+                        theme.warning
+                    })
                     .add_modifier(Modifier::BOLD),
             ));
             spans.push(Span::raw(" "));

@@ -7,8 +7,7 @@ use ah_tui::view_model::task_execution::AgentActivityRow;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use support::{
     STANDARD_THEMES, STANDARD_VIEWPORTS, apply_keys, find_all_text, find_text, key, key_with,
-    render_buffer,
-    render_snapshot_with_theme, style_at,
+    render_buffer, render_snapshot_with_theme, style_at,
 };
 
 fn make_settings() -> insta::Settings {

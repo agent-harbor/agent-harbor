@@ -348,13 +348,7 @@ fn find_all_text(buffer: &Buffer, needle: &str) -> Vec<(u16, u16)> {
             }
 
             let matched = needle_chars.iter().enumerate().all(|(idx, ch)| {
-                buffer
-                    .cell((x + idx as u16, y))
-                    .unwrap()
-                    .symbol()
-                    .chars()
-                    .next()
-                    .unwrap_or(' ')
+                buffer.cell((x + idx as u16, y)).unwrap().symbol().chars().next().unwrap_or(' ')
                     == *ch
             });
 

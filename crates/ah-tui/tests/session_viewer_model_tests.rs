@@ -876,7 +876,10 @@ fn test_auto_follow_suppressed_when_task_entry_visible() {
     let target_snapshot_index = 15;
     view_model.show_task_entry_at_snapshot_index(target_snapshot_index);
     assert!(view_model.task_entry_visible);
-    assert_eq!(view_model.current_snapshot_index, Some(target_snapshot_index));
+    assert_eq!(
+        view_model.current_snapshot_index,
+        Some(target_snapshot_index)
+    );
 
     // Record the scroll offset after task entry activation
     let task_entry_scroll_offset = view_model.scroll_offset.as_usize();
