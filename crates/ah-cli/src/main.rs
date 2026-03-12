@@ -205,5 +205,9 @@ async fn main() -> Result<()> {
         Commands::Gc(args) => args.run().await,
         Commands::StartingPoints(args) => args.run().await,
         Commands::Vm(args) => args.run(),
+        #[cfg(target_os = "macos")]
+        Commands::MacOS { subcommand } => {
+            ah_cli::macos::run(ah_cli::macos::MacOSArgs { subcommand }).await
+        }
     }
 }
