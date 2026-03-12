@@ -950,6 +950,9 @@ impl TaskCreateArgs {
             )?;
 
             let launch_tmux_socket = task_launch_tmux_socket_for_repo(repo.root());
+            crate::tmux_binary::prefer_healthy_tmux_binary_for_socket(Some(
+                launch_tmux_socket.as_str(),
+            ));
             if std::env::var("AH_TMUX_SOCKET").ok().as_deref() != Some(launch_tmux_socket.as_str())
             {
                 tracing::info!(

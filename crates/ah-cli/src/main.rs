@@ -5,7 +5,10 @@ use ah_cli::{
     AgentCommands, Cli, Commands,
     acp::AcpConfigDefaults,
     config,
-    tui::{AH_INSTANCE_NAME_ENV, derive_instance_socket, validate_instance_name},
+    tui::{
+        apply_instance_runtime_env, prepare_tmux_runtime_for_current_command,
+        validate_instance_name,
+    },
 };
 use ah_logging::{CliLogLevel, get_standard_log_path_for_component};
 use ah_tui::view::TuiDependencies;
@@ -27,13 +30,9 @@ async fn main() -> Result<()> {
 
     if let Some(ref instance_name) = cli.instance_name {
         validate_instance_name(instance_name)?;
-        let instance_socket = derive_instance_socket(Some(instance_name));
-        #[allow(clippy::disallowed_methods)]
-        unsafe {
-            std::env::set_var(AH_INSTANCE_NAME_ENV, instance_name);
-            std::env::set_var("AH_TMUX_SOCKET", instance_socket);
-        }
+        apply_instance_runtime_env(instance_name)?;
     }
+    prepare_tmux_runtime_for_current_command();
 
     // Load configuration from all sources (system, user, repo, repo-user, env, CLI)
     // Convert CLI arguments to JSON overrides following TOML naming conventions
