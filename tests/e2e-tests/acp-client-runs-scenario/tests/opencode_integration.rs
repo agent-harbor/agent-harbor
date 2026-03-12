@@ -817,14 +817,25 @@ mod unit_tests {
     /// Verifies OpenCode is testable (no critical bugs).
     #[test]
     fn test_opencode_is_testable() {
-        assert!(
-            AgentType::OpenCode.is_testable(),
-            "OpenCode should be testable"
-        );
-        assert!(
-            AgentType::OpenCode.untestable_reason().is_none(),
-            "OpenCode should have no untestable reason"
-        );
+        if std::env::var("CI").is_ok() {
+            assert!(
+                !AgentType::OpenCode.is_testable(),
+                "OpenCode should NOT be testable in CI (opencode-local exits immediately)"
+            );
+            assert!(
+                AgentType::OpenCode.untestable_reason().is_some(),
+                "OpenCode should have an untestable reason in CI"
+            );
+        } else {
+            assert!(
+                AgentType::OpenCode.is_testable(),
+                "OpenCode should be testable locally"
+            );
+            assert!(
+                AgentType::OpenCode.untestable_reason().is_none(),
+                "OpenCode should have no untestable reason locally"
+            );
+        }
     }
 
     /// Verifies OpenCodeSessionWriter is correctly configured.
