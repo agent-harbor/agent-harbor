@@ -500,9 +500,8 @@ impl EnrollArgs {
             #[cfg(unix)]
             {
                 let ctrl_c = signal::ctrl_c();
-                let mut sigterm =
-                    signal::unix::signal(signal::unix::SignalKind::terminate())
-                        .expect("failed to install SIGTERM handler");
+                let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+                    .expect("failed to install SIGTERM handler");
 
                 tokio::select! {
                     _ = ctrl_c => {
@@ -517,9 +516,7 @@ impl EnrollArgs {
             {
                 // Windows does not have SIGTERM; ctrl_c covers Ctrl+C and
                 // console close events.
-                signal::ctrl_c()
-                    .await
-                    .expect("failed to install Ctrl+C handler");
+                signal::ctrl_c().await.expect("failed to install Ctrl+C handler");
                 info!(component = "ah-cli", "received Ctrl+C, shutting down");
             }
         };

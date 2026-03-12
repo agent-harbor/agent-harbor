@@ -8,12 +8,12 @@
 //! WebSocket/UDS selection flags aligned with the public CLI specification.
 
 use agent_client_protocol::SessionNotification;
+#[cfg(unix)]
+use ah_acp_bridge::ensure_uds_parent;
 use ah_acp_bridge::{
     default_uds_path, notification_envelope, session_event_to_notification,
     session_snapshot_to_notification,
 };
-#[cfg(unix)]
-use ah_acp_bridge::ensure_uds_parent;
 use ah_domain_types::AgentChoice;
 #[cfg(unix)]
 use ah_logging::get_standard_log_path_for_component;
@@ -46,11 +46,9 @@ use std::{
     os::unix::process::CommandExt,
     process::{Command, Stdio},
 };
-use tokio::io::{
-    self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-};
 #[cfg(unix)]
 use tokio::io::AsyncRead;
+use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex as AsyncMutex;

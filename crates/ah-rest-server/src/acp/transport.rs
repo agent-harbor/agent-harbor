@@ -26,11 +26,11 @@ use agent_client_protocol::{
     ResponseResult, SessionId, SessionNotification, SessionUpdate, Side, TextContent,
     ValueDispatcher, WrappedRequest,
 };
+#[cfg(unix)]
+use ah_acp_bridge::ensure_uds_parent;
 use ah_acp_bridge::{
     notification_envelope, session_event_to_notification, value_to_session_notification,
 };
-#[cfg(unix)]
-use ah_acp_bridge::ensure_uds_parent;
 use axum::{
     Json, Router,
     extract::{

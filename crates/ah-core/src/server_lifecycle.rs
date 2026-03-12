@@ -30,9 +30,9 @@ use crate::error::Error;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
-use tracing::{debug, info, warn};
 #[cfg(unix)]
 use tracing::error;
+use tracing::{debug, info, warn};
 
 /// Default port for the REST API server.
 pub const DEFAULT_REST_SERVER_PORT: u16 = 3001;
