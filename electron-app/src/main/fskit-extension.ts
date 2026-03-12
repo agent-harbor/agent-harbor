@@ -41,17 +41,17 @@ const configStore = new Store<FskitExtensionConfig>({
 // ============================================================================
 
 /**
- * Resolve the path to the arch-specific `ah` binary inside the packaged app.
+ * Resolve the path to the arch-specific system extension activator binary.
  *
  * electron-builder places extraResources in the app's `Resources/` directory.
  * We ship separate arm64 and x64 binaries and pick the one matching the
  * running process architecture.
  *
- * @returns Absolute path to the `ah` binary for the current architecture.
+ * @returns Absolute path to the activator binary for the current architecture.
  */
-function resolveAhBinaryPath(): string {
+function resolveActivatorBinaryPath(): string {
   const archSuffix = process.arch === 'arm64' ? 'arm64' : 'x64';
-  return join(process.resourcesPath, 'cli', `ah-${archSuffix}`);
+  return join(process.resourcesPath, 'cli', `activate-system-extension-${archSuffix}`);
 }
 
 // ============================================================================
@@ -103,21 +103,23 @@ export async function checkAndActivateFskitExtension(): Promise<void> {
 }
 
 /**
- * Spawn `ah system activate-extensions` to trigger FSKit extension activation.
+ * Spawn the system extension activator utility to trigger FSKit extension activation.
  *
  * This runs non-blocking in the background. Success/failure is logged but
  * doesn't block app startup or show dialogs to the user.
  */
 async function activateExtension(): Promise<void> {
-  const ahPath = resolveAhBinaryPath();
+  const activatorPath = resolveActivatorBinaryPath();
+  const extensionBundleId = 'com.agentharbor.AgentHarbor.AgentHarborFS';
 
-  console.log('[fskit-extension] Activating FSKit extension via:', ahPath);
+  console.log('[fskit-extension] Activating FSKit extension via:', activatorPath);
+  console.log('[fskit-extension] Extension bundle ID:', extensionBundleId);
 
   // Mark as activated before spawning to avoid retry loops on rapid restart
   configStore.set('hasActivated', true);
 
   // Spawn the activation command
-  const child = spawn(ahPath, ['system', 'activate-extensions'], {
+  const child = spawn(activatorPath, [extensionBundleId], {
     stdio: 'pipe',
     detached: false,
   });

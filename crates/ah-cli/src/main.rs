@@ -205,8 +205,5 @@ async fn main() -> Result<()> {
         Commands::Gc(args) => args.run().await,
         Commands::StartingPoints(args) => args.run().await,
         Commands::Vm(args) => args.run(),
-        Commands::System { subcommand } => {
-            ah_cli::system::run(ah_cli::system::SystemArgs { subcommand }).await
-        }
     }
 }

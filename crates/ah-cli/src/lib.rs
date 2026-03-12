@@ -25,7 +25,6 @@ pub mod repo;
 pub mod sandbox;
 pub mod show_execution;
 pub mod starting_points;
-pub mod system;
 pub mod table_utils;
 pub mod task;
 pub mod test_config;
@@ -118,11 +117,6 @@ pub enum Commands {
     Gc(gc::GcArgs),
     /// VM management commands
     Vm(vm::VmArgs),
-    /// System-level commands (extension activation, etc.)
-    System {
-        #[command(subcommand)]
-        subcommand: system::SystemCommands,
-    },
 }
 
 #[derive(Subcommand)]
@@ -242,7 +236,6 @@ impl Cli {
             Commands::Gc(_) => {}
             Commands::StartingPoints(_) => {}
             Commands::Vm(_) => {}
-            Commands::System { .. } => {}
         }
     }
 
