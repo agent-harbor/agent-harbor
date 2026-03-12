@@ -12,8 +12,13 @@ files:
   - dist-electron
   - resources/**/*
   - '!node_modules'
+  - 'node_modules/playwright/**/*'
   - '!src'
   - '!*.md'
+
+# Unpack playwright from asar because it has native binaries and dynamic imports
+asarUnpack:
+  - 'node_modules/playwright'
 
 # macOS configuration
 # We build arch-specific bundles (one for arm64, one for x64) rather than
