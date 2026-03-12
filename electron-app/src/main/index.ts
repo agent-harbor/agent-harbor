@@ -40,6 +40,7 @@ import {
   setupNotificationIpcHandlers,
 } from './notifications';
 import { checkAndPromptForCliSymlink } from './cli-symlink';
+import { checkAndActivateFskitExtension } from './fskit-extension';
 import { buildInfo, longVersionString } from './build-info';
 const { helloFromRust, getPlatform } = guiCore;
 
@@ -819,6 +820,13 @@ app.whenReady().then(async () => {
     if (process.platform === 'darwin') {
       checkAndPromptForCliSymlink().catch(error => {
         console.error('[main] CLI symlink check failed:', error);
+      });
+
+      // Activate FSKit extension on first launch from /Applications (macOS only)
+      // This triggers the system extension activation flow which prompts the user
+      // to approve the AgentHarborFS extension in System Settings. Runs only once.
+      checkAndActivateFskitExtension().catch(error => {
+        console.error('[main] FSKit extension activation failed:', error);
       });
     }
 
