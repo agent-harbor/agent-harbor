@@ -1092,6 +1092,7 @@ fn renders_footer_bar_task_focused() {
     let mut vm = common::build_view_model();
     let task_cards = common::make_minimal_task_cards(1);
     vm.task_cards.extend(task_cards);
+    vm.refresh_task_cards();
     vm.selected_card = 1;
     vm.focus_element = DashboardFocusState::ExistingTask(0);
     vm.update_footer();

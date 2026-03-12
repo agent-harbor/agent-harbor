@@ -332,19 +332,19 @@ struct GridGeometry {
     v_gap: u16,
 }
 
-// UX: two-column grid that fills the viewport.  Row count scales with
-// available height so large terminals show more cards; scrolling/paging
-// handles tasks beyond the visible page.
+// UX: two-column grid with a fixed row cap.  Scrolling/paging handles
+// tasks beyond the visible page.
 const MAX_COLUMNS: u16 = 2;
 const MIN_CARD_WIDTH: u16 = 34;
 const MIN_CARD_HEIGHT: u16 = 4;
+const DEFAULT_MAX_ROWS: u16 = 4;
 const H_GAP: u16 = 1;
 const V_GAP: u16 = 0;
 // Arena cards need more vertical room to show both agent panes.
 const ARENA_MIN_CARD_HEIGHT: u16 = 5;
 
 fn compute_task_grid_geometry(area: Rect, max_rows: u16) -> GridGeometry {
-    let max_rows = max_rows.max(1);
+    let max_rows = max_rows.clamp(1, DEFAULT_MAX_ROWS);
 
     let mut columns = 1;
     for candidate in 2..=MAX_COLUMNS {
@@ -417,19 +417,14 @@ fn pick_max_rows_for_area(area: Rect, has_arena_cards: bool) -> u16 {
         MIN_CARD_HEIGHT
     };
 
-    // Compute how many rows of cards can fit at their minimum height.
-    // Each row needs at least `min_height` cells plus a vertical gap
-    // (except after the last row).
     let usable = area.height as u32;
     let per_row = (min_height as u32).saturating_add(V_GAP as u32);
     if per_row == 0 || usable == 0 {
         return 1;
     }
-    // rows * (min_height + V_GAP) - V_GAP <= usable
+    // Rows that *could* fit at minimum height, but clamped to
+    // DEFAULT_MAX_ROWS by compute_task_grid_geometry.
     let max_fit = (usable.saturating_add(V_GAP as u32)) / per_row;
-
-    // For small terminals keep the familiar 4-row cap; for larger ones
-    // scale up so the viewport is actually filled.
     (max_fit as u16).max(1)
 }
 
