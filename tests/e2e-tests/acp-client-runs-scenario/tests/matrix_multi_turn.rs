@@ -152,10 +152,7 @@ async fn matrix_multi_turn_basic() -> Result<()> {
     //
     // Note: Goose is excluded from multi-turn tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
-        .into_iter()
-        .filter(|a| a.is_testable())
-        .collect();
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -304,10 +301,7 @@ async fn matrix_multi_turn_context() -> Result<()> {
     //
     // Note: Goose is excluded from multi-turn tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
-        .into_iter()
-        .filter(|a| a.is_testable())
-        .collect();
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",

@@ -74,7 +74,7 @@ fn scenarios_dir() -> PathBuf {
 async fn e2e_live_multi_turn_basic() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_multi_turn_basic");
-    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
+
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -331,7 +331,7 @@ async fn e2e_live_multi_turn_basic() -> Result<()> {
 async fn e2e_live_multi_turn_context() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_multi_turn_context");
-    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
+
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 
@@ -531,7 +531,7 @@ async fn e2e_live_multi_turn_context() -> Result<()> {
 async fn e2e_live_session_persistence() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_session_persistence");
-    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
+
     skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
     skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
 

@@ -151,7 +151,7 @@ async fn e2e_opencode_acp_initialization() -> Result<()> {
 async fn e2e_opencode_acp_handshake() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_acp_handshake");
-    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
+
     if cfg!(windows) {
         ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
     }
@@ -282,7 +282,7 @@ async fn e2e_opencode_acp_handshake() -> Result<()> {
 async fn e2e_opencode_simple_prompt_response() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_simple_prompt_response");
-    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
+
     if cfg!(windows) {
         ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
     }
@@ -425,7 +425,7 @@ async fn e2e_opencode_simple_prompt_response() -> Result<()> {
 async fn e2e_opencode_tool_execution() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_tool_execution");
-    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
+
     if cfg!(windows) {
         ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
     }
@@ -556,7 +556,7 @@ async fn e2e_opencode_session_writer_integration() -> Result<()> {
 async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_real_agent_structural_match");
-    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
+
     if cfg!(windows) {
         ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
     }
@@ -655,7 +655,7 @@ async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
 async fn e2e_opencode_acp_event_capture() -> Result<()> {
     init();
     tracing::info!("Test: e2e_opencode_acp_event_capture");
-    ci_skip_tracker::skip_in_ci_result!("opencode-local agent exits immediately in CI");
+
     if cfg!(windows) {
         ci_skip_tracker::skip!("Server lifecycle and Unix domain sockets not supported on Windows");
     }
@@ -817,25 +817,14 @@ mod unit_tests {
     /// Verifies OpenCode is testable (no critical bugs).
     #[test]
     fn test_opencode_is_testable() {
-        if std::env::var("CI").is_ok() {
-            assert!(
-                !AgentType::OpenCode.is_testable(),
-                "OpenCode should NOT be testable in CI (opencode-local exits immediately)"
-            );
-            assert!(
-                AgentType::OpenCode.untestable_reason().is_some(),
-                "OpenCode should have an untestable reason in CI"
-            );
-        } else {
-            assert!(
-                AgentType::OpenCode.is_testable(),
-                "OpenCode should be testable locally"
-            );
-            assert!(
-                AgentType::OpenCode.untestable_reason().is_none(),
-                "OpenCode should have no untestable reason locally"
-            );
-        }
+        assert!(
+            AgentType::OpenCode.is_testable(),
+            "OpenCode should be testable"
+        );
+        assert!(
+            AgentType::OpenCode.untestable_reason().is_none(),
+            "OpenCode should have no untestable reason"
+        );
     }
 
     /// Verifies OpenCodeSessionWriter is correctly configured.

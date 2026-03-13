@@ -1712,7 +1712,7 @@ async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
         AgentType::Goose,
     ]
     .into_iter()
-    .filter(|&agent| caps.is_agent_available(agent) && agent.is_testable())
+    .filter(|&agent| caps.is_agent_available(agent))
     .collect();
 
     if agents_to_test.is_empty() {
@@ -2014,7 +2014,7 @@ async fn test_real_agents_via_rest_api() -> Result<()> {
         AgentType::Goose,
     ]
     .into_iter()
-    .filter(|&agent| caps.is_agent_available(agent) && agent.is_testable())
+    .filter(|&agent| caps.is_agent_available(agent))
     .collect();
 
     if agents_to_test.is_empty() {

@@ -289,11 +289,6 @@ impl AgentType {
     /// v1.13.1, but this is now fixed by using `goose-local` wrapper which runs
     /// the vendor goose v1.19.0 that properly handles ACP stdio communication.
     pub fn is_testable(&self) -> bool {
-        // Goose uses goose-local wrapper (vendor v1.19.0) which fixes the ACP stdio bug
-        // OpenCode (opencode-local) exits immediately in CI — skip it there
-        if matches!(self, AgentType::OpenCode) && std::env::var("CI").is_ok() {
-            return false;
-        }
         true
     }
 
@@ -328,9 +323,6 @@ impl AgentType {
     /// # Returns
     /// `Some(reason)` if the agent is not testable, `None` otherwise
     pub fn untestable_reason(&self) -> Option<&'static str> {
-        if matches!(self, AgentType::OpenCode) && std::env::var("CI").is_ok() {
-            return Some("opencode-local exits immediately in CI");
-        }
         None
     }
 
@@ -906,63 +898,19 @@ mod tests {
             AgentType::MockAgent,
         ];
 
-        // All non-OpenCode agents should always be testable
-        assert!(AgentType::Codex.is_testable(), "Codex should be testable");
-        assert!(
-            AgentType::ClaudeCode.is_testable(),
-            "ClaudeCode should be testable"
-        );
-        assert!(
-            AgentType::Goose.is_testable(),
-            "Goose should be testable (using vendor v1.19.0)"
-        );
-        assert!(
-            AgentType::MockAgent.is_testable(),
-            "MockAgent should be testable"
-        );
-
-        // OpenCode testability depends on environment
-        if std::env::var("CI").is_ok() {
-            assert!(
-                !AgentType::OpenCode.is_testable(),
-                "OpenCode should NOT be testable in CI (opencode-local exits immediately)"
-            );
-            assert!(
-                AgentType::OpenCode.untestable_reason().is_some(),
-                "OpenCode should have an untestable reason in CI"
-            );
-        } else {
-            assert!(
-                AgentType::OpenCode.is_testable(),
-                "OpenCode should be testable locally"
-            );
-            assert!(
-                AgentType::OpenCode.untestable_reason().is_none(),
-                "OpenCode should have no untestable reason locally"
-            );
-        }
-
-        // Non-OpenCode agents should always have no untestable reason
+        // All agents should be testable
         for agent in agents {
-            if !matches!(agent, AgentType::OpenCode) {
-                assert!(
-                    agent.untestable_reason().is_none(),
-                    "Agent {:?} should have no untestable reason",
-                    agent
-                );
-            }
+            assert!(agent.is_testable(), "Agent {:?} should be testable", agent);
+            assert!(
+                agent.untestable_reason().is_none(),
+                "Agent {:?} should have no untestable reason",
+                agent
+            );
         }
 
         // Count testable agents
         let testable_count = agents.iter().filter(|a| a.is_testable()).count();
-        if std::env::var("CI").is_ok() {
-            assert_eq!(
-                testable_count, 4,
-                "4 agents testable in CI (OpenCode excluded)"
-            );
-        } else {
-            assert_eq!(testable_count, 5, "All 5 agents should be testable locally");
-        }
+        assert_eq!(testable_count, 5, "All 5 agents should be testable");
     }
 
     /// Verifies Goose uses goose-local wrapper for vendor v1.19.0 compatibility.

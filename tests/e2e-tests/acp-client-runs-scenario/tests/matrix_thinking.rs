@@ -228,22 +228,7 @@ async fn matrix_thinking() -> Result<()> {
         AgentType::MockAgent,
     ];
 
-    // Filter to only testable agents
-    let agents: Vec<AgentType> = all_agents
-        .into_iter()
-        .filter(|agent| {
-            if agent.is_testable() {
-                true
-            } else {
-                info!(
-                    "Skipping agent {:?}: {}",
-                    agent,
-                    agent.untestable_reason().unwrap_or("unknown reason")
-                );
-                false
-            }
-        })
-        .collect();
+    let agents = all_agents;
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -467,21 +452,8 @@ mod tests {
         assert!(all_agents.contains(&AgentType::MockAgent));
         assert_eq!(all_agents.len(), 5, "Should define 5 agent types");
 
-        // In CI, OpenCode is excluded (opencode-local exits immediately)
         let testable_agents: Vec<_> = all_agents.iter().filter(|a| a.is_testable()).collect();
-        if std::env::var("CI").is_ok() {
-            assert_eq!(
-                testable_agents.len(),
-                4,
-                "4 agents testable in CI (OpenCode excluded)"
-            );
-        } else {
-            assert_eq!(
-                testable_agents.len(),
-                5,
-                "All 5 agents should be testable locally"
-            );
-        }
+        assert_eq!(testable_agents.len(), 5, "All 5 agents should be testable");
 
         // Verify MockAgent supports thinking
         assert!(

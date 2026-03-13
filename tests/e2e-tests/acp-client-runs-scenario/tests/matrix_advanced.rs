@@ -169,10 +169,7 @@ async fn matrix_file_edits() -> Result<()> {
     //
     // Note: Goose is excluded from tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
-        .into_iter()
-        .filter(|a| a.is_testable())
-        .collect();
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -326,10 +323,7 @@ async fn matrix_permissions() -> Result<()> {
     //
     // Note: Goose is excluded from tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
-        .into_iter()
-        .filter(|a| a.is_testable())
-        .collect();
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -459,10 +453,7 @@ async fn matrix_cancellation() -> Result<()> {
     info!("Scenario file: {}", scenario_file.display());
 
     // Define agent matrix - cancellation doesn't require tool calls, so include all agents
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
-        .into_iter()
-        .filter(|a| a.is_testable())
-        .collect();
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -593,10 +584,7 @@ async fn matrix_mode_change() -> Result<()> {
     info!("Scenario file: {}", scenario_file.display());
 
     // Define agent matrix - mode changes don't require tool calls, so include all agents
-    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode]
-        .into_iter()
-        .filter(|a| a.is_testable())
-        .collect();
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
