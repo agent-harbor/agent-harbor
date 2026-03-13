@@ -79,6 +79,57 @@ Examples:
 - `acp.transport`: `websocket` (default) or `stdio`. Stdio is only used by embedded/inline launchers (e.g. `ah acp --daemonize=never`) and is not exposed by `ah agent access-point` CLI flags.
 - `acp.ws-url`: string — preferred WebSocket URL for ACP access point discovery.
 
+### `[ask]` Section
+
+Configuration for the `ah ask` command (quick AI answers):
+
+```toml
+[ask]
+service-preference = ["chatgpt", "claude", "gemini", "grok"]
+agent-preference = ["claude", "codex", "copilot", "cursor", "gemini", "amp"]
+timeout = 120                # Per-service timeout in seconds
+stream = true                # Enable streaming output
+thinking-level = "instant"   # instant | think | xthink | deep-think
+allow-login = false           # Allow guest/anonymous access
+browser-profile = "default"  # Browser profile for auth
+```
+
+- `ask.service-preference`: Ordered list of chat services to try. First with an authenticated profile is used.
+- `ask.agent-preference`: Ordered list of local agent CLIs to try.
+- `ask.timeout`: Default timeout per service in seconds (default: 120).
+- `ask.stream`: Enable/disable streaming output (default: true).
+- `ask.thinking-level`: Default reasoning depth (`instant`, `think`, `xthink`, `deep-think`). Default: `instant`.
+- `ask.allow-login`: Allow using services without authenticated browser profiles (default: false).
+- `ask.browser-profile`: Browser profile name for authentication.
+- `ask.browser-executable`: Path to alternative browser executable.
+
+### `[research]` Section (Extended)
+
+The existing `[research]` section now supports additional keys for `ah research`:
+
+```toml
+[research]
+service = "chatgpt"                     # (existing) Default single service
+service-preference = ["chatgpt", "gemini", "claude", "grok"]  # (new) Multi-provider preference
+agent-preference = ["claude", "codex"]  # (new) Agent preference order
+timeout = 600                           # (existing) Default: 600s for research
+stream = true                           # (existing)
+deep-research = true                    # (existing) Default: true for ah research
+thinking-level = "deep-think"           # (new) Default: deep-think for research
+output-dir = "."                        # (new) Default output directory
+filename-template = "{topic}-{provider}.md"  # (new) Template for batch filenames
+allow-login = false                     # (new) Allow guest access
+```
+
+New keys:
+
+- `research.service-preference`: Ordered service list for multi-provider research.
+- `research.agent-preference`: Ordered agent list.
+- `research.thinking-level`: Default thinking level (`instant`, `think`, `xthink`, `deep-think`). Default: `deep-think`.
+- `research.output-dir`: Directory for batch output files.
+- `research.filename-template`: Template with placeholders `{topic}`, `{provider}`, `{model}`, `{date}`, `{timestamp}`.
+- `research.allow-login`: Allow guest/anonymous service access.
+
 ### Behavior
 
 - CLI flags override environment, which override repo-user, repo, user, then system scope.
