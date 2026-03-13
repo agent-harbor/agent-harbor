@@ -78,6 +78,8 @@ let
     buildInputs = with staticPkgs; [
       openssl.dev
       openssl.out
+      libcap.dev
+      libcap.lib
     ];
 
     # Static linking for OpenSSL - use Nix-provided OpenSSL, not vendor
