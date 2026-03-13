@@ -16,6 +16,7 @@ pub struct JsonFormatter;
 
 impl JsonFormatter {
     /// Format full health report as JSON
+    #[allow(clippy::too_many_arguments)]
     pub fn format_full_report(
         &self,
         shell: Option<&ShellInfo>,
@@ -249,10 +250,7 @@ impl JsonFormatter {
             .iter()
             .map(|profile| {
                 let mut p = serde_json::Map::new();
-                p.insert(
-                    "name".to_string(),
-                    JsonValue::String(profile.name.clone()),
-                );
+                p.insert("name".to_string(), JsonValue::String(profile.name.clone()));
                 p.insert(
                     "path".to_string(),
                     JsonValue::String(profile.path.display().to_string()),
@@ -271,10 +269,8 @@ impl JsonFormatter {
                         JsonValue::Bool(svc.authenticated),
                     );
                     if let Some(username) = &svc.username {
-                        svc_json.insert(
-                            "username".to_string(),
-                            JsonValue::String(username.clone()),
-                        );
+                        svc_json
+                            .insert("username".to_string(), JsonValue::String(username.clone()));
                     }
                     services.insert(key, JsonValue::Object(svc_json));
                 }

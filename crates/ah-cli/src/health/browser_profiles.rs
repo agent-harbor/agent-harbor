@@ -115,12 +115,13 @@ fn build_service_statuses(
             let origin = url::Url::parse(origin_str).ok()?;
 
             // Check if any login expectation matches this origin
-            let matching_expectation =
-                metadata.login_expectations.iter().find(|expectation| {
-                    expectation.origins.iter().filter_map(|o| url::Url::parse(o).ok()).any(|o| {
-                        o.origin() == origin.origin()
-                    })
-                });
+            let matching_expectation = metadata.login_expectations.iter().find(|expectation| {
+                expectation
+                    .origins
+                    .iter()
+                    .filter_map(|o| url::Url::parse(o).ok())
+                    .any(|o| o.origin() == origin.origin())
+            });
 
             // Only include services the profile targets
             let expectation = matching_expectation?;

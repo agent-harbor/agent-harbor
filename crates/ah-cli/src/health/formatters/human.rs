@@ -16,6 +16,7 @@ pub struct HumanReadableFormatter;
 
 impl HumanReadableFormatter {
     /// Format the complete health check report with header
+    #[allow(clippy::too_many_arguments)]
     pub fn format_full_report(
         &self,
         shell: Option<&ShellInfo>,
