@@ -359,11 +359,10 @@ fn test_basic_concurrent_operations() {
                 || err_debug.contains("failed to start managed daemon")
                 || err_debug.contains("failed to prepare AgentFS FUSE workspace")
             {
-                tracing::warn!(
-                    error = %err,
-                    "Skipping test: daemon infrastructure not available"
-                );
-                return;
+                skip_void!(&format!(
+                    "Skipping test: daemon infrastructure not available: {}",
+                    err
+                ));
             }
             panic!("Failed to create stress test harness: {}", err);
         }
