@@ -21,7 +21,7 @@ use crate::tui::FsSnapshotsType;
 use ah_local_db::Database;
 use anyhow::Context;
 use clap::Args;
-use formatters::{HumanReadableFormatter, JsonFormatter};
+use formatters::{JsonFormatter, StyledFormatter};
 use std::path::PathBuf;
 use tracing::{info, warn};
 
@@ -180,19 +180,20 @@ impl HealthArgs {
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
-            let formatter = HumanReadableFormatter;
-            print!(
-                "{}",
-                formatter.format_full_report(
-                    shell.as_ref(),
-                    &environments,
-                    &multiplexers,
-                    &agent_statuses,
-                    browser_profiles_health.as_ref(),
-                    fs_snapshot_status.as_ref(),
-                    show_credentials
-                )
-            );
+            let tui_config = ah_tui::tui_config::TuiConfig::default();
+            let theme = ah_tui::theme::Theme::from_tui_config(&tui_config).unwrap_or_default();
+            let (width, _) = crossterm::terminal::size().unwrap_or((80, 24));
+
+            let formatter = StyledFormatter::new(&theme, width);
+            formatter.render_full_report(
+                shell.as_ref(),
+                &environments,
+                &multiplexers,
+                &agent_statuses,
+                browser_profiles_health.as_ref(),
+                fs_snapshot_status.as_ref(),
+                show_credentials,
+            )?;
             // Add credential health section to human output
             print!(
                 "{}",

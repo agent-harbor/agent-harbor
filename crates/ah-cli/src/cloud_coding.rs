@@ -923,12 +923,27 @@ impl ElectronRpcClient {
         for arg in &config.pre_args {
             cmd.arg(arg);
         }
-        let child = cmd
+
+        // On Linux, Electron/Chromium needs a display server by default.
+        // Use the Ozone headless platform backend so automation mode works
+        // without X11/Wayland (e.g. in SSH sessions, CI, headless servers).
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            {
+                cmd.arg("--enable-features=UseOzonePlatform");
+                cmd.arg("--ozone-platform=headless");
+                cmd.arg("--disable-gpu");
+            }
+        }
+
+        let mut child = cmd
             .arg("--automation-mode")
             .arg(format!("--profile-path={}", profile_path.display()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .with_context(|| {
                 format!(
@@ -936,6 +951,20 @@ impl ElectronRpcClient {
                     config.binary_path.display()
                 )
             })?;
+
+        // Drain Electron's stderr in a background thread so noisy
+        // Chromium/Electron diagnostics don't clutter the terminal.
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines() {
+                    match line {
+                        Ok(l) => debug!(target: "electron_stderr", "{}", l),
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
 
         Ok(Self {
             child,
@@ -1449,6 +1478,27 @@ pub(crate) fn query_chat_service(
         )
     })?;
 
+    // When no browser_executable is specified and no display server is
+    // available, Electron can still host the RPC server (with ozone-headless)
+    // but cannot create BrowserWindows. In that case, auto-detect a
+    // system browser so the automation-rpc uses Playwright's standalone
+    // browser mode instead.
+    let auto_browser_exe;
+    let effective_browser_executable = if browser_executable.is_some() {
+        browser_executable
+    } else if needs_standalone_browser() {
+        auto_browser_exe = find_system_browser();
+        if let Some(ref path) = auto_browser_exe {
+            debug!(
+                browser = %path.display(),
+                "No display server; using standalone browser mode"
+            );
+        }
+        auto_browser_exe.as_deref()
+    } else {
+        None
+    };
+
     // Spawn Electron RPC client
     let mut client = ElectronRpcClient::spawn(&electron_config, profile_path)?;
 
@@ -1464,7 +1514,8 @@ pub(crate) fn query_chat_service(
         options: Some(SubmitResearchBriefOptions {
             timeout: timeout_secs,
             stream,
-            browser_executable: browser_executable.map(|p| p.to_string_lossy().to_string()),
+            browser_executable: effective_browser_executable
+                .map(|p| p.to_string_lossy().to_string()),
             deep_research: if deep_research { Some(true) } else { None },
         }),
     };
@@ -1496,6 +1547,44 @@ pub(crate) fn query_chat_service(
             error: Some(e.to_string()),
         }),
     }
+}
+
+// =============================================================================
+// Headless Browser Detection
+// =============================================================================
+
+/// Check whether a standalone browser is needed because no display server
+/// is available. On macOS/Windows this is always `false` since those
+/// platforms have virtual displays or don't use X11/Wayland.
+#[cfg(target_os = "linux")]
+fn needs_standalone_browser() -> bool {
+    std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn needs_standalone_browser() -> bool {
+    false
+}
+
+/// Find a system-installed Chromium or Chrome browser.
+fn find_system_browser() -> Option<std::path::PathBuf> {
+    let candidates = [
+        "chromium",
+        "chromium-browser",
+        "google-chrome-stable",
+        "google-chrome",
+    ];
+    for name in &candidates {
+        if let Ok(output) = Command::new("which").arg(name).output() {
+            if output.status.success() {
+                let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !path_str.is_empty() {
+                    return Some(std::path::PathBuf::from(path_str));
+                }
+            }
+        }
+    }
+    None
 }
 
 // =============================================================================
@@ -2130,6 +2219,22 @@ impl AskExpertArgs {
 
         debug!(electron_path = %electron_config.binary_path.display(), "Found Electron binary");
 
+        // Auto-detect browser executable for headless environments
+        let effective_browser_executable = if resolved.browser_executable.is_some() {
+            resolved.browser_executable.clone()
+        } else if needs_standalone_browser() {
+            let auto = find_system_browser();
+            if let Some(ref path) = auto {
+                debug!(
+                    browser = %path.display(),
+                    "No display server; using standalone browser mode"
+                );
+            }
+            auto
+        } else {
+            None
+        };
+
         // Spawn Electron RPC client
         let mut client = ElectronRpcClient::spawn(&electron_config, &profile.path)?;
 
@@ -2149,8 +2254,7 @@ impl AskExpertArgs {
             options: Some(SubmitResearchBriefOptions {
                 timeout: resolved.timeout,
                 stream: resolved.stream,
-                browser_executable: resolved
-                    .browser_executable
+                browser_executable: effective_browser_executable
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string()),
                 deep_research: if resolved.deep_research {
