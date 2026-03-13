@@ -22,6 +22,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const require = createRequire(import.meta.url);
 
+// Chromium flags needed for headless CI environments (NixOS runners)
+const ciChromiumArgs = process.env.CI
+  ? ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--no-zygote']
+  : [];
+
 // Test mode: 'mock' (default) or 'production'
 export type TestMode = 'mock' | 'production';
 
@@ -108,7 +113,7 @@ export const test = base.extend<ElectronFixture>({
 
       electronApp = await electron.launch({
         executablePath: electronExecutable,
-        args: [distElectronPath],
+        args: [...ciChromiumArgs, distElectronPath],
         timeout: 30000,
         env: {
           ...process.env,
@@ -137,7 +142,7 @@ export const test = base.extend<ElectronFixture>({
 
       electronApp = await electron.launch({
         executablePath: electronExecutable,
-        args: [distElectronPath],
+        args: [...ciChromiumArgs, distElectronPath],
         timeout: 30000,
         env: {
           ...process.env,

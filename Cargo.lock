@@ -40,6 +40,7 @@ dependencies = [
  "serde_yaml",
  "serial_test",
  "shell-escape",
+ "stuck-binaries",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -160,6 +161,29 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "agent-matrix-stuck-commands"
+version = "0.1.0"
+dependencies = [
+ "acp-client-runs-scenario",
+ "agent-client-protocol",
+ "agent-client-protocol-schema",
+ "ah-command-trace-server",
+ "ah-scenario-format",
+ "anyhow",
+ "async-trait",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "stuck-binaries",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -638,6 +662,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-background-proc"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "nix 0.30.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "uuid",
+]
+
+[[package]]
 name = "ah-cli"
 version = "0.3.19"
 dependencies = [
@@ -816,10 +853,19 @@ dependencies = [
 name = "ah-command-trace-server"
 version = "0.3.19"
 dependencies = [
+ "ah-background-proc",
  "ah-command-trace-proto",
+ "ah-hang-diag",
  "ah-ipc",
+ "ah-loop-detector",
+ "ah-output-guard",
+ "ah-proc-contain",
+ "ah-proc-inspect",
+ "ah-stall-detector",
  "ethereum_ssz",
  "futures",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
@@ -1008,6 +1054,22 @@ dependencies = [
 
 [[package]]
 name = "ah-devcontainer"
+version = "0.2.0"
+dependencies = [
+ "ah-container-runtime",
+ "anyhow",
+ "async-trait",
+ "ci-skip-tracker",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "ah-domain-types"
 version = "0.2.0"
 dependencies = [
  "ah-container-runtime",
@@ -1222,6 +1284,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-hang-diag"
+version = "0.2.0"
+dependencies = [
+ "ah-proc-inspect",
+ "chrono",
+ "inotify",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "uuid",
+]
+
+[[package]]
+name = "ah-hang-diag-fixtures"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-harness-containers"
 version = "0.3.19"
 dependencies = [
@@ -1345,6 +1431,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-loop-detector"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-macos-launcher"
 version = "0.3.19"
 dependencies = [
@@ -1411,6 +1506,39 @@ version = "0.3.19"
 dependencies = [
  "schemars 0.8.22",
  "serde",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-output-guard"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-proc-contain"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "nix 0.30.1",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
+name = "ah-proc-inspect"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 
@@ -1755,6 +1883,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-stall-detector"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-starting-point"
 version = "0.2.0"
 dependencies = [
@@ -1924,6 +2062,26 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "ah-workspace-delta"
+version = "0.2.0"
+dependencies = [
+ "ah-domain-types",
+ "ah-repo",
+ "ah-rest-server",
+ "ah-starting-point",
+ "anyhow",
+ "async-trait",
+ "axum 0.7.9",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2128,6 +2286,34 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "anti-halting-v1-acceptance"
+version = "0.1.0"
+dependencies = [
+ "acp-client-runs-scenario",
+ "agent-matrix-stuck-commands",
+ "ah-hang-diag",
+ "ah-hang-diag-fixtures",
+ "ah-proc-contain",
+ "ah-proc-inspect",
+ "ah-scenario-format",
+ "anyhow",
+ "async-trait",
+ "cfg-if",
+ "chrono",
+ "rand 0.8.5",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "stuck-binaries",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -6367,8 +6553,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bd5b3eaf1a28b758ac0faa5a4254e8ab2705605496f1b1f3fbbc3988ad73d199"
 dependencies = [
  "bitflags 2.11.0",
+ "futures-core",
  "inotify-sys",
  "libc",
+ "tokio",
 ]
 
 [[package]]
@@ -7816,9 +8004,9 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "openssl"
-version = "0.10.75"
+version = "0.10.76"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08838db121398ad17ab8531ce9de97b244589089e290a384c900cb9ff7434328"
+checksum = "951c002c75e16ea2c65b8c7e4d3d51d5530d8dfa7d060b4776828c88cfb18ecf"
 dependencies = [
  "bitflags 2.11.0",
  "cfg-if",
@@ -7854,9 +8042,9 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openssl-sys"
-version = "0.9.111"
+version = "0.9.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82cab2d520aa75e3c58898289429321eb788c3106963d0dc886ec7a5f4adc321"
+checksum = "57d55af3b3e226502be1526dfdba67ab0e9c96fc293004e79576b2b9edb0dbdb"
 dependencies = [
  "cc",
  "libc",
@@ -10697,6 +10885,14 @@ dependencies = [
  "quote",
  "rustversion",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "stuck-binaries"
+version = "0.2.0"
+dependencies = [
+ "ah-hang-diag-fixtures",
+ "libc",
 ]
 
 [[package]]

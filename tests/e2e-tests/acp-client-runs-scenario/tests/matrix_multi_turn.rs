@@ -138,7 +138,6 @@ fn scenarios_dir() -> PathBuf {
 async fn matrix_multi_turn_basic() -> Result<()> {
     init_logging();
     info!("Test: matrix_multi_turn_basic");
-
     // Get scenario file for basic multi-turn conversation
     let scenario_file = scenarios_dir().join("e2e").join("multi_turn_basic.yaml");
     assert!(
@@ -153,7 +152,7 @@ async fn matrix_multi_turn_basic() -> Result<()> {
     //
     // Note: Goose is excluded from multi-turn tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -289,7 +288,6 @@ async fn matrix_multi_turn_basic() -> Result<()> {
 async fn matrix_multi_turn_context() -> Result<()> {
     init_logging();
     info!("Test: matrix_multi_turn_context");
-
     // Get scenario file for context-aware multi-turn conversation
     let scenario_file = scenarios_dir().join("e2e").join("multi_turn_context.yaml");
     assert!(
@@ -303,7 +301,7 @@ async fn matrix_multi_turn_context() -> Result<()> {
     //
     // Note: Goose is excluded from multi-turn tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",

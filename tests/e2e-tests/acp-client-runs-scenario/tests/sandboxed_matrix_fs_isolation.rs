@@ -1219,18 +1219,13 @@ async fn test_overlay_isolation_via_rest_api() {
 
     info!("{}", results.detailed_report());
 
-    // Overlay mode via RestApi is expected to be skipped because the REST
-    // server's executor does not provision overlay workspaces (FUSE branch
-    // binding is delegated to the agent's sandbox, which is not yet
-    // functional in this path). Verify the skip is reported correctly.
-    //
-    // TODO(overlay-rest): once the executor integrates with AgentFS branch
-    // binding, change this assertion back to `results.has_passes()` and
-    // verify write isolation.
+    // Overlay mode via RestApi uses AgentFS branch isolation. The executor
+    // provisions workspaces by creating an AgentFS snapshot + branch, so the
+    // agent process works inside `/branches/<branch-id>/...` with full CoW
+    // isolation. Verify that the test passes with correct FS isolation.
     assert!(
-        results.skipped_count() == results.cells.len(),
-        "overlay via RestApi should be skipped (executor does not provision overlay workspaces). \
-         Got: {}",
+        results.has_passes(),
+        "overlay via RestApi should pass with FS isolation. Got: {}",
         results.detailed_report()
     );
 }

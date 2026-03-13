@@ -56,4 +56,8 @@ export const isTurnCompleteEvent = (e) => e.type === 'turn_complete';
  * Type guard for SessionDiffEvent.
  */
 export const isDiffEvent = (e) => e.type === 'diff';
+/**
+ * Type guard for SessionErrorEvent.
+ */
+export const isErrorEvent = (e) => e.type === 'error';
 //# sourceMappingURL=types.js.map

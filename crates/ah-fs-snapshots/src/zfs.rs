@@ -45,16 +45,31 @@ impl ZfsProvider {
     /// Get the filesystem type for a given path.
     fn fs_type(path: &Path) -> Result<String> {
         // Try Linux syntax first (stat -f -c %T)
-        let linux_output = std::process::Command::new("stat")
-            .args(["-f", "-c", "%T"])
-            .arg(path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()?;
+        let stat_fs_name = {
+            let linux_output = std::process::Command::new("stat")
+                .args(["-f", "-c", "%T"])
+                .arg(path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output()?;
 
-        if linux_output.status.success() {
-            return Ok(String::from_utf8_lossy(&linux_output.stdout).trim().to_string());
-        }
+            if linux_output.status.success() {
+                let name = String::from_utf8_lossy(&linux_output.stdout).trim().to_string();
+                // stat(2) reports the f_type magic number as a human-readable name.
+                // ZFS is recognised natively on kernels with built-in ZFS support,
+                // so trust the answer immediately when it says "zfs".
+                if name == "zfs" {
+                    return Ok(name);
+                }
+                // For other filesystem types (e.g. "tmpfs", "ext2/ext3"), remember
+                // the result but don't return yet — file-backed or ZVOL-backed ZFS
+                // test pools often report a misleading underlying fs type. We need
+                // to probe the ZFS dataset list before concluding this isn't ZFS.
+                Some(name)
+            } else {
+                None
+            }
+        };
 
         // Fall back to checking mount output for ZFS (works on macOS and Linux)
         let mount_output = std::process::Command::new("mount")
@@ -77,9 +92,39 @@ impl ZfsProvider {
             }
         }
 
-        Err(ah_fs_snapshots_traits::Error::provider(
-            "Failed to determine filesystem type",
-        ))
+        // Final fallback: query ZFS directly for datasets whose mountpoint
+        // contains our path. This catches file-backed or ZVOL-backed pools
+        // whose mounts don't appear in `/proc/mounts` with a "zfs" type.
+        // See https://github.com/openzfs/zfs/issues/4984
+        let zfs_list = std::process::Command::new("zfs")
+            .args(["list", "-H", "-o", "mountpoint"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+
+        if let Ok(output) = zfs_list {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                for line in stdout.lines() {
+                    let mountpoint = line.trim();
+                    if !mountpoint.is_empty()
+                        && mountpoint != "-"
+                        && mountpoint != "none"
+                        && path.starts_with(mountpoint)
+                    {
+                        return Ok("zfs".to_string());
+                    }
+                }
+            }
+        }
+
+        // Return the stat result if we got one, otherwise report failure.
+        match stat_fs_name {
+            Some(name) => Ok(name),
+            None => Err(ah_fs_snapshots_traits::Error::provider(
+                "Failed to determine filesystem type",
+            )),
+        }
     }
 
     fn sanitize_mount_dir_component(value: &str) -> String {

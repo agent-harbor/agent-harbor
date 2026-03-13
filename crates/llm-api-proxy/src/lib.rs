@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod anti_halting;
 pub mod config;
 pub mod converters;
 pub mod error;
@@ -35,4 +36,10 @@ pub use expected_events::{
 pub use notification_socket::{
     ExpectedEventData, ExpectedEventRequest, ExpectedEventResponse, NotificationSocketServer,
     send_expected_event, signature_types, source_formats,
+};
+
+/// Anti-halting feedback verification types and utilities
+pub use anti_halting::{
+    FeedbackBlock, HangClassification, assert_feedback, contains_anti_halting_feedback,
+    extract_feedback_blocks, verify_secrets_redacted,
 };

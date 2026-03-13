@@ -289,8 +289,6 @@ impl AgentType {
     /// v1.13.1, but this is now fixed by using `goose-local` wrapper which runs
     /// the vendor goose v1.19.0 that properly handles ACP stdio communication.
     pub fn is_testable(&self) -> bool {
-        // All agents are currently testable
-        // Goose uses goose-local wrapper (vendor v1.19.0) which fixes the ACP stdio bug
         true
     }
 
@@ -325,7 +323,6 @@ impl AgentType {
     /// # Returns
     /// `Some(reason)` if the agent is not testable, `None` otherwise
     pub fn untestable_reason(&self) -> Option<&'static str> {
-        // All agents are currently testable
         None
     }
 
@@ -902,27 +899,8 @@ mod tests {
         ];
 
         // All agents should be testable
-        // Goose uses goose-local wrapper (vendor v1.19.0) which fixes the ACP stdio bug
-        assert!(
-            AgentType::OpenCode.is_testable(),
-            "OpenCode should be testable"
-        );
-        assert!(AgentType::Codex.is_testable(), "Codex should be testable");
-        assert!(
-            AgentType::ClaudeCode.is_testable(),
-            "ClaudeCode should be testable"
-        );
-        assert!(
-            AgentType::Goose.is_testable(),
-            "Goose should be testable (using vendor v1.19.0)"
-        );
-        assert!(
-            AgentType::MockAgent.is_testable(),
-            "MockAgent should be testable"
-        );
-
-        // All agents should have no untestable reason
         for agent in agents {
+            assert!(agent.is_testable(), "Agent {:?} should be testable", agent);
             assert!(
                 agent.untestable_reason().is_none(),
                 "Agent {:?} should have no untestable reason",

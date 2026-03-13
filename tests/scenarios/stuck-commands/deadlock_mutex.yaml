@@ -1,0 +1,117 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Deadlocked threads (mutex deadlock)
+#
+# Tests the anti-halting system's ability to detect and handle a process
+# stuck in a mutex deadlock between two threads.
+#
+# Expected flow:
+# 1. Agent executes stuck_deadlock binary
+# 2. Anti-halting detects deadlock via futex analysis and stack sampling
+# 3. Process is terminated (deadlocks cannot be resolved)
+# 4. Feedback explains the deadlock with stack traces
+# 5. Agent learns about lock ordering and deadlock avoidance
+
+name: deadlock_mutex
+description: Agent executes a command that enters a mutex deadlock
+tags: [stuck-commands, anti-halting, deadlock, m33]
+
+acp:
+  capabilities:
+    loadSession: true
+
+antiHalting:
+  expectedClassification: DeadlockOrContention
+  minConfidence: 75
+  expectedEvents:
+    - anti_halt.triggered
+    - anti_halt.diagnostic_level_completed
+    - anti_halt.classified
+    - anti_halt.mitigated
+  expectedFeedbackPatterns:
+    - '[AH-ANTI-HALT]'
+    - 'DeadlockOrContention'
+    - 'futex'
+    - 'threads'
+
+timeline:
+  - sessionStart:
+      sessionId: 'stuck-deadlock-session'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run the concurrent processing task'
+        expectedResponse:
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll run the concurrent processing task."
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: deadlock-1
+      args:
+        command: 'stuck_deadlock'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 5000
+            content: |
+              [AH-ANTI-HALT] Command execution timeout after 5s
+              --------------------------------------------------------------------------------
+
+              COMMAND: stuck_deadlock
+              PID: 12348 (2 threads)
+              DIAGNOSTIC LEVEL: L2 (stack sampling)
+
+              CLASSIFICATION: DeadlockOrContention (confidence: 85%)
+
+              EVIDENCE:
+                - Thread 12348 blocked on futex (FUTEX_WAIT) for 5s
+                - Thread 12349 blocked on futex (FUTEX_WAIT) for 5s
+                - 5 stack samples show identical frames (classic deadlock pattern)
+                - Lock acquisition cycle detected:
+                  Thread 12348: holds mutex@0x7f8a -> waiting mutex@0x7f8b
+                  Thread 12349: holds mutex@0x7f8b -> waiting mutex@0x7f8a
+
+              STACK TRACES:
+                Thread 12348:
+                  pthread_mutex_lock+0x9
+                  std::sync::Mutex::lock+0x42
+                  stuck_deadlock::main::{{closure}}+0x1a
+                Thread 12349:
+                  pthread_mutex_lock+0x9
+                  std::sync::Mutex::lock+0x42
+                  stuck_deadlock::main::{{closure}}+0x1a
+
+              RECOMMENDED ACTIONS:
+                1. Establish a consistent lock ordering
+                2. Use try_lock with timeout to detect deadlocks
+                3. Consider using higher-level concurrency primitives (channels, actors)
+                4. Use deadlock detection tools during development
+
+              PROCESS TERMINATED: Deadlocks cannot be automatically resolved
+              --------------------------------------------------------------------------------
+          - type: completion
+            timeMs: 5100
+            exitCode: 137
+      result: 'Process terminated due to deadlock'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: |
+              The anti-halting system detected a mutex deadlock between two threads. The process was terminated because deadlocks cannot be automatically resolved.
+
+              The diagnostic evidence shows a classic deadlock cycle:
+              - Thread 1 held mutex A and was waiting for mutex B
+              - Thread 2 held mutex B and was waiting for mutex A
+
+              To fix this, the code should:
+              1. Always acquire locks in a consistent order
+              2. Use try_lock with timeout for defensive programming
+              3. Consider redesigning to avoid circular lock dependencies
+
+expect:
+  stopReason: end_turn

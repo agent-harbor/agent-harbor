@@ -1,0 +1,421 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Background process data structures and status tracking.
+//!
+//! This module defines the core types for tracking processes that have been
+//! moved to the background (e.g., processes waiting for user input). It enables
+//! agents to interact with these processes by tracking their state and providing
+//! access to recent PTY output.
+//!
+//! # Process Lifecycle
+//!
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │                  Background Process Lifecycle                    │
+//! │                                                                  │
+//! │  Process Started                                                 │
+//! │       │                                                          │
+//! │       v                                                          │
+//! │  ┌─────────┐     ┌─────────────────┐     ┌────────────────────┐ │
+//! │  │ Running │────>│ WaitingForInput │────>│ Terminated         │ │
+//! │  └─────────┘     └─────────────────┘     │ (exit_code: i32?)  │ │
+//! │       │                   │              └────────────────────┘ │
+//! │       │                   │                       ▲             │
+//! │       │                   └───────────────────────┘             │
+//! │       └───────────────────────────────────────────┘             │
+//! └─────────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! # Example
+//!
+//! ```
+//! use ah_background_proc::{BackgroundProcess, ProcessStatus};
+//! use std::time::{Duration, Instant};
+//! use uuid::Uuid;
+//!
+//! // Create a new background process entry
+//! let process = BackgroundProcess::new(
+//!     12345,
+//!     "npm install".to_string(),
+//!     Duration::from_secs(300),
+//! );
+//!
+//! // Check if the process is still active
+//! assert!(matches!(process.status, ProcessStatus::Running));
+//!
+//! // Check if the process has exceeded its timeout
+//! if process.is_expired() {
+//!     // Process should be cleaned up
+//! }
+//! ```
+
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+use crate::snapshot::PtySnapshot;
+
+/// Represents the current status of a background process.
+///
+/// Tracks whether the process is actively running, waiting for input,
+/// or has terminated (either normally or due to an error).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProcessStatus {
+    /// Process is currently running and producing output.
+    Running,
+
+    /// Process is blocked waiting for user input (e.g., password prompt,
+    /// confirmation dialog, or interactive menu).
+    WaitingForInput,
+
+    /// Process has terminated, either by completing normally or being killed.
+    /// The exit code is `None` if the process was terminated by a signal.
+    Terminated {
+        /// Exit code of the process, or `None` if terminated by signal.
+        exit_code: Option<i32>,
+    },
+}
+
+impl ProcessStatus {
+    /// Returns `true` if the process is still active (Running or WaitingForInput).
+    ///
+    /// This is useful for determining whether the process can still receive input
+    /// or needs to be removed from the manager.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self,
+            ProcessStatus::Running | ProcessStatus::WaitingForInput
+        )
+    }
+
+    /// Returns `true` if the process is waiting for user input.
+    #[must_use]
+    pub fn is_waiting_for_input(&self) -> bool {
+        matches!(self, ProcessStatus::WaitingForInput)
+    }
+
+    /// Returns `true` if the process has terminated.
+    #[must_use]
+    pub fn is_terminated(&self) -> bool {
+        matches!(self, ProcessStatus::Terminated { .. })
+    }
+
+    /// Returns the exit code if the process has terminated, or `None` otherwise.
+    #[must_use]
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            ProcessStatus::Terminated { exit_code } => *exit_code,
+            _ => None,
+        }
+    }
+}
+
+/// Represents a process that has been moved to the background.
+///
+/// Background processes are typically those that are waiting for user input
+/// (e.g., password prompts, confirmations) or long-running tasks that the
+/// agent wants to monitor without blocking.
+///
+/// Each background process has a unique ID, timeout configuration, and
+/// can store a snapshot of recent PTY output for the agent to review.
+#[derive(Debug, Clone)]
+pub struct BackgroundProcess {
+    /// Unique identifier for this background process.
+    pub id: Uuid,
+
+    /// OS-level process ID.
+    pub pid: u32,
+
+    /// Human-readable name or command description.
+    pub name: String,
+
+    /// Timestamp when the process was registered with the manager.
+    pub created_at: Instant,
+
+    /// Maximum duration the process can remain in the background before
+    /// being considered expired and eligible for cleanup.
+    pub timeout: Duration,
+
+    /// Current status of the process.
+    pub status: ProcessStatus,
+
+    /// Last captured PTY snapshot containing recent output.
+    /// This is `None` if no snapshot has been captured yet.
+    pub last_snapshot: Option<PtySnapshot>,
+}
+
+impl BackgroundProcess {
+    /// Create a new background process entry.
+    ///
+    /// The process is initialized with `Running` status and no PTY snapshot.
+    /// The `created_at` timestamp is set to the current instant.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - The OS-level process ID
+    /// * `name` - Human-readable name or command description
+    /// * `timeout` - Maximum duration before the process is considered expired
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use ah_background_proc::BackgroundProcess;
+    /// use std::time::Duration;
+    ///
+    /// let process = BackgroundProcess::new(
+    ///     12345,
+    ///     "npm install".to_string(),
+    ///     Duration::from_secs(300),
+    /// );
+    /// assert_eq!(process.pid, 12345);
+    /// ```
+    #[must_use]
+    pub fn new(pid: u32, name: String, timeout: Duration) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            pid,
+            name,
+            created_at: Instant::now(),
+            timeout,
+            status: ProcessStatus::Running,
+            last_snapshot: None,
+        }
+    }
+
+    /// Create a new background process entry with a specific ID.
+    ///
+    /// This is primarily used for testing or when restoring state from persistence.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The UUID to use for this process
+    /// * `pid` - The OS-level process ID
+    /// * `name` - Human-readable name or command description
+    /// * `timeout` - Maximum duration before the process is considered expired
+    #[must_use]
+    pub fn with_id(id: Uuid, pid: u32, name: String, timeout: Duration) -> Self {
+        Self {
+            id,
+            pid,
+            name,
+            created_at: Instant::now(),
+            timeout,
+            status: ProcessStatus::Running,
+            last_snapshot: None,
+        }
+    }
+
+    /// Returns `true` if the process has exceeded its timeout duration.
+    ///
+    /// Expired processes are eligible for cleanup by the manager's
+    /// `cleanup_expired` method.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        self.created_at.elapsed() > self.timeout
+    }
+
+    /// Returns the duration remaining before the process times out.
+    ///
+    /// Returns `Duration::ZERO` if the process has already expired.
+    #[must_use]
+    pub fn time_remaining(&self) -> Duration {
+        let elapsed = self.created_at.elapsed();
+        self.timeout.saturating_sub(elapsed)
+    }
+
+    /// Returns the time since the process was registered.
+    #[must_use]
+    pub fn age(&self) -> Duration {
+        self.created_at.elapsed()
+    }
+
+    /// Update the process status.
+    ///
+    /// # Arguments
+    ///
+    /// * `status` - The new status for this process
+    pub fn set_status(&mut self, status: ProcessStatus) {
+        self.status = status;
+    }
+
+    /// Update the PTY snapshot with new captured output.
+    ///
+    /// # Arguments
+    ///
+    /// * `snapshot` - The new snapshot to store
+    pub fn set_snapshot(&mut self, snapshot: PtySnapshot) {
+        self.last_snapshot = Some(snapshot);
+    }
+
+    /// Reset the timeout, extending the process's lifetime.
+    ///
+    /// This is useful when the process shows activity and should not be
+    /// considered expired yet.
+    pub fn refresh_timeout(&mut self) {
+        self.created_at = Instant::now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Test creating a new background process
+    #[test]
+    fn test_new_process() {
+        let process =
+            BackgroundProcess::new(12345, "test command".to_string(), Duration::from_secs(300));
+
+        assert_eq!(process.pid, 12345);
+        assert_eq!(process.name, "test command");
+        assert_eq!(process.timeout, Duration::from_secs(300));
+        assert!(matches!(process.status, ProcessStatus::Running));
+        assert!(process.last_snapshot.is_none());
+        assert!(!process.is_expired());
+    }
+
+    /// Test process with specific ID
+    #[test]
+    fn test_with_id() {
+        let id = Uuid::new_v4();
+        let process = BackgroundProcess::with_id(
+            id,
+            999,
+            "specific id test".to_string(),
+            Duration::from_secs(60),
+        );
+
+        assert_eq!(process.id, id);
+        assert_eq!(process.pid, 999);
+    }
+
+    /// Test process expiration
+    #[test]
+    fn test_is_expired() {
+        // Create a process with a very short timeout
+        let mut process =
+            BackgroundProcess::new(1, "short timeout".to_string(), Duration::from_millis(1));
+
+        // Wait for it to expire
+        std::thread::sleep(Duration::from_millis(10));
+
+        assert!(process.is_expired());
+        assert_eq!(process.time_remaining(), Duration::ZERO);
+
+        // Refresh should reset the timeout
+        process.refresh_timeout();
+        assert!(!process.is_expired());
+    }
+
+    /// Test process status transitions
+    #[test]
+    fn test_status_transitions() {
+        let mut process =
+            BackgroundProcess::new(1, "status test".to_string(), Duration::from_secs(60));
+
+        // Initial status should be Running
+        assert!(process.status.is_active());
+        assert!(!process.status.is_waiting_for_input());
+        assert!(!process.status.is_terminated());
+
+        // Transition to WaitingForInput
+        process.set_status(ProcessStatus::WaitingForInput);
+        assert!(process.status.is_active());
+        assert!(process.status.is_waiting_for_input());
+
+        // Transition to Terminated
+        process.set_status(ProcessStatus::Terminated { exit_code: Some(0) });
+        assert!(!process.status.is_active());
+        assert!(process.status.is_terminated());
+        assert_eq!(process.status.exit_code(), Some(0));
+    }
+
+    /// Test process snapshot update
+    #[test]
+    fn test_snapshot_update() {
+        let mut process =
+            BackgroundProcess::new(1, "snapshot test".to_string(), Duration::from_secs(60));
+
+        assert!(process.last_snapshot.is_none());
+
+        let snapshot = PtySnapshot::new(vec!["line 1".to_string(), "line 2".to_string()], 100);
+        process.set_snapshot(snapshot);
+
+        assert!(process.last_snapshot.is_some());
+        let snap = process.last_snapshot.as_ref();
+        // Use pattern matching to avoid clippy::unwrap_used
+        if let Some(s) = snap {
+            assert_eq!(s.recent_output.len(), 2);
+            assert_eq!(s.total_bytes, 100);
+        } else {
+            panic!("Expected snapshot to be Some");
+        }
+    }
+
+    /// Test ProcessStatus helper methods
+    #[test]
+    fn test_process_status_helpers() {
+        let running = ProcessStatus::Running;
+        assert!(running.is_active());
+        assert!(!running.is_waiting_for_input());
+        assert!(!running.is_terminated());
+        assert_eq!(running.exit_code(), None);
+
+        let waiting = ProcessStatus::WaitingForInput;
+        assert!(waiting.is_active());
+        assert!(waiting.is_waiting_for_input());
+        assert!(!waiting.is_terminated());
+
+        let terminated_success = ProcessStatus::Terminated { exit_code: Some(0) };
+        assert!(!terminated_success.is_active());
+        assert!(terminated_success.is_terminated());
+        assert_eq!(terminated_success.exit_code(), Some(0));
+
+        let terminated_signal = ProcessStatus::Terminated { exit_code: None };
+        assert!(!terminated_signal.is_active());
+        assert!(terminated_signal.is_terminated());
+        assert_eq!(terminated_signal.exit_code(), None);
+
+        let terminated_error = ProcessStatus::Terminated { exit_code: Some(1) };
+        assert_eq!(terminated_error.exit_code(), Some(1));
+    }
+
+    /// Test process age tracking
+    #[test]
+    fn test_age_tracking() {
+        let process = BackgroundProcess::new(1, "age test".to_string(), Duration::from_secs(300));
+
+        // Age should be very small initially
+        assert!(process.age() < Duration::from_millis(100));
+
+        // Sleep a bit and verify age increases
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(process.age() >= Duration::from_millis(10));
+    }
+
+    /// Test process status serialization
+    #[test]
+    fn test_status_serialization() {
+        let statuses = vec![
+            ProcessStatus::Running,
+            ProcessStatus::WaitingForInput,
+            ProcessStatus::Terminated { exit_code: Some(0) },
+            ProcessStatus::Terminated {
+                exit_code: Some(-1),
+            },
+            ProcessStatus::Terminated { exit_code: None },
+        ];
+
+        for status in statuses {
+            let json = serde_json::to_string(&status);
+            assert!(json.is_ok(), "Failed to serialize {:?}", status);
+
+            let restored: Result<ProcessStatus, _> =
+                serde_json::from_str(json.as_ref().map_or("", |s| s.as_str()));
+            assert!(restored.is_ok(), "Failed to deserialize {:?}", status);
+            assert_eq!(restored.ok(), Some(status));
+        }
+    }
+}

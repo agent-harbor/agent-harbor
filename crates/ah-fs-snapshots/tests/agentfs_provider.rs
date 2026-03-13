@@ -123,8 +123,17 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
 
     let workspace = provider.prepare_writable_workspace(repo.path(), WorkingCopyMode::Auto)?;
     assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
-    assert_eq!(workspace.exec_path, repo.path());
-    assert!(workspace.exec_path.exists());
+    // In FUSE mode, the workspace lives in a branch subtree (/branches/<id>/...)
+    // rather than at the repo root path. Verify the path exists and is a branch path.
+    assert!(
+        workspace.exec_path.exists(),
+        "workspace exec_path should exist"
+    );
+    assert_ne!(
+        workspace.exec_path,
+        repo.path(),
+        "FUSE workspace should be a branch path, not the repo root"
+    );
 
     let snapshot = provider.snapshot_now(&workspace, Some("initial-checkpoint"))?;
     assert_eq!(snapshot.provider, SnapshotProviderKind::AgentFs);
@@ -132,8 +141,15 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
 
     let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Auto)?;
     assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
-    assert_eq!(branch_workspace.exec_path, repo.path());
-    assert!(branch_workspace.exec_path.exists());
+    // Branch workspace should also be a branch path, different from the original workspace.
+    assert!(
+        branch_workspace.exec_path.exists(),
+        "branch workspace exec_path should exist"
+    );
+    assert_ne!(
+        branch_workspace.exec_path, workspace.exec_path,
+        "branch workspace should be a different branch from the original workspace"
+    );
 
     let snapshots = provider.list_snapshots(repo.path())?;
     assert!(!snapshots.is_empty());

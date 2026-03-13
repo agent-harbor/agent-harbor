@@ -577,8 +577,10 @@ impl RestTaskHarness {
                 resources: None,
             },
             workspace: None,
-            // Set workspace_path so the server can provision the workspace
-            // based on working_copy_mode (git_worktree, overlay, snapshot, etc.)
+            // Pass the working directory as workspace_path so the server can provision
+            // an isolated workspace (e.g., git worktree) from this source directory.
+            // Without this, workspace_config in create_session is None and no
+            // provisioning occurs, causing the agent to run directly in the source dir.
             workspace_path: Some(self.working_dir.to_string_lossy().to_string()),
             working_copy_mode: self.working_copy_mode.clone(),
             sandbox: self.sandbox_config.clone(),
@@ -879,20 +881,30 @@ impl RestTaskHarness {
             SessionEvent::RawAcpMessage { .. } => None,
 
             // Workspace lifecycle events - convert to TestEvent::Workspace
-            // The core SessionEvent has WorkspacePrepared which represents a "ready" state
+            // The core SessionEvent has WorkspacePrepared which represents a "ready" state.
+            // Also update our effective working directory to match the server-provisioned
+            // workspace (e.g., git worktree or other isolated workspace).
             SessionEvent::WorkspacePrepared {
                 working_dir,
                 working_copy,
                 provider,
                 ts,
-            } => Some(TestEvent::Workspace {
-                status: "ready".to_string(),
-                mount_path: Some(working_dir.to_string_lossy().to_string()),
-                working_copy_mode: Some(working_copy),
-                provider: Some(provider),
-                error: None,
-                ts,
-            }),
+            } => {
+                info!(
+                    "WorkspacePrepared: updating effective working dir from {} to {}",
+                    self.working_dir.display(),
+                    working_dir.display()
+                );
+                self.working_dir = working_dir.clone();
+                Some(TestEvent::Workspace {
+                    status: "ready".to_string(),
+                    mount_path: Some(working_dir.to_string_lossy().to_string()),
+                    working_copy_mode: Some(working_copy),
+                    provider: Some(provider),
+                    error: None,
+                    ts,
+                })
+            }
             // Fine-grained command trace events
             SessionEvent::CommandStart { .. } => None,
             SessionEvent::CommandChunk { .. } => None,

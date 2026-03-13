@@ -56,7 +56,18 @@ export default defineConfig(({ command }) => ({
           build: {
             outDir: 'dist-electron',
             rollupOptions: {
-              external: ['electron', '@agent-harbor/gui-core'],
+              // Mark packages as external that should be resolved from node_modules at runtime:
+              // - electron: provided by the Electron runtime
+              // - @agent-harbor/gui-core: native addon copied to dist-electron/node_modules/
+              // - playwright, playwright-core: contain internally bundled dependencies
+              //   (e.g., chromium-bidi) that break when re-bundled by vite/rollup
+              external: [
+                'electron',
+                '@agent-harbor/gui-core',
+                'playwright',
+                'playwright-core',
+                /^chromium-bidi/,
+              ],
             },
           },
         },

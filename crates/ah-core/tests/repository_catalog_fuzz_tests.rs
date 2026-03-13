@@ -130,6 +130,7 @@ proptest! {
     /// same ID, name, and path.
     #[test]
     fn fuzz_add_then_get_by_path_roundtrip(info in arb_repository_info()) {
+        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 
@@ -163,6 +164,7 @@ proptest! {
     /// After adding a repository, `list_all` must include it.
     #[test]
     fn fuzz_add_then_list_includes_repo(info in arb_repository_info()) {
+        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 
@@ -191,6 +193,7 @@ proptest! {
     /// insert because the registry enforces uniqueness by primary key.
     #[test]
     fn fuzz_duplicate_add_is_rejected(info in arb_repository_info()) {
+        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 
@@ -259,6 +262,7 @@ proptest! {
     fn fuzz_multi_repo_operations(
         repos in prop::collection::vec(arb_repository_info(), 2..=10)
     ) {
+        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 

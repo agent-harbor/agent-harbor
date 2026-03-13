@@ -12,11 +12,11 @@ expression: snapshot
 ║│ │   Sandbox Profile           : disabled                │ t Launch in new tab                  │ │║
 ║│ │   Working Copy Mode         : in-place                │ s Launch in split view               │ │║
 ║│ │   FS Snapshots              : disable                 │ h Launch in horizontal split         │ │║
-║│ │   Starting Point            : auto                    │ v Launch in vertical split           │ │║
-║│ │   Devcontainer Path/Tag     :                         │ ─ Focus variants                     │ │║
-║╰─│   Allow Egress              : no                      │ T Launch in new tab and focus        │ ╯║
+║╰─│   Starting Point            : auto                    │ v Launch in vertical split           │ ╯║
+║  │   Devcontainer Path/Tag     :                         │ ─ Focus variants                     │  ║
+║──│   Allow Egress              : no                      │ T Launch in new tab and focus        │ l║
 ║  │   Allow Containers          : no                      │ S Launch in split view and focus     │  ║
-║├─│   Allow VMs                 : no                      │ H Launch in horizontal split and foc │ ┤║
+║  │   Allow VMs                 : no                      │ H Launch in horizontal split and foc │  ║
 ║  │   Allow Web Search          : no                      │ V Launch in vertical split and focus │  ║
 ║  │                                                       │                                      │  ║
 ║  │ Agent Configuration                                   │                                      │  ║

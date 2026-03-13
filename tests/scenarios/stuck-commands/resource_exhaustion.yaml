@@ -1,0 +1,119 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Resource exhaustion / limit hit
+#
+# Tests the anti-halting system's ability to detect and handle a process
+# stuck waiting for system resources (semaphore/condvar that never signals).
+#
+# Expected flow:
+# 1. Agent executes stuck_resource binary
+# 2. Anti-halting detects futex-based resource waiting
+# 3. Process is terminated after timeout
+# 4. Feedback explains the resource wait issue
+# 5. Agent learns about resource pool timeouts
+
+name: resource_exhaustion
+description: Agent executes a command that waits indefinitely for a resource
+tags: [stuck-commands, anti-halting, resource, m33]
+
+acp:
+  capabilities:
+    loadSession: true
+
+antiHalting:
+  expectedClassification: ResourceWait
+  minConfidence: 70
+  expectedEvents:
+    - anti_halt.triggered
+    - anti_halt.classified
+    - anti_halt.mitigated
+  expectedFeedbackPatterns:
+    - '[AH-ANTI-HALT]'
+    - 'ResourceWait'
+    - 'wait'
+
+timeline:
+  - sessionStart:
+      sessionId: 'stuck-resource-session'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Acquire a connection from the pool'
+        expectedResponse:
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll acquire a connection from the pool."
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: resource-1
+      args:
+        command: 'stuck_resource'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 10000
+            content: |
+              [AH-ANTI-HALT] Command execution timeout after 10s
+              --------------------------------------------------------------------------------
+
+              COMMAND: stuck_resource
+              PID: 12352
+              DIAGNOSTIC LEVEL: L2 (stack sampling)
+
+              CLASSIFICATION: ResourceWait (confidence: 78%)
+
+              EVIDENCE:
+                - Thread 12352 blocked on futex (FUTEX_WAIT) for 10s
+                - Syscall: futex(addr, FUTEX_WAIT, ...)
+                - wchan: futex_wait_queue
+                - Stack shows condition variable wait
+
+              RESOURCE WAIT DETAILS:
+                Wait type: Condition variable (pthread_cond_wait)
+                Associated mutex: Held during wait
+                Signaler: None found (no thread will signal)
+
+              POSSIBLE CAUSES:
+                - Resource pool exhausted (all connections in use)
+                - Producer/consumer imbalance
+                - Semaphore never posted
+                - Event that should trigger signal never occurs
+
+              RECOMMENDED ACTIONS:
+                1. Use timed waits with timeout:
+                   - pthread_cond_timedwait() in C
+                   - condvar.wait_timeout() in Rust
+                   - condition.wait(timeout=30) in Python
+                2. Check resource pool capacity and usage
+                3. Implement resource cleanup/recycling
+                4. Add monitoring for pool exhaustion
+
+              PROCESS TERMINATED: Waiting for resource that never becomes available
+              --------------------------------------------------------------------------------
+          - type: completion
+            timeMs: 10100
+            exitCode: 137
+      result: 'Process terminated due to resource wait timeout'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: |
+              The anti-halting system detected that the process was waiting for a resource that never became available.
+
+              This typically happens when:
+              - A resource pool is exhausted (e.g., all database connections in use)
+              - A semaphore is never posted
+              - A condition variable signal is never sent
+
+              To prevent this:
+              1. Use timed waits instead of indefinite waits
+              2. Monitor resource pool utilization
+              3. Implement proper cleanup and resource recycling
+              4. Add graceful degradation when resources are scarce
+
+expect:
+  stopReason: end_turn

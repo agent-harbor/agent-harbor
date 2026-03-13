@@ -1,0 +1,61 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "stuck-binaries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Test binaries for stuck command scenarios in anti-halting E2E tests"
+
+[dependencies]
+# Reuse the fixtures library for ready signaling
+ah-hang-diag-fixtures = { workspace = true }
+
+# Stuck binary fixtures for anti-halting scenarios
+# Each binary simulates a specific type of command hang
+
+[[bin]]
+name = "stuck_stdin"
+path = "src/bin/stuck_stdin.rs"
+
+[[bin]]
+name = "stuck_password"
+path = "src/bin/stuck_password.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
+[[bin]]
+name = "stuck_npm_init"
+path = "src/bin/stuck_npm_init.rs"
+
+[[bin]]
+name = "stuck_deadlock"
+path = "src/bin/stuck_deadlock.rs"
+
+[[bin]]
+name = "stuck_network"
+path = "src/bin/stuck_network.rs"
+
+[[bin]]
+name = "stuck_busyloop"
+path = "src/bin/stuck_busyloop.rs"
+
+[[bin]]
+name = "stuck_fifo"
+path = "src/bin/stuck_fifo.rs"
+
+[[bin]]
+name = "stuck_resource"
+path = "src/bin/stuck_resource.rs"
+
+[[bin]]
+name = "stuck_output_flood"
+path = "src/bin/stuck_output_flood.rs"
+
+[[bin]]
+name = "stuck_agent_loop"
+path = "src/bin/stuck_agent_loop.rs"

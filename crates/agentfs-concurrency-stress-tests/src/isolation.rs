@@ -204,7 +204,7 @@ impl BranchIsolationTest {
 
         // Create a base snapshot to use for all branches
         let snapshot = client
-            .snapshot_create(Some("isolation-test-base".to_string()))
+            .snapshot_create(Some("isolation-test-base".to_string()), None)
             .context("failed to create base snapshot")?;
 
         debug!(snapshot_id = %snapshot.id, "Created base snapshot");

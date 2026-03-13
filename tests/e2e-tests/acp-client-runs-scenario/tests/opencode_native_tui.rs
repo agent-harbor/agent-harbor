@@ -522,7 +522,7 @@ mod tests {
         );
     }
 
-    /// Verifies OpenCode is testable.
+    /// Verifies OpenCode is testable (no critical bugs).
     #[test]
     fn test_opencode_is_testable() {
         assert!(

@@ -1554,7 +1554,7 @@ async fn test_rest_api_fs_verification_comprehensive() -> Result<()> {
     info!("Verified: protected file unchanged in source");
 
     // Verify marker does NOT exist in source (isolation working)
-    verifier.verify_marker_isolation(".fs_test_marker")?;
+    verifier.verify_write_isolation(".fs_test_marker")?;
     info!("Verified: marker file isolated from source");
 
     // Verify cleanup
@@ -1712,7 +1712,7 @@ async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
         AgentType::Goose,
     ]
     .into_iter()
-    .filter(|&agent| caps.is_agent_available(agent) && agent.is_testable())
+    .filter(|&agent| caps.is_agent_available(agent))
     .collect();
 
     if agents_to_test.is_empty() {
@@ -1904,7 +1904,7 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
                 // Verify isolation for non-in_place modes
                 if mode != "in_place" {
                     let verifier = FsVerifier::new(temp_dir.path(), temp_dir.path(), mode);
-                    if let Err(e) = verifier.verify_marker_isolation(".fs_test_marker") {
+                    if let Err(e) = verifier.verify_write_isolation(".fs_test_marker") {
                         warn!("Mode {}: Isolation verification failed - {}", mode, e);
                     }
                 }
@@ -2014,7 +2014,7 @@ async fn test_real_agents_via_rest_api() -> Result<()> {
         AgentType::Goose,
     ]
     .into_iter()
-    .filter(|&agent| caps.is_agent_available(agent) && agent.is_testable())
+    .filter(|&agent| caps.is_agent_available(agent))
     .collect();
 
     if agents_to_test.is_empty() {

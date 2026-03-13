@@ -808,6 +808,106 @@ impl AgentFsFuse {
         self.inodes.get(&ino).map(|p| p.as_slice())
     }
 
+    /// Resolve a FUSE path to its branch context, if any.
+    ///
+    /// Returns `Some((branch_id, branch_path))` when the path is inside a branch
+    /// directory (e.g., `/branches/<16-hex>/path/to/file`), or `None` for paths
+    /// outside the branch namespace (root, `.agentfs`, or non-branch paths).
+    ///
+    /// This is used by write operations (mkdir, create, unlink, etc.) to route
+    /// operations to the correct `*_in_branch` VFS method.
+    fn resolve_branch_context(path: &Path) -> Option<(BranchId, PathBuf)> {
+        match resolve_fuse_path(path) {
+            ResolvedPath::BranchRoot(branch_id) => Some((branch_id, PathBuf::from("/"))),
+            ResolvedPath::BranchPath(branch_id, branch_path) => Some((branch_id, branch_path)),
+            _ => None,
+        }
+    }
+
+    /// Branch-aware getattr: routes to `getattr_in_branch` for paths inside
+    /// `/branches/<id>/...`, falls back to regular `getattr` otherwise.
+    fn branch_getattr(&self, pid: &PID, path: &Path) -> FsResult<Attributes> {
+        if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(path) {
+            self.core.getattr_in_branch(branch_id, pid, branch_path)
+        } else {
+            self.core.getattr(pid, path)
+        }
+    }
+
+    /// Branch-aware check_path_access: routes to `check_path_access_in_branch`
+    /// for paths inside `/branches/<id>/...`.
+    fn branch_check_path_access(
+        &self,
+        pid: &PID,
+        path: &Path,
+        read: bool,
+        write: bool,
+        execute: bool,
+    ) -> FsResult<()> {
+        if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(path) {
+            self.core
+                .check_path_access_in_branch(branch_id, pid, branch_path, read, write, execute)
+        } else {
+            self.core.check_path_access(pid, path, read, write, execute)
+        }
+    }
+
+    /// Branch-aware readlink: routes to `readlink_in_branch` for paths inside
+    /// `/branches/<id>/...`.
+    fn branch_readlink(&self, pid: &PID, path: &Path) -> FsResult<String> {
+        if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(path) {
+            self.core.readlink_in_branch(branch_id, pid, branch_path)
+        } else {
+            self.core.readlink(pid, path)
+        }
+    }
+
+    /// Branch-aware rename: routes to `rename_in_branch` when both old and new
+    /// paths are within the same branch, falls back to regular `rename` otherwise.
+    fn branch_rename(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
+        let old_ctx = Self::resolve_branch_context(old_path);
+        let new_ctx = Self::resolve_branch_context(new_path);
+        match (old_ctx, new_ctx) {
+            (Some((old_bid, ref old_bp)), Some((new_bid, ref new_bp))) if old_bid == new_bid => {
+                self.core.rename_in_branch(old_bid, pid, old_bp, new_bp)
+            }
+            _ => self.core.rename(pid, old_path, new_path),
+        }
+    }
+
+    /// Branch-aware symlink: routes to `symlink_in_branch` for link paths inside
+    /// `/branches/<id>/...`.
+    fn branch_symlink(&self, pid: &PID, target: &str, linkpath: &Path) -> FsResult<()> {
+        if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(linkpath) {
+            self.core.symlink_in_branch(branch_id, pid, Path::new(target), branch_path)
+        } else {
+            self.core.symlink(pid, target, linkpath)
+        }
+    }
+
+    /// Branch-aware link: routes to `link_in_branch` for paths inside
+    /// `/branches/<id>/...`.
+    fn branch_link(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
+        if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(new_path) {
+            let old_branch_path = Self::resolve_branch_context(old_path)
+                .map(|(_, p)| p)
+                .unwrap_or_else(|| old_path.to_path_buf());
+            self.core.link_in_branch(branch_id, pid, &old_branch_path, branch_path)
+        } else {
+            self.core.link(pid, old_path, new_path)
+        }
+    }
+
+    /// Branch-aware open: routes to `open_in_branch` for paths inside
+    /// `/branches/<id>/...`.
+    fn branch_open(&self, pid: &PID, path: &Path, options: &OpenOptions) -> FsResult<HandleId> {
+        if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(path) {
+            self.core.open_in_branch(branch_id, pid, branch_path, options)
+        } else {
+            self.core.open(pid, path, options)
+        }
+    }
+
     fn inode_is_tombstoned(&self, ino: u64) -> bool {
         self.tombstoned_inodes.contains(&ino)
     }
@@ -1844,7 +1944,20 @@ impl AgentFsFuse {
         match request {
             Request::SnapshotCreate((_, req)) => {
                 let name_str = req.name.as_ref().map(|n| String::from_utf8_lossy(n).to_string());
-                match self.core.snapshot_create(name_str.as_deref()) {
+                // If a branch_id is specified, snapshot that specific branch
+                // instead of the default (caller-process) branch. This is used
+                // by the provider when it needs to snapshot a workspace branch
+                // that was created during prepare_writable_workspace.
+                let snapshot_result = if let Some(ref branch_bytes) = req.branch_id {
+                    let branch_hex = String::from_utf8_lossy(branch_bytes);
+                    match branch_hex.parse::<agentfs_core::types::BranchId>() {
+                        Ok(bid) => self.core.snapshot_create_for_branch(bid, name_str.as_deref()),
+                        Err(_) => Err(agentfs_core::FsError::InvalidArgument),
+                    }
+                } else {
+                    self.core.snapshot_create(name_str.as_deref())
+                };
+                match snapshot_result {
                     Ok(snapshot_id) => {
                         // Get snapshot name from the list (inefficient but works for now)
                         let snapshots = self.core.snapshot_list();
@@ -2296,10 +2409,17 @@ impl fuser::Filesystem for AgentFsFuse {
                 return;
             }
 
-            // Return synthetic directory for branch root
-            // Use "/" as the path for the branch root
-            let attr = self.make_virtual_dir_attr(generate_inode(branch_id, Path::new("/")));
+            // Return synthetic directory for branch root.
+            // Cache the inode-to-path mapping so that subsequent write operations
+            // (mkdir, create, etc.) can resolve the parent path via inode_to_path().
+            let branch_root_path = format!("/branches/{}", branch_id);
+            let branch_root_bytes = branch_root_path.as_bytes().to_vec();
+            let ino = generate_inode(branch_id, Path::new("/"));
+            self.inodes.insert(ino, branch_root_bytes.clone());
+            self.paths.insert(branch_root_bytes, ino);
+            let attr = self.make_virtual_dir_attr(ino);
             reply.entry(&self.entry_ttl, &attr, 0);
+            self.bump_lookup(ino, 1);
             return;
         }
 
@@ -2608,7 +2728,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 }
             }
         }
-        match self.core.getattr(&client_pid, path) {
+        match self.branch_getattr(&client_pid, path) {
             Ok(attrs) => {
                 if let Some(kind) = attrs.special_kind.as_ref() {
                     self.cache_special_kind_for_inode(ino, Some(kind));
@@ -2655,7 +2775,7 @@ impl fuser::Filesystem for AgentFsFuse {
         );
 
         if is_fifo {
-            if let Err(err) = self.core.check_path_access(
+            if let Err(err) = self.branch_check_path_access(
                 &client_pid,
                 path,
                 requested_read,
@@ -2669,7 +2789,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         if let Some(parent_path) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if let Err(err) =
-                self.core.check_path_access(&client_pid, parent_path, false, false, true)
+                self.branch_check_path_access(&client_pid, parent_path, false, false, true)
             {
                 reply.error(errno_from_fs_error(&err));
                 return;
@@ -2691,7 +2811,7 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         }
 
-        match self.core.open(&client_pid, path, &options) {
+        match self.branch_open(&client_pid, path, &options) {
             Ok(handle_id) => {
                 debug!(
                     target: "agentfs::fuse",
@@ -2829,7 +2949,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let path = self.path_from_bytes(path_bytes);
         let client_pid = self.get_client_pid(req);
-        if let Err(err) = self.core.check_path_access(&client_pid, path, true, false, false) {
+        if let Err(err) = self.branch_check_path_access(&client_pid, path, true, false, false) {
             reply.error(errno_from_fs_error(&err));
             return;
         }
@@ -2849,7 +2969,7 @@ impl fuser::Filesystem for AgentFsFuse {
 
         let path = self.path_from_bytes(path_bytes);
         let client_pid = self.get_client_pid(req);
-        match self.core.readlink(&client_pid, path) {
+        match self.branch_readlink(&client_pid, path) {
             Ok(target) => reply.data(target.as_bytes()),
             Err(FsError::NotFound) => reply.error(ENOENT),
             Err(FsError::InvalidArgument) => reply.error(EINVAL),
@@ -3464,22 +3584,35 @@ impl fuser::Filesystem for AgentFsFuse {
         let options = self.fuse_flags_to_options(flags);
         let client_pid = self.get_client_pid(req);
 
-        if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
-            reply.error(match err {
-                FsError::AccessDenied => EACCES,
-                FsError::OperationNotPermitted => EPERM,
-                FsError::NotFound => ENOENT,
-                FsError::InvalidArgument => EINVAL,
-                _ => EIO,
-            });
-            return;
-        }
-
+        let branch_ctx = Self::resolve_branch_context(path);
         let final_mode = mode & 0o7777;
 
-        match self.core.create(&client_pid, path, &options) {
+        // Route to branch-aware create if path is inside a branch directory
+        let create_result = if let Some((branch_id, ref branch_path)) = branch_ctx {
+            self.core.create_in_branch(branch_id, &client_pid, branch_path, &options)
+        } else {
+            if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
+                reply.error(match err {
+                    FsError::AccessDenied => EACCES,
+                    FsError::OperationNotPermitted => EPERM,
+                    FsError::NotFound => ENOENT,
+                    FsError::InvalidArgument => EINVAL,
+                    _ => EIO,
+                });
+                return;
+            }
+            self.core.create(&client_pid, path, &options)
+        };
+
+        match create_result {
             Ok(handle_id) => {
-                if let Err(e) = self.core.set_mode(&client_pid, path, final_mode) {
+                // Set file mode
+                let set_mode_result = if let Some((branch_id, ref branch_path)) = branch_ctx {
+                    self.core.set_mode_in_branch(branch_id, &client_pid, branch_path, final_mode)
+                } else {
+                    self.core.set_mode(&client_pid, path, final_mode)
+                };
+                if let Err(e) = set_mode_result {
                     reply.error(match e {
                         FsError::AccessDenied => EACCES,
                         FsError::OperationNotPermitted => EPERM,
@@ -3490,22 +3623,41 @@ impl fuser::Filesystem for AgentFsFuse {
                     return;
                 }
 
-                match self.core.getattr(&client_pid, path) {
-                    Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
-                        Ok(ino) => {
-                            let fuse_attr = self.attr_to_fuse(&attr, ino);
-                            self.track_handle(ino, handle_id.0, &client_pid);
-                            self.bump_lookup(ino, 1);
-                            reply.created(
-                                &self.entry_ttl,
-                                &fuse_attr,
-                                0,
-                                handle_id.0,
-                                self.open_flags(),
-                            );
-                        }
-                        Err(err) => reply.error(errno_from_fs_error(&err)),
-                    },
+                // Get attributes for the created file
+                let getattr_result = if let Some((branch_id, ref branch_path)) = branch_ctx {
+                    self.core.getattr_in_branch(branch_id, &client_pid, branch_path)
+                } else {
+                    self.core.getattr(&client_pid, path)
+                };
+
+                match getattr_result {
+                    Ok(attr) => {
+                        let ino = if let Some((branch_id, ref branch_path)) = branch_ctx {
+                            let ino = generate_inode(branch_id, branch_path);
+                            self.inodes.insert(ino, full_path.clone());
+                            self.paths.insert(full_path, ino);
+                            ino
+                        } else {
+                            match self.ensure_inode_for_path(&client_pid, &full_path, path) {
+                                Ok(ino) => ino,
+                                Err(err) => {
+                                    reply.error(errno_from_fs_error(&err));
+                                    let _ = self.core.close(&client_pid, handle_id);
+                                    return;
+                                }
+                            }
+                        };
+                        let fuse_attr = self.attr_to_fuse(&attr, ino);
+                        self.track_handle(ino, handle_id.0, &client_pid);
+                        self.bump_lookup(ino, 1);
+                        reply.created(
+                            &self.entry_ttl,
+                            &fuse_attr,
+                            0,
+                            handle_id.0,
+                            self.open_flags(),
+                        );
+                    }
                     Err(_) => reply.error(EIO),
                 }
             }
@@ -3547,27 +3699,54 @@ impl fuser::Filesystem for AgentFsFuse {
         let path = self.path_from_bytes(&full_path);
         let client_pid = self.get_client_pid(req);
 
-        if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
-            reply.error(match err {
-                FsError::AccessDenied => EACCES,
+        // Route to branch-aware mkdir if path is inside a branch directory
+        let mkdir_result =
+            if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(path) {
+                self.core.mkdir_in_branch(branch_id, &client_pid, branch_path, mode)
+            } else {
+                if let Err(err) = self.ensure_upper_parent_dirs(&client_pid, path) {
+                    reply.error(match err {
+                        FsError::AccessDenied => EACCES,
+                        FsError::OperationNotPermitted => EPERM,
+                        FsError::NotFound => ENOENT,
+                        _ => EIO,
+                    });
+                    return;
+                }
+                self.core.mkdir(&client_pid, path, mode)
+            };
 
-                FsError::OperationNotPermitted => EPERM,
-                FsError::NotFound => ENOENT,
-                _ => EIO,
-            });
-            return;
-        }
+        // Get attributes and generate inode for the newly created directory
+        let getattr_result =
+            if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(path) {
+                self.core.getattr_in_branch(branch_id, &client_pid, branch_path)
+            } else {
+                self.core.getattr(&client_pid, path)
+            };
 
-        match self.core.mkdir(&client_pid, path, mode) {
-            Ok(()) => match self.core.getattr(&client_pid, path) {
-                Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
-                    Ok(ino) => {
-                        let fuse_attr = self.attr_to_fuse(&attr, ino);
-                        reply.entry(&self.entry_ttl, &fuse_attr, 0);
-                        self.bump_lookup(ino, 1);
-                    }
-                    Err(err) => reply.error(errno_from_fs_error(&err)),
-                },
+        match mkdir_result {
+            Ok(()) => match getattr_result {
+                Ok(attr) => {
+                    let ino = if let Some((branch_id, ref branch_path)) =
+                        Self::resolve_branch_context(path)
+                    {
+                        let ino = generate_inode(branch_id, branch_path);
+                        self.inodes.insert(ino, full_path.clone());
+                        self.paths.insert(full_path, ino);
+                        ino
+                    } else {
+                        match self.ensure_inode_for_path(&client_pid, &full_path, path) {
+                            Ok(ino) => ino,
+                            Err(err) => {
+                                reply.error(errno_from_fs_error(&err));
+                                return;
+                            }
+                        }
+                    };
+                    let fuse_attr = self.attr_to_fuse(&attr, ino);
+                    reply.entry(&self.entry_ttl, &fuse_attr, 0);
+                    self.bump_lookup(ino, 1);
+                }
                 Err(_) => reply.error(EIO),
             },
             Err(FsError::NotFound) => reply.error(ENOENT),
@@ -3600,7 +3779,14 @@ impl fuser::Filesystem for AgentFsFuse {
         let path = self.path_from_bytes(&full_path);
         let client_pid = self.get_client_pid(req);
 
-        match self.core.unlink(&client_pid, path) {
+        // Route to branch-aware unlink if path is inside a branch directory
+        let unlink_result =
+            if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(path) {
+                self.core.unlink_in_branch(branch_id, &client_pid, branch_path)
+            } else {
+                self.core.unlink(&client_pid, path)
+            };
+        match unlink_result {
             Ok(()) => {
                 self.purge_by_canonical_path(&full_path, Some(parent), Some(name.as_bytes()));
                 reply.ok();
@@ -3643,7 +3829,14 @@ impl fuser::Filesystem for AgentFsFuse {
         let path = self.path_from_bytes(&full_path);
         let client_pid = self.get_client_pid(req);
 
-        match self.core.rmdir(&client_pid, path) {
+        // Route to branch-aware rmdir if path is inside a branch directory
+        let rmdir_result =
+            if let Some((branch_id, ref branch_path)) = Self::resolve_branch_context(path) {
+                self.core.rmdir_in_branch(branch_id, &client_pid, branch_path)
+            } else {
+                self.core.rmdir(&client_pid, path)
+            };
+        match rmdir_result {
             Ok(()) => {
                 self.purge_by_canonical_path(&full_path, Some(parent), Some(name.as_bytes()));
                 reply.ok();
@@ -3737,7 +3930,7 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         }
 
-        match self.core.rename(&client_pid, old_path_obj, new_path_obj) {
+        match self.branch_rename(&client_pid, old_path_obj, new_path_obj) {
             Ok(()) => {
                 self.purge_by_canonical_path(&new_path, Some(newparent), Some(new_name_bytes));
 
@@ -3814,10 +4007,20 @@ impl fuser::Filesystem for AgentFsFuse {
         let linkpath_obj = self.path_from_bytes(&linkpath);
 
         let client_pid = self.get_client_pid(req);
-        match self.core.symlink(&client_pid, &link.to_string_lossy(), linkpath_obj) {
-            Ok(()) => match self.core.getattr(&client_pid, linkpath_obj) {
+        match self.branch_symlink(&client_pid, &link.to_string_lossy(), linkpath_obj) {
+            Ok(()) => match self.branch_getattr(&client_pid, linkpath_obj) {
                 Ok(attr) => {
-                    match self.ensure_inode_for_path(&client_pid, &linkpath, linkpath_obj) {
+                    let ino_result = if let Some((branch_id, ref branch_path)) =
+                        Self::resolve_branch_context(linkpath_obj)
+                    {
+                        let ino = generate_inode(branch_id, branch_path);
+                        self.inodes.insert(ino, linkpath.clone());
+                        self.paths.insert(linkpath.clone(), ino);
+                        Ok(ino)
+                    } else {
+                        self.ensure_inode_for_path(&client_pid, &linkpath, linkpath_obj)
+                    };
+                    match ino_result {
                         Ok(ino) => {
                             let fuse_attr = self.attr_to_fuse(&attr, ino);
                             reply.entry(&self.entry_ttl, &fuse_attr, 0);
@@ -3894,8 +4097,8 @@ impl fuser::Filesystem for AgentFsFuse {
             }
         }
 
-        match self.core.link(&client_pid, old_path, new_path_obj) {
-            Ok(()) => match self.core.getattr(&client_pid, new_path_obj) {
+        match self.branch_link(&client_pid, old_path, new_path_obj) {
+            Ok(()) => match self.branch_getattr(&client_pid, new_path_obj) {
                 Ok(attr) => {
                     {
                         use std::io::Write;
@@ -4407,7 +4610,7 @@ impl fuser::Filesystem for AgentFsFuse {
                     write: true,
                     ..OpenOptions::default()
                 };
-                match self.core.open(&client_pid, path, &opts) {
+                match self.branch_open(&client_pid, path, &opts) {
                     Ok(h) => {
                         if let Err(e) = self.core.ftruncate(&client_pid, h, new_size) {
                             reply.error(match e {
@@ -4469,16 +4672,24 @@ impl fuser::Filesystem for AgentFsFuse {
                     return;
                 }
                 metadata_changed = true;
-            } else if let Err(e) = self.core.fchmodat(&client_pid, path, new_mode, 0) {
-                reply.error(match e {
-                    FsError::NotFound => ENOENT,
-                    FsError::AccessDenied => EACCES,
-
-                    FsError::OperationNotPermitted => EPERM,
-                    _ => EIO,
-                });
-                return;
             } else {
+                // Route to branch-aware set_mode for branch paths
+                let chmod_result = if let Some((branch_id, ref branch_path)) =
+                    Self::resolve_branch_context(path)
+                {
+                    self.core.set_mode_in_branch(branch_id, &client_pid, branch_path, new_mode)
+                } else {
+                    self.core.fchmodat(&client_pid, path, new_mode, 0)
+                };
+                if let Err(e) = chmod_result {
+                    reply.error(match e {
+                        FsError::NotFound => ENOENT,
+                        FsError::AccessDenied => EACCES,
+                        FsError::OperationNotPermitted => EPERM,
+                        _ => EIO,
+                    });
+                    return;
+                }
                 metadata_changed = true;
             }
         }
@@ -4497,7 +4708,7 @@ impl fuser::Filesystem for AgentFsFuse {
                 new_gid,
                 fh = fh.unwrap_or(u64::MAX)
             );
-            if let Err(err) = self.core.getattr(&client_pid, path) {
+            if let Err(err) = self.branch_getattr(&client_pid, path) {
                 match err {
                     FsError::AccessDenied => {
                         debug!(
@@ -4527,8 +4738,8 @@ impl fuser::Filesystem for AgentFsFuse {
                 }
             }
             if let Some(parent_path) = path.parent() {
-                let client_attr = self.core.getattr(&client_pid, parent_path);
-                let internal_attr = self.core.getattr(&self.internal_pid, parent_path);
+                let client_attr = self.branch_getattr(&client_pid, parent_path);
+                let internal_attr = self.branch_getattr(&self.internal_pid, parent_path);
                 let parent_inode = self
                     .core
                     .resolve_path_public(&self.internal_pid, parent_path)
@@ -4547,7 +4758,7 @@ impl fuser::Filesystem for AgentFsFuse {
                         .unwrap_or_else(|_| "ERR".into())
                 );
                 if let Err(err) =
-                    self.core.check_path_access(&client_pid, parent_path, false, false, true)
+                    self.branch_check_path_access(&client_pid, parent_path, false, false, true)
                 {
                     let errno = match err {
                         FsError::AccessDenied => EACCES,
@@ -4573,9 +4784,12 @@ impl fuser::Filesystem for AgentFsFuse {
                 );
             }
             let core = Arc::clone(&self.core);
+            let branch_ctx = Self::resolve_branch_context(path);
             let attempt_chown = |pid: &PID| -> FsResult<()> {
                 if let Some(fh_val) = fh {
                     core.fchown(pid, HandleId(fh_val), new_uid, new_gid)
+                } else if let Some((branch_id, ref branch_path)) = branch_ctx {
+                    core.set_owner_in_branch(branch_id, pid, branch_path, new_uid, new_gid)
                 } else {
                     core.fchownat(pid, path, new_uid, new_gid, 0)
                 }
@@ -4705,16 +4919,32 @@ impl fuser::Filesystem for AgentFsFuse {
                     return;
                 }
                 metadata_changed = true;
-            } else if let Err(e) = self.core.utimensat(&client_pid, path, Some((a_ts, m_ts)), 0) {
-                reply.error(match e {
-                    FsError::NotFound => ENOENT,
-                    FsError::AccessDenied => EACCES,
-
-                    FsError::OperationNotPermitted => EPERM,
-                    _ => EIO,
-                });
-                return;
             } else {
+                // Route to branch-aware utimensat for branch paths.
+                // We use utimensat_in_branch (via the core's path resolution) for
+                // branch paths so that TimespecData (with UTIME_NOW/UTIME_OMIT
+                // semantics) is handled correctly by the VFS.
+                let times_result = if let Some((branch_id, ref branch_path)) =
+                    Self::resolve_branch_context(path)
+                {
+                    self.core.utimensat_in_branch(
+                        branch_id,
+                        &client_pid,
+                        branch_path,
+                        Some((a_ts, m_ts)),
+                    )
+                } else {
+                    self.core.utimensat(&client_pid, path, Some((a_ts, m_ts)), 0)
+                };
+                if let Err(e) = times_result {
+                    reply.error(match e {
+                        FsError::NotFound => ENOENT,
+                        FsError::AccessDenied => EACCES,
+                        FsError::OperationNotPermitted => EPERM,
+                        _ => EIO,
+                    });
+                    return;
+                }
                 metadata_changed = true;
             }
         }
@@ -4729,7 +4959,7 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         // Return updated attributes
-        match self.core.getattr(&client_pid, path) {
+        match self.branch_getattr(&client_pid, path) {
             Ok(attr) => {
                 let fuse_attr = self.attr_to_fuse(&attr, ino);
                 reply.attr(&self.attr_ttl, &fuse_attr);
@@ -4782,7 +5012,7 @@ mod tests {
     fn control_ioctl_snapshot_roundtrip() {
         let fuse = AgentFsFuse::new(FsConfig::default()).expect("fuse init");
 
-        let create_req = ControlRequest::snapshot_create(Some("snap-one".to_string()));
+        let create_req = ControlRequest::snapshot_create(Some("snap-one".to_string()), None);
         let framed_req = frame_request(create_req.as_ssz_bytes());
         let framed_resp = fuse.handle_control_ioctl(&framed_req).expect("snapshot create resp");
         let create_resp = unframe_response(&framed_resp);

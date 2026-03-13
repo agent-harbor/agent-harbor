@@ -13,6 +13,26 @@ This specification tracks the implementation of anti-halting detection, diagnosi
 - [Scenario-Format.md](Scenario-Format.md) — Test scenario structure
 - [3rd-Party-Agents/README.md](3rd-Party-Agents/README.md) — Agent integration details
 
+### Dependency Status: Command Execution Tracing
+
+Anti-halting detection can leverage [Command Execution Tracing](Command-Execution-Tracing.md) for process tree visibility and output pattern analysis. Current Command Tracing status:
+
+| Milestone                       | Status         | Impact on Anti-Halting                                           |
+| ------------------------------- | -------------- | ---------------------------------------------------------------- |
+| M0: Shim Bootstrap              | ✅ Complete    | Shim loads and performs handshake                                |
+| M1: Sub-Process Detection       | ✅ Complete    | Process tree enumeration available                               |
+| M2: Stdout/Stderr Chunk Capture | ⚠️ In Progress | Output pattern analysis available but sequence numbering pending |
+| M3+: Recorder Integration       | ❌ Not Started | Full PTY correlation not yet available                           |
+
+**v1 Strategy**: Anti-halting v1 operates primarily via:
+
+1. PTY-level output pattern matching (interactive prompts)
+2. `/proc` inspection for blocked-on-what (Linux)
+3. Resource stats sampling for progress scoring
+4. Command Tracing subprocess detection (when available)
+
+v1 does NOT require Command Tracing M2 (chunk capture) to be fully stable. Output-based stuck detection uses the PTY stream directly via the recorder, not CommandChunk events. Once M2 is solid with sequence numbering, anti-halting can upgrade to chunk-based analysis for better attribution.
+
 ## Execution Strategy
 
 1. **Bottom-Up Library Development**: Create small, standalone crates for each diagnostic capability. Each crate has comprehensive unit tests before integration.
@@ -58,44 +78,55 @@ This specification tracks the implementation of anti-halting detection, diagnosi
 
 ## Milestone Overview
 
-| ID  | Milestone                                       | Platform       | Dependencies            |
-| --- | ----------------------------------------------- | -------------- | ----------------------- |
-| M0  | Process Inspection — Core Traits & Types        | Cross-platform | —                       |
-| M1  | Process Inspection — Linux                      | Linux          | M0                      |
-| M2  | Process Inspection — macOS                      | macOS          | M0                      |
-| M3  | Process Inspection — Windows                    | Windows        | M0                      |
-| M4  | Process Containment — Core Traits & Types       | Cross-platform | M0                      |
-| M5  | Process Containment — Linux cgroups v2          | Linux          | M4                      |
-| M6  | Process Containment — Linux pidfd               | Linux          | M4                      |
-| M7  | Process Containment — Windows Job Objects       | Windows        | M4                      |
-| M8  | Process Containment — macOS Process Groups      | macOS          | M4                      |
-| M9  | Blocked-On-What Detection — Core Classification | Cross-platform | M1, M2, M3              |
-| M10 | Blocked-On-What Detection — Linux L0/L1         | Linux          | M9                      |
-| M11 | Blocked-On-What Detection — Windows WCT         | Windows        | M9                      |
-| M12 | Blocked-On-What Detection — macOS               | macOS          | M9                      |
-| M13 | Stack Sampling — Core & Similarity              | Cross-platform | M9                      |
-| M14 | Stack Sampling — Linux perf_event               | Linux          | M13                     |
-| M15 | Stack Sampling — Windows StackWalk64            | Windows        | M13                     |
-| M16 | Stack Sampling — macOS (degraded)               | macOS          | M13                     |
-| M17 | Network Hang Diagnosis — Core                   | Cross-platform | M9                      |
-| M18 | Network Hang Diagnosis — Linux sock_diag        | Linux          | M17                     |
-| M19 | Network Hang Diagnosis — Windows TCP tables     | Windows        | M17                     |
-| M20 | Network Hang Diagnosis — macOS libproc          | macOS          | M17                     |
-| M21 | Runtime-Aware Hang Probes                       | Cross-platform | M9                      |
-| M22 | Evidence Bundle & Remediation Templates         | Cross-platform | M9-M20                  |
-| M23 | Output Guard                                    | Cross-platform | —                       |
-| M24 | Interactive Background Management               | Cross-platform | M9, M22                 |
-| M25 | Progress-Aware Timeouts — Core Algorithm        | Cross-platform | M9                      |
-| M26 | Progress-Aware Timeouts — Linux Signals         | Linux          | M25                     |
-| M27 | Progress-Aware Timeouts — Windows Signals       | Windows        | M25                     |
-| M28 | Progress-Aware Timeouts — macOS Signals         | macOS          | M25                     |
-| M29 | Agent Loop Detector                             | Cross-platform | —                       |
-| M30 | Agent Thinking Stall Detector                   | Cross-platform | —                       |
-| M31 | Anti-Halting Monitor Integration                | Cross-platform | M5-M8, M10-M12, M22-M30 |
-| M32 | Stuck Command Scenarios                         | Cross-platform | M31                     |
-| M33 | Third-Party Agent Matrix — Claude Code          | Cross-platform | M32                     |
-| M34 | Third-Party Agent Matrix — Codex                | Cross-platform | M32                     |
-| M35 | LLM API Proxy Diagnostic Verification           | Cross-platform | M31                     |
+| ID   | Milestone                                       | Platform       | Dependencies            |
+| ---- | ----------------------------------------------- | -------------- | ----------------------- |
+| M0   | Process Inspection — Core Traits & Types        | Cross-platform | —                       |
+| M1   | Process Inspection — Linux                      | Linux          | M0                      |
+| M2   | Process Inspection — macOS                      | macOS          | M0                      |
+| M3   | Process Inspection — Windows                    | Windows        | M0                      |
+| M4   | Process Containment — Core Traits & Types       | Cross-platform | M0                      |
+| M5   | Process Containment — Linux cgroups v2          | Linux          | M4                      |
+| M6   | Process Containment — Linux pidfd               | Linux          | M4                      |
+| M7   | Process Containment — Windows Job Objects       | Windows        | M4                      |
+| M8   | Process Containment — macOS Process Groups      | macOS          | M4                      |
+| M9   | Blocked-On-What Detection — Core Classification | Cross-platform | M1, M2, M3              |
+| M10  | Blocked-On-What Detection — Linux L0/L1         | Linux          | M9                      |
+| M11  | Blocked-On-What Detection — Windows WCT         | Windows        | M9                      |
+| M12  | Blocked-On-What Detection — macOS               | macOS          | M9                      |
+| M13  | Stack Sampling — Core & Similarity              | Cross-platform | M9                      |
+| M14  | Stack Sampling — Linux perf_event               | Linux          | M13                     |
+| M15  | Stack Sampling — Windows StackWalk64            | Windows        | M13                     |
+| M16  | Stack Sampling — macOS (degraded)               | macOS          | M13                     |
+| M17  | Network Hang Diagnosis — Core                   | Cross-platform | M9                      |
+| M18  | Network Hang Diagnosis — Linux sock_diag        | Linux          | M17                     |
+| M19  | Network Hang Diagnosis — Windows TCP tables     | Windows        | M17                     |
+| M20  | Network Hang Diagnosis — macOS libproc          | macOS          | M17                     |
+| M21  | Runtime-Aware Hang Probes                       | Cross-platform | M9                      |
+| M22  | Evidence Bundle & Remediation Templates         | Cross-platform | M9-M20                  |
+| M23  | Output Guard                                    | Cross-platform | —                       |
+| M24  | Interactive Background Management               | Cross-platform | M9, M22                 |
+| M25a | Progress-Aware Timeouts — Scoring Model         | Cross-platform | M9                      |
+| M25b | Progress-Aware Timeouts — Sampler Integration   | Cross-platform | M25a                    |
+| M26  | Progress-Aware Timeouts — Linux Signals         | Linux          | M25b                    |
+| M27  | Progress-Aware Timeouts — Windows Signals       | Windows        | M25b                    |
+| M28  | Progress-Aware Timeouts — macOS Signals         | macOS          | M25b                    |
+| M29  | Agent Loop Detector                             | Cross-platform | —                       |
+| M30  | Agent Thinking Stall Detector                   | Cross-platform | —                       |
+| M31  | **Test Fixtures & Calibration**                 | Cross-platform | M10, M14, M18           |
+| M32  | Anti-Halting Monitor Integration                | Cross-platform | M5-M8, M10-M12, M22-M31 |
+| M33  | Stuck Command Scenarios                         | Cross-platform | M32                     |
+| M34  | Third-Party Agent Matrix — Claude Code          | Cross-platform | M33                     |
+| M35  | Third-Party Agent Matrix — Codex                | Cross-platform | M33                     |
+| M36  | LLM API Proxy Diagnostic Verification           | Cross-platform | M32                     |
+| M37  | **v1 Acceptance Validation**                    | Cross-platform | M31-M36                 |
+
+### Milestone Dependency Notes
+
+1. **M25 split into M25a/M25b**: The original M25 combined scoring model definition with sampler integration. Split to enable testing the scoring model against mock samplers before platform integration.
+
+2. **M31 (Test Fixtures) added**: Calibration against known hang fixtures is a prerequisite for reliable detection. This milestone produces the test binaries and calibration protocol used by M32+ verification.
+
+3. **M37 (v1 Acceptance) added**: Final gate milestone that runs the complete acceptance checklist from the design spec. v1 is not safe to enable by default until M37 passes.
 
 ---
 
@@ -1675,7 +1706,7 @@ Implement PTY preservation for interactive processes.
 
 ---
 
-## Milestone 25: Progress-Aware Timeouts — Core Algorithm
+## Milestone 25a: Progress-Aware Timeouts — Scoring Model
 
 **Status**: Not Started
 
@@ -1683,18 +1714,20 @@ Implement PTY preservation for interactive processes.
 
 **Dependencies**: M9
 
-Implement adaptive timeout algorithm.
+Define the progress scoring model with deterministic test interface. This milestone produces a testable scoring model that can be validated against mock samples before platform integration.
 
 ### Deliverables
 
-- [ ] Define `ProgressSample` struct
+- [ ] Define `ProgressSample` struct (platform-agnostic)
+- [ ] Define `ProgressSampler` trait for dependency injection
 - [ ] Define `ProgressWindow` with EWMA smoothing
-- [ ] Implement forward progress scoring with weights
+- [ ] Implement forward progress scoring with configurable weights
 - [ ] Implement `TimeoutDecision` enum
 - [ ] Implement `should_timeout()` decision function
 - [ ] Implement busy loop detection (high CPU + low syscalls + stable stacks)
 - [ ] Implement complete stall detection
-- [ ] Add configurable parameters
+- [ ] Add configurable parameters with defaults
+- [ ] Implement `MockSampler` for deterministic testing
 
 ### Implementation Notes
 
@@ -1708,22 +1741,67 @@ Implement adaptive timeout algorithm.
 
 **EWMA**: `new = α × current + (1-α) × previous`, default α = 0.3
 
+**Deterministic Testing**: The `ProgressSampler` trait allows tests to inject known sample sequences, avoiding timing-dependent test failures.
+
 ### Key Source Files
 
 - `crates/ah-hang-diag/src/progress/mod.rs`
 - `crates/ah-hang-diag/src/progress/sample.rs`
+- `crates/ah-hang-diag/src/progress/sampler.rs` — Trait + MockSampler
 - `crates/ah-hang-diag/src/progress/window.rs`
 - `crates/ah-hang-diag/src/progress/scoring.rs`
 - `crates/ah-hang-diag/src/progress/decision.rs`
 
 ### Verification
 
-- [ ] `cargo test -p ah-hang-diag test_ewma` — EWMA calculation correct
-- [ ] `cargo test -p ah-hang-diag test_scoring_weights` — Weights applied correctly
-- [ ] `cargo test -p ah-hang-diag test_busyloop_signal` — High CPU + low syscall detected
-- [ ] `cargo test -p ah-hang-diag test_stall_signal` — Zero activity detected
-- [ ] `cargo test -p ah-hang-diag test_extend_on_progress` — Extends with progress
-- [ ] `cargo test -p ah-hang-diag test_early_diagnose` — Diagnoses on stuck signals
+Tests MUST use `MockSampler` for determinism (no wall-clock timing):
+
+- [ ] `test_ewma_calculation` — EWMA math correct with known samples
+- [ ] `test_scoring_weights` — Weights applied correctly
+- [ ] `test_busyloop_signal` — High CPU + low syscall pattern triggers detection
+- [ ] `test_stall_signal` — Zero activity pattern triggers detection
+- [ ] `test_extend_on_progress` — Progress pattern extends deadline
+- [ ] `test_early_diagnose` — Stuck pattern triggers early diagnosis
+- [ ] `test_stable_stack_detection` — N identical stack samples detected
+
+---
+
+## Milestone 25b: Progress-Aware Timeouts — Sampler Integration
+
+**Status**: Not Started
+
+**Target Crate**: `crates/ah-hang-diag` (progress module)
+
+**Dependencies**: M25a
+
+Integrate the scoring model with real platform samplers.
+
+### Deliverables
+
+- [ ] Implement `RealSampler` using platform-specific signal collection (delegates to M26-M28)
+- [ ] Implement async sampling loop with configurable interval
+- [ ] Handle sampler errors gracefully (degraded mode)
+- [ ] Wire scoring model into anti-halting monitor
+
+### Key Source Files
+
+- `crates/ah-hang-diag/src/progress/real_sampler.rs`
+- `crates/ah-hang-diag/src/progress/sampling_loop.rs`
+
+### Verification
+
+Integration tests (may be timing-sensitive, run serially):
+
+- [ ] `e2e_progress_extend_long_compile` — Real compile extends timeout
+- [ ] `e2e_progress_stall_detection` — Stalled process detected
+
+### Test Harness Note
+
+Integration tests for M25b and M26-M28 MUST run serially to avoid interference:
+
+```bash
+cargo test -p ah-hang-diag-e2e-tests -- --test-threads=1
+```
 
 ---
 
@@ -1733,7 +1811,7 @@ Implement adaptive timeout algorithm.
 
 **Target Crate**: `crates/ah-hang-diag` (Linux progress module)
 
-**Dependencies**: M25, M1
+**Dependencies**: M25b, M1
 
 Implement Linux progress signal collection.
 
@@ -1769,7 +1847,7 @@ Implement Linux progress signal collection.
 
 **Target Crate**: `crates/ah-hang-diag` (Windows progress module)
 
-**Dependencies**: M25, M3
+**Dependencies**: M25b, M3
 
 Implement Windows progress signal collection.
 
@@ -1801,7 +1879,7 @@ Implement Windows progress signal collection.
 
 **Target Crate**: `crates/ah-hang-diag` (macOS progress module)
 
-**Dependencies**: M25, M2
+**Dependencies**: M25b, M2
 
 Implement macOS progress signal collection.
 
@@ -1896,13 +1974,88 @@ Supervisor-level watchdog.
 
 ---
 
-## Milestone 31: Anti-Halting Monitor Integration
+## Milestone 31: Test Fixtures & Calibration
+
+**Status**: Not Started
+
+**Target Crate**: `crates/ah-hang-diag-fixtures`
+
+**Dependencies**: M10, M14, M18
+
+Create deterministic test fixtures for calibrating the progress scoring model. These binaries reproduce known hang states for automated testing.
+
+### Deliverables
+
+- [ ] Create `ah-hang-diag-fixtures` crate
+- [ ] Implement `hang_stdin_block` fixture (blocks on TTY read)
+- [ ] Implement `hang_deadlock` fixture (two-thread mutex deadlock)
+- [ ] Implement `hang_busyloop_cpu` fixture (tight CPU loop)
+- [ ] Implement `hang_busyloop_sleep` fixture (loop with sleep)
+- [ ] Implement `hang_network_connect` fixture (connect to non-routable IP)
+- [ ] Implement `hang_network_recv` fixture (recv on stalled socket)
+- [ ] Implement `hang_pipe_read` fixture (read on empty pipe)
+- [ ] Implement `hang_futex_wait` fixture (futex with no wakeup)
+- [ ] Implement `progress_compile` fixture (simulated compile with file output)
+- [ ] Implement `progress_download` fixture (simulated download with network bytes)
+- [ ] Implement ready signaling (each fixture signals when stuck state reached)
+
+### Calibration Test
+
+```rust
+#[test]
+fn test_progress_score_calibration() {
+    let test_cases = [
+        ("hang_stdin_block", BlockedCategory::Interactive, 0.9),
+        ("hang_deadlock", BlockedCategory::DeadlockOrContention, 0.85),
+        ("hang_busyloop_cpu", BlockedCategory::BusyLoop, 0.9),
+        ("hang_busyloop_sleep", BlockedCategory::BusyLoop, 0.7),
+        ("hang_network_connect", BlockedCategory::Network, 0.85),
+        ("hang_network_recv", BlockedCategory::Network, 0.8),
+        ("hang_pipe_read", BlockedCategory::WaitingForEvent, 0.8),
+        ("hang_futex_wait", BlockedCategory::DeadlockOrContention, 0.85),
+    ];
+
+    for (fixture, expected_category, min_confidence) in test_cases {
+        let process = spawn_fixture(fixture);
+        process.wait_for_ready_signal(); // Deterministic startup
+
+        let diagnosis = diagnose_hang(&process, Duration::from_secs(5));
+
+        assert_eq!(diagnosis.category, expected_category);
+        assert!(diagnosis.confidence >= min_confidence);
+    }
+}
+```
+
+### Key Source Files
+
+- `crates/ah-hang-diag-fixtures/src/lib.rs`
+- `crates/ah-hang-diag-fixtures/src/bin/hang_stdin_block.rs`
+- `crates/ah-hang-diag-fixtures/src/bin/hang_deadlock.rs`
+- `crates/ah-hang-diag-fixtures/src/bin/hang_busyloop_cpu.rs`
+- `crates/ah-hang-diag-fixtures/src/bin/hang_network_connect.rs`
+- `crates/ah-hang-diag-fixtures/src/bin/progress_compile.rs`
+- `crates/ah-hang-diag-fixtures/src/ready.rs` — Ready signaling protocol
+
+### Verification
+
+Tests MUST run serially (`--test-threads=1`):
+
+- [ ] `test_fixture_stdin_block_reaches_stuck` — Fixture enters stuck state
+- [ ] `test_fixture_deadlock_reaches_stuck` — Fixture deadlocks reliably
+- [ ] `test_progress_score_calibration` — All fixtures classified correctly
+- [ ] `test_false_positive_rate` — <5% on 100-command benchmark
+- [ ] `test_false_negative_rate` — <10% on fixture suite
+
+---
+
+## Milestone 32: Anti-Halting Monitor Integration
 
 **Status**: Not Started
 
 **Target Crates**: `ah-command-trace-server`, `ah-recorder`
 
-**Dependencies**: M5-M8, M10-M12, M22-M30
+**Dependencies**: M5-M8, M10-M12, M22-M31
 
 Integrate all components.
 
@@ -1937,15 +2090,43 @@ Integrate all components.
 
 ---
 
-## Milestone 32: Stuck Command Scenarios
+## Milestone 33: Stuck Command Scenarios
 
 **Status**: Not Started
 
 **Target Location**: `tests/scenarios/stuck-commands/`
 
-**Dependencies**: M31
+**Dependencies**: M32
 
-Create comprehensive scenarios.
+Create comprehensive end-to-end scenarios that test the anti-halting system with real third-party agents.
+
+### Architecture Overview
+
+These tests verify the complete anti-halting flow using the existing E2E test infrastructure
+(see `tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md`). The key architectural points:
+
+1. **Real Agent Execution**: Tests run actual agent software (Claude Code, Codex, etc.) — not mocks.
+   The agent executes in a real terminal environment with our command tracing shim.
+
+2. **Feedback Injection via PTY**: When anti-halting intervenes, it injects synthetic output
+   into the PTY stream managed by the command tracing shim. The agent sees `[AH-ANTI-HALT]`
+   messages as if they were printed by the command itself. This is described in the spec at
+   `specs/Public/Agent-Anti-Halting.md` lines 1001-1050 (Interactive Background Management)
+   and lines 1229-1265 (Mitigation Actions — synthetic error output format).
+
+3. **LLM API Proxy Role**: The proxy only mocks the LLM provider — it provides scripted
+   responses to the agent's messages. When the agent includes anti-halting feedback in its
+   conversation (because it observed it in terminal output), the proxy returns a scripted
+   response that tests whether the agent handles recovery correctly.
+
+4. **Flow**:
+   ```
+   Scenario YAML → Agent executes hanging command → Anti-halting detects hang
+   → Terminates process → Injects [AH-ANTI-HALT] into PTY output
+   → Agent sees feedback in terminal → Agent sends message to LLM with feedback context
+   → LLM API Proxy returns scripted response → Agent takes recovery action
+   → Test verifies: detection, feedback visibility, agent recovery
+   ```
 
 ### Deliverables
 
@@ -1966,6 +2147,8 @@ Create comprehensive scenarios.
 
 - `tests/scenarios/stuck-commands/*.yaml`
 - `tests/stuck-binaries/src/*.rs`
+- `specs/Public/Agent-Anti-Halting.md` — Full spec (lines 1001-1050, 1229-1265 for feedback format)
+- `tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md` — E2E infrastructure design
 
 ### Verification
 
@@ -1974,97 +2157,255 @@ Create comprehensive scenarios.
 - [ ] Each scenario produces expected classification
 - [ ] Each scenario produces expected SSE events
 - [ ] Each scenario's feedback matches expected content
+- [ ] Agent actually receives `[AH-ANTI-HALT]` messages in terminal output
+- [ ] Agent's LLM request includes the feedback context
 
 ---
 
-## Milestone 33: Third-Party Agent Matrix — Claude Code
+## Milestone 34: Third-Party Agent Matrix — Claude Code
 
 **Status**: Not Started
 
 **Target Location**: `tests/agent-matrix/stuck-commands/`
 
-**Dependencies**: M32
+**Dependencies**: M33
 
-Test against Claude Code.
+Test anti-halting integration with Claude Code using the scenarios from M33.
+
+### Architecture
+
+Claude Code runs as a real process in a terminal environment managed by our command tracing shim.
+When a command hangs and anti-halting intervenes:
+
+1. The command tracing shim injects `[AH-ANTI-HALT]` feedback into the PTY output
+2. Claude Code observes this feedback as terminal output
+3. Claude Code includes this feedback when sending its next message to the LLM
+4. The LLM API Proxy (configured via scenario YAML) returns a scripted response
+5. We verify that Claude Code takes appropriate recovery action based on the feedback
+
+The LLM API Proxy is configured to expect Claude Code's specific API format (Anthropic API)
+and provide scripted responses that guide Claude Code through recovery.
 
 ### Deliverables
 
-- [ ] Configure Claude Code with LLM API Proxy
-- [ ] Run all stuck-command scenarios
-- [ ] Verify diagnostic feedback processing
-- [ ] Verify follow-up requests include diagnostic info
-- [ ] Document behavior differences
+- [ ] Configure Claude Code with LLM API Proxy (Anthropic API format)
+- [ ] Run all stuck-command scenarios from M33
+- [ ] Verify Claude Code observes `[AH-ANTI-HALT]` messages in terminal
+- [ ] Verify follow-up requests to LLM include diagnostic info from feedback
+- [ ] Document any Claude Code-specific behavior differences
+
+### Key Source Files
+
+- `tests/e2e-tests/acp-client-runs-scenario/agent-requests/claude-code/` — Claude Code API format
+- `specs/Public/Agent-Anti-Halting.md` — Feedback format specification
 
 ### Verification
 
-- [ ] `interactive_stdin` — Recovery triggered
-- [ ] `network_timeout` — Diagnostic shown
-- [ ] `busyloop` — Terminated with feedback
+- [ ] `interactive_stdin` — Recovery triggered after feedback injection
+- [ ] `network_timeout` — Diagnostic shown in Claude Code's context
+- [ ] `busyloop` — Terminated with feedback, Claude Code acknowledges
 - [ ] Retry behavior correct after intervention
-- [ ] No infinite loops after anti-halting
+- [ ] No infinite loops after anti-halting (agent doesn't re-run same failing command)
 
 ---
 
-## Milestone 34: Third-Party Agent Matrix — Codex
+## Milestone 35: Third-Party Agent Matrix — Codex
 
 **Status**: Not Started
 
 **Target Location**: `tests/agent-matrix/stuck-commands/`
 
-**Dependencies**: M32
+**Dependencies**: M33
 
-Test against Codex.
+Test anti-halting integration with Codex using the scenarios from M33.
+
+### Architecture
+
+Same architecture as M34 (Claude Code), but with OpenAI's Codex agent:
+
+1. Codex runs as a real process in a terminal environment managed by our command tracing shim
+2. When a command hangs, anti-halting injects `[AH-ANTI-HALT]` feedback into PTY output
+3. Codex observes this feedback as terminal output
+4. Codex includes this feedback when sending its next message to the LLM
+5. The LLM API Proxy returns a scripted response (OpenAI API format)
+6. We verify Codex takes appropriate recovery action
+
+The LLM API Proxy is configured to expect Codex's specific API format (OpenAI API)
+and provide scripted responses that guide Codex through recovery.
 
 ### Deliverables
 
-- [ ] Configure Codex with LLM API Proxy
-- [ ] Run all stuck-command scenarios
-- [ ] Verify diagnostic feedback processing
-- [ ] Document behavior differences
+- [ ] Configure Codex with LLM API Proxy (OpenAI API format)
+- [ ] Run all stuck-command scenarios from M33
+- [ ] Verify Codex observes `[AH-ANTI-HALT]` messages in terminal
+- [ ] Verify follow-up requests to LLM include diagnostic info from feedback
+- [ ] Document any Codex-specific behavior differences
+
+### Key Source Files
+
+- `tests/e2e-tests/acp-client-runs-scenario/agent-requests/codex/` — Codex API format
+- `specs/Public/Agent-Anti-Halting.md` — Feedback format specification
 
 ### Verification
 
-- [ ] `interactive_stdin` — Recovery triggered
-- [ ] `network_timeout` — Diagnostic shown
-- [ ] `busyloop` — Terminated with feedback
-- [ ] Retry behavior correct
+- [ ] `interactive_stdin` — Recovery triggered after feedback injection
+- [ ] `network_timeout` — Diagnostic shown in Codex's context
+- [ ] `busyloop` — Terminated with feedback, Codex acknowledges
+- [ ] Retry behavior correct after intervention
 
 ---
 
-## Milestone 35: LLM API Proxy Diagnostic Verification
+## Milestone 36: LLM API Proxy Diagnostic Verification
 
 **Status**: Not Started
 
 **Target Crate**: `crates/llm-api-proxy`
 
-**Dependencies**: M31
+**Dependencies**: M32
 
-Verify injection correctness.
+Verify the LLM API Proxy correctly handles requests from agents that include anti-halting feedback.
+
+### Clarification: What the Proxy Does vs. Doesn't Do
+
+**Important**: The LLM API Proxy does NOT inject anti-halting feedback. Feedback injection happens
+via the PTY/command tracing shim (see M33). The proxy's role is:
+
+1. **Receive requests** from agents that include `[AH-ANTI-HALT]` messages in their conversation
+   (agents include these because they observed them in terminal output)
+2. **Inspect and validate** that the feedback content is correctly formatted
+3. **Provide scripted responses** that test agent recovery behavior
+4. **Assert correctness** of the feedback structure in the agent's request
+
+This milestone adds scenario-based assertions to verify that when an agent observes anti-halting
+feedback in its terminal, it correctly includes that feedback in its subsequent LLM API request.
 
 ### Deliverables
 
-- [ ] Scenario support for anti-halting assertions
-- [ ] Request inspection for diagnostic content
-- [ ] Verify `[AH-ANTI-HALT]` messages
-- [ ] Verify `HangEvidenceBundle` summary
-- [ ] Verify `recommended_agent_actions`
-- [ ] Verify redaction applied
-- [ ] Tests for each category
+- [ ] Scenario support for anti-halting assertions (assert agent request contains feedback)
+- [ ] Request inspection for diagnostic content in agent's conversation
+- [ ] Verify `[AH-ANTI-HALT]` messages appear in agent's request
+- [ ] Verify `HangEvidenceBundle` summary appears in agent's request
+- [ ] Verify `recommended_agent_actions` appear in agent's request
+- [ ] Verify redaction applied to any secrets in feedback
+- [ ] Tests for each classification category
 
 ### Key Source Files
 
-- `crates/llm-api-proxy/src/scenarios/anti_halting.rs`
-- `crates/llm-api-proxy/src/injection/diagnostic.rs`
-- `crates/llm-api-proxy/tests/anti_halting_injection.rs`
+- `crates/llm-api-proxy/src/scenarios/anti_halting.rs` — Scenario assertions for anti-halting content
+- `crates/llm-api-proxy/tests/anti_halting_assertions.rs` — Tests verifying feedback in requests
+- `specs/Public/Agent-Anti-Halting.md` — Feedback format (lines 1001-1050, 1229-1265)
 
 ### Verification
 
-- [ ] `test_injection_interactive` — Interactive classification injected
-- [ ] `test_injection_network` — Network classification injected
-- [ ] `test_injection_busyloop` — Busyloop classification injected
-- [ ] `test_injection_redacted` — Secrets redacted
-- [ ] `test_injection_actions` — Actions present
-- [ ] Integration: Full pipeline to LLM API request
+- [ ] `test_request_contains_interactive_feedback` — Agent request includes interactive classification
+- [ ] `test_request_contains_network_feedback` — Agent request includes network classification
+- [ ] `test_request_contains_busyloop_feedback` — Agent request includes busyloop classification
+- [ ] `test_feedback_secrets_redacted` — Secrets in feedback are redacted before reaching LLM
+- [ ] `test_feedback_includes_actions` — Recommended actions present in feedback
+- [ ] Integration: Full pipeline — hang → feedback injection → agent request with feedback
+
+---
+
+## Milestone 37: v1 Acceptance Validation
+
+**Status**: Not Started
+
+**Target Location**: `tests/anti-halting-v1-acceptance/`
+
+**Dependencies**: M31-M36
+
+Final gate milestone. v1 is NOT safe to enable by default until all acceptance criteria pass.
+This milestone validates the complete anti-halting system against the acceptance checklist from
+the design spec.
+
+### Architecture Summary
+
+This milestone brings together all components:
+
+1. **Core Detection** (M0-M21): Process inspection, hang classification, diagnostic escalation
+2. **Feedback Generation** (M22-M32): Evidence bundles, agent-readable feedback with `[AH-ANTI-HALT]` prefix
+3. **PTY Injection**: Feedback is injected into terminal output via command tracing shim
+4. **Agent Observation**: Real agents see feedback in terminal, include it in LLM requests
+5. **LLM API Proxy**: Provides scripted responses, validates feedback presence in requests
+
+The E2E test architecture runs real third-party agents (not mocks) with only the LLM provider
+being simulated. See `tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md` for details.
+
+### Reference Files
+
+- `specs/Public/Agent-Anti-Halting.md` — Full specification
+  - Lines 1001-1050: Interactive Background Management with `[AH-ANTI-HALT]` messages
+  - Lines 1229-1265: Mitigation Actions — synthetic error output format
+  - Line 1265: "Inject feedback into agent context via the session's input mechanism"
+- `tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md` — E2E infrastructure design
+
+### Deliverables
+
+- [ ] Acceptance test suite covering all checklist items
+- [ ] CI integration for acceptance gate
+- [ ] Documentation for enabling v1 in production
+
+### v1 Acceptance Checklist (from Design Spec)
+
+#### Core Detection
+
+- [ ] All test fixtures in M31 pass with required confidence levels
+- [ ] False positive rate < 5% on 100-command benchmark suite
+- [ ] False negative rate < 10% on known-hang fixture suite
+
+#### Platform Parity
+
+- [ ] Linux: All Tier 1 signals working with `perf_event_paranoid ≤ 2`
+- [ ] Linux: Graceful degradation tested with `perf_event_paranoid = 4`
+- [ ] macOS: Tier 2 mode working without debugger entitlement
+- [ ] Windows: Job Object containment working in nested job scenarios (CI)
+
+#### Safety Invariants
+
+- [ ] No panics in 1000-iteration stress test
+- [ ] All bounded loops have wall-clock deadlines verified by timeout injection tests
+- [ ] Evidence collection timeout does not block mitigation (verified by slow-evidence test)
+
+#### Integration
+
+- [ ] Sequence numbering for output chunks implemented (if depending on Command Tracing)
+- [ ] Secret redaction applied to all diagnostic output (verified by secret-leak test)
+- [ ] Positive completion signal required (implicit idle alone does not mark complete)
+
+#### Third-Party Agent Compatibility
+
+- [ ] Claude Code: interactive prompt detected and backgrounded correctly
+- [ ] Codex: long-running command timeout extended with progress
+- [ ] Both agents: diagnostic feedback appears in context and influences retry behavior
+
+### Key Source Files
+
+- `tests/anti-halting-v1-acceptance/main.rs`
+- `tests/anti-halting-v1-acceptance/core_detection.rs`
+- `tests/anti-halting-v1-acceptance/platform_parity.rs`
+- `tests/anti-halting-v1-acceptance/safety_invariants.rs`
+- `tests/anti-halting-v1-acceptance/integration.rs`
+- `tests/anti-halting-v1-acceptance/agent_compat.rs`
+
+### Verification
+
+```bash
+# Run full acceptance suite (requires all platforms)
+just test-anti-halting-v1-acceptance
+
+# Run platform-specific subset
+cargo test -p anti-halting-v1-acceptance --features linux
+cargo test -p anti-halting-v1-acceptance --features macos
+cargo test -p anti-halting-v1-acceptance --features windows
+```
+
+### Acceptance Gate
+
+v1 is considered production-ready when:
+
+1. All tests in this milestone pass on CI
+2. No regressions in the agent matrix tests (M34, M35)
+3. Human review of false positive/negative rates confirms acceptable quality
 
 ---
 

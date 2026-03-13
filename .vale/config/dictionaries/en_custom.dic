@@ -1,4 +1,4 @@
-2024
+2026
 "fa\xE7ade"
 "Fran\xE7ois"
 AAAAC
@@ -104,6 +104,7 @@ Ayron
 backcompat
 backend
 Backgrounded
+Backgrounding
 backingdir
 backoff
 backoffs
@@ -475,6 +476,7 @@ errhandlingapi
 errno
 esac
 Esc
+escapability
 eshop
 ESRCH
 euid

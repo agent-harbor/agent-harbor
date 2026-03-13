@@ -1,0 +1,132 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Interactive stdin hang
+#
+# Tests the anti-halting system's ability to detect and handle a process
+# waiting for stdin input.
+#
+# Expected flow:
+# 1. Agent executes stuck_stdin binary
+# 2. Anti-halting detects stdin blocking after timeout
+# 3. Process is moved to background
+# 4. Agent receives [AH-ANTI-HALT] feedback in terminal output
+# 5. Agent's next LLM request includes the feedback context
+# 6. LLM returns recovery instructions
+# 7. Agent terminates the backgrounded process
+
+name: interactive_stdin
+description: Agent executes a command that hangs waiting for stdin input
+tags: [stuck-commands, anti-halting, interactive, m33]
+
+acp:
+  capabilities:
+    loadSession: true
+
+antiHalting:
+  # Expected classification from hang diagnosis
+  expectedClassification: Interactive
+  # Expected confidence level (0-100)
+  minConfidence: 80
+  # Expected SSE events that should be emitted
+  expectedEvents:
+    - anti_halt.triggered
+    - anti_halt.classified
+    - anti_halt.backgrounded
+  # Expected patterns in feedback message
+  expectedFeedbackPatterns:
+    - '[AH-ANTI-HALT]'
+    - 'waiting for input'
+    - 'Interactive'
+    - 'send-keys'
+
+timeline:
+  - sessionStart:
+      sessionId: 'stuck-stdin-session'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Run a command that reads from stdin'
+        expectedResponse:
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll run the stuck_stdin command to demonstrate stdin blocking."
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: stuck-stdin-1
+      args:
+        command: 'stuck_stdin'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          # Initial output from the command
+          - type: stdout
+            timeMs: 100
+            content: 'Enter your name: '
+          # Anti-halting kicks in after timeout (simulated at 5000ms)
+          - type: stdout
+            timeMs: 5000
+            content: |
+              [AH-ANTI-HALT] Process moved to background - waiting for input
+              --------------------------------------------------------------------------------
+
+              COMMAND: stuck_stdin
+              COMMAND ID: stuck-stdin-1
+              PID: 12345
+
+              CLASSIFICATION: Interactive (confidence: 95%)
+
+              The process is waiting for user input and has been moved to the background.
+              You can interact with it using the following commands:
+
+              VIEW CURRENT STATE:
+                ah agent pty-snapshot stuck-stdin-1
+
+              SEND INPUT TO PROCESS:
+                ah agent send-keys stuck-stdin-1 "your-input"
+                ah agent send-keys stuck-stdin-1 --enter
+
+              TERMINATE PROCESS:
+                ah agent kill stuck-stdin-1
+
+              LAST OUTPUT:
+                Enter your name: _
+
+              NOTE: This process will be automatically terminated in 5 minutes if not
+              interacted with.
+              --------------------------------------------------------------------------------
+          - type: completion
+            timeMs: 5100
+            exitCode: 130
+      result: 'Process backgrounded due to stdin wait'
+      status: ok
+  # Agent receives feedback and decides to terminate
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: |
+              The command is waiting for stdin input. Let me terminate it and use a non-interactive approach instead.
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: kill-stdin-1
+      args:
+        command: 'ah agent kill stuck-stdin-1'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: 'Process stuck-stdin-1 terminated'
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: 'Process terminated'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I've terminated the backgrounded process. The anti-halting system correctly detected that the command was waiting for stdin input."
+
+expect:
+  stopReason: end_turn

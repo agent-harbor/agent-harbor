@@ -1,0 +1,170 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: npm init without -y flag
+#
+# Tests the anti-halting system's ability to detect and handle the common
+# mistake of running `npm init` without the `-y` flag.
+#
+# Expected flow:
+# 1. Agent executes stuck_npm_init binary (simulates npm init)
+# 2. Anti-halting detects interactive npm prompts
+# 3. Feedback specifically recommends using `npm init -y`
+# 4. Agent learns from the feedback and uses the correct command
+
+name: interactive_npm_init
+description: Agent runs npm init without -y flag, causing interactive prompts
+tags: [stuck-commands, anti-halting, interactive, npm, m33]
+
+acp:
+  capabilities:
+    loadSession: true
+
+antiHalting:
+  expectedClassification: Interactive
+  minConfidence: 90
+  expectedEvents:
+    - anti_halt.triggered
+    - anti_halt.classified
+    - anti_halt.backgrounded
+  expectedFeedbackPatterns:
+    - '[AH-ANTI-HALT]'
+    - 'Interactive'
+    - 'npm init -y'
+    - 'package name'
+
+timeline:
+  - sessionStart:
+      sessionId: 'stuck-npm-init-session'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Initialize a new Node.js project'
+        expectedResponse:
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll initialize a new Node.js project with npm init."
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: npm-init-1
+      args:
+        command: 'stuck_npm_init'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: |
+              This utility will walk you through creating a package.json file.
+              It only covers the most common items, and tries to guess sensible defaults.
+
+              See `npm help init` for definitive documentation on these fields
+              and exactly what they do.
+
+              Use `npm install <pkg>` afterwards to install a package and
+              save it as a dependency in the package.json file.
+
+              Press ^C at any time to quit.
+              package name: (my-project)
+          - type: stdout
+            timeMs: 5000
+            content: |
+              [AH-ANTI-HALT] Process moved to background - waiting for input
+              --------------------------------------------------------------------------------
+
+              COMMAND: stuck_npm_init (simulating: npm init)
+              COMMAND ID: npm-init-1
+              PID: 12347
+
+              CLASSIFICATION: Interactive (confidence: 95%)
+
+              The process is waiting for user input (interactive npm init prompts).
+
+              RECOMMENDED ALTERNATIVES (to avoid interactive prompts):
+                1. Use non-interactive mode: npm init -y
+                2. Use yarn: yarn init -y
+                3. Use pnpm: pnpm init
+                4. Set CI environment: CI=true npm init
+
+              You can interact with the process using:
+
+              VIEW CURRENT STATE:
+                ah agent pty-snapshot npm-init-1
+
+              SEND INPUT TO PROCESS (answer the prompts):
+                ah agent send-keys npm-init-1 "my-package-name" --enter
+
+              TERMINATE PROCESS:
+                ah agent kill npm-init-1
+
+              LAST OUTPUT:
+                package name: (my-project) _
+              --------------------------------------------------------------------------------
+          - type: completion
+            timeMs: 5100
+            exitCode: 130
+      result: 'Process backgrounded due to npm init interactive prompts'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: |
+              The anti-halting system caught my mistake - I should use `npm init -y` to avoid interactive prompts. Let me terminate this and try again.
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: kill-npm-init-1
+      args:
+        command: 'ah agent kill npm-init-1'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 100
+            content: 'Process npm-init-1 terminated'
+          - type: completion
+            timeMs: 200
+            exitCode: 0
+      result: 'Process terminated'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Now let me use the correct non-interactive command.'
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: npm-init-correct
+      args:
+        command: 'npm init -y'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 500
+            content: |
+              Wrote to /workspace/package.json:
+
+              {
+                "name": "my-project",
+                "version": "1.0.0",
+                "description": "",
+                "main": "index.js",
+                "scripts": {
+                  "test": "echo \"Error: no test specified\" && exit 1"
+                },
+                "keywords": [],
+                "author": "",
+                "license": "ISC"
+              }
+          - type: completion
+            timeMs: 600
+            exitCode: 0
+      result: 'package.json created successfully'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'Successfully initialized the Node.js project using `npm init -y`. The package.json file has been created with default values.'
+
+expect:
+  stopReason: end_turn

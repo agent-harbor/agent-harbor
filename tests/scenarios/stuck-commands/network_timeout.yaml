@@ -1,0 +1,118 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Network timeout (non-routable IP)
+#
+# Tests the anti-halting system's ability to detect and handle a process
+# stuck on a TCP connection to a non-routable IP address.
+#
+# Expected flow:
+# 1. Agent executes stuck_network binary
+# 2. Anti-halting detects network I/O blocking
+# 3. Process is terminated after timeout
+# 4. Feedback explains the network issue with socket state
+# 5. Agent learns about using timeouts on network operations
+
+name: network_timeout
+description: Agent executes a command that hangs on TCP connect to non-routable IP
+tags: [stuck-commands, anti-halting, network, m33]
+
+acp:
+  capabilities:
+    loadSession: true
+
+antiHalting:
+  expectedClassification: Network
+  minConfidence: 80
+  expectedEvents:
+    - anti_halt.triggered
+    - anti_halt.diagnostic_level_completed
+    - anti_halt.classified
+    - anti_halt.mitigated
+  expectedFeedbackPatterns:
+    - '[AH-ANTI-HALT]'
+    - 'Network'
+    - 'connect'
+    - 'timeout'
+
+timeline:
+  - sessionStart:
+      sessionId: 'stuck-network-session'
+  - userInputs:
+      - relativeTime: 0
+        input: 'Connect to the database server'
+        expectedResponse:
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll attempt to connect to the database server."
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: network-1
+      args:
+        command: 'stuck_network'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          - type: stdout
+            timeMs: 30000
+            content: |
+              [AH-ANTI-HALT] Command execution timeout after 30s
+              --------------------------------------------------------------------------------
+
+              COMMAND: stuck_network
+              PID: 12349
+              DIAGNOSTIC LEVEL: L3 (network diagnosis)
+
+              CLASSIFICATION: Network (confidence: 92%)
+
+              EVIDENCE:
+                - Thread 12349 blocked on connect() for 30s
+                - Socket FD 3: TCP state SYN_SENT
+                - Target: 10.255.255.1:1234
+                - No route to host (private IP, non-routable)
+
+              NETWORK DIAGNOSIS:
+                Socket state: SYN_SENT (waiting for SYN-ACK)
+                Local addr: 0.0.0.0:random_port
+                Remote addr: 10.255.255.1:1234
+                Note: 10.255.255.1 is a private IP address that appears unreachable
+
+              RECOMMENDED ACTIONS:
+                1. Use connection timeouts:
+                   - socket.settimeout(30) in Python
+                   - TcpStream::connect_timeout() in Rust
+                   - -o ConnectTimeout=30 for ssh
+                2. Check if the target host is reachable:
+                   - ping 10.255.255.1
+                   - nc -zv 10.255.255.1 1234
+                3. Verify firewall rules allow outbound connections
+                4. Use async operations with cancellation support
+
+              PROCESS TERMINATED: Network operation timed out
+              --------------------------------------------------------------------------------
+          - type: completion
+            timeMs: 30100
+            exitCode: 137
+      result: 'Process terminated due to network timeout'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: |
+              The anti-halting system detected that the connection attempt timed out. The socket was stuck in SYN_SENT state, meaning the target host (10.255.255.1:1234) was unreachable.
+
+              This could be due to:
+              - The database server being down
+              - Incorrect IP address or port
+              - Firewall blocking the connection
+              - Network misconfiguration
+
+              To prevent this in the future, I should:
+              1. Use connection timeouts
+              2. Check host reachability first
+              3. Use proper error handling for network operations
+
+expect:
+  stopReason: end_turn

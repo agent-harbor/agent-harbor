@@ -72,18 +72,10 @@ async fn provision_workspace(
     source_path: &std::path::Path,
     working_copy_mode: &str,
 ) -> Result<Option<ProvisionedWorkspace>> {
-    // In-place mode doesn't need provisioning.
-    // Overlay mode is delegated to the agent process because AgentFS cow-overlay
-    // requires process-level FUSE branch binding that only the agent's sandbox can
-    // perform. The exec_path returned by AgentFS is the same as the source path —
-    // provisioning here would create a branch but the agent would run in-place
-    // without binding, causing writes to leak.
-    if working_copy_mode == "in_place"
-        || working_copy_mode == "in-place"
-        || working_copy_mode == "overlay"
-        || working_copy_mode == "cow-overlay"
-        || working_copy_mode == "cow_overlay"
-    {
+    // In-place mode doesn't need provisioning - use source directory directly.
+    // All other modes (git_worktree, overlay, snapshot, cow-overlay) are provisioned
+    // by calling `ah agent workspace prepare`, which returns a separate exec_path.
+    if working_copy_mode == "in_place" || working_copy_mode == "in-place" {
         tracing::debug!(
             "Using {} mode, no executor-level workspace provisioning needed",
             working_copy_mode
@@ -96,8 +88,9 @@ async fn provision_workspace(
     // CLI expects: "worktree", "in-place"
     let cli_mode = match working_copy_mode {
         "git_worktree" => "worktree",
-        "snapshot" => "auto", // Let CLI auto-detect for snapshot mode
-        other => other,       // Pass through any other values
+        "overlay" => "cow-overlay", // AgentFS FUSE branch directory model
+        "snapshot" => "auto",       // Let CLI auto-detect for snapshot mode
+        other => other,             // Pass through any other values
     };
 
     // Select the appropriate filesystem snapshot provider for the working copy mode.
@@ -107,11 +100,12 @@ async fn provision_workspace(
     //
     // Mode-to-provider mapping:
     //   git_worktree → git (Git provider handles worktrees on any filesystem)
+    //   overlay      → agentfs (AgentFS FUSE branch directory model)
     //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-    //
-    // Note: overlay mode is handled by the agent process, see early return above.
+    //   cow-overlay  → auto (ZFS/Btrfs or AgentFS auto-detection)
     let fs_snapshots = match working_copy_mode {
         "git_worktree" => Some("git"),
+        "overlay" => Some("agentfs"),
         _ => None, // Use auto-detection for snapshot and other modes
     };
 

@@ -31,6 +31,8 @@ members = [
   "crates/ah-admin-api",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
+  # Interactive background process management for agent systems
+  "crates/ah-background-proc",
   "crates/ah-cli",
   "crates/ah-client-api",
   "crates/ah-command-trace-client",
@@ -59,16 +61,28 @@ members = [
   "crates/ah-fs-snapshots-git",
   "crates/ah-fs-snapshots-traits",
   "crates/ah-fs-snapshots-zfs",
+  # Hang diagnosis for anti-halting system
+  "crates/ah-hang-diag",
+  # Test fixtures for hang diagnosis calibration
+  "crates/ah-hang-diag-fixtures",
   "crates/ah-harness-containers",
   "crates/ah-harness-vm",
   "crates/ah-identity-provider",
   "crates/ah-ipc",
   "crates/ah-local-db",
   "crates/ah-logging",
+  # Agent loop detection for anti-halting system
+  "crates/ah-loop-detector",
   "crates/ah-macos-launcher",
   "crates/ah-mutagen-sync",
   "crates/ah-mux",
   "crates/ah-mux-core",
+  # Output guard for anti-halting system (context overflow prevention)
+  "crates/ah-output-guard",
+  # Process containment for anti-halting system
+  "crates/ah-proc-contain",
+  # Process inspection for anti-halting system
+  "crates/ah-proc-inspect",
   # Recording and replay
   "crates/ah-recorder",
   "crates/ah-remote-build",
@@ -87,6 +101,8 @@ members = [
   "crates/ah-scenario-format",
   "crates/ah-snapshot-service",
   "crates/ah-ssh-bridge",
+  # Agent stall detector for anti-halting system (thinking progress watchdog)
+  "crates/ah-stall-detector",
   "crates/ah-starting-point",
   "crates/ah-status-lint",
   "crates/ah-test-scenarios",
@@ -120,7 +136,11 @@ members = [
   "crates/sbx-helper",
   "crates/stackable-hooks",
   "crates/tui-testing",
+  # Agent matrix tests for anti-halting stuck-command scenarios (M34)
+  "tests/agent-matrix/stuck-commands",
   "tests/agentfs-daemon-backstore-integration",
+  # Anti-halting v1 acceptance validation (M37)
+  "tests/anti-halting-v1-acceptance",
   "tests/cgroup-enforcement",
   "tests/container-enforcement",
   "tests/debugging-enforcement",
@@ -143,6 +163,8 @@ members = [
   "tests/overlay-enforcement",
   # Integration tests
   "tests/sandbox-integration",
+  # Stuck command binaries for anti-halting E2E tests
+  "tests/stuck-binaries",
   "tests/tools/mock-tui-dashboard",
   "tests/vm-enforcement",
 ]
@@ -162,13 +184,6 @@ repository = "https://github.com/agent-harbor/agent-harbor"
 
 # Own packages, re-imported for easier cross-use throughout the workspace
 agent-browser-profiles = { path = "./crates/agent-browser-profiles" }
-
-# Git dependencies
-agent-client-protocol = { git = "https://github.com/blocksense-network/acp-rust-sdk", branch = "agent-harbor", features = [
-  "unstable",
-] }
-
-agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
 agentfs = { path = "./crates/agentfs" }
 agentfs-backstore-macos = { path = "./crates/agentfs-backstore-macos" }
 agentfs-client = { path = "./crates/agentfs-client" }
@@ -192,6 +207,7 @@ agentfs-winfsp-host = { path = "./crates/agentfs-winfsp-host" }
 ah-access-pointd = { path = "./crates/ah-access-pointd" }
 ah-acp-bridge = { path = "./crates/ah-acp-bridge" }
 ah-agents = { path = "./crates/ah-agents" }
+ah-background-proc = { path = "./crates/ah-background-proc" }
 ah-cli = { path = "./crates/ah-cli" }
 ah-client-api = { path = "./crates/ah-client-api" }
 ah-command-trace-client = { path = "./crates/ah-command-trace-client" }
@@ -218,16 +234,22 @@ ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }
 ah-fs-snapshots-git = { path = "./crates/ah-fs-snapshots-git" }
 ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }
 ah-fs-snapshots-zfs = { path = "./crates/ah-fs-snapshots-zfs" }
+ah-hang-diag = { path = "./crates/ah-hang-diag" }
+ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
+ah-loop-detector = { path = "./crates/ah-loop-detector" }
 ah-macos-launcher = { path = "./crates/ah-macos-launcher" }
 ah-mutagen-sync = { path = "./crates/ah-mutagen-sync" }
 ah-mux = { path = "./crates/ah-mux" }
 ah-mux-core = { path = "./crates/ah-mux-core" }
+ah-output-guard = { path = "./crates/ah-output-guard" }
+ah-proc-contain = { path = "./crates/ah-proc-contain" }
+ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
 ah-remote-exec = { path = "./crates/ah-remote-exec" }
@@ -244,6 +266,7 @@ ah-sandbox-macos = { path = "./crates/ah-sandbox-macos" }
 ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
+ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
@@ -253,70 +276,73 @@ ah-vm = { path = "./crates/ah-vm" }
 ah-vm-provision = { path = "./crates/ah-vm-provision" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
-anyhow = "1.0"
+# Anti-halting v1 acceptance validation (M37)
+anti-halting-v1-acceptance = { path = "./tests/anti-halting-v1-acceptance" }
 ask-expert-integration = { path = "./tests/e2e-tests/ask-expert-integration" }
-assert_cmd = "2.0"
-async-trait = "0.1"
-base64 = "0.22"
-
-# Testing tools
-cargo-test-catalog = { path = "./crates/cargo-test-catalog" }
-cargo_metadata = "0.19"
 cgroup-enforcement = { path = "./tests/cgroup-enforcement" }
-chrono = { version = "0.4", features = ["serde"] }
-ci-skip-tracker = { path = "./crates/ci-skip-tracker" }
-clap = { version = "4.5", features = ["derive", "env"] }
-clap_complete = "4"
 cloud-automation-core = { path = "./crates/cloud-automation-core" }
 cloud-providers = { path = "./crates/cloud-providers" }
 config-core = { path = "./crates/config-core" }
 container-enforcement = { path = "./tests/container-enforcement" }
-
-# macOS-specific dependencies (used by agentfs-* crates)
-core-foundation = "0.10"
-core-foundation-sys = "0.8"
-crossterm = "0.28"
-ctor = "0.2"
-
-# Concurrent hash maps with fine-grained locking
-dashmap = "6.1"
 debugging-enforcement = { path = "./tests/debugging-enforcement" }
-detour-rs = { git = "https://github.com/darfink/detour-rs", branch = "master" }
-dirs = "5.0"
 e2e-auto-propagation-shim = { path = "./tests/e2e-auto-propagation-shim" }
 e2e-call-real-shim = { path = "./tests/e2e-call-real-shim" }
 e2e-shim-a = { path = "./tests/e2e-shim-a" }
 e2e-shim-b = { path = "./tests/e2e-shim-b" }
 e2e-stackable-hooks = { path = "./tests/e2e-stackable-hooks" }
 e2e-stackable-hooks-b = { path = "./tests/e2e-stackable-hooks-b" }
+fs-snapshots-test-harness = { path = "./tests/fs-snapshots-test-harness" }
+libah-expected-events-notifier = { path = "./crates/libah-expected-events-notifier" }
+llm-api-proxy = { path = "./crates/llm-api-proxy" }
+loop-driver-poc = { path = "./crates/loop-driver-poc" }
+mock-agent = { path = "./crates/mock-agent" }
+network-enforcement = { path = "./tests/network-enforcement" }
+overlay-enforcement = { path = "./tests/overlay-enforcement" }
+sandbox-cgroups = { path = "./crates/sandbox-cgroups" }
+sandbox-core = { path = "./crates/sandbox-core" }
+sandbox-devices = { path = "./crates/sandbox-devices" }
+sandbox-fs = { path = "./crates/sandbox-fs" }
+sandbox-integration = { path = "./tests/sandbox-integration" }
+sandbox-net = { path = "./crates/sandbox-net" }
+sandbox-proto = { path = "./crates/sandbox-proto" }
+sandbox-seccomp = { path = "./crates/sandbox-seccomp" }
+sbx-helper = { path = "./crates/sbx-helper" }
+stackable-hooks = { path = "./crates/stackable-hooks", features = [
+  "propagation-hooks",
+] }
+# Stuck command binaries for anti-halting E2E tests
+stuck-binaries = { path = "./tests/stuck-binaries" }
+task-executor-integration = { path = "./tests/e2e-tests/task-executor-integration" }
+tools = { path = "./tests/tools/mock-tui-dashboard" }
+tui-testing = { path = "./crates/tui-testing" }
+vm-enforcement = { path = "./tests/vm-enforcement" }
+
+# Testing tools
+cargo-test-catalog = { path = "./crates/cargo-test-catalog" }
+ci-skip-tracker = { path = "./crates/ci-skip-tracker" }
+
+agent-client-protocol-schema = { version = "0.4.11", features = ["unstable"] }
+anyhow = "1.0"
+assert_cmd = "2.0"
+async-trait = "0.1"
+base64 = "0.22"
+cargo_metadata = "0.19"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4"
+crossterm = "0.28"
+ctor = "0.2"
+dirs = "5.0"
 ethereum_ssz = "0.8"
 ethereum_ssz_derive = "0.8"
 eventsource-client = "0.13"
-fs-snapshots-test-harness = { path = "./tests/fs-snapshots-test-harness" }
-
-# Cross-platform file locking (for cargo-test-catalog concurrency control)
-fs2 = "0.4"
-fsevent-sys = "5.1"
-fuser = { git = "https://github.com/blocksense-network/fuser", branch = "agent-harbor" }
 futures = "0.3"
-
-# File path pattern matching (for cargo-test-catalog YAML discovery)
-glob = "0.3"
 hex = "0.4"
-libah-expected-events-notifier = { path = "./crates/libah-expected-events-notifier" }
 libc = "0.2"
-
-# Custom test harness support (for cargo-test-catalog external harness)
-libtest-mimic = "0.8"
-llm-api-proxy = { path = "./crates/llm-api-proxy" }
 log = "0.4"
-loop-driver-poc = { path = "./crates/loop-driver-poc" }
-mock-agent = { path = "./crates/mock-agent" }
 mockall = "0.13"
-network-enforcement = { path = "./tests/network-enforcement" }
 nix = "0.30"
 once_cell = "1.19"
-overlay-enforcement = { path = "./tests/overlay-enforcement" }
 predicates = "3.1"
 quinn = { version = "0.11", default-features = false, features = [
   "runtime-tokio",
@@ -337,55 +363,62 @@ rust-embed = "8"
 rustls = { version = "0.23", default-features = false }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
-sandbox-cgroups = { path = "./crates/sandbox-cgroups" }
-sandbox-core = { path = "./crates/sandbox-core" }
-sandbox-devices = { path = "./crates/sandbox-devices" }
-sandbox-fs = { path = "./crates/sandbox-fs" }
-sandbox-integration = { path = "./tests/sandbox-integration" }
-sandbox-net = { path = "./crates/sandbox-net" }
-sandbox-proto = { path = "./crates/sandbox-proto" }
-sandbox-seccomp = { path = "./crates/sandbox-seccomp" }
-sbx-helper = { path = "./crates/sbx-helper" }
 scopeguard = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 serial_test = "3.2"
-stackable-hooks = { path = "./crates/stackable-hooks", features = [
-  "propagation-hooks",
-] }
-
-# Rust source code parsing (for cargo-test-catalog test discovery)
-syn = { version = "2", features = ["full", "parsing"] }
-task-executor-integration = { path = "./tests/e2e-tests/task-executor-integration" }
 tempfile = "3.0"
 thiserror = "1.0"
 tokio = { version = "1.47", features = ["full"] }
 toml = "0.8"
-tools = { path = "./tests/tools/mock-tui-dashboard" }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tui-testing = { path = "./crates/tui-testing" }
-tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", branch = "agent-harbor", features = [
-  "search",
-] }
+ureq = { version = "2.0", features = ["json"] }
+url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.18", features = ["v4", "serde"] }
+validator = { version = "0.20", features = ["derive"] }
+which = "7.0"
+whoami = "2.1"
+winfsp-sys = { git = "https://github.com/SnowflakePowered/winfsp-rs", branch = "master" }
+
+# Concurrent hash maps with fine-grained locking
+dashmap = "6.1"
+
+# File path pattern matching (for cargo-test-catalog YAML discovery)
+glob = "0.3"
+
+# Rust source code parsing (for cargo-test-catalog test discovery)
+syn = { version = "2", features = ["full", "parsing"] }
+
+# Custom test harness support (for cargo-test-catalog external harness)
+libtest-mimic = "0.8"
+
+# Cross-platform process timeout support (for cargo-test-catalog execution)
+wait-timeout = "0.2"
+
+# Cross-platform file locking (for cargo-test-catalog concurrency control)
+fs2 = "0.4"
+
+# macOS-specific dependencies (used by agentfs-* crates)
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+fsevent-sys = "5.1"
 unicode-normalization = "0.1"
 
 # WARN: needs to be synced between `ratatui` and `vt100`,
 #       the latter of which we maintain a fork of, to align with the former
 unicode-width = "=0.2.0"
-ureq = { version = "2.0", features = ["json"] }
-url = { version = "2.5", features = ["serde"] }
-uuid = { version = "1.18", features = ["v4", "serde"] }
-validator = { version = "0.20", features = ["derive"] }
-vm-enforcement = { path = "./tests/vm-enforcement" }
-vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "agent-harbor" }
 
-# Cross-platform process timeout support (for cargo-test-catalog execution)
-wait-timeout = "0.2"
-which = "7.0"
-whoami = "2.1"
-winfsp-sys = { git = "https://github.com/SnowflakePowered/winfsp-rs", branch = "master" }
+# Git dependencies
+agent-client-protocol = { git = "https://github.com/blocksense-network/acp-rust-sdk", branch = "agent-harbor", features = [
+  "unstable",
+] }
+fuser = { git = "https://github.com/blocksense-network/fuser", branch = "agent-harbor" }
+tui-textarea = { git = "https://github.com/blocksense-network/tui-textarea", branch = "agent-harbor", features = [
+  "search",
+] }
+vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "agent-harbor" }
 
 # NOTE: Use vendored copies of dependencies to keep versions in sync and enable offline builds
 # [patch."https://github.com/blocksense-network/tui-textarea"]

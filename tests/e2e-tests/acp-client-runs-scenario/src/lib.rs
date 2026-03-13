@@ -67,7 +67,6 @@ pub mod assertions;
 pub mod assertions_matrix;
 pub mod client;
 pub mod config_gen;
-pub mod consistency;
 pub mod filesystem;
 pub mod fs_verification;
 pub mod full_stack_orchestrator;

@@ -4,22 +4,22 @@
  */
 
 /**
- * Tenant Usage Page
+ * Tenant Quotas Page
  *
- * Displays usage analytics and statistics for a specific tenant:
- * - Current usage metrics
- * - Quota utilization
- * - Historical trends (when available)
+ * Manage resource quotas for a specific tenant:
+ * - View current quota settings
+ * - Update quota limits
+ * - Set unlimited quotas
  */
 
 import { Title } from '@solidjs/meta';
 import { useParams, A } from '@solidjs/router';
-import { createSignal, onMount, Show } from 'solid-js';
-import { UsageChart } from '~/components/admin';
+import { createSignal, onMount } from 'solid-js';
+import { QuotaEditor } from '~/components/admin';
 import { adminApiClient } from '~/services/admin/api';
 import type { Tenant } from '~/services/admin/types';
 
-export default function TenantUsagePage() {
+export default function TenantQuotasPage() {
   const params = useParams<{ id: string }>();
   const [tenant, setTenant] = createSignal<Tenant | null>(null);
   const [loading, setLoading] = createSignal(true);
@@ -37,7 +37,7 @@ export default function TenantUsagePage() {
 
   return (
     <>
-      <Title>Usage Analytics - Agent Harbor Admin</Title>
+      <Title>Quotas - Agent Harbor Admin</Title>
 
       <div class="space-y-6">
         {/* Breadcrumb */}
@@ -109,46 +109,44 @@ export default function TenantUsagePage() {
                     clip-rule="evenodd"
                   />
                 </svg>
-                <span class="ml-1 text-sm font-medium text-gray-700 md:ml-2">Usage</span>
+                <span class="ml-1 text-sm font-medium text-gray-700 md:ml-2">Quotas</span>
               </div>
             </li>
           </ol>
         </nav>
 
         {/* Navigation Tabs */}
-        <Show when={tenant()}>
-          <div class="border-b border-gray-200">
-            <nav class="-mb-px flex space-x-8" aria-label="Tabs">
-              <A
-                href={`/admin/tenants/${params.id}`}
-                class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
-              >
-                Overview
-              </A>
-              <A
-                href={`/admin/tenants/${params.id}/quotas`}
-                class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
-              >
-                Quotas
-              </A>
-              <A
-                href={`/admin/tenants/${params.id}/api-keys`}
-                class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
-              >
-                API Keys
-              </A>
-              <A
-                href={`/admin/tenants/${params.id}/usage`}
-                class="whitespace-nowrap border-b-2 border-blue-500 px-1 py-4 text-sm font-medium text-blue-600"
-              >
-                Usage
-              </A>
-            </nav>
-          </div>
-        </Show>
+        <div class="border-b border-gray-200">
+          <nav class="-mb-px flex space-x-8" aria-label="Tabs">
+            <A
+              href={`/admin/tenants/${params.id}`}
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
+            >
+              Overview
+            </A>
+            <A
+              href={`/admin/tenants/${params.id}/quotas`}
+              class="whitespace-nowrap border-b-2 border-blue-500 px-1 py-4 text-sm font-medium text-blue-600"
+            >
+              Quotas
+            </A>
+            <A
+              href={`/admin/tenants/${params.id}/api-keys`}
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
+            >
+              API Keys
+            </A>
+            <A
+              href={`/admin/tenants/${params.id}/usage`}
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-gray-500 hover:border-gray-300 hover:text-gray-700"
+            >
+              Usage
+            </A>
+          </nav>
+        </div>
 
-        {/* Usage Chart */}
-        <UsageChart tenantId={params.id} />
+        {/* Quota Editor */}
+        <QuotaEditor tenantId={params.id} />
       </div>
     </>
   );

@@ -165,6 +165,28 @@ git push
 
 **Key insight**: If the same code passed in a previous run and fails with infrastructure-related errors, it's likely a transient issue. Check the logs carefully to distinguish between code issues and infrastructure flakiness.
 
+## Current CI Limitations
+
+### No sudo / privileged operations
+
+CI runners do not have `sudo` access. This means the FS snapshots daemon (`just start-ah-fs-snapshots-daemon`) cannot be started, which blocks any test that depends on ZFS/Btrfs snapshots, FUSE mounts, or AgentFS functionality (see [FS-Snapshots-Overview](../../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md)).
+
+**Impact**: A significant number of tests that exercise filesystem snapshot providers, overlay mounts, or agent workspace isolation cannot run in CI.
+
+**How to handle**: Tests that require the FS snapshots daemon or privileged filesystem operations must be skipped in CI using the `ci-skip-tracker` crate (see [how-to-skip-tests-in-CI](how-to-skip-tests-in-CI.md)):
+
+```rust
+use ci_skip_tracker::skip_in_ci;
+
+#[test]
+fn test_requiring_fs_snapshots() {
+    skip_in_ci!("FS snapshots daemon requires sudo, unavailable in CI");
+    // ...
+}
+```
+
+This ensures the tests are transparently tracked and reported on PRs rather than silently failing or being permanently ignored.
+
 ## Iterative Debugging Process
 
 When CI fails, follow this cycle:

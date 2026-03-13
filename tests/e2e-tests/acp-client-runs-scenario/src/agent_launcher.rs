@@ -192,7 +192,11 @@ impl AgentLauncher {
 
         // Build command with config environment variable
         let mut cmd = Command::new(AgentType::OpenCode.binary_name());
-        cmd.arg("acp").env("OPENCODE_CONFIG", &config_path);
+        cmd.arg("acp")
+            .arg("--print-logs")
+            .env("OPENCODE_CONFIG", &config_path)
+            .env("HOME", &self.working_dir)
+            .current_dir(&self.working_dir);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -431,8 +435,11 @@ impl AgentLauncher {
         // OpenCode session file is passed via OPENCODE_SESSION_FILE env var
         let mut cmd = Command::new(AgentType::OpenCode.binary_name());
         cmd.arg("acp")
+            .arg("--print-logs")
             .env("OPENCODE_CONFIG", &config_path)
-            .env("OPENCODE_SESSION_FILE", session_file_path);
+            .env("OPENCODE_SESSION_FILE", session_file_path)
+            .env("HOME", &self.working_dir)
+            .current_dir(&self.working_dir);
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

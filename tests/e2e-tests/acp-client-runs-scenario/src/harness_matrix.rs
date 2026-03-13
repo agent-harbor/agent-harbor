@@ -519,32 +519,24 @@ async fn run_scenario_with_harness(
             info!("Created temp directory: {}", temp_dir.path().display());
 
             // AcpClientHarness requires LocalSet due to !Send futures in ACP protocol
-            // Use the two-phase pattern:
-            // 1. prepare() OUTSIDE LocalSet (spawns processes, gets stdin/stdout)
-            // 2. connect() INSIDE LocalSet (establishes ACP communication)
             use crate::acp_harness::AcpHarnessBuilder;
 
-            // Phase 1: Prepare outside LocalSet (this uses block_in_place internally)
-            let prepared = AcpHarnessBuilder::new()
-                .agent_type(agent_type)
-                .scenario_path(scenario_path.to_path_buf())
-                .working_dir(temp_dir.path().to_path_buf())
-                .timeout(Duration::from_secs(30))
-                .prepare()
-                .await?;
-
-            info!("AcpHarness prepared successfully");
-
-            // Phase 2: Connect inside LocalSet (ACP protocol uses !Send futures)
+            // Build the harness inside LocalSet (ACP protocol uses !Send futures)
             let local = tokio::task::LocalSet::new();
             let events = local
                 .run_until(async {
-                    let mut harness = prepared.connect().await?;
+                    let mut harness = AcpHarnessBuilder::new()
+                        .agent_type(agent_type)
+                        .scenario_path(scenario_path.to_path_buf())
+                        .working_dir(temp_dir.path().to_path_buf())
+                        .timeout(Duration::from_secs(30))
+                        .build()
+                        .await?;
 
-                    info!("AcpClientHarness connected successfully");
+                    info!("AcpClientHarness built successfully");
 
                     // Send the prompt and collect events
-                    let events = harness.send_prompt(&first_prompt).await?;
+                    let events: Vec<TestEvent> = harness.send_prompt(&first_prompt).await?;
 
                     info!("Collected {} events from AcpClientHarness", events.len());
 

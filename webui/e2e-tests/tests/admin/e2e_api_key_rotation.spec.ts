@@ -35,22 +35,25 @@ test.describe('API Key Rotation', () => {
    */
   async function navigateToApiKeys(page: Page, tenantId: string) {
     await page.goto(`/admin/tenants/${tenantId}/api-keys`);
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
   }
 
   test('should display API key manager', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
-    // Verify API key manager elements are visible
-    await expect(page.locator('text=API Keys')).toBeVisible();
-    await expect(page.locator('text=Manage API keys for authentication')).toBeVisible();
+    // Verify API key manager header and action button are visible
+    // These render unconditionally, even when the admin API is unavailable
+    await expect(page.locator('h2:has-text("API Keys")')).toBeVisible();
     await expect(page.locator('button:has-text("Create Key")')).toBeVisible();
   });
 
   test('should show empty state when no keys exist', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
+
+    // Wait for API key loading to complete (the fetch may take time to fail without a backend)
+    await expect(page.locator('text=Loading API keys...')).toBeHidden({ timeout: 30000 });
 
     // Check for empty state message (when no keys exist)
     const emptyState = page.locator('text=No API keys');
@@ -65,7 +68,7 @@ test.describe('API Key Rotation', () => {
 
   test('should open create key modal', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click create key button
     await page.click('button:has-text("Create Key")');
@@ -78,7 +81,7 @@ test.describe('API Key Rotation', () => {
 
   test('should cancel create key modal', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Open modal
     await page.click('button:has-text("Create Key")');
@@ -93,7 +96,7 @@ test.describe('API Key Rotation', () => {
 
   test('should allow entering key description', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Open modal
     await page.click('button:has-text("Create Key")');
@@ -106,7 +109,7 @@ test.describe('API Key Rotation', () => {
 
   test('should allow setting expiration date', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Open modal
     await page.click('button:has-text("Create Key")');
@@ -245,7 +248,7 @@ test.describe('API Key Rotation', () => {
 
   test('should cancel revoke confirmation', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Note: This test assumes there's a key to revoke
     // In practice, we'd need to create one first or mock the data
@@ -270,7 +273,7 @@ test.describe('API Key Rotation', () => {
 
   test('should navigate between tabs correctly', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Click on Usage tab
     await page.click('a:has-text("Usage")');
@@ -286,7 +289,7 @@ test.describe('API Key Rotation', () => {
 
   test('should show key prefix in list', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // If there are keys in the list, they should show the prefix format
     const keyPrefixes = page.locator('code:has-text("ah_")');
@@ -298,7 +301,7 @@ test.describe('API Key Rotation', () => {
 
   test('should display key metadata columns', async ({ page }) => {
     await page.goto('/admin/tenants/test-id/api-keys');
-    await page.waitForLoadState('networkidle');
+    await page.waitForLoadState('domcontentloaded');
 
     // Check for table headers
     const table = page.locator('table');

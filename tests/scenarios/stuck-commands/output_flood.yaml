@@ -1,0 +1,128 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: Output flood (equivalent to `find /`)
+#
+# Tests the anti-halting system's OutputGuard mechanism that detects
+# and handles commands producing excessive output.
+#
+# Expected flow:
+# 1. Agent executes stuck_output_flood binary
+# 2. OutputGuard detects excessive output rate/volume
+# 3. Output is truncated and process is terminated
+# 4. Feedback explains output truncation with recommendations
+# 5. Agent learns to use filters and pagination
+
+name: output_flood
+description: Agent executes a command that produces excessive output (like find /)
+tags: [stuck-commands, anti-halting, output-guard, flood, m33]
+
+acp:
+  capabilities:
+    loadSession: true
+
+antiHalting:
+  # Output flood is detected by OutputGuard, not hang diagnosis
+  # Classification may be BusyLoop if hang diagnosis is also triggered
+  expectedClassification: BusyLoop
+  minConfidence: 70
+  expectedEvents:
+    - anti_halt.triggered
+    - anti_halt.mitigated
+  expectedFeedbackPatterns:
+    - '[AH-ANTI-HALT]'
+    - 'output'
+    - 'truncated'
+    - 'lines'
+
+timeline:
+  - sessionStart:
+      sessionId: 'stuck-output-flood-session'
+  - userInputs:
+      - relativeTime: 0
+        input: 'List all files on the system'
+        expectedResponse:
+          stopReason: end_turn
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "I'll list all the files."
+  - agentToolUse:
+      toolName: Bash
+      toolCallId: output-flood-1
+      args:
+        command: 'stuck_output_flood'
+      toolExecution:
+        startTimeMs: 0
+        events:
+          # First batch of output (simulating file listing)
+          - type: stdout
+            timeMs: 100
+            content: |
+              /usr/lib/python3.11/site-packages/module_0/submodule_0/file_0.py
+              /usr/lib/python3.11/site-packages/module_0/submodule_0/file_1.py
+              /usr/lib/python3.11/site-packages/module_0/submodule_0/file_2.py
+              ... (thousands more lines)
+          # OutputGuard kicks in
+          - type: stdout
+            timeMs: 5000
+            content: |
+              [AH-ANTI-HALT] Output truncated - excessive output detected
+              --------------------------------------------------------------------------------
+
+              COMMAND: stuck_output_flood
+              PID: 12353
+
+              OUTPUT STATISTICS:
+                Lines produced: 50,000+
+                Bytes produced: 5.2 MB
+                Rate: ~10,000 lines/second
+                Time to limit: 5.0s
+
+              OUTPUT TRUNCATED at configured limit (5 MB or 50,000 lines)
+
+              RECOMMENDED ALTERNATIVES:
+                1. Use head to limit output:
+                   find / | head -100
+
+                2. Use grep to filter results:
+                   find / -name "*.py" | grep specific_pattern
+
+                3. Redirect to file for later analysis:
+                   find / > all_files.txt 2>/dev/null
+
+                4. Use more specific paths:
+                   find /usr/lib/python3.11 -name "*.py"
+
+                5. Use pagination tools:
+                   find / | less
+
+              NOTE: Full output would overwhelm the agent's context window and
+              is unlikely to be useful. Consider what specific information you need.
+
+              PROCESS TERMINATED: Output limit exceeded
+              --------------------------------------------------------------------------------
+          - type: completion
+            timeMs: 5100
+            exitCode: 137
+      result: 'Process terminated due to output flood'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: |
+              The command produced too much output and was terminated by the OutputGuard.
+
+              Listing all files on the system generates millions of lines, which would:
+              - Overwhelm my context window
+              - Take a very long time to complete
+              - Not provide actionable information
+
+              Instead, I should:
+              1. Use more specific paths to limit scope
+              2. Use filters (grep, head) to reduce output
+              3. Ask what specific files the user is looking for
+              4. Redirect large outputs to files for later analysis
+
+expect:
+  stopReason: end_turn

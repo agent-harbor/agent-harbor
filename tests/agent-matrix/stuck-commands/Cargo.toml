@@ -1,0 +1,60 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "agent-matrix-stuck-commands"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = "Agent matrix tests for anti-halting stuck-command scenarios (M34)"
+
+[lib]
+name = "agent_matrix_stuck_commands"
+path = "src/lib.rs"
+
+[[test]]
+name = "claude_code_stuck_commands"
+path = "tests/claude_code_stuck_commands.rs"
+harness = true
+
+[[test]]
+name = "codex_stuck_commands"
+path = "tests/codex_stuck_commands.rs"
+harness = true
+
+[dependencies]
+# E2E test infrastructure (reuse existing orchestration and agent launching)
+acp-client-runs-scenario = { path = "../../e2e-tests/acp-client-runs-scenario" }
+
+# ACP protocol support
+agent-client-protocol = { workspace = true }
+agent-client-protocol-schema = { workspace = true }
+
+# Anti-halting infrastructure
+ah-command-trace-server = { workspace = true }
+
+# Scenario format support
+ah-scenario-format = { workspace = true }
+
+# Stuck binaries library (for expected classifications/patterns)
+stuck-binaries = { workspace = true }
+
+# Core dependencies
+anyhow = "1.0"
+async-trait = "0.1"
+thiserror = "1.0"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yaml = "0.9"
+
+# Testing utilities
+tempfile = "3.8"
+
+# Regex for pattern matching verification
+regex = "1.10"

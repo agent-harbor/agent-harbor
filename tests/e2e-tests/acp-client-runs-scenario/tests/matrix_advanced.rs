@@ -155,7 +155,6 @@ fn scenarios_dir() -> PathBuf {
 async fn matrix_file_edits() -> Result<()> {
     init_logging();
     info!("Test: matrix_file_edits");
-
     // Get scenario file for file edit operations
     let scenario_file = scenarios_dir().join("e2e").join("file_edits.yaml");
     assert!(
@@ -170,7 +169,7 @@ async fn matrix_file_edits() -> Result<()> {
     //
     // Note: Goose is excluded from tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -311,7 +310,6 @@ async fn matrix_file_edits() -> Result<()> {
 async fn matrix_permissions() -> Result<()> {
     init_logging();
     info!("Test: matrix_permissions");
-
     // Get scenario file for permission request operations
     let scenario_file = scenarios_dir().join("e2e").join("permissions.yaml");
     assert!(
@@ -325,7 +323,7 @@ async fn matrix_permissions() -> Result<()> {
     //
     // Note: Goose is excluded from tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
-    let agents = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -445,7 +443,6 @@ async fn matrix_permissions() -> Result<()> {
 async fn matrix_cancellation() -> Result<()> {
     init_logging();
     info!("Test: matrix_cancellation");
-
     // Get scenario file for cancellation operations
     let scenario_file = scenarios_dir().join("e2e").join("cancellation.yaml");
     assert!(
@@ -456,7 +453,7 @@ async fn matrix_cancellation() -> Result<()> {
     info!("Scenario file: {}", scenario_file.display());
 
     // Define agent matrix - cancellation doesn't require tool calls, so include all agents
-    let agents = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",
@@ -577,7 +574,6 @@ async fn matrix_cancellation() -> Result<()> {
 async fn matrix_mode_change() -> Result<()> {
     init_logging();
     info!("Test: matrix_mode_change");
-
     // Get scenario file for mode change operations
     let scenario_file = scenarios_dir().join("e2e").join("mode_change.yaml");
     assert!(
@@ -588,7 +584,7 @@ async fn matrix_mode_change() -> Result<()> {
     info!("Scenario file: {}", scenario_file.display());
 
     // Define agent matrix - mode changes don't require tool calls, so include all agents
-    let agents = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
+    let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
 
     info!(
         "Running matrix test across {} agent types: {:?}",

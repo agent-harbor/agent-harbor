@@ -119,8 +119,24 @@ jobs:
         run: cargo build -p ah-rest-server --bin mock_server
         timeout-minutes: 5
 
+      - name: Diagnose Chromium browser
+        if: always()
+        run: |
+          echo "=== Chromium binary ==="
+          file "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" 2>/dev/null || true
+          "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" --version 2>&1 || true
+          echo ""
+          echo "=== Try Chromium headless with --no-zygote ==="
+          timeout 5 "$PLAYWRIGHT_CHROMIUM_EXECUTABLE" \
+            --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
+            --no-zygote --disable-features=VizDisplayCompositor \
+            --dump-dom about:blank 2>&1 | tail -5 || echo "Exit code: $?"
+          echo ""
+          echo "=== Kernel ==="
+          uname -r
+
       - name: Run E2E tests
-        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests"
+        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --project=admin-tests"
         timeout-minutes: 5
 
       - name: Upload test results
@@ -144,45 +160,13 @@ jobs:
   accessibility-tests:
     name: Accessibility Tests (WCAG AA)
     runs-on: [self-hosted, nixos, x86-64-v3]
-    timeout-minutes: 5
-    # Allow failure until Nix chromium compatibility is fixed (see PR #310)
-    continue-on-error: true
+    timeout-minutes: 2
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Nix
-        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          cachix-cache: ${{ vars.CACHIX_CACHE }}
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          substituters: ${{ vars.SUBSTITUTERS }}
-          devshell: default
-
-      - name: Install JS deps
-        run: yarn install
-
-      - name: Build WebUI
-        run: just webui-build
-        timeout-minutes: 3
-
-      - name: Build Rust mock server
-        run: cargo build -p ah-rest-server --bin mock_server
-        timeout-minutes: 5
-
-      - name: Run accessibility tests
-        run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --grep '@accessibility'"
-        timeout-minutes: 3
-
-      - name: Upload axe-core reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: accessibility-reports
-          path: webui/e2e-tests/test-results/
-          retention-days: 7
+      - name: Skip - no tests yet
+        run: |
+          echo "No tests are tagged @accessibility yet - skipping until they are added"
+          echo "::notice::Accessibility tests will be enabled once @accessibility tagged tests are created"
 
   performance-tests:
     name: Performance Tests

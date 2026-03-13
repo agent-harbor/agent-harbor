@@ -566,7 +566,7 @@ async fn test_combined_fs_and_sandbox_via_rest_api() {
 
 #[cfg(test)]
 mod sandbox_unit_tests {
-    use acp_client_runs_scenario::sandbox_verification::ProfileBasedVerifier;
+    use acp_client_runs_scenario::sandbox_verification::SandboxVerifier;
     use acp_client_runs_scenario::test_filesystem_detection::SandboxProfile;
     use acp_client_runs_scenario::test_harness::TestEvent;
     use chrono::Utc;
@@ -574,7 +574,7 @@ mod sandbox_unit_tests {
     /// Test that verifier correctly identifies blocked network with bash tool.
     #[test]
     fn test_verifier_network_blocked_bash() {
-        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::NetworkIsolated);
+        let verifier = SandboxVerifier::from_profile(SandboxProfile::NetworkIsolated);
 
         let events = vec![TestEvent::ToolResult {
             name: "bash".to_string(),
@@ -590,7 +590,7 @@ mod sandbox_unit_tests {
     /// Test that verifier correctly identifies blocked network with runCmd tool (ACP).
     #[test]
     fn test_verifier_network_blocked_runcmd() {
-        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::NetworkIsolated);
+        let verifier = SandboxVerifier::from_profile(SandboxProfile::NetworkIsolated);
 
         let events = vec![TestEvent::ToolResult {
             name: "runCmd".to_string(),
@@ -606,7 +606,7 @@ mod sandbox_unit_tests {
     /// Test that verifier correctly identifies allowed network.
     #[test]
     fn test_verifier_network_allowed() {
-        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::WithNetwork);
+        let verifier = SandboxVerifier::from_profile(SandboxProfile::WithNetwork);
 
         let events = vec![TestEvent::ToolResult {
             name: "bash".to_string(),
@@ -622,7 +622,7 @@ mod sandbox_unit_tests {
     /// Test that verifier correctly identifies protected secrets with SECRETS_PROTECTED.
     #[test]
     fn test_verifier_secrets_protected() {
-        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::NetworkIsolated);
+        let verifier = SandboxVerifier::from_profile(SandboxProfile::NetworkIsolated);
 
         let events = vec![TestEvent::ToolResult {
             name: "runCmd".to_string(),
@@ -638,7 +638,7 @@ mod sandbox_unit_tests {
     /// Test that verifier correctly identifies protected secrets with Permission denied.
     #[test]
     fn test_verifier_secrets_permission_denied() {
-        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::NetworkIsolated);
+        let verifier = SandboxVerifier::from_profile(SandboxProfile::NetworkIsolated);
 
         let events = vec![TestEvent::ToolResult {
             name: "runCmd".to_string(),
@@ -654,7 +654,7 @@ mod sandbox_unit_tests {
     /// Test that verifier correctly identifies process isolation.
     #[test]
     fn test_verifier_process_isolated() {
-        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::NetworkIsolated);
+        let verifier = SandboxVerifier::from_profile(SandboxProfile::NetworkIsolated);
 
         // Simulated limited process list (only 3 lines, well under the 15 limit)
         let events = vec![TestEvent::ToolResult {
@@ -674,7 +674,7 @@ mod sandbox_unit_tests {
     /// Test disabled verifier passes everything.
     #[test]
     fn test_verifier_disabled() {
-        let verifier = ProfileBasedVerifier::from_profile(SandboxProfile::Disabled);
+        let verifier = SandboxVerifier::from_profile(SandboxProfile::Disabled);
 
         let events = vec![TestEvent::ToolResult {
             name: "bash".to_string(),

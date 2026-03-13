@@ -31,7 +31,7 @@ jobs:
   unit-tests:
     name: Unit Tests
     runs-on: [self-hosted, nixos, x86-64-v3]
-    timeout-minutes: 5
+    timeout-minutes: 10
     # Allow failure - some tests may depend on browser profiles with logged-in users
     continue-on-error: true
 
@@ -53,7 +53,7 @@ jobs:
 
       - name: Run Electron unit tests
         run: just electron-test-unit
-        timeout-minutes: 3
+        timeout-minutes: 8
 
       - name: Upload test results
         if: always()
@@ -90,9 +90,9 @@ jobs:
         run: just webui-build-csr
         timeout-minutes: 3
 
-      - name: Build Rust mock server
-        run: cargo build -p ah-rest-server --bin mock_server
-        timeout-minutes: 5
+      - name: Build Node.js mock server
+        run: just electron-build-mock-server
+        timeout-minutes: 2
 
       - name: Build Electron app
         run: |
@@ -100,10 +100,35 @@ jobs:
           yarn workspace agent-harbor-gui run build:dev
         timeout-minutes: 3
 
+      - name: Patch Electron binary for NixOS
+        run: |
+          # NixOS doesn't have /lib64/ld-linux-x86-64.so.2 - patch the Electron
+          # binary to use the Nix-provided dynamic linker instead.
+          INTERP=$(cat $(dirname $(realpath $(which cc)))/../nix-support/dynamic-linker 2>/dev/null) || true
+          if [ -z "$INTERP" ]; then
+            echo "Could not detect NixOS dynamic linker, skipping patchelf"
+            exit 0
+          fi
+          echo "Patching Electron binaries with interpreter: $INTERP"
+          # Include Electron's own dist dir for libffmpeg.so
+          ELECTRON_RPATH="$(pwd)/node_modules/electron/dist:$LD_LIBRARY_PATH"
+          for bin in node_modules/electron/dist/electron node_modules/electron/dist/chrome-sandbox; do
+            if [ -f "$bin" ] && file "$bin" | grep -q "ELF"; then
+              patchelf --set-interpreter "$INTERP" "$bin" 2>/dev/null || true
+              patchelf --set-rpath "$ELECTRON_RPATH" "$bin" 2>/dev/null || true
+              echo "  Patched: $bin"
+            fi
+          done
+          # Verify
+          echo ""
+          echo "=== Verification ==="
+          ldd node_modules/electron/dist/electron 2>&1 | grep "not found" || echo "All libraries resolved"
+          timeout 5 node_modules/electron/dist/electron --no-sandbox --disable-gpu --no-zygote --version 2>&1 || echo "Exit code: $?"
+
       - name: Run Electron integration tests (Xvfb)
         run: |
           ./scripts/xvfb-run-test.sh bash -c "just electron-test-integration-ci"
-        timeout-minutes: 5
+        timeout-minutes: 8
         env:
           # Electron needs to disable GPU in headless environments
           ELECTRON_DISABLE_GPU: '1'

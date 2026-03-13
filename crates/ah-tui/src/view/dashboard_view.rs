@@ -354,12 +354,12 @@ struct GridGeometry {
     v_gap: u16,
 }
 
-// UX: full-screen 2×4 grid — up to eight agent cards fill the entire viewport.
-// Scrolling/paging shows additional tasks beyond the visible page.
+// UX: two-column grid with a fixed row cap.  Scrolling/paging handles
+// tasks beyond the visible page.
 const MAX_COLUMNS: u16 = 2;
-const DEFAULT_MAX_ROWS: u16 = 4;
 const MIN_CARD_WIDTH: u16 = 34;
 const MIN_CARD_HEIGHT: u16 = 4;
+const DEFAULT_MAX_ROWS: u16 = 4;
 const H_GAP: u16 = 1;
 const V_GAP: u16 = 0;
 // Arena cards need more vertical room to show both agent panes.
@@ -433,20 +433,21 @@ fn grid_cell_rect(area: Rect, geom: GridGeometry, row: u16, col: u16) -> Rect {
 }
 
 fn pick_max_rows_for_area(area: Rect, has_arena_cards: bool) -> u16 {
-    if !has_arena_cards {
-        return DEFAULT_MAX_ROWS;
-    }
+    let min_height = if has_arena_cards {
+        ARENA_MIN_CARD_HEIGHT
+    } else {
+        MIN_CARD_HEIGHT
+    };
 
-    let mut chosen = DEFAULT_MAX_ROWS;
-    for rows in (1..=DEFAULT_MAX_ROWS).rev() {
-        let total_v_gaps = rows.saturating_sub(1).saturating_mul(V_GAP);
-        let card_height = (area.height.saturating_sub(total_v_gaps) / rows).max(MIN_CARD_HEIGHT);
-        if card_height >= ARENA_MIN_CARD_HEIGHT {
-            chosen = rows;
-            break;
-        }
+    let usable = area.height as u32;
+    let per_row = (min_height as u32).saturating_add(V_GAP as u32);
+    if per_row == 0 || usable == 0 {
+        return 1;
     }
-    chosen
+    // Rows that *could* fit at minimum height, but clamped to
+    // DEFAULT_MAX_ROWS by compute_task_grid_geometry.
+    let max_fit = (usable.saturating_add(V_GAP as u32)) / per_row;
+    (max_fit as u16).max(1)
 }
 
 fn render_tasks_grid(
@@ -659,6 +660,27 @@ fn render_tasks_grid(
         view_model.needs_scrollbar = false;
         view_model.scroll_offset = 0;
         view_model.task_list_max_row_offset = 0;
+
+        // Show a placeholder so that large viewports are not left blank
+        // when the filter matches no tasks.
+        if !view_model.task_cards.is_empty() && grid_area.height >= 3 && grid_area.width >= 20 {
+            let msg = if !view_model.task_search_query.is_empty() {
+                "No tasks match the current filter"
+            } else {
+                "No tasks"
+            };
+            let placeholder = Paragraph::new(msg)
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(Style::default().fg(theme.muted));
+            let y = grid_area.y.saturating_add(grid_area.height / 2);
+            let placeholder_area = Rect {
+                x: grid_area.x,
+                y,
+                width: grid_area.width,
+                height: 1,
+            };
+            frame.render_widget(placeholder, placeholder_area);
+        }
         return;
     }
 

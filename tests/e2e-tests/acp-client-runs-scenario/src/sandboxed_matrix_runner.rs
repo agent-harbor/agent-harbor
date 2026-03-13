@@ -74,11 +74,11 @@ use tracing::{debug, info, warn};
 
 use crate::agent_types::AgentType;
 use crate::config_gen;
-use crate::fs_verification::{CleanupVerifier, FsVerificationResult, FsVerifier};
+use crate::fs_verification::{FsVerificationResult, FsVerifier};
 use crate::native_tui_harness::NativeTuiHarnessBuilder;
 use crate::orchestrator::TestOrchestrator;
 use crate::rest_task_harness::RestTaskHarnessBuilder;
-use crate::sandbox_verification::{ProfileBasedVerifier, SandboxVerificationResult};
+use crate::sandbox_verification::{SandboxVerificationResult, SandboxVerifier};
 use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilities};
 use crate::test_harness::{TestEvent, TestHarness};
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
@@ -672,29 +672,6 @@ async fn run_matrix_cell(
         );
     }
 
-    // Overlay (CoW) mode is intentionally NOT provisioned by the REST server's
-    // TaskExecutor (see executor.rs `provision_workspace()`): it returns Ok(None)
-    // because AgentFS cow-overlay isolation operates at the FUSE/mount-namespace
-    // level, requiring the agent's sandbox to bind the process to a FUSE branch.
-    //
-    // In RestApi mode, the executor delegates overlay provisioning to the agent
-    // process, but the FUSE branch binding is not yet functional in this path —
-    // writes land on the source directory regardless of sandbox profile. Skip
-    // overlay in RestApi mode until the executor properly integrates with AgentFS
-    // branch binding.
-    //
-    // TODO(overlay-rest): implement overlay workspace provisioning in the executor
-    // so that RestApi mode can test overlay isolation end-to-end.
-    if working_copy_mode == "overlay" && execution_mode == ExecutionMode::RestApi {
-        return SandboxedCellResult::skipped(
-            agent,
-            working_copy_mode.to_string(),
-            sandbox_profile,
-            execution_mode,
-            "Overlay mode via RestApi requires executor-level FUSE branch provisioning (not yet implemented)".to_string(),
-        );
-    }
-
     // Check if execution mode is compatible with agent
     // DirectAcp mode only supports MockAgent (it spawns mock-agent directly)
     if execution_mode == ExecutionMode::DirectAcp && agent != AgentType::MockAgent {
@@ -954,12 +931,7 @@ async fn run_matrix_cell(
     // For REST API mode, actual_workspace will be updated after server provisioning
     let fs_verifier = FsVerifier::new(source_dir.path(), &actual_workspace_path, working_copy_mode);
 
-    let sandbox_verifier = ProfileBasedVerifier::from_profile(sandbox_profile);
-
-    // Capture cleanup state BEFORE scenario execution (T16.10-12)
-    // This tracks mount counts and worktrees so we can verify no resources leak
-    let cleanup_verifier =
-        CleanupVerifier::capture_before(Some(source_dir.path()), working_copy_mode);
+    let sandbox_verifier = SandboxVerifier::from_profile(sandbox_profile);
 
     // Build and run the harness based on execution mode
     let harness_result = match execution_mode {
@@ -1057,7 +1029,7 @@ async fn run_matrix_cell(
                     marker.display()
                 );
                 // Perform full filesystem verification (write isolation + read-through)
-                match fs_verifier.verify_without_cleanup(".fs_test_marker", &[".seed_file"]) {
+                match fs_verifier.verify_all(".fs_test_marker", &[".seed_file"]) {
                     Ok(result) => Some(result),
                     Err(e) => {
                         warn!("Filesystem verification error: {}", e);
@@ -1260,11 +1232,10 @@ async fn run_matrix_cell(
     }
 
     // Verify cleanup AFTER all resources should be released (T16.10-12)
-    // This checks that mount counts and worktrees return to baseline
-    let cleanup_result = cleanup_verifier.verify_after();
-    let (outcome, fs_verification) = match cleanup_result {
+    // This checks for stale mounts and worktrees
+    let (outcome, fs_verification) = match fs_verifier.verify_cleanup() {
         Ok(cleanup_verification) => {
-            if !cleanup_verification.all_clean() && working_copy_mode != "in_place" {
+            if !cleanup_verification.cleanup_ok && working_copy_mode != "in_place" {
                 // Cleanup failure - update outcome
                 warn!(
                     "Cleanup verification failed: {}",
@@ -1487,8 +1458,7 @@ async fn run_scenario_harness(
         .context("Failed to load scenario")?;
 
     let initial_prompt = scenario
-        .initial_prompt
-        .clone()
+        .effective_initial_prompt()
         .unwrap_or_else(|| "Execute the task".to_string());
 
     info!(
@@ -1695,8 +1665,7 @@ async fn run_scenario_via_rest_api(
         .context("Failed to load scenario")?;
 
     let initial_prompt = scenario
-        .initial_prompt
-        .clone()
+        .effective_initial_prompt()
         .unwrap_or_else(|| "Execute the task".to_string());
 
     info!(
@@ -1823,7 +1792,7 @@ async fn run_scenario_via_rest_api(
         }
 
         let harness = builder.build().await.context("Failed to build REST task harness")?;
-        (harness, None)
+        (harness, None::<crate::proxy_handle::ProxyHandle>)
     };
 
     // Use send_prompt which internally:
@@ -1911,8 +1880,7 @@ async fn run_scenario_via_native_tui(
     let scenario = ah_scenario_format::Scenario::from_file(scenario_path)
         .context("Failed to load scenario")?;
     let initial_prompt = scenario
-        .initial_prompt
-        .clone()
+        .effective_initial_prompt()
         .unwrap_or_else(|| "Execute the task".to_string());
 
     // Send prompt and collect events

@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -42,6 +43,9 @@ struct AgentHandleInner {
 
     /// Whether stdout has been taken
     stdout_taken: bool,
+
+    /// Background task reading stderr lines
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AgentHandle {
@@ -62,15 +66,27 @@ impl AgentHandle {
         command.stderr(std::process::Stdio::piped());
 
         // Spawn the process
-        let child = command.spawn().context("Failed to spawn agent process")?;
+        let mut child = command.spawn().context("Failed to spawn agent process")?;
 
         let pid = child.id().unwrap_or(0);
         debug!("Agent process spawned with PID: {}", pid);
+
+        // Capture stderr for diagnostics
+        let stderr_task = child.stderr.take().map(|stderr| {
+            let reader = BufReader::new(stderr);
+            tokio::spawn(async move {
+                let mut lines = reader.lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    debug!("agent stderr: {}", line);
+                }
+            })
+        });
 
         let inner = Arc::new(Mutex::new(AgentHandleInner {
             child: Some(child),
             stdin_taken: false,
             stdout_taken: false,
+            stderr_task,
         }));
 
         Ok(Self {
@@ -274,7 +290,7 @@ impl AgentHandle {
             // Wait for process to exit (with timeout)
             let wait_result = timeout(Duration::from_secs(5), child.wait()).await;
 
-            match wait_result {
+            let result = match wait_result {
                 Ok(Ok(status)) => {
                     debug!("Agent process exited with status: {:?}", status);
                     Ok(())
@@ -288,7 +304,14 @@ impl AgentHandle {
                     let _ = child.kill().await;
                     Ok(())
                 }
+            };
+
+            // Wait for stderr task to complete
+            if let Some(task) = inner.stderr_task.take() {
+                let _ = timeout(Duration::from_secs(1), task).await;
             }
+
+            result
         } else {
             debug!("Agent process already killed");
             Ok(())
@@ -333,6 +356,7 @@ mod tests {
             child: None,
             stdin_taken: false,
             stdout_taken: false,
+            stderr_task: None,
         };
 
         assert!(!inner.stdin_taken);

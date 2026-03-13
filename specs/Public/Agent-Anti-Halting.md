@@ -2360,3 +2360,376 @@ The following APIs are **mandatory** for compliant anti-halting implementations:
 | `GetThreadWaitChain` | Thread wait chain               | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/wct/nf-wct-getthreadwaitchain)                         |
 | `StackWalk64`        | Stack walking                   | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/dbghelp/nf-dbghelp-stackwalk64)                        |
 | `PssCaptureSnapshot` | Process snapshotting            | [Microsoft Learn](https://learn.microsoft.com/en-us/windows/win32/api/processsnapshot/nf-processsnapshot-psscapturesnapshot) |
+
+### Minimum Observability Contract per Platform
+
+Anti-halting detection quality depends on the observability signals available on each platform. This section defines the **guaranteed minimum contract** and **graceful degradation** when signals are unavailable.
+
+#### Observability Tiers
+
+| Tier                 | Signals Guaranteed                                               | Detection Quality                                       | Platforms                               |
+| -------------------- | ---------------------------------------------------------------- | ------------------------------------------------------- | --------------------------------------- |
+| **Tier 1 (Full)**    | Process tree, syscall, wchan, FDs, stack sampling, network state | High confidence classification                          | Linux with `perf_event_paranoid ≤ 2`    |
+| **Tier 2 (Partial)** | Process tree, thread state, FDs, basic network                   | Medium confidence, may invoke diagnostic agent          | Linux (restricted perf), Windows, macOS |
+| **Tier 3 (Minimal)** | Process tree, basic resource stats                               | Low confidence, relies on heuristics + diagnostic agent | Containers, hardened environments       |
+
+#### Guaranteed Minimum Contract
+
+Every platform MUST provide at minimum:
+
+1. **Process tree enumeration**: List PIDs and parent-child relationships
+2. **Resource snapshot**: CPU %, RSS, I/O bytes (coarse granularity acceptable)
+3. **Process termination**: Ability to kill a process group (with acknowledged escapability on macOS)
+
+These signals enable:
+
+- Interactive prompt detection via output pattern matching
+- Complete stall detection (zero activity)
+- Progress-aware timeout extension (coarse)
+
+#### Graceful Degradation Rules
+
+When a signal is unavailable, anti-halting MUST:
+
+1. **Log the capability gap** at startup (once per session):
+
+   ```rust
+   log::info!("Anti-halting operating in Tier 2 mode: perf sampling unavailable (EPERM)");
+   ```
+
+2. **Adjust confidence scores downward** to reflect reduced certainty:
+
+   ```rust
+   fn adjust_confidence_for_tier(base_confidence: f32, tier: ObservabilityTier) -> f32 {
+       match tier {
+           ObservabilityTier::Full => base_confidence,
+           ObservabilityTier::Partial => base_confidence * 0.8,
+           ObservabilityTier::Minimal => base_confidence * 0.5,
+       }
+   }
+   ```
+
+3. **Invoke diagnostic agent earlier** when confidence is degraded:
+
+   ```rust
+   let invoke_agent_threshold = match tier {
+       ObservabilityTier::Full => 0.7,
+       ObservabilityTier::Partial => 0.8,
+       ObservabilityTier::Minimal => 0.9, // Almost always invoke agent
+   };
+   ```
+
+4. **Never take strong actions** (terminate, background) without user confirmation in Tier 3 mode
+
+#### Platform-Specific Signal Availability
+
+| Signal                   | Linux          | macOS          | Windows        | Notes                                               |
+| ------------------------ | -------------- | -------------- | -------------- | --------------------------------------------------- |
+| `/proc/<pid>/syscall`    | ✅ Always      | ❌             | ❌             | Linux-specific                                      |
+| `/proc/<pid>/wchan`      | ✅ Always      | ❌             | ❌             | Linux-specific                                      |
+| `perf_event_open` stack  | ⚠️ Conditional | ❌             | ❌             | Requires `perf_event_paranoid ≤ 2` or `CAP_PERFMON` |
+| `sock_diag` netlink      | ⚠️ Conditional | ❌             | ❌             | May be restricted in containers                     |
+| `proc_pidinfo` FDs       | ❌             | ✅ Always      | ❌             | macOS-specific                                      |
+| `proc_pidfdinfo` sockets | ❌             | ✅ Always      | ❌             | macOS-specific                                      |
+| `task_for_pid` threads   | ❌             | ⚠️ Entitlement | ❌             | Requires debugger entitlement                       |
+| Wait Chain Traversal     | ❌             | ❌             | ✅ Always      | Windows-specific                                    |
+| `StackWalk64`            | ❌             | ❌             | ✅ Always      | Windows-specific                                    |
+| Job Objects              | ❌             | ❌             | ⚠️ Conditional | May be nested in CI                                 |
+
+### Progress Score Calibration and Test Fixtures
+
+The progress scoring model MUST be calibrated against **known hang fixtures** before deployment. This ensures the model correctly distinguishes genuine progress from stuck states.
+
+#### Required Test Fixtures
+
+Implement small binaries that deterministically reproduce each stuck state:
+
+| Fixture                | Behavior                                 | Expected Classification       | Expected Confidence |
+| ---------------------- | ---------------------------------------- | ----------------------------- | ------------------- |
+| `hang_stdin_block`     | Block on `read(0, ...)` with TTY stdin   | `Interactive`                 | ≥0.9                |
+| `hang_deadlock`        | Two threads mutex deadlock               | `DeadlockOrContention`        | ≥0.85               |
+| `hang_busyloop_cpu`    | `while(true) {}` with high CPU           | `BusyLoop`                    | ≥0.9                |
+| `hang_busyloop_sleep`  | `while(true) { sleep(1ms) }`             | `BusyLoop` (lower confidence) | ≥0.7                |
+| `hang_network_connect` | `connect()` to non-routable IP           | `Network`                     | ≥0.85               |
+| `hang_network_recv`    | `recv()` on established socket, no data  | `Network`                     | ≥0.8                |
+| `hang_pipe_read`       | `read()` on pipe with no writer          | `WaitingForEvent`             | ≥0.8                |
+| `hang_futex_wait`      | `futex_wait` on never-signaled futex     | `DeadlockOrContention`        | ≥0.85               |
+| `progress_compile`     | Long-running compile with file output    | Timeout extended              | -                   |
+| `progress_download`    | Network transfer with bytes/sec progress | Timeout extended              | -                   |
+
+#### Calibration Test Protocol
+
+```rust
+/// Calibration test that validates scoring model against fixtures
+#[test]
+fn test_progress_score_calibration() {
+    let fixtures = [
+        ("hang_stdin_block", BlockedCategory::Interactive, 0.9),
+        ("hang_deadlock", BlockedCategory::DeadlockOrContention, 0.85),
+        ("hang_busyloop_cpu", BlockedCategory::BusyLoop, 0.9),
+        // ... all fixtures
+    ];
+
+    for (fixture_name, expected_category, min_confidence) in fixtures {
+        let process = spawn_fixture(fixture_name);
+
+        // Wait for fixture to reach stuck state
+        std::thread::sleep(Duration::from_millis(500));
+
+        let diagnosis = diagnose_hang(&process, Duration::from_secs(5));
+
+        assert_eq!(
+            diagnosis.classification.category, expected_category,
+            "Fixture {} classified incorrectly", fixture_name
+        );
+        assert!(
+            diagnosis.classification.confidence >= min_confidence,
+            "Fixture {} confidence {} below minimum {}",
+            fixture_name, diagnosis.classification.confidence, min_confidence
+        );
+    }
+}
+```
+
+#### Deterministic Test Harness Requirements
+
+Anti-halting tests involve timing-sensitive behavior. To ensure determinism:
+
+1. **Use controlled schedulers where possible**: Stack sampling tests should use fake time or deterministic sampling triggers.
+
+2. **Avoid timing assertions**: Instead of "detection triggered within 500ms", assert "detection triggered after N samples".
+
+3. **Use stable fixtures**: Test binaries should reach stuck state synchronously (e.g., via a ready signal) rather than racily.
+
+4. **Run serially**: Anti-halting integration tests MUST NOT run in parallel (nextest's default). Use:
+
+   ```bash
+   cargo test -p ah-hang-diag-e2e-tests -- --test-threads=1
+   ```
+
+5. **Controllable sampler interface**:
+
+   ```rust
+   trait ProgressSampler: Send + Sync {
+       fn sample(&self, pid: u32) -> ProgressSample;
+   }
+
+   // Production: real system calls
+   struct RealSampler;
+
+   // Test: deterministic samples
+   struct MockSampler {
+       samples: VecDeque<ProgressSample>,
+   }
+   ```
+
+### Backgrounding Contract
+
+When a process is moved to the background (interactive hang mitigation), the following contract applies.
+
+#### Signal Semantics
+
+| Signal           | When Sent                                 | Behavior                                                       |
+| ---------------- | ----------------------------------------- | -------------------------------------------------------------- |
+| SIGTSTP (Ctrl-Z) | **NOT sent**                              | We do NOT use job control signals; the process remains running |
+| SIGCONT          | **NOT sent**                              | Process is never stopped, just monitored                       |
+| SIGTERM          | On manual `ah agent kill` or auto-timeout | Graceful termination request                                   |
+| SIGKILL          | If SIGTERM not effective after 5s         | Forced termination                                             |
+
+**Rationale**: Job control signals (SIGTSTP/SIGSTOP) are shell- and mode-dependent. Some programs trap SIGTSTP; some spawn process groups that don't inherit handling. By keeping the process running and just monitoring/injecting input, we avoid these complexities.
+
+#### "Backgrounded" Process Definition
+
+A backgrounded process:
+
+1. **Continues to run** in its original PTY
+2. **Is monitored** for output changes and exit
+3. **Can receive input** via the `send-keys` command
+4. **Has an auto-termination timer** that resets on interaction
+5. **Is registered in the BackgroundProcessManager** for tracking
+
+#### Cleanup Safety Guarantees
+
+1. **Process group scoping**: All backgrounded processes are spawned in session-scoped cgroups (Linux) or Job Objects (Windows). Cleanup kills the entire group, not just the leader.
+
+2. **Orphan prevention**: If the recorder crashes, the cgroup/Job Object is cleaned up by the kernel, killing orphaned processes.
+
+3. **Timeout enforcement**: Auto-termination timers use wall-clock deadlines with a watchdog thread, ensuring cleanup even if the main event loop is stalled.
+
+4. **Safe kill sequence**:
+
+   ```rust
+   fn safe_terminate(process_group: &ProcessGroup) -> Result<()> {
+       // 1. Send SIGTERM to group
+       process_group.signal(SIGTERM)?;
+
+       // 2. Wait up to 5s for graceful exit
+       let deadline = Instant::now() + Duration::from_secs(5);
+       while Instant::now() < deadline {
+           if process_group.is_empty()? {
+               return Ok(());
+           }
+           std::thread::sleep(Duration::from_millis(100));
+       }
+
+       // 3. Force kill remaining processes
+       process_group.signal(SIGKILL)?;
+
+       // 4. Wait for kernel cleanup
+       process_group.wait_empty(Duration::from_secs(1))
+   }
+   ```
+
+### Secret Input Path for Interactive Prompts
+
+The `send-keys` command can inject input into running processes, which may include secrets (passwords, API keys). This section defines the secure handling requirements.
+
+#### Secret Input Channel
+
+When injecting secrets via `send-keys`:
+
+1. **Redaction in recordings**: Input bytes marked as secret MUST NOT be recorded in the `.ahr` file.
+
+2. **Secure input API**:
+
+   ```rust
+   /// Send input to a backgrounded process
+   fn send_keys(
+       &mut self,
+       cmd_id: &CommandId,
+       keys: &KeySequence,
+       redact: bool,  // If true, do not record these bytes
+   ) -> Result<()>;
+   ```
+
+3. **CLI integration**:
+
+   ```bash
+   # Regular input (recorded)
+   ah agent send-keys cmd-456 "y" --enter
+
+   # Secret input (NOT recorded)
+   ah agent send-keys cmd-456 --secret
+   # Prompts for input via secure terminal (no echo)
+   ```
+
+4. **Recording file format**:
+   ```rust
+   enum RecordedInput {
+       /// Normal input - bytes stored in .ahr
+       Visible(Vec<u8>),
+       /// Secret input - only a marker is stored
+       Redacted { byte_count: usize, timestamp: Instant },
+   }
+   ```
+
+#### Environment Variable Secrets
+
+Secrets mounted as environment variables (per REST service spec) MUST NOT leak into:
+
+1. Process tree `cmdline` capture (if secrets are in argv)
+2. Evidence bundle `environment` field
+3. Diagnostic agent context
+
+Apply redaction rules from [Evidence Redaction Policy](#evidence-redaction-policy) to all diagnostic output.
+
+### Positive Completion Signal Requirements
+
+The "Implicit Idle" completion state (agent produces no tool calls after anti-halting measures) is dangerous without validation. This section defines safeguards.
+
+#### Completion Signal Hierarchy
+
+| Priority      | Signal                 | Validation                                            | Action                   |
+| ------------- | ---------------------- | ----------------------------------------------------- | ------------------------ |
+| 1 (Strongest) | Explicit `DONE` marker | Agent writes "TASK_COMPLETE" or structured completion | Accept completion        |
+| 2             | Status file update     | `.status.org` shows milestone completed               | Accept completion        |
+| 3             | Test passing           | Verification tests transitioned to `passing`          | Accept completion        |
+| 4             | File modification      | Meaningful edits in tracked paths                     | Continue monitoring      |
+| 5 (Weakest)   | Implicit idle          | No activity after anti-halting                        | **Request confirmation** |
+
+#### Implicit Idle Safeguard
+
+When completion is detected only via "implicit idle":
+
+```rust
+fn validate_completion(session: &SessionState) -> CompletionValidation {
+    // Check for positive signals
+    if session.has_explicit_completion_marker() {
+        return CompletionValidation::Confirmed;
+    }
+
+    if session.status_file_shows_progress() {
+        return CompletionValidation::Confirmed;
+    }
+
+    if session.verification_tests_improved() {
+        return CompletionValidation::Confirmed;
+    }
+
+    // No positive signals - implicit idle only
+    if session.anti_halting_was_triggered() && session.idle_duration() > config.idle_timeout {
+        // DANGEROUS: Could be incomplete work marked as done
+        return CompletionValidation::RequiresConfirmation {
+            reason: "No positive completion signal detected after anti-halting intervention",
+            suggested_action: "Verify task completion before advancing to next milestone",
+        };
+    }
+
+    CompletionValidation::InProgress
+}
+```
+
+#### Supervisor Integration
+
+When `CompletionValidation::RequiresConfirmation` is returned:
+
+1. **Do NOT auto-advance** to the next milestone
+2. **Inject verification prompt** into agent context:
+
+   ```
+   [AH-COMPLETION-CHECK] Task completion requires verification
+
+   Anti-halting measures were triggered during this session, and no positive
+   completion signal was detected. Before marking this task complete:
+
+   1. Run the verification tests: cargo test -p <package> <test_pattern>
+   2. Update the status file with your progress
+   3. Explicitly confirm completion or describe remaining work
+   ```
+
+3. **Log for human review** if completion is still ambiguous after prompt
+
+### Anti-Halting v1 Acceptance Checklist
+
+For anti-halting v1 to be safe to enable by default, the following MUST be true:
+
+#### Core Detection
+
+- [ ] All test fixtures in [Progress Score Calibration](#progress-score-calibration-and-test-fixtures) pass with required confidence levels
+- [ ] False positive rate < 5% on 100-command benchmark suite
+- [ ] False negative rate < 10% on known-hang fixture suite
+
+#### Platform Parity
+
+- [ ] Linux: All Tier 1 signals working with `perf_event_paranoid ≤ 2`
+- [ ] Linux: Graceful degradation tested with `perf_event_paranoid = 4`
+- [ ] macOS: Tier 2 mode working without debugger entitlement
+- [ ] Windows: Job Object containment working in nested job scenarios (CI)
+
+#### Safety Invariants
+
+- [ ] No panics in 1000-iteration stress test
+- [ ] All bounded loops have wall-clock deadlines verified by timeout injection tests
+- [ ] Evidence collection timeout does not block mitigation (verified by slow-evidence test)
+
+#### Integration
+
+- [ ] Command Tracing M2 (stdout/stderr capture) is solid OR anti-halting uses PTY-level heuristics only
+- [ ] Sequence numbering for output chunks is implemented (if depending on Command Tracing)
+- [ ] Secret redaction applied to all diagnostic output (verified by secret-leak test)
+
+#### Third-Party Agent Compatibility
+
+- [ ] Claude Code: interactive prompt detected and backgrounded correctly
+- [ ] Codex: long-running command timeout extended with progress
+- [ ] Both agents: diagnostic feedback appears in context and influences retry behavior

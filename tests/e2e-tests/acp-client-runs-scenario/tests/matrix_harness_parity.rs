@@ -942,6 +942,8 @@ async fn test_native_tui_acp_parity() -> Result<()> {
     init_logging();
     info!("Test: test_native_tui_acp_parity (M16)");
 
+    // CI runners have the binaries (built by Nix) but no functional LLM proxy,
+    // so the test hangs waiting for agent output until the timeout fires.
     // Skip on non-Unix (no PTY support)
     if !cfg!(unix) {
         skip!("PTY support requires Unix-like platform");
@@ -1044,6 +1046,8 @@ async fn test_opencode_harness_parity() -> Result<()> {
     init_logging();
     info!("Test: test_opencode_harness_parity (M16)");
 
+    // CI runners have the binaries (built by Nix) but no functional LLM proxy,
+    // so the test hangs waiting for agent output until the timeout fires.
     // Skip on non-Unix
     if !cfg!(unix) {
         skip!("PTY support requires Unix-like platform");

@@ -11,12 +11,12 @@ expression: snapshot
 ║│  Describ│                                                          │                                       │         │║
 ║│         │   Sandbox Profile           : disabled                   │ t Launch in new tab                   │         │║
 ║│         │   Working Copy Mode         : in-place                   │ s Launch in split view                │         │║
-║│         │   FS Snapshots              : disable                    │ h Launch in horizontal split          │         │║
-║│         │   Starting Point            : auto                       │ v Launch in vertical split            │         │║
-║│ ╭───────│   Devcontainer Path/Tag     :                            │ ─ Focus variants                      │ ──────╮ │║
-║╰─┤ ⚔ AREN│   Allow Egress              : no                         │ T Launch in new tab and focus         │ TIONS ├─╯║
-║  ╰───────│   Allow Containers          : no                         │ S Launch in split view and focus      │ ──────╯  ║
-║├─────────│   Allow VMs                 : no                         │ H Launch in horizontal split and focu │ or / ───┤║
+║│ ╭───────│   FS Snapshots              : disable                    │ h Launch in horizontal split          │ ──────╮ │║
+║╰─┤ ⚔ AREN│   Starting Point            : auto                       │ v Launch in vertical split            │ TIONS ├─╯║
+║  ╰───────│   Devcontainer Path/Tag     :                            │ ─ Focus variants                      │ ──────╯  ║
+║──────────│   Allow Egress              : no                         │ T Launch in new tab and focus         │ ator: all║
+║          │   Allow Containers          : no                         │ S Launch in split view and focus      │          ║
+║          │   Allow VMs                 : no                         │ H Launch in horizontal split and focu │          ║
 ║          │   Allow Web Search          : no                         │ V Launch in vertical split and focus  │          ║
 ║          │                                                          │                                       │          ║
 ║          │ Agent Configuration                                      │                                       │          ║

@@ -1,0 +1,86 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "anti-halting-v1-acceptance"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = "v1 acceptance validation suite for the anti-halting system (M37)"
+
+[lib]
+name = "anti_halting_v1_acceptance"
+path = "src/lib.rs"
+
+[[test]]
+name = "core_detection"
+path = "tests/core_detection.rs"
+harness = true
+
+[[test]]
+name = "platform_parity"
+path = "tests/platform_parity.rs"
+harness = true
+
+[[test]]
+name = "safety_invariants"
+path = "tests/safety_invariants.rs"
+harness = true
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+harness = true
+
+[[test]]
+name = "agent_compat"
+path = "tests/agent_compat.rs"
+harness = true
+
+[dependencies]
+# Anti-halting infrastructure
+ah-hang-diag = { workspace = true }
+ah-hang-diag-fixtures = { workspace = true }
+ah-proc-contain = { workspace = true }
+ah-proc-inspect = { workspace = true }
+
+# E2E test infrastructure (for agent compatibility tests)
+acp-client-runs-scenario = { path = "../e2e-tests/acp-client-runs-scenario" }
+
+# Scenario format support
+ah-scenario-format = { workspace = true }
+
+# Stuck binaries library (for expected classifications/patterns)
+stuck-binaries = { workspace = true }
+
+# Agent matrix tests (M34/M35)
+agent-matrix-stuck-commands = { path = "../agent-matrix/stuck-commands" }
+
+# Core dependencies
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+
+# Testing utilities
+tempfile = { workspace = true }
+
+# For stress tests - time and random
+rand = "0.8"
+
+# For platform detection
+cfg-if = "1.0"
+
+# Regex for pattern matching
+regex = "1.10"
+
+# For timestamps in reports
+chrono = { workspace = true }

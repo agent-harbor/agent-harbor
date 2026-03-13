@@ -61,7 +61,7 @@ async fn test_simple_text_across_working_copy_modes() {
             .map(String::from)
             .collect(),
         sandbox_profiles: vec![SandboxProfile::Disabled],
-        timeout: Duration::from_secs(60), // Longer timeout for real agents
+        timeout: Duration::from_secs(60),
         // Use RestApi mode for regular matrix tests (tests full server integration)
         // NativeTui tests are in dedicated test files (matrix_native_tui.rs)
         execution_modes: vec![
@@ -79,14 +79,12 @@ async fn test_simple_text_across_working_copy_modes() {
         }
     };
 
-    // Print detailed results for debugging
     info!("{}", results.detailed_report());
 
     // At least one mode should pass
     assert!(
         results.has_passes() || results.skipped_count() == results.cells.len(),
-        "At least one mode should pass or all should be skipped: {}",
-        results.detailed_report()
+        "At least one mode should pass or all should be skipped"
     );
 
     // No hard failures (skips are OK)

@@ -331,7 +331,16 @@ ah-cli = { workspace = true }
 # Filesystem snapshots daemon client for privileged ZFS/Btrfs operations
 ah-fs-snapshots-daemon = { workspace = true }
 
+# Stuck binaries for anti-halting E2E tests (M33)
+stuck-binaries = { workspace = true }
+
 [dev-dependencies]
 mock-agent = { workspace = true }
 # Additional test dependencies if needed
 serial_test = { workspace = true }
+
+# Stuck command scenario tests (M33)
+[[test]]
+name = "stuck_command_scenarios"
+path = "tests/stuck_command_scenarios.rs"
+harness = true

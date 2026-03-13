@@ -454,20 +454,23 @@ mod unit_tests {
     }
 }
 
-/// Bridge mode tests for AcpClientHarness.
+/// Bridge mode tests for `ah acp` client.
 ///
-/// These tests verify that the harness can be configured for bridge mode,
+/// These tests verify that the ACP client can be configured for bridge mode,
 /// which uses `ah acp --daemonize=never` to wrap agents through Agent Harbor
-/// infrastructure.
+/// infrastructure (sandbox, working copies, snapshots).
+///
+/// Bridge mode is configured via [`AcpClientBuilder`] (not `AcpHarnessBuilder`),
+/// because bridge mode wraps `ah acp` as a process rather than connecting
+/// directly to an agent's ACP stdio interface.
 #[cfg(test)]
 mod bridge_mode_tests {
-    use acp_client_runs_scenario::acp_harness::AcpHarnessBuilder;
+    use acp_client_runs_scenario::acp_client_handle::AcpClientBuilder;
     use acp_client_runs_scenario::agent_types::AgentType;
     use acp_client_runs_scenario::prerequisites::{
         verify_ah_acp_available, verify_test_prerequisites,
     };
     use std::path::PathBuf;
-    use std::time::Duration;
 
     /// Initialize logging for tests
     fn init_logging() {
@@ -494,12 +497,13 @@ mod bridge_mode_tests {
     }
 
     /// Verifies bridge mode can be enabled via the builder API.
+    ///
+    /// Bridge mode is activated by setting `acp_agent_cmd` (the upstream agent
+    /// command that `ah acp` will wrap).
     #[test]
     fn test_bridge_mode_builder_api() {
-        let builder = AcpHarnessBuilder::new()
-            .agent_type(AgentType::MockAgent)
-            .scenario_path(PathBuf::from("test.yaml"))
-            .bridge_mode(true)
+        let builder = AcpClientBuilder::new()
+            .acp_agent_cmd("mock-agent --scenario test.yaml")
             .working_copy_mode("overlay");
 
         assert!(builder.is_bridge_mode());
@@ -508,9 +512,7 @@ mod bridge_mode_tests {
     /// Verifies bridge mode defaults to disabled.
     #[test]
     fn test_bridge_mode_defaults_disabled() {
-        let builder = AcpHarnessBuilder::new()
-            .agent_type(AgentType::MockAgent)
-            .scenario_path(PathBuf::from("test.yaml"));
+        let builder = AcpClientBuilder::new();
 
         assert!(!builder.is_bridge_mode());
     }
@@ -518,18 +520,16 @@ mod bridge_mode_tests {
     /// Tests that bridge mode can be configured with all options.
     #[test]
     fn test_bridge_mode_full_configuration() {
-        let builder = AcpHarnessBuilder::new()
-            .agent_type(AgentType::OpenCode)
-            .scenario_path(PathBuf::from("test.yaml"))
-            .bridge_mode(true)
+        let builder = AcpClientBuilder::new()
+            .acp_agent_cmd("opencode-local acp")
             .working_copy_mode("git_worktree")
             .remote_server("http://localhost:8080")
-            .timeout(Duration::from_secs(120));
+            .daemonize_never();
 
         assert!(builder.is_bridge_mode());
     }
 
-    /// Tests that prepare() fails gracefully when 'ah' binary is not available in bridge mode.
+    /// Tests that spawn() fails gracefully when 'ah' binary is not available in bridge mode.
     ///
     /// This test verifies the prerequisite check for the 'ah' binary works correctly.
     /// If 'ah' is available, the test is skipped since we're testing the failure path.
@@ -555,22 +555,21 @@ mod bridge_mode_tests {
             return;
         }
 
-        // Try to prepare with bridge mode - should fail because 'ah' is not available
-        let result = AcpHarnessBuilder::new()
-            .agent_type(AgentType::MockAgent)
-            .scenario_path(scenario_path)
-            .bridge_mode(true)
-            .prepare()
+        // Try to spawn with bridge mode - should fail because 'ah' is not available
+        let result = AcpClientBuilder::new()
+            .acp_agent_cmd(format!("mock-agent --scenario {}", scenario_path.display()))
+            .daemonize_never()
+            .spawn()
             .await;
 
         assert!(
             result.is_err(),
             "Expected error when 'ah' binary is not available"
         );
-        let err_msg = result.unwrap_err().to_string();
+        let err_msg = result.err().expect("already checked is_err").to_string();
         assert!(
-            err_msg.contains("ah") || err_msg.contains("binary"),
-            "Error message should mention missing 'ah' binary: {}",
+            err_msg.contains("ah") || err_msg.contains("spawn") || err_msg.contains("No such file"),
+            "Error message should indicate missing 'ah' binary: {}",
             err_msg
         );
     }
@@ -614,24 +613,22 @@ mod bridge_mode_tests {
 
         tracing::info!("Testing bridge mode spawn with MockAgent");
 
-        // Prepare in bridge mode
-        let prepared = AcpHarnessBuilder::new()
-            .agent_type(AgentType::MockAgent)
-            .scenario_path(scenario_path)
-            .bridge_mode(true)
-            .timeout(Duration::from_secs(30))
-            .prepare()
+        // Spawn in bridge mode using AcpClientBuilder
+        let spawn_result = AcpClientBuilder::new()
+            .acp_agent_cmd(format!("mock-agent --scenario {}", scenario_path.display()))
+            .daemonize_never()
+            .spawn()
             .await;
 
-        match prepared {
-            Ok(_) => {
-                tracing::info!("Bridge mode prepare() succeeded");
-                // Note: We don't call connect() here because that requires a LocalSet
-                // and full ACP protocol interaction. This test just verifies spawning.
+        match spawn_result {
+            Ok(mut handle) => {
+                tracing::info!("Bridge mode spawn succeeded (PID: {:?})", handle.pid());
+                // Clean up the spawned process
+                handle.kill().await?;
             }
             Err(e) => {
                 // Fail the test on any error - no graceful degradation
-                panic!("Bridge mode prepare failed: {}", e);
+                panic!("Bridge mode spawn failed: {}", e);
             }
         }
 

@@ -1,0 +1,544 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Key sending functionality for interactive background processes.
+//!
+//! This module provides functions for sending keyboard input to background
+//! processes via their PTY master file descriptor. It supports both regular
+//! text input and special control keys.
+//!
+//! # Terminal Control Sequences
+//!
+//! Control characters are sent as raw bytes to the PTY. The terminal driver
+//! interprets these according to the terminal's stty settings:
+//!
+//! | Key     | Byte(s) | Terminal Action                        |
+//! |---------|---------|----------------------------------------|
+//! | Ctrl-C  | 0x03    | SIGINT to foreground process group     |
+//! | Ctrl-D  | 0x04    | EOF on input / logout                  |
+//! | Ctrl-Z  | 0x1A    | SIGTSTP (suspend) to foreground        |
+//! | Enter   | 0x0D    | Carriage return (newline in raw mode)  |
+//! | Tab     | 0x09    | Tab character / completion trigger     |
+//! | Escape  | 0x1B    | Escape / start of escape sequence      |
+//!
+//! # Platform Support
+//!
+//! Key sending requires a raw file descriptor to the PTY master. This is
+//! only supported on Unix-like systems. On Windows, different mechanisms
+//! (ConPTY) would be needed.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use ah_background_proc::keys::{send_keys, send_special_key, SpecialKey};
+//! use std::os::unix::io::RawFd;
+//!
+//! fn interact_with_process(pty_fd: RawFd) -> Result<(), ah_background_proc::keys::KeySendError> {
+//!     // Send a text response
+//!     send_keys(pty_fd, "yes")?;
+//!
+//!     // Send Enter to confirm
+//!     send_special_key(pty_fd, SpecialKey::Enter)?;
+//!
+//!     Ok(())
+//! }
+//! ```
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// File descriptor type for PTY operations.
+///
+/// On Unix systems, this is an `i32` representing the file descriptor number.
+/// The PTY master fd can be obtained from PTY creation utilities or passed
+/// from a process recorder.
+#[cfg(unix)]
+pub type RawFd = std::os::unix::io::RawFd;
+
+/// Placeholder type for non-Unix systems.
+#[cfg(not(unix))]
+pub type RawFd = i32;
+
+/// Special keyboard keys that can be sent to a terminal.
+///
+/// These represent control characters and special keys that have
+/// specific meanings in terminal interaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpecialKey {
+    /// Enter/Return key (carriage return, 0x0D).
+    ///
+    /// Typically confirms input or submits a command.
+    Enter,
+
+    /// Ctrl-C (0x03).
+    ///
+    /// Sends SIGINT to the foreground process group, typically
+    /// interrupting the current operation.
+    CtrlC,
+
+    /// Ctrl-D (0x04).
+    ///
+    /// Sends EOF on input. In a shell, this typically logs out
+    /// or exits the current program.
+    CtrlD,
+
+    /// Ctrl-Z (0x1A).
+    ///
+    /// Sends SIGTSTP to suspend the foreground process.
+    /// The process can be resumed with `fg` or `bg`.
+    CtrlZ,
+
+    /// Tab key (0x09).
+    ///
+    /// Used for autocompletion in many shells and applications.
+    Tab,
+
+    /// Escape key (0x1B).
+    ///
+    /// Used to cancel operations or start escape sequences in
+    /// applications like vim.
+    Escape,
+}
+
+impl SpecialKey {
+    /// Returns all available special keys.
+    ///
+    /// Useful for iteration or documentation purposes.
+    #[must_use]
+    pub fn all() -> &'static [SpecialKey] {
+        &[
+            SpecialKey::Enter,
+            SpecialKey::CtrlC,
+            SpecialKey::CtrlD,
+            SpecialKey::CtrlZ,
+            SpecialKey::Tab,
+            SpecialKey::Escape,
+        ]
+    }
+
+    /// Returns a human-readable description of this key.
+    #[must_use]
+    pub fn description(&self) -> &'static str {
+        match self {
+            SpecialKey::Enter => "Enter/Return - confirm input",
+            SpecialKey::CtrlC => "Ctrl-C - interrupt/cancel",
+            SpecialKey::CtrlD => "Ctrl-D - end of input/logout",
+            SpecialKey::CtrlZ => "Ctrl-Z - suspend process",
+            SpecialKey::Tab => "Tab - autocomplete",
+            SpecialKey::Escape => "Escape - cancel/exit mode",
+        }
+    }
+
+    /// Returns a short display name for this key.
+    #[must_use]
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            SpecialKey::Enter => "Enter",
+            SpecialKey::CtrlC => "Ctrl-C",
+            SpecialKey::CtrlD => "Ctrl-D",
+            SpecialKey::CtrlZ => "Ctrl-Z",
+            SpecialKey::Tab => "Tab",
+            SpecialKey::Escape => "Esc",
+        }
+    }
+}
+
+/// Convert a special key to its byte representation.
+///
+/// This returns the raw bytes that should be written to the PTY
+/// to simulate pressing this key.
+///
+/// # Arguments
+///
+/// * `key` - The special key to convert
+///
+/// # Returns
+///
+/// A static byte slice containing the key's representation.
+///
+/// # Example
+///
+/// ```
+/// use ah_background_proc::keys::{key_to_bytes, SpecialKey};
+///
+/// assert_eq!(key_to_bytes(SpecialKey::Enter), &[0x0D]);
+/// assert_eq!(key_to_bytes(SpecialKey::CtrlC), &[0x03]);
+/// ```
+#[must_use]
+pub fn key_to_bytes(key: SpecialKey) -> &'static [u8] {
+    match key {
+        // Carriage return (CR) - standard Enter key
+        SpecialKey::Enter => &[0x0D],
+        // ETX (End of Text) - Ctrl-C
+        SpecialKey::CtrlC => &[0x03],
+        // EOT (End of Transmission) - Ctrl-D
+        SpecialKey::CtrlD => &[0x04],
+        // SUB (Substitute) - Ctrl-Z
+        SpecialKey::CtrlZ => &[0x1A],
+        // HT (Horizontal Tab) - Tab
+        SpecialKey::Tab => &[0x09],
+        // ESC (Escape)
+        SpecialKey::Escape => &[0x1B],
+    }
+}
+
+/// Errors that can occur when sending keys to a PTY.
+#[derive(Debug, Error)]
+pub enum KeySendError {
+    /// The file descriptor is invalid (negative or closed).
+    #[error("invalid file descriptor: {fd}")]
+    InvalidFd {
+        /// The invalid file descriptor value
+        fd: RawFd,
+    },
+
+    /// An I/O error occurred while writing to the PTY.
+    #[error("I/O error writing to PTY: {0}")]
+    IoError(#[from] std::io::Error),
+
+    /// The write operation completed but wrote fewer bytes than expected.
+    ///
+    /// This is unusual for terminal writes but could indicate a problem
+    /// with the PTY.
+    #[error("partial write: wrote {written} of {expected} bytes")]
+    PartialWrite {
+        /// Number of bytes actually written
+        written: usize,
+        /// Number of bytes that should have been written
+        expected: usize,
+    },
+
+    /// Key sending is not supported on this platform.
+    #[error("key sending not supported on this platform")]
+    NotSupported,
+}
+
+/// Send text input to a process via its PTY master.
+///
+/// This writes the given string as raw bytes to the PTY. The process
+/// attached to the PTY slave will receive this as keyboard input.
+///
+/// # Arguments
+///
+/// * `pty_fd` - Raw file descriptor of the PTY master
+/// * `input` - Text to send to the process
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The file descriptor is invalid
+/// - The write operation fails
+/// - Only partial data was written
+///
+/// # Example
+///
+/// ```no_run
+/// use ah_background_proc::keys::send_keys;
+///
+/// // Send "yes" to a confirmation prompt
+/// let fd = 3; // PTY master fd
+/// send_keys(fd, "yes").expect("Failed to send input");
+/// ```
+#[cfg(unix)]
+pub fn send_keys(pty_fd: RawFd, input: &str) -> Result<(), KeySendError> {
+    if pty_fd < 0 {
+        return Err(KeySendError::InvalidFd { fd: pty_fd });
+    }
+
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(());
+    }
+
+    // Use nix::unistd::write for the actual write operation.
+    // This is a thin wrapper around the write(2) syscall.
+    // Reference: https://man7.org/linux/man-pages/man2/write.2.html
+    use std::os::unix::io::BorrowedFd;
+    // SAFETY: We've verified that pty_fd is non-negative, and the caller
+    // is responsible for ensuring the fd is valid and refers to a PTY master.
+    let borrowed_fd = unsafe { BorrowedFd::borrow_raw(pty_fd) };
+
+    let written = nix::unistd::write(borrowed_fd, bytes)
+        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+
+    if written != bytes.len() {
+        return Err(KeySendError::PartialWrite {
+            written,
+            expected: bytes.len(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Send a special key to a process via its PTY master.
+///
+/// This sends the appropriate control sequence for the given special key.
+/// The process will receive this as if the user had pressed the key.
+///
+/// # Arguments
+///
+/// * `pty_fd` - Raw file descriptor of the PTY master
+/// * `key` - The special key to send
+///
+/// # Errors
+///
+/// Returns an error if the write operation fails.
+///
+/// # Example
+///
+/// ```no_run
+/// use ah_background_proc::keys::{send_special_key, SpecialKey};
+///
+/// // Send Ctrl-C to interrupt a process
+/// let fd = 3; // PTY master fd
+/// send_special_key(fd, SpecialKey::CtrlC).expect("Failed to send Ctrl-C");
+/// ```
+#[cfg(unix)]
+pub fn send_special_key(pty_fd: RawFd, key: SpecialKey) -> Result<(), KeySendError> {
+    if pty_fd < 0 {
+        return Err(KeySendError::InvalidFd { fd: pty_fd });
+    }
+
+    let bytes = key_to_bytes(key);
+
+    use std::os::unix::io::BorrowedFd;
+    // SAFETY: We've verified that pty_fd is non-negative, and the caller
+    // is responsible for ensuring the fd is valid and refers to a PTY master.
+    let borrowed_fd = unsafe { BorrowedFd::borrow_raw(pty_fd) };
+
+    let written = nix::unistd::write(borrowed_fd, bytes)
+        .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+
+    if written != bytes.len() {
+        return Err(KeySendError::PartialWrite {
+            written,
+            expected: bytes.len(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Stub implementation for non-Unix systems.
+#[cfg(not(unix))]
+pub fn send_keys(_pty_fd: RawFd, _input: &str) -> Result<(), KeySendError> {
+    Err(KeySendError::NotSupported)
+}
+
+/// Stub implementation for non-Unix systems.
+#[cfg(not(unix))]
+pub fn send_special_key(_pty_fd: RawFd, _key: SpecialKey) -> Result<(), KeySendError> {
+    Err(KeySendError::NotSupported)
+}
+
+/// Send a text response followed by Enter.
+///
+/// This is a convenience function for the common pattern of typing
+/// a response and pressing Enter to confirm.
+///
+/// # Arguments
+///
+/// * `pty_fd` - Raw file descriptor of the PTY master
+/// * `response` - Text to send before Enter
+///
+/// # Errors
+///
+/// Returns an error if any write operation fails.
+///
+/// # Example
+///
+/// ```no_run
+/// use ah_background_proc::keys::send_response;
+///
+/// // Answer "yes" to a prompt and press Enter
+/// send_response(3, "yes").expect("Failed to send response");
+/// ```
+pub fn send_response(pty_fd: RawFd, response: &str) -> Result<(), KeySendError> {
+    send_keys(pty_fd, response)?;
+    send_special_key(pty_fd, SpecialKey::Enter)?;
+    Ok(())
+}
+
+/// Send multiple keys in sequence.
+///
+/// This is useful for sending a series of control characters or
+/// complex key sequences.
+///
+/// # Arguments
+///
+/// * `pty_fd` - Raw file descriptor of the PTY master
+/// * `keys` - Slice of special keys to send in order
+///
+/// # Errors
+///
+/// Returns an error if any write operation fails. If an error occurs,
+/// some keys may have been sent before the failure.
+///
+/// # Example
+///
+/// ```no_run
+/// use ah_background_proc::keys::{send_key_sequence, SpecialKey};
+///
+/// // Send Tab Tab Enter (double-tab completion then confirm)
+/// send_key_sequence(3, &[SpecialKey::Tab, SpecialKey::Tab, SpecialKey::Enter])
+///     .expect("Failed to send sequence");
+/// ```
+pub fn send_key_sequence(pty_fd: RawFd, keys: &[SpecialKey]) -> Result<(), KeySendError> {
+    for &key in keys {
+        send_special_key(pty_fd, key)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// Test key_to_bytes returns correct byte values
+    #[test]
+    fn test_key_to_bytes() {
+        assert_eq!(key_to_bytes(SpecialKey::Enter), &[0x0D]);
+        assert_eq!(key_to_bytes(SpecialKey::CtrlC), &[0x03]);
+        assert_eq!(key_to_bytes(SpecialKey::CtrlD), &[0x04]);
+        assert_eq!(key_to_bytes(SpecialKey::CtrlZ), &[0x1A]);
+        assert_eq!(key_to_bytes(SpecialKey::Tab), &[0x09]);
+        assert_eq!(key_to_bytes(SpecialKey::Escape), &[0x1B]);
+    }
+
+    /// Test Enter key bytes
+    #[test]
+    fn test_send_enter() {
+        let enter_bytes = key_to_bytes(SpecialKey::Enter);
+        assert_eq!(enter_bytes.len(), 1);
+        assert_eq!(enter_bytes[0], 0x0D); // Carriage return
+    }
+
+    /// Test Ctrl-C bytes
+    #[test]
+    fn test_send_ctrl_c() {
+        let ctrl_c_bytes = key_to_bytes(SpecialKey::CtrlC);
+        assert_eq!(ctrl_c_bytes.len(), 1);
+        assert_eq!(ctrl_c_bytes[0], 0x03); // ETX
+    }
+
+    /// Test all special keys have valid bytes
+    #[test]
+    fn test_all_keys_have_bytes() {
+        for key in SpecialKey::all() {
+            let bytes = key_to_bytes(*key);
+            assert!(!bytes.is_empty(), "Key {:?} has no bytes", key);
+        }
+    }
+
+    /// Test SpecialKey descriptions
+    #[test]
+    fn test_key_descriptions() {
+        for key in SpecialKey::all() {
+            let desc = key.description();
+            assert!(!desc.is_empty(), "Key {:?} has empty description", key);
+            let name = key.display_name();
+            assert!(!name.is_empty(), "Key {:?} has empty display name", key);
+        }
+    }
+
+    /// Test SpecialKey serialization
+    #[test]
+    fn test_key_serialization() {
+        for key in SpecialKey::all() {
+            let json = serde_json::to_string(key);
+            assert!(json.is_ok(), "Failed to serialize {:?}", key);
+
+            let json_str = match &json {
+                Ok(s) => s.as_str(),
+                Err(_) => "",
+            };
+            let restored: Result<SpecialKey, _> = serde_json::from_str(json_str);
+            assert!(restored.is_ok(), "Failed to deserialize {:?}", key);
+
+            if let Ok(r) = restored {
+                assert_eq!(&r, key);
+            }
+        }
+    }
+
+    /// Test invalid file descriptor error
+    #[cfg(unix)]
+    #[test]
+    fn test_invalid_fd_error() {
+        let result = send_keys(-1, "test");
+        assert!(matches!(result, Err(KeySendError::InvalidFd { fd: -1 })));
+
+        let result = send_special_key(-1, SpecialKey::Enter);
+        assert!(matches!(result, Err(KeySendError::InvalidFd { fd: -1 })));
+    }
+
+    /// Test sending to closed fd fails with I/O error
+    #[cfg(unix)]
+    #[test]
+    fn test_closed_fd_error() {
+        // Create a pipe, close the write end, try to write
+        let pipe = nix::unistd::pipe();
+        let Ok((read_fd, write_fd)) = pipe else {
+            // Skip test if pipe creation fails
+            return;
+        };
+
+        // Save the raw fd before closing (close takes ownership of OwnedFd)
+        let raw_write_fd = write_fd.as_raw_fd();
+
+        // Close the write fd
+        let _ = nix::unistd::close(write_fd);
+        let _ = nix::unistd::close(read_fd);
+
+        // Try to write to the closed fd - should fail
+        let result = send_keys(raw_write_fd, "test");
+        assert!(matches!(result, Err(KeySendError::IoError(_))));
+    }
+
+    /// Test empty input is handled correctly
+    #[cfg(unix)]
+    #[test]
+    fn test_empty_input() {
+        // Empty input should succeed without writing
+        // Use a deliberately invalid fd - since we write nothing,
+        // the invalid fd shouldn't cause an error
+        let result = send_keys(999, "");
+        assert!(result.is_ok());
+    }
+
+    /// Test key sequence helper
+    #[test]
+    fn test_key_sequence_with_invalid_fd() {
+        // Verify that send_key_sequence calls send_special_key correctly
+        // by checking that it fails with invalid fd
+        let result = send_key_sequence(-1, &[SpecialKey::Tab]);
+        assert!(matches!(result, Err(KeySendError::InvalidFd { fd: -1 })));
+    }
+
+    /// Test send_response helper
+    #[test]
+    fn test_send_response_with_invalid_fd() {
+        // Verify that send_response fails correctly with invalid fd
+        let result = send_response(-1, "test");
+        assert!(matches!(result, Err(KeySendError::InvalidFd { fd: -1 })));
+    }
+
+    /// Test KeySendError display
+    #[test]
+    fn test_error_display() {
+        let invalid_fd = KeySendError::InvalidFd { fd: -1 };
+        assert!(invalid_fd.to_string().contains("-1"));
+
+        let partial = KeySendError::PartialWrite {
+            written: 5,
+            expected: 10,
+        };
+        assert!(partial.to_string().contains("5"));
+        assert!(partial.to_string().contains("10"));
+
+        let not_supported = KeySendError::NotSupported;
+        assert!(not_supported.to_string().contains("not supported"));
+    }
+}

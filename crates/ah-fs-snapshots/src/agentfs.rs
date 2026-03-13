@@ -259,21 +259,28 @@ impl AgentFsProvider {
         let control = workspace.control.clone();
 
         let (branch_id, current_snapshot) = if let Some(existing_branch_id) = branch_id {
-            // Reuse existing branch
-            // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
+            // Reuse existing branch — access via /branches/<id>/... paths.
             tracing::info!(
                 branch_id = %existing_branch_id,
                 "Reusing existing AgentFS branch"
             );
             (existing_branch_id.to_string(), None)
         } else {
-            // Create new snapshot and branch
-            // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
-            let snapshot = control.snapshot_create(None)?;
+            // Create a new snapshot of the current (default) branch state, then
+            // create a CoW branch from it. This gives the workspace write
+            // isolation: reads fall through to the lower layer while writes go
+            // to the branch overlay.
+            let snapshot = control.snapshot_create(None, None)?;
             let branch_name = format!("branch-{}", generate_unique_id());
             let branch = control.branch_create(&snapshot.id, Some(&branch_name))?;
             (branch.id, Some(snapshot.id))
         };
+
+        // In FUSE mode, branches are exposed as directory subtrees under the
+        // mount root at `/branches/<branch-id>/`. Path-based resolution in the
+        // FUSE adapter routes operations to the correct branch overlay.
+        let branch_exec_path =
+            compute_branch_exec_path(&workspace.mount_root, &workspace.workspace_path, &branch_id);
 
         let cleanup_token = generate_unique_id();
         let session = FuseSession {
@@ -306,7 +313,7 @@ impl AgentFsProvider {
         }
 
         Ok(PreparedWorkspace {
-            exec_path: workspace.workspace_path,
+            exec_path: branch_exec_path,
             working_copy: requested_mode,
             provider: SnapshotProviderKind::AgentFs,
             cleanup_token,
@@ -722,7 +729,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                     let mut client =
                         harness.connect().map_err(|e| Error::provider(e.to_string()))?;
                     let snapshot = client
-                        .snapshot_create(label.map(|s| s.to_string()))
+                        .snapshot_create(label.map(|s| s.to_string()), None)
                         .map_err(|e| Error::provider(e.to_string()))?;
 
                     // Update session's latest snapshot.
@@ -768,7 +775,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                     let branch_id = fuse_session.branch_id.clone();
                     drop(state_guard);
 
-                    let snapshot = control.snapshot_create(label)?;
+                    // Snapshot the specific branch where the workspace lives,
+                    // not the default branch.
+                    let snapshot = control.snapshot_create(label, Some(&branch_id))?;
 
                     if let Some(MacOsSession::Fuse(session)) = self
                         ._state
@@ -824,7 +833,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                 )
             };
 
-            let snapshot = control.snapshot_create(label)?;
+            // Snapshot the specific branch where the workspace lives,
+            // not the default branch.
+            let snapshot = control.snapshot_create(label, Some(&branch_id))?;
 
             if let Some(session) = self
                 ._state
@@ -1124,7 +1135,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                         control,
                         cleanup_token: cleanup_token.clone(),
                         workspace_path: workspace_path.clone(),
-                        mount_root,
+                        mount_root: mount_root.clone(),
                         branch_id: branch.id.clone(),
                         current_snapshot: Mutex::new(Some(snapshot_id.clone())),
                         mode: requested_mode,
@@ -1137,8 +1148,11 @@ impl FsSnapshotProvider for AgentFsProvider {
                         .sessions
                         .insert(cleanup_token.clone(), MacOsSession::Fuse(session));
 
+                    let branch_exec_path =
+                        compute_branch_exec_path(&mount_root, &workspace_path, &branch.id);
+
                     Ok(PreparedWorkspace {
-                        exec_path: workspace_path,
+                        exec_path: branch_exec_path,
                         working_copy: requested_mode,
                         provider: SnapshotProviderKind::AgentFs,
                         cleanup_token,
@@ -1220,6 +1234,9 @@ impl FsSnapshotProvider for AgentFsProvider {
             let branch_name = format!("branch-{}", generate_unique_id());
             let branch = control.branch_create(&snapshot_id, Some(&branch_name))?;
 
+            let branch_exec_path =
+                compute_branch_exec_path(&mount_root, &workspace_path, &branch.id);
+
             let cleanup_token = generate_unique_id();
             let session = FuseSession {
                 control,
@@ -1239,7 +1256,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                 .insert(cleanup_token.clone(), session);
 
             return Ok(PreparedWorkspace {
-                exec_path: workspace_path,
+                exec_path: branch_exec_path,
                 working_copy: requested_mode,
                 provider: SnapshotProviderKind::AgentFs,
                 cleanup_token,
@@ -1553,7 +1570,7 @@ impl AgentFsProvider {
 
         // Create an initial snapshot (base) and a dedicated branch for this workspace.
         let base_snapshot =
-            client.snapshot_create(None).map_err(|e| Error::provider(e.to_string()))?;
+            client.snapshot_create(None, None).map_err(|e| Error::provider(e.to_string()))?;
         let branch_name = generate_unique_id();
         let branch = client
             .branch_create(&base_snapshot.id, Some(branch_name.clone()))
@@ -1781,9 +1798,9 @@ impl AgentFsProvider {
             let workspace = fuse::FuseWorkspace::from_socket(socket_path, repo)?;
             let control = workspace.control.clone();
 
-            // Create new snapshot and branch
+            // Create new snapshot and branch from default branch state.
             // Note: In FUSE mode, branch_bind is not needed - access happens via /branches/<id>/... paths
-            let snapshot = control.snapshot_create(None)?;
+            let snapshot = control.snapshot_create(None, None)?;
             let branch_name = format!("branch-{}", generate_unique_id());
             let branch = control.branch_create(&snapshot.id, Some(&branch_name))?;
 
@@ -1918,6 +1935,43 @@ impl AgentFsSession {
 }
 
 // FUSE module is available on both Linux and macOS.
+/// Compute the branch-specific exec_path for a workspace within a FUSE mount.
+///
+/// Given a workspace path (which may be at the mount root or inside a branch
+/// directory), this function computes the path through the specified branch
+/// that provides access to the same VFS content with branch-level isolation.
+///
+/// For example:
+/// - workspace at `<mount>/project` → `<mount>/branches/<branch>/project`
+/// - workspace at `<mount>/branches/000.../project` → `<mount>/branches/<branch>/project`
+#[cfg(all(
+    feature = "agentfs",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+fn compute_branch_exec_path(mount_root: &Path, workspace_path: &Path, branch_id: &str) -> PathBuf {
+    let branches_prefix = mount_root.join("branches");
+    let relative_path = workspace_path
+        .strip_prefix(&branches_prefix)
+        .ok()
+        .and_then(|p| {
+            // p is `<old_branch_id>/subpath/...`, skip the branch ID component
+            let mut comps = p.components();
+            comps.next(); // skip the old branch ID
+            let remainder = comps.as_path();
+            if remainder.as_os_str().is_empty() {
+                None
+            } else {
+                Some(remainder.to_path_buf())
+            }
+        })
+        .unwrap_or_else(|| {
+            // Path is at the mount root level: relative to mount root
+            workspace_path.strip_prefix(mount_root).unwrap_or(Path::new("")).to_path_buf()
+        });
+
+    mount_root.join("branches").join(branch_id).join(&relative_path)
+}
+
 // On Linux, FUSE is the primary mechanism for AgentFS.
 // On macOS, FUSE can be used alongside or instead of interpose (requires macFUSE).
 #[cfg(all(
@@ -2201,8 +2255,15 @@ mod fuse {
             Ok(response)
         }
 
-        pub fn snapshot_create(&self, label: Option<&str>) -> Result<SnapshotRecord> {
-            let request = Request::snapshot_create(label.map(|s| s.to_string()));
+        pub fn snapshot_create(
+            &self,
+            label: Option<&str>,
+            branch_id: Option<&str>,
+        ) -> Result<SnapshotRecord> {
+            let request = Request::snapshot_create(
+                label.map(|s| s.to_string()),
+                branch_id.map(|s| s.to_string()),
+            );
             match self.send_request(request)? {
                 Response::SnapshotCreate(resp) => Ok(SnapshotRecord {
                     id: utf8_from_vec(resp.snapshot.id)?,

@@ -1219,9 +1219,13 @@ impl TaskExecutor {
         let source_path = &session.workspace.mount_path;
 
         // For in_place mode, no provisioning needed - use source directory directly.
-        // For overlay mode, provisioning is delegated to the agent process because
-        // AgentFS cow-overlay requires process-level FUSE branch binding that only the
-        // agent's sandbox can perform (see doc comment above).
+        // All other modes (git_worktree, overlay, snapshot, cow-overlay) are provisioned
+        // by calling `ah agent workspace prepare`, which returns a separate exec_path:
+        //   - git_worktree: creates a git worktree directory
+        //   - overlay: creates an AgentFS branch; exec_path is the FUSE branch directory
+        //     at /branches/<id>/<workspace-relative-path> (see AgentFS.md §Branch Directory Model)
+        //   - cow-overlay: ZFS/Btrfs clone or AgentFS branch
+        //   - snapshot: ZFS/Btrfs snapshot
         if working_copy_mode.is_empty()
             || working_copy_mode == "in_place"
             || working_copy_mode == "in-place"
@@ -1280,10 +1284,9 @@ impl TaskExecutor {
         //
         // Mode-to-provider mapping:
         //   git_worktree → git (Git provider handles worktrees on any filesystem)
+        //   overlay      → agentfs (AgentFS FUSE branch directory model)
         //   snapshot     → auto (let ZFS/Btrfs auto-detection work)
-        //
-        // Note: overlay mode is handled by the agent process (not the executor), see
-        // the early return above and the doc comment on this function.
+        //   cow-overlay  → auto (ZFS/Btrfs or AgentFS auto-detection)
         let fs_snapshots = match working_copy_mode.as_str() {
             "git_worktree" => Some("git"),
             _ => None, // Use auto-detection for snapshot and other modes

@@ -222,6 +222,10 @@ pub struct ErrorResponse {
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct SnapshotCreateRequest {
     pub name: Option<Vec<u8>>,
+    /// Optional branch ID to snapshot. When set, the snapshot captures the
+    /// state of the specified branch instead of the caller's default branch.
+    /// The value is the hex-encoded BranchId (e.g. "d4b8378500000000").
+    pub branch_id: Option<Vec<u8>>,
 }
 
 /// Snapshot creation response payload
@@ -1510,11 +1514,12 @@ pub struct FsErrorResponse {
 
 // Constructors for SSZ union variants (convert String to Vec<u8>)
 impl Request {
-    pub fn snapshot_create(name: Option<String>) -> Self {
+    pub fn snapshot_create(name: Option<String>, branch_id: Option<String>) -> Self {
         Self::SnapshotCreate((
             b"1".to_vec(),
             SnapshotCreateRequest {
                 name: name.map(|s| s.into_bytes()),
+                branch_id: branch_id.map(|s| s.into_bytes()),
             },
         ))
     }

@@ -16,12 +16,15 @@
 import { createResource, Show, For, Suspense } from 'solid-js';
 import { Title } from '@solidjs/meta';
 import { A } from '@solidjs/router';
+import { isServer } from 'solid-js/web';
 import { adminApiClient } from '~/services/admin/api';
 
 /**
  * Fetch dashboard summary data.
+ * Guarded against SSR since the admin API client requires `window`.
  */
 async function fetchDashboardData() {
+  if (isServer) return undefined;
   try {
     const [summary, tenants] = await Promise.all([
       adminApiClient.getDashboardSummary(),
