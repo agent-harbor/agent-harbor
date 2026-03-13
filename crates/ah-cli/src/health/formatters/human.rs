@@ -12,11 +12,12 @@ use crate::health::types::{
 use std::collections::HashMap;
 
 /// Human-readable formatter for console output
-pub struct HumanReadableFormatter;
+#[allow(dead_code)]
+pub(crate) struct HumanReadableFormatter;
 
 impl HumanReadableFormatter {
     /// Format the complete health check report with header
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn format_full_report(
         &self,
         shell: Option<&ShellInfo>,

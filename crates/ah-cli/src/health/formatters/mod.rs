@@ -6,9 +6,10 @@
 mod guidance;
 mod human;
 mod json;
+mod styled;
 
-pub use human::HumanReadableFormatter;
-pub use json::JsonFormatter;
+pub(crate) use json::JsonFormatter;
+pub(crate) use styled::StyledFormatter;
 
 use crate::health::types::{
     AgentHealthStatus, BrowserProfilesHealth, FsSnapshotHealthStatus, ShellInfo,
@@ -16,8 +17,12 @@ use crate::health::types::{
 };
 use std::collections::HashMap;
 
-/// Trait for formatting health status in different output formats
-pub trait HealthFormatter {
+/// Trait for formatting health status in different output formats.
+///
+/// Used by `HumanReadableFormatter` and `JsonFormatter` for individual
+/// section rendering (tests and potential future CLI modes).
+#[allow(dead_code)]
+pub(crate) trait HealthFormatter {
     /// Format a single agent's health status
     fn format_agent_status(&self, status: &AgentHealthStatus, with_credentials: bool) -> String;
 

@@ -34,6 +34,10 @@ async fn main() -> Result<()> {
         Commands::Tui(_) => true,
         Commands::Health(_) => true,
         Commands::Onboard(_) => true,
+        // ask/research use Electron+Playwright under the hood and produce
+        // noisy debug output that should go to a log file, not the terminal.
+        Commands::Ask(_) => true,
+        Commands::Research(_) => true,
         Commands::Agent { subcommand } => matches!(
             subcommand.as_ref(),
             AgentCommands::Record(_)
@@ -41,6 +45,7 @@ async fn main() -> Result<()> {
                 | AgentCommands::Replay(_)
                 | AgentCommands::BranchPoints(_)
                 | AgentCommands::Workspace(_)
+                | AgentCommands::AskExpert(_)
         ),
         _ => false,
     };
