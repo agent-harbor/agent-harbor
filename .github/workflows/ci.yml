@@ -44,7 +44,7 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -129,7 +129,7 @@ jobs:
       AH_DEV_MODE: '1'
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -183,7 +183,7 @@ jobs:
 
       - name: Upload skipped tests report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: skipped-tests-${{ matrix.name }}-${{ matrix.shard }}
           path: .ci-skipped-tests/
@@ -217,10 +217,10 @@ jobs:
       pull-requests: write
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download all skipped test artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: skipped-tests-*
           path: .ci-skipped-tests
@@ -252,7 +252,7 @@ jobs:
     if: ${{ false }} # temporarily disabled
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -281,7 +281,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -305,7 +305,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -346,7 +346,7 @@ jobs:
     continue-on-error: true
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Bootstrap Windows DIY environment
         run: |
@@ -382,7 +382,7 @@ jobs:
           Get-ChildItem dist
 
       - name: Upload Windows Electron artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: electron-windows-x64
           path: dist/*
@@ -395,7 +395,7 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
@@ -419,7 +419,7 @@ jobs:
         run: just bundle-apk-all
 
       - name: Upload packages as artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-packages
           path: |
@@ -444,10 +444,10 @@ jobs:
           - debian:11
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           # upload-artifact strips the dist/ prefix, so download to dist/
@@ -490,10 +490,10 @@ jobs:
           - almalinux:9
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           # upload-artifact strips the dist/ prefix, so download to dist/
@@ -526,10 +526,10 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist
@@ -561,10 +561,10 @@ jobs:
     runs-on: [self-hosted, nixos, x86-64-v3]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist
@@ -610,10 +610,10 @@ jobs:
             port: 8084
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v6
 
       - name: Download packages
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-packages
           path: dist
