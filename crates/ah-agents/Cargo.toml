@@ -92,7 +92,6 @@ serial_test = "3"
 tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }
-which = { workspace = true }
 
 [dependencies.ah-core]
 path = "../ah-core"
