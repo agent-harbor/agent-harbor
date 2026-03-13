@@ -11,7 +11,8 @@ pub use human::HumanReadableFormatter;
 pub use json::JsonFormatter;
 
 use crate::health::types::{
-    AgentHealthStatus, FsSnapshotHealthStatus, ShellInfo, TerminalEnvironmentInfo,
+    AgentHealthStatus, BrowserProfilesHealth, FsSnapshotHealthStatus, ShellInfo,
+    TerminalEnvironmentInfo,
 };
 use std::collections::HashMap;
 
@@ -34,4 +35,7 @@ pub trait HealthFormatter {
 
     /// Format FS snapshot provider health status
     fn format_fs_snapshot_status(&self, status: &FsSnapshotHealthStatus) -> String;
+
+    /// Format browser profiles health status
+    fn format_browser_profiles(&self, health: &BrowserProfilesHealth) -> String;
 }

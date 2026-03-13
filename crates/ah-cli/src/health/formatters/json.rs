@@ -5,7 +5,8 @@
 
 use super::HealthFormatter;
 use crate::health::types::{
-    AgentHealthStatus, FsSnapshotHealthStatus, ShellInfo, TerminalEnvironmentInfo,
+    AgentHealthStatus, BrowserProfilesHealth, FsSnapshotHealthStatus, ShellInfo,
+    TerminalEnvironmentInfo,
 };
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -21,6 +22,7 @@ impl JsonFormatter {
         environments: &[TerminalEnvironmentInfo],
         multiplexers: &HashMap<String, String>,
         agents: &[AgentHealthStatus],
+        browser_profiles: Option<&BrowserProfilesHealth>,
         fs_snapshot: Option<&FsSnapshotHealthStatus>,
         with_credentials: bool,
     ) -> JsonValue {
@@ -30,6 +32,14 @@ impl JsonFormatter {
         for agent in agents {
             let agent_key = agent.name.to_lowercase().replace(" ", "_");
             report.insert(agent_key, self.format_agent_json(agent, with_credentials));
+        }
+
+        // Add browser profiles status if available
+        if let Some(bp_health) = browser_profiles {
+            report.insert(
+                "browser_profiles".to_string(),
+                self.format_browser_profiles_json(bp_health),
+            );
         }
 
         // Add FS snapshot status if available
@@ -220,6 +230,64 @@ impl JsonFormatter {
 
         fs_json
     }
+
+    /// Format browser profiles health as JSON
+    fn format_browser_profiles_json(&self, health: &BrowserProfilesHealth) -> JsonValue {
+        let mut bp_json = serde_json::Map::new();
+
+        bp_json.insert(
+            "base_dir".to_string(),
+            JsonValue::String(health.base_dir.display().to_string()),
+        );
+
+        if let Some(error) = &health.error {
+            bp_json.insert("error".to_string(), JsonValue::String(error.clone()));
+        }
+
+        let profiles_json: Vec<JsonValue> = health
+            .profiles
+            .iter()
+            .map(|profile| {
+                let mut p = serde_json::Map::new();
+                p.insert(
+                    "name".to_string(),
+                    JsonValue::String(profile.name.clone()),
+                );
+                p.insert(
+                    "path".to_string(),
+                    JsonValue::String(profile.path.display().to_string()),
+                );
+
+                if let Some(error) = &profile.error {
+                    p.insert("error".to_string(), JsonValue::String(error.clone()));
+                }
+
+                let mut services = serde_json::Map::new();
+                for svc in &profile.services {
+                    let key = svc.service.to_lowercase();
+                    let mut svc_json = serde_json::Map::new();
+                    svc_json.insert(
+                        "authenticated".to_string(),
+                        JsonValue::Bool(svc.authenticated),
+                    );
+                    if let Some(username) = &svc.username {
+                        svc_json.insert(
+                            "username".to_string(),
+                            JsonValue::String(username.clone()),
+                        );
+                    }
+                    services.insert(key, JsonValue::Object(svc_json));
+                }
+                p.insert("services".to_string(), JsonValue::Object(services));
+
+                JsonValue::Object(p)
+            })
+            .collect();
+
+        bp_json.insert("profiles".to_string(), JsonValue::Array(profiles_json));
+
+        JsonValue::Object(bp_json)
+    }
 }
 
 impl HealthFormatter for JsonFormatter {
@@ -258,6 +326,11 @@ impl HealthFormatter for JsonFormatter {
 
     fn format_fs_snapshot_status(&self, status: &FsSnapshotHealthStatus) -> String {
         serde_json::to_string_pretty(&self.format_fs_snapshot_json(status))
+            .unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn format_browser_profiles(&self, health: &BrowserProfilesHealth) -> String {
+        serde_json::to_string_pretty(&self.format_browser_profiles_json(health))
             .unwrap_or_else(|_| "{}".to_string())
     }
 }

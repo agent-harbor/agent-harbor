@@ -10,6 +10,7 @@ use crate::cloud_coding::ChatService;
 use crate::health::agents::collect_agent_health;
 use agent_browser_profiles::{self, DiscoveredProfile, load_profile, resolve_profile_dir};
 use ah_config_types::research::ResearchService;
+use std::collections::HashMap;
 use tracing::{debug, warn};
 
 /// A discovered provider that can answer questions.
@@ -39,23 +40,31 @@ impl Provider {
     }
 }
 
+const ALL_SERVICES: [ChatService; 4] = [
+    ChatService::ChatGpt,
+    ChatService::Claude,
+    ChatService::Gemini,
+    ChatService::Grok,
+];
+
 /// Discover which chat services have authenticated browser profiles.
 ///
-/// Scans browser profiles to find services with valid login sessions.
+/// When `browser_profile` is specified, only that profile is scanned.
+/// When `None`, all profiles in the base directory are scanned and the best
+/// profile for each service is returned (preferring "default", then alphabetical).
 pub(crate) fn discover_chat_services(
     browser_profile: Option<&str>,
 ) -> Vec<(ChatService, DiscoveredProfile)> {
-    let all_services = [
-        ChatService::ChatGpt,
-        ChatService::Claude,
-        ChatService::Gemini,
-        ChatService::Grok,
-    ];
+    if let Some(name) = browser_profile {
+        return discover_from_single_profile(name);
+    }
 
+    discover_from_all_profiles()
+}
+
+/// Scan a single named profile for available services.
+fn discover_from_single_profile(profile_name: &str) -> Vec<(ChatService, DiscoveredProfile)> {
     let mut available = Vec::new();
-
-    // Resolve profile name: use explicit or "default"
-    let profile_name = browser_profile.unwrap_or("default");
 
     let profile_dir = match resolve_profile_dir(Some(profile_name)) {
         Ok(dir) => dir,
@@ -73,8 +82,90 @@ pub(crate) fn discover_chat_services(
         }
     };
 
-    // Check which services have login expectations in this profile
-    for service in &all_services {
+    collect_services_from_profile(&profile, &mut available);
+    available
+}
+
+/// Scan all profiles in the base directory and return the best profile per service.
+///
+/// When multiple profiles offer the same service, "default" is preferred,
+/// otherwise the first alphabetically is used.
+fn discover_from_all_profiles() -> Vec<(ChatService, DiscoveredProfile)> {
+    let base_dir = match agent_browser_profiles::resolve_base_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            debug!(error = %e, "Failed to resolve browser profiles base directory");
+            return Vec::new();
+        }
+    };
+
+    if !base_dir.exists() {
+        debug!("Browser profiles directory does not exist");
+        return Vec::new();
+    }
+
+    let entries = match std::fs::read_dir(&base_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            debug!(error = %e, "Failed to read browser profiles directory");
+            return Vec::new();
+        }
+    };
+
+    // Collect all (service, profile) pairs across all profiles
+    let mut all_pairs: Vec<(ChatService, DiscoveredProfile)> = Vec::new();
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+
+        let profile = match load_profile(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                debug!(path = %path.display(), error = %e, "Skipping profile");
+                continue;
+            }
+        };
+
+        collect_services_from_profile(&profile, &mut all_pairs);
+    }
+
+    // Deduplicate: keep best profile per service (prefer "default", then alphabetical)
+    let mut best: HashMap<ChatService, DiscoveredProfile> = HashMap::new();
+    for (service, profile) in all_pairs {
+        let dominated = match best.get(&service) {
+            None => true,
+            Some(existing) => {
+                if existing.name == "default" {
+                    false
+                } else if profile.name == "default" {
+                    true
+                } else {
+                    profile.name < existing.name
+                }
+            }
+        };
+        if dominated {
+            best.insert(service, profile);
+        }
+    }
+
+    best.into_iter().collect()
+}
+
+/// Check which services have login expectations in a profile and append to results.
+fn collect_services_from_profile(
+    profile: &DiscoveredProfile,
+    results: &mut Vec<(ChatService, DiscoveredProfile)>,
+) {
+    for service in &ALL_SERVICES {
         let expected_origin = service.expected_origin();
         let has_login = profile
             .metadata
@@ -83,12 +174,10 @@ pub(crate) fn discover_chat_services(
             .any(|exp| exp.origins.iter().any(|o| o.contains(expected_origin)));
 
         if has_login {
-            debug!(service = %service, "Found authenticated browser profile");
-            available.push((*service, profile.clone()));
+            debug!(service = %service, profile = %profile.name, "Found authenticated browser profile");
+            results.push((*service, profile.clone()));
         }
     }
-
-    available
 }
 
 /// Discover local agents with active credentials.

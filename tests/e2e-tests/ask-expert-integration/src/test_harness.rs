@@ -276,7 +276,7 @@ fn create_test_metadata(profile_name: &str, services: &[String]) -> ProfileMetad
             };
             LoginExpectation {
                 origins: vec![origin.to_string()],
-                username: format!("test@{}.example.com", service),
+                username: Some(format!("test@{}.example.com", service)),
             }
         })
         .collect();

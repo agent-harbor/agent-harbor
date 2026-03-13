@@ -82,8 +82,9 @@ pub enum ProfileError {
 pub struct LoginExpectation {
     /// Allowed origins (scheme required). Example: `https://chatgpt.com`.
     pub origins: Vec<String>,
-    /// Username expected to be logged in for these origins.
-    pub username: String,
+    /// Username expected to be logged in for these origins (optional for older profiles).
+    #[serde(default)]
+    pub username: Option<String>,
 }
 
 /// Parsed metadata stored in `<profile>/metadata.json`.
@@ -139,12 +140,6 @@ impl ProfileMetadata {
                 })?;
             }
 
-            if expectation.username.trim().is_empty() {
-                return Err(ProfileError::MetadataInvalid {
-                    path: path.as_ref().to_path_buf(),
-                    reason: format!("loginExpectations[{idx}].username must not be empty"),
-                });
-            }
         }
 
         Ok(())
@@ -153,8 +148,10 @@ impl ProfileMetadata {
     /// Return true if this metadata declares a login expectation matching the origin (and optional username).
     pub fn matches_login(&self, origin: &Url, username: Option<&str>) -> bool {
         self.login_expectations.iter().any(|expectation| {
-            let username_matches =
-                username.map(|needle| needle == expectation.username).unwrap_or(true);
+            let username_matches = match (&expectation.username, username) {
+                (Some(expected), Some(needle)) => expected == needle,
+                _ => true,
+            };
 
             username_matches
                 && expectation
@@ -409,7 +406,7 @@ mod tests {
             created_by: vec!["test-suite".to_string(), "v0".to_string()],
             login_expectations: vec![LoginExpectation {
                 origins: vec![origin.to_string()],
-                username: username.to_string(),
+                username: Some(username.to_string()),
             }],
         }
     }
