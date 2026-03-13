@@ -12,21 +12,16 @@
 //!
 //! # Running these tests
 //!
-//! These tests are marked with `#[ignore]` by default because they require a
-//! Chromium/Chrome browser to be installed on the system. To run them:
+//! These tests automatically skip if no Chromium-based browser is found on the system.
 //!
 //! ```bash
 //! # Run all browser executable tests
-//! just test-rust-single browser_executable -- --ignored
-//!
-//! # Or run a specific test
-//! just test-rust-single test_browser_executable_chromium_integration -- --ignored
+//! just test-rust-single browser_executable
 //! ```
-//!
-//! The tests will automatically skip if no browser is found on the system.
 
 use ask_expert_integration::mock_server::{MockRpcServer, MockRpcServerConfig};
 use ask_expert_integration::simulate_rpc_session_capturing;
+use ci_skip_tracker::skip_void;
 use std::io::Cursor;
 use std::path::PathBuf;
 
@@ -199,7 +194,6 @@ fn extract_browser_name(path: &str) -> String {
 /// just test-rust-single test_browser_executable_chromium_integration -- --ignored
 /// ```
 #[test]
-#[ignore]
 fn test_browser_executable_chromium_integration() {
     let log_path = write_log("test_browser_executable_chromium_integration");
 
@@ -210,9 +204,7 @@ fn test_browser_executable_chromium_integration() {
             b
         }
         None => {
-            println!("No Chromium-based browser found on system. Skipping test.");
-            println!("To run this test, install Chrome, Chromium, Edge, or Brave browser.");
-            return;
+            skip_void!("No Chromium-based browser found on system");
         }
     };
 
@@ -425,7 +417,6 @@ fn test_browser_discovery_utilities() {
 /// just test-rust-single test_browser_executable_full_workflow -- --ignored
 /// ```
 #[test]
-#[ignore]
 fn test_browser_executable_full_workflow() {
     let log_path = write_log("test_browser_executable_full_workflow");
 
@@ -433,8 +424,7 @@ fn test_browser_executable_full_workflow() {
     let browser = match find_browser_executable() {
         Some(b) => b,
         None => {
-            println!("No browser found. Skipping test.");
-            return;
+            skip_void!("No Chromium-based browser found on system");
         }
     };
 

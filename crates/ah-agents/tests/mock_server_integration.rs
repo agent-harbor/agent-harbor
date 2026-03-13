@@ -33,6 +33,7 @@ use ah_agents::test_utils::start_mock_llm_api_server;
 use ah_agents::{AgentLaunchConfig, agent_by_name};
 use ah_core::agent_binary::AgentBinary;
 use ah_domain_types::AgentSoftware;
+use ci_skip_tracker::skip_if_binary_unavailable;
 use std::ffi::OsString;
 use std::path::Path;
 use std::{fs, thread, time};
@@ -111,8 +112,12 @@ fn setup_test_env(cmd: &mut std::process::Command) {
 /// Verifies that Claude can launch with a mock LLM API server, bypass onboarding, and process prompts successfully.
 #[cfg(feature = "claude")]
 #[tokio::test]
-#[ignore]
-async fn test_claude_with_mock_server() {
+async fn test_claude_with_mock_server() -> Result<(), Box<dyn std::error::Error>> {
+    skip_if_binary_unavailable!(
+        "claude",
+        "Mock server integration test requires claude binary"
+    );
+
     // Check if claude is available
     let agent_binary = AgentBinary::from_agent_type(&AgentSoftware::Claude)
         .expect("Claude binary not found in PATH");
@@ -239,13 +244,19 @@ async fn test_claude_with_mock_server() {
             );
         }
     }
+
+    Ok(())
 }
 
 /// Verifies that Codex can launch with a mock LLM API server, bypass onboarding, and process prompts successfully.
 #[cfg(feature = "codex")]
 #[tokio::test]
-#[ignore]
-async fn test_codex_with_mock_server() {
+async fn test_codex_with_mock_server() -> Result<(), Box<dyn std::error::Error>> {
+    skip_if_binary_unavailable!(
+        "codex",
+        "Mock server integration test requires codex binary"
+    );
+
     let overall_timeout = time::Duration::from_secs(60);
 
     tokio::time::timeout(overall_timeout, async {
@@ -409,4 +420,6 @@ async fn test_codex_with_mock_server() {
             overall_timeout.as_secs()
         )
     });
+
+    Ok(())
 }

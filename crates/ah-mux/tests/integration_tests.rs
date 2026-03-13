@@ -1155,10 +1155,12 @@ mod tests {
         /// per-test process isolation. The 11 kitty unit tests in kitty.rs::gui cover
         /// the same operations and pass under nextest.
         #[test]
-        #[ignore = "TestSession kitty startup fails under nextest process isolation — use just test-mux-kitty"]
         #[cfg(feature = "kitty")]
         #[serial_test::file_serial]
         fn test_kitty_comprehensive() {
+            skip_in_ci!(
+                "Kitty GUI test not runnable under nextest process isolation; use just test-mux-kitty"
+            );
             let log_file = init_tracing_with_file("kitty_comprehensive")
                 .expect("Failed to initialize tracing");
             let result = run_kitty_comprehensive_test();
@@ -1337,8 +1339,8 @@ mod tests {
     /// Verifies that terminal size measurement returns valid positive dimensions for both
     /// columns and rows.
     #[test]
-    #[ignore = "TODO: Add support for running this in GitHub Actions CI"]
     fn test_measure_terminal_size() {
+        skip_in_ci!("Terminal size measurement requires a real TTY, not available in CI");
         // This test just verifies the measurement function works
         let size = common::measure_terminal_size().unwrap();
         assert!(size.cols > 0);

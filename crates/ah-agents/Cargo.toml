@@ -82,6 +82,7 @@ path = "../ah-config-types"
 
 [dev-dependencies]
 ah-repo = { workspace = true }
+ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
@@ -91,6 +92,7 @@ serial_test = "3"
 tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }
+which = { workspace = true }
 
 [dependencies.ah-core]
 path = "../ah-core"
