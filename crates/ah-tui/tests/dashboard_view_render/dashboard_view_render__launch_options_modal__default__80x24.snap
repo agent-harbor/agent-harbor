@@ -1,6 +1,6 @@
 ---
 source: crates/ah-tui/tests/dashboard_view_render.rs
-assertion_line: 732
+assertion_line: 741
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -13,11 +13,11 @@ expression: snapshot
 ║│ │   Sandbox Profile           : disabled    │ t Launch in new tab          │ │║
 ║│ │   Working Copy Mode         : in-place    │ s Launch in split view       │ │║
 ║│ │   FS Snapshots              : disable     │ h Launch in horizontal split │ │║
-║╰─│   Starting Point            : auto        │ v Launch in vertical split   │ ╯║
-║  │   Devcontainer Path/Tag     :             │ ─ Focus variants             │  ║
-║──│   Allow Egress              : no          │ T Launch in new tab and focu │ l║
+║│ │   Starting Point            : auto        │ v Launch in vertical split   │ │║
+║│ │   Devcontainer Path/Tag     :             │ ─ Focus variants             │ │║
+║╰─│   Allow Egress              : no          │ T Launch in new tab and focu │ ╯║
 ║  │   Allow Containers          : no          │ S Launch in split view and f │  ║
-║  │   Allow VMs                 : no          │ H Launch in horizontal split │  ║
+║├─│   Allow VMs                 : no          │ H Launch in horizontal split │ ┤║
 ║  │   Allow Web Search          : no          │ V Launch in vertical split a │  ║
 ║  │                                           │                              │  ║
 ║  │ Agent Configuration                       │                              │  ║
