@@ -11,6 +11,7 @@ pub use version::{BuildInfo, build_info, version_string};
 
 pub mod acp;
 pub mod agent;
+pub mod ask;
 pub mod branch;
 pub mod cloud_coding;
 pub mod completions;
@@ -21,7 +22,10 @@ pub mod executor;
 pub mod gc;
 pub mod health;
 pub mod onboard;
+pub(crate) mod parallel_query;
+pub(crate) mod provider_discovery;
 pub mod repo;
+pub mod research_cmd;
 pub mod sandbox;
 pub mod show_execution;
 pub mod starting_points;
@@ -93,6 +97,10 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: Box<AgentCommands>,
     },
+    /// Ask AI a question (quick answer from chat services or local agents)
+    Ask(ask::AskArgs),
+    /// Deep research using AI (produces research documents)
+    Research(research_cmd::ResearchArgs),
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
         #[command(subcommand)]
@@ -231,6 +239,8 @@ impl Cli {
             Commands::Acp(_) => {}
             Commands::Task { .. } => {}
             Commands::Agent { .. } => {}
+            Commands::Ask(_) => {}
+            Commands::Research(_) => {}
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
             Commands::Onboard(_) => {}

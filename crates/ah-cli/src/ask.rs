@@ -1,0 +1,376 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah ask` — Quick answer from AI chat services and local agents.
+//!
+//! This module implements the top-level `ah ask` command, which queries AI
+//! services for quick answers. It supports multi-provider fan-out, thinking
+//! level control, and both browser-automated services and local agent CLIs.
+
+use crate::cloud_coding::{ChatService, ProviderResult};
+use crate::config::Config;
+use crate::parallel_query::{self, QueryConfig};
+use crate::provider_discovery::{self, SelectionMode};
+use ah_config_types::ask::{AskConfig, ThinkingLevel};
+use anyhow::{Context, Result};
+use clap::Args;
+use std::io::{self, Read};
+use tracing::debug;
+
+/// Arguments for the `ah ask` command.
+#[derive(Args, Clone)]
+#[command(
+    about = "Ask AI a question",
+    after_help = r#"EXAMPLES:
+    # Quick question
+    ah ask "What is Rust?"
+
+    # Use a specific service
+    ah ask --service claude "Explain monads"
+
+    # Fan out to all available services
+    ah ask --all "Compare Rust and Go"
+
+    # Enable extended thinking
+    ah ask --think "Prove that sqrt(2) is irrational"
+
+    # Read question from a file
+    ah ask --prompt-file question.md
+
+    # Pipe from stdin
+    cat brief.md | ah ask
+
+    # Also query local agents
+    ah ask --with-agents "How do I set up CI?"
+
+    # JSON output
+    ah ask --json "What is 2+2?"
+
+CONFIGURATION:
+    Settings in ~/.config/agent-harbor/config.toml:
+
+    [ask]
+    service-preference = ["chatgpt", "claude", "gemini", "grok"]
+    timeout = 120
+    stream = true
+    thinking-level = "instant"
+"#
+)]
+pub struct AskArgs {
+    /// Question to ask (positional argument).
+    #[arg(value_name = "QUESTION")]
+    pub question: Option<String>,
+
+    /// Read question from a file.
+    #[arg(long, value_name = "FILE", conflicts_with = "question")]
+    pub prompt_file: Option<std::path::PathBuf>,
+
+    /// Use a specific chat service, skipping auto-selection.
+    #[arg(long, value_name = "SERVICE")]
+    pub service: Option<ChatService>,
+
+    /// Fan out to ALL online chat services with configured browser profiles.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Also query local agents with active credentials.
+    #[arg(long)]
+    pub with_agents: bool,
+
+    /// Only query local agents (no browser-automated services).
+    #[arg(long, conflicts_with = "all", conflicts_with = "service")]
+    pub only_agents: bool,
+
+    /// Restrict to named services/agents (comma-separated).
+    #[arg(long, value_delimiter = ',', value_name = "SERVICES")]
+    pub include: Option<Vec<String>>,
+
+    /// Skip named services/agents (comma-separated).
+    #[arg(long, value_delimiter = ',', value_name = "SERVICES")]
+    pub exclude: Option<Vec<String>>,
+
+    /// Allow using services without an authenticated browser profile.
+    #[arg(long)]
+    pub allow_login: bool,
+
+    /// Request a specific model (service-dependent).
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// Browser profile for authentication.
+    #[arg(long, value_name = "NAME")]
+    pub browser_profile: Option<String>,
+
+    /// Per-service timeout in seconds (default: 120).
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout: Option<u64>,
+
+    /// Enable streaming output.
+    #[arg(long)]
+    pub stream: bool,
+
+    /// Disable streaming output.
+    #[arg(long, conflicts_with = "stream")]
+    pub no_stream: bool,
+
+    /// JSON output mode.
+    #[arg(long)]
+    pub json: bool,
+
+    /// Path to browser executable (bypasses Electron).
+    #[arg(long, value_name = "PATH")]
+    pub browser_executable: Option<std::path::PathBuf>,
+
+    // Thinking level flags (mutually exclusive)
+    /// Fast response, no extended thinking (default).
+    #[arg(long, group = "thinking")]
+    pub instant: bool,
+
+    /// Enable thinking / reasoning mode.
+    #[arg(long, group = "thinking")]
+    pub think: bool,
+
+    /// Extra thinking: higher reasoning budget.
+    #[arg(long, group = "thinking")]
+    pub xthink: bool,
+
+    /// Maximum reasoning depth (slowest but most capable).
+    #[arg(long, group = "thinking")]
+    pub deep_think: bool,
+}
+
+impl AskArgs {
+    /// Execute the `ah ask` command.
+    #[allow(clippy::disallowed_methods)]
+    pub async fn run(self, config: &Config) -> Result<()> {
+        let ask_config = config.ask().cloned().unwrap_or_default();
+
+        // Resolve question from positional arg, --prompt-file, or stdin
+        let question = self.resolve_question()?;
+
+        // Resolve thinking level
+        let _thinking_level = self.resolve_thinking_level(&ask_config);
+
+        // Resolve streaming
+        let stream = if self.stream {
+            true
+        } else if self.no_stream {
+            false
+        } else {
+            ask_config.stream_enabled()
+        };
+
+        // Resolve timeout
+        let timeout = self.timeout.unwrap_or_else(|| ask_config.timeout_or_default());
+
+        // Determine selection mode
+        let mode = if self.only_agents {
+            SelectionMode::OnlyAgents
+        } else if self.all {
+            SelectionMode::All
+        } else if let Some(service) = self.service {
+            SelectionMode::Specific(service)
+        } else {
+            SelectionMode::First
+        };
+
+        // Discover available providers
+        let browser_profile =
+            self.browser_profile.as_deref().or(ask_config.browser_profile.as_deref());
+
+        let chat_services = if matches!(mode, SelectionMode::OnlyAgents) {
+            Vec::new()
+        } else {
+            provider_discovery::discover_chat_services(browser_profile)
+        };
+
+        let agents = if self.with_agents || matches!(mode, SelectionMode::OnlyAgents) {
+            provider_discovery::discover_agents().await
+        } else {
+            Vec::new()
+        };
+
+        let service_pref = ask_config.service_preference_or_default();
+        let agent_pref = ask_config.agent_preference_or_default();
+
+        let providers = provider_discovery::select_providers(
+            chat_services,
+            agents,
+            &service_pref,
+            &agent_pref,
+            &mode,
+            self.with_agents,
+            self.include.as_deref(),
+            self.exclude.as_deref(),
+        );
+
+        if providers.is_empty() {
+            anyhow::bail!(
+                "No available providers found.\n\n\
+                 To set up a browser profile:\n  \
+                 ah agent setup-browser-profile\n\n\
+                 To use local agents:\n  \
+                 ah ask --only-agents \"your question\"\n\n\
+                 To allow guest/anonymous access:\n  \
+                 ah ask --allow-login \"your question\""
+            );
+        }
+
+        debug!(
+            providers = ?providers.iter().map(|p| p.name()).collect::<Vec<_>>(),
+            "Selected providers"
+        );
+
+        // Query providers
+        let query_config = QueryConfig {
+            timeout_secs: timeout,
+            stream,
+            browser_executable: self
+                .browser_executable
+                .clone()
+                .or(ask_config.browser_executable.clone()),
+            deep_research: false,
+        };
+
+        let results = parallel_query::query_parallel(&question, &providers, &query_config).await;
+
+        // Format and output results
+        if self.json {
+            self.output_json(&question, &results)?;
+        } else if results.len() == 1 {
+            self.output_single(&results[0])?;
+        } else {
+            self.output_multi(&results)?;
+        }
+
+        // Check if any provider had errors
+        let errors: Vec<_> = results.iter().filter(|r| r.error.is_some()).collect();
+        if errors.len() == results.len() {
+            anyhow::bail!("All providers failed");
+        }
+
+        Ok(())
+    }
+
+    /// Resolve the question from positional arg, file, or stdin.
+    fn resolve_question(&self) -> Result<String> {
+        // 1. Positional argument
+        if let Some(ref q) = self.question {
+            return Ok(q.clone());
+        }
+
+        // 2. --prompt-file
+        if let Some(ref path) = self.prompt_file {
+            let content = std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read prompt file: {}", path.display()))?;
+            if content.trim().is_empty() {
+                anyhow::bail!("Prompt file is empty: {}", path.display());
+            }
+            return Ok(content);
+        }
+
+        // 3. Stdin (when piped, not a TTY)
+        if !atty::is(atty::Stream::Stdin) {
+            let mut input = String::new();
+            io::stdin().read_to_string(&mut input).context("Failed to read from stdin")?;
+            if input.trim().is_empty() {
+                anyhow::bail!("No question provided via stdin");
+            }
+            return Ok(input);
+        }
+
+        // 4. No input provided
+        anyhow::bail!(
+            "No question provided.\n\n\
+             Usage:\n  \
+             ah ask \"What is Rust?\"\n  \
+             ah ask --prompt-file question.md\n  \
+             cat brief.md | ah ask"
+        );
+    }
+
+    /// Resolve the thinking level from flags and config.
+    fn resolve_thinking_level(&self, config: &AskConfig) -> ThinkingLevel {
+        if self.deep_think {
+            ThinkingLevel::DeepThink
+        } else if self.xthink {
+            ThinkingLevel::Xthink
+        } else if self.think {
+            ThinkingLevel::Think
+        } else if self.instant {
+            ThinkingLevel::Instant
+        } else {
+            config.thinking_level_or_default()
+        }
+    }
+
+    /// Output a single provider result directly to stdout.
+    #[allow(clippy::disallowed_methods)]
+    fn output_single(&self, result: &ProviderResult) -> Result<()> {
+        if let Some(ref err) = result.error {
+            anyhow::bail!("[{}] Error: {}", result.provider, err);
+        }
+        println!("{}", result.content);
+        Ok(())
+    }
+
+    /// Output multiple provider results with headers.
+    #[allow(clippy::disallowed_methods)]
+    fn output_multi(&self, results: &[ProviderResult]) -> Result<()> {
+        for (i, result) in results.iter().enumerate() {
+            if i > 0 {
+                println!();
+            }
+
+            // Header
+            let model_info = result.model.as_deref().unwrap_or("unknown");
+            let duration = result
+                .duration_ms
+                .map(|d| format!("{:.1}s", d as f64 / 1000.0))
+                .unwrap_or_else(|| "?".to_string());
+
+            println!(
+                "[{}] ({}, {})",
+                capitalize(&result.provider),
+                model_info,
+                duration
+            );
+            println!("{}", "\u{2500}".repeat(40));
+
+            if let Some(ref err) = result.error {
+                println!("Error: {}", err);
+            } else {
+                println!("{}", result.content);
+            }
+        }
+        Ok(())
+    }
+
+    /// Output results in JSON format.
+    #[allow(clippy::disallowed_methods)]
+    fn output_json(&self, question: &str, results: &[ProviderResult]) -> Result<()> {
+        let json = serde_json::json!({
+            "question": question,
+            "results": results.iter().map(|r| {
+                serde_json::json!({
+                    "provider": r.provider,
+                    "content": r.content,
+                    "model": r.model,
+                    "duration_ms": r.duration_ms,
+                    "error": r.error,
+                })
+            }).collect::<Vec<_>>()
+        });
+        println!("{}", serde_json::to_string_pretty(&json)?);
+        Ok(())
+    }
+}
+
+/// Capitalize the first letter of a string.
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+    }
+}

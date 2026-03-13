@@ -7,6 +7,7 @@
 //! configurations using Serde flattening. Configuration is loaded once at
 //! application startup and distributed to subsystems as typed objects.
 
+use ah_config_types::ask::AskConfig;
 use ah_config_types::repositories::RepositoriesConfig;
 use ah_config_types::research::ResearchConfig;
 use ah_config_types::sandbox::SandboxConfig;
@@ -66,6 +67,10 @@ pub struct Config {
     /// Research/ask-expert configuration.
     /// See `ah agent ask-expert --help` for usage details.
     pub research: Option<ResearchConfig>,
+
+    /// Ask command configuration.
+    /// See `ah ask --help` for usage details.
+    pub ask: Option<AskConfig>,
 
     /// Starting-point configuration for session workspace persistence.
     ///
@@ -225,6 +230,11 @@ impl Config {
         self.research.as_ref()
     }
 
+    /// Get ask command configuration
+    pub fn ask(&self) -> Option<&AskConfig> {
+        self.ask.as_ref()
+    }
+
     /// Get starting-point configuration
     pub fn starting_point(&self) -> Option<&StartingPointConfig> {
         self.starting_point.as_ref()
@@ -359,7 +369,14 @@ mod tests {
                 stream: Some(true),
                 browser_executable: None,
                 deep_research: None,
+                service_preference: None,
+                agent_preference: None,
+                output_dir: None,
+                filename_template: None,
+                allow_login: None,
+                thinking_level: None,
             }),
+            ask: None,
             starting_point: None,
         };
 
