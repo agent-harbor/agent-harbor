@@ -112,7 +112,6 @@ fn setup_test_env(cmd: &mut std::process::Command) {
 /// Verifies that Claude can launch with a mock LLM API server, bypass onboarding, and process prompts successfully.
 #[cfg(feature = "claude")]
 #[tokio::test]
-#[ignore = "Mock LLM API server (llm-api-proxy --test-server) fails to start; needs investigation"]
 async fn test_claude_with_mock_server() -> Result<(), Box<dyn std::error::Error>> {
     skip_if_binary_unavailable!(
         "claude",
@@ -133,7 +132,7 @@ async fn test_claude_with_mock_server() -> Result<(), Box<dyn std::error::Error>
     // when using a custom HOME directory
 
     // Start mock server with claude tools profile and basic scenario
-    let port = 18081;
+    let port = find_free_port();
     let scenario_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/scenarios/mock-agent/basic_timeline_scenario.yaml"
@@ -252,7 +251,6 @@ async fn test_claude_with_mock_server() -> Result<(), Box<dyn std::error::Error>
 /// Verifies that Codex can launch with a mock LLM API server, bypass onboarding, and process prompts successfully.
 #[cfg(feature = "codex")]
 #[tokio::test]
-#[ignore = "Mock LLM API server (llm-api-proxy --test-server) fails to start; needs investigation"]
 async fn test_codex_with_mock_server() -> Result<(), Box<dyn std::error::Error>> {
     skip_if_binary_unavailable!(
         "codex",

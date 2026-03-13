@@ -19,10 +19,14 @@ pub fn start_mock_llm_api_server(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/llm-api-proxy");
 
     Command::new(proxy_binary)
-        .arg("--test-server")
+        .arg("test-server")
+        .arg("--port")
         .arg(port.to_string())
+        .arg("--scenario-file")
         .arg(scenario_path)
+        .arg("--agent-type")
         .arg(agent_binary.tools_profile())
+        .arg("--agent-version")
         .arg(&agent_binary.version)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -41,10 +45,14 @@ pub async fn start_mock_llm_api_server_async(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/llm-api-proxy");
 
     tokio::process::Command::new(proxy_binary)
-        .arg("--test-server")
+        .arg("test-server")
+        .arg("--port")
         .arg(port.to_string())
+        .arg("--scenario-file")
         .arg(scenario_path)
+        .arg("--agent-type")
         .arg(agent_binary.tools_profile())
+        .arg("--agent-version")
         .arg(&agent_binary.version)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
