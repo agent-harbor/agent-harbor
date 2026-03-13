@@ -7,7 +7,6 @@
 
 use ah_core::task_manager::SessionEvent;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
-use ci_skip_tracker::skip_in_ci;
 use serde_json::Value;
 use std::{path::PathBuf, process::Command};
 
@@ -172,12 +171,6 @@ fn acp_round_trip_json_normalized() {
 /// acp-client, which should include rendered messages from AgentMessageChunk events.
 #[test]
 fn acp_round_trip_recording() {
-    // TODO: Fix mock-agent to ensure llmResponse events are sent before session ends.
-    // The scenario's llmResponse section should generate AgentMessageChunk events
-    // with content "round trip start" and "round trip done", but these are not
-    // appearing in the captured output.
-    skip_in_ci!("mock-agent llmResponse events not reaching client - needs investigation");
-
     if cfg!(windows) {
         return;
     }

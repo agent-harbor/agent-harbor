@@ -1978,14 +1978,14 @@ impl AgentActivitySource<SessionEvent> for AcpAgentSession {
 
         async move {
             loop {
+                // Check if events are available (drain buffer before considering ended)
+                if !event_buffer.lock().await.is_empty() {
+                    return true;
+                }
+
                 // Check if ended
                 if *ended.lock().await {
                     return false;
-                }
-
-                // Check if events are available
-                if !event_buffer.lock().await.is_empty() {
-                    return true;
                 }
 
                 // Wait for notification
