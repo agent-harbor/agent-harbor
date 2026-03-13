@@ -1452,11 +1452,23 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn scenarios_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests")
+            .join("scenarios")
+    }
+
     /// Tests RestTaskHarness builder sets timeout and working directory in simulation mode.
     #[tokio::test]
     async fn test_rest_task_harness_simulation_mode() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {
@@ -1537,7 +1549,7 @@ mod tests {
     #[tokio::test]
     async fn test_rest_server_spawning() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {

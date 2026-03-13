@@ -18,6 +18,19 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
+/// Get the path to the test scenarios directory
+fn scenarios_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("scenarios")
+}
+
 /// Initialize tracing for tests
 fn init_tracing() {
     let _ = FmtSubscriber::builder()
@@ -37,7 +50,7 @@ async fn test_rest_task_harness_simple_text() {
     }
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+    let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
     // Skip if scenario doesn't exist
     if !scenario_path.exists() {
@@ -84,7 +97,7 @@ async fn test_rest_task_harness_tool_call() {
     }
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let scenario_path = PathBuf::from("tests/scenarios/e2e/tool_read_file.yaml");
+    let scenario_path = scenarios_dir().join("e2e").join("tool_read_file.yaml");
 
     // Skip if scenario doesn't exist
     if !scenario_path.exists() {
@@ -131,7 +144,7 @@ async fn test_rest_server_spawning() {
     }
 
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
-    let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+    let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
     // Skip if scenario doesn't exist
     if !scenario_path.exists() {

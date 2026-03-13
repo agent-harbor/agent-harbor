@@ -38,6 +38,19 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tracing::info;
 
+/// Get the path to the test scenarios directory
+fn scenarios_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("scenarios")
+}
+
 /// Initialize tracing for test output
 fn init_tracing() {
     let _ = tracing_subscriber::fmt()
@@ -156,7 +169,7 @@ async fn test_with_spawn_mode_builder() -> Result<()> {
     let temp_dir = TempDir::new()?;
 
     // Test simulation mode via with_spawn_mode
-    let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+    let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
     if scenario_path.exists() {
         let harness = RestTaskHarnessBuilder::with_spawn_mode(SpawnMode::simulation(scenario_path))
             .working_dir(temp_dir.path().to_path_buf())
