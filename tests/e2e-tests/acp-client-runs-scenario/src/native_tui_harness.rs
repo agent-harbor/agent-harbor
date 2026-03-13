@@ -1756,11 +1756,23 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn scenarios_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("tests")
+            .join("scenarios")
+    }
+
     /// Tests NativeTuiHarnessBuilder sets agent type and timeout.
     #[tokio::test]
     async fn test_native_tui_harness_builder() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {
@@ -1790,7 +1802,7 @@ mod tests {
     #[tokio::test]
     async fn test_mock_agent_not_supported() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {
@@ -1818,7 +1830,7 @@ mod tests {
     #[tokio::test]
     async fn test_native_tui_harness_builder_with_recorder() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {
@@ -1850,7 +1862,7 @@ mod tests {
     #[tokio::test]
     async fn test_native_tui_harness_recorder_disabled_by_default() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {
@@ -1875,7 +1887,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_agent_command_string_claude_code() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {
@@ -1905,7 +1917,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_agent_command_string_codex() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {
@@ -1934,7 +1946,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_agent_command_string_goose() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {
@@ -1965,7 +1977,7 @@ mod tests {
     #[tokio::test]
     async fn test_build_agent_command_string_mock_agent_fails() -> Result<()> {
         let temp_dir = TempDir::new()?;
-        let scenario_path = PathBuf::from("tests/scenarios/e2e/simple_text.yaml");
+        let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
         // Skip if scenario doesn't exist
         if !scenario_path.exists() {
