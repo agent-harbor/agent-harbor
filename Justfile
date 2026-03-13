@@ -510,6 +510,32 @@ user-setup:
     IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
 
     if [ -z "$IDENTITIES" ]; then
+        # Check if certificates exist but are invalid (missing intermediate cert).
+        # This commonly happens when a new Apple Development certificate is created
+        # but the Apple WWDR G3 intermediate certificate is not in the keychain.
+        ALL_IDENTITIES=$(security find-identity -p codesigning 2>/dev/null || true)
+        if echo "$ALL_IDENTITIES" | grep -q '"Apple Development'; then
+            echo "⚠️  Found Apple Development certificate(s) but they are not valid."
+            echo "   Installing Apple WWDR G3 intermediate certificate..."
+            WWDR_CERT=$(mktemp /tmp/AppleWWDRCAG3.XXXXXX.cer)
+            if curl -sfSL -o "$WWDR_CERT" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer; then
+                security add-certificates "$WWDR_CERT" 2>/dev/null || true
+                rm -f "$WWDR_CERT"
+                echo "✅ Intermediate certificate installed."
+                echo ""
+                # Re-check for valid identities
+                IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+            else
+                rm -f "$WWDR_CERT"
+                echo "❌ Failed to download WWDR certificate."
+                echo "   Download manually from: https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer"
+                echo "   Then run: security add-certificates AppleWWDRCAG3.cer"
+                exit 1
+            fi
+        fi
+    fi
+
+    if [ -z "$IDENTITIES" ]; then
         echo "❌ No valid codesigning identities found in your keychain."
         echo ""
         echo "To create one:"
@@ -595,6 +621,45 @@ user-setup:
     echo ""
     echo "📝 Written to $CONFIG_FILE:"
     echo "   CODESIGN_IDENTITY=$SHA1"
+
+    # ---- Verify provisioning profiles ----
+    # Xcode 16+ stores profiles in a new directory with UUID-based filenames.
+    # The build system searches by the profile's internal Name field.
+    echo ""
+    echo "🔍 Checking for provisioning profiles..."
+
+    PROFILE_DIRS=(
+        "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+        "$HOME/Library/MobileDevice/Provisioning Profiles"
+    )
+    FOUND_PROFILE=false
+    for dir in "${PROFILE_DIRS[@]}"; do
+        if [ -d "$dir" ]; then
+            for f in "$dir"/*.provisionprofile; do
+                [ -f "$f" ] || continue
+                pname=$(security cms -D -i "$f" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)
+                if [ -n "$pname" ]; then
+                    FOUND_PROFILE=true
+                    break 2
+                fi
+            done
+        fi
+    done
+
+    if [ "$FOUND_PROFILE" = true ]; then
+        echo "✅ Provisioning profiles found."
+    else
+        echo "⚠️  No provisioning profiles found."
+        echo ""
+        echo "   To install profiles, either:"
+        echo "   a) Open the Xcode project with automatic signing:"
+        echo "      just setup-agent-harbor-xcode"
+        echo "      Then open in Xcode, select team 22N368X833, enable automatic signing."
+        echo "   b) Download from the Apple Developer portal and double-click to install."
+        echo ""
+        echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+    fi
+
     echo ""
     echo "💡 Run 'direnv reload' or re-enter the directory to pick up the new value."
     echo "   Then you can build with: just build-fskit-test-host"
@@ -2424,8 +2489,7 @@ build-fskit-test-host-release-dev:
         -e 's/{{ "$" }}(MACOSX_DEPLOYMENT_TARGET)/15.4/g' \
         "apps/macos/AgentHarbor/AgentHarbor/Info.plist" > "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Info.plist"
     @echo "📦 Embedding provisioning profile..."
-    @cp "$HOME/Library/MobileDevice/Provisioning Profiles/{{ APPLE_PROVISIONING_PROFILE }}.provisionprofile" \
-        "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/embedded.provisionprofile"
+    @./scripts/find-provisioning-profile.sh --copy-to "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/embedded.provisionprofile" {{ APPLE_PROVISIONING_PROFILE }}
     @echo "🧹 Removing existing signature from extension..."
     @codesign --remove-signature "apps/macos/AgentHarbor/.build/arm64-apple-macosx/release/AgentHarborFSKitTestHost.app/Contents/Extensions/AgentFSKitExtension.appex" || true
     @echo "🔐 Signing extension bundle with Apple Development certificate..."

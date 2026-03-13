@@ -86,8 +86,15 @@ The simplest approach is to run the automated setup:
 just user-setup
 ```
 
-This detects your Apple Development certificate and writes the SHA-1 fingerprint
-to `~/.config/agent-harbor-dev/env`. After running it, reload direnv:
+This will:
+
+- Install the Apple WWDR G3 intermediate certificate if your certificate
+  appears invalid (common on fresh machines)
+- Detect your Apple Development certificate and write the SHA-1 fingerprint
+  to `~/.config/agent-harbor-dev/env`
+- Verify that provisioning profiles are installed
+
+After running it, reload direnv:
 
 ```bash
 direnv reload
@@ -138,8 +145,9 @@ A provisioning profile ties together:
 5. Xcode will create/update a development provisioning profile that includes
    your certificate and the required entitlements.
 
-> This is useful for one-off Xcode GUI builds but the `Justfile` SwiftPM-based
-> builds use **manual** signing (see Option B).
+The build system searches for profiles by their internal Name field across
+the standard Xcode profile directories, so no manual file copying or
+renaming is needed.
 
 ### Option B: Manual Signing (required for `just build-agent-harbor`)
 
@@ -157,8 +165,8 @@ You may also need a provisioning profile:
    certificate to it, then click **Save** / **Generate**.
 3. Download the updated profile. For macOS the file will have a
    `.provisionprofile` extension.
-4. Double-click to install it, or place it in
-   `~/Library/MobileDevice/Provisioning Profiles/`.
+4. Double-click to install it. Xcode will place it in the correct directory
+   automatically.
 
 ### How the Build System Finds Your Identity
 
@@ -224,6 +232,14 @@ error: /path/to/AgentHarbor.app: No identity found
 Your keychain does not contain a certificate matching the signing identity.
 Run `security find-identity -v -p codesigning` and verify you have a valid
 Apple Development certificate. If not, repeat Step 3.
+
+### "0 valid identities found" but certificate exists
+
+If `security find-identity -p codesigning` (without `-v`) shows your
+certificate but `security find-identity -v -p codesigning` shows 0, the
+Apple WWDR G3 intermediate certificate is missing from your keychain.
+Run `just user-setup` — it will detect this and install the intermediate
+certificate automatically.
 
 ### "Profile doesn't include signing certificate"
 

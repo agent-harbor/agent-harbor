@@ -907,8 +907,8 @@ jobs:
           echo "PEM certificate extracted to $CERT_DIR/"
           echo "Imported signing identity: $SIGNING_IDENTITY"
 
-      # Provisioning profiles must be placed in the standard macOS location so
-      # that codesign and Xcode can discover them during the build.
+      # Provisioning profiles are placed in the Xcode 16+ standard directory.
+      # (The legacy ~/Library/MobileDevice/Provisioning Profiles/ is deprecated.)
       # The profiles are optional - if secrets are not configured, the build
       # will succeed but without embedded provisioning profiles (development mode).
       - name: Install Provisioning Profiles
@@ -916,12 +916,13 @@ jobs:
           PROFILE_APP: ${{ secrets.PROVISION_PROFILE_APP }}
           PROFILE_EXT: ${{ secrets.PROVISION_PROFILE_EXTENSION }}
         run: |
-          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          PROFILE_DIR=~/Library/Developer/Xcode/UserData/Provisioning\ Profiles
+          mkdir -p "$PROFILE_DIR"
 
           # Install host app profile if secret is configured
           if [[ -n "$PROFILE_APP" ]]; then
             echo "$PROFILE_APP" | base64 --decode \
-                > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile
+                > "$PROFILE_DIR"/AgentHarbor.provisionprofile
             echo "Installed host app provisioning profile"
           else
             echo "Skipping host app profile (PROVISION_PROFILE_APP secret not configured)"
@@ -930,7 +931,7 @@ jobs:
           # Install extension profile if secret is configured
           if [[ -n "$PROFILE_EXT" ]]; then
             echo "$PROFILE_EXT" | base64 --decode \
-                > ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile
+                > "$PROFILE_DIR"/AgentHarborFS.provisionprofile
             echo "Installed FSKit extension provisioning profile"
           else
             echo "Skipping extension profile (PROVISION_PROFILE_EXTENSION secret not configured)"
@@ -1014,8 +1015,8 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           # Skip codesign in the FSKit extension build script.
           SKIP_CODESIGN: 1
-          PROVISION_PROFILE_APP: ~/Library/MobileDevice/Provisioning Profiles/AgentHarbor.provisionprofile
-          PROVISION_PROFILE_EXTENSION: ~/Library/MobileDevice/Provisioning Profiles/AgentHarborFS.provisionprofile
+          PROVISION_PROFILE_APP: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarbor.provisionprofile
+          PROVISION_PROFILE_EXTENSION: ~/Library/Developer/Xcode/UserData/Provisioning Profiles/AgentHarborFS.provisionprofile
         run: |
           # Build all prerequisites
           nix develop --accept-flake-config -c just electron-build-webui
@@ -1270,8 +1271,8 @@ jobs:
           rm -rf "$CERT_DIR" || true
           rm -f ~/private_keys/AuthKey.p8 || true
           # Remove provisioning profiles (may not exist if secrets weren't configured)
-          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
-          rm -f ~/Library/MobileDevice/Provisioning\ Profiles/AgentHarborFS.provisionprofile || true
+          rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarbor.provisionprofile || true
+          rm -f ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/AgentHarborFS.provisionprofile || true
 
   # --------------------------------------------------------------------------
   # Verify Linux Packages in Containers
