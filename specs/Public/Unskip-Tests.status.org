@@ -1,0 +1,288 @@
+#+TITLE: Unskip Tests Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: All milestones complete. Remaining work: fix acp_round_trip_recording skip_in_ci! misuse (see References)
+  :last_updated: 2026-03-13
+  :current_milestone: M3
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Re-enable skipped tests by replacing #[ignore] with runtime capability probes, removing AH_TEST_REAL_AGENT gating, and fixing small bugs that keep tests disabled
+  :related_specs: [[file:Status-Files.md][Status-Files.md]]
+  :END:
+
+  The codebase has accumulated tests that are skipped via =#[ignore]= or
+  =AH_TEST_REAL_AGENT= env vars, but could run automatically on machines that
+  have the required capabilities. Our convention is:
+
+  - =#[ignore]= — only for tests that are fundamentally broken or not yet implemented
+  - =skip_in_ci!= / =skip_if_binary_unavailable!= / =skip!= — for environment-dependent skips,
+    giving visibility via =.ci-skipped-tests/= tracking
+  - =#[cfg(...)]= — for platform-specific tests
+
+  Tests should probe for their actual requirements (FUSE, binaries, daemons)
+  rather than blanket-skipping in CI.
+
+* Milestones
+
+** M0: Convert environment-dependent #[ignore] to runtime skip macros
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Six tests use =#[ignore]= but work on machines with the right binaries or TTY.
+   Convert them to skip macros so they run automatically where possible.
+
+*** Deliverables
+    - [X] =test_claude_with_mock_server=: remove =#[ignore]=, add =skip_if_binary_unavailable!("claude", ...)=, change return type to =Result=
+    - [X] =test_codex_with_mock_server=: remove =#[ignore]=, add =skip_if_binary_unavailable!("codex", ...)=, change return type to =Result=
+    - [X] =test_kitty_comprehensive=: remove =#[ignore]=, add =skip_in_ci!(...)= to match wezterm/tilix/tmux/screen/zellij sibling tests
+    - [X] =test_measure_terminal_size=: remove =#[ignore]=, add =skip_in_ci!(...)=
+    - [X] =test_browser_executable_chromium_integration=: remove =#[ignore]=, convert internal =println!= + =return= (after =find_browser_executable()= returns =None=) to =skip_void!(...)= for skip tracking
+    - [X] =test_browser_executable_full_workflow=: same pattern as above
+
+*** Verification
+    - test_name: test_claude_with_mock_server
+      file: crates/ah-agents/tests/mock_server_integration.rs
+      description: Runs Claude against a mock LLM server; skips gracefully if claude binary absent
+      status: passing
+
+    - test_name: test_codex_with_mock_server
+      file: crates/ah-agents/tests/mock_server_integration.rs
+      description: Runs Codex against a mock LLM server; skips gracefully if codex binary absent
+      status: passing
+
+    - test_name: test_kitty_comprehensive
+      file: crates/ah-mux/tests/integration_tests.rs
+      description: Kitty GUI test; skips in CI like sibling multiplexer tests
+      status: passing
+
+    - test_name: test_measure_terminal_size
+      file: crates/ah-mux/tests/integration_tests.rs
+      description: Terminal size measurement via ioctl; skips in CI where no TTY is attached
+      status: passing
+
+    - test_name: test_browser_executable_chromium_integration
+      file: tests/e2e-tests/ask-expert-integration/tests/browser_executable_tests.rs
+      description: Browser executable integration; skips if no Chromium-based browser found
+      status: passing
+
+    - test_name: test_browser_executable_full_workflow
+      file: tests/e2e-tests/ask-expert-integration/tests/browser_executable_tests.rs
+      description: Full browser workflow; skips if no Chromium-based browser found
+      status: passing
+
+*** Key Source Files
+    - crates/ah-agents/tests/mock_server_integration.rs - Mock server integration tests for claude/codex
+    - crates/ah-mux/tests/integration_tests.rs - Terminal multiplexer integration tests
+    - tests/e2e-tests/ask-expert-integration/tests/browser_executable_tests.rs - Browser executable tests
+
+** M1: Replace blanket skip_in_ci! with FUSE/daemon capability probes
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   FUSE tests currently use =skip_in_ci!("FUSE not available in CI")= combined
+   with =require_fuse_or_skip()= (which panics on Linux if FUSE is missing).
+   Replace with capability probes using =skip_void!= / =skip!= so tests auto-run
+   wherever FUSE IS available — including CI runners that happen to have FUSE.
+
+   The key change: =require_fuse_or_skip()= currently panics on Linux when FUSE
+   is absent. Refactor it to return =Option<String>= (skip reason) instead, then
+   callers use =skip_void!= for tracked skipping. Remove the now-redundant
+   =skip_in_ci!= calls.
+
+   Apply the same pattern to =check_daemon_binaries_available()= in branch
+   integration tests and stress tests — it already returns =Option<String>=
+   but callers use =warn! + return= without tracking.
+
+*** Deliverables
+    - [X] Refactor =require_fuse_or_skip()= in =crates/agentfs/src/modes/fuse.rs= (line 801): change return type to =Option<String>=, replace =panic!= on Linux and =warn! + return= on macOS with returning =Some(reason)=
+    - [X] Update the 4 FUSE integration tests in =fuse.rs= (=test_fuse_mode_standalone_setup_teardown= at line 845, =test_fuse_mode_execute_command= at 903, =test_fuse_mode_file_operations= at ~955, =test_fuse_mode_teardown_idempotent= at ~1023): remove =skip_in_ci_async!=, add =if let Some(reason) = require_fuse_or_skip() { skip_void!(&reason); }=
+    - [X] Update =test_find_fuse_host_binary= (line 744): remove =skip_in_ci!=; the test already handles the not-built case gracefully via =Err(_) => {}=
+    - [X] Update =crates/agentfs/tests/branch_integration_tests.rs= (=test_e2e_branch_workflow= line 104, =test_multi_branch_concurrent_access= line ~354): remove =skip_in_ci!=, convert =check_daemon_binaries_available()= caller from =warn! + return= to =skip_void!= for tracked skipping
+    - [X] Update =crates/agentfs-concurrency-stress-tests/tests/smoke.rs= (=test_basic_concurrent_operations= line ~327, =test_branch_isolation= line ~445): same pattern — remove =skip_in_ci!=, use =skip_void!= with =check_daemon_binaries_available()=
+    - [X] Update =crates/ah-cli/src/sandbox.rs= tests (~lines 3463, 3719) that skip with ="filesystem snapshot providers not available in CI"= / ="AgentFS harness not available in CI"= — replace with actual daemon/binary probes using skip macros
+
+*** Verification
+    - test_name: test_fuse_mode_standalone_setup_teardown
+      file: crates/agentfs/src/modes/fuse.rs
+      description: FUSE mode setup/teardown; now probes for FUSE instead of blanket CI skip
+      status: passing
+
+    - test_name: test_fuse_mode_execute_command
+      file: crates/agentfs/src/modes/fuse.rs
+      description: FUSE mode command execution; probes for FUSE capability
+      status: passing
+
+    - test_name: test_e2e_branch_workflow
+      file: crates/agentfs/tests/branch_integration_tests.rs
+      description: Branch workflow with FUSE; probes for daemon binaries instead of CI skip
+      status: passing
+
+    - test_name: test_basic_concurrent_operations
+      file: crates/agentfs-concurrency-stress-tests/tests/smoke.rs
+      description: Concurrent FUSE operations; probes for daemon binaries instead of CI skip
+      status: passing
+
+*** Key Source Files
+    - crates/agentfs/src/modes/fuse.rs - FUSE mode implementation and integration tests; =require_fuse_or_skip()= at line 801, =fuse_available()= at 777, =fuse_host_available()= at 792
+    - crates/agentfs/tests/branch_integration_tests.rs - Branch integration tests requiring FUSE
+    - crates/agentfs-concurrency-stress-tests/src/daemon_harness.rs - =check_daemon_binaries_available()= at line 449 (already returns =Option<String>=)
+    - crates/agentfs-concurrency-stress-tests/tests/smoke.rs - Stress test smoke tests
+    - crates/ah-cli/src/sandbox.rs - Sandbox tests with FS snapshot provider checks
+
+** M2: Remove AH_TEST_REAL_AGENT gating
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Tests in =rest_harness_real_agent.rs= are gated behind =AH_TEST_REAL_AGENT=1=.
+   The mock-agent tests can't work as-is because mock-agent requires =--scenario=
+   (there is no echo mode — it bails with ="--scenario is required"=). Fix by
+   providing a basic scenario and converting to =skip_if_binary_unavailable!=.
+
+   For =rest_api_sandbox_matrix.rs=, =AH_TEST_REAL_AGENTS= gates are similarly
+   replaced with binary availability checks.
+
+*** Deliverables
+    - [X] Create =tests/scenarios/e2e/echo_response.yaml= — a minimal mock-agent scenario that accepts any prompt and returns a simple response with a few ACP events
+    - [X] Update =test_mock_agent_real_mode_execution= (line 206): remove =AH_TEST_REAL_AGENT= check, add =skip_if_binary_unavailable!("mock-agent", ...)=, pass =--scenario echo_response.yaml=
+    - [X] Update =test_real_agent_file_operations= (line 249): same pattern
+    - [X] Update =test_real_agent_timeout_handling= (line 293): same pattern (keep short timeout to test timeout behavior)
+    - [X] Update =test_real_agent_multi_turn= (line 390): same pattern
+    - [X] Update =test_opencode_real_agent= (line 338): remove =AH_TEST_REAL_AGENT= check, use =skip_if_binary_unavailable!("opencode-local", ...)= (this test genuinely needs the binary + LLM access)
+    - [X] Remove =should_run_real_agent_tests()= function (line 70) and all =AH_TEST_REAL_AGENT= references
+    - [X] Update =test_real_agents_via_acp_with_proxy= in =rest_api_sandbox_matrix.rs= (line 1662): remove =#[ignore]= and =AH_TEST_REAL_AGENTS= env check, add =skip_if_binary_unavailable!("llm-api-proxy", ...)=; the =caps.is_agent_available()= check already handles missing agent binaries
+    - [X] Update =test_real_agents_via_rest_api= in =rest_api_sandbox_matrix.rs= (~line 1970): remove =AH_TEST_REAL_AGENTS= env check, add =skip_if_binary_unavailable!("llm-api-proxy", ...)=
+
+*** Verification
+    - test_name: test_mock_agent_real_mode_execution
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_harness_real_agent.rs
+      description: Mock-agent real mode with scenario; skips if mock-agent binary absent
+      status: passing
+
+    - test_name: test_real_agent_file_operations
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_harness_real_agent.rs
+      description: Real agent file ops with scenario; skips if mock-agent binary absent
+      status: passing
+
+    - test_name: test_real_agent_timeout_handling
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_harness_real_agent.rs
+      description: Timeout handling with mock-agent; skips if mock-agent binary absent
+      status: passing
+
+    - test_name: test_real_agent_multi_turn
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_harness_real_agent.rs
+      description: Multi-turn conversation with mock-agent; skips if mock-agent binary absent
+      status: passing
+
+    - test_name: test_opencode_real_agent
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_harness_real_agent.rs
+      description: OpenCode real agent test; skips if opencode-local binary absent
+      status: passing
+
+    - test_name: test_real_agents_via_acp_with_proxy
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs
+      description: Real agents via ACP with proxy; skips if llm-api-proxy absent
+      status: passing
+
+    - test_name: test_real_agents_via_rest_api
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs
+      description: Real agents via REST API; skips if llm-api-proxy absent
+      status: passing
+
+*** Key Source Files
+    - tests/e2e-tests/acp-client-runs-scenario/tests/rest_harness_real_agent.rs - Real agent mode tests; =should_run_real_agent_tests()= at line 70
+    - tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs - Sandbox matrix tests; =test_real_agents_via_acp_with_proxy= at line 1662, =test_real_agents_via_rest_api= at ~1970
+    - crates/mock-agent/src/main.rs - Mock agent binary (requires =--scenario=, bails without it at line 97)
+
+** M3: Fix skipped test bugs to re-enable
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+   Three independent fixes that re-enable currently-ignored tests.
+
+*** Deliverables
+    - [X] Fix =test_sandboxed_terminal_with_network_enabled= (=crates/ah-agents/tests/sandbox_integration_tests.rs:339=): replace single =wget= call with a retry loop (e.g. =for i in 1 2 3; do wget ... && exit 0; sleep 2; done; exit 1=) to tolerate =slirp4netns= startup latency; remove =#[ignore]=
+    - [X] Fix =acp_terminal_only_scenario= (=crates/ah-rest-server/tests/acp_prompt_scenario.rs:123=): the test never sends =_ah/terminal/follow= or =_ah/terminal/detach= messages that the =terminal_only.yaml= scenario expects, causing it to stall. Add the required WebSocket sends at the right points; remove =#[ignore]=. Note: the skip reason mentions linger support, but =linger_after_timeline_secs: Some(1.0)= is already set — the real issue is the missing client messages.
+    - [X] Fix ACP transport session prompt rejection (=crates/ah-rest-server/src/acp/transport.rs:1713-1715=): add a status guard in =handle_session_prompt()= after fetching the session (line 1715) and before the context length check (line 1717) that rejects prompts to non-active sessions. Only =Queued=, =Provisioning=, =Running=, and =Resuming= should accept prompts. Apply same guard to =handle_session_prompt_stdio= (line 1787). Remove =#[ignore]= from =test_prompt_to_paused_session_returns_error= (line 118) and =test_prompt_to_cancelled_session_returns_error= (line 251)
+
+*** Verification
+    - test_name: test_sandboxed_terminal_with_network_enabled
+      file: crates/ah-agents/tests/sandbox_integration_tests.rs
+      description: Verifies network access works with allow_network=true in sandbox; retries wget to tolerate slirp4netns startup
+      status: passing
+
+    - test_name: acp_terminal_only_scenario
+      file: crates/ah-rest-server/tests/acp_prompt_scenario.rs
+      description: Terminal-only scenario with stdout/stderr events via WebSocket; now sends required follow/detach messages
+      status: passing
+
+    - test_name: test_prompt_to_paused_session_returns_error
+      file: crates/ah-rest-server/tests/session_prompt_rejection_tests.rs
+      description: Prompting a paused session via ACP is rejected with status guard
+      status: passing
+
+    - test_name: test_prompt_to_cancelled_session_returns_error
+      file: crates/ah-rest-server/tests/session_prompt_rejection_tests.rs
+      description: Prompting a cancelled session via ACP is rejected with status guard
+      status: passing
+
+*** Key Source Files
+    - crates/ah-agents/tests/sandbox_integration_tests.rs - Sandbox network test (line 339)
+    - crates/ah-rest-server/tests/acp_prompt_scenario.rs - ACP terminal scenario test (line 123)
+    - crates/ah-rest-server/tests/session_prompt_rejection_tests.rs - Session prompt rejection tests (lines 118, 251)
+    - crates/ah-rest-server/src/acp/transport.rs - ACP transport; =handle_session_prompt= at line 1683, =handle_session_prompt_stdio= at line 1787; =SessionStatus= enum in =crates/ah-rest-api-contract/src/types.rs:21=
+
+* References
+
+  Comprehensive inventory of all remaining skipped tests reviewed during this initiative.
+  Each entry documents the skip mechanism, reason, and why it should stay as-is.
+
+** Tests that should remain =#[ignore]= (fundamentally broken or not yet implemented)
+
+   - =test_t25_11_overlay_filesystem_semantics= (=crates/agentfs-e2e-tests/src/lib.rs:1907=) — architecturally broken in all environments: test process can't access the AgentFS overlay FS without the interposition shim. Fix requires running operations in a sandboxed child process with IPC coordination.
+   - =test_sandbox_blocks_ptrace_by_default= (=crates/sandbox-core/tests/acceptance_e2e.rs:794=) — seccomp notify handler not wired into =minimal_namespace_config()= yet. The test would trivially pass (ptrace works without seccomp), making it meaningless.
+   - =test_external_pty_inject_channel= (=crates/ah-recorder/src/passthrough_recorder.rs:1141=) — PTY timing coordination issue with =PassthroughRecorder= which is =!Send=. Functionality covered by =ah-cli= tests.
+   - 3x =ah-rest-server= task endpoint tests (=crates/ah-rest-server/tests/mock_server.rs:120,175,212=) — task API redesigned to session-centric; these tests call stub endpoints that return =NotImplemented=. Need rewrite or deletion.
+   - 3x =native_vs_agent_harbor= + 3x =strategy_selection= placeholder tests (=tests/e2e-tests/task-executor-integration/=) — pure stubs with no test logic (just =tracing::info!=). Keep =#[ignore]= until real logic is written.
+   - =test_prompt_to_completed_session_returns_error= and =test_prompt_to_failed_session_returns_error= (=session_prompt_rejection_tests.rs:584,612=) — require scenario playback to drive sessions to terminal states. The paused/cancelled variants (fixed in M3) use direct API calls to set status.
+   - =enter_in_draft_focuses_textarea_then_launches= (=crates/ah-tui/tests/prd_input_tests.rs:1190=) — pending implementation of Enter behavior parity with PRD.
+   - =test_sandbox_agentfs_daemon_reuse= (=crates/ah-cli/tests/sandbox_workspace_agentfs.rs:582=) — has both =#[ignore]= and redundant =skip_in_ci!= inside. The =#[ignore]= reason is correct: new sandbox design requires root privileges for chroot.
+
+** Tests that should remain =#[ignore]= (TUI PTY limitations)
+
+   - =ds011_draft_card_text_entry=, =settings_dialog_via_options_click=, =shift_enter_multiline_pty= (=crates/ah-tui/tests/dashboard_integration_tests.rs=) — =crossterm::event::read()= hangs indefinitely in PTY test environment. This is a fundamental limitation of how crossterm reads from stdin in test PTYs. Not an environment issue.
+   - =test_tui_initial_screen_golden=, =test_tui_interaction_scenario= (=crates/ah-tui/tests/scenario_render.rs:47,85=) — marked ="TODO: Fix test and re-enable in CI"=. These need =ah= binary + PTY + insta golden snapshots. Candidate for future investigation; may need =tui_testing= infrastructure fixes before they can be reliably re-enabled.
+
+** Tests that should remain =#[ignore]= (legitimately slow / opt-in)
+
+   - 4x =agentfs-concurrency-stress-tests= proptests (=crates/agentfs-concurrency-stress-tests/src/proptest_tests.rs=) — 100 cases x 60s timeout each; opt-in via =--ignored=. Also =proptest!= macro expansion prevents =skip_void!= from returning from the test function.
+   - 4x =ah-cli/src/task.rs= manual setup tests — ="requires manual setup and can hang indefinitely"=. Interactive human setup required.
+   - Benchmarks: =benchmark_extended_streaming_session=, =benchmark_memory_pressure= (=ah-cli=), =benchmark_workspace_terms_*= (=ah-core=) — long-running, opt-in.
+
+** Tests that should remain =#[ignore]= (infrastructure requirements)
+
+   - VM lifecycle tests: =darwin_lifecycle=, =windows_lifecycle= (require pre-built VMs + KVM), =test_ubuntu_enrollment= (CI timeout, needs KVM-capable runner).
+   - cgroup integration tests (8 tests in =ah-proc-contain=) — require cgroup v2 + root privileges.
+   - APFS snapshot test (=agentfs-backstore-macos=) — macOS APFS limitation.
+   - macOS FSKit tests (3 in =agentfs/src/modes/fskit.rs=) — require FSKit extension activated.
+
+** Tests that should remain =#[ignore]= (unimplemented features / real bugs)
+
+   - SSE reconnection tests (3 in =crates/ah-rest-client/tests/sse_reconnection_tests.rs=) — real bugs in =sse.rs= (no reconnection, no Last-Event-ID tracking, no backoff). Two tests use =panic!()= as body (stubs).
+   - NOT YET IMPLEMENTED: 5x idempotency key tests (=ah-rest-api-contract=), 4x SSE filtering tests (=ah-rest-server=), 2x tenant isolation tests (=ah-rest-server=), 4x filter bar tests (=ah-tui=).
+
+** Tests in vendor code (upstream, not ours to change)
+
+   - =vendor/codex/=: ~8 ignored tests (disabled tools, flaky, slow, live CLI smoke tests)
+   - =vendor/goose/=: 5 tests requiring real API keys
+   - =vendor/vt100/=: 4 quickcheck/fuzz tests
+
+** Misuse of =skip_in_ci!= (bug reason, not environment)
+
+   - =acp_round_trip_recording= (=crates/ah-cli/tests/acp_round_trip_e2e.rs:174=) — uses =skip_in_ci!("mock-agent llmResponse events not reaching client - needs investigation")=. The skip reason is a bug in mock-agent scenario timeline handling, not a CI environment limitation. Should either be fixed (mock-agent needs to send =llmResponse= events before closing the connection) or the skip reason should be corrected. Medium effort to fix.
