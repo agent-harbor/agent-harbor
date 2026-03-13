@@ -204,6 +204,7 @@ pub(crate) enum SelectionMode {
 }
 
 /// Select providers based on available services, preferences, and filters.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_providers(
     chat_services: Vec<(ChatService, DiscoveredProfile)>,
     agents: Vec<String>,

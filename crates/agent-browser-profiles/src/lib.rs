@@ -139,7 +139,6 @@ impl ProfileMetadata {
                     ),
                 })?;
             }
-
         }
 
         Ok(())

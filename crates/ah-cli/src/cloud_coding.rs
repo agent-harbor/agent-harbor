@@ -13,7 +13,7 @@ use agent_browser_profiles::{
     self, DiscoveredProfile, ProfileError, load_profile, resolve_profile_dir, resolve_profile_name,
 };
 use ah_config_types::research::{ResearchConfig, ResearchService};
-use ah_core::nodejs_interpreter::find_electron_binary;
+use ah_core::nodejs_interpreter::{ElectronLaunchConfig, find_electron_for_automation};
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -913,13 +913,17 @@ impl ElectronRpcClient {
     /// Spawn Electron in automation mode and create an RPC client.
     ///
     /// # Arguments
-    /// * `electron_path` - Path to the Electron binary
+    /// * `config` - Electron launch configuration (binary path and optional pre-args)
     /// * `profile_path` - Path to the browser profile directory
     pub(crate) fn spawn(
-        electron_path: &std::path::Path,
+        config: &ElectronLaunchConfig,
         profile_path: &std::path::Path,
     ) -> Result<Self> {
-        let child = Command::new(electron_path)
+        let mut cmd = Command::new(&config.binary_path);
+        for arg in &config.pre_args {
+            cmd.arg(arg);
+        }
+        let child = cmd
             .arg("--automation-mode")
             .arg(format!("--profile-path={}", profile_path.display()))
             .stdin(Stdio::piped())
@@ -929,7 +933,7 @@ impl ElectronRpcClient {
             .with_context(|| {
                 format!(
                     "Failed to spawn Electron at {}. Is the Agent Harbor GUI installed?",
-                    electron_path.display()
+                    config.binary_path.display()
                 )
             })?;
 
@@ -1436,16 +1440,17 @@ pub(crate) fn query_chat_service(
     let start = std::time::Instant::now();
 
     // Find Electron binary
-    let electron_path = ah_core::nodejs_interpreter::find_electron_binary().map_err(|e| {
+    let electron_config = find_electron_for_automation().map_err(|e| {
         anyhow!(
-            "Could not find Electron binary: {}\n\
-             The command requires the Agent Harbor GUI to be installed.",
+            "Could not find Electron: {}\n\
+             The command requires the Agent Harbor GUI to be installed,\n\
+             or to be run from a dev workspace with a built electron-app.",
             e
         )
     })?;
 
     // Spawn Electron RPC client
-    let mut client = ElectronRpcClient::spawn(&electron_path, profile_path)?;
+    let mut client = ElectronRpcClient::spawn(&electron_config, profile_path)?;
 
     // Wait for RPC server to be ready
     let ready_timeout = Duration::from_secs(30);
@@ -2114,19 +2119,19 @@ impl AskExpertArgs {
         }
 
         // Find Electron binary
-        let electron_path = find_electron_binary().map_err(|e| {
+        let electron_config = find_electron_for_automation().map_err(|e| {
             anyhow!(
-                "Could not find Electron binary: {}\n\n\
-                 The ask-expert command requires the Agent Harbor GUI to be installed.\n\
-                 Please install the GUI application or ensure Electron is available.",
+                "Could not find Electron: {}\n\n\
+                 The ask-expert command requires the Agent Harbor GUI to be installed,\n\
+                 or to be run from a dev workspace with a built electron-app.",
                 e
             )
         })?;
 
-        debug!(electron_path = %electron_path.display(), "Found Electron binary");
+        debug!(electron_path = %electron_config.binary_path.display(), "Found Electron binary");
 
         // Spawn Electron RPC client
-        let mut client = ElectronRpcClient::spawn(&electron_path, &profile.path)?;
+        let mut client = ElectronRpcClient::spawn(&electron_config, &profile.path)?;
 
         // Wait for RPC server to be ready
         let ready_timeout = Duration::from_secs(30);

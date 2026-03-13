@@ -85,6 +85,28 @@ pub enum NodejsInterpreterError {
 pub type Result<T> = std::result::Result<T, NodejsInterpreterError>;
 
 // =============================================================================
+// ElectronLaunchConfig (for GUI automation mode)
+// =============================================================================
+
+/// Configuration for launching Electron in automation mode.
+///
+/// In an installed environment, the Electron binary is the packaged Agent Harbor
+/// app and needs no extra arguments. In a dev workspace, the Electron binary
+/// comes from `node_modules/electron/dist/` and requires the app directory
+/// (`electron-app/`) as a leading argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElectronLaunchConfig {
+    /// Path to the Electron binary.
+    pub binary_path: PathBuf,
+
+    /// Arguments to insert before `--automation-mode`.
+    ///
+    /// In dev mode this contains the path to the `electron-app/` directory.
+    /// In installed mode this is empty.
+    pub pre_args: Vec<String>,
+}
+
+// =============================================================================
 // NodejsCommand
 // =============================================================================
 
@@ -364,6 +386,212 @@ fn expected_electron_paths_help() -> String {
         .map(|p| format!("  - {}", p.display()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+// =============================================================================
+// Electron for Automation Mode
+// =============================================================================
+
+/// Find the Electron binary for GUI automation mode.
+///
+/// This is the main entry point for the `ah ask`, `ah research`, and
+/// `ah agent ask-expert` commands that need to spawn Electron with
+/// `--automation-mode`.
+///
+/// # Search order
+///
+/// 1. `AH_ELECTRON_PATH` environment variable (explicit override)
+/// 2. Dev workspace detection (walking up from the current executable)
+/// 3. Installed Agent Harbor app at platform-specific locations
+///
+/// In dev mode, the returned config includes `pre_args` with the path to the
+/// `electron-app/` directory, since the bare Electron binary from node_modules
+/// needs to know where the app entry point is.
+pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
+    // 1. Env var override
+    if let Ok(path_str) = std::env::var("AH_ELECTRON_PATH") {
+        let path = PathBuf::from(&path_str);
+        if path.exists() {
+            tracing::debug!("Using AH_ELECTRON_PATH override: {}", path.display());
+            return Ok(ElectronLaunchConfig {
+                binary_path: path,
+                pre_args: vec![],
+            });
+        }
+        tracing::warn!(
+            "AH_ELECTRON_PATH is set to '{}' but the file does not exist, ignoring",
+            path_str
+        );
+    }
+
+    // 2. Dev workspace detection
+    if let Some(config) = find_dev_electron() {
+        tracing::debug!(
+            "Dev mode: found Electron at {} (app dir: {:?})",
+            config.binary_path.display(),
+            config.pre_args.first()
+        );
+        return Ok(config);
+    }
+
+    // 3. Installed binary
+    if let Ok(path) = find_electron_binary() {
+        return Ok(ElectronLaunchConfig {
+            binary_path: path,
+            pre_args: vec![],
+        });
+    }
+
+    Err(NodejsInterpreterError::NotFound {
+        message: format!(
+            "Could not find Electron for automation mode.\n\
+             \n\
+             For development:\n\
+             - Run from the workspace root (containing electron-app/)\n\
+             - Ensure node_modules are installed: yarn install\n\
+             - Build the Electron app: cd electron-app && npm run build:dev\n\
+             \n\
+             For production:\n\
+             - Install the Agent Harbor GUI application\n\
+             \n\
+             Or set AH_ELECTRON_PATH to point to a specific Electron binary.\n\
+             \n\
+             Checked installed locations:\n\
+             {}",
+            expected_electron_paths_help()
+        ),
+    })
+}
+
+/// Detect Electron in a dev workspace by walking up from the current executable.
+///
+/// Looks for a parent directory containing both:
+/// - `node_modules/electron/dist/<platform-binary>` (the Electron runtime)
+/// - `electron-app/dist-electron/index.js` (the built app entry point)
+fn find_dev_electron() -> Option<ElectronLaunchConfig> {
+    // Try walking up from the current executable first (works for `cargo run`)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(config) = find_dev_electron_from(&exe) {
+            return Some(config);
+        }
+    }
+
+    // Also try walking up from CWD (works when running the binary directly from workspace)
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(config) = check_workspace_root(&cwd) {
+            return Some(config);
+        }
+        // Walk up from CWD
+        let mut dir = cwd.as_path();
+        for _ in 0..5 {
+            if let Some(parent) = dir.parent() {
+                if let Some(config) = check_workspace_root(parent) {
+                    return Some(config);
+                }
+                dir = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    None
+}
+
+/// Walk up from a given path looking for a dev workspace.
+fn find_dev_electron_from(start: &Path) -> Option<ElectronLaunchConfig> {
+    let mut dir = start.parent()?;
+    for _ in 0..6 {
+        if let Some(config) = check_workspace_root(dir) {
+            return Some(config);
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
+/// Check if a directory is a workspace root with dev Electron available.
+fn check_workspace_root(dir: &Path) -> Option<ElectronLaunchConfig> {
+    let electron_app_dir = dir.join("electron-app");
+    if !electron_app_dir.is_dir() {
+        return None;
+    }
+
+    let app_entry = electron_app_dir.join("dist-electron").join("index.js");
+    if !app_entry.exists() {
+        // electron-app directory exists but isn't built yet
+        tracing::debug!(
+            "Found electron-app/ at {} but dist-electron/index.js is missing. \
+             Run: cd electron-app && npm run build:dev",
+            electron_app_dir.display()
+        );
+        return None;
+    }
+
+    // Find the platform-specific electron binary in node_modules
+    let binary_path = dev_electron_binary_path(dir)?;
+    if !binary_path.exists() {
+        // Also check under electron-app's own node_modules
+        let binary_path = dev_electron_binary_path(&electron_app_dir)?;
+        if !binary_path.exists() {
+            tracing::debug!(
+                "Found electron-app/ but Electron binary not in node_modules. \
+                 Run: yarn install"
+            );
+            return None;
+        }
+        return Some(ElectronLaunchConfig {
+            binary_path,
+            pre_args: vec![electron_app_dir.to_string_lossy().into_owned()],
+        });
+    }
+
+    Some(ElectronLaunchConfig {
+        binary_path,
+        pre_args: vec![electron_app_dir.to_string_lossy().into_owned()],
+    })
+}
+
+/// Return the platform-specific path to the Electron binary within node_modules.
+#[cfg(target_os = "linux")]
+fn dev_electron_binary_path(workspace_root: &Path) -> Option<PathBuf> {
+    Some(
+        workspace_root
+            .join("node_modules")
+            .join("electron")
+            .join("dist")
+            .join("electron"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn dev_electron_binary_path(workspace_root: &Path) -> Option<PathBuf> {
+    Some(
+        workspace_root
+            .join("node_modules")
+            .join("electron")
+            .join("dist")
+            .join("Electron.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("Electron"),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn dev_electron_binary_path(workspace_root: &Path) -> Option<PathBuf> {
+    Some(
+        workspace_root
+            .join("node_modules")
+            .join("electron")
+            .join("dist")
+            .join("electron.exe"),
+    )
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn dev_electron_binary_path(_workspace_root: &Path) -> Option<PathBuf> {
+    None
 }
 
 // =============================================================================
