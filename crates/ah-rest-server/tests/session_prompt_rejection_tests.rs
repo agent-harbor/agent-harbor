@@ -195,21 +195,10 @@ async fn test_prompt_to_paused_session_returns_error() {
         .expect("send session/prompt");
     let prompt_response = read_response(&mut socket, 4).await;
 
-    // Assert: The prompt should be rejected with an error
-    //
-    // EXPECTED BEHAVIOR (per REST API spec):
-    // - ACP should return a JSON-RPC error with code -32600 (Invalid Request) or similar
-    // - The error message should indicate the session is paused
-    // - The equivalent REST API should return 409 Conflict
-    //
-    // CURRENT BEHAVIOR (BUG):
-    // - The ACP transport's handle_session_prompt does NOT check for paused status
-    // - The prompt is incorrectly accepted (accepted=true)
-    // - This test documents the bug - it will fail until the implementation is fixed
-    //
-    // Bug location: crates/ah-rest-server/src/acp/transport.rs handle_session_prompt()
-    // Missing check: Should reject prompts when session.status is Paused or Pausing
-    // (The REST handler at handlers/sessions.rs:272-279 has this check, but ACP doesn't)
+    // Assert: The prompt should be rejected with an error.
+    // The ACP transport's handle_session_prompt now checks session status and rejects
+    // prompts to sessions not in Queued/Provisioning/Running/Resuming state.
+    // This maps to Error::invalid_params() with the rejection reason in the data field.
 
     let has_error = prompt_response.get("error").is_some();
     let is_rejected =
@@ -217,18 +206,24 @@ async fn test_prompt_to_paused_session_returns_error() {
 
     assert!(
         has_error || is_rejected,
-        "BUG: Prompt to paused session should be rejected with error or accepted=false. \
-         Current implementation incorrectly accepts the prompt. Response: {:?}",
+        "Prompt to paused session should be rejected with error or accepted=false. Response: {:?}",
         prompt_response
     );
 
-    // If we get here (test passes), verify the error message is appropriate
+    // If we get here (test passes), verify the error details are appropriate.
+    // ServerError::BadRequest maps to Error::invalid_params().with_data(msg),
+    // so the detailed message is in the "data" field, not "message".
     if let Some(error) = prompt_response.get("error") {
         let message = error.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        let data = error.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let combined = format!("{} {}", message, data);
         assert!(
-            message.contains("paused") || message.contains("resume"),
-            "Error message should mention paused state or resumption: {}",
-            message
+            combined.contains("paused")
+                || combined.contains("Paused")
+                || combined.contains("resume"),
+            "Error should mention paused state or resumption: message={}, data={}",
+            message,
+            data
         );
     }
 
@@ -328,17 +323,8 @@ async fn test_prompt_to_cancelled_session_returns_error() {
 
     // Assert: The prompt should be rejected with an error
     //
-    // EXPECTED BEHAVIOR (per REST API spec):
-    // - ACP should return a JSON-RPC error indicating the session is terminated
-    // - The equivalent REST API should return 410 Gone
-    //
-    // CURRENT BEHAVIOR (BUG):
-    // - The ACP transport's handle_session_prompt does NOT check for terminal states
-    // - The prompt may be incorrectly accepted or return session not found
-    // - This test documents the expected behavior
-    //
-    // Bug location: crates/ah-rest-server/src/acp/transport.rs handle_session_prompt()
-    // Missing check: Should reject prompts when session.status is Cancelled/Completed/Failed
+    // The ACP transport's handle_session_prompt now checks session status and rejects
+    // prompts to sessions not in Queued/Provisioning/Running/Resuming state.
 
     let has_error = prompt_response.get("error").is_some();
     let is_rejected =
@@ -346,8 +332,7 @@ async fn test_prompt_to_cancelled_session_returns_error() {
 
     assert!(
         has_error || is_rejected,
-        "BUG: Prompt to cancelled session should be rejected with error or accepted=false. \
-         Current implementation may incorrectly accept the prompt. Response: {:?}",
+        "Prompt to cancelled session should be rejected with error or accepted=false. Response: {:?}",
         prompt_response
     );
 
@@ -545,12 +530,21 @@ async fn test_prompt_to_pausing_session_returns_error() {
     // If it was sent before pause took effect, it might be accepted
     // Either way, we verify the behavior is consistent with the session state
     if let Some(error) = prompt_response.get("error") {
-        // JSON-RPC error is expected for pausing/paused state
+        // JSON-RPC error is expected for pausing/paused state.
+        // ServerError::BadRequest maps to Error::invalid_params().with_data(msg),
+        // so the detailed message is in the "data" field.
         let message = error.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        let data = error.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let combined = format!("{} {}", message, data);
         assert!(
-            message.contains("paused") || message.contains("pausing") || message.contains("resume"),
-            "Error message should indicate pause-related rejection: {}",
-            message
+            combined.contains("paused")
+                || combined.contains("Paused")
+                || combined.contains("pausing")
+                || combined.contains("Pausing")
+                || combined.contains("resume"),
+            "Error should indicate pause-related rejection: message={}, data={}",
+            message,
+            data
         );
     } else if let Some(result) = prompt_response.get("result") {
         // If we got a result, check if it was accepted or rejected

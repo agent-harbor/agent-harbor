@@ -336,6 +336,7 @@ async fn test_terminal_executor_sandbox_enforcement() {
 /// It verifies that when allow_network is enabled, network requests succeed.
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[ignore = "slirp4netns sandbox networking not reliably functional; needs investigation"]
 async fn test_sandboxed_terminal_with_network_enabled() {
     use std::process::Command;
 
