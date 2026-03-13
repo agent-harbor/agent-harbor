@@ -19,7 +19,7 @@ use tracing::{debug, error, info};
 
 #[cfg(unix)]
 mod fuse_manager;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 mod install;
 #[cfg(unix)]
 mod interpose_manager;
@@ -89,7 +89,10 @@ async fn main() -> Result<()> {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                eprintln!("The 'install' subcommand is only supported on macOS.");
+                #[allow(clippy::disallowed_methods)] // CLI message before logging init
+                {
+                    eprintln!("The 'install' subcommand is only supported on macOS.");
+                }
                 std::process::exit(1);
             }
         }
@@ -100,7 +103,10 @@ async fn main() -> Result<()> {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                eprintln!("The 'uninstall' subcommand is only supported on macOS.");
+                #[allow(clippy::disallowed_methods)] // CLI message before logging init
+                {
+                    eprintln!("The 'uninstall' subcommand is only supported on macOS.");
+                }
                 std::process::exit(1);
             }
         }
@@ -111,7 +117,10 @@ async fn main() -> Result<()> {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                eprintln!("The 'status' subcommand is only supported on macOS.");
+                #[allow(clippy::disallowed_methods)] // CLI message before logging init
+                {
+                    eprintln!("The 'status' subcommand is only supported on macOS.");
+                }
                 std::process::exit(1);
             }
         }

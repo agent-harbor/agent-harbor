@@ -57,6 +57,7 @@ impl ActiveSessions {
     }
 
     /// Register a new session.
+    #[allow(dead_code)] // Used on macOS only (handle_launch_agentfs_sandbox)
     pub async fn register(&self, pid: u32, chroot_path: Option<PathBuf>) {
         self.pids.lock().await.insert(pid);
         if let Some(path) = chroot_path {
