@@ -17,7 +17,7 @@
 use acp_client_runs_scenario::test_harness::TestHarness;
 use acp_client_runs_scenario::{RestTaskHarnessBuilder, SpawnMode};
 use anyhow::Result;
-use ci_skip_tracker::{skip, skip_if_binary_unavailable};
+use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;

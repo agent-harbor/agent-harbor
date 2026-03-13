@@ -166,9 +166,9 @@
 //! # 2. Start AgentFS daemon (for overlay mode):
 //! just run-agentfs-daemon
 //!
-//! # 3. Run tests with real agents:
-//! AH_TEST_REAL_AGENTS=1 cargo nextest run -p acp-client-runs-scenario \
-//!     --test rest_api_sandbox_matrix --run-ignored all
+//! # 3. Run tests with real agents (requires llm-api-proxy in PATH):
+//! cargo nextest run -p acp-client-runs-scenario \
+//!     --test rest_api_sandbox_matrix
 //! ```
 //!
 //! ## Environment Variables
@@ -176,7 +176,6 @@
 //! | Variable | Description |
 //! |----------|-------------|
 //! | `AH_TEST_FILESYSTEM_ROOT` | Override test filesystem root path |
-//! | `AH_TEST_REAL_AGENTS` | Enable real agent tests with LLM API Proxy |
 //!
 //! ## Current Limitations
 //!
@@ -1840,10 +1839,7 @@ async fn test_rest_api_agent_type_discovery() -> Result<()> {
 /// - `llm-api-proxy` binary available
 /// - At least one real agent binary available
 ///
-/// This test is ignored by default. Run with:
-/// ```bash
-/// AH_TEST_REAL_AGENTS=1 just test-rust-single test_real_agents_via_acp_with_proxy
-/// ```
+/// Skips automatically if `llm-api-proxy` is not in PATH.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
     use acp_client_runs_scenario::acp_harness::AcpHarnessBuilder;
@@ -2142,10 +2138,7 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
 /// - `llm-api-proxy` binary available
 /// - At least one real agent binary available (opencode-local, codex-acp, claude-code-acp, goose-local)
 ///
-/// Run with:
-/// ```bash
-/// AH_TEST_REAL_AGENTS=1 just test-rust-single test_real_agents_via_rest_api
-/// ```
+/// Skips automatically if `llm-api-proxy` is not in PATH.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_real_agents_via_rest_api() -> Result<()> {
     init_tracing();
