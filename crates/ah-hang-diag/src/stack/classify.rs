@@ -249,10 +249,11 @@ impl std::fmt::Display for StackClassification {
 /// ```
 /// use ah_hang_diag::stack::{StackFrame, StackSample, StackWindow, classify_from_window, StackClassification};
 ///
-/// let mut window = StackWindow::new(5);
+/// let mut window = StackWindow::new(12);
 ///
 /// // Simulate a deadlock: stable stacks with futex wait
-/// for _ in 0..4 {
+/// // Use enough samples so that sample_confidence is high
+/// for _ in 0..10 {
 ///     window.push(StackSample::new(1, vec![
 ///         StackFrame::with_symbol(0x1000, "futex_wait"),
 ///     ]));

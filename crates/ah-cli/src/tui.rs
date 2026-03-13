@@ -3204,6 +3204,7 @@ exit 0
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn terminal_attach_unavailable_error_detects_eio() {
         use anyhow::Context as _;

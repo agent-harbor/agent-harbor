@@ -27,9 +27,11 @@
 //! only supported on Unix-like systems. On Windows, different mechanisms
 //! (ConPTY) would be needed.
 //!
-//! # Example
+//! # Example (Unix only)
 //!
 //! ```no_run
+//! # #[cfg(unix)]
+//! # fn main() {
 //! use ah_background_proc::keys::{send_keys, send_special_key, SpecialKey};
 //! use std::os::unix::io::RawFd;
 //!
@@ -42,6 +44,9 @@
 //!
 //!     Ok(())
 //! }
+//! # }
+//! # #[cfg(not(unix))]
+//! # fn main() {}
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -394,6 +399,7 @@ pub fn send_key_sequence(pty_fd: RawFd, keys: &[SpecialKey]) -> Result<(), KeySe
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::fd::AsRawFd;
 
     /// Test key_to_bytes returns correct byte values
@@ -509,6 +515,7 @@ mod tests {
     }
 
     /// Test key sequence helper
+    #[cfg(unix)]
     #[test]
     fn test_key_sequence_with_invalid_fd() {
         // Verify that send_key_sequence calls send_special_key correctly
@@ -518,6 +525,7 @@ mod tests {
     }
 
     /// Test send_response helper
+    #[cfg(unix)]
     #[test]
     fn test_send_response_with_invalid_fd() {
         // Verify that send_response fails correctly with invalid fd
