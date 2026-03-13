@@ -268,15 +268,16 @@ impl LimaOrchestrator {
             // Split on first whitespace to get key and value.
             if let Some((key, value)) = trimmed.split_once(char::is_whitespace) {
                 let value = value.trim();
-                match key {
-                    "HostName" => config.hostname = value.to_string(),
-                    "Port" => {
+                // SSH config keys are case-insensitive per the spec.
+                match key.to_lowercase().as_str() {
+                    "hostname" => config.hostname = value.to_string(),
+                    "port" => {
                         if let Ok(port) = value.parse::<u16>() {
                             config.port = port;
                         }
                     }
-                    "User" => config.user = value.to_string(),
-                    "IdentityFile" => {
+                    "user" => config.user = value.to_string(),
+                    "identityfile" => {
                         // The value may be quoted; strip surrounding quotes.
                         let unquoted = value.trim_matches('"');
                         config.identity_file = Some(unquoted.to_string());
@@ -349,14 +350,15 @@ impl VmOrchestrator for LimaOrchestrator {
         }
 
         if let Some(memory_mb) = opts.memory_mb {
-            // Lima expects memory in GiB with a "GiB" suffix, or in bytes.
-            // Using MiB format for precision: e.g. "4096MiB".
-            memory_flag = format!("--memory={memory_mb}MiB");
+            // Lima's --memory flag expects a plain float in GiB (no suffix).
+            let memory_gib = memory_mb as f64 / 1024.0;
+            memory_flag = format!("--memory={memory_gib}");
             args.push(&memory_flag);
         }
 
         if let Some(disk_gb) = opts.disk_gb {
-            disk_flag = format!("--disk={disk_gb}GiB");
+            // Lima's --disk flag expects a plain float in GiB (no suffix).
+            disk_flag = format!("--disk={disk_gb}");
             args.push(&disk_flag);
         }
 
@@ -364,7 +366,15 @@ impl VmOrchestrator for LimaOrchestrator {
         args.push("--tty=false");
 
         // The image/template is the positional argument.
-        args.push(opts.image);
+        // Well-known template names need the "template:" prefix so that lima
+        // does not interpret them as instance names.
+        let image_arg;
+        if WELL_KNOWN_TEMPLATES.contains(&opts.image) {
+            image_arg = format!("template:{}", opts.image);
+            args.push(&image_arg);
+        } else {
+            args.push(opts.image);
+        }
 
         self.run_limactl_ok(&args)?;
 
