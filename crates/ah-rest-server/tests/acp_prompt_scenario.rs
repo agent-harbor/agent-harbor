@@ -1,19 +1,27 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{path::PathBuf, time::Duration};
+use std::{net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
 
+use ah_core::task_manager_wire::{CommandChunkPayload, TaskManagerMessage};
+use ah_rest_server::{
+    Server, ServerConfig, config::AcpConfig, models::InMemorySessionStore, state::AppState,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use common::acp::spawn_acp_server_with_scenario;
+use common::test_controller::TestTaskController;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use serial_test::serial;
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod common;
 
 /// Verifies prompt scenario streams running, log, and completed events.
 #[tokio::test]
+#[serial(acp_prompt_scenario)]
 async fn acp_prompt_scenario_streams_events() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/scenarios/session/prompt_turn_basic.yaml");
@@ -118,16 +126,84 @@ async fn acp_prompt_scenario_streams_events() {
     handle.abort();
 }
 
-/// Verifies terminal-only scenario streams stdout and stderr data.
+/// Spawn a test server with a TestTaskController that supports PTY injection.
 ///
-/// The terminal_only.yaml scenario expects the client to send _ah/terminal/follow
-/// and _ah/terminal/detach messages at the right points in the timeline.
+/// This is used by terminal tests that need to inject PTY data (stdout/stderr)
+/// into the server and verify it arrives on the ACP WebSocket as session/update
+/// events with terminal data. Scenario playback cannot produce terminal events
+/// because they bypass the SessionEvent broadcast channel entirely.
+async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let rest_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let acp_listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let acp_addr = acp_listener.local_addr().unwrap();
+    drop(acp_listener);
+
+    let acp_cfg = AcpConfig {
+        enabled: true,
+        bind_addr: acp_addr,
+        ..AcpConfig::default()
+    };
+    let config = ServerConfig {
+        bind_addr: rest_addr,
+        api_key: Some("secret".into()),
+        acp: acp_cfg,
+        ..ServerConfig::default()
+    };
+
+    let db = ah_local_db::Database::open_in_memory().await.expect("db");
+    let session_store = Arc::new(InMemorySessionStore::new());
+    let app_state = AppState {
+        db: Arc::new(db),
+        config: config.clone(),
+        session_store: session_store.clone(),
+        task_controller: Some(Arc::new(controller.clone())),
+        agent_catalog: Arc::new(ah_core::agent_catalog::RemoteAgentCatalog::default_catalog()),
+        mock_control_state: None,
+        starting_point_provider: None,
+    };
+
+    let server = Server::with_state(config, app_state).await.expect("server");
+    let handle = tokio::spawn(async move {
+        server.run().await.expect("server run");
+    });
+
+    (format!("ws://{}/acp/v1/connect", acp_addr), handle)
+}
+
+/// Read a specific JSON-RPC response by id from the WebSocket.
+async fn read_response(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    target_id: i64,
+) -> Value {
+    while let Some(msg) = socket.next().await {
+        let msg = msg.expect("ws frame");
+        if let WsMessage::Text(text) = msg {
+            let value: Value = serde_json::from_str(&text).expect("json");
+            if value.get("id").and_then(|v| v.as_i64()) == Some(target_id) {
+                return value;
+            }
+        }
+    }
+    panic!("response with id {} not received", target_id);
+}
+
+/// Verifies terminal-only streaming of stdout and stderr data via PTY injection.
+///
+/// Terminal events bypass the SessionEvent broadcast channel entirely and flow
+/// through the TaskController PTY subscription path. This test uses
+/// TestTaskController to inject PTY backlog (stdout "ABC" and stderr "DEFG"),
+/// then issues _ah/terminal/follow to subscribe, and verifies the data arrives
+/// as session/update events. Finally it sends _ah/terminal/detach to clean up.
 #[tokio::test]
-#[ignore = "scenario playback closes socket before streaming terminal events; needs mock-agent fix"]
+#[serial(acp_prompt_scenario)]
 async fn acp_terminal_only_scenario() {
-    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/scenarios/terminal/terminal_only.yaml");
-    let (acp_url, handle) = spawn_acp_server_with_scenario(fixture).await;
+    let controller = TestTaskController::new();
+    let (acp_url, handle) = spawn_terminal_test_server(controller.clone()).await;
     let acp_url = format!("{}?api_key=secret", acp_url);
 
     let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
@@ -139,7 +215,7 @@ async fn acp_terminal_only_scenario() {
         ))
         .await
         .expect("init");
-    let _ = socket.next().await;
+    read_response(&mut socket, 1).await;
 
     // Step 2: session/new
     socket
@@ -156,94 +232,143 @@ async fn acp_terminal_only_scenario() {
         ))
         .await
         .expect("session/new");
-    let created = socket.next().await.expect("created frame").expect("frame");
-    let session_id = if let WsMessage::Text(text) = created {
-        let value: Value = serde_json::from_str(&text).expect("json");
-        value.pointer("/result/sessionId").and_then(|v| v.as_str()).unwrap().to_string()
-    } else {
-        panic!("unexpected frame");
-    };
+    let created = read_response(&mut socket, 2).await;
+    let session_id = created
+        .pointer("/result/sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+
+    // Seed backlog PTY data before follow is requested.
+    // stdout "ABC" via PtyData, stderr "DEFG" via CommandChunk with stream=1.
+    controller.push(&session_id, TaskManagerMessage::PtyData(b"ABC".to_vec())).await;
+    controller
+        .push(
+            &session_id,
+            TaskManagerMessage::CommandChunk(CommandChunkPayload {
+                execution_id: b"exec-pty".to_vec(),
+                stream: 1, // stderr
+                data: b"DEFG".to_vec(),
+            }),
+        )
+        .await;
+
+    // Step 3: _ah/terminal/follow to subscribe to PTY stream (replays backlog)
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "id": 3,
+                "method": "_ah/terminal/follow",
+                "params": {
+                    "sessionId": session_id,
+                    "executionId": "exec-pty",
+                    "command": "echo test"
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("terminal/follow");
 
     let mut saw_stdout = false;
     let mut saw_stderr = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let mut sent_follow = false;
-    let mut sent_detach = false;
+    let mut saw_follow_response = false;
 
-    while tokio::time::Instant::now() < deadline {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && !(saw_stdout && saw_stderr && saw_follow_response)
+    {
+        let msg = tokio::time::timeout(Duration::from_secs(3), socket.next()).await;
+        match msg {
+            Err(_) => break,
+            Ok(None) => break,
+            Ok(Some(Err(_))) => break,
+            Ok(Some(Ok(WsMessage::Text(text)))) => {
+                let value: Value = serde_json::from_str(&text).expect("json");
+
+                // Capture the follow response (id=3)
+                if value.get("id").and_then(|v| v.as_i64()) == Some(3) {
+                    saw_follow_response = true;
+                    continue;
+                }
+
+                // Check session/update notifications with terminal data
+                if value.get("method").and_then(|v| v.as_str()) != Some("session/update") {
+                    continue;
+                }
+                let Some(event) = value.pointer("/params/event") else {
+                    continue;
+                };
+                let Some(data) = event.get("data").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let stream = event.get("stream").and_then(|v| v.as_str());
+                let bytes = B64.decode(data).expect("base64 decode");
+
+                if stream == Some("stdout") && bytes == b"ABC" {
+                    saw_stdout = true;
+                }
+                if stream == Some("stderr") && bytes == b"DEFG" {
+                    saw_stderr = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(saw_follow_response, "should receive follow response");
+    assert!(saw_stdout, "should stream stdout data (ABC)");
+    assert!(saw_stderr, "should stream stderr data (DEFG)");
+
+    // Step 4: _ah/terminal/detach
+    socket
+        .send(WsMessage::Text(
+            json!({
+                "id": 4,
+                "method": "_ah/terminal/detach",
+                "params": {
+                    "sessionId": session_id,
+                    "executionId": "exec-pty"
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("terminal/detach");
+
+    // Verify detach response
+    let mut saw_detach_response = false;
+    let mut saw_detach_update = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !(saw_detach_response && saw_detach_update) {
         if let Some(msg) = socket.next().await {
             let msg = match msg {
                 Ok(m) => m,
                 Err(_) => break,
             };
             if let WsMessage::Text(text) = msg {
-                let value: Value = serde_json::from_str(&text).expect("json");
-                if value.get("method").and_then(|v| v.as_str()) != Some("session/update") {
-                    continue;
+                let val: Value = serde_json::from_str(&text).expect("json");
+                if val.get("id").and_then(|v| v.as_i64()) == Some(4) {
+                    assert_eq!(
+                        val.pointer("/result/detached").and_then(|v| v.as_bool()),
+                        Some(true)
+                    );
+                    saw_detach_response = true;
                 }
-                if value.pointer("/params/sessionId").and_then(|v| v.as_str()) != Some(&session_id)
+                if val.pointer("/params/event/type").and_then(|v| v.as_str())
+                    == Some("terminal_detach")
                 {
-                    continue;
-                }
-                if let Some(data) = value.pointer("/params/event/data").and_then(|v| v.as_str()) {
-                    let stream = value.pointer("/params/event/stream").and_then(|v| v.as_str());
-                    let bytes = B64.decode(data).unwrap();
-                    if stream == Some("stdout") && bytes == b"ABC" {
-                        saw_stdout = true;
-                        // After receiving stdout, send _ah/terminal/follow (scenario step 6)
-                        if !sent_follow {
-                            socket
-                                .send(WsMessage::Text(
-                                    json!({
-                                        "id": 3,
-                                        "method": "_ah/terminal/follow",
-                                        "params": {
-                                            "sessionId": session_id,
-                                            "executionId": "exec-pty"
-                                        }
-                                    })
-                                    .to_string(),
-                                ))
-                                .await
-                                .expect("terminal/follow");
-                            // Read the follow response
-                            let _ = socket.next().await;
-                            sent_follow = true;
-                        }
-                    }
-                    if stream == Some("stderr") && bytes == b"DEFG" {
-                        saw_stderr = true;
-                        // After receiving stderr, send _ah/terminal/detach (scenario step 8)
-                        if !sent_detach {
-                            socket
-                                .send(WsMessage::Text(
-                                    json!({
-                                        "id": 4,
-                                        "method": "_ah/terminal/detach",
-                                        "params": {
-                                            "sessionId": session_id,
-                                            "executionId": "exec-pty"
-                                        }
-                                    })
-                                    .to_string(),
-                                ))
-                                .await
-                                .expect("terminal/detach");
-                            let _ = socket.next().await;
-                            sent_detach = true;
-                        }
-                    }
-                }
-                if saw_stdout && saw_stderr {
-                    break;
+                    saw_detach_update = true;
                 }
             }
         }
     }
 
+    assert!(saw_detach_response, "should receive detach response");
     assert!(
-        saw_stdout && saw_stderr,
-        "terminal-only scenario should stream both stdout and stderr chunks"
+        saw_detach_update,
+        "should receive detach update notification"
     );
+
     handle.abort();
 }
