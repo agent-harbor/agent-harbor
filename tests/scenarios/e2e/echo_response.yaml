@@ -1,0 +1,18 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Echo Response
+description: Minimal scenario for mock-agent tests — accepts any prompt and returns a simple response
+tags: [e2e, mock-agent, echo]
+acp:
+  capabilities:
+    loadSession: true
+timeline:
+  - sessionStart:
+      sessionId: 'echo-session'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Echo: request processed successfully'
+expect:
+  stopReason: end_turn

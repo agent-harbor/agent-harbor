@@ -9,30 +9,15 @@
 //!
 //! # Test Categories
 //!
-//! 1. **Mock Agent Real Mode**: Uses mock-agent without scenario files
+//! 1. **Mock Agent Real Mode**: Uses mock-agent with the echo_response scenario
 //! 2. **OpenCode Integration**: Tests with `opencode-local acp` (requires LLM access)
 //!
-//! # Running These Tests
-//!
-//! Most tests are marked `#[ignore]` by default because they require:
-//! - Longer timeouts (60-300 seconds)
-//! - Network access (for LLM-based agents)
-//! - Real file system operations
-//!
-//! To run real agent tests:
-//! ```sh
-//! cargo test --test rest_harness_real_agent -- --ignored --nocapture
-//! ```
-//!
-//! # Environment Variables
-//!
-//! - `OPENCODE_API_KEY`: Required for OpenCode-based tests
-//! - `AH_TEST_REAL_AGENT`: Set to "1" to enable real agent tests in CI
+//! Tests automatically skip if the required binary is not available in PATH.
 
 use acp_client_runs_scenario::test_harness::TestHarness;
 use acp_client_runs_scenario::{RestTaskHarnessBuilder, SpawnMode};
 use anyhow::Result;
-use ci_skip_tracker::skip;
+use ci_skip_tracker::{skip, skip_if_binary_unavailable};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -62,13 +47,9 @@ fn init_tracing() {
         .try_init();
 }
 
-/// Check if real agent tests should run.
-///
-/// Returns true if either:
-/// - Running interactively (not in CI)
-/// - AH_TEST_REAL_AGENT=1 is set
-fn should_run_real_agent_tests() -> bool {
-    std::env::var("AH_TEST_REAL_AGENT").map(|v| v == "1").unwrap_or(false)
+/// Get the echo_response scenario path for mock-agent tests.
+fn echo_response_scenario() -> PathBuf {
+    scenarios_dir().join("e2e").join("echo_response.yaml")
 }
 
 /// Test RestTaskHarness creation in real agent mode.
@@ -208,21 +189,26 @@ async fn test_mock_agent_real_mode_execution() -> Result<()> {
     if cfg!(windows) {
         ci_skip_tracker::skip!("REST server tests not supported on Windows");
     }
-    if !should_run_real_agent_tests() {
-        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
-    }
+    skip_if_binary_unavailable!(
+        "mock-agent",
+        "Mock-agent real mode test requires mock-agent binary"
+    );
 
     let temp_dir = TempDir::new()?;
     info!("Working directory: {:?}", temp_dir.path());
 
+    let scenario = echo_response_scenario();
+
     // Create harness with mock-agent in real mode
-    // Note: mock-agent without --scenario will operate in a simple echo mode
-    let mut harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
-        .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(60))
-        .prompt("Echo this message back")
-        .build()
-        .await?;
+    let mut harness = RestTaskHarnessBuilder::new_real_agent(format!(
+        "mock-agent --scenario {}",
+        scenario.display()
+    ))
+    .working_dir(temp_dir.path().to_path_buf())
+    .timeout(Duration::from_secs(60))
+    .prompt("Echo this message back")
+    .build()
+    .await?;
 
     // Send the prompt and collect events
     let events = harness.send_prompt("Echo this message back").await?;
@@ -251,9 +237,10 @@ async fn test_real_agent_file_operations() -> Result<()> {
     if cfg!(windows) {
         ci_skip_tracker::skip!("REST server tests not supported on Windows");
     }
-    if !should_run_real_agent_tests() {
-        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
-    }
+    skip_if_binary_unavailable!(
+        "mock-agent",
+        "Real agent file operations test requires mock-agent binary"
+    );
 
     let temp_dir = TempDir::new()?;
     let test_file = temp_dir.path().join("input.txt");
@@ -262,14 +249,18 @@ async fn test_real_agent_file_operations() -> Result<()> {
     info!("Working directory: {:?}", temp_dir.path());
     info!("Test file: {:?}", test_file);
 
+    let scenario = echo_response_scenario();
+
     // Create harness with a file-reading prompt
-    // Note: This requires a mock-agent that can handle file operations
-    let mut harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
-        .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(60))
-        .prompt("Read the file input.txt and summarize its contents")
-        .build()
-        .await?;
+    let mut harness = RestTaskHarnessBuilder::new_real_agent(format!(
+        "mock-agent --scenario {}",
+        scenario.display()
+    ))
+    .working_dir(temp_dir.path().to_path_buf())
+    .timeout(Duration::from_secs(60))
+    .prompt("Read the file input.txt and summarize its contents")
+    .build()
+    .await?;
 
     // Execute and collect events
     let events = harness.send_prompt("Read input.txt").await?;
@@ -295,19 +286,25 @@ async fn test_real_agent_timeout_handling() -> Result<()> {
     if cfg!(windows) {
         ci_skip_tracker::skip!("REST server tests not supported on Windows");
     }
-    if !should_run_real_agent_tests() {
-        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
-    }
+    skip_if_binary_unavailable!(
+        "mock-agent",
+        "Real agent timeout test requires mock-agent binary"
+    );
 
     let temp_dir = TempDir::new()?;
 
+    let scenario = echo_response_scenario();
+
     // Create harness with very short timeout to test timeout handling
-    let mut harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
-        .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_millis(500)) // Very short timeout
-        .prompt("Perform a task that takes a long time")
-        .build()
-        .await?;
+    let mut harness = RestTaskHarnessBuilder::new_real_agent(format!(
+        "mock-agent --scenario {}",
+        scenario.display()
+    ))
+    .working_dir(temp_dir.path().to_path_buf())
+    .timeout(Duration::from_millis(500)) // Very short timeout
+    .prompt("Perform a task that takes a long time")
+    .build()
+    .await?;
 
     // This should timeout and return partial results or error
     let result = harness.send_prompt("Long task").await;
@@ -340,16 +337,10 @@ async fn test_opencode_real_agent() -> Result<()> {
     if cfg!(windows) {
         ci_skip_tracker::skip!("REST server tests not supported on Windows");
     }
-    if !should_run_real_agent_tests() {
-        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
-    }
-
-    // Check if opencode-local is available
-    let which_result = std::process::Command::new("which").arg("opencode-local").output();
-
-    if which_result.is_err() || !which_result.unwrap().status.success() {
-        skip!("opencode-local not found in PATH");
-    }
+    skip_if_binary_unavailable!(
+        "opencode-local",
+        "OpenCode real agent test requires opencode-local binary"
+    );
 
     let temp_dir = TempDir::new()?;
     info!("Working directory: {:?}", temp_dir.path());
@@ -392,19 +383,25 @@ async fn test_real_agent_multi_turn() -> Result<()> {
     if cfg!(windows) {
         ci_skip_tracker::skip!("REST server tests not supported on Windows");
     }
-    if !should_run_real_agent_tests() {
-        skip!("Real agent tests disabled (set AH_TEST_REAL_AGENT=1 to enable)");
-    }
+    skip_if_binary_unavailable!(
+        "mock-agent",
+        "Real agent multi-turn test requires mock-agent binary"
+    );
 
     let temp_dir = TempDir::new()?;
     info!("Working directory: {:?}", temp_dir.path());
 
-    let mut harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
-        .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(60))
-        .prompt("First task")
-        .build()
-        .await?;
+    let scenario = echo_response_scenario();
+
+    let mut harness = RestTaskHarnessBuilder::new_real_agent(format!(
+        "mock-agent --scenario {}",
+        scenario.display()
+    ))
+    .working_dir(temp_dir.path().to_path_buf())
+    .timeout(Duration::from_secs(60))
+    .prompt("First task")
+    .build()
+    .await?;
 
     // First prompt
     let events1 = harness.send_prompt("First task").await?;
