@@ -25,7 +25,7 @@ path = "src/bin/stuck_stdin.rs"
 name = "stuck_password"
 path = "src/bin/stuck_password.rs"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [[bin]]

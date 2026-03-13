@@ -24,7 +24,7 @@ path = "src/bin/hang_stdin_block.rs"
 name = "hang_deadlock"
 path = "src/bin/hang_deadlock.rs"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [[bin]]
