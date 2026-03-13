@@ -273,13 +273,10 @@ test-nix-install +ARGS="all":
 test-nix-install-list:
     {{root-dir}}/tests/nix-install-test/docker-test.sh list
 
-# Regression test: ensure PR build detection does not disable native install on main builds
-test-nix-install-pr-build-context:
-    {{root-dir}}/tests/nix-install-test/test-pr-build-context.sh
-
-# Regression test: ensure native install backends include tmux installation
-test-nix-install-native-tmux:
-    {{root-dir}}/tests/nix-install-test/test-native-installer-tmux.sh
+# E2E test: Verify native install option uses BUILD_PR_URL for PR detection
+# Generates real install scripts and verifies the embedded logic
+test-nix-install-native-option:
+    {{root-dir}}/tests/nix-install-test/docker-test.sh --test-native-option
 
 # Update install.nix with current store path for the local system
 # This updates the default path for the current architecture (or sets to null if not built)
@@ -1616,11 +1613,9 @@ generate-install-script OUTPUT_DIR="apps/docs.agent-harbor.com/public":
     mkdir -p "{{OUTPUT_DIR}}"
 
     # Evaluate store paths using nix-pkg-build.sh eval (outputs STORE_PATH_* format)
-    echo "Evaluating install payload store paths..."
-    # Linux installer payload must include both `ah` and `ah-fs-snapshots-daemon`.
-    eval "$("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env -p x86_64-linux '.#packages.{system}.agent-harbor-cli')"
-    # macOS installer payload remains `ah`.
-    eval "$("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env -p aarch64-darwin '.#packages.{system}.ah')"
+    # Uses .default which is platform-aware: agent-harbor-cli on Linux, ah on Darwin
+    echo "Evaluating ah CLI store paths..."
+    eval "$("{{root-dir}}/scripts/nix-pkg-build.sh" eval -o env '.#packages.{system}.default')"
 
     echo "Evaluating ah-agents store paths..."
     # Rename STORE_PATH_* to STORE_PATH_AGENTS_* for agents bundle

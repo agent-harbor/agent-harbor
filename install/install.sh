@@ -215,9 +215,6 @@ try_nix_install() {
     debug "Nix already installed"
   fi
 
-  # Offer to self-heal daemon trust before store-path install.
-  maybe_offer_nix_trust_self_heal
-
   # Get embedded store path for current platform
   debug "Getting embedded store path..."
   local store_path=""
@@ -233,12 +230,6 @@ try_nix_install() {
     return 1
   fi
   setup_snapshot_daemon_systemd_unit_for_nix_profile "$store_path"
-
-  # tmux is required for dashboard/session management.
-  if ! ensure_tmux_installed; then
-    warn "tmux installation failed"
-    return 1
-  fi
 
   info "Nix installation completed successfully"
   return 0

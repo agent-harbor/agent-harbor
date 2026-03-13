@@ -342,6 +342,7 @@ jobs:
 
   build-electron-windows:
     name: Build Electron Windows packages (DIY env)
+    if: false # Disabled: Windows DIY environment not yet complete
     runs-on: windows-latest
     continue-on-error: true
 

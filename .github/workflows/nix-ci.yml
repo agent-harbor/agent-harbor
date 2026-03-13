@@ -117,17 +117,10 @@ jobs:
           CACHIX_URL: https://${{ vars.CACHIX_CACHE }}.cachix.org
         run: |
           mkdir -p /tmp/build-metadata
-          # Build install-script payload package.
-          # Linux must use agent-harbor-cli so installers include
-          # ah-fs-snapshots-daemon (required for snapshot daemon unit setup).
-          MAIN_PKG=".#packages.${{ matrix.system }}.default"
-          if [[ "${{ matrix.system }}" == "x86_64-linux" ]]; then
-            MAIN_PKG=".#packages.${{ matrix.system }}.agent-harbor-cli"
-          fi
-
+          # Build main ah CLI package
           ./scripts/nix-pkg-build.sh metadata \
             --output /tmp/build-metadata/${{ matrix.system }}.json \
-            "$MAIN_PKG"
+            ".#packages.${{ matrix.system }}.default"
           # Build ah-agents bundle (for --with-agents install option)
           ./scripts/nix-pkg-build.sh metadata \
             --output /tmp/build-metadata/${{ matrix.system }}-agents.json \
@@ -223,6 +216,9 @@ jobs:
             echo "aarch64_darwin_agents_path=$(jq -r '.store_path' "$AARCH_AGENTS_JSON")" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Test native option availability
+        run: ./tests/nix-install-test/docker-test.sh --test-native-option
+
       - name: Generate install script
         env:
           STORE_PATH_x86_64_linux: ${{ steps.metadata.outputs.x86_64_linux_path }}
@@ -231,7 +227,6 @@ jobs:
           STORE_PATH_AGENTS_aarch64_darwin: ${{ steps.metadata.outputs.aarch64_darwin_agents_path }}
           GIT_COMMIT_SHA: ${{ github.sha }}
           GIT_PR_URL: ${{ github.event.pull_request.html_url }}
-          GIT_IS_PR_BUILD: ${{ github.event_name == 'pull_request' }}
         run: |
           mkdir -p apps/docs.agent-harbor.com/public
           scripts/bundle-install-script.sh apps/docs.agent-harbor.com/public
@@ -278,7 +273,7 @@ jobs:
       - name: Generate test matrix
         id: generate
         run: |
-          MATRIX=$(./tests/nix-install-test/docker-test.sh --ci-matrix ${{ github.event.inputs.distros }})
+          MATRIX=$(./tests/nix-install-test/docker-test.sh matrix ${{ github.event.inputs.distros }})
           # Output for debugging
           echo "Generated matrix:"
           echo "$MATRIX" | jq .
@@ -289,7 +284,9 @@ jobs:
           echo "${delimiter}" >> "$GITHUB_OUTPUT"
 
   # ============================================================================
-  # Job 5: Test each distro in parallel using the matrix
+  # Job 5: Test each mode/distro combination in parallel using the matrix
+  # The matrix includes all modes (docker-root, docker-nonroot, podman-systemd)
+  # with all supported distros for each mode.
   # ============================================================================
   test-distro:
     if: github.event_name != 'push'
@@ -306,32 +303,39 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Install Podman (for podman-systemd mode)
+        if: matrix.mode == 'podman-systemd'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman
+
       # Cache the base images with native dependencies
       - name: Cache Docker layers
         uses: actions/cache@v4
         if: ${{ github.event.inputs.cache_packages != 'false' }}
         with:
           path: /tmp/.docker-cache
-          key: docker-cache-${{ matrix.safe_name }}-${{ github.sha }}
+          key: docker-cache-${{ matrix.mode }}-${{ matrix.distro }}-${{ github.sha }}
           restore-keys: |
-            docker-cache-${{ matrix.safe_name }}-
+            docker-cache-${{ matrix.mode }}-${{ matrix.distro }}-
 
+      # Docker image caching (only for docker-based modes, not podman-systemd)
       - name: Load cached images
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
-        run: ./scripts/ci-docker-cache.sh load -n "${{ matrix.safe_name }}" -v || true
+        if: ${{ github.event.inputs.cache_packages != 'false' && matrix.mode != 'podman-systemd' }}
+        run: ./scripts/ci-docker-cache.sh load -n "${{ matrix.mode }}-${{ matrix.distro }}" -v || true
 
       - name: Pre-build cached base image
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
+        if: ${{ github.event.inputs.cache_packages != 'false' && matrix.mode != 'podman-systemd' }}
         run: |
-          # Build the cached base image for this distro
-          ./tests/nix-install-test/docker-test.sh --build-cache ${{ matrix.distro }}
-          echo "::group::After build-cache - Docker images"
-          docker images | grep ah-test-base || echo "No ah-test-base images found"
+          # Build the cached base image for this mode/distro
+          ./tests/nix-install-test/docker-test.sh build --mode=${{ matrix.mode }} ${{ matrix.distro }}
+          echo "::group::After build - Docker/Podman images"
+          docker images | grep ah-test-base || echo "No ah-test-base Docker images found"
           echo "::endgroup::"
 
       - name: Save cached images
-        if: ${{ github.event.inputs.cache_packages != 'false' }}
-        run: ./scripts/ci-docker-cache.sh save -n "${{ matrix.safe_name }}" -i "ah-test-base-${{ matrix.safe_name }}" -v
+        if: ${{ github.event.inputs.cache_packages != 'false' && matrix.mode != 'podman-systemd' }}
+        run: ./scripts/ci-docker-cache.sh save -n "${{ matrix.mode }}-${{ matrix.distro }}" -i "ah-test-base-${{ matrix.mode }}-${{ matrix.distro }}" -v
 
       - name: Test Nix installation
         env:
@@ -341,20 +345,50 @@ jobs:
         run: |
           CACHE_FLAG=""
           if [[ "${{ github.event.inputs.cache_packages }}" != "false" ]]; then
-            CACHE_FLAG="--cache-packages"
+            CACHE_FLAG="--cache"
           fi
-          ./tests/nix-install-test/docker-test.sh --ci $CACHE_FLAG ${{ matrix.distro }}
+          ./tests/nix-install-test/docker-test.sh run --mode=${{ matrix.mode }} $CACHE_FLAG ${{ matrix.distro }}
 
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-logs-${{ matrix.safe_name }}
+          name: test-logs-${{ matrix.mode }}-${{ matrix.distro }}
           path: /tmp/tmp.*/test.log
           retention-days: 7
 
   # ============================================================================
-  # Job 6: Summary
+  # Job 6: Test install script on macOS
+  # Tests the macOS installation path natively (no Docker available on macOS).
+  # Uses the same Cirrus macOS runner as the build-package job.
+  # ============================================================================
+  test-macos:
+    if: github.event_name != 'push'
+    needs:
+      - build-install-script
+    runs-on: ghcr.io/cirruslabs/macos-runner:tahoe
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: List Installed Xcodes
+        run: xcodes installed
+      - name: Select Xcode 26.3
+        run: sudo xcodes select 26.3
+
+      - uses: actions/checkout@v5
+
+      - name: Test install script on macOS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STORE_PATH_x86_64_linux: ${{ needs.build-install-script.outputs.store-path-x86-64-linux }}
+          STORE_PATH_aarch64_darwin: ${{ needs.build-install-script.outputs.store-path-aarch64-darwin }}
+        run: ./tests/nix-install-test/macos-test.sh
+
+  # ============================================================================
+  # Job 7: Summary
+  # Note: docker-nonroot and podman-systemd tests are now part of test-distro
+  # matrix which tests all modes with all supported distros.
   # ============================================================================
   summary:
     if: github.event_name != 'push' && always()
@@ -363,6 +397,7 @@ jobs:
       - build-package
       - build-install-script
       - test-distro
+      - test-macos
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     steps:
       - uses: actions/checkout@v5
@@ -384,10 +419,16 @@ jobs:
 
       - name: Generate Summary
         run: |
+          JOB_STATUS="Build Devshells=${{ needs.build-devshell.result }}"
+          JOB_STATUS+=",Build Packages=${{ needs.build-package.result }}"
+          JOB_STATUS+=",Build Install Script=${{ needs.build-install-script.result }}"
+          JOB_STATUS+=",Distro Tests (all modes)=${{ needs.test-distro.result }}"
+          JOB_STATUS+=",macOS Test=${{ needs.test-macos.result }}"
+
           ./scripts/nix-pkg-build.sh comment \
             --format summary \
             --deployment-url "${{ needs.build-install-script.outputs.deployment-url }}" \
-            --job-status "Build Devshells=${{ needs.build-devshell.result }},Build Packages=${{ needs.build-package.result }},Build Install Script=${{ needs.build-install-script.result }},Distro Tests=${{ needs.test-distro.result }}" \
+            --job-status "$JOB_STATUS" \
             ./build-metadata/x86_64-linux.json \
             ./build-metadata/aarch64-darwin.json \
             >> "$GITHUB_STEP_SUMMARY"

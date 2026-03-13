@@ -524,15 +524,6 @@ $cmd"
 # Interactive installation method selection
 # ============================================================================
 
-# Return 0 when the current bundled installer represents a PR build.
-is_pr_build_context() {
-  if [[ "${BUILD_IS_PR:-}" == "true" ]] || [[ "${BUILD_IS_PR:-}" == "1" ]]; then
-    return 0
-  fi
-
-  [[ -n "${BUILD_PR_URL:-}" ]]
-}
-
 # Display installation method comparison and prompt user for choice.
 # Runs system checks first (OS detection, Nix availability, native package
 # manager detection) and presents results alongside the options so the user
@@ -609,12 +600,12 @@ prompt_install_method() {
   printf "\n"
 
   # ------------------------------------------------------------------
-  # Check if this is a PR build where native packages are intentionally disabled.
-  # Main/release installers still embed BUILD_COMMIT_SHA for provenance, so commit SHA
-  # alone is not a reliable signal for gating native installation.
+  # Check if this is a PR build (native packages not available)
+  # BUILD_PR_URL is set only for PR builds; main/release builds may have
+  # BUILD_COMMIT_SHA for provenance but won't have BUILD_PR_URL.
   # ------------------------------------------------------------------
   local is_pr_build="no"
-  if is_pr_build_context; then
+  if [[ -n "${BUILD_PR_URL:-}" ]]; then
     is_pr_build="yes"
   fi
 
@@ -825,24 +816,41 @@ install_nix() {
   local os
   os=$(uname -s | tr '[:upper:]' '[:lower:]')
 
-  # Build the command description based on platform
-  local nix_installer_cmd
-  local intent="Install Nix package manager"
+  # Build extra-conf with all Nix settings for /etc/nix/nix.conf
+  # The --extra-conf flag appends lines to the system nix.conf during installation.
+  # See: https://github.com/NixOS/nix-installer?tab=readme-ov-file#installation-nix-installer-install
+  # Resolve the current username; fall back to whoami if $USER is unset (e.g. in Docker)
+  local current_user="${USER:-$(whoami)}"
 
+  local extra_conf
+  extra_conf="trusted-users = root $current_user
+experimental-features = nix-command flakes
+extra-substituters = $CACHIX_URL
+extra-trusted-public-keys = $CACHIX_KEY
+narinfo-cache-negative-ttl = 0"
+
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    extra_conf+=$'\n'"access-tokens = github.com=$GITHUB_TOKEN"
+  fi
+
+  # Build the full installer command based on platform
+  local nix_installer_cmd="fetch https://artifacts.nixos.org/nix-installer | sh -s -- install"
   case "$os" in
   linux)
-    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install linux --no-confirm --init none"
+    nix_installer_cmd+=" linux --init none"
     ;;
   darwin)
-    nix_installer_cmd="curl -fsSL https://artifacts.nixos.org/nix-installer | sh -s -- install macos --no-confirm"
+    nix_installer_cmd+=" macos"
     ;;
   *)
     error "Unsupported platform for Nix installation: $os"
     return 1
     ;;
   esac
+  nix_installer_cmd+=" --no-confirm --extra-conf '$extra_conf'"
 
   # Add context about what Nix is
+  local intent="Install Nix package manager"
   local full_intent
   full_intent="$intent
 This will install the Nix package manager from the official NixOS installer.
@@ -851,6 +859,8 @@ will allow Agent Harbor to be installed from our binary cache.
 After installation, Nix will:
 - Create /nix directory for storing packages
 - Configure the Nix daemon and nixbld users for multi-user builds
+- Set trusted-users to 'root $current_user' in /etc/nix/nix.conf
+- Enable flakes and the nix-command experimental features
 - Add Cachix binary cache for faster Agent Harbor installs"
 
   # Confirm before installing Nix
@@ -862,20 +872,17 @@ After installation, Nix will:
 
   info "Installing Nix package manager..."
 
-  case "$os" in
-  linux)
-    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install linux --no-confirm --init none; then
-      error "Nix installer failed on Linux"
-      return 1
-    fi
-    ;;
-  darwin)
-    if ! fetch "https://artifacts.nixos.org/nix-installer" | sh -s -- install macos --no-confirm; then
-      error "Nix installer failed on macOS"
-      return 1
-    fi
-    ;;
-  esac
+  # Execute via eval to preserve quoting of the multi-line --extra-conf value.
+  # Filter out the nix-installer self-test warning about daemon socket.
+  # The self-test runs before the daemon is started (we start it manually below
+  # in Docker containers), producing a scary but harmless warning about not
+  # being able to connect to '/nix/var/nix/daemon-socket/socket'.
+  eval "$nix_installer_cmd" 2>&1 | grep -v 'WARN SelfTest.*daemon-socket/socket'
+  local installer_exit="${PIPESTATUS[0]}"
+  if [[ "$installer_exit" -ne 0 ]]; then
+    error "Nix installer failed"
+    return 1
+  fi
 
   # Source the Nix environment (Linux only)
   if [[ "$os" == "linux" ]]; then
@@ -883,21 +890,37 @@ After installation, Nix will:
     if [[ -f /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ]]; then
       . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
     fi
+
+    # In Docker containers (or other environments without systemd/init), the
+    # nix-installer configures the daemon service but can't actually start it.
+    # Detect this by checking the daemon socket and start it manually if needed.
+    # See: https://github.com/DeterminateSystems/nix-installer/issues/324
+    local daemon_socket="/nix/var/nix/daemon-socket/socket"
+    if [[ ! -S "$daemon_socket" ]]; then
+      debug "Nix daemon socket not found at $daemon_socket, starting daemon manually..."
+      local nix_daemon_bin="/nix/var/nix/profiles/default/bin/nix-daemon"
+      if [[ -x "$nix_daemon_bin" ]]; then
+        if [[ "$(id -u)" -eq 0 ]]; then
+          "$nix_daemon_bin" &
+        elif sudo -n true 2>/dev/null; then
+          sudo "$nix_daemon_bin" &
+        else
+          warn "Cannot start nix-daemon: sudo requires a password. Run 'sudo nix-daemon &' manually."
+        fi
+        # Wait for the socket to appear (up to 10 seconds)
+        local wait_count=0
+        while [[ ! -S "$daemon_socket" ]] && [[ $wait_count -lt 20 ]]; do
+          sleep 0.5
+          wait_count=$((wait_count + 1))
+        done
+        if [[ -S "$daemon_socket" ]]; then
+          debug "Nix daemon started successfully"
+        else
+          warn "Nix daemon socket did not appear after 10s"
+        fi
+      fi
+    fi
   fi
-
-  # Configure Nix
-  mkdir -p ~/.config/nix
-
-  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    echo "access-tokens = github.com=$GITHUB_TOKEN" >>~/.config/nix/nix.conf
-  fi
-
-  cat >>~/.config/nix/nix.conf <<EOF
-experimental-features = nix-command flakes
-extra-substituters = $CACHIX_URL
-extra-trusted-public-keys = $NIXPKGS_KEY $CACHIX_KEY
-narinfo-cache-negative-ttl = 0
-EOF
 
   info "Nix installed and configured"
 }
@@ -926,383 +949,28 @@ nix_profile_install() {
   nix-env -i "$target"
 }
 
-# Track whether we've already offered the Nix trust self-heal during this run.
-NIX_TRUST_PREFLIGHT_DONE="${NIX_TRUST_PREFLIGHT_DONE:-false}"
-
-# Run a command with sudo when needed.
-run_maybe_sudo() {
-  if is_root; then
-    "$@"
-  else
-    sudo "$@"
-  fi
-}
-
-# Return 0 if current user appears in effective Nix trusted-users.
-nix_current_user_is_trusted() {
-  local current_user trusted_users token group_name
-  current_user="$(id -un 2>/dev/null || true)"
-  if [[ -z "$current_user" ]]; then
-    return 1
-  fi
-
-  trusted_users="$(nix show-config trusted-users 2>/dev/null | sed -n 's/^trusted-users = //p' || true)"
-  if [[ -z "$trusted_users" ]]; then
-    return 1
-  fi
-
-  for token in $trusted_users; do
-    case "$token" in
-    "*")
-      return 0
-      ;;
-    "$current_user")
-      return 0
-      ;;
-    @*)
-      group_name="${token#@}"
-      if id -nG "$current_user" 2>/dev/null | tr ' ' '\n' | grep -Fxq "$group_name"; then
-        return 0
-      fi
-      ;;
-    esac
-  done
-
-  return 1
-}
-
-# Choose the system-level Nix config file to update.
-nix_system_config_file() {
-  if [[ -f /etc/nix/nix.custom.conf ]]; then
-    echo "/etc/nix/nix.custom.conf"
-    return 0
-  fi
-
-  echo "/etc/nix/nix.conf"
-}
-
-# Return 0 if a Nix config file already trusts the specified user.
-nix_config_trusts_user() {
-  local config_file="$1"
-  local user_name="$2"
-
-  # shellcheck disable=SC2016
-  run_maybe_sudo awk -F '=' -v user_name="$user_name" '
-    /^[[:space:]]*(trusted-users|extra-trusted-users)[[:space:]]*=/ {
-      value = $2
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-      n = split(value, parts, /[[:space:]]+/)
-      for (i = 1; i <= n; i++) {
-        if (parts[i] == user_name) {
-          found = 1
-          exit
-        }
-      }
-    }
-    END { exit(found ? 0 : 1) }
-  ' "$config_file"
-}
-
-# Restart the Nix daemon after system-level config changes.
-restart_nix_daemon() {
-  local os
-  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-
-  case "$os" in
-  darwin)
-    run_maybe_sudo launchctl kickstart -k system/org.nixos.nix-daemon
-    ;;
-  linux)
-    if has_cmd systemctl; then
-      run_maybe_sudo systemctl restart nix-daemon || run_maybe_sudo systemctl restart nix-daemon.service
-    elif has_cmd service; then
-      run_maybe_sudo service nix-daemon restart
-    else
-      warn "Could not find a service manager to restart nix-daemon"
-      return 1
-    fi
-    ;;
-  *)
-    warn "Unsupported platform for automatic nix-daemon restart: $os"
-    return 1
-    ;;
-  esac
-}
-
-# Try to self-heal Nix trusted-user config and daemon restart.
-configure_nix_trusted_user() {
-  local current_user config_file attempt max_attempts
-  current_user="$(id -un 2>/dev/null || true)"
-  if [[ -z "$current_user" ]]; then
-    warn "Could not determine current user for Nix trust configuration"
-    return 1
-  fi
-
-  if ! ensure_privileges; then
-    return 1
-  fi
-
-  config_file="$(nix_system_config_file)"
-  info "Using Nix system config: $config_file"
-
-  if ! run_maybe_sudo mkdir -p /etc/nix; then
-    warn "Failed to create /etc/nix"
-    return 1
-  fi
-
-  if ! run_maybe_sudo touch "$config_file"; then
-    warn "Failed to create Nix config file: $config_file"
-    return 1
-  fi
-
-  if nix_config_trusts_user "$config_file" "$current_user"; then
-    info "Nix config already trusts '$current_user'"
-  else
-    if ! printf '\nextra-trusted-users = %s\n' "$current_user" | run_maybe_sudo tee -a "$config_file" >/dev/null; then
-      warn "Failed to update Nix trusted users in $config_file"
-      return 1
-    fi
-    info "Added '$current_user' to extra-trusted-users in $config_file"
-  fi
-
-  info "Restarting nix-daemon..."
-  if ! restart_nix_daemon; then
-    warn "Failed to restart nix-daemon automatically"
-    return 1
-  fi
-
-  # launchd/systemd reload can be asynchronous on some hosts.
-  # Poll briefly instead of using a single fixed sleep.
-  max_attempts=10
-  attempt=1
-  while [[ $attempt -le $max_attempts ]]; do
-    if nix_current_user_is_trusted; then
-      info "Nix daemon now trusts '$current_user'"
-      return 0
-    fi
-    sleep 1
-    attempt=$((attempt + 1))
-  done
-
-  warn "Nix daemon trust check still failing after automatic configuration"
-  return 1
-}
-
-# Offer an interactive self-heal when Nix daemon trust is missing.
-maybe_offer_nix_trust_self_heal() {
-  local current_user os restart_cmd prompt_cmd prompt_intent config_file
-
-  if [[ "${NIX_TRUST_PREFLIGHT_DONE}" == "true" ]]; then
-    return 0
-  fi
-
-  if ! check_nix_installed; then
-    return 0
-  fi
-  if is_root; then
-    return 0
-  fi
-  if nix_current_user_is_trusted; then
-    return 0
-  fi
-  NIX_TRUST_PREFLIGHT_DONE="true"
-
-  current_user="$(id -un 2>/dev/null || echo "<your-user>")"
-  config_file="$(nix_system_config_file)"
-  warn "Nix daemon does not trust user '$current_user'."
-  warn "This can block Cachix and fail installation."
-
-  if [[ "${NO_CONFIRM:-false}" == "true" ]]; then
-    warn "Skipping automatic trust fix in --yes/--no-confirm mode."
-    print_nix_untrusted_user_fix
-    return 0
-  fi
-
-  # Only attempt interactive self-heal when we can reliably access /dev/tty.
-  if ! [[ -t 1 ]] || ! (: </dev/tty) 2>/dev/null; then
-    warn "Skipping automatic trust fix: no interactive terminal available."
-    print_nix_untrusted_user_fix
-    return 0
-  fi
-
-  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  case "$os" in
-  darwin)
-    restart_cmd="sudo launchctl kickstart -k system/org.nixos.nix-daemon"
-    ;;
-  linux)
-    restart_cmd="sudo systemctl restart nix-daemon"
-    ;;
-  *)
-    restart_cmd="# restart nix-daemon for your platform"
-    ;;
-  esac
-
-  prompt_cmd="sudo sh -c 'echo \"extra-trusted-users = $current_user\" >> $config_file'
-$restart_cmd"
-  prompt_intent="Enable Nix trusted-user access for this installer run
-This updates Nix daemon config to trust '$current_user' and restarts nix-daemon.
-Without this, binary-cache installation can fail on this machine."
-
-  if ! confirm_danger "$prompt_intent" "$prompt_cmd" "y"; then
-    warn "Skipped automatic Nix trust configuration by user choice."
-    return 0
-  fi
-
-  if ! configure_nix_trusted_user; then
-    print_nix_untrusted_user_fix_warning
-  fi
-
-  return 0
-}
-
-# Install tmux for Nix installs when it's missing.
-# Returns 0 on success, 1 on failure.
-ensure_tmux_installed() {
-  local tmux_store_path nix_err_file nix_output
-
-  if has_cmd tmux; then
-    info "tmux already installed"
-    return 0
-  fi
-
-  info "Installing tmux terminal multiplexer..."
-  nix_err_file="$(mktemp)"
-  if ! tmux_store_path="$(
-    nix build \
-      --print-out-paths \
-      --no-link \
-      "nixpkgs#tmux" \
-      --option extra-substituters "$CACHIX_URL" \
-      --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
-      --option narinfo-cache-negative-ttl 0 \
-      --extra-experimental-features "nix-command flakes" \
-      2> >(tee "$nix_err_file" >&2)
-  )"; then
-    nix_output="$(cat "$nix_err_file")"
-    rm -f "$nix_err_file"
-    if nix_output_indicates_untrusted_user "$nix_output"; then
-      print_nix_untrusted_user_fix
-    fi
-    warn "Failed to resolve tmux from nixpkgs"
-    return 1
-  fi
-  rm -f "$nix_err_file"
-
-  tmux_store_path="$(printf '%s\n' "$tmux_store_path" | tail -n1)"
-  if [[ -z "$tmux_store_path" ]]; then
-    warn "Could not determine tmux store path from nix build output"
-    return 1
-  fi
-
-  if ! install_from_store_path "$tmux_store_path"; then
-    warn "Failed to install tmux from store path"
-    return 1
-  fi
-
-  if ! has_cmd tmux; then
-    ensure_nix_profile_in_path
-  fi
-  if has_cmd tmux; then
-    info "tmux installed successfully"
-    return 0
-  fi
-
-  warn "tmux installation finished but command is not in PATH yet"
-  return 1
-}
-
-# Detect Nix permission errors caused by untrusted users.
-nix_output_indicates_untrusted_user() {
-  local output="$1"
-
-  case "$output" in
-  *"restricted setting and you are not a trusted user"* | *"ignoring untrusted substituter"* | *"you are not a trusted user"*)
-    return 0
-    ;;
-  *)
-    return 1
-    ;;
-  esac
-}
-
-# Print remediation steps for non-trusted-user Nix daemon setups.
-print_nix_untrusted_user_fix_inner() {
-  local log_fn="${1:-error}"
-  local current_user config_file
-  current_user="$(id -un 2>/dev/null || echo "<your-user>")"
-  config_file="$(nix_system_config_file)"
-
-  "$log_fn" "Nix rejected Cachix cache settings because '$current_user' is not a trusted user."
-  "$log_fn" "Fix this once, then rerun the installer:"
-  "$log_fn" "  sudo sh -c 'echo \"extra-trusted-users = $current_user\" >> $config_file'"
-  case "$(uname -s | tr '[:upper:]' '[:lower:]')" in
-  darwin)
-    "$log_fn" "  sudo launchctl kickstart -k system/org.nixos.nix-daemon"
-    ;;
-  linux)
-    "$log_fn" "  sudo systemctl restart nix-daemon"
-    ;;
-  *)
-    "$log_fn" "  Restart the Nix daemon for your platform"
-    ;;
-  esac
-  "$log_fn" "If needed, adjust your Nix daemon config file manually before rerunning."
-}
-
-# Print hard remediation errors after an actual Nix command fails due to trust.
-print_nix_untrusted_user_fix() {
-  print_nix_untrusted_user_fix_inner error
-}
-
-# Print softer remediation guidance when preflight self-heal cannot be verified yet.
-print_nix_untrusted_user_fix_warning() {
-  warn "Nix trust self-heal could not be verified immediately after restarting nix-daemon."
-  warn "Continuing installation. If a later Nix command reports an untrusted user, run:"
-  print_nix_untrusted_user_fix_inner warn
-}
-
 # Install from a store path using nix-store -r + nix profile add
 # Returns 0 on success, 1 on failure.
 install_from_store_path() {
   local store_path="$1"
-  local nix_err_file=""
-  local nix_output=""
 
   info "Installing from store path: $store_path"
   debug "Cachix URL: $CACHIX_URL"
 
   # Fetch from binary cache
+  # Note: extra-substituters, extra-trusted-public-keys, and narinfo-cache-negative-ttl
+  # are already configured in /etc/nix/nix.conf via --extra-conf during Nix installation.
   debug "Fetching from binary cache with nix-store -r..."
-  nix_err_file="$(mktemp)"
-  if ! nix-store -r "$store_path" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" \
-    --option narinfo-cache-negative-ttl 0 2> >(tee "$nix_err_file" >&2); then
-    nix_output="$(cat "$nix_err_file")"
-    rm -f "$nix_err_file"
-    if nix_output_indicates_untrusted_user "$nix_output"; then
-      print_nix_untrusted_user_fix
-    fi
+  if ! nix-store -r "$store_path"; then
     warn "Failed to fetch from binary cache"
     return 1
   fi
-  rm -f "$nix_err_file"
 
   # Add to user profile
-  nix_err_file="$(mktemp)"
-  if ! nix_profile_install "$store_path" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY" 2> >(tee "$nix_err_file" >&2); then
-    nix_output="$(cat "$nix_err_file")"
-    rm -f "$nix_err_file"
-    if nix_output_indicates_untrusted_user "$nix_output"; then
-      print_nix_untrusted_user_fix
-    fi
+  if ! nix_profile_install "$store_path"; then
     warn "Profile install failed, binary available at: $store_path/bin"
     return 1
   fi
-  rm -f "$nix_err_file"
 }
 
 # Install/refresh the systemd unit for ah-fs-snapshots-daemon when using

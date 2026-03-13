@@ -19,9 +19,7 @@
 install_ah_from_github() {
   info "Installing ah CLI from github flake..."
 
-  if nix_profile_install "github:blocksense-network/agent-harbor#ah" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
+  if nix_profile_install "github:blocksense-network/agent-harbor#ah"; then
     info "ah CLI installed successfully from github!"
     return 0
   fi
@@ -35,9 +33,7 @@ install_ah_from_github() {
 install_agents_from_github() {
   info "Installing AI coding agents from github flake..."
 
-  if nix_profile_install "github:blocksense-network/agent-harbor#ah-agents" \
-    --option extra-substituters "$CACHIX_URL" \
-    --option trusted-public-keys "$NIXPKGS_KEY $CACHIX_KEY"; then
+  if nix_profile_install "github:blocksense-network/agent-harbor#ah-agents"; then
     info "AI coding agents installed successfully from github! 🤖"
     return 0
   fi
