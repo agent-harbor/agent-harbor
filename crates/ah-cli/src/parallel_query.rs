@@ -1,0 +1,202 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Parallel query engine for `ah ask` and `ah research` commands.
+//!
+//! Fans out questions to multiple providers concurrently using tokio tasks.
+
+use crate::cloud_coding::{self, ProviderResult};
+use crate::provider_discovery::Provider;
+use anyhow::Result;
+use std::process::Command;
+use tracing::{debug, warn};
+
+/// Configuration for a parallel query.
+#[derive(Debug, Clone)]
+pub(crate) struct QueryConfig {
+    pub timeout_secs: u64,
+    pub stream: bool,
+    pub browser_executable: Option<std::path::PathBuf>,
+    pub deep_research: bool,
+}
+
+/// Query multiple providers in parallel and collect results.
+pub(crate) async fn query_parallel(
+    question: &str,
+    providers: &[Provider],
+    config: &QueryConfig,
+) -> Vec<ProviderResult> {
+    if providers.is_empty() {
+        return Vec::new();
+    }
+
+    // For a single provider, run directly (no overhead)
+    if providers.len() == 1 {
+        let result = query_single(question, &providers[0], config).await;
+        return vec![result];
+    }
+
+    // For multiple providers, fan out via JoinSet
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for provider in providers {
+        let question = question.to_string();
+        let provider = provider.clone();
+        let config = config.clone();
+
+        join_set.spawn(async move { query_single(&question, &provider, &config).await });
+    }
+
+    let mut results = Vec::with_capacity(providers.len());
+    while let Some(result) = join_set.join_next().await {
+        match result {
+            Ok(provider_result) => results.push(provider_result),
+            Err(e) => {
+                warn!(error = %e, "Provider task panicked");
+                results.push(ProviderResult {
+                    provider: "unknown".to_string(),
+                    content: String::new(),
+                    model: None,
+                    duration_ms: None,
+                    error: Some(format!("Task panicked: {}", e)),
+                });
+            }
+        }
+    }
+
+    results
+}
+
+/// Query a single provider.
+async fn query_single(question: &str, provider: &Provider, config: &QueryConfig) -> ProviderResult {
+    match provider {
+        Provider::ChatService { service, profile } => {
+            // Use browser automation via Electron RPC
+            // Run in a blocking task since ElectronRpcClient uses synchronous I/O
+            let service = *service;
+            let profile_path = profile.path.clone();
+            let question = question.to_string();
+            let config = config.clone();
+
+            tokio::task::spawn_blocking(move || {
+                cloud_coding::query_chat_service(
+                    &question,
+                    service,
+                    &profile_path,
+                    config.timeout_secs,
+                    config.stream,
+                    config.browser_executable.as_deref(),
+                    config.deep_research,
+                )
+                .unwrap_or_else(|e| ProviderResult {
+                    provider: service.to_string(),
+                    content: String::new(),
+                    model: None,
+                    duration_ms: None,
+                    error: Some(e.to_string()),
+                })
+            })
+            .await
+            .unwrap_or_else(|e| ProviderResult {
+                provider: "unknown".to_string(),
+                content: String::new(),
+                model: None,
+                duration_ms: None,
+                error: Some(format!("Task join error: {}", e)),
+            })
+        }
+        Provider::Agent { name } => {
+            // Shell out to agent CLI
+            query_agent_cli(question, name, config.timeout_secs).await
+        }
+    }
+}
+
+/// Query a local agent CLI and return the result.
+async fn query_agent_cli(question: &str, agent_name: &str, timeout_secs: u64) -> ProviderResult {
+    let start = std::time::Instant::now();
+
+    let result = match agent_name {
+        "claude" => run_agent_command("claude", &["--print", question], timeout_secs).await,
+        "codex" => run_agent_command("codex", &["--quiet", question], timeout_secs).await,
+        "copilot" => run_agent_command("gh", &["copilot", "explain", question], timeout_secs).await,
+        "gemini" => run_agent_command("gemini", &["--prompt", question], timeout_secs).await,
+        "amp" => run_agent_command("amp", &["--prompt", question], timeout_secs).await,
+        other => {
+            return ProviderResult {
+                provider: other.to_string(),
+                content: String::new(),
+                model: None,
+                duration_ms: Some(start.elapsed().as_millis() as u64),
+                error: Some(format!("Unknown agent: {}", other)),
+            };
+        }
+    };
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    match result {
+        Ok(output) => ProviderResult {
+            provider: agent_name.to_string(),
+            content: output,
+            model: None,
+            duration_ms: Some(elapsed_ms),
+            error: None,
+        },
+        Err(e) => ProviderResult {
+            provider: agent_name.to_string(),
+            content: String::new(),
+            model: None,
+            duration_ms: Some(elapsed_ms),
+            error: Some(e.to_string()),
+        },
+    }
+}
+
+/// Run an agent CLI command and capture its output.
+async fn run_agent_command(command: &str, args: &[&str], _timeout_secs: u64) -> Result<String> {
+    let command = command.to_string();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+
+    tokio::task::spawn_blocking(move || {
+        debug!(command = %command, args = ?args, "Running agent CLI command");
+
+        let output = Command::new(&command)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .map_err(|e| anyhow::anyhow!("Failed to run {}: {}", command, e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!(
+                "{} exited with {}: {}",
+                command,
+                output.status,
+                stderr.trim()
+            );
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Task join error: {}", e))?
+}
+
+/// Format filename from a template with placeholder substitution.
+pub(crate) fn render_filename_template(
+    template: &str,
+    topic: Option<&str>,
+    provider: &str,
+    model: Option<&str>,
+) -> String {
+    let now = chrono::Local::now();
+    template
+        .replace("{topic}", topic.unwrap_or("research"))
+        .replace("{provider}", provider)
+        .replace("{model}", model.unwrap_or("default"))
+        .replace("{date}", &now.format("%Y-%m-%d").to_string())
+        .replace("{timestamp}", &now.format("%Y%m%d-%H%M%S").to_string())
+}

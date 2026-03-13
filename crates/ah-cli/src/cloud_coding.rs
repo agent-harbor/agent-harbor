@@ -33,7 +33,7 @@ use tracing::{debug, trace, warn};
 /// the terminal supports ANSI escape sequences.
 ///
 /// Reference: https://en.wikipedia.org/wiki/ANSI_escape_code#SGR_parameters
-mod ansi {
+pub(crate) mod ansi {
     /// Reset all formatting
     pub const RESET: &str = "\x1b[0m";
 
@@ -66,7 +66,7 @@ mod ansi {
 ///
 /// Tracks state during streaming to provide proper formatting
 /// and handle multi-line content appropriately.
-struct StreamFormatter {
+pub(crate) struct StreamFormatter {
     /// Whether terminal supports ANSI colors
     use_colors: bool,
     /// Whether we're currently in a thinking block
@@ -84,7 +84,7 @@ impl StreamFormatter {
     ///
     /// Automatically detects whether the terminal supports colors
     /// by checking if stderr is a TTY.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // Check if stderr is a TTY to determine color support
         // We use stderr because that's where streaming output goes
         let use_colors = atty::is(atty::Stream::Stderr);
@@ -99,7 +99,7 @@ impl StreamFormatter {
     }
 
     /// Format a prefix label with optional color.
-    fn format_label(&self, label: &str, color: &str) -> String {
+    pub(crate) fn format_label(&self, label: &str, color: &str) -> String {
         if self.use_colors {
             format!("{}{}{}{}", ansi::BOLD, color, label, ansi::RESET)
         } else {
@@ -108,7 +108,7 @@ impl StreamFormatter {
     }
 
     /// Format text with dim style (for thinking content).
-    fn format_dim(&self, text: &str) -> String {
+    pub(crate) fn format_dim(&self, text: &str) -> String {
         if self.use_colors {
             format!("{}{}{}", ansi::DIM, text, ansi::RESET)
         } else {
@@ -117,7 +117,7 @@ impl StreamFormatter {
     }
 
     /// Format a URL as a clickable link (if supported).
-    fn format_url(&self, url: &str) -> String {
+    pub(crate) fn format_url(&self, url: &str) -> String {
         if self.use_colors {
             // Use blue underlined for URLs
             format!("{}{}{}", ansi::BLUE, url, ansi::RESET)
@@ -127,7 +127,7 @@ impl StreamFormatter {
     }
 
     /// Format a research step status with appropriate color.
-    fn format_step_status(&self, status: ResearchStepStatus) -> String {
+    pub(crate) fn format_step_status(&self, status: ResearchStepStatus) -> String {
         if !self.use_colors {
             return status.to_string();
         }
@@ -541,7 +541,7 @@ impl AskExpertArgs {
     }
 
     /// Convert config ResearchService to CLI ChatService
-    fn config_service_to_cli(service: ResearchService) -> ChatService {
+    pub(crate) fn config_service_to_cli(service: ResearchService) -> ChatService {
         match service {
             ResearchService::Chatgpt => ChatService::ChatGpt,
             ResearchService::Claude => ChatService::Claude,
@@ -558,15 +558,15 @@ impl AskExpertArgs {
 /// JSON-RPC 2.0 request object for Electron automation.
 /// Reference: https://www.jsonrpc.org/specification#request_object
 #[derive(Debug, Serialize)]
-struct JsonRpcRequest {
-    jsonrpc: &'static str,
-    method: String,
-    params: serde_json::Value,
-    id: u64,
+pub(crate) struct JsonRpcRequest {
+    pub(crate) jsonrpc: &'static str,
+    pub(crate) method: String,
+    pub(crate) params: serde_json::Value,
+    pub(crate) id: u64,
 }
 
 impl JsonRpcRequest {
-    fn new(method: impl Into<String>, params: serde_json::Value, id: u64) -> Self {
+    pub(crate) fn new(method: impl Into<String>, params: serde_json::Value, id: u64) -> Self {
         Self {
             jsonrpc: "2.0",
             method: method.into(),
@@ -579,73 +579,71 @@ impl JsonRpcRequest {
 /// JSON-RPC 2.0 response object from Electron automation.
 /// Reference: https://www.jsonrpc.org/specification#response_object
 #[derive(Debug, Deserialize)]
-struct JsonRpcResponse {
+pub(crate) struct JsonRpcResponse {
     #[allow(dead_code)]
-    jsonrpc: String,
+    pub(crate) jsonrpc: String,
     #[serde(default)]
-    result: Option<serde_json::Value>,
+    pub(crate) result: Option<serde_json::Value>,
     #[serde(default)]
-    error: Option<JsonRpcErrorObject>,
-    id: Option<u64>,
+    pub(crate) error: Option<JsonRpcErrorObject>,
+    pub(crate) id: Option<u64>,
 }
 
 /// JSON-RPC 2.0 error object.
 #[derive(Debug, Deserialize)]
-struct JsonRpcErrorObject {
-    code: i32,
-    message: String,
+pub(crate) struct JsonRpcErrorObject {
+    pub(crate) code: i32,
+    pub(crate) message: String,
     #[serde(default)]
-    data: Option<serde_json::Value>,
+    pub(crate) data: Option<serde_json::Value>,
 }
 
 /// JSON-RPC 2.0 notification (no id field).
 #[derive(Debug, Deserialize)]
-struct JsonRpcNotification {
+pub(crate) struct JsonRpcNotification {
     #[allow(dead_code)]
-    jsonrpc: String,
-    method: String,
+    pub(crate) jsonrpc: String,
+    pub(crate) method: String,
     #[serde(default)]
-    params: Option<serde_json::Value>,
+    pub(crate) params: Option<serde_json::Value>,
 }
 
 /// Submit research brief request parameters (matching TypeScript SubmitResearchBriefRequest).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SubmitResearchBriefParams {
-    provider: String,
-    profile_path: String,
-    research_brief: String,
+pub(crate) struct SubmitResearchBriefParams {
+    pub(crate) provider: String,
+    pub(crate) profile_path: String,
+    pub(crate) research_brief: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    options: Option<SubmitResearchBriefOptions>,
+    pub(crate) options: Option<SubmitResearchBriefOptions>,
 }
 
 /// Options for submit research brief request.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SubmitResearchBriefOptions {
-    timeout: u64,
-    stream: bool,
+pub(crate) struct SubmitResearchBriefOptions {
+    pub(crate) timeout: u64,
+    pub(crate) stream: bool,
     /// Path to alternative browser executable (Chromium, Chrome, or Edge).
     /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
     #[serde(skip_serializing_if = "Option::is_none")]
-    browser_executable: Option<String>,
+    pub(crate) browser_executable: Option<String>,
     /// Enable deep research mode for more thorough research with multi-step web searches.
     /// Supported by ChatGPT and Gemini.
     #[serde(skip_serializing_if = "Option::is_none")]
-    deep_research: Option<bool>,
+    pub(crate) deep_research: Option<bool>,
 }
 
 /// Response from submitResearchBrief RPC method.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SubmitResearchBriefResponse {
+pub(crate) struct SubmitResearchBriefResponse {
     #[allow(dead_code)]
-    session_id: String,
-    content: String,
-    #[allow(dead_code)]
-    model: Option<String>,
-    #[allow(dead_code)]
-    duration_ms: Option<u64>,
+    pub(crate) session_id: String,
+    pub(crate) content: String,
+    pub(crate) model: Option<String>,
+    pub(crate) duration_ms: Option<u64>,
 }
 
 /// Streaming event from Electron RPC server.
@@ -906,7 +904,7 @@ pub(crate) enum ChatStreamEventJson {
 // =============================================================================
 
 /// Client for communicating with Electron automation RPC server over stdio.
-struct ElectronRpcClient {
+pub(crate) struct ElectronRpcClient {
     child: Child,
     next_id: AtomicU64,
 }
@@ -917,7 +915,10 @@ impl ElectronRpcClient {
     /// # Arguments
     /// * `electron_path` - Path to the Electron binary
     /// * `profile_path` - Path to the browser profile directory
-    fn spawn(electron_path: &std::path::Path, profile_path: &std::path::Path) -> Result<Self> {
+    pub(crate) fn spawn(
+        electron_path: &std::path::Path,
+        profile_path: &std::path::Path,
+    ) -> Result<Self> {
         let child = Command::new(electron_path)
             .arg("--automation-mode")
             .arg(format!("--profile-path={}", profile_path.display()))
@@ -939,7 +940,7 @@ impl ElectronRpcClient {
     }
 
     /// Wait for the "ready" notification from the RPC server.
-    fn wait_for_ready(&mut self, timeout: Duration) -> Result<()> {
+    pub(crate) fn wait_for_ready(&mut self, timeout: Duration) -> Result<()> {
         let stdout = self.child.stdout.as_mut().ok_or_else(|| anyhow!("No stdout available"))?;
         let reader = BufReader::new(stdout);
 
@@ -981,7 +982,7 @@ impl ElectronRpcClient {
     /// this is the designed user-facing behavior (streaming to stderr) rather than
     /// a logging concern that should go through tracing.
     #[allow(clippy::disallowed_methods)]
-    fn call_submit_research_brief(
+    pub(crate) fn call_submit_research_brief(
         &mut self,
         params: SubmitResearchBriefParams,
         stream_to_stderr: bool,
@@ -1109,7 +1110,7 @@ impl ElectronRpcClient {
     /// - **Artifact events**: Type and title indicators
     /// - **Citation/source events**: URL and title formatting
     #[allow(clippy::disallowed_methods)]
-    fn handle_stream_event(
+    pub(crate) fn handle_stream_event(
         event: &ChatStreamEventJson,
         stream_to_stderr: bool,
         accumulated_content: &mut String,
@@ -1368,7 +1369,7 @@ impl ElectronRpcClient {
     }
 
     /// Gracefully shutdown the Electron process.
-    fn shutdown(mut self) -> Result<()> {
+    pub(crate) fn shutdown(mut self) -> Result<()> {
         // Send shutdown request
         if let Some(stdin) = self.child.stdin.as_mut() {
             let request = JsonRpcRequest::new(
@@ -1397,6 +1398,98 @@ impl Drop for ElectronRpcClient {
     fn drop(&mut self) {
         // Try to kill the child process if it's still running
         let _ = self.child.kill();
+    }
+}
+
+// =============================================================================
+// Shared Chat Service Query Function
+// =============================================================================
+
+/// Result from querying a single provider.
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderResult {
+    /// Provider name (e.g., "chatgpt", "claude")
+    pub provider: String,
+    /// Response content
+    pub content: String,
+    /// Model used (if reported)
+    pub model: Option<String>,
+    /// Duration in milliseconds
+    pub duration_ms: Option<u64>,
+    /// Error message (if failed)
+    pub error: Option<String>,
+}
+
+/// Query a chat service via browser automation and return the result.
+///
+/// This encapsulates the full spawn→ready→submit→collect pattern.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn query_chat_service(
+    question: &str,
+    service: ChatService,
+    profile_path: &std::path::Path,
+    timeout_secs: u64,
+    stream: bool,
+    browser_executable: Option<&std::path::Path>,
+    deep_research: bool,
+) -> Result<ProviderResult> {
+    let start = std::time::Instant::now();
+
+    // Find Electron binary
+    let electron_path = ah_core::nodejs_interpreter::find_electron_binary().map_err(|e| {
+        anyhow!(
+            "Could not find Electron binary: {}\n\
+             The command requires the Agent Harbor GUI to be installed.",
+            e
+        )
+    })?;
+
+    // Spawn Electron RPC client
+    let mut client = ElectronRpcClient::spawn(&electron_path, profile_path)?;
+
+    // Wait for RPC server to be ready
+    let ready_timeout = Duration::from_secs(30);
+    client.wait_for_ready(ready_timeout)?;
+
+    // Prepare RPC request parameters
+    let params = SubmitResearchBriefParams {
+        provider: service.to_provider_string(),
+        profile_path: profile_path.to_string_lossy().to_string(),
+        research_brief: question.trim().to_string(),
+        options: Some(SubmitResearchBriefOptions {
+            timeout: timeout_secs,
+            stream,
+            browser_executable: browser_executable.map(|p| p.to_string_lossy().to_string()),
+            deep_research: if deep_research { Some(true) } else { None },
+        }),
+    };
+
+    // Call RPC method
+    let timeout = Duration::from_secs(timeout_secs);
+    let result = client.call_submit_research_brief(params, stream, timeout);
+
+    // Shutdown Electron gracefully
+    if let Err(e) = client.shutdown() {
+        debug!(error = %e, "Error during Electron shutdown (non-fatal)");
+    }
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    match result {
+        Ok(response) => Ok(ProviderResult {
+            provider: service.to_string(),
+            content: response.content,
+            model: response.model,
+            duration_ms: Some(response.duration_ms.unwrap_or(elapsed_ms)),
+            error: None,
+        }),
+        Err(e) => Ok(ProviderResult {
+            provider: service.to_string(),
+            content: String::new(),
+            model: None,
+            duration_ms: Some(elapsed_ms),
+            error: Some(e.to_string()),
+        }),
     }
 }
 
@@ -2224,7 +2317,7 @@ impl ChatService {
     ///
     /// Used to validate that a browser profile has login expectations
     /// for the requested service.
-    fn expected_origin(&self) -> &'static str {
+    pub(crate) fn expected_origin(&self) -> &'static str {
         match self {
             ChatService::ChatGpt => "chatgpt.com",
             ChatService::Claude => "claude.ai",
@@ -2236,7 +2329,7 @@ impl ChatService {
     /// Convert to the provider string expected by the Electron RPC server.
     ///
     /// These strings must match the `ProviderType` in automation-rpc.ts.
-    fn to_provider_string(self) -> String {
+    pub(crate) fn to_provider_string(self) -> String {
         match self {
             ChatService::ChatGpt => "chatgpt".to_string(),
             ChatService::Claude => "claude".to_string(),
@@ -2730,6 +2823,7 @@ mod research_config_tests {
             stream: Some(false),
             browser_executable: None,
             deep_research: Some(false),
+            ..Default::default()
         };
 
         // CLI args override everything
@@ -2774,6 +2868,7 @@ mod research_config_tests {
             stream: Some(false),
             browser_executable: None,
             deep_research: Some(false),
+            ..Default::default()
         };
 
         // No CLI args set
@@ -2819,6 +2914,7 @@ mod research_config_tests {
             stream: Some(true),
             browser_executable: Some(PathBuf::from("/usr/bin/chromium")),
             deep_research: Some(true),
+            ..Default::default()
         };
 
         let args = AskExpertArgs {
@@ -2978,6 +3074,7 @@ mod research_config_tests {
             browser_profile: None,
             browser_executable: None,
             deep_research: Some(true),
+            ..Default::default()
         };
 
         // Invalid env values should be ignored, config values should be used
