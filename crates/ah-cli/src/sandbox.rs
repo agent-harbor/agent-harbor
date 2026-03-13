@@ -3873,7 +3873,7 @@ fn find_agentfs_mount_root(start_path: &Path) -> Option<PathBuf> {
 mod tests {
     #![allow(clippy::disallowed_methods)] // tests use println!/eprintln! for diagnostics
     use super::*;
-    use ci_skip_tracker::skip_in_ci;
+    use ci_skip_tracker::skip_void;
 
     /// Tests parse_bool_flag handles yes/no, true/false, 1/0 values.
     #[test]
@@ -3890,8 +3890,6 @@ mod tests {
     /// Tests sandbox CLI command accepts parameters and attempts execution.
     #[test]
     fn test_sandbox_filesystem_isolation_cli_integration() {
-        // Skip in CI
-        skip_in_ci!("filesystem snapshot providers not available in CI");
         // Integration test for `ah agent sandbox` command CLI functionality
         // This tests that the sandbox command accepts parameters and attempts execution
         use std::process::Command;
@@ -3900,6 +3898,9 @@ mod tests {
         // CARGO_MANIFEST_DIR is the crate directory (e.g., .../crates/ah-cli);
         // navigate up to the workspace root for the target directory.
         let binary_path = crate::task::get_ah_binary_path();
+        if !binary_path.exists() {
+            skip_void!("ah binary not built; run: cargo build -p ah-cli");
+        }
 
         // Test 1: Basic sandbox command parsing and execution attempt
         let mut cmd = Command::new(&binary_path);
@@ -4142,12 +4143,9 @@ mod tests {
     fn test_sandbox_workspace_agentfs() {
         // Skip this test on non-macOS platforms since AgentFS is macOS-specific
         if !cfg!(target_os = "macos") {
-            println!("⚠️  Skipping AgentFS sandbox test on non-macOS platform");
-            return;
+            skip_void!("AgentFS sandbox test requires macOS");
         }
 
-        // Skip in CI where AgentFS harness may not be available
-        skip_in_ci!("AgentFS harness not available in CI");
         // Test the new --fs-provider and --agentfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentFS provider
         use std::process::Command;
@@ -4159,6 +4157,9 @@ mod tests {
         } else {
             std::path::Path::new(&cargo_manifest_dir).join("target/debug/ah")
         };
+        if !binary_path.exists() {
+            skip_void!("ah binary not built; run: cargo build -p ah-cli");
+        }
 
         // Test 1: AgentFS provider explicitly requested (may fail if not available)
         let mut cmd = Command::new(&binary_path);

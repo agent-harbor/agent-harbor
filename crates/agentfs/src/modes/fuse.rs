@@ -700,7 +700,6 @@ pub use fuse_impl::find_fuse_host_path;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ci_skip_tracker::skip_in_ci;
 
     // =========================================================================
     // Unit tests (no filesystem operations)
@@ -743,8 +742,6 @@ mod tests {
     #[test]
     fn test_find_fuse_host_binary() {
         // This test may fail if the binary isn't built, which is acceptable
-        skip_in_ci!("FUSE binary may not be built in CI");
-
         match fuse_impl::find_fuse_host_path() {
             Ok(path) => {
                 assert!(path.exists(), "FUSE host path exists: {}", path.display());
@@ -769,7 +766,7 @@ mod tests {
     mod integration {
         use super::*;
         use crate::config::{BackstoreSpec, ModeConfig};
-        use ci_skip_tracker::skip_in_ci_async;
+        use ci_skip_tracker::skip_void;
         use std::time::Duration;
         use tracing::warn;
 
@@ -818,34 +815,27 @@ mod tests {
         fn fuse_device_accessible() -> bool {
             use std::fs::OpenOptions;
             // On Linux, /dev/fuse is typically accessible to the fuse group
-            OpenOptions::new().read(true).write(true).open("/dev/fuse").is_ok()
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/fuse")
+                .is_ok()
         }
 
-        /// Check that FUSE infrastructure is available.
+        /// Check whether FUSE infrastructure is available.
         ///
-        /// Returns `true` if FUSE is available and tests should run.
-        /// Returns `false` on macOS if FUSE infrastructure is missing (graceful skip).
-        /// Panics on Linux if FUSE infrastructure is missing (hard requirement).
-        fn require_fuse_or_skip() -> bool {
+        /// Returns `None` if FUSE is ready, or `Some(reason)` explaining why
+        /// the test should be skipped.
+        fn require_fuse_or_skip() -> Option<String> {
             if !fuse_available() {
-                #[cfg(target_os = "linux")]
-                panic!("FUSE not installed (libfuse). This is required on Linux.");
-                #[cfg(not(target_os = "linux"))]
-                {
-                    warn!("Skipping test: FUSE not installed (macFUSE/FUSE-T)");
-                    return false;
-                }
+                return Some(
+                    "FUSE not installed (libfuse on Linux, macFUSE/FUSE-T on macOS)".into(),
+                );
             }
             if !fuse_host_available() {
-                #[cfg(target_os = "linux")]
-                panic!(
-                    "agentfs-fuse-host not built. Run: cargo build -p agentfs-fuse-host --features fuse"
+                return Some(
+                    "agentfs-fuse-host not built. Run: cargo build -p agentfs-fuse-host --features fuse".into(),
                 );
-                #[cfg(not(target_os = "linux"))]
-                {
-                    warn!("Skipping test: agentfs-fuse-host not built");
-                    return false;
-                }
             }
             #[cfg(target_os = "macos")]
             {
@@ -856,26 +846,16 @@ mod tests {
                     .output();
                 if let Ok(output) = kext_check {
                     if !output.status.success() || output.stdout.is_empty() {
-                        warn!("Skipping test: macFUSE kernel extension not loaded");
-                        return false;
+                        return Some("macFUSE kernel extension not loaded".into());
                     }
                 }
             }
-
-            // Check if we can access the FUSE device (have permissions to mount)
             if !fuse_device_accessible() {
-                #[cfg(target_os = "linux")]
-                panic!(
-                    "Cannot access /dev/fuse. Ensure you are in the 'fuse' group or run with sudo."
+                return Some(
+                    "FUSE device not accessible (check /dev/fuse permissions or fuse group membership)".into(),
                 );
-                #[cfg(not(target_os = "linux"))]
-                {
-                    warn!("Skipping test: FUSE device not accessible (permissions issue)");
-                    return false;
-                }
             }
-
-            true
+            None
         }
 
         /// Test that FuseMode can set up and tear down in standalone mode.
@@ -886,9 +866,8 @@ mod tests {
         /// - Graceful teardown of the FUSE mount
         #[tokio::test]
         async fn test_fuse_mode_standalone_setup_teardown() {
-            skip_in_ci_async!("FUSE filesystem not available in CI runners");
-            if !require_fuse_or_skip() {
-                return;
+            if let Some(reason) = require_fuse_or_skip() {
+                skip_void!(&reason);
             }
 
             let mode = FuseMode::new();
@@ -945,9 +924,8 @@ mod tests {
         /// - Exit codes are reported correctly
         #[tokio::test]
         async fn test_fuse_mode_execute_command() {
-            skip_in_ci_async!("FUSE filesystem not available in CI runners");
-            if !require_fuse_or_skip() {
-                return;
+            if let Some(reason) = require_fuse_or_skip() {
+                skip_void!(&reason);
             }
 
             let mode = FuseMode::new();
@@ -1000,9 +978,8 @@ mod tests {
         /// This test verifies actual filesystem operations work through FUSE.
         #[tokio::test]
         async fn test_fuse_mode_file_operations() {
-            skip_in_ci_async!("FUSE filesystem not available in CI runners");
-            if !require_fuse_or_skip() {
-                return;
+            if let Some(reason) = require_fuse_or_skip() {
+                skip_void!(&reason);
             }
 
             let mode = FuseMode::new();
@@ -1070,9 +1047,8 @@ mod tests {
         /// Test that teardown handles already-unmounted filesystems gracefully.
         #[tokio::test]
         async fn test_fuse_mode_teardown_idempotent() {
-            skip_in_ci_async!("FUSE filesystem not available in CI runners");
-            if !require_fuse_or_skip() {
-                return;
+            if let Some(reason) = require_fuse_or_skip() {
+                skip_void!(&reason);
             }
 
             let mode = FuseMode::new();

@@ -11,7 +11,7 @@ use agentfs_concurrency_stress_tests::{
     arb_file_size, arb_fs_operation, arb_operation_sequence, arb_path,
     arb_quick_stress_test_config, arb_stress_test_config,
 };
-use ci_skip_tracker::skip_in_ci;
+use ci_skip_tracker::{skip_in_ci, skip_void};
 use proptest::prelude::*;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -323,9 +323,6 @@ fn test_basic_concurrent_operations() {
         DaemonMode, StressTestConfig, StressTestHarness, check_daemon_binaries_available,
     };
 
-    // Skip in CI where FUSE daemon may not work
-    skip_in_ci!("FUSE daemon not available in CI environment");
-
     // Initialize tracing for debugging
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
@@ -334,11 +331,7 @@ fn test_basic_concurrent_operations() {
 
     // Check if daemon binaries are available
     if let Some(reason) = check_daemon_binaries_available() {
-        tracing::warn!(
-            reason = %reason,
-            "Skipping test: daemon binaries not available"
-        );
-        return;
+        skip_void!(&reason);
     }
 
     // Create a minimal test configuration
@@ -441,9 +434,6 @@ fn test_basic_concurrent_operations() {
 fn test_branch_isolation() {
     use agentfs_concurrency_stress_tests::check_daemon_binaries_available;
 
-    // Skip in CI where FUSE daemon may not work
-    skip_in_ci!("FUSE daemon not available in CI environment");
-
     // Initialize tracing for debugging
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
@@ -452,11 +442,7 @@ fn test_branch_isolation() {
 
     // Check if daemon binaries are available
     if let Some(reason) = check_daemon_binaries_available() {
-        tracing::warn!(
-            reason = %reason,
-            "Skipping test: daemon binaries not available"
-        );
-        return;
+        skip_void!(&reason);
     }
 
     tracing::info!("Creating branch isolation test with managed daemon");

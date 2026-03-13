@@ -47,7 +47,7 @@ use agentfs_concurrency_stress_tests::{
     DaemonHarness, DaemonHarnessConfig, DaemonMode, check_daemon_binaries_available,
 };
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip_in_ci;
+use ci_skip_tracker::skip_void;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
@@ -104,16 +104,9 @@ fn create_test_daemon(
 fn test_e2e_branch_workflow() {
     init_tracing();
 
-    // Skip in CI environments where FUSE may not work
-    skip_in_ci!("FUSE filesystem not available in CI runners");
-
     // Check if daemon binaries are available
     if let Some(reason) = check_daemon_binaries_available() {
-        warn!(
-            reason = %reason,
-            "Skipping test: daemon binaries not available"
-        );
-        return;
+        skip_void!(&reason);
     }
 
     info!("Starting E2E branch workflow test");
@@ -350,16 +343,9 @@ fn test_e2e_branch_workflow() {
 fn test_multi_branch_concurrent_access() {
     init_tracing();
 
-    // Skip in CI environments
-    skip_in_ci!("FUSE filesystem not available in CI runners");
-
     // Check if daemon binaries are available
     if let Some(reason) = check_daemon_binaries_available() {
-        warn!(
-            reason = %reason,
-            "Skipping test: daemon binaries not available"
-        );
-        return;
+        skip_void!(&reason);
     }
 
     info!("Starting multi-branch concurrent access test");
