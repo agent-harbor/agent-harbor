@@ -37,14 +37,14 @@ fn harness_with_repos(w: u16, h: u16) -> DashboardTestHarness {
 /// DS-001: Grid renders with correct layout on standard viewports.
 ///
 /// Verifies that the dashboard renders without panics across all standard
-/// viewport sizes and that the draft card ("New Task") is always visible.
+/// viewport sizes and that the draft prompt is always visible.
 #[test]
 fn ds001_grid_renders_on_standard_viewports() {
     for &(w, h) in &[(80, 24), (100, 28), (120, 32), (160, 40)] {
         let mut harness = harness(w, h);
         let screen = harness.initial_render();
         assert!(
-            screen.contains("New Task") || screen.contains("new task"),
+            screen.contains("Describe what you want"),
             "Draft card not visible at {}x{}: {}",
             w,
             h,
@@ -53,7 +53,7 @@ fn ds001_grid_renders_on_standard_viewports() {
     }
 }
 
-/// DS-004: Moving from New Task to tasks does not scroll draft off-screen.
+/// DS-004: Moving from the draft prompt to tasks does not scroll it off-screen.
 ///
 /// With task cards present, navigating down to the first task card should not
 /// push the draft card out of view on a small viewport.
@@ -70,7 +70,7 @@ fn ds004_draft_stays_visible_during_initial_navigation() {
     // The draft card header should still be partially visible or the scroll
     // offset should still include it.
     assert!(
-        harness.vm.scroll_offset == 0 || screen.contains("New Task"),
+        harness.vm.scroll_offset == 0 || screen.contains("Describe what you want"),
         "Draft card scrolled off screen prematurely"
     );
 }

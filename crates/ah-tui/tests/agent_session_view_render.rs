@@ -6,8 +6,8 @@ use ah_tui::theme::Theme;
 use ah_tui::view_model::task_execution::AgentActivityRow;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 use support::{
-    STANDARD_THEMES, STANDARD_VIEWPORTS, apply_keys, find_text, key, key_with, render_buffer,
-    render_snapshot_with_theme, style_at,
+    STANDARD_THEMES, STANDARD_VIEWPORTS, apply_keys, find_all_text, find_text, key, key_with,
+    render_buffer, render_snapshot_with_theme, style_at,
 };
 
 fn make_settings() -> insta::Settings {
@@ -714,12 +714,12 @@ fn test_render_instructions_card_moved_up_when_space_is_tight() {
     let buffer_tall = render_buffer(&vm, 80, 26, &theme);
     let tall_result = find_text(&buffer_tall, "AGENTS")
         .or_else(|| find_text(&buffer_tall, "GO"))
-        .or_else(|| find_text(&buffer_tall, "New Task"));
+        .or_else(|| find_text(&buffer_tall, "Describe what you want"));
 
     let buffer_short = render_buffer(&vm, 80, 14, &theme);
     let short_result = find_text(&buffer_short, "AGENTS")
         .or_else(|| find_text(&buffer_short, "GO"))
-        .or_else(|| find_text(&buffer_short, "New Task"));
+        .or_else(|| find_text(&buffer_short, "Describe what you want"));
 
     if tall_result.is_none() || short_result.is_none() {
         // Warning: Instructions card not visible in one or both viewports
@@ -751,7 +751,10 @@ fn test_render_output_modal_text() {
         "First line\nSecond line",
     );
     let buffer = render_buffer(&vm, 80, 20, &theme);
-    let (hx, hy) = find_text(&buffer, "OUTPUT").expect("modal header present");
+    let (hx, hy) = find_all_text(&buffer, "OUTPUT")
+        .into_iter()
+        .find(|&(x, y)| style_at(&buffer, x, y).fg == Some(theme.primary))
+        .expect("modal header present");
     let header_style = style_at(&buffer, hx, hy);
     assert_eq!(header_style.fg, Some(theme.primary));
     let scrim_style = style_at(&buffer, 0, 0);
@@ -795,7 +798,10 @@ fn test_render_output_modal_binary() {
         "00 ff ee dd",
     );
     let buffer = render_buffer(&vm, 80, 20, &theme);
-    let (bx, by) = find_text(&buffer, "BINARY").expect("binary header present");
+    let (bx, by) = find_all_text(&buffer, "BINARY")
+        .into_iter()
+        .find(|&(x, y)| style_at(&buffer, x, y).fg == Some(theme.primary))
+        .expect("binary header present");
     let style = style_at(&buffer, bx, by);
     assert_eq!(style.fg, Some(theme.primary));
 }
@@ -875,7 +881,7 @@ fn hero_pinned_above_instructions() {
     // Try multiple search terms to find the instructions card
     let instr_result = find_text(&buffer, "GO")
         .or_else(|| find_text(&buffer, "AGENTS"))
-        .or_else(|| find_text(&buffer, "New Task"));
+        .or_else(|| find_text(&buffer, "Describe what you want"));
 
     if instr_result.is_none() {
         // If instructions not found, this might be expected behavior with limited viewport

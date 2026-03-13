@@ -298,7 +298,7 @@ fn dashboard_keeps_new_task_visible_until_task_grid_scrolls() {
     let _ = writeln!(log, "at_top:\n{}", top_ascii);
     let log_hint = common::format_log_hint(&log_path, &mut log);
     assert!(
-        top_ascii.contains("New Task"),
+        top_ascii.contains("Describe what you want"),
         "expected draft card to remain visible before grid scroll (log: {})",
         log_hint
     );
@@ -313,7 +313,7 @@ fn dashboard_keeps_new_task_visible_until_task_grid_scrolls() {
         log_hint
     );
     assert!(
-        !scrolled_ascii.contains("New Task"),
+        !scrolled_ascii.contains("Describe what you want"),
         "expected draft card to hide after grid scroll moves down (log: {})",
         log_hint
     );

@@ -3,9 +3,9 @@ source: crates/ah-tui/tests/dashboard_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
+║├─────────────────────── TASKS ─────────────────────── Search: Cntrl+f or / ───┤║
 ║                                                                                ║
-║ ╭Task 0───────────────────────────────╮ ╭Task 1──────────────────────────────╮ ║
+║ ╭Task 0───────────────────────────────╮ ╭Task 1──────── Agent Harbor v0.3.19 ╮ ║
 ║ │                                     │ │                                    │ ║
 ║ │ test-repo • main                    │ │ test-repo • main                   │ ║
 ║ │ ● Running • 00:00                   │ │ ● Running • 00:00                  │ ║

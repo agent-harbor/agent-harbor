@@ -3,9 +3,9 @@ source: crates/ah-tui/tests/dashboard_grid_render.rs
 expression: ascii
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║───────────────────TASKS────────────────────repo: all  status: all  creator: all║
+║├─────────────────────── TASKS ─────────────────────── Search: Cntrl+f or / ───┤║
 ║                                                                                ║
-║ ╭Task 2───────────────────────────────╮ ╭Task 3──────────────────────────────╮ ║
+║ ╭Task 2───────────────────────────────╮ ╭Task 3──────── Agent Harbor v0.3.19 ╮ ║
 ║ │                                     │ │                                    │ ║
 ║ │ agent-harbor • branch-2             │ │ agent-harbor • branch-3            │ ║
 ║ │ ● Running • 12:00                   │ │ ● Running • 12:00                  │ ║

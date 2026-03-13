@@ -444,7 +444,7 @@ fn test_pre_submit_text_entry() {
     );
 }
 
-/// Test 4: Verify instructions card displays "New Task" title.
+/// Test 4: Verify the pre-submit draft card displays the prompt placeholder.
 #[test]
 fn test_pre_submit_card_title() {
     let theme = Theme::default();
@@ -452,11 +452,12 @@ fn test_pre_submit_card_title() {
 
     let buffer = render_buffer(&vm, 100, 32, &theme);
 
-    // The instructions card should show "New Task" title
-    let title_pos = find_text(&buffer, "New Task");
+    // The redesigned draft card uses an inline placeholder instead of the old
+    // floating "New Task" title box.
+    let title_pos = find_text(&buffer, "Describe what you want");
     assert!(
         title_pos.is_some(),
-        "Instructions card should display 'New Task' title"
+        "Instructions card should display the draft prompt placeholder"
     );
 }
 

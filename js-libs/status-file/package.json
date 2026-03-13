@@ -1,6 +1,6 @@
 {
   "name": "@agent-harbor/status-file",
-  "version": "0.2.0",
+  "version": "0.3.19",
   "description": "Org-mode status file parser and writer for Agent Harbor",
   "type": "module",
   "main": "dist/index.js",

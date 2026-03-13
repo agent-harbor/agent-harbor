@@ -862,7 +862,7 @@ fn test_auto_follow_suppressed_when_task_entry_visible() {
     let mut view_model = create_test_view_model(80, 24, 1000);
 
     // Create initial content and some snapshots
-    for i in 0..10 {
+    for i in 0..30 {
         feed_lines(&mut view_model, &[&format!("Initial line {}", i)]);
         record_snapshot(&mut view_model, &format!("snapshot_{}", i));
     }
@@ -871,10 +871,15 @@ fn test_auto_follow_suppressed_when_task_entry_visible() {
     assert!(view_model.auto_follow);
     let _viewport_height = view_model.display_rows() as usize; // underscore to silence unused warning; retained for potential future assertions
 
-    // Activate task entry at the latest snapshot (should be at the bottom)
-    let _ = view_model.update(SessionViewerMsg::Key(*PREVIOUS_SNAPSHOT_KEY));
+    // Activate task entry at a snapshot with enough visible room to remain on-screen
+    // while new content arrives below it.
+    let target_snapshot_index = 15;
+    view_model.show_task_entry_at_snapshot_index(target_snapshot_index);
     assert!(view_model.task_entry_visible);
-    assert_eq!(view_model.current_snapshot_index, Some(9)); // Last snapshot
+    assert_eq!(
+        view_model.current_snapshot_index,
+        Some(target_snapshot_index)
+    );
 
     // Record the scroll offset after task entry activation
     let task_entry_scroll_offset = view_model.scroll_offset.as_usize();

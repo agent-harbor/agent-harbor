@@ -72,14 +72,16 @@ fn dashboard_builder(width: u16, height: u16) -> tui_testing::TestedTerminalProg
         .env("AH_TUI_TRACE_LOG", "/tmp/tui-mvvm-trace.log")
 }
 
+const DRAFT_PROMPT_MARKER: &str = "Describe what you want";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // DS-001: Initial render shows dashboard layout
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// DS-001: Dashboard renders within 5 seconds on a 120x32 terminal.
 ///
-/// Spawns `mock-tui-dashboard` in a PTY and waits for the "New Task" draft
-/// card to appear on screen, proving the full startup path works end-to-end.
+/// Spawns `mock-tui-dashboard` in a PTY and waits for the draft prompt to
+/// appear on screen, proving the full startup path works end-to-end.
 #[tokio::test]
 async fn ds001_initial_render_shows_dashboard() {
     let mut runner = dashboard_builder(120, 32)
@@ -88,11 +90,10 @@ async fn ds001_initial_render_shows_dashboard() {
         .expect("Failed to spawn mock-tui-dashboard");
 
     // Wait for the dashboard to finish its initial render.
-    // The draft card title "New Task" should appear.
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
-        .expect("Dashboard should show 'New Task' draft card");
+        .expect("Dashboard should show the draft prompt");
 
     // Clean exit
     runner.send_control('c').await.ok();
@@ -113,7 +114,7 @@ async fn ds005_arrow_navigation_on_empty_dashboard() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -125,7 +126,7 @@ async fn ds005_arrow_navigation_on_empty_dashboard() {
     runner.read_and_parse().await.ok();
     let screen = runner.screen_text();
     assert!(
-        screen.contains("New Task"),
+        screen.contains(DRAFT_PROMPT_MARKER),
         "Dashboard should still be visible after Down arrow"
     );
 
@@ -145,7 +146,7 @@ async fn ds011_draft_card_text_entry() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -173,7 +174,7 @@ async fn ds109_double_escape_exits_dashboard() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -205,7 +206,7 @@ async fn mouse_click_does_not_crash_dashboard() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -232,7 +233,7 @@ async fn mouse_scroll_does_not_crash_dashboard() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -269,7 +270,7 @@ async fn ctrl_c_exits_cleanly() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -302,7 +303,7 @@ async fn ds010_tab_navigation_opens_modal() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -318,7 +319,7 @@ async fn ds010_tab_navigation_opens_modal() {
     runner.read_and_parse().await.ok();
     let screen = runner.screen_text();
     assert!(
-        screen.contains("New Task") || !screen.is_empty(),
+        screen.contains(DRAFT_PROMPT_MARKER) || !screen.is_empty(),
         "Dashboard should remain stable after tab navigation"
     );
 
@@ -339,7 +340,7 @@ async fn ds022_default_model_label_on_screen() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -371,13 +372,13 @@ async fn ds022_default_model_label_on_screen() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// DS-109 variant: First Esc, then type a character — dashboard still shows
-/// "New Task" (exit is disarmed by the character input).
+/// the draft prompt (exit is disarmed by the character input).
 #[tokio::test]
 async fn ds109_escape_then_key_disarms_exit() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -393,7 +394,7 @@ async fn ds109_escape_then_key_disarms_exit() {
     runner.read_and_parse().await.ok();
     let screen = runner.screen_text();
     assert!(
-        screen.contains("New Task") || screen.contains("a"),
+        screen.contains(DRAFT_PROMPT_MARKER) || screen.contains("a"),
         "Dashboard should still be visible after Esc then char"
     );
 
@@ -417,7 +418,7 @@ async fn settings_dialog_via_options_click() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -466,7 +467,7 @@ async fn rapid_navigation_no_artifacts() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -505,7 +506,7 @@ async fn shift_enter_multiline_pty() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -534,7 +535,7 @@ async fn mouse_scroll_stability_extended() {
     let mut runner = dashboard_builder(120, 32).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render");
 
@@ -578,7 +579,7 @@ async fn small_viewport_rendering() {
     let mut runner = dashboard_builder(80, 24).spawn().await.expect("spawn");
 
     runner
-        .wait_for_text("New Task", Duration::from_secs(10))
+        .wait_for_text(DRAFT_PROMPT_MARKER, Duration::from_secs(10))
         .await
         .expect("initial render at 80x24");
 

@@ -8,17 +8,17 @@ expression: snapshot
 ║                                                                                ║
 ║                                                                                ║
 ║             OUTPUT───────────────────────────────────────────────┐             ║
-║             Build Output                                         │             ║
-║             Compiling ah-tui v0.1.0                              │             ║
-║     ╭───────   Finished dev [unoptimized + debuginfo] target(s) in───────╮     ║
-║   ╭─┤ THOUGH│                                                    │ 14:22 ├─╮   ║
-║   │ ╰───────│                                                    │───────╯ │   ║
+║     ╭───────Build Output                                         │───────╮     ║
+║   ╭─┤ THOUGHCompiling ah-tui v0.1.0                              │ 14:22 ├─╮   ║
+║   │ ╰───────   Finished dev [unoptimized + debuginfo] target(s) in───────╯ │   ║
 ║   │ test row│                                                    │         │   ║
 ║   ╰─────────│                                                    │─────────╯   ║
-║    ╭────────│                                                    │             ║
-║  ╭─┤ New Tas│                                                    │──────────╮  ║
-║  │ ╰────────│                                                    │          │  ║
+║             │                                                    │             ║
+║             │                                                    │             ║
+║  ╭──────────│                                                    │──────────╮  ║
 ║  │          │                                                    │          │  ║
+║  │          │                                                    │          │  ║
+║  │  Describe│                                                    │          │  ║
 ║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║

@@ -6,23 +6,23 @@ expression: screenshot.normalized_content.clone()
 
 
 
-             OUTPUT───────────────────────────────────────────────┐
-             test-interleaved --pattern oeoeo                     │
-             stdout line 1                                        │
-     ╭───────! stderr line 2                                      │───────╮
-   ╭─┤ RUNNINstdout line 3                                        │ [ELAPSED] ├─╮
-   │ ╰───────! stderr line 4                                      │───────╯ │
-   │ $ cmd[70stdout line 5                                        │         │
-   │ test-int│                                                    │         │
-   ╰─────────│                                                    │─────────╯
+     ╭───────OUTPUT───────────────────────────────────────────────┐───────╮
+   ╭─┤ RUNNINtest-interleaved --pattern oeoeo                     │ [ELAPSED] ├─╮
+   │ ╰───────stdout line 1                                        │───────╯ │
+   │ $ cmd[70! stderr line 2                                      │         │
+   │ test-intstdout line 3                                        │         │
+   ╰─────────! stderr line 4                                      │─────────╯
+             stdout line 5                                        │
              │                                                    │
-             │                                                    │
-             │                                                    │
-             │                                                    │
-             │                                                    │
-             │                                                    │
-             └────────────────────────────────────────────────────┘
-
-
-
+  ╭──────────│                                                    │──────────╮
+  │          │                                                    │          │
+  │          │                                                    │          │
+  │  Describe│                                                    │          │
+  │          │                                                    │          │
+  │          │                                                    │          │
+  │          │                                                    │          │
+  │          └────────────────────────────────────────────────────┘          │
+  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │
+  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯
+    ╰─────────┴───────────╯                             ╰──────┴───────────╯
   F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 45%

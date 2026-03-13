@@ -1,6 +1,6 @@
 {
   "name": "@agent-harbor/docs.agent-harbor.com",
-  "version": "0.2.0",
+  "version": "0.3.19",
   "license": "ISC",
   "engines": {
     "node": ">=22"

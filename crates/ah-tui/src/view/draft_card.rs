@@ -528,50 +528,50 @@ pub fn render_draft_card_with_visibility(
     let pad_left = CARD_HORIZONTAL_PADDING as usize;
     let pad_right = CARD_HORIZONTAL_PADDING as usize;
 
-    // Render top border with integrated title box in single pass (three lines)
+    // Render top border with integrated title box in single pass (five lines)
     // This follows the pattern from agent_session_view.rs to avoid overwrites
     let top_y = area.y;
-    let main_y = area.y + 1;
-    let bottom_y = area.y + 2;
+    let line1_y = area.y + 1;
+    let line2_y = area.y + 2;
+    let line3_y = area.y + 3;
+    let line4_y = area.y + 4;
     let border_fg = border_color;
 
     let mut x = area.x + pad_left as u16;
 
     // 1) Leading corner fragment
-    // Top: "  "
-    // Mid: "╭─"
-    // Bot: "│ "
+    // L0: "  "
+    // L1: "  "
+    // L2: "╭─"
+    // L3: "│ "
+    // L4: "│ "
     draw_string_at(frame, x, top_y, "  ", border_fg);
-    draw_string_at(frame, x, main_y, "╭─", border_fg);
-    draw_string_at(frame, x, bottom_y, "│ ", border_fg);
+    draw_string_at(frame, x, line1_y, "  ", border_fg);
+    draw_string_at(frame, x, line2_y, "╭─", border_fg);
+    draw_string_at(frame, x, line3_y, "│ ", border_fg);
+    draw_string_at(frame, x, line4_y, "│ ", border_fg);
     x += 2;
 
-    // 2) Title box ("New Task")
-    let title_label = "New Task";
-    let title_width = super::title_box::render_title_box_three_lines(
-        frame,
-        x,
-        top_y,
-        title_label,
-        border_fg,
-        theme.text,
-    );
-    x += title_width;
-
-    // 3) Rest of top border to the right edge
+    // 2) Continuous top border to the right edge
     let remaining = w.saturating_sub((x - area.x) as usize).saturating_sub(pad_right + 1);
     draw_string_at(frame, x, top_y, &" ".repeat(remaining), border_fg);
-    draw_string_at(frame, x, main_y, &"─".repeat(remaining), border_fg);
-    draw_string_at(frame, x, bottom_y, &" ".repeat(remaining), border_fg);
+    draw_string_at(frame, x, line1_y, &" ".repeat(remaining), border_fg);
+    draw_string_at(frame, x, line2_y, &"─".repeat(remaining), border_fg);
+    draw_string_at(frame, x, line3_y, &" ".repeat(remaining), border_fg);
+    draw_string_at(frame, x, line4_y, &" ".repeat(remaining), border_fg);
     x += remaining as u16;
 
     // 4) Closing corner
-    // Top: " "
-    // Mid: "╮"
-    // Bot: "│"
+    // L0: " "
+    // L1: " "
+    // L2: "╮"
+    // L3: "│"
+    // L4: "│"
     draw_string_at(frame, x, top_y, " ", border_fg);
-    draw_string_at(frame, x, main_y, "╮", border_fg);
-    draw_string_at(frame, x, bottom_y, "│", border_fg);
+    draw_string_at(frame, x, line1_y, " ", border_fg);
+    draw_string_at(frame, x, line2_y, "╮", border_fg);
+    draw_string_at(frame, x, line3_y, "│", border_fg);
+    draw_string_at(frame, x, line4_y, "│", border_fg);
 
     // Body area (textarea)
     let body_height = area

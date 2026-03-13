@@ -3,9 +3,9 @@ source: crates/ah-tui/tests/dashboard_view_render.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║  ╭──────────╮                                                                  ║
-║╭─┤ New Task ├─────────────────────────────────────────────────────────────────╮║
-║│ ╭┤ Advanced Launch Options ├───────────────────────────────────────────────╮ │║
+║                                                                                ║
+║                                                                                ║
+║╭─╭┤ Advanced Launch Options ├───────────────────────────────────────────────╮─╮║
 ║│ │                                                                          │ │║
 ║│ │ Sandbox & Environment                     │ Keyboard Shortcuts           │ │║
 ║│ │                                           │                              │ │║

@@ -319,6 +319,35 @@ fn find_text(buffer: &Buffer, needle: &str) -> Option<(u16, u16)> {
     None
 }
 
+/// Find all cell-accurate occurrences of text in the buffer.
+fn find_all_text(buffer: &Buffer, needle: &str) -> Vec<(u16, u16)> {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    for y in 0..buffer.area().height {
+        for x in 0..buffer.area().width {
+            let end_x = x as usize + needle_chars.len();
+            if end_x > buffer.area().width as usize {
+                break;
+            }
+
+            let matched = needle_chars.iter().enumerate().all(|(idx, ch)| {
+                buffer.cell((x + idx as u16, y)).unwrap().symbol().chars().next().unwrap_or(' ')
+                    == *ch
+            });
+
+            if matched {
+                matches.push((x, y));
+            }
+        }
+    }
+
+    matches
+}
+
 /// Get the style at a specific position in the buffer.
 fn style_at(buffer: &Buffer, x: u16, y: u16) -> ratatui::style::Style {
     buffer.cell((x, y)).unwrap().style()
@@ -537,7 +566,10 @@ fn test_render_output_modal_text_header() {
     let buffer = render_buffer(&vm, 80, 20, &theme);
 
     // Verify the "OUTPUT" header is present
-    let header_pos = find_text(&buffer, "OUTPUT").expect("OUTPUT header should be present");
+    let header_pos = find_all_text(&buffer, "OUTPUT")
+        .into_iter()
+        .find(|&(x, y)| style_at(&buffer, x, y).fg == Some(theme.primary))
+        .expect("OUTPUT header should be present");
     let header_style = style_at(&buffer, header_pos.0, header_pos.1);
 
     // Per the implementation, text modal header uses theme.primary color
@@ -585,7 +617,10 @@ fn test_render_output_modal_stderr_header() {
     let buffer = render_buffer(&vm, 80, 20, &theme);
 
     // Verify the "STDERR" header is present
-    let header_pos = find_text(&buffer, "STDERR").expect("STDERR header should be present");
+    let header_pos = find_all_text(&buffer, "STDERR")
+        .into_iter()
+        .find(|&(x, y)| style_at(&buffer, x, y).fg == Some(theme.gutter_stderr_fg))
+        .expect("STDERR header should be present");
     let header_style = style_at(&buffer, header_pos.0, header_pos.1);
 
     // Per the implementation, stderr modal header uses gutter_stderr_fg color
@@ -629,14 +664,20 @@ fn test_stderr_modal_differs_from_text_modal() {
     let mut vm_text = vm_with_events("modal-text-compare", events.clone(), 3);
     vm_text.open_output_modal(OutputModalKind::Text, "Log", "content");
     let buffer_text = render_buffer(&vm_text, 80, 20, &theme);
-    let text_header_pos = find_text(&buffer_text, "OUTPUT").expect("OUTPUT header present");
+    let text_header_pos = find_all_text(&buffer_text, "OUTPUT")
+        .into_iter()
+        .find(|&(x, y)| style_at(&buffer_text, x, y).fg == Some(theme.primary))
+        .expect("OUTPUT header present");
     let text_header_style = style_at(&buffer_text, text_header_pos.0, text_header_pos.1);
 
     // Create stderr modal
     let mut vm_stderr = vm_with_events("modal-stderr-compare", events, 3);
     vm_stderr.open_output_modal(OutputModalKind::Stderr, "Error", "content");
     let buffer_stderr = render_buffer(&vm_stderr, 80, 20, &theme);
-    let stderr_header_pos = find_text(&buffer_stderr, "STDERR").expect("STDERR header present");
+    let stderr_header_pos = find_all_text(&buffer_stderr, "STDERR")
+        .into_iter()
+        .find(|&(x, y)| style_at(&buffer_stderr, x, y).fg == Some(theme.gutter_stderr_fg))
+        .expect("STDERR header present");
     let stderr_header_style = style_at(&buffer_stderr, stderr_header_pos.0, stderr_header_pos.1);
 
     // The header styles should differ
@@ -662,7 +703,9 @@ fn test_stderr_modal_styling_both_themes() {
         let buffer = render_buffer(&vm, 80, 20, &theme);
 
         // Verify STDERR header is present
-        let header_pos = find_text(&buffer, "STDERR")
+        let header_pos = find_all_text(&buffer, "STDERR")
+            .into_iter()
+            .find(|&(x, y)| style_at(&buffer, x, y).fg == Some(theme.gutter_stderr_fg))
             .unwrap_or_else(|| panic!("STDERR header should be present in {} theme", theme_name));
 
         let header_style = style_at(&buffer, header_pos.0, header_pos.1);
@@ -692,7 +735,10 @@ fn test_render_output_modal_binary_header() {
     let buffer = render_buffer(&vm, 80, 20, &theme);
 
     // Verify the "BINARY" header is present
-    let header_pos = find_text(&buffer, "BINARY").expect("BINARY header should be present");
+    let header_pos = find_all_text(&buffer, "BINARY")
+        .into_iter()
+        .find(|&(x, y)| style_at(&buffer, x, y).fg == Some(theme.primary))
+        .expect("BINARY header should be present");
     let header_style = style_at(&buffer, header_pos.0, header_pos.1);
 
     // Per the implementation, binary modal header uses theme.primary color

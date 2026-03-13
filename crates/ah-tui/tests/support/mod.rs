@@ -312,6 +312,35 @@ pub fn find_text(buffer: &Buffer, needle: &str) -> Option<(u16, u16)> {
 }
 
 #[allow(dead_code)]
+/// Find all cell-accurate occurrences of `needle` in the buffer.
+pub fn find_all_text(buffer: &Buffer, needle: &str) -> Vec<(u16, u16)> {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    for y in 0..buffer.area().height {
+        for x in 0..buffer.area().width {
+            let end_x = x as usize + needle_chars.len();
+            if end_x > buffer.area().width as usize {
+                break;
+            }
+
+            let matched = needle_chars.iter().enumerate().all(|(idx, ch)| {
+                buffer.cell((x + idx as u16, y)).unwrap().symbol().chars().next().unwrap_or(' ')
+                    == *ch
+            });
+
+            if matched {
+                matches.push((x, y));
+            }
+        }
+    }
+    matches
+}
+
+#[allow(dead_code)]
 /// Convenience to fetch the style of a cell (used for color assertions).
 pub fn style_at(buffer: &Buffer, x: u16, y: u16) -> Style {
     buffer.cell((x, y)).unwrap().style()

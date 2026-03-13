@@ -40,7 +40,7 @@
 
 use crate::view::autocomplete::{render_autocomplete, render_autocomplete_ghost};
 use crate::view::draft_card;
-use crate::view::header::render_agent_harbor_ascii_logo;
+use crate::view::header::render_agent_harbor_brand_text;
 use crate::view::{HitTestRegistry, Theme, ViewCache};
 use crate::view_model::AgentActivityRow;
 use crate::view_model::task_execution::{
@@ -54,7 +54,6 @@ use crate::view_model::{MouseAction, ViewModel};
 // (no ah_core items needed at module scope)
 use ah_domain_types::TaskState;
 use ratatui::{prelude::*, widgets::*};
-use ratatui_image::StatefulImage;
 use unicode_width::UnicodeWidthStr;
 
 // ============================================================================
@@ -109,24 +108,45 @@ fn render_header(
         area
     };
 
-    // Try to render the logo as an image first using persisted protocol
-    if let Some(protocol) = cache.logo_protocol.as_mut() {
-        // Render the logo image using StatefulImage widget in the padded area
-        let image_widget = StatefulImage::default();
-        frame.render_stateful_widget(image_widget, content_area, protocol);
+    // Render plain brand text only.
+    let _ = cache;
+    render_agent_harbor_brand_text(frame, content_area, theme);
+}
 
-        // Check for encoding errors and log them (don't fail the whole UI)
-        if let Some(Err(e)) = protocol.last_encoding_result() {
-            // If image rendering fails, fall through to ASCII
-            tracing::warn!("Image logo rendering failed: {}", e);
-        } else {
-            // Image rendered successfully, we're done
-            return;
-        }
+fn render_top_right_brand_version(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+    if area.width == 0 || area.height == 0 {
+        return;
     }
 
-    // Fallback to ASCII logo
-    render_agent_harbor_ascii_logo(frame, content_area, theme);
+    // Draft cards keep a 1-column outer pad on each side, and the visible
+    // right edge lands one more cell in due to the closing border glyph.
+    const TASK_DIALOG_RIGHT_INSET: u16 = 2;
+
+    let label = embedded_brand_version_label();
+    let width = UnicodeWidthStr::width(label) as u16;
+    let available_width = area.width.saturating_sub(TASK_DIALOG_RIGHT_INSET);
+    if width == 0 || width > available_width {
+        return;
+    }
+
+    let x = area.x + available_width - width;
+    // Align with the draft card's first visible top border row.
+    let y = area.y.saturating_add(2);
+    let label_area = Rect {
+        x,
+        y,
+        width,
+        height: 1,
+    };
+    frame.render_widget(
+        Paragraph::new(label)
+            .style(Style::default().fg(theme.muted).add_modifier(Modifier::BOLD).bg(theme.bg)),
+        label_area,
+    );
+}
+
+fn embedded_brand_version_label() -> &'static str {
+    concat!(" Agent Harbor v", env!("CARGO_PKG_VERSION"), " ")
 }
 
 /// Main rendering function - transforms ViewModel to Ratatui widgets
@@ -236,6 +256,8 @@ pub fn render(
     // Render tasks (draft + filter bar + grid of existing tasks).
     let tasks_area = main_layout[1];
     render_tasks_grid(frame, tasks_area, view_model, cache, hit_registry, theme);
+    // Draw brand/version after tasks so it isn't cleared by grid background rendering.
+    render_top_right_brand_version(frame, tasks_area, theme);
 
     // Render footer (only when no modal is open)
     if footer_y < size.height && view_model.modal_state == crate::view_model::ModalState::None {
@@ -1617,12 +1639,6 @@ fn render_filter_bar(
     _cache: &mut ViewCache,
     hit_registry: &mut HitTestRegistry<MouseAction>,
 ) {
-    use crate::view_model::FilterControl;
-
-    let repo_label = "repo: all".to_string(); // TODO: bind to view_model
-    let status_label = "status: all".to_string(); // TODO: bind to view_model
-    let creator_label = "creator: all".to_string(); // TODO: bind to view_model
-
     let is_separator_focused = matches!(
         view_model.focus_element,
         DashboardFocusState::FilterBarSeparator
@@ -1638,57 +1654,49 @@ fn render_filter_bar(
     let label_style = Style::default().fg(theme.muted).add_modifier(Modifier::BOLD);
     let filter_style = Style::default().fg(theme.muted);
 
-    let label_text = "TASKS";
-    let mut filters_text = format!("{}  {}  {}", repo_label, status_label, creator_label);
+    // Keep spaces around TASKS so the separator line does not touch the label directly.
+    let label_text = " TASKS ";
+    let mut filters_text = " Search: Cntrl+f or /".to_string();
+    // Use true box-drawing junctions so the horizontal rule remains continuous.
+    let left_cap = "├";
+    let right_cap = "┤";
+    let right_gap = " ";
+    // Keep the search tip close to the right edge: ` ... or / ---┤`
+    let trailing_line_width = 3usize;
 
     let label_width = UnicodeWidthStr::width(label_text);
     let mut filters_width = UnicodeWidthStr::width(filters_text.as_str());
 
-    let separators_width = 0;
-    let total_fixed = label_width + filters_width + separators_width;
+    let separators_width = UnicodeWidthStr::width(left_cap)
+        + UnicodeWidthStr::width(right_cap)
+        + UnicodeWidthStr::width(right_gap);
+    let total_fixed = label_width + filters_width + separators_width + trailing_line_width;
     let available = area.width as usize;
 
     if total_fixed > available {
-        let budget = available.saturating_sub(label_width + separators_width);
+        let budget = available.saturating_sub(label_width + separators_width + trailing_line_width);
         filters_text = truncate_to_width(&filters_text, budget);
         filters_width = UnicodeWidthStr::width(filters_text.as_str());
     }
 
-    let remaining = available.saturating_sub(label_width + filters_width + separators_width);
+    let remaining = available
+        .saturating_sub(label_width + filters_width + separators_width + trailing_line_width);
     let left_line = remaining / 2;
     let mid_line = remaining - left_line;
+    let right_line = trailing_line_width;
 
     let line1_spans = vec![
+        Span::styled(left_cap, line_style),
         Span::styled("─".repeat(left_line), line_style),
         Span::styled(label_text, label_style),
         Span::styled("─".repeat(mid_line), line_style),
         Span::styled(filters_text, filter_style),
+        Span::styled(right_gap, filter_style),
+        Span::styled("─".repeat(right_line), line_style),
+        Span::styled(right_cap, line_style),
     ];
 
     frame.render_widget(Paragraph::new(Line::from(line1_spans)), area);
-
-    // Register individual hit zones for each filter button so they're clickable
-    // independently. The filter buttons sit on the single rendered line.
-    let filter_line_y = area.y;
-
-    let right_edge = area.x + area.width;
-    let filters_start_x = right_edge.saturating_sub(1).saturating_sub(filters_width as u16);
-    let mut cursor_x = filters_start_x;
-
-    hit_registry.register(
-        Rect::new(cursor_x, filter_line_y, repo_label.len() as u16 + 2, 1),
-        MouseAction::EditFilter(FilterControl::Repository),
-    );
-    cursor_x = cursor_x.saturating_add(repo_label.len() as u16 + 2 + 2);
-    hit_registry.register(
-        Rect::new(cursor_x, filter_line_y, status_label.len() as u16 + 2, 1),
-        MouseAction::EditFilter(FilterControl::Status),
-    );
-    cursor_x = cursor_x.saturating_add(status_label.len() as u16 + 2 + 2);
-    hit_registry.register(
-        Rect::new(cursor_x, filter_line_y, creator_label.len() as u16 + 2, 1),
-        MouseAction::EditFilter(FilterControl::Creator),
-    );
 
     // Register the rest of the filter bar area for general focus (clicking the label area).
     hit_registry.register(area, MouseAction::SelectFilterBarLine);
