@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones complete. Remaining work: fix acp_round_trip_recording skip_in_ci! misuse (see References)
+  :next_steps: All milestones complete. All previously-ignored tests re-enabled.
   :last_updated: 2026-03-13
   :current_milestone: M3
   :END:
@@ -196,8 +196,8 @@
    Three independent fixes that re-enable currently-ignored tests.
 
 *** Deliverables
-    - [X] Fix =test_sandboxed_terminal_with_network_enabled= (=crates/ah-agents/tests/sandbox_integration_tests.rs:339=): replace single =wget= call with a retry loop (e.g. =for i in 1 2 3; do wget ... && exit 0; sleep 2; done; exit 1=) to tolerate =slirp4netns= startup latency; remove =#[ignore]=
-    - [X] Fix =acp_terminal_only_scenario= (=crates/ah-rest-server/tests/acp_prompt_scenario.rs:123=): the test never sends =_ah/terminal/follow= or =_ah/terminal/detach= messages that the =terminal_only.yaml= scenario expects, causing it to stall. Add the required WebSocket sends at the right points; remove =#[ignore]=. Note: the skip reason mentions linger support, but =linger_after_timeline_secs: Some(1.0)= is already set — the real issue is the missing client messages.
+    - [X] Fix =test_sandboxed_terminal_with_network_enabled= (=crates/ah-agents/tests/sandbox_integration_tests.rs:339=): pre-open netns/userns FDs before uid_map is written and pass to slirp4netns via =--netns-type path= and =--userns-path=; also added wget retry loop and removed =--enable-sandbox --enable-seccomp= flags; remove =#[ignore]=
+    - [X] Fix =acp_terminal_only_scenario= (=crates/ah-rest-server/tests/acp_prompt_scenario.rs:123=): terminal events bypass =SessionEvent= entirely — scenario playback cannot produce them. Rewrote test to use =TestTaskController= for PTY data injection (stdout/stderr), verifying =_ah/terminal/follow= and =_ah/terminal/detach= flow; remove =#[ignore]=
     - [X] Fix ACP transport session prompt rejection (=crates/ah-rest-server/src/acp/transport.rs:1713-1715=): add a status guard in =handle_session_prompt()= after fetching the session (line 1715) and before the context length check (line 1717) that rejects prompts to non-active sessions. Only =Queued=, =Provisioning=, =Running=, and =Resuming= should accept prompts. Apply same guard to =handle_session_prompt_stdio= (line 1787). Remove =#[ignore]= from =test_prompt_to_paused_session_returns_error= (line 118) and =test_prompt_to_cancelled_session_returns_error= (line 251)
 
 *** Verification
