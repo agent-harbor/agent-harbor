@@ -1715,6 +1715,19 @@ async fn handle_session_prompt(
         return Err(ServerError::SessionNotFound(session_id.to_string()));
     };
 
+    if !matches!(
+        session.session.status,
+        SessionStatus::Queued
+            | SessionStatus::Provisioning
+            | SessionStatus::Running
+            | SessionStatus::Resuming
+    ) {
+        return Err(ServerError::BadRequest(format!(
+            "session {} is in {} state and is not accepting prompts",
+            session_id, session.session.status
+        )));
+    }
+
     let current_context =
         current_context_chars(&state.app_state, session_id, &session.session).await?;
     if current_context + message_chars > MAX_CONTEXT_CHARS {
@@ -1818,6 +1831,19 @@ async fn handle_session_prompt_stdio(
     let Some(mut session) = state.app_state.session_store.get_session(session_id).await? else {
         return Err(ServerError::SessionNotFound(session_id.to_string()));
     };
+
+    if !matches!(
+        session.session.status,
+        SessionStatus::Queued
+            | SessionStatus::Provisioning
+            | SessionStatus::Running
+            | SessionStatus::Resuming
+    ) {
+        return Err(ServerError::BadRequest(format!(
+            "session {} is in {} state and is not accepting prompts",
+            session_id, session.session.status
+        )));
+    }
 
     let current_context =
         current_context_chars(&state.app_state, session_id, &session.session).await?;

@@ -119,8 +119,10 @@ async fn acp_prompt_scenario_streams_events() {
 }
 
 /// Verifies terminal-only scenario streams stdout and stderr data.
+///
+/// The terminal_only.yaml scenario expects the client to send _ah/terminal/follow
+/// and _ah/terminal/detach messages at the right points in the timeline.
 #[tokio::test]
-#[ignore = "scenario playback closes socket early until timeline linger support is extended"]
 async fn acp_terminal_only_scenario() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/scenarios/terminal/terminal_only.yaml");
@@ -129,6 +131,7 @@ async fn acp_terminal_only_scenario() {
 
     let (mut socket, _) = tokio_tungstenite::connect_async(&acp_url).await.expect("connect");
 
+    // Step 1: initialize
     socket
         .send(WsMessage::Text(
             json!({"id":1,"method":"initialize","params":{"protocolVersion":"1.0"}}).to_string(),
@@ -137,13 +140,14 @@ async fn acp_terminal_only_scenario() {
         .expect("init");
     let _ = socket.next().await;
 
+    // Step 2: session/new
     socket
         .send(WsMessage::Text(
             json!({
                 "id":2,
                 "method":"session/new",
                 "params":{
-                    "prompt":"terminal_only",
+                    "prompt":"pty only run",
                     "agent":"sonnet"
                 }
             })
@@ -161,10 +165,16 @@ async fn acp_terminal_only_scenario() {
 
     let mut saw_stdout = false;
     let mut saw_stderr = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut sent_follow = false;
+    let mut sent_detach = false;
+
     while tokio::time::Instant::now() < deadline {
         if let Some(msg) = socket.next().await {
-            let msg = msg.expect("frame");
+            let msg = match msg {
+                Ok(m) => m,
+                Err(_) => break,
+            };
             if let WsMessage::Text(text) = msg {
                 let value: Value = serde_json::from_str(&text).expect("json");
                 if value.get("method").and_then(|v| v.as_str()) != Some("session/update") {
@@ -179,9 +189,48 @@ async fn acp_terminal_only_scenario() {
                     let bytes = B64.decode(data).unwrap();
                     if stream == Some("stdout") && bytes == b"ABC" {
                         saw_stdout = true;
+                        // After receiving stdout, send _ah/terminal/follow (scenario step 6)
+                        if !sent_follow {
+                            socket
+                                .send(WsMessage::Text(
+                                    json!({
+                                        "id": 3,
+                                        "method": "_ah/terminal/follow",
+                                        "params": {
+                                            "sessionId": session_id,
+                                            "executionId": "exec-pty"
+                                        }
+                                    })
+                                    .to_string(),
+                                ))
+                                .await
+                                .expect("terminal/follow");
+                            // Read the follow response
+                            let _ = socket.next().await;
+                            sent_follow = true;
+                        }
                     }
                     if stream == Some("stderr") && bytes == b"DEFG" {
                         saw_stderr = true;
+                        // After receiving stderr, send _ah/terminal/detach (scenario step 8)
+                        if !sent_detach {
+                            socket
+                                .send(WsMessage::Text(
+                                    json!({
+                                        "id": 4,
+                                        "method": "_ah/terminal/detach",
+                                        "params": {
+                                            "sessionId": session_id,
+                                            "executionId": "exec-pty"
+                                        }
+                                    })
+                                    .to_string(),
+                                ))
+                                .await
+                                .expect("terminal/detach");
+                            let _ = socket.next().await;
+                            sent_detach = true;
+                        }
                     }
                 }
                 if saw_stdout && saw_stderr {

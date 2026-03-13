@@ -115,7 +115,6 @@ async fn wait_for_status(
 /// @spec specs/Public/REST-API-Spec.md
 #[tokio::test]
 #[serial(acp_socket)]
-#[ignore = "BUG: ACP transport doesn't check paused status before accepting prompts (see transport.rs handle_session_prompt)"]
 async fn test_prompt_to_paused_session_returns_error() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;
@@ -248,7 +247,6 @@ async fn test_prompt_to_paused_session_returns_error() {
 /// @spec specs/Public/REST-API-Spec.md
 #[tokio::test]
 #[serial(acp_socket)]
-#[ignore = "BUG: ACP transport doesn't check terminal session status before accepting prompts (see transport.rs handle_session_prompt)"]
 async fn test_prompt_to_cancelled_session_returns_error() {
     let _socket_dir = set_unique_socket_dir();
     let (acp_url, handle) = spawn_acp_server_basic().await;

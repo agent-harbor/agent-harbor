@@ -336,7 +336,6 @@ async fn test_terminal_executor_sandbox_enforcement() {
 /// It verifies that when allow_network is enabled, network requests succeed.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-#[ignore = "Flaky in CI - slirp4netns initialization timing varies under load with parallel test shards"]
 async fn test_sandboxed_terminal_with_network_enabled() {
     use std::process::Command;
 
@@ -378,8 +377,8 @@ async fn test_sandboxed_terminal_with_network_enabled() {
             "sh",
             &[
                 "-c".to_string(),
-                // Simple network test with timeout
-                "wget -q --spider --timeout=5 http://1.1.1.1/ 2>/dev/null".to_string(),
+                // Retry loop tolerant of slirp4netns startup latency
+                "for i in 1 2 3; do wget -q --spider --timeout=5 http://1.1.1.1/ && exit 0; sleep 2; done; exit 1".to_string(),
             ],
             None,
             &[],
