@@ -1630,6 +1630,181 @@ ah acp --remote-server https://ah.example.com --daemonize=disabled
 ah acp --remote-server staging --daemonize=disabled
 ```
 
+### 9a) AI Ask & Research (`ah ask`, `ah research`)
+
+Top-level commands for querying AI services directly from the CLI. These are user-facing commands (as opposed to `ah agent ask-expert` which is pipeline-oriented).
+
+#### ah ask
+
+```text
+ah ask [OPTIONS] [QUESTION]
+
+SYNOPSIS
+  ah ask "What is Rust?"
+  ah ask --service claude "Explain monads"
+  ah ask --all "Compare Rust and Go"
+  ah ask --prompt-file question.md
+  cat brief.md | ah ask
+
+DESCRIPTION
+  Ask AI a question and get a quick answer. Queries browser-automated chat
+  services (ChatGPT, Claude, Gemini, Grok) or local agent CLIs. Supports
+  multi-provider fan-out, thinking level control, and JSON output.
+
+  Question input (precedence order, first match wins):
+    1. Positional argument: ah ask "What is Rust?"
+    2. --prompt-file <FILE>: for longer prepared questions
+    3. Stdin (piped): auto-detected when stdin is not a TTY
+
+  Default selection: picks the first service in the configured preference
+  list that has an authenticated browser profile.
+
+ARGUMENTS
+  QUESTION              The question to ask (optional if using --prompt-file or stdin)
+
+OPTIONS
+  --service <SERVICE>        Use specific service (chatgpt, claude, gemini, grok)
+  --all                      Fan out to ALL online chat services with profiles
+  --with-agents              Also query local agents with active credentials
+  --only-agents              Only query local agents (no browser services)
+  --include <SERVICES>       Restrict to named services/agents (comma-separated)
+  --exclude <SERVICES>       Skip named services/agents (comma-separated)
+  --allow-login              Allow services without authenticated profiles
+  --model <MODEL>            Request specific model (service-dependent)
+  --browser-profile <NAME>   Browser profile for auth
+  --timeout <SECONDS>        Per-service timeout (default: 120)
+  --stream                   Enable streaming output
+  --no-stream                Disable streaming output
+  --json                     JSON output mode
+  --browser-executable <PATH>  Direct Playwright (bypass Electron)
+
+  Thinking level flags (mutually exclusive):
+  --instant                  Fast response, no extended thinking (default)
+  --think                    Enable thinking / reasoning mode
+  --xthink                   Extra thinking: higher reasoning budget
+  --deep-think               Maximum reasoning depth
+
+CONFIGURATION
+  [ask]
+  service-preference = ["chatgpt", "claude", "gemini", "grok"]
+  agent-preference = ["claude", "codex", "copilot", "cursor", "gemini", "amp"]
+  timeout = 120
+  stream = true
+  thinking-level = "instant"
+  allow-login = false
+```
+
+```bash
+# Quick question
+ah ask "What is Rust?"
+
+# Use Claude with thinking
+ah ask --service claude --think "Prove sqrt(2) is irrational"
+
+# Fan out to all services, JSON output
+ah ask --all --json "What is the meaning of life?"
+
+# Pipe from file
+cat brief.md | ah ask --service chatgpt
+```
+
+#### ah research
+
+```text
+ah research [OPTIONS] [QUESTION]
+
+SYNOPSIS
+  ah research "Latest advances in quantum error correction"
+  ah research --all --topic "quantum-ec" --output-dir ./research/
+  ah research --prompt-file brief.md -o results.md
+
+DESCRIPTION
+  Deep research using AI. Same interface as `ah ask` but oriented toward
+  producing research documents: deep_research is enabled by default, longer
+  timeout (600s), auto-selects services that support deep research, and
+  supports batch file output with auto-generated filenames.
+
+ARGUMENTS
+  QUESTION              The research question (optional if using --prompt-file or stdin)
+
+OPTIONS
+  (All options from `ah ask` plus:)
+
+  Output file flags:
+  -o, --output <FILE>           Write response to a markdown file
+  --output-dir <DIR>            Directory for output files (default: current dir)
+  --topic <NAME>                Topic name for auto-generated filenames
+  --filename-template <TMPL>    Custom template: {topic}, {provider}, {model}, {date}, {timestamp}
+                                Default: "{topic}-{provider}.md"
+
+  Thinking level default: --deep-think (instead of --instant)
+
+CONFIGURATION
+  [research]
+  service-preference = ["chatgpt", "gemini", "claude", "grok"]
+  timeout = 600
+  stream = true
+  deep-research = true
+  thinking-level = "deep-think"
+  output-dir = "."
+  filename-template = "{topic}-{provider}.md"
+```
+
+```bash
+# Produce deep research docs from all available services
+ah research --all --topic "quantum-error-correction" --output-dir ./research/
+# Creates: ./research/quantum-error-correction-chatgpt.md
+#          ./research/quantum-error-correction-gemini.md
+#          ./research/quantum-error-correction-claude.md
+
+# Custom filename template
+ah research --all --topic "rust-async" \
+    --filename-template "{date}-{topic}-{provider}-{model}.md"
+
+# Single provider to file
+ah research --service gemini -o results.md "Compare RISC-V and ARM"
+```
+
+#### Multi-provider output format
+
+**Single provider**: Stream directly to stdout (same as ask-expert).
+
+**Multiple providers** (`--all`):
+
+```
+[ChatGPT] (gpt-4o, 3.2s)
+────────────────────────────────────────
+<response>
+
+[Claude] (claude-4-sonnet, 2.8s)
+────────────────────────────────────────
+<response>
+```
+
+**JSON mode** (`--json`):
+
+```json
+{
+  "question": "...",
+  "results": [
+    {
+      "provider": "chatgpt",
+      "content": "...",
+      "model": "gpt-4o",
+      "duration_ms": 3200,
+      "error": null
+    },
+    {
+      "provider": "claude",
+      "content": "...",
+      "model": "claude-4-sonnet",
+      "duration_ms": 2800,
+      "error": null
+    }
+  ]
+}
+```
+
 ### 10) Agent Utilities (`ah agent ...`)
 
 Subcommands used only in agent dev environments live under `ah agent ...`. This keeps end‑user command space clean while still scriptable for agents.
