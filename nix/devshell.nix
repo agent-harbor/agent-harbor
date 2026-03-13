@@ -453,6 +453,13 @@
         export PUPPETEER_PRODUCT=chrome
         # Use the Nix-provided browser path (fully reproducible)
 
+        # Set AH_ELECTRON_PATH for `ah ask`, `ah research`, `ah agent ask-expert`.
+        # On NixOS, the npm-installed Electron binary in node_modules cannot run
+        # because it expects FHS dynamic library paths. We use the nix-managed
+        # electron package instead. The electron-app code uses standard APIs that
+        # are compatible across Electron major versions.
+        export AH_ELECTRON_PATH="${pkgs.electron}/bin/electron"
+
         # Convenience function for Docson
         docson () {
           if command -v docson >/dev/null 2>&1; then

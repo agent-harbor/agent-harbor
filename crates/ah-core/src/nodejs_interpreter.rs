@@ -398,25 +398,57 @@ fn expected_electron_paths_help() -> String {
 /// `ah agent ask-expert` commands that need to spawn Electron with
 /// `--automation-mode`.
 ///
-/// # Search order
+/// Binary resolution and app directory detection are independent concerns:
 ///
-/// 1. `AH_ELECTRON_PATH` environment variable (explicit override)
-/// 2. Dev workspace detection (walking up from the current executable)
+/// **Binary resolution** (first match wins):
+/// 1. `AH_ELECTRON_PATH` environment variable (e.g., nix-managed electron on NixOS)
+/// 2. Dev workspace `node_modules/electron/dist/` binary
 /// 3. Installed Agent Harbor app at platform-specific locations
 ///
-/// In dev mode, the returned config includes `pre_args` with the path to the
-/// `electron-app/` directory, since the bare Electron binary from node_modules
-/// needs to know where the app entry point is.
+/// **App directory detection** (for dev mode):
+/// Walks up from the current executable and CWD looking for an `electron-app/`
+/// directory with a built `dist-electron/index.js`. When found, the app dir is
+/// passed as a leading argument so the bare Electron binary knows where the app
+/// entry point is. When not found (installed mode), no extra args are needed
+/// because the installed binary is self-contained.
 pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
-    // 1. Env var override
+    // Step 1: Detect dev app directory (independent of binary source)
+    let dev_app_dir = find_dev_app_dir();
+
+    // Step 2: Resolve the electron binary
+    let binary_path = resolve_electron_binary(&dev_app_dir)?;
+
+    // Step 3: Build pre_args from app dir if in dev mode
+    let pre_args = match dev_app_dir {
+        Some(app_dir) => vec![app_dir.to_string_lossy().into_owned()],
+        None => vec![],
+    };
+
+    tracing::debug!(
+        binary = %binary_path.display(),
+        dev_app_dir = ?pre_args.first(),
+        "Resolved Electron for automation mode"
+    );
+
+    Ok(ElectronLaunchConfig {
+        binary_path,
+        pre_args,
+    })
+}
+
+/// Resolve the Electron binary path.
+///
+/// Search order:
+/// 1. `AH_ELECTRON_PATH` env var (explicit override, e.g., nix-managed binary)
+/// 2. Dev workspace `node_modules/electron/dist/` binary
+/// 3. Installed Agent Harbor app binary
+fn resolve_electron_binary(dev_app_dir: &Option<PathBuf>) -> Result<PathBuf> {
+    // 1. Env var override (e.g., nix devshell sets this to a nix-managed electron)
     if let Ok(path_str) = std::env::var("AH_ELECTRON_PATH") {
         let path = PathBuf::from(&path_str);
         if path.exists() {
             tracing::debug!("Using AH_ELECTRON_PATH override: {}", path.display());
-            return Ok(ElectronLaunchConfig {
-                binary_path: path,
-                pre_args: vec![],
-            });
+            return Ok(path);
         }
         tracing::warn!(
             "AH_ELECTRON_PATH is set to '{}' but the file does not exist, ignoring",
@@ -424,32 +456,33 @@ pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
         );
     }
 
-    // 2. Dev workspace detection
-    if let Some(config) = find_dev_electron() {
-        tracing::debug!(
-            "Dev mode: found Electron at {} (app dir: {:?})",
-            config.binary_path.display(),
-            config.pre_args.first()
-        );
-        return Ok(config);
+    // 2. Dev workspace node_modules binary
+    if let Some(path) = find_dev_electron_binary() {
+        return Ok(path);
     }
 
     // 3. Installed binary
     if let Ok(path) = find_electron_binary() {
-        return Ok(ElectronLaunchConfig {
-            binary_path: path,
-            pre_args: vec![],
-        });
+        return Ok(path);
     }
+
+    // Build a helpful error message
+    let dev_hint = if dev_app_dir.is_some() {
+        "Found electron-app/ but no usable Electron binary.\n\
+         - On NixOS: set AH_ELECTRON_PATH in the nix devshell\n\
+         - Otherwise: run `yarn install` to get node_modules/electron\n"
+    } else {
+        "For development:\n\
+         - Run from the workspace root (containing electron-app/)\n\
+         - Ensure node_modules are installed: yarn install\n\
+         - Build the Electron app: cd electron-app && npm run build:dev\n"
+    };
 
     Err(NodejsInterpreterError::NotFound {
         message: format!(
             "Could not find Electron for automation mode.\n\
              \n\
-             For development:\n\
-             - Run from the workspace root (containing electron-app/)\n\
-             - Ensure node_modules are installed: yarn install\n\
-             - Build the Electron app: cd electron-app && npm run build:dev\n\
+             {dev_hint}\
              \n\
              For production:\n\
              - Install the Agent Harbor GUI application\n\
@@ -463,55 +496,45 @@ pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
     })
 }
 
-/// Detect Electron in a dev workspace by walking up from the current executable.
+/// Find the dev `electron-app/` directory by walking up from exe and CWD.
 ///
-/// Looks for a parent directory containing both:
-/// - `node_modules/electron/dist/<platform-binary>` (the Electron runtime)
-/// - `electron-app/dist-electron/index.js` (the built app entry point)
-fn find_dev_electron() -> Option<ElectronLaunchConfig> {
-    // Try walking up from the current executable first (works for `cargo run`)
+/// Returns the path to the `electron-app/` directory if it exists and is built
+/// (i.e., contains `dist-electron/index.js`).
+fn find_dev_app_dir() -> Option<PathBuf> {
+    // Try walking up from the current executable (works for `cargo run`)
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(config) = find_dev_electron_from(&exe) {
-            return Some(config);
+        if let Some(dir) = walk_up_for_app_dir(&exe) {
+            return Some(dir);
         }
     }
 
-    // Also try walking up from CWD (works when running the binary directly from workspace)
+    // Also try from CWD (works when running binary directly from workspace)
     if let Ok(cwd) = std::env::current_dir() {
-        if let Some(config) = check_workspace_root(&cwd) {
-            return Some(config);
+        if let Some(dir) = check_dir_for_app(&cwd) {
+            return Some(dir);
         }
-        // Walk up from CWD
-        let mut dir = cwd.as_path();
-        for _ in 0..5 {
-            if let Some(parent) = dir.parent() {
-                if let Some(config) = check_workspace_root(parent) {
-                    return Some(config);
-                }
-                dir = parent;
-            } else {
-                break;
-            }
+        if let Some(dir) = walk_up_for_app_dir(cwd.as_path()) {
+            return Some(dir);
         }
     }
 
     None
 }
 
-/// Walk up from a given path looking for a dev workspace.
-fn find_dev_electron_from(start: &Path) -> Option<ElectronLaunchConfig> {
+/// Walk up from a starting path looking for an electron-app/ directory.
+fn walk_up_for_app_dir(start: &Path) -> Option<PathBuf> {
     let mut dir = start.parent()?;
     for _ in 0..6 {
-        if let Some(config) = check_workspace_root(dir) {
-            return Some(config);
+        if let Some(app_dir) = check_dir_for_app(dir) {
+            return Some(app_dir);
         }
         dir = dir.parent()?;
     }
     None
 }
 
-/// Check if a directory is a workspace root with dev Electron available.
-fn check_workspace_root(dir: &Path) -> Option<ElectronLaunchConfig> {
+/// Check if a directory contains a built electron-app/.
+fn check_dir_for_app(dir: &Path) -> Option<PathBuf> {
     let electron_app_dir = dir.join("electron-app");
     if !electron_app_dir.is_dir() {
         return None;
@@ -519,7 +542,6 @@ fn check_workspace_root(dir: &Path) -> Option<ElectronLaunchConfig> {
 
     let app_entry = electron_app_dir.join("dist-electron").join("index.js");
     if !app_entry.exists() {
-        // electron-app directory exists but isn't built yet
         tracing::debug!(
             "Found electron-app/ at {} but dist-electron/index.js is missing. \
              Run: cd electron-app && npm run build:dev",
@@ -528,28 +550,55 @@ fn check_workspace_root(dir: &Path) -> Option<ElectronLaunchConfig> {
         return None;
     }
 
-    // Find the platform-specific electron binary in node_modules
-    let binary_path = dev_electron_binary_path(dir)?;
-    if !binary_path.exists() {
-        // Also check under electron-app's own node_modules
-        let binary_path = dev_electron_binary_path(&electron_app_dir)?;
-        if !binary_path.exists() {
-            tracing::debug!(
-                "Found electron-app/ but Electron binary not in node_modules. \
-                 Run: yarn install"
-            );
-            return None;
+    Some(electron_app_dir)
+}
+
+/// Find the Electron binary from node_modules in a dev workspace.
+fn find_dev_electron_binary() -> Option<PathBuf> {
+    // Try walking up from the current executable
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(path) = walk_up_for_electron_binary(&exe) {
+            return Some(path);
         }
-        return Some(ElectronLaunchConfig {
-            binary_path,
-            pre_args: vec![electron_app_dir.to_string_lossy().into_owned()],
-        });
     }
 
-    Some(ElectronLaunchConfig {
-        binary_path,
-        pre_args: vec![electron_app_dir.to_string_lossy().into_owned()],
-    })
+    // Also try from CWD
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(path) = check_dir_for_electron_binary(&cwd) {
+            return Some(path);
+        }
+        if let Some(path) = walk_up_for_electron_binary(cwd.as_path()) {
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+/// Walk up from a starting path looking for node_modules/electron/dist/.
+fn walk_up_for_electron_binary(start: &Path) -> Option<PathBuf> {
+    let mut dir = start.parent()?;
+    for _ in 0..6 {
+        if let Some(path) = check_dir_for_electron_binary(dir) {
+            return Some(path);
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
+/// Check if a directory has a node_modules/electron/dist/ binary.
+fn check_dir_for_electron_binary(dir: &Path) -> Option<PathBuf> {
+    let binary = dev_electron_binary_path(dir)?;
+    if binary.exists() {
+        return Some(binary);
+    }
+    // Also check under electron-app's own node_modules
+    let binary = dev_electron_binary_path(&dir.join("electron-app"))?;
+    if binary.exists() {
+        return Some(binary);
+    }
+    None
 }
 
 /// Return the platform-specific path to the Electron binary within node_modules.
