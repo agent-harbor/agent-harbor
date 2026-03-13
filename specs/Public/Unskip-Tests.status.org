@@ -36,24 +36,14 @@
    Convert them to skip macros so they run automatically where possible.
 
 *** Deliverables
-    - [X] =test_claude_with_mock_server=: remove =#[ignore]=, add =skip_if_binary_unavailable!("claude", ...)=, change return type to =Result=
-    - [X] =test_codex_with_mock_server=: remove =#[ignore]=, add =skip_if_binary_unavailable!("codex", ...)=, change return type to =Result=
+    - [X] =test_claude_with_mock_server=: removed — superseded by ACP scenario test design (see =tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md=)
+    - [X] =test_codex_with_mock_server=: removed — superseded by ACP scenario test design
     - [X] =test_kitty_comprehensive=: remove =#[ignore]=, add =skip_in_ci!(...)= to match wezterm/tilix/tmux/screen/zellij sibling tests
     - [X] =test_measure_terminal_size=: remove =#[ignore]=, add =skip_in_ci!(...)=
     - [X] =test_browser_executable_chromium_integration=: remove =#[ignore]=, convert internal =println!= + =return= (after =find_browser_executable()= returns =None=) to =skip_void!(...)= for skip tracking
     - [X] =test_browser_executable_full_workflow=: same pattern as above
 
 *** Verification
-    - test_name: test_claude_with_mock_server
-      file: crates/ah-agents/tests/mock_server_integration.rs
-      description: Runs Claude against a mock LLM server; skips gracefully if claude binary absent
-      status: passing
-
-    - test_name: test_codex_with_mock_server
-      file: crates/ah-agents/tests/mock_server_integration.rs
-      description: Runs Codex against a mock LLM server; skips gracefully if codex binary absent
-      status: passing
-
     - test_name: test_kitty_comprehensive
       file: crates/ah-mux/tests/integration_tests.rs
       description: Kitty GUI test; skips in CI like sibling multiplexer tests
@@ -75,7 +65,6 @@
       status: passing
 
 *** Key Source Files
-    - crates/ah-agents/tests/mock_server_integration.rs - Mock server integration tests for claude/codex
     - crates/ah-mux/tests/integration_tests.rs - Terminal multiplexer integration tests
     - tests/e2e-tests/ask-expert-integration/tests/browser_executable_tests.rs - Browser executable tests
 
