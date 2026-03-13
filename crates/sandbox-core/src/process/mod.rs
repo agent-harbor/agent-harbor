@@ -272,6 +272,32 @@ impl ProcessManager {
                 let _ = close(child_to_parent_write);
                 let _ = close(parent_to_child_read);
 
+                // Pre-open the child's network and user namespace fds BEFORE writing uid_map.
+                //
+                // This is critical for slirp4netns integration. After uid_map is written
+                // with subordinate UID mapping (devcontainer-like setup), the child process
+                // appears to run as a different UID (e.g., 231072 from /etc/subuid). The
+                // parent (running as UID 1000) then cannot access /proc/<child>/ns/net
+                // because Linux's ptrace_scope=1 denies access when UIDs don't match.
+                //
+                // We need both fds because:
+                // 1. The network namespace was created inside a new user namespace, so
+                //    slirp4netns must first enter the user namespace to have permission
+                //    to setns(CLONE_NEWNET) into the network namespace.
+                // 2. Both /proc/<child>/ns/{net,user} become inaccessible after uid_map
+                //    is written with subordinate UIDs (ptrace_scope=1 blocks access).
+                //
+                // By opening the fds BEFORE uid_map is written (while the parent can
+                // still access them), we preserve access for slirp4netns.
+                let has_net_ns = self.namespace_config.as_ref().map(|c| c.net_ns).unwrap_or(false);
+                // Placeholder: (netns_fd, userns_fd), will be populated after child signals
+                let mut ns_fds: Option<(std::os::unix::io::RawFd, std::os::unix::io::RawFd)> =
+                    if has_net_ns && self.config.allow_internet {
+                        Some((-1, -1)) // Placeholders
+                    } else {
+                        None
+                    };
+
                 // Handle namespace setup if configured
                 if let Some(ref ns_config) = self.namespace_config {
                     if ns_config.user_ns {
@@ -288,6 +314,52 @@ impl ProcessManager {
                         }
                         debug!("Parent received signal from child, writing uid_map/gid_map");
 
+                        // NOW open the netns and userns fds - child has completed unshare()
+                        // so the namespaces exist, but uid_map hasn't been written yet
+                        // so the parent can still access /proc/<child>/ns/*.
+                        if ns_fds.is_some() {
+                            let netns_path = format!("/proc/{}/ns/net", child);
+                            let userns_path = format!("/proc/{}/ns/user", child);
+                            match (
+                                nix::fcntl::open(
+                                    netns_path.as_str(),
+                                    nix::fcntl::OFlag::O_RDONLY,
+                                    nix::sys::stat::Mode::empty(),
+                                ),
+                                nix::fcntl::open(
+                                    userns_path.as_str(),
+                                    nix::fcntl::OFlag::O_RDONLY,
+                                    nix::sys::stat::Mode::empty(),
+                                ),
+                            ) {
+                                (Ok(net_fd), Ok(user_fd)) => {
+                                    debug!(
+                                        "Pre-opened namespace fds for child PID {} \
+                                         (netns={}, userns={}) before uid_map",
+                                        child, net_fd, user_fd
+                                    );
+                                    ns_fds = Some((net_fd, user_fd));
+                                }
+                                (net_result, user_result) => {
+                                    // Clean up any successfully opened fds
+                                    if let Ok(fd) = net_result {
+                                        let _ = close(fd);
+                                    }
+                                    if let Ok(fd) = user_result {
+                                        let _ = close(fd);
+                                    }
+                                    let net_err = net_result.err();
+                                    let user_err = user_result.err();
+                                    warn!(
+                                        "Failed to pre-open namespace fds for child PID {}: \
+                                         netns={:?}, userns={:?}. Internet access may not work.",
+                                        child, net_err, user_err
+                                    );
+                                    ns_fds = None;
+                                }
+                            }
+                        }
+
                         // Write UID/GID mappings for the child from the parent namespace
                         // Returns true if 2+ UIDs were mapped (privilege dropping is possible)
                         let has_uid_1 = match self.write_child_mappings(child, ns_config, uid, gid)
@@ -295,6 +367,15 @@ impl ProcessManager {
                             Ok(has_uid_1) => has_uid_1,
                             Err(e) => {
                                 error!("Parent failed to write child mappings: {}", e);
+                                // Clean up namespace fds if opened
+                                if let Some((net_fd, user_fd)) = ns_fds {
+                                    if net_fd >= 0 {
+                                        let _ = close(net_fd);
+                                    }
+                                    if user_fd >= 0 {
+                                        let _ = close(user_fd);
+                                    }
+                                }
                                 // Signal child that we failed (write 'F')
                                 let _ = nix_write(parent_to_child_write, b"F");
                                 let _ = close(child_to_parent_read);
@@ -310,6 +391,15 @@ impl ProcessManager {
                         // - 'O' = single UID mapped, privilege dropping not possible
                         let sync_byte = if has_uid_1 { b"2" } else { b"O" };
                         if let Err(e) = nix_write(parent_to_child_write, sync_byte) {
+                            // Clean up namespace fds if opened
+                            if let Some((net_fd, user_fd)) = ns_fds {
+                                if net_fd >= 0 {
+                                    let _ = close(net_fd);
+                                }
+                                if user_fd >= 0 {
+                                    let _ = close(user_fd);
+                                }
+                            }
                             let _ = close(child_to_parent_read);
                             let _ = close(parent_to_child_write);
                             return Err(Error::Execution(format!(
@@ -328,27 +418,60 @@ impl ProcessManager {
                 let _ = close(child_to_parent_read);
                 let _ = close(parent_to_child_write);
 
-                // Spawn slirp4netns if internet access is requested and network namespace is enabled
-                let has_net_ns = self.namespace_config.as_ref().map(|c| c.net_ns).unwrap_or(false);
+                // Spawn slirp4netns if internet access is requested and namespace fds are available
                 let mut slirp_child = None;
-                if has_net_ns && self.config.allow_internet {
-                    match self.spawn_slirp4netns(child) {
-                        Ok(proc) => {
-                            info!(
-                                "slirp4netns spawned for internet access (PID {})",
-                                proc.id()
-                            );
-                            slirp_child = Some(proc);
-                            // Give slirp4netns a moment to set up the TAP interface
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                        }
-                        Err(e) => {
-                            // Log but don't fail - internet access is optional
-                            warn!(
-                                "Failed to spawn slirp4netns for internet access: {}. \
-                                 The sandbox will run without internet access.",
-                                e
-                            );
+                if let Some((net_fd, user_fd)) = ns_fds {
+                    if net_fd >= 0 && user_fd >= 0 {
+                        match self.spawn_slirp4netns_with_fd(child, net_fd, user_fd) {
+                            Ok(mut proc) => {
+                                info!(
+                                    "slirp4netns spawned for internet access (PID {})",
+                                    proc.id()
+                                );
+                                // Close the namespace fds now that slirp4netns has inherited them
+                                let _ = close(net_fd);
+                                let _ = close(user_fd);
+
+                                // Give slirp4netns time to set up the TAP interface.
+                                // Use --ready-fd for more robust readiness detection in the future.
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+
+                                // Check if slirp4netns is still alive after startup
+                                match proc.try_wait() {
+                                    Ok(Some(status)) => {
+                                        // slirp4netns exited prematurely
+                                        let mut stderr_output = String::new();
+                                        if let Some(ref mut stderr) = proc.stderr {
+                                            use std::io::Read;
+                                            let _ = stderr.read_to_string(&mut stderr_output);
+                                        }
+                                        warn!(
+                                            "slirp4netns exited prematurely with status: {}. \
+                                             stderr: '{}'. The sandbox will run without internet.",
+                                            status, stderr_output
+                                        );
+                                    }
+                                    Ok(None) => {
+                                        debug!("slirp4netns is running (healthy)");
+                                        slirp_child = Some(proc);
+                                    }
+                                    Err(e) => {
+                                        warn!("Failed to check slirp4netns status: {}", e);
+                                        slirp_child = Some(proc);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                // Close the fds even on failure
+                                let _ = close(net_fd);
+                                let _ = close(user_fd);
+                                // Log but don't fail - internet access is optional
+                                warn!(
+                                    "Failed to spawn slirp4netns for internet access: {}. \
+                                     The sandbox will run without internet access.",
+                                    e
+                                );
+                            }
                         }
                     }
                 }
@@ -1806,33 +1929,66 @@ impl ProcessManager {
     /// network namespace to the host's network. It works without root privileges
     /// and doesn't require any special capabilities.
     ///
-    /// This must be called from the parent process (outside the sandbox) with the
-    /// PID of the sandboxed process that has created a new network namespace.
+    /// This must be called from the parent process (outside the sandbox) with:
+    /// - The PID of the sandboxed process (for logging/identification)
+    /// - A pre-opened file descriptor to the child's network namespace
+    ///
+    /// # Why we need a pre-opened fd
+    ///
+    /// After writing uid_map with subordinate UID mappings (devcontainer-like setup),
+    /// the child process appears to run as a different UID (e.g., 231072 from /etc/subuid).
+    /// With `ptrace_scope=1` (the default on most distros), the parent process (UID 1000)
+    /// cannot access `/proc/<child>/ns/net` because the UIDs don't match.
+    ///
+    /// To work around this, we open the netns fd BEFORE writing uid_map (when the parent
+    /// can still access it), and pass the fd path to slirp4netns via `--netns-type=path`.
     ///
     /// The spawned process will:
-    /// - Attach to the sandbox's network namespace via the PID
+    /// - Attach to the sandbox's network namespace via the pre-opened fd
     /// - Create a TAP interface (tap0) inside the sandbox
     /// - Provide NAT-style internet access through the host
     ///
     /// Returns the spawned child process so the caller can manage its lifecycle.
-    fn spawn_slirp4netns(&self, target_pid: Pid) -> Result<std::process::Child> {
+    fn spawn_slirp4netns_with_fd(
+        &self,
+        target_pid: Pid,
+        netns_fd: std::os::unix::io::RawFd,
+        userns_fd: std::os::unix::io::RawFd,
+    ) -> Result<std::process::Child> {
         info!(
-            "Spawning slirp4netns for internet access (target PID: {})",
-            target_pid
+            "Spawning slirp4netns for internet access (target PID: {}, netns fd: {}, userns fd: {})",
+            target_pid, netns_fd, userns_fd
         );
 
         // Build slirp4netns arguments
-        // --configure: automatically configure the interface with IP
+        // --configure: automatically configure the interface with IP and default route
         // --mtu: set the MTU (default 1500)
-        // --enable-sandbox: run slirp4netns with seccomp sandbox for security
-        // --enable-seccomp: enable seccomp filtering for extra security
+        // --netns-type=path: use a file path to the network namespace instead of PID.
+        //   We pass /proc/self/fd/<netns_fd> which refers to the pre-opened netns fd.
+        // --userns-path: specify the user namespace path via pre-opened fd.
+        //   We pass /proc/self/fd/<userns_fd> so slirp4netns can first enter the
+        //   user namespace, giving it permission to setns(CLONE_NEWNET).
+        //
+        // Both fds were opened BEFORE uid_map was written (while the parent still
+        // had access to /proc/<child>/ns/*). After uid_map with subordinate UIDs,
+        // the parent can no longer access those paths (ptrace_scope=1 blocks it
+        // due to UID mismatch), but the pre-opened fds remain valid.
+        //
+        // NOTE: We intentionally do NOT pass --enable-sandbox or --enable-seccomp here.
+        // Those flags cause slirp4netns to set up its own user namespace (writing uid_map),
+        // which conflicts with sandbox-core's pre-existing namespace setup and causes
+        // slirp4netns to crash.
+        let netns_path = format!("/proc/self/fd/{}", netns_fd);
+        let userns_path = format!("/proc/self/fd/{}", userns_fd);
         let args = [
             "--configure",
             "--mtu",
             "1500",
-            "--enable-sandbox",
-            "--enable-seccomp",
-            &target_pid.to_string(),
+            "--netns-type",
+            "path",
+            "--userns-path",
+            &userns_path,
+            &netns_path,
             "tap0",
         ];
 
