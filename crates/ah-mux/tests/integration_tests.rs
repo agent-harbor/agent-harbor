@@ -1157,10 +1157,8 @@ mod tests {
         #[test]
         #[cfg(feature = "kitty")]
         #[serial_test::file_serial]
+        #[ignore = "Kitty requires GLFW/X11; use just test-mux-kitty"]
         fn test_kitty_comprehensive() {
-            skip_in_ci!(
-                "Kitty GUI test not runnable under nextest process isolation; use just test-mux-kitty"
-            );
             let log_file = init_tracing_with_file("kitty_comprehensive")
                 .expect("Failed to initialize tracing");
             let result = run_kitty_comprehensive_test();
