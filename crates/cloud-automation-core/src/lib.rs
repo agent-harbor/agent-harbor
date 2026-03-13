@@ -680,7 +680,7 @@ mod tests {
             created_by: vec!["cloud-automation-core-tests".into()],
             login_expectations: vec![LoginExpectation {
                 origins: vec![origin.to_string()],
-                username: username.to_string(),
+                username: Some(username.to_string()),
             }],
         }
     }

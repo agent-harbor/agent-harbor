@@ -248,7 +248,7 @@ pub struct FollowCloudTaskArgs {
 }
 
 /// Chat service types for ask-expert command
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum)]
 pub enum ChatService {
     /// ChatGPT (OpenAI)
     #[value(name = "chatgpt")]
@@ -2410,7 +2410,7 @@ mod profile_resolution_tests {
             created_by: vec!["test-suite".to_string(), "v0".to_string()],
             login_expectations: vec![LoginExpectation {
                 origins: vec![origin.to_string()],
-                username: username.to_string(),
+                username: Some(username.to_string()),
             }],
         }
     }
@@ -2467,8 +2467,8 @@ mod profile_resolution_tests {
         assert_eq!(profile.name, "my-profile");
         assert_eq!(profile.path, profile_dir);
         assert_eq!(
-            profile.metadata.login_expectations[0].username,
-            "alice@example.com"
+            profile.metadata.login_expectations[0].username.as_deref(),
+            Some("alice@example.com")
         );
     }
 
