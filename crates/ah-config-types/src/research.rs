@@ -92,6 +92,30 @@ pub struct ResearchConfig {
     /// Note: Deep research takes significantly longer than normal queries.
     /// Defaults to false if not specified.
     pub deep_research: Option<bool>,
+
+    /// Preferred order of chat services for research.
+    /// Default: ["chatgpt", "gemini", "claude", "grok"]
+    pub service_preference: Option<Vec<ResearchService>>,
+
+    /// Preferred order of local agent CLIs for research.
+    pub agent_preference: Option<Vec<String>>,
+
+    /// Default output directory for research documents.
+    /// Defaults to current directory if not specified.
+    pub output_dir: Option<std::path::PathBuf>,
+
+    /// Template for auto-generated filenames.
+    /// Supports placeholders: {topic}, {provider}, {model}, {date}, {timestamp}.
+    /// Default: "{topic}-{provider}.md"
+    pub filename_template: Option<String>,
+
+    /// Allow using services without an authenticated browser profile.
+    /// Defaults to false if not specified.
+    pub allow_login: Option<bool>,
+
+    /// Default thinking level for research queries.
+    /// Defaults to "deep-think" if not specified.
+    pub thinking_level: Option<crate::ask::ThinkingLevel>,
 }
 
 impl ResearchConfig {
@@ -117,6 +141,21 @@ impl ResearchConfig {
     pub fn deep_research_enabled(&self) -> bool {
         self.deep_research.unwrap_or(false)
     }
+
+    /// Get whether allow-login is enabled (defaults to false).
+    pub fn allow_login_enabled(&self) -> bool {
+        self.allow_login.unwrap_or(false)
+    }
+
+    /// Get the configured thinking level or the default (DeepThink for research).
+    pub fn thinking_level_or_default(&self) -> crate::ask::ThinkingLevel {
+        self.thinking_level.unwrap_or(crate::ask::ThinkingLevel::DeepThink)
+    }
+
+    /// Get the filename template or the default.
+    pub fn filename_template_or_default(&self) -> &str {
+        self.filename_template.as_deref().unwrap_or("{topic}-{provider}.md")
+    }
 }
 
 #[cfg(test)]
@@ -141,6 +180,12 @@ mod tests {
             stream: Some(true),
             browser_executable: Some(std::path::PathBuf::from("/usr/bin/chromium")),
             deep_research: Some(true),
+            service_preference: None,
+            agent_preference: None,
+            output_dir: None,
+            filename_template: None,
+            allow_login: None,
+            thinking_level: None,
         };
         assert_eq!(config.service_or_default(), ResearchService::Claude);
         assert_eq!(config.timeout_or_default(), 600);
@@ -170,6 +215,12 @@ mod tests {
             stream: Some(true),
             browser_executable: Some(std::path::PathBuf::from("/usr/bin/chromium")),
             deep_research: Some(true),
+            service_preference: None,
+            agent_preference: None,
+            output_dir: None,
+            filename_template: None,
+            allow_login: None,
+            thinking_level: None,
         };
 
         let json = serde_json::to_value(&config).unwrap();

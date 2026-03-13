@@ -1,0 +1,232 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Configuration types for the `ah ask` and `ah research` commands.
+//!
+//! These types provide configuration for querying AI chat services and local
+//! agent CLIs from the command line.
+
+use serde::{Deserialize, Serialize};
+
+use crate::research::ResearchService;
+
+/// Thinking level for AI queries, controlling reasoning depth.
+///
+/// Higher levels produce more thorough responses but take longer.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThinkingLevel {
+    /// Fast response, no extended thinking (default for `ah ask`)
+    #[default]
+    Instant,
+    /// Enable thinking / reasoning mode
+    Think,
+    /// Extra thinking: higher reasoning budget, more thorough
+    Xthink,
+    /// Maximum reasoning depth. Slowest but most capable
+    DeepThink,
+}
+
+impl std::fmt::Display for ThinkingLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ThinkingLevel::Instant => write!(f, "instant"),
+            ThinkingLevel::Think => write!(f, "think"),
+            ThinkingLevel::Xthink => write!(f, "xthink"),
+            ThinkingLevel::DeepThink => write!(f, "deep-think"),
+        }
+    }
+}
+
+/// Configuration for the `ah ask` command.
+///
+/// Example configuration:
+/// ```toml
+/// [ask]
+/// service-preference = ["chatgpt", "claude", "gemini", "grok"]
+/// agent-preference = ["claude", "codex", "copilot", "cursor", "gemini", "amp"]
+/// timeout = 120
+/// stream = true
+/// thinking-level = "instant"
+/// allow-login = false
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct AskConfig {
+    /// Preferred order of chat services to try.
+    /// The first service with an authenticated browser profile is used.
+    /// Default: ["chatgpt", "claude", "gemini", "grok"]
+    pub service_preference: Option<Vec<ResearchService>>,
+
+    /// Preferred order of local agent CLIs to try.
+    /// Default: ["claude", "codex", "copilot", "cursor", "gemini", "amp"]
+    pub agent_preference: Option<Vec<String>>,
+
+    /// Default timeout in seconds per service.
+    /// Defaults to 120 seconds if not specified.
+    pub timeout: Option<u64>,
+
+    /// Enable streaming output by default.
+    /// Defaults to true if not specified.
+    pub stream: Option<bool>,
+
+    /// Default browser profile name for authentication.
+    pub browser_profile: Option<String>,
+
+    /// Path to alternative browser executable.
+    pub browser_executable: Option<std::path::PathBuf>,
+
+    /// Default thinking level for queries.
+    /// Defaults to "instant" if not specified.
+    pub thinking_level: Option<ThinkingLevel>,
+
+    /// Allow using services without an authenticated browser profile.
+    /// Defaults to false if not specified.
+    pub allow_login: Option<bool>,
+}
+
+impl AskConfig {
+    /// Default timeout in seconds (2 minutes).
+    pub const DEFAULT_TIMEOUT: u64 = 120;
+
+    /// Default service preference order.
+    pub const DEFAULT_SERVICE_PREFERENCE: &'static [ResearchService] = &[
+        ResearchService::Chatgpt,
+        ResearchService::Claude,
+        ResearchService::Gemini,
+        ResearchService::Grok,
+    ];
+
+    /// Default agent preference order.
+    pub const DEFAULT_AGENT_PREFERENCE: &'static [&'static str] =
+        &["claude", "codex", "copilot", "cursor", "gemini", "amp"];
+
+    /// Get the configured timeout or the default value.
+    pub fn timeout_or_default(&self) -> u64 {
+        self.timeout.unwrap_or(Self::DEFAULT_TIMEOUT)
+    }
+
+    /// Get the configured thinking level or the default value.
+    pub fn thinking_level_or_default(&self) -> ThinkingLevel {
+        self.thinking_level.unwrap_or_default()
+    }
+
+    /// Get whether streaming is enabled (defaults to true).
+    pub fn stream_enabled(&self) -> bool {
+        self.stream.unwrap_or(true)
+    }
+
+    /// Get whether allow-login is enabled (defaults to false).
+    pub fn allow_login_enabled(&self) -> bool {
+        self.allow_login.unwrap_or(false)
+    }
+
+    /// Get the service preference list or the default order.
+    pub fn service_preference_or_default(&self) -> Vec<ResearchService> {
+        self.service_preference
+            .clone()
+            .unwrap_or_else(|| Self::DEFAULT_SERVICE_PREFERENCE.to_vec())
+    }
+
+    /// Get the agent preference list or the default order.
+    pub fn agent_preference_or_default(&self) -> Vec<String> {
+        self.agent_preference.clone().unwrap_or_else(|| {
+            Self::DEFAULT_AGENT_PREFERENCE.iter().map(|s| s.to_string()).collect()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ask_config_defaults() {
+        let config = AskConfig::default();
+        assert_eq!(config.timeout_or_default(), 120);
+        assert_eq!(config.thinking_level_or_default(), ThinkingLevel::Instant);
+        assert!(config.stream_enabled());
+        assert!(!config.allow_login_enabled());
+    }
+
+    #[test]
+    fn test_ask_config_custom_values() {
+        let config = AskConfig {
+            service_preference: Some(vec![ResearchService::Claude, ResearchService::Chatgpt]),
+            agent_preference: Some(vec!["claude".to_string()]),
+            timeout: Some(60),
+            stream: Some(false),
+            browser_profile: Some("work".to_string()),
+            browser_executable: None,
+            thinking_level: Some(ThinkingLevel::Think),
+            allow_login: Some(true),
+        };
+        assert_eq!(config.timeout_or_default(), 60);
+        assert_eq!(config.thinking_level_or_default(), ThinkingLevel::Think);
+        assert!(!config.stream_enabled());
+        assert!(config.allow_login_enabled());
+    }
+
+    #[test]
+    fn test_thinking_level_display() {
+        assert_eq!(ThinkingLevel::Instant.to_string(), "instant");
+        assert_eq!(ThinkingLevel::Think.to_string(), "think");
+        assert_eq!(ThinkingLevel::Xthink.to_string(), "xthink");
+        assert_eq!(ThinkingLevel::DeepThink.to_string(), "deep-think");
+    }
+
+    #[test]
+    fn test_ask_config_serialization() {
+        let config = AskConfig {
+            service_preference: Some(vec![ResearchService::Claude]),
+            agent_preference: None,
+            timeout: Some(60),
+            stream: Some(true),
+            browser_profile: None,
+            browser_executable: None,
+            thinking_level: Some(ThinkingLevel::DeepThink),
+            allow_login: Some(false),
+        };
+
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["timeout"], 60);
+        assert_eq!(json["stream"], true);
+        assert_eq!(json["thinking-level"], "deep-think");
+        assert_eq!(json["allow-login"], false);
+    }
+
+    #[test]
+    fn test_ask_config_deserialization() {
+        let json = serde_json::json!({
+            "service-preference": ["claude", "gemini"],
+            "timeout": 90,
+            "stream": false,
+            "thinking-level": "xthink",
+            "allow-login": true
+        });
+
+        let config: AskConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            config.service_preference,
+            Some(vec![ResearchService::Claude, ResearchService::Gemini])
+        );
+        assert_eq!(config.timeout, Some(90));
+        assert_eq!(config.stream, Some(false));
+        assert_eq!(config.thinking_level, Some(ThinkingLevel::Xthink));
+        assert_eq!(config.allow_login, Some(true));
+    }
+
+    #[test]
+    fn test_default_preferences() {
+        let config = AskConfig::default();
+        let services = config.service_preference_or_default();
+        assert_eq!(services.len(), 4);
+        assert_eq!(services[0], ResearchService::Chatgpt);
+
+        let agents = config.agent_preference_or_default();
+        assert_eq!(agents.len(), 6);
+        assert_eq!(agents[0], "claude");
+    }
+}
