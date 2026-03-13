@@ -101,6 +101,7 @@
     codex = {
       url = "github:blocksense-network/codex";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.rust-overlay.follows = "rust-overlay";
     };
     sosumi-docs-downloader = {
       url = "git+https://github.com/blocksense-network/sosumi-docs-downloader.git";
