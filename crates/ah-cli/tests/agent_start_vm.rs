@@ -84,6 +84,7 @@ fn test_vm_args() -> ah_cli::agent::start::AgentStartArgs {
         nodejs_interpreter: "auto".to_string(),
         vm_orchestrator: "auto".to_string(),
         vm_name: None,
+        account: None,
     }
 }
 
