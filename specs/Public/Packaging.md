@@ -22,6 +22,7 @@ Every distributable artifact is composed from these components:
 | Component                   | Description                               | Platforms        | Notes                                                                     |
 | --------------------------- | ----------------------------------------- | ---------------- | ------------------------------------------------------------------------- |
 | `ah` CLI                    | Main CLI tool with embedded webui         | All              | Standalone binary; webui assets embedded via `rust-embed`                 |
+| `llm-api-proxy`             | LLM API proxy with routing and metrics    | All              | Request routing, API translation, scenario playback; bundled with CLI     |
 | `agentfs-fuse`              | FUSE filesystem host                      | Linux            | Mounts agent workspaces via FUSE; requires `fuse3` at runtime             |
 | `ah-fs-snapshots-daemon`    | Privileged sandbox daemon                 | All              | Required for chroot-based sandboxing; runs as root; LaunchDaemon on macOS |
 | `sandbox-tools`             | Non-SIP GNU tools for interpose shims     | macOS only       | SIP workaround; see [Sandbox Tools Rationale](#sandbox-tools-rationale)   |
@@ -128,6 +129,7 @@ agent-harbor-portable-<version>-x86_64-linux.tar.gz
     bin/ah
     bin/agentfs-fuse
     bin/ah-fs-snapshots-daemon
+    bin/llm-api-proxy
     lib/libseccomp.so.2
 ```
 
@@ -219,6 +221,7 @@ Agent Harbor.app/                    # Electron app bundle (arch-specific)
       cli/
         ah-arm64                     # CLI binary (with embedded webui) — in arm64 bundle
         ah-fs-snapshots-daemon-arm64 # Privileged sandbox daemon (required) — in arm64 bundle
+        llm-api-proxy-arm64          # LLM API proxy (routing, metrics, translation) — in arm64 bundle
         codex-arm64                  # AI coding agent — in arm64 bundle
         codex-acp-arm64              # AI coding agent (ACP variant) — in arm64 bundle
         claude-code-acp-arm64        # AI coding agent (ACP variant) — in arm64 bundle
@@ -286,10 +289,10 @@ interpose shims to work.
 
 ### What Goes in the DMG vs. What's Separate
 
-| Distribution Channel    | Contents                                                                        | Target User                         |
-| ----------------------- | ------------------------------------------------------------------------------- | ----------------------------------- |
-| **DMG** (primary)       | `AgentHarbor.app` (Electron) containing GUI + CLI + daemon + FSKit extension    | Typical macOS users                 |
-| **Homebrew** (CLI-only) | `ah` binary + `ah-fs-snapshots-daemon` + shell completions + LaunchDaemon plist | Developers who don't need GUI/FSKit |
+| Distribution Channel    | Contents                                                                     | Target User                         |
+| ----------------------- | ---------------------------------------------------------------------------- | ----------------------------------- |
+| **DMG** (primary)       | `AgentHarbor.app` (Electron) containing GUI + CLI + daemon + FSKit extension | Typical macOS users                 |
+| **Homebrew** (CLI-only) | `ah` + `ah-fs-snapshots-daemon` + `llm-api-proxy` + shell completions        | Developers who don't need GUI/FSKit |
 
 ### DMG Distribution
 

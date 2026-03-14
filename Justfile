@@ -4626,10 +4626,11 @@ build-cli-darwin-current-arch:
         exit 1; \
     fi; \
     echo "Building CLI binaries for macOS $ARCH ($TRIPLE)..."; \
-    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon; \
+    cargo build --release --target "$TRIPLE" --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy; \
     echo "CLI binaries built:"; \
     echo "  target/$TRIPLE/release/ah"; \
-    echo "  target/$TRIPLE/release/ah-fs-snapshots-daemon"
+    echo "  target/$TRIPLE/release/ah-fs-snapshots-daemon"; \
+    echo "  target/$TRIPLE/release/llm-api-proxy"
 
 # Build CLI binaries for both macOS architectures (arm64 + x64)
 build-cli-darwin-universal:
@@ -4638,14 +4639,16 @@ build-cli-darwin-universal:
         exit 1; \
     fi
     @echo "Building CLI binaries for macOS arm64..."
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     @echo "Building CLI binaries for macOS x64..."
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     @echo "CLI binaries built:"
     @echo "  target/aarch64-apple-darwin/release/ah"
     @echo "  target/aarch64-apple-darwin/release/ah-fs-snapshots-daemon"
+    @echo "  target/aarch64-apple-darwin/release/llm-api-proxy"
     @echo "  target/x86_64-apple-darwin/release/ah"
     @echo "  target/x86_64-apple-darwin/release/ah-fs-snapshots-daemon"
+    @echo "  target/x86_64-apple-darwin/release/llm-api-proxy"
 
 # Build CLI binaries for macOS arm64 only
 build-cli-darwin-arm64:
@@ -4653,7 +4656,7 @@ build-cli-darwin-arm64:
         echo "Error: build-cli-darwin-arm64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
 
 # Build CLI binaries for macOS x64 only
 build-cli-darwin-x64:
@@ -4661,7 +4664,7 @@ build-cli-darwin-x64:
         echo "Error: build-cli-darwin-x64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
 
 # Build AI agent binaries for macOS Electron packaging
 # These binaries (codex, codex-acp, claude-code-acp) come from external Nix flake
@@ -4716,30 +4719,32 @@ build-ai-agents-darwin:
 
 # Build CLI binaries for Linux (both architectures)
 # Note: Cross-compilation from macOS requires appropriate toolchains
-# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon}
+# Output: target/{x86_64,aarch64}-unknown-linux-gnu/release/{ah,ah-fs-snapshots-daemon,llm-api-proxy}
 build-cli-linux:
     @echo "Building CLI binaries for Linux x64..."
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     @echo "Building CLI binaries for Linux arm64..."
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
     @echo "CLI binaries built:"
     @echo "  target/x86_64-unknown-linux-gnu/release/ah"
     @echo "  target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
+    @echo "  target/x86_64-unknown-linux-gnu/release/llm-api-proxy"
     @echo "  target/aarch64-unknown-linux-gnu/release/ah"
     @echo "  target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon"
+    @echo "  target/aarch64-unknown-linux-gnu/release/llm-api-proxy"
 
 # Build CLI binaries for Linux x64 only
 build-cli-linux-x64:
-    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target x86_64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
 
 # Build CLI binaries for Linux arm64 only
 build-cli-linux-arm64:
-    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon
+    cargo build --release --target aarch64-unknown-linux-gnu --package ah-cli --package ah-fs-snapshots-daemon --package llm-api-proxy
 
 # Build CLI binaries for Windows x64
-# Output: target/x86_64-pc-windows-msvc/release/{ah.exe,agentfs-winfsp-host.exe}
+# Output: target/x86_64-pc-windows-msvc/release/{ah.exe,agentfs-winfsp-host.exe,llm-api-proxy.exe}
 build-cli-windows-x64:
-    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --package agentfs-winfsp-host
+    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --package agentfs-winfsp-host --package llm-api-proxy
 
 # ============================================================================
 # Electron Windows Desktop Application

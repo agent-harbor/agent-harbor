@@ -37,6 +37,7 @@ class AgentHarbor < Formula
   def install
     bin.install "ah"
     bin.install "ah-fs-snapshots-daemon"
+    bin.install "llm-api-proxy"
 
     # Generate and install shell completions.
     generate_completions_from_executable(bin/"ah", "completions", shells: [:bash, :zsh, :fish])

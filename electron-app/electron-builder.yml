@@ -108,6 +108,16 @@ mac:
       to: cli/ah-fs-snapshots-daemon-x64
       filter:
         - '**/*'
+    # LLM API proxy for request routing, metrics, and scenario playback
+    # Built by: cargo build --release --target aarch64-apple-darwin -p llm-api-proxy
+    - from: ../target/aarch64-apple-darwin/release/llm-api-proxy
+      to: cli/llm-api-proxy-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/llm-api-proxy
+      to: cli/llm-api-proxy-x64
+      filter:
+        - '**/*'
     # System extension activator utility for FSKit extension activation
     # Built by: cd adapters/macos/system-extension-activator && make
     - from: ../adapters/macos/system-extension-activator/activate-system-extension-arm64
@@ -196,6 +206,10 @@ win:
       to: cli/ah-x64.exe
       filter:
         - '**/*'
+    - from: ../target/x86_64-pc-windows-msvc/release/llm-api-proxy.exe
+      to: cli/llm-api-proxy.exe
+      filter:
+        - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/agentfs-winfsp-host.exe
       to: cli/agentfs-winfsp-host.exe
       filter:
@@ -251,6 +265,14 @@ linux:
         - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/ah-fs-snapshots-daemon
       to: cli/ah-fs-snapshots-daemon-arm64
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-unknown-linux-gnu/release/llm-api-proxy
+      to: cli/llm-api-proxy-x64
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/llm-api-proxy
+      to: cli/llm-api-proxy-arm64
       filter:
         - '**/*'
   maintainer: Agent Harbor Team <support@agent-harbor.com>
