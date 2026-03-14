@@ -38,6 +38,8 @@ async fn main() -> Result<()> {
         // noisy debug output that should go to a log file, not the terminal.
         Commands::Ask(_) => true,
         Commands::Research(_) => true,
+        // browser-profiles reads cookie databases which produces debug output
+        Commands::BrowserProfiles(_) => true,
         Commands::Agent { subcommand } => matches!(
             subcommand.as_ref(),
             AgentCommands::Record(_)
