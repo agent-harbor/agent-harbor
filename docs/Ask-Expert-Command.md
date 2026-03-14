@@ -42,10 +42,12 @@ You need an authenticated browser profile. Create one with:
 
 ```bash
 # Create a profile and log in to your preferred chat service
-ah agent setup-browser-profile
+ah browser-profiles create default
+ah browser-profiles login
 
 # Or specify a profile name
-ah agent setup-browser-profile my-research-profile
+ah browser-profiles create my-research-profile
+ah browser-profiles login --profile my-research-profile
 ```
 
 During profile setup, log in to the chat service you plan to use (e.g., claude.ai for Claude).
@@ -183,7 +185,8 @@ echo "What's the best approach for rate limiting in a REST API?" | \
 
 ```bash
 # Create the profile
-ah agent setup-browser-profile xyz
+ah browser-profiles create xyz
+ah browser-profiles login --profile xyz
 
 # Or use the default profile
 ah agent ask-expert  # Uses 'default' profile
@@ -191,11 +194,11 @@ ah agent ask-expert  # Uses 'default' profile
 
 ### Authentication Failed
 
-**Error:** `Authentication failed for claude. Please run 'ah agent setup-browser-profile'`
+**Error:** `Authentication failed for claude. Please run 'ah browser-profiles login --services claude'`
 
 **Solution:**
 
-1. Open the browser profile setup: `ah agent setup-browser-profile`
+1. Open the browser to log in: `ah browser-profiles login --services claude`
 2. Navigate to the chat service (e.g., claude.ai)
 3. Log in with your credentials
 4. Close the browser when done
@@ -233,9 +236,8 @@ This warning appears when the profile's saved login expectations don't match the
 **Solution:** Ensure you've logged into the correct service during profile setup:
 
 ```bash
-# Re-setup profile and log in to the needed service
-ah agent setup-browser-profile my-profile
-# Navigate to claude.ai and log in
+# Re-login to the needed service
+ah browser-profiles login --profile my-profile --services claude
 ```
 
 ## Architecture

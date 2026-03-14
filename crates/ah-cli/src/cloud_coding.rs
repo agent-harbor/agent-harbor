@@ -2202,7 +2202,7 @@ impl AskExpertArgs {
                 service = %resolved.service,
                 expected_origin = %expected_origin,
                 "Profile may not be authenticated for {}. \
-                 Consider running 'ah agent setup-browser-profile' first.",
+                 Consider running 'ah browser-profiles login' first.",
                 resolved.service
             );
         }
@@ -2289,8 +2289,9 @@ impl AskExpertArgs {
                 {
                     anyhow::bail!(
                         "Authentication failed for {}. \
-                         Please run 'ah agent setup-browser-profile' and log in to {}.",
+                         Please run 'ah browser-profiles login --services {}' to log in to {}.",
                         resolved.service,
+                        resolved.service.to_string().to_lowercase(),
                         resolved.service.expected_origin()
                     );
                 }
@@ -2362,13 +2363,14 @@ impl AskExpertArgs {
                 anyhow!(
                     "Browser profile '{}' not found at: {}\n\n\
                      To create this profile:\n\
-                     1. Run: ah agent setup-browser-profile {}\n\
-                     2. Log in to the required service in the opened browser\n\
-                     3. Close the browser when done\n\n\
+                     1. Run: ah browser-profiles create {}\n\
+                     2. Run: ah browser-profiles login --profile {}\n\
+                     3. Log in to the required service in the opened browser\n\n\
                      Or set {} to use a different profile, \
                      or set {} to use a custom profiles directory.",
                     name,
                     path.display(),
+                    name,
                     name,
                     agent_browser_profiles::ENV_DEFAULT_PROFILE,
                     agent_browser_profiles::ENV_BASE_DIR
@@ -2381,10 +2383,11 @@ impl AskExpertArgs {
                      The profile directory exists but is missing its metadata file. \
                      This may indicate a corrupted or manually created profile.\n\n\
                      To fix:\n\
-                     1. Delete the profile directory and recreate it: ah agent setup-browser-profile {}\n\
+                     1. Delete and recreate: ah browser-profiles delete {} && ah browser-profiles create {}\n\
                      2. Or manually create a valid metadata.json file",
                     name,
                     path.display(),
+                    name,
                     name
                 )
             }
@@ -2653,7 +2656,7 @@ mod profile_resolution_tests {
             error_msg
         );
         assert!(
-            error_msg.contains("setup-browser-profile"),
+            error_msg.contains("browser-profiles create"),
             "Error should suggest how to create the profile: {}",
             error_msg
         );

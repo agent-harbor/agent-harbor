@@ -365,7 +365,7 @@ impl<'a> StyledFormatter<'a> {
             lines.push(Line::from(vec![
                 Span::styled("   >  ", self.theme.muted_style()),
                 Span::styled(
-                    "Create one with: ah agent setup-browser-profile",
+                    "Create one with: ah browser-profiles create default",
                     self.theme.muted_style(),
                 ),
             ]));

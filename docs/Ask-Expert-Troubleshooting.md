@@ -89,7 +89,7 @@ profile directory not found: /path/to/profiles/default
 
 1. Create a new profile:
    ```bash
-   ah agent setup-browser-profile default
+   ah browser-profiles create default && ah browser-profiles login
    ```
 2. Or specify an existing profile:
    ```bash
@@ -228,7 +228,7 @@ A valid browser profile has this structure:
 
 ```bash
 # Using the CLI
-ah agent setup-browser-profile my-new-profile
+ah browser-profiles create my-new-profile
 
 # Or manually create the directory structure
 mkdir -p ~/.local/share/agent-browser-profiles/my-new-profile/browsers/chromium
@@ -361,14 +361,14 @@ npx tsx scripts/launch-profile-browser.ts --profile default https://claude.ai
 For different accounts or purposes:
 
 ```bash
-# Create work profile
-ah agent setup-browser-profile work
-npx tsx scripts/launch-profile-browser.ts --profile work https://chatgpt.com
+# Create work profile and log in
+ah browser-profiles create work
+ah browser-profiles login --profile work --services chatgpt
 # Log in with work account
 
-# Create personal profile
-ah agent setup-browser-profile personal
-npx tsx scripts/launch-profile-browser.ts --profile personal https://chatgpt.com
+# Create personal profile and log in
+ah browser-profiles create personal
+ah browser-profiles login --profile personal --services chatgpt
 # Log in with personal account
 
 # Use specific profile
@@ -382,10 +382,10 @@ If you need to start fresh:
 
 ```bash
 # Remove entire profile (CAUTION: deletes all saved sessions)
-rm -rf ~/.local/share/agent-browser-profiles/default
+ah browser-profiles delete default --force
 
 # Create new profile
-ah agent setup-browser-profile default
+ah browser-profiles create default
 ```
 
 ## Service-Specific Notes
