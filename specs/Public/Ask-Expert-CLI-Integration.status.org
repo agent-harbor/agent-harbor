@@ -691,7 +691,7 @@
     - [X] Pass browser executable to Playwright (bypassing Electron)
     - [X] Support Chromium, Chrome, and Edge browsers
     - [X] Maintain profile compatibility across browsers
-    - [X] Add AGENT_RESEARCH_BROWSER_EXECUTABLE environment variable
+    - [X] Add AH_AGENT_BROWSER_EXECUTABLE environment variable
     - [X] Add browser-executable config file option in [research] section
     - [X] Document browser compatibility requirements (see docs/Ask-Expert-Troubleshooting.md)
 
@@ -702,7 +702,7 @@
       status: passing
 
     - test_name: test_browser_executable_env_over_config
-      description: Verify AGENT_RESEARCH_BROWSER_EXECUTABLE env var overrides config
+      description: Verify AH_AGENT_BROWSER_EXECUTABLE env var overrides config
       file: crates/ah-cli/src/cloud_coding.rs
       status: passing
 
@@ -755,7 +755,7 @@
 
     Configuration precedence (highest to lowest):
     1. CLI argument: --browser-executable /path/to/chromium
-    2. Environment variable: AGENT_RESEARCH_BROWSER_EXECUTABLE=/path/to/chromium
+    2. Environment variable: AH_AGENT_BROWSER_EXECUTABLE=/path/to/chromium
     3. Config file: [research] browser-executable = "/path/to/chromium"
     4. Default: Use Electron (no browser_executable specified)
 

@@ -593,7 +593,7 @@ echo "..." | ah agent ask-expert \
   --service gemini
 
 # Set via environment variable for repeated use
-export AGENT_RESEARCH_BROWSER_EXECUTABLE=/usr/bin/chromium
+export AH_AGENT_BROWSER_EXECUTABLE=/usr/bin/chromium
 echo "..." | ah agent ask-expert --service claude
 ```
 
@@ -746,7 +746,7 @@ When troubleshooting configuration issues, remember the precedence order:
    - `AGENT_RESEARCH_PROFILE` (or `AGENT_BROWSER_PROFILE`)
    - `AGENT_RESEARCH_TIMEOUT`
    - `AGENT_RESEARCH_STREAM`
-   - `AGENT_RESEARCH_BROWSER_EXECUTABLE`
+   - `AH_AGENT_BROWSER_EXECUTABLE`
    - `AGENT_RESEARCH_DEEP_RESEARCH`
 
 3. **Configuration file** (`~/.config/agent-harbor/config.toml`)

@@ -58,7 +58,7 @@ impl std::fmt::Display for ResearchService {
 /// - `AGENT_RESEARCH_PROFILE`: Browser profile name (falls back to `AGENT_BROWSER_PROFILE`)
 /// - `AGENT_RESEARCH_TIMEOUT`: Request timeout in seconds
 /// - `AGENT_RESEARCH_STREAM`: Enable streaming output ("true" or "false")
-/// - `AGENT_RESEARCH_BROWSER_EXECUTABLE`: Path to alternative browser executable
+/// - `AH_AGENT_BROWSER_EXECUTABLE`: Path to alternative browser executable
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ResearchConfig {
