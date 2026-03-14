@@ -3475,6 +3475,8 @@ name = "browser-credentials-migration"
 version = "0.2.0"
 dependencies = [
  "rusqlite",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
