@@ -249,7 +249,7 @@ impl ResearchArgs {
             anyhow::bail!(
                 "No available providers found for research.\n\n\
                  To set up a browser profile:\n  \
-                 ah agent setup-browser-profile\n\n\
+                 ah browser-profiles create default && ah browser-profiles login\n\n\
                  To use local agents:\n  \
                  ah research --only-agents \"your question\""
             );

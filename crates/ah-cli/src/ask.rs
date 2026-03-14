@@ -208,7 +208,7 @@ impl AskArgs {
             anyhow::bail!(
                 "No available providers found.\n\n\
                  To set up a browser profile:\n  \
-                 ah agent setup-browser-profile\n\n\
+                 ah browser-profiles create default && ah browser-profiles login\n\n\
                  To use local agents:\n  \
                  ah ask --only-agents \"your question\"\n\n\
                  To allow guest/anonymous access:\n  \

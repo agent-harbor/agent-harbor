@@ -320,7 +320,7 @@ impl HealthFormatter for HumanReadableFormatter {
 
         if health.profiles.is_empty() {
             output.push_str("❌ No browser profiles found\n");
-            output.push_str("  💡 Create one with: ah agent setup-browser-profile\n");
+            output.push_str("  💡 Create one with: ah browser-profiles create default\n");
             output.push('\n');
             return output;
         }
