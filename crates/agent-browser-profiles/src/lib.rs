@@ -9,6 +9,9 @@
 //! - Profile name validation and default profile handling.
 //! - Metadata loading/parsing (schema v1) with validation of origins and usernames.
 //! - Discovery helpers to locate profiles by login expectations (origin + username).
+//! - Cross-browser cookie reading, writing, and migration (see [`cookies`] module).
+
+pub mod cookies;
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
