@@ -33,6 +33,41 @@ pub struct DetectedAgent {
     pub authenticated: bool,
 }
 
+/// A browser profile discovered on the local system with cookie status for AI services.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DetectedBrowserProfile {
+    /// Browser name (e.g. "Google Chrome", "Firefox").
+    pub browser_name: String,
+    /// Profile name within the browser (e.g. "Default", "Profile 1").
+    pub profile_name: String,
+    /// Path to the profile data directory.
+    pub profile_path: std::path::PathBuf,
+    /// Cookie status for each AI service checked.
+    pub services: Vec<ServiceCookieStatus>,
+}
+
+/// Cookie presence status for one AI service within a browser profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceCookieStatus {
+    /// Service name (e.g. "ChatGPT", "Claude", "Gemini", "Grok").
+    pub service: String,
+    /// Whether active session cookies were found for this service.
+    pub has_cookies: bool,
+}
+
+/// Result of migrating cookies from a single browser profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserMigrationResult {
+    /// Source browser and profile display string.
+    pub source: String,
+    /// Number of cookies written.
+    pub cookies_written: usize,
+    /// Number of cookies skipped (already exist).
+    pub cookies_skipped: usize,
+    /// Warning messages from the migration.
+    pub warnings: Vec<String>,
+}
+
 /// User selections made during the onboarding wizard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSelections {

@@ -989,6 +989,7 @@ dependencies = [
 name = "ah-core"
 version = "0.2.0"
 dependencies = [
+ "agent-browser-profiles",
  "ah-command-trace-proto",
  "ah-domain-types",
  "ah-fs-snapshots-traits",
@@ -1004,6 +1005,7 @@ dependencies = [
  "anyhow",
  "async-stream",
  "async-trait",
+ "browser-credentials-migration",
  "chrono",
  "ci-skip-tracker",
  "dirs 5.0.1",
