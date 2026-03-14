@@ -188,6 +188,14 @@ pub fn get_auto_flags(command: &str) -> Vec<&'static str> {
     let base_command = command.rsplit('/').next().unwrap_or(command);
     let base_command = base_command.rsplit('\\').next().unwrap_or(base_command);
 
+    // Strip common Windows executable extensions
+    let base_command = base_command
+        .strip_suffix(".exe")
+        .or_else(|| base_command.strip_suffix(".cmd"))
+        .or_else(|| base_command.strip_suffix(".bat"))
+        .or_else(|| base_command.strip_suffix(".com"))
+        .unwrap_or(base_command);
+
     match base_command {
         // Node.js package managers
         "npm" => vec!["--yes"],
