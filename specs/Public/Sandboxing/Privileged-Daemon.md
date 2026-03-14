@@ -1,0 +1,258 @@
+# Privileged Daemon (`ah-fs-snapshots-daemon`)
+
+## Purpose
+
+The privileged daemon is a long‑lived `root` process that performs operations requiring elevated privileges on behalf of unprivileged CLI callers. It exists so that users do not need `sudo` for every sandbox invocation or snapshot operation.
+
+The daemon serves two categories of functionality:
+
+1. **Filesystem snapshot management** — ZFS, Btrfs, and AgentFS mount operations that require root for device/mount manipulation.
+2. **Sandbox launch** (macOS) — chroot, privilege drop, and Seatbelt application for sandboxed workloads.
+
+On Linux, sandbox setup uses user namespaces (no daemon involvement needed for namespace/cgroup/seccomp setup). The daemon's role on Linux is limited to snapshot and mount operations.
+
+---
+
+## Startup and lifecycle
+
+### How the daemon starts
+
+The daemon is started via `scripts/start-ah-fs-snapshots-daemon.sh`:
+
+1. Build release binaries (`ah-fs-snapshots-daemon`, `daemonctl`, `agentfs-fuse-host`).
+2. Compute a worktree‑isolated socket path (via `daemonctl`) to prevent conflicts across multiple checkouts.
+3. Create the socket directory with `chmod 700`.
+4. Clear previous log files.
+5. Launch the daemon with `sudo -b` (backgrounded, non‑interactive), inheriting select environment variables (`RUST_LOG`, binary paths for FUSE/interpose helpers).
+6. Poll readiness with `daemonctl ping` (up to 30 seconds).
+
+### Privilege requirements
+
+The daemon must run as `root` (checked via `geteuid() == 0`). When not running as root, filesystem operations are prefixed with `sudo -n` (non‑interactive; fails immediately if a password is required).
+
+### Modes of operation
+
+- **Socket mode** (default): Listens on a Unix domain socket for client requests.
+- **Stdin mode**: Reads requests from stdin (used for testing and debugging).
+- **macOS subcommands**: `install` / `uninstall` / `status` for LaunchDaemon system service management.
+
+### Graceful shutdown
+
+1. Stop accepting new connections.
+2. Wait up to **30 seconds** for active sessions to complete.
+3. Send `SIGKILL` to remaining session processes.
+4. Clean up chroot directories (best‑effort, async).
+5. Remove the socket file.
+
+---
+
+## IPC: Unix domain socket
+
+### Socket location
+
+- **Development**: Worktree‑isolated path under `/tmp/agent-harbor/` including a workspace identifier hash.
+- **Production**: `/tmp/agent-harbor/ah-fs-snapshots-daemon`.
+
+### Socket permissions
+
+The socket file is currently set to `0o666` (world‑readable/writable) after binding. The socket directory is created with `0o700`.
+
+> **Security note**: In production, socket permissions should be restricted via group‑based access control (e.g., an `agentfs` group with `0o770`). The current `0o666` is acceptable for single‑user development but must be tightened for multi‑user deployments.
+
+### Client authentication
+
+There is **no explicit authentication** of connecting clients beyond Unix file permissions on the socket. Any process that can open the socket can send requests.
+
+Future hardening options:
+
+- Restrict socket to a specific group.
+- Validate `SO_PEERCRED` (Linux) or `LOCAL_PEERCRED` (macOS) to verify the calling user's identity and enforce per‑user authorization on sensitive operations.
+
+---
+
+## Wire protocol
+
+### Encoding
+
+Requests and responses are SSZ‑encoded (Ethereum Serialization), then hex‑encoded, one message per line:
+
+```
+client → server:  hex_encode(ssz_encode(Request)) \n
+server → client:  hex_encode(ssz_encode(Response)) \n
+```
+
+File descriptors (for PTY forwarding) are passed out‑of‑band via `SCM_RIGHTS` ancillary data on the Unix socket.
+
+### Request types
+
+| Request                          | Description                                    | Platform    |
+| -------------------------------- | ---------------------------------------------- | ----------- |
+| `Ping`                           | Health check / readiness probe                 | All         |
+| `ListZfsSnapshots`               | List snapshots for a ZFS dataset               | Linux/macOS |
+| `SnapshotZfs`                    | Create a ZFS snapshot                          | Linux/macOS |
+| `CloneZfs`                       | Clone a ZFS snapshot to a new dataset          | Linux/macOS |
+| `DeleteZfs`                      | Recursively delete a ZFS dataset               | Linux/macOS |
+| `SetMountpointZfs`               | Set mountpoint property and mount              | Linux/macOS |
+| `UnmountZfs`                     | Unmount a ZFS dataset                          | Linux/macOS |
+| `CloneBtrfs`                     | Clone a Btrfs subvolume                        | Linux       |
+| `SnapshotBtrfs`                  | Create a Btrfs snapshot                        | Linux       |
+| `DeleteBtrfs`                    | Delete a Btrfs subvolume                       | Linux       |
+| `MountAgentfsFuse`               | Mount an AgentFS FUSE filesystem               | Linux       |
+| `UnmountAgentfsFuse`             | Unmount an AgentFS FUSE mount                  | Linux       |
+| `StatusAgentfsFuse`              | Query status of a FUSE mount                   | Linux       |
+| `MountAgentfsInterpose`          | Mount AgentFS via interpose daemon             | macOS       |
+| `UnmountAgentfsInterpose`        | Stop an interpose daemon                       | macOS       |
+| `StatusAgentfsInterpose`         | Query interpose daemon status                  | macOS       |
+| `MountAgentfsInterposeWithHints` | Mount interpose with socket/runtime hints      | macOS       |
+| `LaunchAgentfsSandbox`           | Launch a sandboxed process (chroot + Seatbelt) | macOS       |
+
+### Response types
+
+| Response                 | Description                                       |
+| ------------------------ | ------------------------------------------------- |
+| `Success`                | Operation completed                               |
+| `SuccessWithMountpoint`  | Success, returns the mount path                   |
+| `SuccessWithPath`        | Success, returns a filesystem path                |
+| `SuccessWithList`        | JSON‑encoded list (e.g., snapshot names)          |
+| `Error`                  | Error message string                              |
+| `AgentfsFuseStatus`      | FUSE mount status (pid, mountpoint, running)      |
+| `AgentfsInterposeStatus` | Interpose daemon status                           |
+| `AgentfsLaunchResult`    | Sandbox launch result (exit code, stdout, stderr) |
+
+---
+
+## Privileged operations
+
+All filesystem operations run as root (or via `sudo -n` fallback):
+
+### ZFS / Btrfs snapshot operations
+
+- **ZFS**: `zfs list`, `zfs snapshot`, `zfs clone`, `zfs destroy -r`, `zfs set mountpoint=`, `zfs mount`, `zfs unmount`.
+- **Btrfs**: `btrfs subvolume snapshot`, `btrfs subvolume delete -R`, `btrfs subvolume show`.
+- **General**: `mkdir -p` for mount points, `chown -R` to set ownership to the requesting user.
+
+### AgentFS mount operations
+
+- **FUSE** (Linux): Spawns `agentfs-fuse-host` as a child process with the target user's UID/GID. Creates tmpfs backstore mounts (`mount -t tmpfs`).
+- **Interpose** (macOS): Spawns `agentfs-daemon` as a child process with the target user's UID/GID.
+
+### macOS sandbox launch
+
+The `LaunchAgentfsSandbox` request triggers the full sandbox setup sequence — see [Sandbox launch flow](#sandbox-launch-flow-macos) below.
+
+---
+
+## Sandbox launch flow (macOS)
+
+When the daemon receives a `LaunchAgentfsSandbox` request, it performs the following sequence in a forked child process:
+
+### 1. Input validation
+
+- Decode argv, environment variables, and paths from UTF‑8.
+- Validate the chroot path exists and is a directory (if chroot is requested).
+
+### 2. Stdio setup
+
+The daemon supports four PTY/stdio modes:
+
+| Mode | Description                                                          |
+| ---- | -------------------------------------------------------------------- |
+| 0    | Inherit daemon's own stdio (TTY mode)                                |
+| 1    | Use FDs received from CLI via `SCM_RIGHTS` (stdin/stdout/stderr)     |
+| 2    | Daemon creates a PTY pair internally; relays via session socket      |
+| 3    | CLI creates PTY pair and sends slave FD via `SCM_RIGHTS` (preferred) |
+
+Mode 3 is preferred: the CLI retains the PTY master for interactive terminal I/O; the daemon only needs the slave FD for the workload's stdio. No relay loop runs in the daemon.
+
+### 3. Fork and pre‑exec setup
+
+In the forked child, before `execve()`:
+
+1. **Chroot** — `chroot(path)` if `apply_chroot=true`. The path is the AgentFS mount point or a prepared chroot environment.
+2. **Chdir** — `chdir(working_directory)` relative to the chroot root.
+3. **Setgid** — `setgid(target_gid)` to the requesting user's group.
+4. **Setuid** — `setuid(target_uid)` to the requesting user. **This is the privilege drop point** — after this call the process can no longer regain root.
+5. **Seatbelt** — If `apply_seatbelt=true`, build and apply a Seatbelt (SBPL) profile from the request's allow/deny lists:
+   - `allow_read`, `allow_write`, `allow_exec` — path lists for Seatbelt file policy.
+   - `deny_read` — paths explicitly denied.
+   - `allow_unix_sockets` — paths for Unix socket access.
+   - Network, `file-map-executable`, and `mmap-exec` policy flags.
+   - Process‑info hardening flag.
+
+6. **Clear environment** — `env_clear()` removes all inherited variables; only explicitly provided env vars are set.
+7. **Exec** — the specified command replaces the process image.
+
+### 4. Parent waits
+
+The daemon parent process waits for the child with a configurable timeout (`AH_SANDBOX_TIMEOUT_SECS`, default 300 seconds). On timeout, the child is killed.
+
+### 5. Cleanup
+
+On child exit (or timeout):
+
+- Exit status, captured stdout/stderr returned to the CLI as `MacosLaunchResult`.
+- Session unregistered from `ActiveSessions`.
+- Chroot directory cleanup spawned as a background async task.
+
+---
+
+## Session management
+
+### Active session tracking
+
+The daemon maintains an `ActiveSessions` registry:
+
+```
+ActiveSessions {
+    pids: HashSet<u32>,              // PIDs of running sandboxed processes
+    chroot_paths: HashMap<u32, PathBuf>,  // PID → chroot path for cleanup
+}
+```
+
+- `register(pid, chroot_path)` — called when a sandbox process is spawned.
+- `unregister(pid)` — called on process exit; triggers async chroot cleanup.
+- `get_pids()` — used during shutdown to enumerate processes that need termination.
+
+### Crash recovery
+
+If the daemon crashes:
+
+- Orphaned sandboxed processes continue running (no automatic cleanup).
+- Chroot mount points may remain.
+- The start script removes stale socket files before relaunching.
+- Manual cleanup may be needed for orphaned chroot environments.
+
+> **Note**: There is no persistent session state. On restart, the daemon has no knowledge of previously running sessions. Orphan detection and cleanup should be handled by the start/restart scripts or an external health monitor.
+
+---
+
+## Platform differences
+
+| Aspect                 | Linux                                      | macOS                                              |
+| ---------------------- | ------------------------------------------ | -------------------------------------------------- |
+| **Sandbox setup**      | User namespaces (no daemon involvement)    | Daemon performs chroot + privilege drop + Seatbelt |
+| **Filesystem overlay** | FUSE (`agentfs-fuse-host`)                 | Interpose (`agentfs-daemon`) or FSKit              |
+| **Snapshot backends**  | ZFS and Btrfs                              | ZFS (and AgentFS in‑memory)                        |
+| **Backstore**          | tmpfs via `mount -t tmpfs`                 | APFS RAM disk via `hdiutil`/`diskutil`             |
+| **FUSE helpers**       | `fusermount3` (NixOS: `/run/wrappers/bin`) | N/A                                                |
+| **System service**     | Not yet implemented                        | LaunchDaemon (`install`/`uninstall` subcommands)   |
+| **PTY/sandbox launch** | Not used (namespaces handle isolation)     | Full `LaunchAgentfsSandbox` support                |
+
+---
+
+## Security considerations
+
+### Input validation gaps
+
+- **Path traversal**: Paths received from clients are not canonicalized before use. Symlink resolution and `..` traversal are delegated to the underlying tools (`zfs`, `btrfs`, `chroot`). For `chroot`, the path is validated as an existing directory but not canonicalized.
+- **UTF‑8 handling**: `String::from_utf8_lossy()` is used, which silently replaces invalid bytes rather than rejecting malformed input.
+- **No length limits**: Path strings have no explicit bounds checking beyond what the OS enforces.
+
+### Recommendations
+
+1. **Socket permissions** — Restrict to a dedicated group in production (`0o770` with `agentfs` group). Consider validating `SO_PEERCRED`/`LOCAL_PEERCRED` for per‑user authorization.
+2. **Path canonicalization** — Canonicalize all paths before performing privileged operations (especially `chroot`). Reject paths containing `..` components or dangling symlinks.
+3. **Rate limiting** — Add connection rate limiting or per‑user concurrency caps to prevent resource exhaustion.
+4. **Orphan cleanup** — Implement a persistent session registry (e.g., PID file directory) so that a restarted daemon can detect and clean up orphaned sessions and chroot environments.
+5. **Audit logging** — Log all privileged operations with the requesting user's identity (from socket peer credentials) for security audit trails.
+6. **Input rejection** — Use strict UTF‑8 validation (reject rather than replace invalid bytes). Enforce path length limits.

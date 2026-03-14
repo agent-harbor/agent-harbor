@@ -46,13 +46,34 @@
 
 ## 4) Isolation requirements (process view)
 
-- Process actions are constrained so tools can interact primarily with in‑session processes.
+macOS has no PID namespaces; unlike Linux, there is no kernel primitive that makes host processes invisible to a sandboxed process. Process isolation is therefore achieved through a combination of three layers:
 
-- Seatbelt profile restricts process‑info APIs and inter‑process effects across the boundary.
+### 4.1 Interpose library for process APIs (primary isolation mechanism)
 
-- ES authorization enforces: signals allowed inside→inside only; debug/trace allowed only within the same cohort when debug mode is enabled.
+The same `DYLD_INSERT_LIBRARIES` injection used for filesystem and network hooks also interposes process enumeration and manipulation APIs. This is the primary mechanism that gives sandboxed processes a Linux‑like view where only same‑session processes are visible.
 
-- Supervisor maintains a cohort/session registry to classify processes (inside vs outside) for ES policy.
+The interpose shim maintains the session's **cohort PID set** (received from the supervisor and kept current via a shared‑memory region or Unix socket updates). Interposed APIs:
+
+- **Process enumeration**: `sysctl(CTL_KERN, KERN_PROC, ...)`, `proc_listpids`, `proc_listallpids`, `proc_pidinfo` — results are filtered to return only PIDs in the session cohort. Host processes are invisible.
+- **Signal delivery**: `kill`, `killpg` — signals targeting PIDs outside the cohort are denied with `ESRCH` (as if the process does not exist), matching Linux PID namespace semantics.
+- **Process inspection**: `proc_pidpath`, `proc_name`, `proc_pidfdinfo` — return results only for cohort PIDs; non‑cohort lookups return `ESRCH`.
+- **Wait/reap**: `waitpid`, `wait4` — naturally scoped to child processes; no interposition needed.
+- **Task ports**: `task_for_pid`, `task_name_for_pid` — denied for non‑cohort targets (complementing ES enforcement below).
+
+The shim follows the same critical invariant as the filesystem hooks: **never fall back to unhooked syscalls**. If the cohort set is unavailable, interposed calls fail with an error rather than returning unfiltered results.
+
+### 4.2 EndpointSecurity authorization (enforcement backstop)
+
+ES provides a kernel‑level backstop that cannot be bypassed even if the interpose library is circumvented (e.g., by statically linked binaries or direct syscall invocation):
+
+- `AUTH_SIGNAL`: signals from inside→outside are denied; same‑cohort signals are allowed.
+- `AUTH_TRACE` / `AUTH_GET_TASK`: debug/trace attach is denied for cross‑boundary targets; same‑cohort allowed when debug mode is enabled.
+
+The supervisor maintains a cohort/session registry to classify processes (inside vs outside) for ES policy decisions.
+
+### 4.3 Seatbelt profile (defense‑in‑depth)
+
+The Seatbelt (SBPL) profile restricts `process‑info*` and task access operations as an additional layer. This provides coarse‑grained restriction even before ES or the interpose library act.
 
 ---
 
@@ -97,9 +118,9 @@ TODO: This also looks like part of the shared normative spec.
 
 - Debugging enabled by default, confined to in‑sandbox processes only (same cohort). Optional `--no-debug` disables it.
 
-- ES gates AUTH_SIGNAL and AUTH_TRACE/GET_TASK; inside→outside signals/attach are denied. Same‑cohort actions allowed (when debug enabled).
+- Process isolation enforcement is layered as described in section 4: interpose library filters process enumeration and signals, ES provides a kernel‑level backstop for signals and debug attach, and Seatbelt adds defense‑in‑depth.
 
-- Seatbelt profile hardens process‑info and task access to complement ES.
+- The interpose library ensures `ps`, `top`, and similar tools see only in‑session processes; `kill` of out‑of‑session PIDs fails with `ESRCH`. ES ensures that even processes bypassing the interpose library cannot send signals or attach debuggers across the boundary.
 
 ---
 
