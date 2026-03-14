@@ -13,6 +13,7 @@ pub mod acp;
 pub mod agent;
 pub mod ask;
 pub mod branch;
+pub mod browser_profiles;
 pub mod cloud_coding;
 pub mod completions;
 pub mod config;
@@ -110,6 +111,9 @@ pub enum Commands {
     Onboard(onboard::OnboardArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Browser profile management commands
+    #[command(name = "browser-profiles")]
+    BrowserProfiles(browser_profiles::BrowserProfilesArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
     /// Generate shell completions for the ah CLI
@@ -157,7 +161,7 @@ pub enum AgentCommands {
     /// response is written to stdout.
     ///
     /// Requires an authenticated browser profile. Create one with:
-    ///   ah agent setup-browser-profile
+    ///   ah browser-profiles create <name> && ah browser-profiles login --profile <name>
     #[command(after_help = r#"EXAMPLES:
     # Ask Claude about a topic with streaming output
     echo "Explain how async/await works in Rust" | ah agent ask-expert --service claude --stream
@@ -239,6 +243,7 @@ impl Cli {
             Commands::Config { .. } => {}
             Commands::Onboard(_) => {}
             Commands::Credentials(_) => {}
+            Commands::BrowserProfiles(_) => {}
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}

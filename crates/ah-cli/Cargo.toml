@@ -33,6 +33,7 @@ agentfs = ["ah-fs-snapshots/agentfs", "dep:agentfs-proto"]
 agent-browser-profiles = { workspace = true }
 agent-browser-profiles-utils = { workspace = true }
 agent-client-protocol = { workspace = true }
+browser-credentials-migration = { workspace = true }
 
 # AgentFS dependencies
 agentfs-proto = { workspace = true, optional = true }
