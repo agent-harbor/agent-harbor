@@ -241,11 +241,52 @@ Apple WWDR G3 intermediate certificate is missing from your keychain.
 Run `just user-setup` — it will detect this and install the intermediate
 certificate automatically.
 
-### "Profile doesn't include signing certificate"
+### "Profile doesn't include signing certificate" / AMFI error -413
 
-The provisioning profile was created before your certificate existed. Ask a
-team Admin to regenerate the profile with your certificate included (Step 5,
-Option B).
+**Symptom:** The app fails to launch with:
+
+```
+Error Domain=NSPOSIXErrorDomain Code=163 "Unknown error: 163"
+```
+
+And `log show` reveals:
+
+```
+amfid: Restricted entitlements not validated, bailing out.
+       Error: No matching profile found
+```
+
+**Cause:** The provisioning profile was generated with a different Apple
+Development certificate than the one currently in your keychain. This commonly
+happens when:
+
+- A new developer joins the team and creates their own certificate
+- A certificate was revoked and recreated
+- The profile was generated before the current certificate existed
+
+Each provisioning profile contains a list of specific certificates it trusts.
+macOS (AMFI) checks at launch time that the signing certificate is in this list.
+If not, it blocks the app with error code 163 (EPOLICY).
+
+`just user-setup` detects this automatically and tells you which profiles need
+updating.
+
+**Fix — requires a team Admin:**
+
+1. Go to <https://developer.apple.com/account/resources/profiles/list>
+2. Click on **"Agent Harbor Development"** (host app profile)
+3. Click **Edit**
+4. In the Certificates section, check the box for the new developer's certificate
+5. Click **Save** / **Generate**
+6. Download the regenerated `.provisionprofile` and double-click to install
+7. Repeat for **"AgentHarborFS Provisioning Profile"** (extension profile)
+8. Run `just user-setup` again to verify
+
+> **Note:** There is no API or CLI tool to add a certificate to an existing
+> profile without admin access to the Apple Developer portal. The App Store
+> Connect API can delete and recreate profiles programmatically (see
+> [API docs](https://developer.apple.com/documentation/appstoreconnectapi/post-v1-profiles)),
+> but this requires a team API key (`.p8` file) which must be set up by an admin.
 
 ### Extension Not Appearing in System Settings
 
@@ -258,7 +299,8 @@ Option B).
 
 - Verify the extension is code-signed: `codesign -v /Applications/AgentHarbor.app/Contents/Extensions/AgentFSKitExtension.appex`
 - Verify entitlements include `com.apple.developer.fskit.fsmodule`.
-- Check that the provisioning profile is correctly installed.
+- Check that the provisioning profile is correctly installed and includes your
+  certificate (run `just user-setup` to verify).
 
 ## References
 

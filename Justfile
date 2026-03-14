@@ -625,31 +625,105 @@ user-setup:
     # ---- Verify provisioning profiles ----
     # Xcode 16+ stores profiles in a new directory with UUID-based filenames.
     # The build system searches by the profile's internal Name field.
+    #
+    # We check two things for each expected profile:
+    #   1. The profile exists on disk
+    #   2. The developer's certificate is included in the profile's
+    #      DeveloperCertificates list (AMFI enforces this at launch time)
     echo ""
-    echo "🔍 Checking for provisioning profiles..."
+    echo "🔍 Checking provisioning profiles..."
 
     PROFILE_DIRS=(
         "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
         "$HOME/Library/MobileDevice/Provisioning Profiles"
     )
-    FOUND_PROFILE=false
-    for dir in "${PROFILE_DIRS[@]}"; do
-        if [ -d "$dir" ]; then
+
+    # Get the developer's certificate SHA-1 fingerprint in colon-separated format
+    # for comparison with profile certificate fingerprints.
+    CERT_FP=$(security find-certificate -c "Apple Development" -a -p 2>/dev/null | \
+        while IFS= read -r line || [ -n "$line" ]; do
+            if [ "$line" = "-----BEGIN CERTIFICATE-----" ]; then
+                CERT_PEM="$line"$'\n'
+            elif [ "$line" = "-----END CERTIFICATE-----" ]; then
+                CERT_PEM="$CERT_PEM$line"$'\n'
+                FP=$(echo "$CERT_PEM" | openssl x509 -noout -fingerprint -sha1 2>/dev/null | sed 's/sha1 Fingerprint=//')
+                # Check if this is the selected certificate
+                FP_NOCOLON=$(echo "$FP" | tr -d ':')
+                if [ "$FP_NOCOLON" = "$SHA1" ]; then
+                    echo "$FP"
+                    break
+                fi
+            else
+                CERT_PEM="$CERT_PEM$line"$'\n'
+            fi
+        done)
+
+    # Expected profiles: name → description
+    EXPECTED_PROFILES=(
+        "Agent Harbor Development:host app (com.agentharbor.AgentHarbor)"
+        "AgentHarborFS Provisioning Profile:FSKit extension (com.agentharbor.AgentHarbor.AgentHarborFS)"
+    )
+
+    PROFILE_ISSUES=false
+    CERT_MISMATCH=false
+
+    for entry in "${EXPECTED_PROFILES[@]}"; do
+        PNAME="${entry%%:*}"
+        PDESC="${entry#*:}"
+        FOUND=false
+
+        for dir in "${PROFILE_DIRS[@]}"; do
+            [ -d "$dir" ] || continue
             for f in "$dir"/*.provisionprofile; do
                 [ -f "$f" ] || continue
-                pname=$(security cms -D -i "$f" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)
-                if [ -n "$pname" ]; then
-                    FOUND_PROFILE=true
-                    break 2
+                fname=$(security cms -D -i "$f" 2>/dev/null | plutil -extract Name raw - 2>/dev/null || true)
+                [ "$fname" = "$PNAME" ] || continue
+                FOUND=true
+
+                # Check if the developer's certificate is in this profile
+                if [ -n "$CERT_FP" ]; then
+                    PROFILE_CERTS=$(security cms -D -i "$f" 2>/dev/null | \
+                        plutil -extract DeveloperCertificates xml1 -o - - 2>/dev/null | \
+                        sed -n 's/.*<data>\(.*\)<\/data>.*/\1/p' | while IFS= read -r b64; do
+                            echo "$b64" | base64 -d 2>/dev/null | \
+                                openssl x509 -inform DER -noout -fingerprint -sha1 2>/dev/null | \
+                                sed 's/sha1 Fingerprint=//'
+                        done)
+                    if echo "$PROFILE_CERTS" | grep -qF "$CERT_FP"; then
+                        echo "   ✅ $PNAME — $PDESC (certificate included)"
+                    else
+                        echo "   ⚠️  $PNAME — $PDESC"
+                        echo "      Profile exists but does NOT include your certificate."
+                        CERT_MISMATCH=true
+                    fi
+                else
+                    echo "   ✅ $PNAME — $PDESC (found)"
                 fi
+                break 2
             done
+        done
+
+        if [ "$FOUND" = false ]; then
+            echo "   ❌ $PNAME — $PDESC (not found)"
+            PROFILE_ISSUES=true
         fi
     done
 
-    if [ "$FOUND_PROFILE" = true ]; then
-        echo "✅ Provisioning profiles found."
-    else
-        echo "⚠️  No provisioning profiles found."
+    if [ "$CERT_MISMATCH" = true ]; then
+        echo ""
+        echo "⚠️  One or more provisioning profiles do not include your certificate."
+        echo "   macOS will refuse to launch the app (AMFI error -413)."
+        echo ""
+        echo "   To fix this, a team Admin must regenerate the profile(s):"
+        echo "   1. Go to https://developer.apple.com/account/resources/profiles/list"
+        echo "   2. Edit each affected profile"
+        echo "   3. Ensure your certificate is checked, then click Generate"
+        echo "   4. Download the updated .provisionprofile and double-click to install"
+        echo ""
+        echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+    elif [ "$PROFILE_ISSUES" = true ]; then
+        echo ""
+        echo "⚠️  Some provisioning profiles are missing."
         echo ""
         echo "   To install profiles, either:"
         echo "   a) Open the Xcode project with automatic signing:"
@@ -658,6 +732,9 @@ user-setup:
         echo "   b) Download from the Apple Developer portal and double-click to install."
         echo ""
         echo "   See docs/contributors/how-to-set-up-code-signing-for-fskit-development.md"
+    else
+        echo ""
+        echo "✅ All provisioning profiles found and include your certificate."
     fi
 
     echo ""
