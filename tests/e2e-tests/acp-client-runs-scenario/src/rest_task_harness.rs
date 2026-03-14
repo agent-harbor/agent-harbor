@@ -256,6 +256,9 @@ pub struct RestTaskHarness {
     /// Server address (host:port)
     server_addr: Option<SocketAddr>,
 
+    /// Abort handles for background tasks (server, executor) to allow clean shutdown
+    abort_handles: Vec<tokio::task::AbortHandle>,
+
     /// REST client pointing to server
     rest_client: Option<RestClient>,
 
@@ -324,6 +327,7 @@ impl RestTaskHarness {
             llm_provider: None,
             server: None,
             server_addr: None,
+            abort_handles: Vec::new(),
             rest_client: None,
             task_manager: None,
             session_id: None,
@@ -360,6 +364,7 @@ impl RestTaskHarness {
             llm_provider: None,
             server: None,
             server_addr: None,
+            abort_handles: Vec::new(),
             rest_client: None,
             task_manager: None,
             session_id: None,
@@ -468,8 +473,11 @@ impl RestTaskHarness {
             .await
             .context("Failed to create server dependencies")?;
 
+        // Get state + abort handles so we can cancel background tasks during cleanup
+        let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
+
         // Create the server
-        let server = Server::with_state(config, deps.into_state())
+        let server = Server::with_state(config, state)
             .await
             .context("Failed to create server")?;
 
@@ -479,12 +487,14 @@ impl RestTaskHarness {
 
         info!("REST server bound to {}", bind_addr);
 
-        // Spawn server in background
-        let _server_handle = tokio::spawn(async move {
+        // Spawn server in background, keeping the abort handle for cleanup
+        let server_handle = tokio::spawn(async move {
             if let Err(e) = bound_server.serve().await {
                 warn!("REST server error: {}", e);
             }
         });
+        bg_abort_handles.push(server_handle.abort_handle());
+        self.abort_handles = bg_abort_handles;
 
         // Store server address
         self.server_addr = Some(bind_addr);
@@ -1022,10 +1032,24 @@ impl TestHarness for RestTaskHarness {
             }
         }
 
-        // Note: The server will be cleaned up when the handle is dropped
-        // In a production implementation, we would explicitly stop the server
+        // Abort background tasks (server accept loop, executor poll loop) so the
+        // tokio runtime can shut down cleanly when the test returns.
+        for handle in self.abort_handles.drain(..) {
+            handle.abort();
+        }
 
         Ok(())
+    }
+}
+
+impl Drop for RestTaskHarness {
+    fn drop(&mut self) {
+        // Safety net: abort any remaining background tasks that weren't cleaned up
+        // via an explicit cleanup() call. Without this, the multi-thread tokio runtime
+        // blocks forever on drop waiting for these infinite-loop tasks to finish.
+        for handle in &self.abort_handles {
+            handle.abort();
+        }
     }
 }
 
@@ -1404,6 +1428,7 @@ impl RestTaskHarnessBuilder {
                     llm_provider: self.llm_provider,
                     server: None,
                     server_addr: None,
+                    abort_handles: Vec::new(),
                     rest_client: None,
                     task_manager: None,
                     session_id: None,
@@ -1436,6 +1461,7 @@ impl RestTaskHarnessBuilder {
                     llm_provider: self.llm_provider,
                     server: None,
                     server_addr: None,
+                    abort_handles: Vec::new(),
                     rest_client: None,
                     task_manager: None,
                     session_id: None,

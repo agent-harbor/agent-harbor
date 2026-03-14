@@ -104,6 +104,7 @@ impl TaskController for TaskExecutor {
 /// Default dependency builder that mirrors the legacy in-process setup
 pub struct DefaultServerDependencies {
     state: AppState,
+    executor_abort_handle: tokio::task::AbortHandle,
 }
 
 impl DefaultServerDependencies {
@@ -133,7 +134,7 @@ impl DefaultServerDependencies {
             Arc::clone(&session_store),
             config.config_file.clone(),
         ));
-        task_executor.start();
+        let executor_abort_handle = task_executor.start();
 
         let session_store_trait: Arc<dyn SessionStore> = session_store.clone();
         let task_controller: Arc<dyn TaskController> = task_executor.clone();
@@ -152,11 +153,26 @@ impl DefaultServerDependencies {
             starting_point_provider: None,
         };
 
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            executor_abort_handle,
+        })
     }
 
-    /// Consume the dependency builder and return the resulting app state
+    /// Consume the dependency builder and return the resulting app state.
+    ///
+    /// The executor abort handle is intentionally dropped here — in production
+    /// the executor runs for the lifetime of the process. Use
+    /// `into_state_with_abort_handles()` in tests where cleanup matters.
     pub fn into_state(self) -> AppState {
         self.state
+    }
+
+    /// Consume the dependency builder, returning state and abort handles for cleanup.
+    ///
+    /// The returned abort handles allow tests to cancel background tasks
+    /// (e.g. the TaskExecutor poll loop) so the tokio runtime can shut down.
+    pub fn into_state_with_abort_handles(self) -> (AppState, Vec<tokio::task::AbortHandle>) {
+        (self.state, vec![self.executor_abort_handle])
     }
 }

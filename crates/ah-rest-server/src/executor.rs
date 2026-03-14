@@ -511,8 +511,9 @@ impl TaskExecutor {
 
     /// Start the task executor
     ///
-    /// This begins the background task processing loop
-    pub fn start(&self) {
+    /// This begins the background task processing loop.
+    /// Returns an `AbortHandle` that can be used to stop the executor.
+    pub fn start(&self) -> tokio::task::AbortHandle {
         let executor = Arc::new(Self {
             db: Arc::clone(&self.db),
             session_store: Arc::clone(&self.session_store),
@@ -537,7 +538,8 @@ impl TaskExecutor {
 
         tokio::spawn(async move {
             executor.run().await;
-        });
+        })
+        .abort_handle()
     }
 
     /// Main execution loop

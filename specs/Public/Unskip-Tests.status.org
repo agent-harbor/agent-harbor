@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones complete. All previously-ignored tests re-enabled.
-  :last_updated: 2026-03-13
+  :next_steps: All milestones complete. All previously-ignored tests re-enabled. Tokio runtime cleanup hang in real-agent REST tests fixed via shutdown_timeout.
+  :last_updated: 2026-03-14
   :current_milestone: M3
   :END:
 

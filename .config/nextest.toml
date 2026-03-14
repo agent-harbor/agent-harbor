@@ -112,6 +112,7 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & binary(rest_workspace_modes)
 | package(acp-client-runs-scenario) & test(/e2e_expected_events_/)
 | package(acp-client-runs-scenario) & test(/e2e_proxy_chain_expected_events_/)
+| package(acp-client-runs-scenario) & test(/^test_real_agents_/)
 | package(acp-client-runs-scenario) & binary(/native_tui/)
 | package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)
 '''
@@ -233,6 +234,7 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & binary(rest_workspace_modes)
 | package(acp-client-runs-scenario) & test(/e2e_expected_events_/)
 | package(acp-client-runs-scenario) & test(/e2e_proxy_chain_expected_events_/)
+| package(acp-client-runs-scenario) & test(/^test_real_agents_/)
 | package(acp-client-runs-scenario) & binary(/native_tui/)
 | package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)
 '''
@@ -262,13 +264,12 @@ test-group = 'vm-tests'
 # Increased timeout for VM tests in single profile (360s total)
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
-# Override for matrix and native TUI tests in default profile - these need longer timeouts.
-# Native TUI tests (matrix_native_tui, opencode_native_tui) spawn an LLM API Proxy and
-# an agent process, then wait for session file creation and event collection. The pipeline
-# includes: proxy startup (~5s) + agent spawn + 3s settle + session file search (up to 30s)
-# + event collection (up to 60-90s with idle timeout). Total can exceed the default 60s.
+# Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
+# Real agent tests run 4 agents sequentially (~5-10s each) plus 5s shutdown_timeout.
+# Native TUI tests spawn an LLM API Proxy and an agent process, then wait for session
+# file creation and event collection. Total can exceed the default 60s.
 [[profile.default.overrides]]
-filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | binary(/native_tui/))'
+filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | test(/^test_real_agents_/) | binary(/native_tui/))'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
 
 # Override for ah-core repository catalog proptests. These tests can exceed
