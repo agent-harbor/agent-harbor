@@ -330,10 +330,12 @@ impl HealthStatusLevel {
 pub struct BrowserProfileServiceStatus {
     /// Service display name (e.g., "ChatGPT", "Claude", "Gemini", "Grok")
     pub service: String,
-    /// Whether the profile has a login expectation for this service
+    /// Whether the profile appears to be logged in (based on cookie verification)
     pub authenticated: bool,
     /// Username from the login expectation, if present
     pub username: Option<String>,
+    /// Result of checking session cookies in the Chromium Cookies database
+    pub cookie_status: super::cookie_check::CookieVerification,
 }
 
 /// Health status for a single browser profile

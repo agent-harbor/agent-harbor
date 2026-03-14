@@ -6,6 +6,7 @@
 
 pub(crate) mod agents;
 mod browser_profiles;
+pub(crate) mod cookie_check;
 mod credentials;
 mod formatters;
 mod fs_snapshot;

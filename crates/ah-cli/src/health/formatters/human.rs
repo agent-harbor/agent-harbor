@@ -339,10 +339,28 @@ impl HealthFormatter for HumanReadableFormatter {
             }
 
             for svc in &profile.services {
-                if let Some(username) = &svc.username {
-                    output.push_str(&format!("  ✅ {} ({})\n", svc.service, username));
-                } else {
-                    output.push_str(&format!("  ✅ {}\n", svc.service));
+                use crate::health::cookie_check::CookieVerification;
+
+                match &svc.cookie_status {
+                    CookieVerification::Verified => {
+                        if let Some(username) = &svc.username {
+                            output.push_str(&format!("  ✅ {} ({})\n", svc.service, username));
+                        } else {
+                            output.push_str(&format!("  ✅ {}\n", svc.service));
+                        }
+                    }
+                    CookieVerification::NoSessionCookies => {
+                        output.push_str(&format!(
+                            "  ⚠️  {} — no session cookies, login needed\n",
+                            svc.service
+                        ));
+                    }
+                    CookieVerification::NoCookieDb => {
+                        output.push_str(&format!("  ⚠️  {} — profile not yet used\n", svc.service));
+                    }
+                    CookieVerification::CookieDbError(msg) => {
+                        output.push_str(&format!("  ⚠️  {} — {}\n", svc.service, msg));
+                    }
                 }
             }
         }

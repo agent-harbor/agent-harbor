@@ -1,0 +1,312 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Cookie-based login verification for browser profiles.
+//!
+//! Checks the Chromium Cookies SQLite database for service-specific session
+//! cookies to determine whether a profile is actually logged in, rather than
+//! relying solely on metadata declarations.
+
+use std::path::Path;
+
+use rusqlite::{Connection, OpenFlags};
+use tracing::debug;
+
+/// Result of verifying cookies for a single service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CookieVerification {
+    /// Session cookies were found for this service.
+    Verified,
+    /// Cookie DB was checked but no matching session cookies were found.
+    NoSessionCookies,
+    /// Cookie DB file does not exist (profile may not have been used yet).
+    NoCookieDb,
+    /// Cookie DB could not be opened (locked, corrupted, etc.).
+    CookieDbError(String),
+}
+
+impl CookieVerification {
+    /// Whether this verification result means the user is likely logged in.
+    pub fn is_authenticated(&self) -> bool {
+        matches!(self, CookieVerification::Verified)
+    }
+}
+
+impl std::fmt::Display for CookieVerification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CookieVerification::Verified => write!(f, "verified"),
+            CookieVerification::NoSessionCookies => write!(f, "no session cookies"),
+            CookieVerification::NoCookieDb => write!(f, "cookie database missing"),
+            CookieVerification::CookieDbError(msg) => write!(f, "cookie check failed: {msg}"),
+        }
+    }
+}
+
+/// Which cookies to look for when checking a service.
+struct ServiceCookieSpec {
+    /// Host keys to match (Chromium stores these with a leading dot for domain cookies).
+    host_keys: &'static [&'static str],
+    /// Cookie names that indicate an active session.
+    /// For most services, finding ANY one of these is sufficient.
+    session_cookie_names: &'static [&'static str],
+    /// Minimum number of matching cookies required (default 1).
+    min_matches: usize,
+}
+
+/// Get the cookie spec for a known service.
+fn cookie_spec_for_service(service: &str) -> Option<ServiceCookieSpec> {
+    match service {
+        "ChatGPT" => Some(ServiceCookieSpec {
+            host_keys: &[".chatgpt.com", "chatgpt.com", ".openai.com", "openai.com"],
+            session_cookie_names: &[
+                "__Secure-next-auth.session-token",
+                "__Secure-next-auth.session-token.0",
+                "__Secure-next-auth.session-token.1",
+            ],
+            min_matches: 1,
+        }),
+        "Claude" => Some(ServiceCookieSpec {
+            host_keys: &[".claude.ai", "claude.ai"],
+            session_cookie_names: &[
+                "sessionKey",
+                "__Secure-next-auth.session-token",
+                "lastActiveOrg",
+            ],
+            min_matches: 1,
+        }),
+        "Gemini" => Some(ServiceCookieSpec {
+            // Google auth cookies live on .google.com
+            host_keys: &[".google.com"],
+            session_cookie_names: &["SID", "HSID", "SSID", "APISID", "SAPISID"],
+            // Need at least 2 of the 5 Google auth cookies to consider authenticated
+            min_matches: 2,
+        }),
+        "Grok" => Some(ServiceCookieSpec {
+            host_keys: &[".x.com", "x.com", ".twitter.com", ".grok.com", "grok.com"],
+            session_cookie_names: &["auth_token", "ct0"],
+            min_matches: 1,
+        }),
+        _ => None,
+    }
+}
+
+/// Check cookies for a single service in the given Cookies database.
+fn check_service_cookies(conn: &Connection, spec: &ServiceCookieSpec) -> CookieVerification {
+    // Build a query with placeholders for all host_keys and cookie names
+    let host_placeholders: Vec<&str> = spec.host_keys.iter().map(|_| "?").collect();
+    let name_placeholders: Vec<&str> = spec.session_cookie_names.iter().map(|_| "?").collect();
+
+    let sql = format!(
+        "SELECT COUNT(DISTINCT name) FROM cookies WHERE host_key IN ({}) AND name IN ({})",
+        host_placeholders.join(", "),
+        name_placeholders.join(", ")
+    );
+
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => return CookieVerification::CookieDbError(e.to_string()),
+    };
+
+    // Bind parameters: host_keys first, then cookie names
+    let mut params: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
+    for host in spec.host_keys {
+        params.push(host);
+    }
+    for name in spec.session_cookie_names {
+        params.push(name);
+    }
+
+    let count: usize =
+        match stmt.query_row(rusqlite::params_from_iter(params.iter()), |row| row.get(0)) {
+            Ok(c) => c,
+            Err(e) => return CookieVerification::CookieDbError(e.to_string()),
+        };
+
+    if count >= spec.min_matches {
+        CookieVerification::Verified
+    } else {
+        CookieVerification::NoSessionCookies
+    }
+}
+
+/// Verify cookies for a list of services in the given profile.
+///
+/// The `profile_path` should be the root profile directory (e.g.,
+/// `~/.local/share/agent-browser-profiles/chatgpt-main`). The Cookies
+/// database is expected at `{profile_path}/browsers/chromium/Default/Cookies`.
+///
+/// Returns a vec of `(service_name, verification_result)` for each service
+/// that was checked.
+pub fn verify_profile_cookies(
+    profile_path: &Path,
+    services: &[&str],
+) -> Vec<(String, CookieVerification)> {
+    let cookie_db_path =
+        profile_path.join("browsers").join("chromium").join("Default").join("Cookies");
+
+    if !cookie_db_path.exists() {
+        return services
+            .iter()
+            .map(|s| (s.to_string(), CookieVerification::NoCookieDb))
+            .collect();
+    }
+
+    // Open read-only to avoid interfering with a running browser
+    let conn = match Connection::open_with_flags(
+        &cookie_db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            let err = CookieVerification::CookieDbError(e.to_string());
+            return services.iter().map(|s| (s.to_string(), err.clone())).collect();
+        }
+    };
+
+    debug!(path = %cookie_db_path.display(), "Opened Cookies database for verification");
+
+    services
+        .iter()
+        .map(|service| {
+            let result = match cookie_spec_for_service(service) {
+                Some(spec) => check_service_cookies(&conn, &spec),
+                None => CookieVerification::NoSessionCookies,
+            };
+            debug!(service = service, result = %result, "Cookie verification");
+            (service.to_string(), result)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// Create a test Cookies database with the Chromium schema.
+    fn create_test_cookie_db(dir: &Path) -> std::path::PathBuf {
+        let db_dir = dir.join("browsers/chromium/Default");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("Cookies");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cookies (
+                host_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                value TEXT NOT NULL DEFAULT '',
+                encrypted_value BLOB NOT NULL DEFAULT x'',
+                path TEXT NOT NULL DEFAULT '/',
+                expires_utc INTEGER NOT NULL DEFAULT 0,
+                is_secure INTEGER NOT NULL DEFAULT 0,
+                is_httponly INTEGER NOT NULL DEFAULT 0,
+                creation_utc INTEGER NOT NULL DEFAULT 0,
+                last_access_utc INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+
+        db_path
+    }
+
+    fn insert_cookie(conn: &Connection, host_key: &str, name: &str) {
+        conn.execute(
+            "INSERT INTO cookies (host_key, name) VALUES (?1, ?2)",
+            rusqlite::params![host_key, name],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_no_cookie_db() {
+        let dir = TempDir::new().unwrap();
+        let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, CookieVerification::NoCookieDb);
+    }
+
+    #[test]
+    fn test_empty_cookie_db() {
+        let dir = TempDir::new().unwrap();
+        create_test_cookie_db(dir.path());
+        let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, CookieVerification::NoSessionCookies);
+    }
+
+    #[test]
+    fn test_chatgpt_verified() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_cookie_db(dir.path());
+        let conn = Connection::open(&db_path).unwrap();
+        insert_cookie(&conn, ".chatgpt.com", "__Secure-next-auth.session-token");
+        drop(conn);
+
+        let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
+        assert_eq!(results[0].1, CookieVerification::Verified);
+    }
+
+    #[test]
+    fn test_gemini_needs_two_google_cookies() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_cookie_db(dir.path());
+        let conn = Connection::open(&db_path).unwrap();
+
+        // Only one Google cookie — not enough
+        insert_cookie(&conn, ".google.com", "SID");
+        drop(conn);
+
+        let results = verify_profile_cookies(dir.path(), &["Gemini"]);
+        assert_eq!(results[0].1, CookieVerification::NoSessionCookies);
+
+        // Add a second
+        let conn = Connection::open(&db_path).unwrap();
+        insert_cookie(&conn, ".google.com", "HSID");
+        drop(conn);
+
+        let results = verify_profile_cookies(dir.path(), &["Gemini"]);
+        assert_eq!(results[0].1, CookieVerification::Verified);
+    }
+
+    #[test]
+    fn test_grok_verified() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_cookie_db(dir.path());
+        let conn = Connection::open(&db_path).unwrap();
+        insert_cookie(&conn, ".x.com", "auth_token");
+        drop(conn);
+
+        let results = verify_profile_cookies(dir.path(), &["Grok"]);
+        assert_eq!(results[0].1, CookieVerification::Verified);
+    }
+
+    #[test]
+    fn test_claude_verified() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_cookie_db(dir.path());
+        let conn = Connection::open(&db_path).unwrap();
+        insert_cookie(&conn, ".claude.ai", "sessionKey");
+        drop(conn);
+
+        let results = verify_profile_cookies(dir.path(), &["Claude"]);
+        assert_eq!(results[0].1, CookieVerification::Verified);
+    }
+
+    #[test]
+    fn test_multiple_services() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_cookie_db(dir.path());
+        let conn = Connection::open(&db_path).unwrap();
+        insert_cookie(&conn, ".chatgpt.com", "__Secure-next-auth.session-token");
+        // No Claude cookies
+        insert_cookie(&conn, ".google.com", "SID");
+        insert_cookie(&conn, ".google.com", "HSID");
+        drop(conn);
+
+        let results = verify_profile_cookies(dir.path(), &["ChatGPT", "Claude", "Gemini"]);
+        assert_eq!(results[0].1, CookieVerification::Verified); // ChatGPT
+        assert_eq!(results[1].1, CookieVerification::NoSessionCookies); // Claude
+        assert_eq!(results[2].1, CookieVerification::Verified); // Gemini
+    }
+}

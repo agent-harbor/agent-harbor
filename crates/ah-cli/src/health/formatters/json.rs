@@ -268,6 +268,10 @@ impl JsonFormatter {
                         "authenticated".to_string(),
                         JsonValue::Bool(svc.authenticated),
                     );
+                    svc_json.insert(
+                        "cookie_status".to_string(),
+                        JsonValue::String(svc.cookie_status.to_string()),
+                    );
                     if let Some(username) = &svc.username {
                         svc_json
                             .insert("username".to_string(), JsonValue::String(username.clone()));
