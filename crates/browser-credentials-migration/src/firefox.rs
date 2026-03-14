@@ -380,9 +380,9 @@ mod tests {
         drop(conn);
 
         let source = FirefoxCookieStore::new(ff_dir.path());
-        let target = super::super::chromium::ChromiumCookieStore::new(chrome_dir.path());
+        let target = crate::chromium::ChromiumCookieStore::new(chrome_dir.path());
 
-        let report = super::super::migrate_cookies(&source, &target, &[".claude.ai"]).unwrap();
+        let report = crate::migrate_cookies(&source, &target, &[".claude.ai"]).unwrap();
 
         assert_eq!(report.cookies_written, 1);
 

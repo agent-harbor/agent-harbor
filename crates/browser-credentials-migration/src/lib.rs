@@ -30,9 +30,9 @@
 //! # Example
 //!
 //! ```no_run
-//! use agent_browser_profiles::cookies::{self, chromium::ChromiumCookieStore};
+//! use browser_credentials_migration::{self as bcm, chromium::ChromiumCookieStore};
 //!
-//! let browsers = cookies::discover_browsers();
+//! let browsers = bcm::discover_browsers();
 //! for browser in &browsers {
 //!     println!("{} ({:?}): {} profiles", browser.name, browser.family, browser.profiles.len());
 //! }
@@ -40,7 +40,7 @@
 //! // Migrate ChatGPT + Claude cookies from user's Chrome to an agent profile
 //! let source = ChromiumCookieStore::new("/home/user/.config/google-chrome/Default");
 //! let mut target = ChromiumCookieStore::new("/home/user/.local/share/agent-browser-profiles/default/browsers/chromium/Default");
-//! let report = cookies::migrate_cookies(
+//! let report = bcm::migrate_cookies(
 //!     &source,
 //!     &mut target,
 //!     &[".chatgpt.com", ".openai.com", ".claude.ai"],

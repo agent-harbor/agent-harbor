@@ -126,13 +126,24 @@ version = "0.2.0"
 dependencies = [
  "chrono",
  "regex",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "agent-browser-profiles-utils"
+version = "0.2.0"
+dependencies = [
+ "agent-browser-profiles",
+ "browser-credentials-migration",
+ "rusqlite",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
@@ -689,6 +700,7 @@ name = "ah-cli"
 version = "0.2.0"
 dependencies = [
  "agent-browser-profiles",
+ "agent-browser-profiles-utils",
  "agent-client-protocol",
  "agentfs",
  "agentfs-proto",
@@ -3456,6 +3468,16 @@ checksum = "a334ef7c9e23abf0ce748e8cd309037da93e606ad52eb372e4ce327a0dcfbdfd"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
+]
+
+[[package]]
+name = "browser-credentials-migration"
+version = "0.2.0"
+dependencies = [
+ "rusqlite",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]

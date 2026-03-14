@@ -674,8 +674,7 @@ mod tests {
         let target = ChromiumCookieStore::new(dst_dir.path());
 
         let report =
-            super::super::migrate_cookies(&source, &target, &[".chatgpt.com", ".claude.ai"])
-                .unwrap();
+            crate::migrate_cookies(&source, &target, &[".chatgpt.com", ".claude.ai"]).unwrap();
 
         assert_eq!(report.cookies_written, 2);
         assert_eq!(report.cookies_skipped, 0);
