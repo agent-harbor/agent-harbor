@@ -2876,7 +2876,7 @@ OPTIONS
                               to use instead of Electron. When specified, bypasses
                               Electron and uses Playwright directly with the browser.
                               Useful for testing without Electron or in CI/CD.
-                              Overrides AGENT_RESEARCH_BROWSER_EXECUTABLE env var
+                              Overrides AH_AGENT_BROWSER_EXECUTABLE env var
                               and config file.
   --deep-research             Enable deep research mode. The chat service performs
                               more thorough research with multi-step web searches
@@ -2933,7 +2933,7 @@ ENVIRONMENT VARIABLES
                                     is not set
   AGENT_RESEARCH_TIMEOUT            Request timeout in seconds
   AGENT_RESEARCH_STREAM             Enable streaming output ("true" or "false")
-  AGENT_RESEARCH_BROWSER_EXECUTABLE Path to alternative browser executable
+  AH_AGENT_BROWSER_EXECUTABLE Path to alternative browser executable
   AGENT_RESEARCH_DEEP_RESEARCH      Enable deep research mode ("true" or "false")
 
 NOTES

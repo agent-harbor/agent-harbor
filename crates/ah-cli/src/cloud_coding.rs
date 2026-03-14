@@ -280,7 +280,7 @@ impl std::fmt::Display for ChatService {
 /// Configuration precedence (highest to lowest):
 /// 1. CLI arguments (`--service`, `--browser-profile`, `--timeout`, `--stream`, `--browser-executable`, `--deep-research`)
 /// 2. Environment variables (`AGENT_RESEARCH_SERVICE`, `AGENT_RESEARCH_PROFILE`,
-///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`, `AGENT_RESEARCH_BROWSER_EXECUTABLE`,
+///    `AGENT_RESEARCH_TIMEOUT`, `AGENT_RESEARCH_STREAM`, `AH_AGENT_BROWSER_EXECUTABLE`,
 ///    `AGENT_RESEARCH_DEEP_RESEARCH`)
 /// 3. Configuration file (`[research]` section in ah.toml or ~/.config/agent-harbor/config.toml)
 /// 4. Built-in defaults (chatgpt, 300s timeout, no streaming, Electron browser, no deep research)
@@ -330,7 +330,7 @@ pub struct AskExpertArgs {
     /// Path to a browser executable (Chromium, Chrome, or Edge) to use instead of Electron.
     /// When specified, bypasses Electron and uses Playwright directly with the specified browser.
     /// This is useful for testing without Electron installed or in CI/CD environments.
-    /// Overrides AGENT_RESEARCH_BROWSER_EXECUTABLE env var and config file.
+    /// Overrides AH_AGENT_BROWSER_EXECUTABLE env var and config file.
     #[arg(long, value_name = "PATH")]
     pub browser_executable: Option<std::path::PathBuf>,
 
@@ -358,7 +358,7 @@ pub mod env_vars {
     /// Enable streaming output ("true" or "false")
     pub const AGENT_RESEARCH_STREAM: &str = "AGENT_RESEARCH_STREAM";
     /// Path to alternative browser executable (Chromium, Chrome, or Edge)
-    pub const AGENT_RESEARCH_BROWSER_EXECUTABLE: &str = "AGENT_RESEARCH_BROWSER_EXECUTABLE";
+    pub const AH_AGENT_BROWSER_EXECUTABLE: &str = "AH_AGENT_BROWSER_EXECUTABLE";
     /// Enable deep research mode ("true" or "false")
     pub const AGENT_RESEARCH_DEEP_RESEARCH: &str = "AGENT_RESEARCH_DEEP_RESEARCH";
 }
@@ -505,16 +505,16 @@ impl AskExpertArgs {
         }
     }
 
-    /// Parse AGENT_RESEARCH_BROWSER_EXECUTABLE environment variable
+    /// Parse AH_AGENT_BROWSER_EXECUTABLE environment variable
     fn env_browser_executable() -> Option<std::path::PathBuf> {
-        let val = std::env::var(env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE).ok()?;
+        let val = std::env::var(env_vars::AH_AGENT_BROWSER_EXECUTABLE).ok()?;
         let path = std::path::PathBuf::from(&val);
 
         // Validate the path exists and is executable
         if !path.exists() {
             warn!(
                 "Browser executable specified in {} does not exist: {}",
-                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                env_vars::AH_AGENT_BROWSER_EXECUTABLE,
                 val
             );
             return None;
@@ -2920,7 +2920,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("600")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
             (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("true")),
         ]);
 
@@ -2966,7 +2966,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("450")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("true")),
             (env_vars::AGENT_RESEARCH_PROFILE, Some("env-profile")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("true")),
         ]);
 
@@ -3012,7 +3012,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_STREAM, None),
             (env_vars::AGENT_RESEARCH_PROFILE, None),
             (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -3060,7 +3060,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_STREAM, None),
             (env_vars::AGENT_RESEARCH_PROFILE, None),
             (agent_browser_profiles::ENV_DEFAULT_PROFILE, None),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -3099,7 +3099,7 @@ mod research_config_tests {
                 agent_browser_profiles::ENV_DEFAULT_PROFILE,
                 Some("fallback-profile"),
             ),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -3132,7 +3132,7 @@ mod research_config_tests {
                 agent_browser_profiles::ENV_DEFAULT_PROFILE,
                 Some("fallback-profile"),
             ),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -3163,7 +3163,7 @@ mod research_config_tests {
             (env_vars::AGENT_RESEARCH_SERVICE, Some("invalid-service")),
             (env_vars::AGENT_RESEARCH_TIMEOUT, Some("not-a-number")),
             (env_vars::AGENT_RESEARCH_STREAM, Some("maybe")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("maybe")), // Invalid
         ]);
 
@@ -3203,7 +3203,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_STREAM, Some("false")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -3258,7 +3258,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (
-                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                env_vars::AH_AGENT_BROWSER_EXECUTABLE,
                 Some(env_exe.to_str().unwrap()),
             ),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
@@ -3301,7 +3301,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (
-                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                env_vars::AH_AGENT_BROWSER_EXECUTABLE,
                 Some(env_exe.to_str().unwrap()),
             ),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
@@ -3339,7 +3339,7 @@ mod research_config_tests {
         std::fs::write(&config_exe, "mock").unwrap();
 
         let _guard = EnvGuard::set(&[
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
         ]);
 
@@ -3371,7 +3371,7 @@ mod research_config_tests {
         // Set env var to a non-existent path
         let _guard = EnvGuard::set(&[
             (
-                env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE,
+                env_vars::AH_AGENT_BROWSER_EXECUTABLE,
                 Some("/nonexistent/path/to/chromium"),
             ),
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
@@ -3410,7 +3410,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("false")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -3440,7 +3440,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("true")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -3470,7 +3470,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -3499,7 +3499,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, None),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {
@@ -3528,7 +3528,7 @@ mod research_config_tests {
 
         let _guard = EnvGuard::set(&[
             (env_vars::AGENT_RESEARCH_DEEP_RESEARCH, Some("false")),
-            (env_vars::AGENT_RESEARCH_BROWSER_EXECUTABLE, None),
+            (env_vars::AH_AGENT_BROWSER_EXECUTABLE, None),
         ]);
 
         let config = ResearchConfig {

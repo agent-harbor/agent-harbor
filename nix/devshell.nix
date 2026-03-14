@@ -460,11 +460,11 @@
         # are compatible across Electron major versions.
         export AH_ELECTRON_PATH="${pkgs.electron}/bin/electron"
 
-        # Set AGENT_RESEARCH_BROWSER_EXECUTABLE for headless standalone browser mode.
+        # Set AH_AGENT_BROWSER_EXECUTABLE for headless standalone browser mode.
         # When no display server is available (SSH, CI, headless), `ah ask` and
         # `ah research` bypass Electron's BrowserWindow and use Playwright directly
         # with this browser. The nix-managed chromium works reliably on NixOS.
-        export AGENT_RESEARCH_BROWSER_EXECUTABLE="${pkgs.chromium}/bin/chromium"
+        export AH_AGENT_BROWSER_EXECUTABLE="${pkgs.chromium}/bin/chromium"
 
         # Convenience function for Docson
         docson () {
