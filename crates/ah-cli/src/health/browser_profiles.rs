@@ -6,8 +6,9 @@
 //! Scans the agent browser profiles directory and reports which profiles exist
 //! and which known chat services have login expectations configured.
 
+use super::cookie_check;
 use super::types::{BrowserProfileServiceStatus, BrowserProfileStatus, BrowserProfilesHealth};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::warn;
 
 /// Known chat services and their expected origin domains.
@@ -68,7 +69,7 @@ pub fn collect_browser_profiles_health() -> BrowserProfilesHealth {
 
         let profile_status = match agent_browser_profiles::load_profile(&path) {
             Ok(profile) => {
-                let services = build_service_statuses(&profile.metadata);
+                let services = build_service_statuses(&profile.metadata, &profile.path);
                 BrowserProfileStatus {
                     name: profile.name,
                     path: profile.path,
@@ -106,15 +107,18 @@ pub fn collect_browser_profiles_health() -> BrowserProfilesHealth {
 /// Build per-service authentication status from profile metadata.
 ///
 /// Only includes services that the profile actually has login expectations for.
+/// For each service, verifies session cookies in the Chromium Cookies database
+/// to determine whether the user is actually logged in.
 fn build_service_statuses(
     metadata: &agent_browser_profiles::ProfileMetadata,
+    profile_path: &Path,
 ) -> Vec<BrowserProfileServiceStatus> {
-    KNOWN_SERVICES
+    // Collect services that have login expectations
+    let expected_services: Vec<(&str, Option<String>)> = KNOWN_SERVICES
         .iter()
         .filter_map(|(display_name, origin_str)| {
             let origin = url::Url::parse(origin_str).ok()?;
 
-            // Check if any login expectation matches this origin
             let matching_expectation = metadata.login_expectations.iter().find(|expectation| {
                 expectation
                     .origins
@@ -123,14 +127,30 @@ fn build_service_statuses(
                     .any(|o| o.origin() == origin.origin())
             });
 
-            // Only include services the profile targets
             let expectation = matching_expectation?;
-
-            Some(BrowserProfileServiceStatus {
-                service: display_name.to_string(),
-                authenticated: true,
-                username: expectation.username.clone(),
-            })
+            Some((*display_name, expectation.username.clone()))
         })
+        .collect();
+
+    if expected_services.is_empty() {
+        return Vec::new();
+    }
+
+    // Verify cookies for all expected services in a single DB open
+    let service_names: Vec<&str> = expected_services.iter().map(|(name, _)| *name).collect();
+    let cookie_results = cookie_check::verify_profile_cookies(profile_path, &service_names);
+
+    // Merge metadata with cookie verification results
+    expected_services
+        .into_iter()
+        .zip(cookie_results)
+        .map(
+            |((service, username), (_, cookie_status))| BrowserProfileServiceStatus {
+                service: service.to_string(),
+                authenticated: cookie_status.is_authenticated(),
+                username,
+                cookie_status,
+            },
+        )
         .collect()
 }
