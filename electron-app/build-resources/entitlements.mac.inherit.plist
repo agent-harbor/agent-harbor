@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Hardened Runtime exceptions for Electron helper processes (Renderer, GPU, Plugin).
+	     These helpers run Chromium's V8 engine and need JIT compilation and unsigned
+	     executable memory. This file is intentionally minimal — it must NOT include
+	     FSKit (fskit.fsmodule), system-extension, or sandbox entitlements.
+	     The FSKit extension has its own entitlements applied by afterPack.cjs. -->
+	<key>com.apple.security.cs.allow-jit</key>
+	<true/>
+
+	<key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+	<true/>
+</dict>
+</plist>

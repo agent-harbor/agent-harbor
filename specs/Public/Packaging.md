@@ -1187,8 +1187,30 @@ The `fskit.fsmodule` entitlement may also require approval (FSKit is new as of
 macOS 15.4). See M9 in [Packaging.status.org](Packaging.status.org) for the approval
 process.
 
-electron-builder uses `entitlementsInherit` (set to the same `entitlements.mac.plist`)
-for child processes and helper binaries within the app bundle.
+**Electron build signing architecture (inside-out, per Apple TN2206):**
+
+electron-builder uses `entitlementsInherit` (set to a separate
+`entitlements.mac.inherit.plist` with only JIT + unsigned-executable-memory) for
+Electron helper processes (Renderer, GPU, Plugin). The FSKit extension requires
+different entitlements (`app-sandbox` + `fskit.fsmodule`) that are incompatible with
+the helper entitlements — so it must be signed separately.
+
+This is handled by:
+
+1. **`afterPack.cjs`** hook — runs after the `.app` is assembled but _before_
+   electron-builder invokes `@electron/osx-sign`. Signs the extension with its
+   FSKit-specific entitlements and embeds provisioning profiles for both the host app
+   and the extension.
+
+2. **`signIgnore`** in `electron-builder.yml` — a regex that tells `@electron/osx-sign`
+   to skip `AgentFSKitExtension.appex` entirely, preserving the correct signature
+   applied by `afterPack.cjs`.
+
+3. electron-builder then signs the host app and all helpers with the host entitlements
+   and `entitlementsInherit` respectively, sealing the already-signed extension inside.
+
+This satisfies Apple's inside-out signing requirement: the innermost bundle (extension)
+is signed first, then the outer bundle (host app) is signed on top.
 
 ### Provisioning Profiles
 
@@ -1289,7 +1311,9 @@ Publishing is handled by `.github/workflows/nix-ci.yml`:
 | File                                                        | Purpose                                                                      |
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `electron-app/electron-builder.yml`                         | Electron packaging config (macOS, Linux, Windows targets)                    |
+| `electron-app/build-resources/afterPack.cjs`                | electron-builder hook: signs FSKit extension & embeds provisioning profiles  |
 | `electron-app/build-resources/entitlements.mac.plist`       | macOS host app entitlements (Electron + FSKit + system-extension)            |
+| `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                  |
 | `electron-app/src/main/ah-webui-subprocess.ts`              | Runtime `ah` binary resolution (arch-specific)                               |
 | `nix/packages.nix`                                          | Package derivations, composition, portable/musl builds, sandbox-tools        |
 | `packaging/nfpm/`                                           | Lightweight Linux package configs (agent-harbor, -cli, -fs)                  |
