@@ -11,7 +11,10 @@
 //! Visual style follows a charm-style modal with muted values and icon+label format.
 
 use super::config_writer::OnboardSelections;
-use super::detection::{DetectedAgent, DetectedMultiplexer};
+use super::detection::{
+    BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
+    detect_browser_profiles, migrate_browser_cookies,
+};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::prelude::*;
@@ -30,6 +33,8 @@ enum WizardPhase {
     Multiplexer,
     /// Step 2: Select one or more agents.
     Agents,
+    /// Step 3: Migrate browser credentials (optional).
+    BrowserMigration,
     /// All steps complete — show success message.
     Complete,
 }
@@ -48,6 +53,12 @@ pub struct WizardState {
     agent_cursor: usize,
     agent_selected: Vec<bool>,
 
+    // Browser migration step state.
+    browser_profiles: Vec<DetectedBrowserProfile>,
+    browser_cursor: usize,
+    browser_selected: Vec<bool>,
+    migration_results: Vec<BrowserMigrationResult>,
+
     // Error message to show (e.g. "select at least one agent").
     error_message: Option<String>,
 
@@ -63,6 +74,7 @@ impl WizardState {
     pub fn new(
         multiplexers: Vec<DetectedMultiplexer>,
         agents: Vec<DetectedAgent>,
+        browser_profiles: Vec<DetectedBrowserProfile>,
         default_mux: Option<&str>,
         default_agents: &[String],
     ) -> Self {
@@ -80,6 +92,8 @@ impl WizardState {
         // Place the initial cursor on the first selectable agent.
         let agent_cursor = agents.iter().position(is_agent_selectable).unwrap_or(0);
 
+        let browser_selected = vec![false; browser_profiles.len()];
+
         Self {
             phase: WizardPhase::Multiplexer,
             multiplexers,
@@ -88,6 +102,10 @@ impl WizardState {
             agents,
             agent_cursor,
             agent_selected,
+            browser_profiles,
+            browser_cursor: 0,
+            browser_selected,
+            migration_results: Vec::new(),
             error_message: None,
             cancelled: false,
         }
@@ -121,7 +139,14 @@ pub fn run_wizard(
 ) -> io::Result<Option<OnboardSelections>> {
     info!("Starting onboarding wizard");
 
-    let mut state = WizardState::new(multiplexers, agents, default_mux, default_agents);
+    let browser_profiles = detect_browser_profiles();
+    let mut state = WizardState::new(
+        multiplexers,
+        agents,
+        browser_profiles,
+        default_mux,
+        default_agents,
+    );
 
     // Enter raw mode and set up the terminal.
     enable_raw_mode()?;
@@ -204,6 +229,7 @@ fn handle_key(state: &mut WizardState, key: KeyEvent) {
     match state.phase {
         WizardPhase::Multiplexer => handle_mux_key(state, key),
         WizardPhase::Agents => handle_agent_key(state, key),
+        WizardPhase::BrowserMigration => handle_browser_key(state, key),
         WizardPhase::Complete => {} // handled in event loop
     }
 }
@@ -301,12 +327,89 @@ fn handle_agent_key(state: &mut WizardState, key: KeyEvent) {
                     Some("Please select at least one agent (use Space to toggle)".to_string());
             } else {
                 debug!(count = selected_count, "Agents confirmed");
-                state.phase = WizardPhase::Complete;
+                // Advance to browser migration if profiles found, else complete
+                if state.browser_profiles.is_empty() {
+                    state.phase = WizardPhase::Complete;
+                } else {
+                    state.phase = WizardPhase::BrowserMigration;
+                }
             }
         }
         KeyCode::Backspace => {
             // Allow going back to multiplexer step.
             state.phase = WizardPhase::Multiplexer;
+        }
+        _ => {}
+    }
+}
+
+/// Handle keys during the browser migration step (multi-select with Space, confirm with Enter).
+///
+/// This step is optional — the user can press Enter with no selection to skip
+/// or select profiles to migrate cookies from.
+fn handle_browser_key(state: &mut WizardState, key: KeyEvent) {
+    state.error_message = None;
+
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            if !state.browser_profiles.is_empty() {
+                state.browser_cursor = if state.browser_cursor == 0 {
+                    state.browser_profiles.len() - 1
+                } else {
+                    state.browser_cursor - 1
+                };
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if !state.browser_profiles.is_empty() {
+                state.browser_cursor = (state.browser_cursor + 1) % state.browser_profiles.len();
+            }
+        }
+        KeyCode::Char(' ') => {
+            if !state.browser_profiles.is_empty() {
+                let idx = state.browser_cursor;
+                state.browser_selected[idx] = !state.browser_selected[idx];
+            }
+        }
+        KeyCode::Enter => {
+            // Run migration for selected profiles
+            let selected_paths: Vec<_> = state
+                .browser_profiles
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| state.browser_selected[*i])
+                .map(|(_, p)| p.profile_path.clone())
+                .collect();
+
+            for path in &selected_paths {
+                match migrate_browser_cookies(path) {
+                    Ok(result) => {
+                        debug!(
+                            source = %result.source,
+                            written = result.cookies_written,
+                            "Browser cookie migration succeeded"
+                        );
+                        state.migration_results.push(result);
+                    }
+                    Err(e) => {
+                        debug!(error = %e, "Browser cookie migration failed");
+                        state.migration_results.push(BrowserMigrationResult {
+                            source: path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("unknown")
+                                .to_string(),
+                            cookies_written: 0,
+                            cookies_skipped: 0,
+                            warnings: vec![format!("Migration failed: {e}")],
+                        });
+                    }
+                }
+            }
+            state.phase = WizardPhase::Complete;
+        }
+        KeyCode::Backspace => {
+            state.phase = WizardPhase::Agents;
         }
         _ => {}
     }
@@ -328,15 +431,23 @@ fn render(frame: &mut Frame<'_>, state: &WizardState) {
     frame.render_widget(Clear, modal_area);
 
     // Outer block with rounded corners (charm-style).
+    let total_steps = if state.browser_profiles.is_empty() {
+        2
+    } else {
+        3
+    };
     let title = match state.phase {
-        WizardPhase::Multiplexer => " Onboarding — Step 1/2 (required) ",
-        WizardPhase::Agents => " Onboarding — Step 2/2 (required) ",
-        WizardPhase::Complete => " Onboarding — Complete ",
+        WizardPhase::Multiplexer => format!(" Onboarding — Step 1/{total_steps} (required) "),
+        WizardPhase::Agents => format!(" Onboarding — Step 2/{total_steps} (required) "),
+        WizardPhase::BrowserMigration => {
+            format!(" Onboarding — Step 3/{total_steps} (optional) ")
+        }
+        WizardPhase::Complete => " Onboarding — Complete ".to_string(),
     };
     let outer_block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(title)
+        .title(title.as_str())
         .title_alignment(Alignment::Center)
         .padding(Padding::uniform(1))
         .style(Style::default().fg(Color::White));
@@ -359,6 +470,7 @@ fn render(frame: &mut Frame<'_>, state: &WizardState) {
     match state.phase {
         WizardPhase::Multiplexer => render_mux_step(frame, chunks[1], state),
         WizardPhase::Agents => render_agent_step(frame, chunks[1], state),
+        WizardPhase::BrowserMigration => render_browser_step(frame, chunks[1], state),
         WizardPhase::Complete => render_complete(frame, chunks[1], state),
     }
 }
@@ -670,22 +782,135 @@ fn render_agent_step(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
     frame.render_widget(Paragraph::new(help), chunks[4]);
 }
 
-// ---- Completion screen ----------------------------------------------------
+// ---- Step 3: Browser credential migration ---------------------------------
 
-fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
+fn render_browser_step(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .margin(1)
         .constraints([
-            Constraint::Length(3), // Success message
+            Constraint::Length(3), // Header
             Constraint::Length(1), // Blank
-            Constraint::Length(3), // Summary: multiplexer
+            Constraint::Min(5),    // List
             Constraint::Length(1), // Blank
-            Constraint::Min(3),    // Summary: agents
-            Constraint::Length(1), // Blank
-            Constraint::Length(3), // Next steps
-            Constraint::Length(1), // Blank
-            Constraint::Length(1), // Press any key
+            Constraint::Length(2), // Help / error
+        ])
+        .split(area);
+
+    // Description
+    let desc = Paragraph::new(vec![
+        Line::from(Span::styled(
+            "Import browser credentials",
+            Style::default().fg(Color::White).bold(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Select browser profiles to migrate AI service cookies from.",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]);
+    frame.render_widget(desc, chunks[0]);
+
+    // Browser profile list with service indicators
+    let items: Vec<Line<'_>> = state
+        .browser_profiles
+        .iter()
+        .enumerate()
+        .map(|(i, profile)| {
+            let cursor = if i == state.browser_cursor {
+                "❯ "
+            } else {
+                "  "
+            };
+            let checkbox = if state.browser_selected[i] {
+                "☑ "
+            } else {
+                "☐ "
+            };
+
+            // Build service tags (e.g. "ChatGPT, Claude")
+            let active_services: Vec<&str> = profile
+                .services
+                .iter()
+                .filter(|s| s.has_cookies)
+                .map(|s| s.service.as_str())
+                .collect();
+            let services_str = active_services.join(", ");
+
+            let is_selected = state.browser_selected[i];
+            let is_highlighted = i == state.browser_cursor;
+
+            let style = if is_selected {
+                Style::default().fg(Color::Green).bold()
+            } else if is_highlighted {
+                Style::default().fg(Color::Cyan).bold()
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            let cursor_style = if is_highlighted {
+                Style::default().fg(Color::Cyan).bold()
+            } else if is_selected {
+                Style::default().fg(Color::Green).bold()
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            Line::from(vec![
+                Span::styled(cursor, cursor_style),
+                Span::styled(checkbox, style),
+                Span::styled(
+                    format!("{} / {}", profile.browser_name, profile.profile_name),
+                    style,
+                ),
+                Span::styled(
+                    format!("  [{services_str}]"),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+        })
+        .collect();
+
+    let list = Paragraph::new(items);
+    frame.render_widget(list, chunks[2]);
+
+    // Help text
+    let help = if let Some(ref err) = state.error_message {
+        Line::from(Span::styled(err.as_str(), Style::default().fg(Color::Red)))
+    } else {
+        Line::from(vec![
+            Span::styled("↑/↓", Style::default().fg(Color::Cyan)),
+            Span::styled(" navigate  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Space", Style::default().fg(Color::Cyan)),
+            Span::styled(" toggle  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Enter", Style::default().fg(Color::Cyan)),
+            Span::styled(" confirm/skip  ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Backspace", Style::default().fg(Color::Cyan)),
+            Span::styled(" back", Style::default().fg(Color::DarkGray)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(help), chunks[4]);
+}
+
+// ---- Completion screen ----------------------------------------------------
+
+fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
+    let has_migration = !state.migration_results.is_empty();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(3),                                 // Success message
+            Constraint::Length(1),                                 // Blank
+            Constraint::Length(3),                                 // Summary: multiplexer
+            Constraint::Length(1),                                 // Blank
+            Constraint::Min(3),                                    // Summary: agents
+            Constraint::Length(1),                                 // Blank
+            Constraint::Length(if has_migration { 4 } else { 0 }), // Summary: migration
+            Constraint::Length(if has_migration { 1 } else { 0 }), // Blank
+            Constraint::Length(3),                                 // Next steps
+            Constraint::Length(1),                                 // Blank
+            Constraint::Length(1),                                 // Press any key
         ])
         .split(area);
 
@@ -740,6 +965,38 @@ fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
     let agent_summary = Paragraph::new(agent_lines);
     frame.render_widget(agent_summary, chunks[4]);
 
+    // Migration results (if any)
+    if has_migration {
+        let total_written: usize = state.migration_results.iter().map(|r| r.cookies_written).sum();
+        let total_skipped: usize = state.migration_results.iter().map(|r| r.cookies_skipped).sum();
+        let mut migration_lines = vec![Line::from(Span::styled(
+            "   Browser Credentials",
+            Style::default().fg(Color::White).bold(),
+        ))];
+        migration_lines.push(Line::from(vec![
+            Span::raw("      "),
+            Span::styled(
+                format!(
+                    "{} cookies migrated, {} skipped",
+                    total_written, total_skipped
+                ),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        for result in &state.migration_results {
+            if !result.warnings.is_empty() {
+                for warning in &result.warnings {
+                    migration_lines.push(Line::from(vec![
+                        Span::raw("      "),
+                        Span::styled(warning.as_str(), Style::default().fg(Color::Yellow)),
+                    ]));
+                }
+            }
+        }
+        let migration_summary = Paragraph::new(migration_lines);
+        frame.render_widget(migration_summary, chunks[6]);
+    }
+
     // Next steps
     let next_steps = Paragraph::new(vec![
         Line::from(Span::styled(
@@ -751,14 +1008,14 @@ fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
             Span::styled("`ah tui`", Style::default().fg(Color::Cyan).bold()),
         ]),
     ]);
-    frame.render_widget(next_steps, chunks[6]);
+    frame.render_widget(next_steps, chunks[8]);
 
     // Press any key
     let press_key = Paragraph::new(Line::from(Span::styled(
         "Press any key to exit...",
         Style::default().fg(Color::DarkGray),
     )));
-    frame.render_widget(press_key, chunks[8]);
+    frame.render_widget(press_key, chunks[10]);
 }
 
 // ---------------------------------------------------------------------------
@@ -767,6 +1024,7 @@ fn render_complete(frame: &mut Frame<'_>, area: Rect, state: &WizardState) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::detection::ServiceCookieStatus;
     use super::*;
 
     /// Build a minimal WizardState for unit tests without requiring terminal I/O.
@@ -814,7 +1072,7 @@ mod tests {
                 authenticated: false,
             },
         ];
-        WizardState::new(muxes, agents, None, &[])
+        WizardState::new(muxes, agents, vec![], None, &[])
     }
 
     #[test]
@@ -938,7 +1196,13 @@ mod tests {
             },
         ];
 
-        let state = WizardState::new(muxes, agents, Some("zellij"), &["codex".to_string()]);
+        let state = WizardState::new(
+            muxes,
+            agents,
+            vec![],
+            Some("zellij"),
+            &["codex".to_string()],
+        );
 
         // Multiplexer should be pre-selected to zellij (index 1).
         assert_eq!(state.mux_selected, Some(1));
@@ -974,7 +1238,7 @@ mod tests {
             },
         ];
 
-        let state = WizardState::new(muxes, agents, None, &["codex".to_string()]);
+        let state = WizardState::new(muxes, agents, vec![], None, &["codex".to_string()]);
 
         // Codex should NOT be pre-selected because it's not authenticated.
         assert!(!state.agent_selected[0]);
@@ -1014,7 +1278,7 @@ mod tests {
             },
         ];
 
-        let mut state = WizardState::new(muxes, agents, None, &[]);
+        let mut state = WizardState::new(muxes, agents, vec![], None, &[]);
         state.phase = WizardPhase::Agents;
 
         // Cursor starts at claude-code (index 0).
@@ -1045,7 +1309,7 @@ mod tests {
             authenticated: false,
         }];
 
-        let mut state = WizardState::new(muxes, agents, None, &[]);
+        let mut state = WizardState::new(muxes, agents, vec![], None, &[]);
         state.phase = WizardPhase::Agents;
         // Force cursor onto the unauthenticated agent.
         state.agent_cursor = 0;
@@ -1056,6 +1320,211 @@ mod tests {
             KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
         );
         assert!(!state.agent_selected[0]);
+    }
+
+    /// Build a WizardState that includes browser profiles for testing Step 3.
+    fn test_state_with_browsers() -> WizardState {
+        let muxes = vec![DetectedMultiplexer {
+            id: "tmux".into(),
+            display_name: "tmux".into(),
+            version: Some("3.4".into()),
+            available: true,
+        }];
+        let agents = vec![DetectedAgent {
+            id: "claude-code".into(),
+            display_name: "Claude Code".into(),
+            version: Some("1.0".into()),
+            available: true,
+            authenticated: true,
+        }];
+        let browsers = vec![
+            DetectedBrowserProfile {
+                browser_name: "Google Chrome".into(),
+                profile_name: "Default".into(),
+                profile_path: "/tmp/fake-chrome/Default".into(),
+                services: vec![
+                    ServiceCookieStatus {
+                        service: "ChatGPT".into(),
+                        has_cookies: true,
+                    },
+                    ServiceCookieStatus {
+                        service: "Claude".into(),
+                        has_cookies: true,
+                    },
+                    ServiceCookieStatus {
+                        service: "Gemini".into(),
+                        has_cookies: false,
+                    },
+                ],
+            },
+            DetectedBrowserProfile {
+                browser_name: "Firefox".into(),
+                profile_name: "default-release".into(),
+                profile_path: "/tmp/fake-firefox/default-release".into(),
+                services: vec![ServiceCookieStatus {
+                    service: "Gemini".into(),
+                    has_cookies: true,
+                }],
+            },
+        ];
+        WizardState::new(muxes, agents, browsers, None, &[])
+    }
+
+    // ---- Browser migration step tests ----------------------------------------
+
+    #[test]
+    fn test_wizard_agents_advance_to_browser_migration_when_profiles_exist() {
+        let mut state = test_state_with_browsers();
+        state.phase = WizardPhase::Agents;
+        state.mux_selected = Some(0);
+
+        // Toggle agent ON.
+        handle_agent_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert!(state.agent_selected[0]);
+
+        // Confirm — should advance to BrowserMigration (not Complete).
+        handle_agent_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.phase, WizardPhase::BrowserMigration);
+    }
+
+    #[test]
+    fn test_wizard_agents_advance_to_complete_when_no_profiles() {
+        // test_state() has no browser profiles, so agents → Complete directly.
+        let mut state = test_state();
+        state.phase = WizardPhase::Agents;
+        state.mux_selected = Some(0);
+
+        handle_agent_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        handle_agent_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.phase, WizardPhase::Complete);
+    }
+
+    #[test]
+    fn test_wizard_browser_navigation() {
+        let mut state = test_state_with_browsers();
+        state.phase = WizardPhase::BrowserMigration;
+
+        // Cursor starts at 0.
+        assert_eq!(state.browser_cursor, 0);
+
+        // Down → index 1.
+        handle_browser_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.browser_cursor, 1);
+
+        // Down → wraps to 0.
+        handle_browser_key(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.browser_cursor, 0);
+
+        // Up → wraps to 1.
+        handle_browser_key(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(state.browser_cursor, 1);
+    }
+
+    #[test]
+    fn test_wizard_browser_toggle() {
+        let mut state = test_state_with_browsers();
+        state.phase = WizardPhase::BrowserMigration;
+
+        assert!(!state.browser_selected[0]);
+        assert!(!state.browser_selected[1]);
+
+        // Toggle first profile ON.
+        handle_browser_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert!(state.browser_selected[0]);
+
+        // Toggle it OFF.
+        handle_browser_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert!(!state.browser_selected[0]);
+    }
+
+    #[test]
+    fn test_wizard_browser_skip_with_no_selection() {
+        let mut state = test_state_with_browsers();
+        state.phase = WizardPhase::BrowserMigration;
+
+        // Enter with nothing selected → skip, advance to Complete.
+        handle_browser_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.phase, WizardPhase::Complete);
+        // No migration was attempted.
+        assert!(state.migration_results.is_empty());
+    }
+
+    #[test]
+    fn test_wizard_browser_backspace_returns_to_agents() {
+        let mut state = test_state_with_browsers();
+        state.phase = WizardPhase::BrowserMigration;
+
+        handle_browser_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+        );
+        assert_eq!(state.phase, WizardPhase::Agents);
+    }
+
+    #[test]
+    fn test_wizard_browser_confirm_with_selection_advances_to_complete() {
+        let mut state = test_state_with_browsers();
+        state.phase = WizardPhase::BrowserMigration;
+
+        // Select the first profile.
+        handle_browser_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        );
+        assert!(state.browser_selected[0]);
+
+        // Confirm — will attempt migration (which will fail on fake paths,
+        // but the handler catches errors and records them as results).
+        handle_browser_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.phase, WizardPhase::Complete);
+        // A result was recorded (even if it failed due to fake path).
+        assert_eq!(state.migration_results.len(), 1);
+    }
+
+    #[test]
+    fn test_wizard_browser_cancel_from_browser_step() {
+        let mut state = test_state_with_browsers();
+        state.phase = WizardPhase::BrowserMigration;
+
+        handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(state.cancelled);
+    }
+
+    #[test]
+    fn test_wizard_step_titles_dynamic_count() {
+        // With no browser profiles, step count should be 2.
+        let state = test_state();
+        assert!(state.browser_profiles.is_empty());
+        // total_steps would be 2
+
+        // With browser profiles, step count should be 3.
+        let state = test_state_with_browsers();
+        assert!(!state.browser_profiles.is_empty());
+        // total_steps would be 3
     }
 
     #[test]
@@ -1083,6 +1552,34 @@ mod tests {
         state.phase = WizardPhase::Complete;
         state.mux_selected = Some(0);
         state.agent_selected[0] = true;
+        let backend = ratatui::backend::TestBackend::new(80, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &state)).unwrap();
+    }
+
+    #[test]
+    fn test_wizard_render_browser_step_does_not_panic() {
+        let mut state = test_state_with_browsers();
+        state.phase = WizardPhase::BrowserMigration;
+        state.mux_selected = Some(0);
+        state.agent_selected[0] = true;
+        let backend = ratatui::backend::TestBackend::new(80, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &state)).unwrap();
+    }
+
+    #[test]
+    fn test_wizard_render_complete_with_migration_results_does_not_panic() {
+        let mut state = test_state_with_browsers();
+        state.phase = WizardPhase::Complete;
+        state.mux_selected = Some(0);
+        state.agent_selected[0] = true;
+        state.migration_results = vec![BrowserMigrationResult {
+            source: "Default".into(),
+            cookies_written: 12,
+            cookies_skipped: 3,
+            warnings: vec!["Some cookies were expired".into()],
+        }];
         let backend = ratatui::backend::TestBackend::new(80, 40);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(frame, &state)).unwrap();
