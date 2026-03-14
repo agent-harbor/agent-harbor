@@ -41,5 +41,10 @@ pub mod detection;
 pub mod types;
 
 pub use config::{persist_selections, read_existing_selections, user_config_path};
-pub use detection::{detect_agents, detect_multiplexers};
-pub use types::{DetectedAgent, DetectedMultiplexer, OnboardingState, UserSelections};
+pub use detection::{
+    detect_agents, detect_browser_profiles, detect_multiplexers, migrate_browser_cookies,
+};
+pub use types::{
+    BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
+    OnboardingState, ServiceCookieStatus, UserSelections,
+};

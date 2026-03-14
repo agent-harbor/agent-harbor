@@ -8,7 +8,10 @@
 //! and implements agent detection based on binary availability and credential
 //! presence.
 
-use super::types::{DetectedAgent, DetectedMultiplexer};
+use super::types::{
+    BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
+    ServiceCookieStatus,
+};
 use ah_mux::{ScreenMultiplexer, TmuxMultiplexer, ZellijMultiplexer};
 use ah_mux_core::Multiplexer;
 use std::collections::HashMap;
@@ -215,6 +218,157 @@ fn extract_version_from_output(output: &str) -> Option<String> {
     version_regex
         .captures(output)
         .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Browser profile detection
+// ---------------------------------------------------------------------------
+
+/// AI service domain groups used to probe browser profiles for active sessions.
+const AI_SERVICE_DOMAINS: &[(&str, &[&str])] = &[
+    ("ChatGPT", &[".chatgpt.com", ".openai.com"]),
+    ("Claude", &[".claude.ai"]),
+    ("Gemini", &[".google.com"]),
+    ("Grok", &[".x.com", ".twitter.com", ".grok.com"]),
+];
+
+/// Discover installed browsers and check each profile for AI service cookies.
+///
+/// Returns a list of browser profiles that have at least one active AI service
+/// session, suitable for offering cookie migration during onboarding.
+pub fn detect_browser_profiles() -> Vec<DetectedBrowserProfile> {
+    use browser_credentials_migration::{
+        CookieReader, chromium::ChromiumCookieStore, firefox::FirefoxCookieStore,
+    };
+
+    debug!("Detecting browser profiles with AI service cookies for onboarding");
+
+    let installations = browser_credentials_migration::discover_browsers();
+    let mut profiles = Vec::new();
+
+    for install in &installations {
+        for profile_info in &install.profiles {
+            let family = &install.family;
+
+            // Check each AI service by trying to read cookies from this profile
+            let services: Vec<ServiceCookieStatus> = AI_SERVICE_DOMAINS
+                .iter()
+                .map(|(service_name, domains)| {
+                    let has_cookies = match *family {
+                        browser_credentials_migration::BrowserFamily::Chromium => {
+                            let store = ChromiumCookieStore::new(&profile_info.path);
+                            store.read_cookies(domains).map(|c| !c.is_empty()).unwrap_or(false)
+                        }
+                        browser_credentials_migration::BrowserFamily::Firefox => {
+                            let store = FirefoxCookieStore::new(&profile_info.path);
+                            store.read_cookies(domains).map(|c| !c.is_empty()).unwrap_or(false)
+                        }
+                        browser_credentials_migration::BrowserFamily::Safari => false,
+                    };
+                    ServiceCookieStatus {
+                        service: service_name.to_string(),
+                        has_cookies,
+                    }
+                })
+                .collect();
+
+            // Only include profiles that have at least one active service
+            if services.iter().any(|s| s.has_cookies) {
+                profiles.push(DetectedBrowserProfile {
+                    browser_name: install.name.clone(),
+                    profile_name: profile_info.name.clone(),
+                    profile_path: profile_info.path.clone(),
+                    services,
+                });
+            }
+        }
+    }
+
+    debug!(
+        count = profiles.len(),
+        "Browser profile detection completed"
+    );
+    profiles
+}
+
+/// Migrate cookies from a browser profile to the agent browser profile.
+///
+/// Reads cookies for AI service domains from the source profile and writes
+/// them to the agent's Chromium profile at the default profile location.
+pub fn migrate_browser_cookies(
+    source_profile_path: &std::path::Path,
+) -> anyhow::Result<BrowserMigrationResult> {
+    use browser_credentials_migration::{
+        BrowserFamily, chromium::ChromiumCookieStore, firefox::FirefoxCookieStore, migrate_cookies,
+    };
+
+    debug!(
+        ?source_profile_path,
+        "Migrating browser cookies for onboarding"
+    );
+
+    // Determine source browser family from the profile path structure
+    let source_family = detect_browser_family(source_profile_path);
+
+    // Resolve the agent browser profile target directory
+    let agent_profile_dir = agent_browser_profiles::resolve_profile_dir(None)?;
+    let target_cookie_dir = agent_profile_dir.join("browsers").join("chromium").join("Default");
+    std::fs::create_dir_all(&target_cookie_dir)?;
+
+    // Domains to migrate (covers all AI services)
+    let domains: &[&str] = &[
+        ".chatgpt.com",
+        ".openai.com",
+        ".claude.ai",
+        ".google.com",
+        ".x.com",
+        ".twitter.com",
+        ".grok.com",
+    ];
+
+    let target = ChromiumCookieStore::new(&target_cookie_dir);
+
+    let report = match source_family {
+        BrowserFamily::Chromium => {
+            let reader = ChromiumCookieStore::new(source_profile_path);
+            migrate_cookies(&reader, &target, domains)?
+        }
+        BrowserFamily::Firefox => {
+            let reader = FirefoxCookieStore::new(source_profile_path);
+            migrate_cookies(&reader, &target, domains)?
+        }
+        BrowserFamily::Safari => {
+            anyhow::bail!("Safari cookie migration is not yet supported");
+        }
+    };
+
+    let source_display = source_profile_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    Ok(BrowserMigrationResult {
+        source: source_display,
+        cookies_written: report.cookies_written,
+        cookies_skipped: report.cookies_skipped,
+        warnings: report.warnings,
+    })
+}
+
+/// Detect browser family from a profile path by looking for characteristic files.
+fn detect_browser_family(
+    profile_path: &std::path::Path,
+) -> browser_credentials_migration::BrowserFamily {
+    // Firefox profiles contain places.sqlite; Chromium profiles contain History
+    if profile_path.join("places.sqlite").exists() {
+        browser_credentials_migration::BrowserFamily::Firefox
+    } else if profile_path.join("History").exists() || profile_path.join("Cookies").exists() {
+        browser_credentials_migration::BrowserFamily::Chromium
+    } else {
+        // Default to Chromium — the writer is always Chromium anyway
+        browser_credentials_migration::BrowserFamily::Chromium
+    }
 }
 
 // Agent-specific auth checks
