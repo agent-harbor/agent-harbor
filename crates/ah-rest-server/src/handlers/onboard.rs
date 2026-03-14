@@ -167,6 +167,62 @@ pub struct ImportCredentialsResponse {
     pub imported_from: Option<String>,
 }
 
+/// Browser profile with AI service cookie status
+#[derive(Serialize, ToSchema)]
+pub struct BrowserProfileInfo {
+    /// Browser name (e.g. "Google Chrome", "Firefox")
+    pub browser_name: String,
+    /// Profile name within the browser (e.g. "Default", "Profile 1")
+    pub profile_name: String,
+    /// Path to the profile data directory
+    pub profile_path: String,
+    /// AI services with active cookies in this profile
+    pub services: Vec<ServiceInfo>,
+}
+
+/// Cookie presence status for one AI service
+#[derive(Serialize, ToSchema)]
+pub struct ServiceInfo {
+    /// Service name (e.g. "ChatGPT", "Claude")
+    pub service: String,
+    /// Whether active session cookies were found
+    pub has_cookies: bool,
+}
+
+/// Response for GET /api/onboard/browser-profiles
+#[derive(Serialize, ToSchema)]
+pub struct BrowserProfilesResponse {
+    /// Browser profiles with at least one active AI service session
+    pub profiles: Vec<BrowserProfileInfo>,
+}
+
+/// Request for POST /api/onboard/migrate-cookies
+#[derive(Deserialize, ToSchema)]
+pub struct MigrateCookiesRequest {
+    /// Paths to source browser profiles to migrate cookies from
+    pub profile_paths: Vec<String>,
+}
+
+/// Result of migrating cookies from one profile
+#[derive(Serialize, ToSchema)]
+pub struct MigrationResultInfo {
+    /// Source profile display name
+    pub source: String,
+    /// Number of cookies written
+    pub cookies_written: usize,
+    /// Number of cookies skipped
+    pub cookies_skipped: usize,
+    /// Warning messages
+    pub warnings: Vec<String>,
+}
+
+/// Response for POST /api/onboard/migrate-cookies
+#[derive(Serialize, ToSchema)]
+pub struct MigrateCookiesResponse {
+    /// Migration results for each requested profile
+    pub results: Vec<MigrationResultInfo>,
+}
+
 /// Response for POST /api/onboard/complete
 #[derive(Serialize, ToSchema)]
 pub struct CompleteResponse {
@@ -387,6 +443,82 @@ pub async fn import_credentials(
         success: false,
         imported_from: None,
     }))
+}
+
+/// GET /api/onboard/browser-profiles - Discover browser profiles with AI service cookies
+///
+/// Scans installed browsers for profiles that contain active AI service sessions
+/// (ChatGPT, Claude, Gemini, Grok). Only profiles with at least one active
+/// service are returned.
+#[utoipa::path(
+    get,
+    path = "/api/onboard/browser-profiles",
+    responses(
+        (status = 200, description = "Browser profiles discovered", body = BrowserProfilesResponse)
+    ),
+    tag = "onboarding"
+)]
+pub async fn get_browser_profiles() -> ServerResult<Json<BrowserProfilesResponse>> {
+    let detected = ah_core::onboard::detect_browser_profiles();
+
+    let profiles = detected
+        .into_iter()
+        .map(|p| BrowserProfileInfo {
+            browser_name: p.browser_name,
+            profile_name: p.profile_name,
+            profile_path: p.profile_path.to_string_lossy().to_string(),
+            services: p
+                .services
+                .into_iter()
+                .map(|s| ServiceInfo {
+                    service: s.service,
+                    has_cookies: s.has_cookies,
+                })
+                .collect(),
+        })
+        .collect();
+
+    Ok(Json(BrowserProfilesResponse { profiles }))
+}
+
+/// POST /api/onboard/migrate-cookies - Migrate browser cookies to agent profile
+///
+/// Copies AI service session cookies from the specified browser profiles into
+/// the agent browser profile for use by coding agents.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/migrate-cookies",
+    request_body = MigrateCookiesRequest,
+    responses(
+        (status = 200, description = "Migration completed", body = MigrateCookiesResponse),
+        (status = 400, description = "Invalid request")
+    ),
+    tag = "onboarding"
+)]
+pub async fn migrate_cookies(
+    Json(req): Json<MigrateCookiesRequest>,
+) -> ServerResult<Json<MigrateCookiesResponse>> {
+    let mut results = Vec::new();
+
+    for path_str in &req.profile_paths {
+        let path = std::path::PathBuf::from(path_str);
+        match ah_core::onboard::migrate_browser_cookies(&path) {
+            Ok(result) => results.push(MigrationResultInfo {
+                source: result.source,
+                cookies_written: result.cookies_written,
+                cookies_skipped: result.cookies_skipped,
+                warnings: result.warnings,
+            }),
+            Err(e) => results.push(MigrationResultInfo {
+                source: path_str.clone(),
+                cookies_written: 0,
+                cookies_skipped: 0,
+                warnings: vec![format!("Migration failed: {e}")],
+            }),
+        }
+    }
+
+    Ok(Json(MigrateCookiesResponse { results }))
 }
 
 /// POST /api/onboard/complete - Mark onboarding as completed
