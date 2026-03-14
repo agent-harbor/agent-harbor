@@ -747,6 +747,7 @@ dependencies = [
  "assert_cmd",
  "async-trait",
  "atty",
+ "browser-credentials-migration",
  "bytes",
  "chrono",
  "ci-skip-tracker",
