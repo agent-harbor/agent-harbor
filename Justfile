@@ -3212,23 +3212,31 @@ repomix-anti-halting-specs *args:
         --include "{{REPOMIX_ANTI_HALTING_PATTERNS}}" \
         {{args}}
 
-# Sandbox specs include patterns (Public specs only, excludes Research)
+# Sandbox specs include patterns (architecture docs for security review, no status files)
 REPOMIX_SANDBOX_PATTERNS := replace("""
 specs/Public/Sandbox-Profiles.md
-specs/Public/Sandboxing/**
-specs/Public/ACP-Sandbox-Integration-Gaps.status.org
-specs/Public/Local-Sandboxing-on-macOS.status.md
+specs/Public/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
+specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md
+specs/Public/Sandboxing/Local-Sandboxing-on-macOS.md
+specs/Public/Sandboxing/Privileged-Daemon.md
+specs/Public/AgentFS/AgentFS.md
+specs/Public/AgentFS/AgentFS-Core.md
+specs/Public/AgentFS/AgentFS-Permissions.md
+specs/Public/AgentFS/AgentFS-Per-process-FS-mounts.md
+specs/Public/AgentFS/macOS-FS-Hooks.md
+specs/Public/AgentFS/Windows-FS-Hooks.md
+specs/Public/AgentFS/AgentFS-WinFsp-Adapter.md
 """, "\n", ",")
 
 # Create repomix bundle of sandbox-related specs
-repomix-sandbox *args:
+repomix-sandbox-specs *args:
     @echo "📦 Creating Sandbox specs repomix snapshot..."
     mkdir -p {{REPOMIX_OUT_DIR}}
     repomix \
         . \
         --output {{REPOMIX_OUT_DIR}}/Agent-Harbor-Sandbox-Specs.md \
         --style markdown \
-        --header-text "Agent Harbor Sandboxing - Specifications and Status" \
+        --header-text "Agent Harbor Sandboxing - Specifications" \
         --include "{{REPOMIX_SANDBOX_PATTERNS}}" \
         {{args}}
 
