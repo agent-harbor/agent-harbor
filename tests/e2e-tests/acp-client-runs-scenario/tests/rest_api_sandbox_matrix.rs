@@ -166,9 +166,9 @@
 //! # 2. Start AgentFS daemon (for overlay mode):
 //! just run-agentfs-daemon
 //!
-//! # 3. Run tests with real agents (requires llm-api-proxy in PATH):
-//! cargo nextest run -p acp-client-runs-scenario \
-//!     --test rest_api_sandbox_matrix
+//! # 3. Run tests with real agents:
+//! AH_TEST_REAL_AGENTS=1 cargo nextest run -p acp-client-runs-scenario \
+//!     --test rest_api_sandbox_matrix --run-ignored all
 //! ```
 //!
 //! ## Environment Variables
@@ -176,6 +176,7 @@
 //! | Variable | Description |
 //! |----------|-------------|
 //! | `AH_TEST_FILESYSTEM_ROOT` | Override test filesystem root path |
+//! | `AH_TEST_REAL_AGENTS` | Enable real agent tests with LLM API Proxy |
 //!
 //! ## Current Limitations
 //!
@@ -195,7 +196,7 @@ use acp_client_runs_scenario::test_filesystem_detection::{
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness, TestState};
 use ah_config_types::sandbox::SandboxConfig;
 use anyhow::{Context, Result};
-use ci_skip_tracker::{skip_if_binary_unavailable, skip_in_ci_result};
+use ci_skip_tracker::skip_in_ci_result;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -1839,8 +1840,12 @@ async fn test_rest_api_agent_type_discovery() -> Result<()> {
 /// - `llm-api-proxy` binary available
 /// - At least one real agent binary available
 ///
-/// Skips automatically if `llm-api-proxy` is not in PATH.
+/// This test is ignored by default. Run with:
+/// ```bash
+/// AH_TEST_REAL_AGENTS=1 just test-rust-single test_real_agents_via_acp_with_proxy
+/// ```
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "Requires llm-api-proxy and real agent binaries - run with AH_TEST_REAL_AGENTS=1"]
 async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
     use acp_client_runs_scenario::acp_harness::AcpHarnessBuilder;
     use acp_client_runs_scenario::agent_types::AgentType;
@@ -1851,13 +1856,19 @@ async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
     if cfg!(windows) {
         ci_skip_tracker::skip!("REST server tests not supported on Windows");
     }
-    skip_if_binary_unavailable!(
-        "llm-api-proxy",
-        "Real agent ACP proxy test requires llm-api-proxy binary"
-    );
+
+    // Check environment variable to enable real agent tests
+    if std::env::var("AH_TEST_REAL_AGENTS").is_err() {
+        info!("SKIP: Set AH_TEST_REAL_AGENTS=1 to enable real agent tests");
+        return Ok(());
+    }
 
     // Verify capabilities
     let caps = TestFilesystemCapabilities::detect();
+    if !caps.llm_proxy_available {
+        info!("SKIP: LLM API Proxy binary not available");
+        return Ok(());
+    }
 
     caps.log_capabilities();
 
@@ -2138,20 +2149,29 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
 /// - `llm-api-proxy` binary available
 /// - At least one real agent binary available (opencode-local, codex-acp, claude-code-acp, goose-local)
 ///
-/// Skips automatically if `llm-api-proxy` is not in PATH.
+/// Run with:
+/// ```bash
+/// AH_TEST_REAL_AGENTS=1 just test-rust-single test_real_agents_via_rest_api
+/// ```
 #[tokio::test(flavor = "multi_thread")]
 async fn test_real_agents_via_rest_api() -> Result<()> {
     init_tracing();
     if cfg!(windows) {
         ci_skip_tracker::skip!("REST server tests not supported on Windows");
     }
-    skip_if_binary_unavailable!(
-        "llm-api-proxy",
-        "Real agent REST API test requires llm-api-proxy binary"
-    );
+
+    // Check environment variable to enable real agent tests
+    if std::env::var("AH_TEST_REAL_AGENTS").is_err() {
+        info!("SKIP: Set AH_TEST_REAL_AGENTS=1 to enable real agent tests");
+        return Ok(());
+    }
 
     // Verify capabilities
     let caps = TestFilesystemCapabilities::detect();
+    if !caps.llm_proxy_available {
+        info!("SKIP: LLM API Proxy binary not available");
+        return Ok(());
+    }
 
     caps.log_capabilities();
 

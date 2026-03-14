@@ -815,11 +815,7 @@ mod tests {
         fn fuse_device_accessible() -> bool {
             use std::fs::OpenOptions;
             // On Linux, /dev/fuse is typically accessible to the fuse group
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/fuse")
-                .is_ok()
+            OpenOptions::new().read(true).write(true).open("/dev/fuse").is_ok()
         }
 
         /// Check whether FUSE infrastructure is available.
