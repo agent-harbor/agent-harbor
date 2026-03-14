@@ -79,17 +79,17 @@ impl<'a> StyledFormatter<'a> {
 
         if let Some(shell_info) = shell {
             lines.push(Line::from(vec![
-                Span::styled("✅ ", self.theme.success_style()),
+                Span::styled("[ok] ", self.theme.success_style()),
                 Span::styled("Current shell: ", self.theme.text_style()),
                 Span::styled(shell_info.display(), self.theme.primary_style()),
             ]));
             lines.push(Line::from(vec![
-                Span::styled("   Detected via: ", self.theme.muted_style()),
+                Span::styled("     Detected via: ", self.theme.muted_style()),
                 Span::styled(shell_info.detected_via.clone(), self.theme.muted_style()),
             ]));
         } else {
             lines.push(Line::from(vec![Span::styled(
-                "❓ Could not determine current shell",
+                " ?   Could not determine current shell",
                 self.theme.warning_style(),
             )]));
         }
@@ -103,12 +103,12 @@ impl<'a> StyledFormatter<'a> {
 
         if environments.is_empty() {
             lines.push(Line::from(vec![Span::styled(
-                "❌ No terminal environment detected",
+                "[!!] No terminal environment detected",
                 self.theme.error_style(),
             )]));
         } else {
             lines.push(Line::from(vec![Span::styled(
-                "✅ Detected environments (outermost to innermost):",
+                "[ok] Detected environments (outermost to innermost):",
                 self.theme.success_style(),
             )]));
             for (i, env) in environments.iter().enumerate() {
@@ -172,29 +172,33 @@ impl<'a> StyledFormatter<'a> {
                 zellij_version_for_guidance = version.map(|v| v.to_string());
             }
 
-            let (emoji, desc, style) = match base_status {
+            let (marker, desc, style) = match base_status {
                 "available" => {
                     let desc = if let Some(ver) = version {
                         format!("Available (v{})", ver)
                     } else {
                         "Available".to_string()
                     };
-                    ("✅ ", desc, self.theme.success_style())
+                    ("[ok] ", desc, self.theme.success_style())
                 }
-                "not_available" => ("❌ ", "Not available".to_string(), self.theme.error_style()),
+                "not_available" => (
+                    "[!!] ",
+                    "Not available".to_string(),
+                    self.theme.error_style(),
+                ),
                 "failed_to_initialize" => (
-                    "❌ ",
+                    "[!!] ",
                     "Failed to initialize".to_string(),
                     self.theme.error_style(),
                 ),
                 _ => (
-                    "❓ ",
+                    " ?   ",
                     "Unknown status".to_string(),
                     self.theme.warning_style(),
                 ),
             };
             lines.push(Line::from(vec![
-                Span::styled(emoji, style),
+                Span::styled(marker, style),
                 Span::styled(format!("{}: ", name), self.theme.text_style()),
                 Span::styled(desc, style),
             ]));
@@ -236,7 +240,7 @@ impl<'a> StyledFormatter<'a> {
             if agent.available {
                 if let Some(version) = &agent.version {
                     lines.push(Line::from(vec![
-                        Span::styled("  ✅ ", self.theme.success_style()),
+                        Span::styled("  [ok] ", self.theme.success_style()),
                         Span::styled(
                             format!("Available (v{})", version),
                             self.theme.success_style(),
@@ -244,19 +248,19 @@ impl<'a> StyledFormatter<'a> {
                     ]));
                 } else {
                     lines.push(Line::from(vec![
-                        Span::styled("  ✅ ", self.theme.success_style()),
+                        Span::styled("  [ok] ", self.theme.success_style()),
                         Span::styled("Available", self.theme.success_style()),
                     ]));
                 }
             } else {
                 if let Some(error) = &agent.error {
                     lines.push(Line::from(vec![
-                        Span::styled("  ❌ ", self.theme.error_style()),
+                        Span::styled("  [!!] ", self.theme.error_style()),
                         Span::styled(error.clone(), self.theme.error_style()),
                     ]));
                 } else {
                     lines.push(Line::from(vec![
-                        Span::styled("  ❌ ", self.theme.error_style()),
+                        Span::styled("  [!!] ", self.theme.error_style()),
                         Span::styled("Not available", self.theme.error_style()),
                     ]));
                 }
@@ -267,7 +271,7 @@ impl<'a> StyledFormatter<'a> {
             if agent.authenticated {
                 if let Some(auth_method) = &agent.auth_method {
                     lines.push(Line::from(vec![
-                        Span::styled("  ✅ ", self.theme.success_style()),
+                        Span::styled("  [ok] ", self.theme.success_style()),
                         Span::styled(
                             format!("Authenticated via {}", auth_method),
                             self.theme.success_style(),
@@ -275,7 +279,7 @@ impl<'a> StyledFormatter<'a> {
                     ]));
                 } else {
                     lines.push(Line::from(vec![
-                        Span::styled("  ✅ ", self.theme.success_style()),
+                        Span::styled("  [ok] ", self.theme.success_style()),
                         Span::styled("Authenticated", self.theme.success_style()),
                     ]));
                 }
@@ -283,7 +287,7 @@ impl<'a> StyledFormatter<'a> {
                 if let Some(auth_source) = &agent.auth_source {
                     if with_credentials {
                         lines.push(Line::from(vec![
-                            Span::styled("  ✅ ", self.theme.success_style()),
+                            Span::styled("  [ok] ", self.theme.success_style()),
                             Span::styled(
                                 format!("Authentication source: {}", auth_source),
                                 self.theme.success_style(),
@@ -291,9 +295,9 @@ impl<'a> StyledFormatter<'a> {
                         ]));
                     } else {
                         lines.push(Line::from(vec![
-                            Span::styled("  ✅ ", self.theme.success_style()),
+                            Span::styled("  [ok] ", self.theme.success_style()),
                             Span::styled(
-                                "Authentication source found (use --with-credentials to display details)",
+                                "Auth source found (use --with-credentials to show)",
                                 self.theme.muted_style(),
                             ),
                         ]));
@@ -301,7 +305,7 @@ impl<'a> StyledFormatter<'a> {
                 }
             } else {
                 let mut spans = vec![
-                    Span::styled("  ⚠️  ", self.theme.warning_style()),
+                    Span::styled("  [!!] ", self.theme.warning_style()),
                     Span::styled("Not authenticated", self.theme.warning_style()),
                 ];
                 if let Some(error) = &agent.error {
@@ -316,7 +320,7 @@ impl<'a> StyledFormatter<'a> {
             // Notes
             for note in &agent.notes {
                 lines.push(Line::from(vec![
-                    Span::styled("  💡 ", self.theme.text_style()),
+                    Span::styled("   >  ", self.theme.muted_style()),
                     Span::styled(note.clone(), self.theme.muted_style()),
                 ]));
             }
@@ -324,7 +328,7 @@ impl<'a> StyledFormatter<'a> {
             // Timeout
             if agent.timed_out {
                 lines.push(Line::from(vec![
-                    Span::styled("  ❌ ", self.theme.error_style()),
+                    Span::styled("  [!!] ", self.theme.error_style()),
                     Span::styled("Status check timed out", self.theme.error_style()),
                 ]));
             }
@@ -339,7 +343,7 @@ impl<'a> StyledFormatter<'a> {
 
         if let Some(error) = &health.error {
             lines.push(Line::from(vec![
-                Span::styled("❌ ", self.theme.error_style()),
+                Span::styled("[!!] ", self.theme.error_style()),
                 Span::styled(error.clone(), self.theme.error_style()),
             ]));
             return (title, lines);
@@ -355,11 +359,11 @@ impl<'a> StyledFormatter<'a> {
 
         if health.profiles.is_empty() {
             lines.push(Line::from(vec![Span::styled(
-                "❌ No browser profiles found",
+                "[!!] No browser profiles found",
                 self.theme.error_style(),
             )]));
             lines.push(Line::from(vec![
-                Span::styled("  💡 ", self.theme.text_style()),
+                Span::styled("   >  ", self.theme.muted_style()),
                 Span::styled(
                     "Create one with: ah agent setup-browser-profile",
                     self.theme.muted_style(),
@@ -377,7 +381,7 @@ impl<'a> StyledFormatter<'a> {
 
             if let Some(error) = &profile.error {
                 lines.push(Line::from(vec![
-                    Span::styled("  ❌ ", self.theme.error_style()),
+                    Span::styled("  [!!] ", self.theme.error_style()),
                     Span::styled(format!("Error: {}", error), self.theme.error_style()),
                 ]));
                 continue;
@@ -392,20 +396,33 @@ impl<'a> StyledFormatter<'a> {
             }
 
             for svc in &profile.services {
-                if let Some(username) = &svc.username {
-                    lines.push(Line::from(vec![
-                        Span::styled("  ✅ ", self.theme.success_style()),
-                        Span::styled(
-                            format!("{} ({})", svc.service, username),
-                            self.theme.success_style(),
-                        ),
-                    ]));
-                } else {
-                    lines.push(Line::from(vec![
-                        Span::styled("  ✅ ", self.theme.success_style()),
-                        Span::styled(svc.service.clone(), self.theme.success_style()),
-                    ]));
-                }
+                use crate::health::cookie_check::CookieVerification;
+
+                let (icon, style, detail) = match &svc.cookie_status {
+                    CookieVerification::Verified => {
+                        let user_info =
+                            svc.username.as_ref().map(|u| format!(" ({u})")).unwrap_or_default();
+                        ("[ok]", self.theme.success_style(), user_info)
+                    }
+                    CookieVerification::NoSessionCookies => (
+                        "[!!]",
+                        self.theme.warning_style(),
+                        " — no session cookies, login needed".to_string(),
+                    ),
+                    CookieVerification::NoCookieDb => (
+                        "[!!]",
+                        self.theme.warning_style(),
+                        " — profile not yet used".to_string(),
+                    ),
+                    CookieVerification::CookieDbError(msg) => {
+                        ("[!!]", self.theme.warning_style(), format!(" — {msg}"))
+                    }
+                };
+
+                lines.push(Line::from(vec![
+                    Span::styled(format!("  {icon} "), style),
+                    Span::styled(format!("{}{}", svc.service, detail), style),
+                ]));
             }
         }
 
@@ -425,7 +442,7 @@ impl<'a> StyledFormatter<'a> {
         // Error
         if let Some(error) = &status.error {
             lines.push(Line::from(vec![
-                Span::styled("❌ ", self.theme.error_style()),
+                Span::styled("[!!] ", self.theme.error_style()),
                 Span::styled(
                     format!("Detection failed: {}", error),
                     self.theme.error_style(),
@@ -435,16 +452,16 @@ impl<'a> StyledFormatter<'a> {
         }
 
         // Provider status
-        let (emoji, style) = if status.healthy && status.score > 0 {
-            ("✅ ", self.theme.success_style())
+        let (marker, style) = if status.healthy && status.score > 0 {
+            ("[ok] ", self.theme.success_style())
         } else if status.healthy {
-            ("⚠️  ", self.theme.warning_style())
+            ("[!!] ", self.theme.warning_style())
         } else {
-            ("❌ ", self.theme.error_style())
+            ("[!!] ", self.theme.error_style())
         };
 
         lines.push(Line::from(vec![
-            Span::styled(emoji, style),
+            Span::styled(marker, style),
             Span::styled(
                 format!("Provider: {} (score: {})", status.provider, status.score),
                 style,
@@ -466,14 +483,14 @@ impl<'a> StyledFormatter<'a> {
         }
 
         // CoW overlay support
-        let (cow_emoji, cow_style) = if status.supports_cow_overlay {
-            ("✅ ", self.theme.success_style())
+        let (cow_marker, cow_style) = if status.supports_cow_overlay {
+            ("[ok] ", self.theme.success_style())
         } else {
-            ("❌ ", self.theme.error_style())
+            ("[!!] ", self.theme.error_style())
         };
         lines.push(Line::from(vec![
             Span::styled("  ", self.theme.text_style()),
-            Span::styled(cow_emoji, cow_style),
+            Span::styled(cow_marker, cow_style),
             Span::styled(
                 format!(
                     "CoW overlay support: {}",
