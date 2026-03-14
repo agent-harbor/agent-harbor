@@ -12,7 +12,7 @@ use ah_tui::theme::Theme;
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Modifier},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -530,7 +530,11 @@ impl<'a> StyledFormatter<'a> {
         // 2 border rows + 2 padding rows = 4 extra rows
         let card_height = content_height + 4;
 
-        let block = self.theme.card_block(title);
+        // Use card_block but override border color: the theme's border color
+        // (Rgb(42,42,42)) is designed for contrast against the theme's dark bg,
+        // but for inline CLI output we skip bg, so use the brighter muted color.
+        let block =
+            self.theme.card_block(title).border_style(Style::default().fg(self.theme.muted));
         let paragraph = Paragraph::new(lines).block(block);
 
         let area = Rect::new(0, 0, self.width, card_height);
