@@ -11,7 +11,6 @@ import type { Frame, ElementHandle, Page, Browser, BrowserContext } from 'playwr
 import { chromium } from 'playwright';
 import { ChatGptAdapter } from '../chatgpt/index.js';
 import { ChatFeature, MessageRole, type ChatStreamEvent } from '../types.js';
-import type { PlaywrightManager } from '../../playwright-manager.js';
 import * as http from 'http';
 import type { IncomingMessage, ServerResponse } from 'http';
 import type { AddressInfo } from 'net';
@@ -1003,15 +1002,6 @@ function startMockServer(port = 0): Promise<MockServer> {
 }
 
 /**
- * Create a mock PlaywrightManager for testing.
- * The ChatGptAdapter only needs the PlaywrightManager for its constructor,
- * and doesn't use any methods in the tests below.
- */
-function createMockPlaywrightManager(): PlaywrightManager {
-  return {} as PlaywrightManager;
-}
-
-/**
  * Create a mock Frame for testing selector methods.
  */
 function createMockFrame(elementMap: Map<string, ElementHandle | null> = new Map()): Frame {
@@ -1045,22 +1035,22 @@ function createMockElement(id: string = 'mock-element', textContent?: string): E
 
 test.describe('ChatGptAdapter - Properties', () => {
   test('has correct serviceId', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     expect(adapter.serviceId).toBe('chatgpt');
   });
 
   test('has correct displayName', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     expect(adapter.displayName).toBe('ChatGPT');
   });
 
   test('has correct primaryUrl', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     expect(adapter.primaryUrl).toBe('https://chatgpt.com');
   });
 
   test('supports expected features', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Features that should be supported
     expect(adapter.supports(ChatFeature.WebSearch)).toBe(true);
@@ -1080,7 +1070,7 @@ test.describe('ChatGptAdapter - Properties', () => {
   });
 
   test('supportedFeatures returns correct set', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const features = adapter.supportedFeatures();
 
     expect(features.has(ChatFeature.WebSearch)).toBe(true);
@@ -1090,7 +1080,7 @@ test.describe('ChatGptAdapter - Properties', () => {
   });
 
   test('availableModels returns expected models', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const models = adapter.availableModels();
 
     expect(models.length).toBe(4);
@@ -1125,7 +1115,7 @@ test.describe('ChatGptAdapter - Properties', () => {
 
 test.describe('ChatGptAdapter - Selectors', () => {
   test('inputSelector returns valid selector', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const selector = adapter.inputSelector();
 
     expect(selector.primary).toBe('[data-testid="prompt-textarea"]');
@@ -1133,7 +1123,7 @@ test.describe('ChatGptAdapter - Selectors', () => {
   });
 
   test('submitSelector returns valid selector', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const selector = adapter.submitSelector();
 
     expect(selector.primary).toBe('[data-testid="send-button"]');
@@ -1141,7 +1131,7 @@ test.describe('ChatGptAdapter - Selectors', () => {
   });
 
   test('stopSelector returns valid selector', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const selector = adapter.stopSelector();
 
     expect(selector).not.toBeNull();
@@ -1149,21 +1139,21 @@ test.describe('ChatGptAdapter - Selectors', () => {
   });
 
   test('responseContainerSelector returns valid selector', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const selector = adapter.responseContainerSelector();
 
     expect(selector.primary).toBe('[data-message-author-role="assistant"]');
   });
 
   test('sidebarSelector returns valid selector', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const selector = adapter.sidebarSelector();
 
     expect(selector.primary).toBe('nav[aria-label="Chat history"]');
   });
 
   test('newChatSelector returns valid selector', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const selector = adapter.newChatSelector();
 
     expect(selector.primary).toBe('[data-testid="new-chat-button"]');
@@ -1175,7 +1165,7 @@ test.describe('ChatGptAdapter - verifyLogin with mock Frame', () => {
     const mockElement = createMockElement('profile-btn', 'TestUser');
     const mockFrame = createMockFrame(new Map([[`[data-testid="profile-button"]`, mockElement]]));
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(mockFrame);
 
     expect(status.status).toBe('authenticated');
@@ -1185,7 +1175,7 @@ test.describe('ChatGptAdapter - verifyLogin with mock Frame', () => {
     const mockElement = createMockElement('avatar');
     const mockFrame = createMockFrame(new Map([[`img[alt*="User"]`, mockElement]]));
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(mockFrame);
 
     expect(status.status).toBe('authenticated');
@@ -1195,7 +1185,7 @@ test.describe('ChatGptAdapter - verifyLogin with mock Frame', () => {
     const mockElement = createMockElement('login-btn');
     const mockFrame = createMockFrame(new Map([[`[data-testid="login-button"]`, mockElement]]));
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(mockFrame);
 
     expect(status.status).toBe('not_authenticated');
@@ -1205,7 +1195,7 @@ test.describe('ChatGptAdapter - verifyLogin with mock Frame', () => {
     const mockElement = createMockElement('signup-btn');
     const mockFrame = createMockFrame(new Map([[`button:has-text("Sign up")`, mockElement]]));
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(mockFrame);
 
     expect(status.status).toBe('not_authenticated');
@@ -1214,7 +1204,7 @@ test.describe('ChatGptAdapter - verifyLogin with mock Frame', () => {
   test('returns unknown when no indicators are present', async () => {
     const mockFrame = createMockFrame(new Map());
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(mockFrame);
 
     expect(status.status).toBe('unknown');
@@ -1226,7 +1216,7 @@ test.describe('ChatGptAdapter - Implemented Methods with Mock Frame', () => {
   // Tests with real browser are in the dedicated test describe blocks below
 
   test('isStreaming returns false when stop button not found', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     // Mock frame with no stop button
     const mockFrame = createMockFrame(new Map());
 
@@ -1235,7 +1225,7 @@ test.describe('ChatGptAdapter - Implemented Methods with Mock Frame', () => {
   });
 
   test('stopGeneration does nothing when stop button not found', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     // Mock frame with no stop button
     const mockFrame = createMockFrame(new Map());
 
@@ -1277,7 +1267,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(page.mainFrame());
 
     expect(status.status).toBe('authenticated');
@@ -1290,7 +1280,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&username=JaneDoe`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(page.mainFrame());
 
     expect(status.status).toBe('authenticated');
@@ -1303,7 +1293,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(page.mainFrame());
 
     expect(status.status).toBe('not_authenticated');
@@ -1313,7 +1303,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt/settings?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(page.mainFrame());
 
     expect(status.status).toBe('authenticated');
@@ -1323,7 +1313,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt/settings?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const status = await adapter.verifyLogin(page.mainFrame());
 
     expect(status.status).toBe('not_authenticated');
@@ -1373,7 +1363,7 @@ test.describe('ChatGptAdapter - verifyLogin with Mock Server', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Test input selector
     const inputSelector = adapter.inputSelector();
@@ -1416,7 +1406,7 @@ test.describe('ChatGptAdapter - listChats', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const chats = await adapter.listChats(page.mainFrame());
 
     expect(chats).toHaveLength(3);
@@ -1430,7 +1420,7 @@ test.describe('ChatGptAdapter - listChats', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const chats = await adapter.listChats(page.mainFrame());
 
     expect(chats).toHaveLength(3);
@@ -1445,7 +1435,7 @@ test.describe('ChatGptAdapter - listChats', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const chats = await adapter.listChats(page.mainFrame());
 
     expect(chats).toHaveLength(3);
@@ -1460,7 +1450,7 @@ test.describe('ChatGptAdapter - listChats', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const chats = await adapter.listChats(page.mainFrame());
 
     expect(chats).toHaveLength(3);
@@ -1475,7 +1465,7 @@ test.describe('ChatGptAdapter - listChats', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=5`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Request only 2 chats with limit
     const chats = await adapter.listChats(page.mainFrame(), { limit: 2 });
@@ -1489,7 +1479,7 @@ test.describe('ChatGptAdapter - listChats', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const chats = await adapter.listChats(page.mainFrame(), { limit: 0 });
 
     expect(chats).toHaveLength(0);
@@ -1499,7 +1489,7 @@ test.describe('ChatGptAdapter - listChats', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=0`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const chats = await adapter.listChats(page.mainFrame());
 
     expect(chats).toHaveLength(0);
@@ -1509,7 +1499,7 @@ test.describe('ChatGptAdapter - listChats', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const chats = await adapter.listChats(page.mainFrame());
 
     // When logged out, the sidebar is not rendered, so no chat items are found
@@ -1520,7 +1510,7 @@ test.describe('ChatGptAdapter - listChats', () => {
     await page.goto(`http://localhost:${mockServer.port}/chatgpt?logged_in=true&chats=2`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Request more chats than available
     const chats = await adapter.listChats(page.mainFrame(), { limit: 10 });
@@ -1559,7 +1549,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
     await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=3`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const messages = await adapter.enumerateMessages(page.mainFrame());
 
     // 3 message pairs = 6 messages total (3 user + 3 assistant)
@@ -1570,7 +1560,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
     await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=2`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const messages = await adapter.enumerateMessages(page.mainFrame());
 
     // Check message roles alternate between User and Assistant
@@ -1584,7 +1574,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
     await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=2`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const messages = await adapter.enumerateMessages(page.mainFrame());
 
     for (const msg of messages) {
@@ -1597,7 +1587,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
     await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=1`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const messages = await adapter.enumerateMessages(page.mainFrame());
 
     // Verify specific content from our mock
@@ -1609,7 +1599,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
     await page.goto(`http://localhost:${mockServer.port}/c/test-chat-1?messages=1`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const messages = await adapter.enumerateMessages(page.mainFrame());
 
     // Our mock generates data-message-id attributes
@@ -1621,7 +1611,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
     await page.goto(`http://localhost:${mockServer.port}/c/empty-chat?messages=0`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const messages = await adapter.enumerateMessages(page.mainFrame());
 
     expect(messages).toHaveLength(0);
@@ -1631,7 +1621,7 @@ test.describe('ChatGptAdapter - enumerateMessages', () => {
     await page.goto(`http://localhost:${mockServer.port}/c/long-chat?messages=10`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const messages = await adapter.enumerateMessages(page.mainFrame());
 
     // 10 message pairs = 20 messages total
@@ -1674,7 +1664,7 @@ test.describe('ChatGptAdapter - loadChat', () => {
   });
 
   test('navigates to correct chat URL', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.loadChat(page.mainFrame(), 'my-test-chat');
 
     // Verify we navigated to the chat URL
@@ -1682,7 +1672,7 @@ test.describe('ChatGptAdapter - loadChat', () => {
   });
 
   test('returns ChatSession with correct chat ID', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.loadChat(page.mainFrame(), 'test-chat-123');
 
     expect(session.id).toBe('test-chat-123');
@@ -1690,7 +1680,7 @@ test.describe('ChatGptAdapter - loadChat', () => {
   });
 
   test('returns ChatSession with messages loaded', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     // The chat page at /c/{id} will have messages based on query param (default 2 pairs)
     const session = await adapter.loadChat(page.mainFrame(), 'chat-with-messages');
 
@@ -1700,7 +1690,7 @@ test.describe('ChatGptAdapter - loadChat', () => {
   });
 
   test('messages in session have correct roles', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.loadChat(page.mainFrame(), 'chat-roles-test');
 
     const messages = session.messages();
@@ -1711,7 +1701,7 @@ test.describe('ChatGptAdapter - loadChat', () => {
   });
 
   test('session URL reflects loaded chat', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.loadChat(page.mainFrame(), 'url-test-chat');
 
     expect(session.url).toContain('/c/url-test-chat');
@@ -1722,7 +1712,7 @@ test.describe('ChatGptAdapter - loadChat', () => {
     await page.goto(`${baseUrl}/c/empty?messages=0`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     // Navigate to a new empty chat
     const session = await adapter.loadChat(page.mainFrame(), 'new-empty-chat');
 
@@ -1733,7 +1723,7 @@ test.describe('ChatGptAdapter - loadChat', () => {
   });
 
   test('session messages method returns copy of messages', async () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.loadChat(page.mainFrame(), 'copy-test');
 
     const messages1 = session.messages();
@@ -1782,7 +1772,7 @@ test.describe('ChatGptAdapter - newChat', () => {
     const messagesBefore = await page.$$('[data-message-author-role]');
     expect(messagesBefore.length).toBeGreaterThan(0);
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // After newChat, messages should be cleared
@@ -1795,7 +1785,7 @@ test.describe('ChatGptAdapter - newChat', () => {
     await page.goto(`${baseUrl}/c/existing-chat?messages=3`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.newChat(page.mainFrame());
 
     // The session should have no messages since it's a new chat
@@ -1807,7 +1797,7 @@ test.describe('ChatGptAdapter - newChat', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.newChat(page.mainFrame());
 
     expect(session.serviceId).toBe('chatgpt');
@@ -1817,7 +1807,7 @@ test.describe('ChatGptAdapter - newChat', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.newChat(page.mainFrame());
 
     // New chats don't have a title yet
@@ -1828,7 +1818,7 @@ test.describe('ChatGptAdapter - newChat', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Verify input is available
@@ -1846,7 +1836,7 @@ test.describe('ChatGptAdapter - newChat', () => {
       await inputBefore.fill('Some text that should be cleared');
     }
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Verify input is empty after newChat
@@ -1868,7 +1858,7 @@ test.describe('ChatGptAdapter - newChat', () => {
     const messagesBeforeNewChat = await page.$$('[data-message-author-role]');
     expect(messagesBeforeNewChat.length).toBeGreaterThan(0);
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.newChat(page.mainFrame());
 
     // Session should have no messages
@@ -1883,7 +1873,7 @@ test.describe('ChatGptAdapter - newChat', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session1 = await adapter.newChat(page.mainFrame());
 
     // Wait a small amount to ensure timestamp differs
@@ -1901,7 +1891,7 @@ test.describe('ChatGptAdapter - newChat', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&chats=3`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.newChat(page.mainFrame());
 
     expect(session).toBeDefined();
@@ -1941,7 +1931,7 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: import('../types.js').ChatStreamEvent[] = [];
@@ -1959,7 +1949,7 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: import('../types.js').ChatStreamEvent[] = [];
@@ -1981,7 +1971,7 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: import('../types.js').ChatStreamEvent[] = [];
@@ -2002,7 +1992,7 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: import('../types.js').ChatStreamEvent[] = [];
@@ -2025,7 +2015,7 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Submit a prompt
@@ -2047,7 +2037,7 @@ test.describe('ChatGptAdapter - submitPrompt', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Submit a prompt
@@ -2093,7 +2083,7 @@ test.describe('ChatGptAdapter - submitAndWait', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const response = await adapter.submitAndWait(page.mainFrame(), 'What is 2 + 2?');
@@ -2107,7 +2097,7 @@ test.describe('ChatGptAdapter - submitAndWait', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const response = await adapter.submitAndWait(page.mainFrame(), 'What is 2 + 2?');
@@ -2120,7 +2110,7 @@ test.describe('ChatGptAdapter - submitAndWait', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const response = await adapter.submitAndWait(page.mainFrame(), 'Test prompt');
@@ -2133,7 +2123,7 @@ test.describe('ChatGptAdapter - submitAndWait', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.newChat(page.mainFrame());
 
     // Use the session's submitAndWait method
@@ -2176,7 +2166,7 @@ test.describe('ChatGptAdapter - isStreaming', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Before any prompt is submitted, should not be streaming
     const streaming = await adapter.isStreaming(page.mainFrame());
@@ -2188,7 +2178,7 @@ test.describe('ChatGptAdapter - isStreaming', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=500`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Type the prompt and click send manually to control timing
@@ -2219,7 +2209,7 @@ test.describe('ChatGptAdapter - isStreaming', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Submit and wait for completion
@@ -2263,7 +2253,7 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=2000`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Type the prompt and click send manually to start generation
@@ -2294,7 +2284,7 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Should not throw when calling stopGeneration when not streaming
     await expect(adapter.stopGeneration(page.mainFrame())).resolves.not.toThrow();
@@ -2305,7 +2295,7 @@ test.describe('ChatGptAdapter - stopGeneration', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&response_delay=2000`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const session = await adapter.newChat(page.mainFrame());
 
     // Type the prompt and click send manually to start generation
@@ -2361,7 +2351,7 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=30`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: import('../types.js').ChatStreamEvent[] = [];
@@ -2383,7 +2373,7 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=40`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Track when each event is received
@@ -2428,7 +2418,7 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=25`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: import('../types.js').ChatStreamEvent[] = [];
@@ -2459,7 +2449,7 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=false&response_delay=50`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: import('../types.js').ChatStreamEvent[] = [];
@@ -2487,7 +2477,7 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=10`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: import('../types.js').ChatStreamEvent[] = [];
@@ -2513,7 +2503,7 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=25`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Use submitAndWait which should collect all text_delta events
@@ -2537,7 +2527,7 @@ test.describe('ChatGptAdapter - Streaming Observation (M-ChatGPT-5)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&stream_words=true&word_delay=30`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: import('../types.js').ChatStreamEvent[] = [];
@@ -2590,7 +2580,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const currentModel = await adapter.currentModel(page.mainFrame());
 
     expect(currentModel).toBe('gpt-4o');
@@ -2600,7 +2590,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const currentModel = await adapter.currentModel(page.mainFrame());
 
     expect(currentModel).toBeNull();
@@ -2611,14 +2601,14 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&model=gpt-4o-mini`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const currentModel = await adapter.currentModel(page.mainFrame());
 
     expect(currentModel).toBe('gpt-4o-mini');
   });
 
   test('availableModels returns correct models', () => {
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const models = adapter.availableModels();
 
     expect(models.length).toBe(4);
@@ -2632,7 +2622,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&model=gpt-4o`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify starting model
     const initialModel = await adapter.currentModel(page.mainFrame());
@@ -2650,7 +2640,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&model=gpt-4o`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Select o1 model
     await adapter.selectModel(page.mainFrame(), 'o1');
@@ -2669,7 +2659,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Attempt to select an invalid model
     await expect(adapter.selectModel(page.mainFrame(), 'invalid-model')).rejects.toThrow(
@@ -2681,7 +2671,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Attempt to select model when not logged in (no model selector)
     await expect(adapter.selectModel(page.mainFrame(), 'gpt-4o')).rejects.toThrow(
@@ -2693,7 +2683,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.selectModel(page.mainFrame(), 'gpt-4o-mini');
 
     // Check that the dropdown is hidden after selection
@@ -2708,7 +2698,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&model=gpt-4o`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Select gpt-4o-mini model
@@ -2730,7 +2720,7 @@ test.describe('ChatGptAdapter - Model Selection (M-ChatGPT-6)', () => {
     await page.goto(`${baseUrl}/c/test-chat?messages=2&model=gpt-4o`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initial model
     expect(await adapter.currentModel(page.mainFrame())).toBe('gpt-4o');
@@ -2833,7 +2823,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const isEnabled = await adapter.isWebSearchEnabled(page.mainFrame());
 
     expect(isEnabled).toBe(false);
@@ -2844,7 +2834,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const isEnabled = await adapter.isWebSearchEnabled(page.mainFrame());
 
     expect(isEnabled).toBe(true);
@@ -2854,7 +2844,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const isEnabled = await adapter.isWebSearchEnabled(page.mainFrame());
 
     expect(isEnabled).toBe(false);
@@ -2865,7 +2855,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initial state is disabled
     expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(false);
@@ -2882,7 +2872,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initial state is enabled
     expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(true);
@@ -2899,7 +2889,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initial state is enabled
     expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(true);
@@ -2916,7 +2906,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initial state is disabled
     expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(false);
@@ -2932,7 +2922,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Should throw because search toggle button is not present
     await expect(adapter.setWebSearch(page.mainFrame(), true)).rejects.toThrow(
@@ -2944,7 +2934,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&web_search=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Enable web search
@@ -3025,7 +3015,7 @@ test.describe('ChatGptAdapter - Web Search Toggle (M-ChatGPT-7)', () => {
     await page.goto(`${baseUrl}/c/test-chat?messages=2&web_search=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initial state
     expect(await adapter.isWebSearchEnabled(page.mainFrame())).toBe(false);
@@ -3084,7 +3074,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const enabled = await adapter.isAgentModeEnabled(page.mainFrame());
 
     expect(enabled).toBe(false);
@@ -3094,7 +3084,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const enabled = await adapter.isAgentModeEnabled(page.mainFrame());
 
     expect(enabled).toBe(false);
@@ -3104,7 +3094,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const enabled = await adapter.isAgentModeEnabled(page.mainFrame());
 
     expect(enabled).toBe(true);
@@ -3114,7 +3104,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initially disabled
     expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(false);
@@ -3130,7 +3120,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initially enabled
     expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(true);
@@ -3146,7 +3136,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&agent_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initially enabled
     expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(true);
@@ -3162,7 +3152,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Should throw because agent toggle button is not present
     await expect(adapter.setAgentMode(page.mainFrame(), true)).rejects.toThrow(
@@ -3237,7 +3227,7 @@ test.describe('ChatGptAdapter - Agent Mode (M-ChatGPT-8)', () => {
     await page.goto(`${baseUrl}/c/test-chat?messages=2&agent_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initial state
     expect(await adapter.isAgentModeEnabled(page.mainFrame())).toBe(false);
@@ -3296,7 +3286,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const enabled = await adapter.isDeepResearchEnabled(page.mainFrame());
 
     expect(enabled).toBe(false);
@@ -3306,7 +3296,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const enabled = await adapter.isDeepResearchEnabled(page.mainFrame());
 
     expect(enabled).toBe(false);
@@ -3316,7 +3306,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const enabled = await adapter.isDeepResearchEnabled(page.mainFrame());
 
     expect(enabled).toBe(true);
@@ -3326,7 +3316,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initially disabled
     expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(false);
@@ -3342,7 +3332,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initially enabled
     expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(true);
@@ -3358,7 +3348,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify initially enabled
     expect(await adapter.isDeepResearchEnabled(page.mainFrame())).toBe(true);
@@ -3374,7 +3364,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Should throw because research toggle button is not present
     await expect(adapter.setDeepResearch(page.mainFrame(), true)).rejects.toThrow(
@@ -3460,7 +3450,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     const events: ChatStreamEvent[] = [];
@@ -3487,7 +3477,7 @@ test.describe('ChatGptAdapter - Deep Research Mode (M-ChatGPT-9)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true&research_mode=false`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     await adapter.newChat(page.mainFrame());
 
     // Verify research mode is disabled initially
@@ -3558,7 +3548,7 @@ test.describe('ChatGptAdapter - Chat Export (M-ChatGPT-10)', () => {
     await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const available = await adapter.isExportAvailable(page.mainFrame());
 
     expect(available).toBe(true);
@@ -3568,7 +3558,7 @@ test.describe('ChatGptAdapter - Chat Export (M-ChatGPT-10)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const available = await adapter.isExportAvailable(page.mainFrame());
 
     expect(available).toBe(false);
@@ -3578,7 +3568,7 @@ test.describe('ChatGptAdapter - Chat Export (M-ChatGPT-10)', () => {
     await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
     const result = await adapter.exportChat(page.mainFrame(), 'test-chat-id', { type: 'json' });
 
     expect(result).toBeDefined();
@@ -3594,7 +3584,7 @@ test.describe('ChatGptAdapter - Chat Export (M-ChatGPT-10)', () => {
     await page.goto(`${baseUrl}/chatgpt?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Verify we're not on the DataControls page initially
     expect(page.url()).not.toContain('/settings/DataControls');
@@ -3643,7 +3633,7 @@ test.describe('ChatGptAdapter - Chat Export (M-ChatGPT-10)', () => {
     await page.goto(`${baseUrl}/settings/DataControls?logged_in=true`);
     await page.waitForLoadState('domcontentloaded');
 
-    const adapter = new ChatGptAdapter(createMockPlaywrightManager());
+    const adapter = new ChatGptAdapter();
 
     // Set up a flag to detect if alert was triggered
     let alertTriggered = false;

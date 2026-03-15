@@ -16,7 +16,6 @@
  */
 
 import type { Frame } from 'playwright';
-import type { PlaywrightManager } from '../playwright-manager.js';
 import { ChatError } from './errors.js';
 import type { Selector, SelectorBuilder } from './selector.js';
 import {
@@ -430,18 +429,10 @@ export abstract class ChatServiceAdapter
   implements ChatCapabilities, ChatInterface, ChatHistoryProvider
 {
   /**
-   * The PlaywrightManager for browser automation.
-   * Protected to allow subclass access.
-   */
-  protected playwrightManager: PlaywrightManager;
-
-  /**
    * Create a new ChatServiceAdapter.
-   *
-   * @param playwrightManager - The PlaywrightManager instance
    */
-  constructor(playwrightManager: PlaywrightManager) {
-    this.playwrightManager = playwrightManager;
+  constructor() {
+    // No-op — adapters are stateless factories for selectors and operations.
   }
 
   // ============================================================================

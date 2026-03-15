@@ -915,27 +915,46 @@ impl ElectronRpcClient {
     /// # Arguments
     /// * `config` - Electron launch configuration (binary path and optional pre-args)
     /// * `profile_path` - Path to the browser profile directory
+    /// * `display_session` - Display session providing a Wayland display in headless envs
     pub(crate) fn spawn(
         config: &ElectronLaunchConfig,
         profile_path: &std::path::Path,
+        display_session: &crate::display_session::DisplaySession,
     ) -> Result<Self> {
         let mut cmd = Command::new(&config.binary_path);
         for arg in &config.pre_args {
             cmd.arg(arg);
         }
 
-        // On Linux, Electron/Chromium needs a display server by default.
-        // Use the Ozone headless platform backend so automation mode works
-        // without X11/Wayland (e.g. in SSH sessions, CI, headless servers).
-        #[cfg(target_os = "linux")]
+        // Apply display session env vars (sets WAYLAND_DISPLAY when a nested
+        // compositor was launched for headless operation).
+        display_session.apply_env(&mut cmd);
+
+        // Tell the TypeScript PlaywrightManager where to find the Electron
+        // binary and app entry for launching the automation BrowserWindow.
+        // In nix devshells there's no node_modules/electron, so the binary
+        // path must be passed explicitly. We also set ELECTRON_APP_ROOT and
+        // ELECTRON_APP_ENTRY because the TypeScript __dirname-based repo
+        // root calculation can be incorrect depending on the checkout path.
+        cmd.env("ELECTRON_EXECUTABLE", &config.binary_path);
+        if let Some(app_dir) = config.pre_args.first() {
+            cmd.env("ELECTRON_APP_ROOT", app_dir);
+            let entry = std::path::Path::new(app_dir).join("dist-electron").join("index.js");
+            cmd.env("ELECTRON_APP_ENTRY", &entry);
+        }
+
+        // Enable Chrome DevTools Protocol so Playwright can connect to this
+        // Electron instance via connectOverCDP() — no second Electron needed.
+        cmd.arg("--remote-debugging-port=0");
+
+        // Pass system Chromium path so the Electron process uses the same
+        // browser binary as `ah browser-profiles login`. This ensures cookie
+        // encryption keys (GNOME Keyring on Linux) are compatible.
+        if let Ok(chromium) = which::which("chromium")
+            .or_else(|_| which::which("google-chrome"))
+            .or_else(|_| which::which("google-chrome-stable"))
         {
-            if std::env::var_os("DISPLAY").is_none()
-                && std::env::var_os("WAYLAND_DISPLAY").is_none()
-            {
-                cmd.arg("--enable-features=UseOzonePlatform");
-                cmd.arg("--ozone-platform=headless");
-                cmd.arg("--disable-gpu");
-            }
+            cmd.env("AH_CHROMIUM_PATH", chromium);
         }
 
         let mut child = cmd
@@ -1456,7 +1475,9 @@ pub(crate) struct ProviderResult {
 /// Query a chat service via browser automation and return the result.
 ///
 /// This encapsulates the full spawn→ready→submit→collect pattern.
-#[allow(clippy::disallowed_methods)]
+/// A `DisplaySession` must be provided to ensure a display is available
+/// (on headless Linux, this launches a nested Wayland compositor).
+#[allow(clippy::disallowed_methods, clippy::too_many_arguments)]
 pub(crate) fn query_chat_service(
     question: &str,
     service: ChatService,
@@ -1465,6 +1486,7 @@ pub(crate) fn query_chat_service(
     stream: bool,
     browser_executable: Option<&std::path::Path>,
     deep_research: bool,
+    display_session: &crate::display_session::DisplaySession,
 ) -> Result<ProviderResult> {
     let start = std::time::Instant::now();
 
@@ -1478,29 +1500,9 @@ pub(crate) fn query_chat_service(
         )
     })?;
 
-    // When no browser_executable is specified and no display server is
-    // available, Electron can still host the RPC server (with ozone-headless)
-    // but cannot create BrowserWindows. In that case, auto-detect a
-    // system browser so the automation-rpc uses Playwright's standalone
-    // browser mode instead.
-    let auto_browser_exe;
-    let effective_browser_executable = if browser_executable.is_some() {
-        browser_executable
-    } else if needs_standalone_browser() {
-        auto_browser_exe = find_system_browser();
-        if let Some(ref path) = auto_browser_exe {
-            debug!(
-                browser = %path.display(),
-                "No display server; using standalone browser mode"
-            );
-        }
-        auto_browser_exe.as_deref()
-    } else {
-        None
-    };
-
-    // Spawn Electron RPC client
-    let mut client = ElectronRpcClient::spawn(&electron_config, profile_path)?;
+    // Spawn Electron RPC client with the display session providing the
+    // Wayland display (nested compositor in headless, native display otherwise).
+    let mut client = ElectronRpcClient::spawn(&electron_config, profile_path, display_session)?;
 
     // Wait for RPC server to be ready
     let ready_timeout = Duration::from_secs(30);
@@ -1514,8 +1516,7 @@ pub(crate) fn query_chat_service(
         options: Some(SubmitResearchBriefOptions {
             timeout: timeout_secs,
             stream,
-            browser_executable: effective_browser_executable
-                .map(|p| p.to_string_lossy().to_string()),
+            browser_executable: browser_executable.map(|p| p.to_string_lossy().to_string()),
             deep_research: if deep_research { Some(true) } else { None },
         }),
     };
@@ -1550,42 +1551,13 @@ pub(crate) fn query_chat_service(
 }
 
 // =============================================================================
-// Headless Browser Detection
+// Display Session (nested compositor for headless environments)
 // =============================================================================
 
-/// Check whether a standalone browser is needed because no display server
-/// is available. On macOS/Windows this is always `false` since those
-/// platforms have virtual displays or don't use X11/Wayland.
-#[cfg(target_os = "linux")]
-fn needs_standalone_browser() -> bool {
-    std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn needs_standalone_browser() -> bool {
-    false
-}
-
-/// Find a system-installed Chromium or Chrome browser.
-fn find_system_browser() -> Option<std::path::PathBuf> {
-    let candidates = [
-        "chromium",
-        "chromium-browser",
-        "google-chrome-stable",
-        "google-chrome",
-    ];
-    for name in &candidates {
-        if let Ok(output) = Command::new("which").arg(name).output() {
-            if output.status.success() {
-                let path_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !path_str.is_empty() {
-                    return Some(std::path::PathBuf::from(path_str));
-                }
-            }
-        }
-    }
-    None
-}
+// Display session management is in crate::display_session.
+// When no display server is available (headless Linux), a nested Wayland
+// compositor is launched instead of using standalone Playwright/Chromium.
+// See display_session.rs for the rationale (bot-detection, fingerprinting).
 
 // =============================================================================
 // Response Types (matching TypeScript interfaces)
@@ -2219,24 +2191,12 @@ impl AskExpertArgs {
 
         debug!(electron_path = %electron_config.binary_path.display(), "Found Electron binary");
 
-        // Auto-detect browser executable for headless environments
-        let effective_browser_executable = if resolved.browser_executable.is_some() {
-            resolved.browser_executable.clone()
-        } else if needs_standalone_browser() {
-            let auto = find_system_browser();
-            if let Some(ref path) = auto {
-                debug!(
-                    browser = %path.display(),
-                    "No display server; using standalone browser mode"
-                );
-            }
-            auto
-        } else {
-            None
-        };
+        // Ensure a display is available (launches nested compositor on headless Linux)
+        let display_session = crate::display_session::DisplaySession::ensure()?;
 
-        // Spawn Electron RPC client
-        let mut client = ElectronRpcClient::spawn(&electron_config, &profile.path)?;
+        // Spawn Electron RPC client with display session
+        let mut client =
+            ElectronRpcClient::spawn(&electron_config, &profile.path, &display_session)?;
 
         // Wait for RPC server to be ready
         let ready_timeout = Duration::from_secs(30);
@@ -2254,7 +2214,8 @@ impl AskExpertArgs {
             options: Some(SubmitResearchBriefOptions {
                 timeout: resolved.timeout,
                 stream: resolved.stream,
-                browser_executable: effective_browser_executable
+                browser_executable: resolved
+                    .browser_executable
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string()),
                 deep_research: if resolved.deep_research {

@@ -6,9 +6,11 @@
 //! Fans out questions to multiple providers concurrently using tokio tasks.
 
 use crate::cloud_coding::{self, ProviderResult};
+use crate::display_session::DisplaySession;
 use crate::provider_discovery::Provider;
 use anyhow::Result;
 use std::process::Command;
+use std::sync::Arc;
 use tracing::{debug, warn};
 
 /// Configuration for a parallel query.
@@ -21,6 +23,10 @@ pub(crate) struct QueryConfig {
 }
 
 /// Query multiple providers in parallel and collect results.
+///
+/// A single `DisplaySession` is created and shared across all parallel
+/// provider queries, so only one nested compositor is launched even when
+/// fanning out to multiple services.
 pub(crate) async fn query_parallel(
     question: &str,
     providers: &[Provider],
@@ -30,9 +36,28 @@ pub(crate) async fn query_parallel(
         return Vec::new();
     }
 
+    // Ensure a display is available once, shared across all parallel queries.
+    // On headless Linux this launches a nested Wayland compositor.
+    let display_session = match DisplaySession::ensure() {
+        Ok(session) => Arc::new(session),
+        Err(e) => {
+            warn!(error = %e, "Failed to ensure display session");
+            return providers
+                .iter()
+                .map(|p| ProviderResult {
+                    provider: p.name().to_string(),
+                    content: String::new(),
+                    model: None,
+                    duration_ms: None,
+                    error: Some(format!("Display session error: {}", e)),
+                })
+                .collect();
+        }
+    };
+
     // For a single provider, run directly (no overhead)
     if providers.len() == 1 {
-        let result = query_single(question, &providers[0], config).await;
+        let result = query_single(question, &providers[0], config, &display_session).await;
         return vec![result];
     }
 
@@ -43,8 +68,11 @@ pub(crate) async fn query_parallel(
         let question = question.to_string();
         let provider = provider.clone();
         let config = config.clone();
+        let display_session = Arc::clone(&display_session);
 
-        join_set.spawn(async move { query_single(&question, &provider, &config).await });
+        join_set.spawn(async move {
+            query_single(&question, &provider, &config, &display_session).await
+        });
     }
 
     let mut results = Vec::with_capacity(providers.len());
@@ -68,7 +96,12 @@ pub(crate) async fn query_parallel(
 }
 
 /// Query a single provider.
-async fn query_single(question: &str, provider: &Provider, config: &QueryConfig) -> ProviderResult {
+async fn query_single(
+    question: &str,
+    provider: &Provider,
+    config: &QueryConfig,
+    display_session: &Arc<DisplaySession>,
+) -> ProviderResult {
     match provider {
         Provider::ChatService { service, profile } => {
             // Use browser automation via Electron RPC
@@ -77,6 +110,7 @@ async fn query_single(question: &str, provider: &Provider, config: &QueryConfig)
             let profile_path = profile.path.clone();
             let question = question.to_string();
             let config = config.clone();
+            let display_session = Arc::clone(display_session);
 
             tokio::task::spawn_blocking(move || {
                 cloud_coding::query_chat_service(
@@ -87,6 +121,7 @@ async fn query_single(question: &str, provider: &Provider, config: &QueryConfig)
                     config.stream,
                     config.browser_executable.as_deref(),
                     config.deep_research,
+                    &display_session,
                 )
                 .unwrap_or_else(|e| ProviderResult {
                     provider: service.to_string(),

@@ -439,21 +439,23 @@ pub fn find_electron_for_automation() -> Result<ElectronLaunchConfig> {
 /// Resolve the Electron binary path.
 ///
 /// Search order:
-/// 1. `AH_ELECTRON_PATH` env var (explicit override, e.g., nix-managed binary)
+/// 1. `AH_ELECTRON_PATH` env var (explicit override, e.g., nix devshell)
 /// 2. Dev workspace `node_modules/electron/dist/` binary
 /// 3. Installed Agent Harbor app binary
 fn resolve_electron_binary(dev_app_dir: &Option<PathBuf>) -> Result<PathBuf> {
     // 1. Env var override (e.g., nix devshell sets this to a nix-managed electron)
     if let Ok(path_str) = std::env::var("AH_ELECTRON_PATH") {
-        let path = PathBuf::from(&path_str);
-        if path.exists() {
-            tracing::debug!("Using AH_ELECTRON_PATH override: {}", path.display());
-            return Ok(path);
+        if !path_str.is_empty() {
+            let path = PathBuf::from(&path_str);
+            if path.exists() {
+                tracing::debug!("Using AH_ELECTRON_PATH override: {}", path.display());
+                return Ok(path);
+            }
+            tracing::warn!(
+                "AH_ELECTRON_PATH is set to '{}' but the file does not exist, ignoring",
+                path_str
+            );
         }
-        tracing::warn!(
-            "AH_ELECTRON_PATH is set to '{}' but the file does not exist, ignoring",
-            path_str
-        );
     }
 
     // 2. Dev workspace node_modules binary
