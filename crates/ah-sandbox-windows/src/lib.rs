@@ -29,11 +29,14 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod appcontainer;
+pub mod conpty;
 pub mod drive_subst;
 pub mod job_object;
 pub mod launcher;
+pub mod orphan_cleanup;
 pub mod policy;
 pub mod process_security;
+pub mod session_registry;
 pub mod supervisor;
 pub mod token;
 pub mod wfp;

@@ -30,6 +30,82 @@ mod windows_impl {
         JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     };
 
+    /// CPU rate control information class for `SetInformationJobObject`.
+    const JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION_CLASS: i32 = 15;
+
+    /// Enable CPU rate control.
+    const JOB_OBJECT_CPU_RATE_CONTROL_ENABLE: u32 = 0x1;
+    /// Use weight-based CPU scheduling.
+    const JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED: u32 = 0x2;
+    /// Enforce a hard cap on CPU rate.
+    const JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP: u32 = 0x4;
+
+    /// Basic and I/O accounting information class for `QueryInformationJobObject`.
+    const JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION_CLASS: i32 = 8;
+
+    /// Layout matching `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION`.
+    #[repr(C)]
+    struct CpuRateControlInformation {
+        control_flags: u32,
+        value: u32,
+    }
+
+    /// Layout matching `JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicAndIoAccountingInformation {
+        // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION fields
+        total_user_time: i64,
+        total_kernel_time: i64,
+        this_period_total_user_time: i64,
+        this_period_total_kernel_time: i64,
+        total_page_fault_count: u32,
+        total_processes: u32,
+        active_processes: u32,
+        total_terminated_processes: u32,
+        // IO_COUNTERS fields
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    /// CPU rate limiting mode for a Job Object.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum CpuRateLimit {
+        /// Hard CPU rate limit as percentage (1-100).
+        HardCap(u32),
+        /// CPU weight (1-9, where 5 is normal priority).
+        Weight(u32),
+    }
+
+    /// Resource usage metrics for a Job Object.
+    #[derive(Debug, Clone, Default)]
+    pub struct JobMetrics {
+        /// Number of currently active processes.
+        pub active_processes: u32,
+        /// Total number of processes that have ever been part of the job.
+        pub total_processes: u32,
+        /// Total user-mode CPU time in 100-nanosecond intervals.
+        pub total_user_time_100ns: u64,
+        /// Total kernel-mode CPU time in 100-nanosecond intervals.
+        pub total_kernel_time_100ns: u64,
+        /// Total number of read I/O operations.
+        pub read_operations: u64,
+        /// Total number of write I/O operations.
+        pub write_operations: u64,
+        /// Total bytes read.
+        pub read_bytes: u64,
+        /// Total bytes written.
+        pub write_bytes: u64,
+        /// Peak memory usage of any single process in the job (bytes).
+        pub peak_process_memory: usize,
+        /// Peak memory usage of the job as a whole (bytes).
+        pub peak_job_memory: usize,
+    }
+
     /// Configuration for a Job Object container.
     #[derive(Debug, Clone)]
     pub struct JobObjectConfig {
@@ -37,6 +113,8 @@ mod windows_impl {
         pub active_process_limit: u32,
         /// Per-process memory limit in bytes (0 = unlimited).
         pub process_memory_limit: usize,
+        /// CPU rate limiting mode (None = no limit).
+        pub cpu_rate: Option<CpuRateLimit>,
     }
 
     impl Default for JobObjectConfig {
@@ -44,6 +122,7 @@ mod windows_impl {
             Self {
                 active_process_limit: 0,
                 process_memory_limit: 0,
+                cpu_rate: None,
             }
         }
     }
@@ -115,6 +194,49 @@ mod windows_impl {
                 )));
             }
 
+            // Apply CPU rate control if configured
+            if let Some(ref cpu_rate) = config.cpu_rate {
+                let (flags, value) = match cpu_rate {
+                    CpuRateLimit::HardCap(pct) => {
+                        let clamped = (*pct).clamp(1, 100);
+                        (
+                            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                                | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                            clamped * 100, // percentage * 100 (e.g., 50% = 5000)
+                        )
+                    }
+                    CpuRateLimit::Weight(w) => {
+                        let clamped = (*w).clamp(1, 9);
+                        (
+                            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                                | JOB_OBJECT_CPU_RATE_CONTROL_WEIGHT_BASED,
+                            clamped,
+                        )
+                    }
+                };
+
+                let cpu_info = CpuRateControlInformation {
+                    control_flags: flags,
+                    value,
+                };
+
+                let result = unsafe {
+                    SetInformationJobObject(
+                        self.handle,
+                        JOB_OBJECT_CPU_RATE_CONTROL_INFORMATION_CLASS,
+                        &cpu_info as *const _ as *const std::ffi::c_void,
+                        std::mem::size_of::<CpuRateControlInformation>() as u32,
+                    )
+                };
+
+                if result == 0 {
+                    return Err(ContainError::IoError(format!(
+                        "SetInformationJobObject(CpuRateControl) failed: {}",
+                        std::io::Error::last_os_error()
+                    )));
+                }
+            }
+
             Ok(())
         }
 
@@ -174,6 +296,72 @@ mod windows_impl {
             }
 
             Ok(info.ActiveProcesses)
+        }
+    }
+
+    impl JobObjectContainer {
+        /// Query resource usage metrics for this Job Object.
+        ///
+        /// Returns accounting and I/O statistics for all processes in the job.
+        pub fn query_metrics(&self) -> Result<JobMetrics, ContainError> {
+            if self.destroyed.load(Ordering::Acquire) {
+                return Err(ContainError::AlreadyDestroyed);
+            }
+
+            // Query basic + I/O accounting information
+            let mut acct_info: BasicAndIoAccountingInformation = Default::default();
+            let mut returned: u32 = 0;
+
+            let result = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION_CLASS,
+                    &mut acct_info as *mut _ as *mut std::ffi::c_void,
+                    std::mem::size_of::<BasicAndIoAccountingInformation>() as u32,
+                    &mut returned,
+                )
+            };
+
+            if result == 0 {
+                return Err(ContainError::IoError(format!(
+                    "QueryInformationJobObject(BasicAndIoAccounting) failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+
+            // Query extended limit information for peak memory stats
+            let mut ext_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
+                unsafe { std::mem::zeroed() };
+            let mut returned2: u32 = 0;
+
+            let result2 = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectExtendedLimitInformation,
+                    &mut ext_info as *mut _ as *mut std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    &mut returned2,
+                )
+            };
+
+            let (peak_process_memory, peak_job_memory) = if result2 != 0 {
+                (ext_info.PeakProcessMemoryUsed, ext_info.PeakJobMemoryUsed)
+            } else {
+                (0, 0)
+            };
+
+            Ok(JobMetrics {
+                active_processes: acct_info.active_processes,
+                total_processes: acct_info.total_processes,
+                total_user_time_100ns: acct_info.total_user_time as u64,
+                total_kernel_time_100ns: acct_info.total_kernel_time as u64,
+                read_operations: acct_info.read_operation_count,
+                write_operations: acct_info.write_operation_count,
+                read_bytes: acct_info.read_transfer_count,
+                write_bytes: acct_info.write_transfer_count,
+                peak_process_memory,
+                peak_job_memory,
+            })
         }
     }
 
@@ -291,10 +479,33 @@ pub use windows_impl::*;
 pub struct JobObjectContainer;
 
 #[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CpuRateLimit {
+    HardCap(u32),
+    Weight(u32),
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone, Default)]
+pub struct JobMetrics {
+    pub active_processes: u32,
+    pub total_processes: u32,
+    pub total_user_time_100ns: u64,
+    pub total_kernel_time_100ns: u64,
+    pub read_operations: u64,
+    pub write_operations: u64,
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub peak_process_memory: usize,
+    pub peak_job_memory: usize,
+}
+
+#[cfg(not(windows))]
 #[derive(Debug, Clone, Default)]
 pub struct JobObjectConfig {
     pub active_process_limit: u32,
     pub process_memory_limit: usize,
+    pub cpu_rate: Option<CpuRateLimit>,
 }
 
 #[cfg(not(windows))]
@@ -303,6 +514,12 @@ impl JobObjectContainer {
         _name: &str,
         _config: &JobObjectConfig,
     ) -> Result<Self, ah_proc_contain::ContainError> {
+        Err(ah_proc_contain::ContainError::not_supported(
+            "Job Objects are only available on Windows",
+        ))
+    }
+
+    pub fn query_metrics(&self) -> Result<JobMetrics, ah_proc_contain::ContainError> {
         Err(ah_proc_contain::ContainError::not_supported(
             "Job Objects are only available on Windows",
         ))

@@ -111,6 +111,27 @@ fn main() {
             println!("{msg}");
             Ok(())
         }
+        "cpu-spin" => {
+            let secs: u64 = if args.len() >= 3 {
+                match args[2].parse() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("invalid seconds: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                5
+            };
+            cmd_cpu_spin(secs)
+        }
+        "write-file" => {
+            if args.len() < 4 {
+                eprintln!("usage: sandbox_test_helper write-file <path> <content>");
+                std::process::exit(1);
+            }
+            cmd_write_file(&args[2], &args[3])
+        }
         "token-info" => cmd_token_info(),
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -700,6 +721,31 @@ fn cmd_token_info() -> Result<(), String> {
 #[cfg(not(windows))]
 fn cmd_token_info() -> Result<(), String> {
     Err("not supported on this platform".to_string())
+}
+
+// ── CPU and I/O test commands ────────────────────────────────────────────────
+
+fn cmd_cpu_spin(seconds: u64) -> Result<(), String> {
+    println!("CPU_SPIN:START:{seconds}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    let mut counter: u64 = 0;
+    while std::time::Instant::now() < deadline {
+        // Busy-loop to consume CPU
+        counter = counter.wrapping_add(1);
+        // Prevent the compiler from optimizing this away
+        if counter == u64::MAX {
+            std::hint::black_box(counter);
+        }
+    }
+    std::hint::black_box(counter);
+    println!("CPU_SPIN:DONE:{counter}");
+    Ok(())
+}
+
+fn cmd_write_file(path: &str, content: &str) -> Result<(), String> {
+    std::fs::write(path, content).map_err(|e| format!("write failed: {e}"))?;
+    println!("WRITE:OK:{path}");
+    Ok(())
 }
 
 // ── Non-Windows stubs ───────────────────────────────────────────────────────

@@ -66,6 +66,10 @@ pub struct SandboxSession {
     pub winfsp_drive: String,
     /// Session ID.
     pub session_id: String,
+    /// AppContainer profile name, if one was created for this session.
+    pub appcontainer_name: Option<String>,
+    /// Session registry for tracking, if enabled.
+    pub registry: Option<crate::session_registry::SessionRegistry>,
 }
 
 impl SandboxSession {
@@ -109,6 +113,8 @@ impl SandboxSession {
             sandbox_drive,
             winfsp_drive: config.winfsp_drive.clone(),
             session_id: config.session_id.clone(),
+            appcontainer_name: None,
+            registry: None,
         })
     }
 
@@ -150,24 +156,51 @@ impl SandboxSession {
         }
     }
 
+    /// Set the AppContainer profile name for cleanup during teardown.
+    pub fn set_appcontainer_name(&mut self, name: String) {
+        self.appcontainer_name = Some(name);
+    }
+
+    /// Set the session registry for deregistration during teardown.
+    pub fn set_registry(&mut self, registry: crate::session_registry::SessionRegistry) {
+        self.registry = Some(registry);
+    }
+
     /// Tear down the sandbox session.
     ///
     /// 1. Terminate all processes in the Job Object
-    /// 2. Remove drive substitution
+    /// 2. Wait for processes to exit
+    /// 3. Remove drive substitution
+    /// 4. Delete AppContainer profile (if any)
+    /// 5. Deregister from session registry (if any)
     pub fn teardown(self) -> Result<(), LauncherError> {
-        // Kill all contained processes
+        // Step 1: Kill all contained processes
         if let Err(e) = self.job.kill() {
             tracing::warn!("Failed to terminate job object processes: {e}");
         }
 
-        // Wait briefly for processes to exit
+        // Step 2: Wait briefly for processes to exit
         let _ = self
             .job
             .wait_empty(std::time::Duration::from_secs(5));
 
-        // Remove drive substitution
+        // Step 3: Remove drive substitution
         if let Err(e) = drive_subst::remove_drive_substitution(&self.sandbox_drive) {
             tracing::warn!("Failed to remove drive substitution: {e}");
+        }
+
+        // Step 4: Delete AppContainer profile if one was created
+        if let Some(ref name) = self.appcontainer_name {
+            if let Err(e) = crate::appcontainer::delete_appcontainer_profile(name) {
+                tracing::warn!("Failed to delete AppContainer profile '{name}': {e}");
+            }
+        }
+
+        // Step 5: Deregister from session registry
+        if let Some(ref registry) = self.registry {
+            if let Err(e) = registry.deregister(&self.session_id) {
+                tracing::warn!("Failed to deregister session '{}': {e}", self.session_id);
+            }
         }
 
         Ok(())
