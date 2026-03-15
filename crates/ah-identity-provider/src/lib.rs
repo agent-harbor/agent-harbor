@@ -3268,14 +3268,16 @@ mod tests {
             ),
         );
 
-        // The last delay should be larger than the first (decorrelated jitter
-        // means growth is not guaranteed monotonic, but after 10 iterations
-        // we should see some growth).
+        // The maximum delay seen should be larger than the first (decorrelated
+        // jitter means growth is not monotonic, so the *last* delay may be
+        // smaller than the first, but the *max* across all iterations should
+        // show that backoff explored higher values).
+        let max_delay = delays.iter().map(|d| d.as_millis() as u64).max().unwrap();
         assert!(
-            last_delay >= first_delay,
-            "after 10 iterations, delay should have grown from {}ms, got {}ms",
-            first_delay,
-            last_delay
+            max_delay > first_delay,
+            "after 10 iterations, max delay ({}ms) should exceed first delay ({}ms)",
+            max_delay,
+            first_delay
         );
 
         // Test reset().
