@@ -497,10 +497,15 @@ jobs:
             ~\.cargo\registry\index
             ~\.cargo\registry\cache
             ~\.cargo\git\db
+            ~\.cargo\git\checkouts
+            ~\AppData\Local\agent-harbor\windows-diy\cargo\registry\index
+            ~\AppData\Local\agent-harbor\windows-diy\cargo\registry\cache
+            ~\AppData\Local\agent-harbor\windows-diy\cargo\git\db
+            ~\AppData\Local\agent-harbor\windows-diy\cargo\git\checkouts
             target
-          key: cargo-windows-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          key: cargo-windows-v3-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            cargo-windows-${{ runner.arch }}-
+            cargo-windows-v3-${{ runner.arch }}-
 
       - name: Build test binaries
         run: |
