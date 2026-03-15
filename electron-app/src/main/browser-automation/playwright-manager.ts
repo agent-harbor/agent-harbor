@@ -83,13 +83,14 @@ export class PlaywrightManager {
     const appInstance = await this.ensureElectronApp();
 
     await appInstance.evaluate(
-      ({ globalThis }, payload) => {
-        if (!globalThis.automationShell) {
+      (_electron, payload) => {
+        const shell = (globalThis as any).automationShell;
+        if (!shell) {
           throw new Error('automation shell not registered in main process');
         }
-        return globalThis.automationShell
+        return shell
           .ensureWindow({ show: payload.show })
-          .then(() => globalThis.automationShell.loadTarget(payload.startUrl));
+          .then(() => shell.loadTarget(payload.startUrl));
       },
       { startUrl, show },
     );
@@ -241,12 +242,24 @@ async function waitForAutomationShellPage(electronApp: ElectronApplication): Pro
 }
 
 async function attachToAutomationFrame(shellPage: Page, startUrl: string): Promise<Frame> {
-  await shellPage.waitForSelector('#automation-webview', { timeout: 5000 });
+  await shellPage.waitForSelector('#automation-webview', { state: 'attached', timeout: 5000 });
   await shellPage.evaluate(url => window.loadAutomationTarget(url), startUrl);
   const webview = await shellPage.$('#automation-webview');
   if (!webview) throw new Error('automation webview element missing');
-  const frame = await webview.contentFrame();
-  if (!frame) throw new Error('automation webview not ready');
+
+  // The webview creates a separate renderer process for its contents.
+  // contentFrame() may return null until the guest process initializes.
+  let frame = await webview.contentFrame();
+  if (!frame) {
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      frame = await webview.contentFrame();
+      if (frame) break;
+    }
+    if (!frame) throw new Error('automation webview content frame not ready after 10s');
+  }
+
   await frame.waitForLoadState('domcontentloaded');
   return frame;
 }

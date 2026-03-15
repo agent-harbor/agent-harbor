@@ -165,6 +165,16 @@ function getProfilePathFromArgs(): string | null {
   return null;
 }
 
+// In automation mode, set userData from --profile-path early (before app.whenReady)
+// so that Chromium's DevToolsActivePort file is created in the profile directory.
+// This is needed for CDP self-connection via --remote-debugging-port=0.
+if (isAutomationMode) {
+  const profilePath = getProfilePathFromArgs();
+  if (profilePath) {
+    app.setPath('userData', profilePath);
+  }
+}
+
 // Set userData path early if AH_HOME is set (for tests)
 // This ensures electron-store uses the test directory instead of the user's home directory
 if (!isAutomationMode && process.env.AH_HOME) {
@@ -748,13 +758,8 @@ if (!isAutomationMode) {
 // App event handlers
 app.whenReady().then(async () => {
   if (isAutomationMode) {
-    // Automation mode: set profile path if provided, then start RPC server
-    const profilePath = getProfilePathFromArgs();
-    if (profilePath) {
-      // Set user data path for profile isolation before any windows are created
-      // This ensures all Electron storage (cookies, localStorage, etc.) is isolated
-      app.setPath('userData', profilePath);
-    }
+    // Automation mode: profile path was already set early (before app.whenReady)
+    // via getProfilePathFromArgs() — see above. Start RPC server.
 
     // Start the JSON-RPC server over stdio
     try {

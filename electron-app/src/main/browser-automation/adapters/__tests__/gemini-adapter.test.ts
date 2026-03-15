@@ -13,7 +13,6 @@ import { chromium } from 'playwright';
 import { launchTestBrowser } from './test-browser-utils.js';
 import { GeminiAdapter, type GeminiMode } from '../gemini/index.js';
 import { ChatFeature, MessageRole, type ChatStreamEvent } from '../types.js';
-import type { PlaywrightManager } from '../../playwright-manager.js';
 import * as http from 'http';
 import type { IncomingMessage, ServerResponse } from 'http';
 import type { AddressInfo } from 'net';
@@ -797,13 +796,6 @@ function startMockServer(port = 0): Promise<MockServer> {
 }
 
 /**
- * Create a mock PlaywrightManager for testing.
- */
-function createMockPlaywrightManager(): PlaywrightManager {
-  return {} as PlaywrightManager;
-}
-
-/**
  * Create a mock Frame for testing selector methods.
  */
 function createMockFrame(elementMap: Map<string, ElementHandle | null> = new Map()): Frame {
@@ -841,22 +833,22 @@ function createMockElement(id: string = 'mock-element', textContent?: string): E
 
 test.describe('GeminiAdapter - Properties', () => {
   test('has correct serviceId', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     expect(adapter.serviceId).toBe('gemini');
   });
 
   test('has correct displayName', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     expect(adapter.displayName).toBe('Google Gemini');
   });
 
   test('has correct primaryUrl', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     expect(adapter.primaryUrl).toBe('https://gemini.google.com/app');
   });
 
   test('supports expected features', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
 
     // Features that should be supported
     expect(adapter.supports(ChatFeature.WebSearch)).toBe(true);
@@ -875,7 +867,7 @@ test.describe('GeminiAdapter - Properties', () => {
   });
 
   test('supportedFeatures returns correct set', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const features = adapter.supportedFeatures();
 
     expect(features.has(ChatFeature.WebSearch)).toBe(true);
@@ -885,7 +877,7 @@ test.describe('GeminiAdapter - Properties', () => {
   });
 
   test('availableModels returns quality modes', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const models = adapter.availableModels();
 
     expect(models.length).toBe(3);
@@ -912,7 +904,7 @@ test.describe('GeminiAdapter - Properties', () => {
 
 test.describe('GeminiAdapter - Selectors', () => {
   test('inputSelector returns valid selector for contenteditable', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const selector = adapter.inputSelector();
 
     expect(selector.primary).toBe('div[role="textbox"][aria-label="Enter a prompt here"]');
@@ -920,7 +912,7 @@ test.describe('GeminiAdapter - Selectors', () => {
   });
 
   test('submitSelector returns valid selector', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const selector = adapter.submitSelector();
 
     expect(selector.primary).toBe('button[aria-label="Send message"]');
@@ -928,7 +920,7 @@ test.describe('GeminiAdapter - Selectors', () => {
   });
 
   test('stopSelector returns valid selector', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const selector = adapter.stopSelector();
 
     expect(selector).not.toBeNull();
@@ -936,21 +928,21 @@ test.describe('GeminiAdapter - Selectors', () => {
   });
 
   test('responseContainerSelector returns valid selector', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const selector = adapter.responseContainerSelector();
 
     expect(selector.primary).toBe('[data-message-role="model"]');
   });
 
   test('sidebarSelector returns valid selector', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const selector = adapter.sidebarSelector();
 
     expect(selector.primary).toBe('[data-testid="conversation-list"]');
   });
 
   test('newChatSelector returns valid selector', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const selector = adapter.newChatSelector();
 
     expect(selector.primary).toBe('[data-testid="new-chat-button"]');
@@ -958,7 +950,7 @@ test.describe('GeminiAdapter - Selectors', () => {
   });
 
   test('chatItemSelector uses /app/ URLs', () => {
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const selector = adapter.chatItemSelector();
 
     expect(selector.fallbacks).toContain('a[href^="/app/"]');
@@ -970,7 +962,7 @@ test.describe('GeminiAdapter - verifyLogin with mock Frame', () => {
     const mockElement = createMockElement('avatar');
     const mockFrame = createMockFrame(new Map([['img[alt*="Google Account"]', mockElement]]));
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const status = await adapter.verifyLogin(mockFrame);
 
     expect(status.status).toBe('authenticated');
@@ -982,7 +974,7 @@ test.describe('GeminiAdapter - verifyLogin with mock Frame', () => {
       new Map([['button[aria-label*="Google Account"]', mockElement]]),
     );
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const status = await adapter.verifyLogin(mockFrame);
 
     expect(status.status).toBe('authenticated');
@@ -992,7 +984,7 @@ test.describe('GeminiAdapter - verifyLogin with mock Frame', () => {
     const mockElement = createMockElement('sign-in');
     const mockFrame = createMockFrame(new Map([['a[href*="ServiceLogin"]', mockElement]]));
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const status = await adapter.verifyLogin(mockFrame);
 
     expect(status.status).toBe('not_authenticated');
@@ -1001,7 +993,7 @@ test.describe('GeminiAdapter - verifyLogin with mock Frame', () => {
   test('returns unknown when no indicators found', async () => {
     const mockFrame = createMockFrame(new Map());
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const status = await adapter.verifyLogin(mockFrame);
 
     expect(status.status).toBe('unknown');
@@ -1036,7 +1028,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   test('verifyLogin detects authenticated state from mock server', async () => {
     await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&username=TestUser`);
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const status = await adapter.verifyLogin(page.mainFrame());
 
     expect(status.status).toBe('authenticated');
@@ -1048,7 +1040,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   test('verifyLogin detects unauthenticated state from mock server', async () => {
     await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=false`);
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const status = await adapter.verifyLogin(page.mainFrame());
 
     expect(status.status).toBe('not_authenticated');
@@ -1057,7 +1049,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   test('listChats returns chat items from sidebar', async () => {
     await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&chats=3`);
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const chats = await adapter.listChats(page.mainFrame(), {});
 
     expect(chats.length).toBe(3);
@@ -1069,7 +1061,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   test('listChats respects limit option', async () => {
     await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&chats=5`);
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const chats = await adapter.listChats(page.mainFrame(), { limit: 2 });
 
     expect(chats.length).toBe(2);
@@ -1078,7 +1070,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   test('loadChat navigates to chat and loads messages', async () => {
     await page.goto(`http://127.0.0.1:${mockServer.port}/gemini`);
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const session = await adapter.loadChat(page.mainFrame(), 'test-chat?messages=2');
 
     const messages = session.messages();
@@ -1090,7 +1082,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   test('newChat creates a new conversation', async () => {
     await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true`);
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const session = await adapter.newChat(page.mainFrame());
 
     expect(session.messages()).toHaveLength(0);
@@ -1100,7 +1092,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   test('enumerateMessages extracts messages from chat page', async () => {
     await page.goto(`http://127.0.0.1:${mockServer.port}/app/test-chat?messages=2`);
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const messages = await adapter.enumerateMessages(page.mainFrame());
 
     expect(messages.length).toBe(4);
@@ -1119,7 +1111,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
       `http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&word_delay=10&stream_words=true`,
     );
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const events: ChatStreamEvent[] = [];
 
     for await (const event of adapter.submitPrompt(page.mainFrame(), 'What is 2 + 2?', {
@@ -1143,7 +1135,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
       `http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&word_delay=10&stream_words=true`,
     );
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const response = await adapter.submitAndWait(page.mainFrame(), 'What is 2 + 2?', {
       timeout: 30000,
     });
@@ -1155,7 +1147,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   test('quality mode selection works', async () => {
     await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&mode=quality`);
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
 
     // Get current mode
     const currentMode = await adapter.getQualityMode(page.mainFrame());
@@ -1172,7 +1164,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
   test('currentModel and selectModel work with quality modes', async () => {
     await page.goto(`http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&mode=quality`);
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
 
     // Get current model (quality mode)
     const currentModel = await adapter.currentModel(page.mainFrame());
@@ -1191,7 +1183,7 @@ test.describe('GeminiAdapter - Integration with mock server', () => {
       `http://127.0.0.1:${mockServer.port}/gemini?logged_in=true&gems=true&gem_count=3`,
     );
 
-    const adapter = new GeminiAdapter(createMockPlaywrightManager());
+    const adapter = new GeminiAdapter();
     const gems = await adapter.listGems(page.mainFrame());
 
     expect(gems.length).toBe(3);

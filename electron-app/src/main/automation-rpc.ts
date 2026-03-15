@@ -18,7 +18,6 @@ import { createInterface, Interface } from 'readline';
 import { randomUUID } from 'crypto';
 import { chromium, type BrowserContext, type Frame, type Page } from 'playwright';
 import { AutomationShell, AutomationShellOptions } from './browser-automation/automation-shell';
-import { PlaywrightManager } from './browser-automation/playwright-manager';
 import {
   ChatServiceAdapter,
   ChatGptAdapter,
@@ -47,12 +46,24 @@ const ANTI_DETECTION_ARGS = [
   '--no-first-run',
   // Hide "Chrome is being controlled by automated test software" infobar
   '--disable-infobars',
+  // Use GNOME Keyring for cookie decryption on Linux (matches what
+  // `ah browser-profiles login` uses with the system Chromium).
+  // Playwright defaults to --password-store=basic which cannot decrypt
+  // cookies encrypted with GNOME Keyring's v10 key.
+  '--password-store=gnome-libsecret',
 ];
 
 /**
  * Default arguments that Playwright adds which should be removed for anti-detection.
  */
-const IGNORED_DEFAULT_ARGS = ['--enable-automation'];
+const IGNORED_DEFAULT_ARGS = [
+  '--enable-automation',
+  // Playwright defaults to --password-store=basic and --use-mock-keychain,
+  // which prevent Chromium from using the system keyring. We override
+  // password-store above and must suppress mock-keychain here.
+  '--password-store=basic',
+  '--use-mock-keychain',
+];
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -144,7 +155,7 @@ export type ProviderType =
 
 /** Provider URL mappings. */
 export const PROVIDER_URLS: Record<ProviderType, string> = {
-  chatgpt: 'https://chat.openai.com',
+  chatgpt: 'https://chatgpt.com',
   claude: 'https://claude.ai',
   gemini: 'https://gemini.google.com',
   grok: 'https://x.com/i/grok',
@@ -271,8 +282,8 @@ interface AutomationSession {
   adapter?: ChatServiceAdapter;
   /** Playwright Frame for adapter operations. */
   frame?: Frame;
-  /** Playwright manager instance. */
-  playwrightManager?: PlaywrightManager;
+  /** CDP-connected browser (used in Electron mode to connect Playwright to self). */
+  cdpBrowser?: import('playwright').Browser;
   /** Standalone browser context (used when browserExecutable is specified). */
   standaloneBrowserContext?: BrowserContext;
   /** Standalone browser page (used when browserExecutable is specified). */
@@ -885,14 +896,8 @@ export class AutomationRpcServer {
     // Determine if we should use standalone browser mode (bypass Electron)
     const useStandaloneBrowser = !!browserExecutable;
 
-    // Create PlaywrightManager for Electron mode (null for standalone mode)
-    const playwrightManager = useStandaloneBrowser ? null : new PlaywrightManager();
-
-    // Create automation shell for Electron mode (null for standalone mode)
-    const shell = useStandaloneBrowser ? null : new AutomationShell();
-
-    // Create adapter based on provider (playwrightManager can be null for standalone)
-    const adapter = this.createAdapter(request.provider, playwrightManager as PlaywrightManager);
+    // Create adapter based on provider
+    const adapter = this.createAdapter(request.provider);
 
     // Create session record
     const session: AutomationSession = {
@@ -900,12 +905,11 @@ export class AutomationRpcServer {
       provider: request.provider,
       profilePath: request.profilePath,
       state: 'starting',
-      shell,
+      shell: null,
       window: null,
       startedAt: new Date(),
       timeout: timeoutMs,
       adapter,
-      playwrightManager: playwrightManager ?? undefined,
     };
 
     this.sessions.set(sessionId, session);
@@ -975,25 +979,76 @@ export class AutomationRpcServer {
         frame = page.mainFrame();
       } else {
         // ============================================================
-        // Electron Mode (default)
+        // Electron Mode (default) — Persistent Chromium Context
         // ============================================================
+        // Use Playwright's persistent context with the profile's
+        // browsers/chromium directory. This shares cookies with the
+        // health check and standalone browser mode, and uses Electron's
+        // Chromium binary for a stock rendering engine.
+        //
+        // The Electron process itself serves only as the RPC host; the
+        // actual browser automation runs in a Playwright-driven Chromium
+        // instance that shares the profile's cookie store.
 
-        // Create the window
-        const windowOpts: AutomationShellOptions = {
-          show: false, // Always start hidden for research briefs
-          width: request.options?.width ?? 1280,
-          height: request.options?.height ?? 900,
-        };
+        // Construct the chromium profile path
+        const chromiumProfilePath = `${request.profilePath}/browsers/chromium`;
 
-        const window = await shell!.ensureWindow(windowOpts);
-        session.window = window;
+        // Launch persistent browser context with the system Chromium binary.
+        // The system Chromium shares the same cookie encryption key (GNOME
+        // Keyring on Linux) as the browser used for `ah browser-profiles login`,
+        // so it can decrypt existing session cookies. AH_CHROMIUM_PATH is set
+        // by the Rust CLI; if absent we fall back to Playwright's bundled
+        // Chromium (which uses --password-store=basic and can only read
+        // cookies stored with that key).
+        const systemChromium = process.env.AH_CHROMIUM_PATH;
+        const browserContext = await chromium.launchPersistentContext(chromiumProfilePath, {
+          headless: false,
+          ...(systemChromium ? { executablePath: systemChromium } : {}),
+          timeout: timeoutMs,
+          args: ANTI_DETECTION_ARGS,
+          ignoreDefaultArgs: IGNORED_DEFAULT_ARGS,
+          viewport: {
+            width: request.options?.width ?? 1280,
+            height: request.options?.height ?? 900,
+          },
+          locale: 'en-US',
+        });
 
-        // Load the target URL
-        await shell!.loadTarget(startUrl);
+        session.standaloneBrowserContext = browserContext;
 
-        // Create automation context to get the Frame
-        const { webview } = await playwrightManager!.createAutomationContext(startUrl, false);
-        frame = webview;
+        // Get or create the first page
+        const pages = browserContext.pages();
+        const page = pages.length > 0 ? pages[0] : await browserContext.newPage();
+        session.standalonePage = page;
+
+        // Navigate to the provider URL
+        await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+
+        // Handle Google consent page (shown for Gemini/Google services
+        // when no CONSENT cookie is set in the profile)
+        if (page.url().includes('consent.google.com')) {
+          const consentButtons = [
+            'button[aria-label="Accept all"]',
+            'button:has-text("Accept all")',
+            'button:has-text("I agree")',
+            'button:has-text("Agree")',
+            'form[action*="consent"] button',
+          ];
+          for (const selector of consentButtons) {
+            try {
+              const btn = await page.$(selector);
+              if (btn) {
+                await btn.click();
+                await page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
+                break;
+              }
+            } catch {
+              // Try next selector
+            }
+          }
+        }
+
+        frame = page.mainFrame();
       }
 
       session.frame = frame;
@@ -1151,22 +1206,18 @@ export class AutomationRpcServer {
    * Create a chat adapter for the specified provider.
    *
    * @param provider - The provider type
-   * @param playwrightManager - PlaywrightManager instance for the adapter
    * @returns ChatServiceAdapter instance
    */
-  private createAdapter(
-    provider: ProviderType,
-    playwrightManager: PlaywrightManager,
-  ): ChatServiceAdapter {
+  private createAdapter(provider: ProviderType): ChatServiceAdapter {
     switch (provider) {
       case 'chatgpt':
-        return new ChatGptAdapter(playwrightManager);
+        return new ChatGptAdapter();
       case 'claude':
-        return new ClaudeAdapter(playwrightManager);
+        return new ClaudeAdapter();
       case 'gemini':
-        return new GeminiAdapter(playwrightManager);
+        return new GeminiAdapter();
       case 'grok':
-        return new GrokAdapter(playwrightManager);
+        return new GrokAdapter();
       default:
         throw new RpcError(
           JsonRpcErrorCode.InvalidProvider,
@@ -1341,13 +1392,13 @@ export class AutomationRpcServer {
       }
     }
 
-    // Shutdown PlaywrightManager if it exists (Electron mode)
-    if (session.playwrightManager) {
+    // Close CDP browser connection if it exists (Electron mode)
+    if (session.cdpBrowser) {
       try {
-        await session.playwrightManager.shutdown();
+        await session.cdpBrowser.close();
       } catch (error) {
         console.error(
-          `[AutomationRpcServer] Error shutting down PlaywrightManager for session ${sessionId}:`,
+          `[AutomationRpcServer] Error closing CDP browser for session ${sessionId}:`,
           error,
         );
       }
