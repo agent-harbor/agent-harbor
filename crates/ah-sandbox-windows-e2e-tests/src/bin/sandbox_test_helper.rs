@@ -132,6 +132,13 @@ fn main() {
             }
             cmd_write_file(&args[2], &args[3])
         }
+        "check-access" => {
+            if args.len() < 3 {
+                eprintln!("usage: sandbox_test_helper check-access <path>");
+                std::process::exit(1);
+            }
+            cmd_check_access(&args[2])
+        }
         "token-info" => cmd_token_info(),
         other => {
             eprintln!("unknown subcommand: {other}");
@@ -721,6 +728,36 @@ fn cmd_token_info() -> Result<(), String> {
 #[cfg(not(windows))]
 fn cmd_token_info() -> Result<(), String> {
     Err("not supported on this platform".to_string())
+}
+
+// ── Check-access command ─────────────────────────────────────────────────────
+
+#[cfg(windows)]
+fn cmd_check_access(path: &str) -> Result<(), String> {
+    match std::fs::File::open(path) {
+        Ok(_) => {
+            println!("ALLOWED");
+            Ok(())
+        }
+        Err(e) => {
+            println!("DENIED: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn cmd_check_access(path: &str) -> Result<(), String> {
+    match std::fs::File::open(path) {
+        Ok(_) => {
+            println!("ALLOWED");
+            Ok(())
+        }
+        Err(e) => {
+            println!("DENIED: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 // ── CPU and I/O test commands ────────────────────────────────────────────────

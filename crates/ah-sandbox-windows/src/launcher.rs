@@ -136,6 +136,49 @@ impl SandboxSession {
         ]
     }
 
+    /// Build environment variables with auto-detected cache and blacklist paths.
+    ///
+    /// Extends [`env_vars()`](Self::env_vars) with:
+    /// - `AH_SANDBOX_PRE_APPROVED`: semicolon-separated list of resolved cache
+    ///   paths from known package managers (Cargo, npm, pip, etc.)
+    /// - `AH_SANDBOX_BLACKLIST`: semicolon-separated list of machine-scope
+    ///   installer paths (Chocolatey, MSI service, winget, etc.)
+    ///
+    /// Optionally includes additional blacklist paths from a
+    /// [`VirtualizationConfig`](crate::virtualization::VirtualizationConfig).
+    pub fn env_vars_with_defaults(
+        &self,
+        virt_config: Option<&crate::virtualization::VirtualizationConfig>,
+    ) -> Vec<(String, String)> {
+        let mut vars = self.env_vars();
+
+        // Resolve cache paths and add to pre-approved
+        let caches = crate::cache_paths::resolve_all_cache_paths();
+        let cache_paths: Vec<String> = caches.iter().map(|c| c.path.clone()).collect();
+
+        // Resolve blacklist paths
+        let mut blacklist = crate::cache_paths::resolve_blacklist_paths();
+
+        // Add virtualization-specific blacklist paths
+        if let Some(vc) = virt_config {
+            for path in vc.blacklisted_paths() {
+                blacklist.push(path.to_string());
+            }
+        }
+
+        if !cache_paths.is_empty() {
+            vars.push((
+                "AH_SANDBOX_PRE_APPROVED".to_string(),
+                cache_paths.join(";"),
+            ));
+        }
+        if !blacklist.is_empty() {
+            vars.push(("AH_SANDBOX_BLACKLIST".to_string(), blacklist.join(";")));
+        }
+
+        vars
+    }
+
     /// Assign a process to the sandbox Job Object.
     pub fn assign_process(
         &self,
