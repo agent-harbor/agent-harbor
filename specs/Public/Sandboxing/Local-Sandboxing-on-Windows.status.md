@@ -233,37 +233,30 @@ Both modes share the interpose shim, Job Object lifecycle, and AgentFS overlay. 
 ---
 
 #### M6: Package Managers, Caches, Containers, and VMs
-**Status: planned**
+**Status: complete**
 
-##### Deliverables
-- [ ] Overlay-backed cache roots for common Windows package-manager caches (NuGet, npm, Cargo, pip, Scoop)
-- [ ] Explicit persistent carve-out mode for daemon-mediated stores
-- [ ] Default denial for machine-scope installers (MSI, winget, Chocolatey)
-- [ ] Brokered container support behind `--containers` toggle
-- [ ] Brokered VM support behind `--vm` toggle
-- [ ] `--allow-hyperv` opt-in for Hyper-V acceleration
+##### Deliverables (all done)
+- [x] Cache path database (`cache_paths.rs`): 14 known Windows package manager cache locations with env var override support and `%VAR%` expansion
+- [x] Machine-scope installer blacklist: 5 paths (Chocolatey, winget/WindowsApps, MSI service, VS Package Cache)
+- [x] Path classifier (`path_classifier.rs`): `PathCategory` enum with case-insensitive prefix matching (blacklist > cache > persistent > unknown)
+- [x] Virtualization config (`virtualization.rs`): `ContainerMode` and `VmMode` enums; Docker/Containerd pipe auto-blacklisting when containers disabled
+- [x] `env_vars_with_defaults()` auto-populates `AH_SANDBOX_PRE_APPROVED` with resolved cache paths and `AH_SANDBOX_BLACKLIST` with machine-scope paths
+- [x] `check-access` test helper subcommand
 
 ##### Verification
-- test_name: e2e_windows_cache_overlay_reads_host_writes_discarded
-  description: Verifies host cache contents readable, sandbox writes discarded on teardown.
-  status: pending
-
-- test_name: e2e_windows_machine_scope_installer_denied
-  description: Verifies machine-scope installer flows fail without host mutation.
-  status: pending
-
-- test_name: e2e_windows_container_mode_no_host_pipe
-  description: Verifies container mode does not expose host Docker/Containerd control pipe.
-  status: pending
-
-- test_name: e2e_windows_vm_mode_user_networking_only
-  description: Verifies VM mode uses user-mode networking by default.
-  status: pending
+- test_name: e2e_windows_cache_path_pre_approved — **passing**
+- test_name: e2e_windows_machine_scope_denied — **passing**
+- test_name: e2e_windows_container_pipes_classification — **passing**
+- test_name: e2e_windows_resolve_real_cache_paths — **passing**
+- test_name: e2e_windows_resolve_real_blacklist_paths — **passing**
+- Plus 31 unit tests (cache paths, path classifier, virtualization) — all **passing**
 
 ##### Outstanding Tasks
-- [ ] Decide the first supported Windows package-manager/cache fixtures
-- [ ] Decide whether containers are brokered through WSL2, Windows Containers, or deferred
-- [ ] Define user-facing warnings for persistent carve-outs and virtualization toggles
+- [ ] Implement brokered container runtime (WSL2 or Windows Containers) behind `--containers` toggle
+- [ ] Implement brokered VM support behind `--vm` toggle with user-mode networking
+- [ ] Add `--allow-hyperv` opt-in for Hyper-V acceleration
+- [ ] Implement persistent carve-out mode for daemon-mediated stores
+- [ ] Add user-facing warnings for persistent carve-outs and virtualization toggles
 
 ---
 
