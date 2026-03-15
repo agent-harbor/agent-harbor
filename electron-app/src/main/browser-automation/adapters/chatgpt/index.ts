@@ -297,109 +297,115 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
 
-    // Generate a unique observer ID for this streaming session
-    const observerId = `observer_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-
     // Step 1: Type the prompt into the input field
     await this.typeIntoInput(frame, prompt);
 
-    // Step 2: Click the send button
-    await this.clickSubmit(frame);
+    // Step 2: Click the send button, fall back to pressing Enter
+    try {
+      await this.clickSubmit(frame);
+    } catch {
+      await frame.page().keyboard.press('Enter');
+    }
 
     // Step 3: Yield 'started' event
-    const startedEvent: ChatStreamEvent = {
-      event: 'started',
-      timestamp: new Date(),
-    };
-    yield startedEvent;
+    yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
 
-    // Step 4: Set up MutationObserver on the response container
-    // We need to observe the parent container that holds all messages,
-    // not the assistant message selector itself (which selects message elements)
-    // Try common container selectors used by ChatGPT-like interfaces
-    const containerSelector =
-      '[data-testid="response-container"], #messages, .conversation-main, [role="presentation"]';
-
-    // Inject the MutationObserver script into the page
-    await this.setupStreamingObserver(frame, containerSelector, observerId);
-
-    // Step 5: Poll for streaming events and yield text_delta events
-    // Track the accumulated content to calculate deltas correctly
+    // Step 4: Poll the DOM directly for response content.
+    // This is more resilient to UI changes than MutationObserver.
     let lastContent = '';
+    let lastChangeTime = Date.now();
+    let responseAppeared = false;
+    const stabilityThresholdMs = 2000;
+    const maxWaitForResponseMs = Math.min(timeout, 30000);
 
-    // Loop while streaming is active, checking for new mutations
     while (Date.now() - startTime < timeout) {
-      // Check if streaming has completed (stop button is gone)
-      const isCurrentlyStreaming = await this.isStreaming(frame);
+      const content = await this.extractLastResponseContent(frame);
 
-      // Poll for new text from the MutationObserver
-      const newText = await this.pollStreamingObserver(frame, observerId);
+      if (content && content !== prompt && !prompt.startsWith(content)) {
+        if (content !== lastContent) {
+          const delta =
+            lastContent && content.startsWith(lastContent)
+              ? content.substring(lastContent.length)
+              : content;
 
-      // Yield text_delta events for any new content
-      for (const text of newText) {
-        // Skip empty text and duplicate content
-        // The observer may capture the same text multiple times during updates
-        if (text && text !== lastContent) {
-          // Calculate the delta (new content that wasn't in the last update)
-          // For characterData mutations, we get the full current text, so we need to find what's new
-          let delta = text;
-          if (text.startsWith(lastContent)) {
-            // The new text extends the previous content, extract only the new part
-            delta = text.substring(lastContent.length);
+          if (!responseAppeared) {
+            responseAppeared = true;
           }
 
-          // Only yield if there's actual new content
-          if (delta.trim() || delta.includes(' ')) {
-            const textDeltaEvent: ChatStreamEvent = {
-              event: 'text_delta',
-              content: delta,
-            };
-            yield textDeltaEvent;
+          if (delta.trim()) {
+            yield { event: 'text_delta', content: delta } as ChatStreamEvent;
           }
 
-          lastContent = text;
+          lastContent = content;
+          lastChangeTime = Date.now();
+        } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          break;
         }
-      }
-
-      // If streaming has stopped, do one final poll and exit
-      if (!isCurrentlyStreaming) {
-        // Final poll to capture any remaining content
-        const finalText = await this.pollStreamingObserver(frame, observerId);
-        for (const text of finalText) {
-          if (text && text !== lastContent) {
-            let delta = text;
-            if (text.startsWith(lastContent)) {
-              delta = text.substring(lastContent.length);
-            }
-            if (delta.trim() || delta.includes(' ')) {
-              const textDeltaEvent: ChatStreamEvent = {
-                event: 'text_delta',
-                content: delta,
-              };
-              yield textDeltaEvent;
-            }
-            lastContent = text;
-          }
-        }
+      } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
         break;
       }
 
-      // Wait before next poll
+      if (responseAppeared) {
+        const streaming = await this.isStreaming(frame);
+        if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
+          break;
+        }
+      }
+
       await new Promise(resolve => setTimeout(resolve, ChatGptAdapter.STREAMING_POLL_INTERVAL_MS));
     }
 
-    // Clean up the observer
-    await this.cleanupStreamingObserver(frame, observerId);
-
-    // Calculate duration
     const durationMs = Date.now() - startTime;
+    yield { event: 'completed', durationMs } as ChatStreamEvent;
+  }
 
-    // Step 6: Yield 'completed' event
-    const completedEvent: ChatStreamEvent = {
-      event: 'completed',
-      durationMs,
-    };
-    yield completedEvent;
+  /**
+   * Extract the text content of the last assistant response from the DOM.
+   */
+  private async extractLastResponseContent(frame: Frame): Promise<string> {
+    return frame.evaluate(() => {
+      // Strategy 1: ChatGPT's data-message-author-role attribute
+      const assistantMessages = document.querySelectorAll('[data-message-author-role="assistant"]');
+      if (assistantMessages.length > 0) {
+        const last = assistantMessages[assistantMessages.length - 1];
+        // Look for markdown content within the message
+        const markdown =
+          last.querySelector('.markdown') ||
+          last.querySelector('[class*="markdown"]') ||
+          last.querySelector('.prose');
+        if (markdown) {
+          const text = markdown.textContent?.trim();
+          if (text) return text;
+        }
+        const text = last.textContent?.trim();
+        if (text) return text;
+      }
+
+      // Strategy 2: Look for assistant response containers
+      const responseSelectors = [
+        '[data-testid="conversation-turn-response"]',
+        '.agent-turn .markdown',
+        '.group\\/conversation-turn .markdown',
+      ];
+      for (const sel of responseSelectors) {
+        const elements = document.querySelectorAll(sel);
+        if (elements.length > 0) {
+          const last = elements[elements.length - 1];
+          const text = last.textContent?.trim();
+          if (text) return text;
+        }
+      }
+
+      // Strategy 3: Last markdown content block
+      const markdownBlocks = document.querySelectorAll('.markdown, .prose');
+      if (markdownBlocks.length > 0) {
+        const last = markdownBlocks[markdownBlocks.length - 1];
+        const text = last.textContent?.trim();
+        if (text) return text;
+      }
+
+      return '';
+    });
   }
 
   /**
