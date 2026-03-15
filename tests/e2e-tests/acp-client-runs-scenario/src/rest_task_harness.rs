@@ -477,9 +477,7 @@ impl RestTaskHarness {
         let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
         // Create the server
-        let server = Server::with_state(config, state)
-            .await
-            .context("Failed to create server")?;
+        let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
         // Bind to get the actual address (eliminates race condition with port 0)
         let bound_server = server.bind().await.context("Failed to bind server")?;

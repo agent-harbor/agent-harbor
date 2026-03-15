@@ -444,25 +444,9 @@ impl LlmApiProxy {
         self.session_manager.cleanup_expired_sessions().await
     }
 
-    /// Extract API key from request headers
+    /// Extract API key from a ProxyRequest's headers
     fn extract_api_key_from_request(&self, request: &ProxyRequest) -> Result<Option<String>> {
-        // Check Authorization header
-        if let Some(auth_header) = request.headers.get("authorization") {
-            if let Some(bearer_token) = auth_header.strip_prefix("Bearer ") {
-                return Ok(Some(bearer_token.to_string()));
-            }
-        }
-
-        // Check alternative headers
-        if let Some(api_key) = request.headers.get("api-key") {
-            return Ok(Some(api_key.to_string()));
-        }
-
-        if let Some(api_key) = request.headers.get("x-api-key") {
-            return Ok(Some(api_key.to_string()));
-        }
-
-        Ok(None)
+        Ok(Self::extract_api_key_from_headers(&request.headers))
     }
 
     /// Process an API request through the proxy
@@ -832,6 +816,159 @@ impl LlmApiProxy {
                 })
             }
         }
+    }
+
+    /// Extract API key from request headers
+    fn extract_api_key_from_headers(headers: &HashMap<String, String>) -> Option<String> {
+        if let Some(auth_header) = headers.get("authorization") {
+            if let Some(bearer_token) = auth_header.strip_prefix("Bearer ") {
+                return Some(bearer_token.to_string());
+            }
+        }
+        if let Some(api_key) = headers.get("api-key") {
+            return Some(api_key.to_string());
+        }
+        if let Some(api_key) = headers.get("x-api-key") {
+            return Some(api_key.to_string());
+        }
+        None
+    }
+
+    /// Handle a GET /v1/models request.
+    ///
+    /// In scenario mode, returns a synthetic models list derived from the config.
+    /// In live mode, forwards the request to the upstream provider.
+    pub async fn list_models(&self, headers: &HashMap<String, String>) -> Result<ProxyResponse> {
+        if self.is_scenario_mode() {
+            self.list_models_scenario().await
+        } else {
+            self.list_models_live(headers).await
+        }
+    }
+
+    /// Scenario mode: return synthetic OpenAI-format models list from config.
+    async fn list_models_scenario(&self) -> Result<ProxyResponse> {
+        let config = self.config.read().await;
+        let default_provider = &config.routing.default_provider;
+
+        let models = if let Some(provider) = config.providers.get(default_provider) {
+            if !provider.models.is_empty() {
+                provider.models.clone()
+            } else {
+                vec!["gpt-4o".to_string()]
+            }
+        } else {
+            vec!["gpt-4o".to_string()]
+        };
+
+        let model_objects: Vec<serde_json::Value> = models
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "id": m,
+                    "object": "model",
+                    "created": 0,
+                    "owned_by": "system"
+                })
+            })
+            .collect();
+
+        Ok(ProxyResponse {
+            status: 200,
+            payload: serde_json::json!({
+                "object": "list",
+                "data": model_objects
+            }),
+            headers: HashMap::new(),
+            sse_data: None,
+        })
+    }
+
+    /// Live mode: forward GET /v1/models to the upstream provider.
+    async fn list_models_live(&self, headers: &HashMap<String, String>) -> Result<ProxyResponse> {
+        let api_key = Self::extract_api_key_from_headers(headers);
+
+        let session_config = if let Some(ref key) = api_key {
+            self.get_session_config(key).await
+        } else {
+            None
+        };
+
+        let config = self.config.read().await;
+
+        // Determine provider name from session or global config
+        let provider_name = if let Some(ref sc) = session_config {
+            sc.default_provider.clone()
+        } else {
+            config.routing.default_provider.clone()
+        };
+
+        // Get provider config from session or global config
+        let provider_config = if let Some(ref sc) = session_config {
+            sc.providers.get(&provider_name).cloned()
+        } else {
+            config.providers.get(&provider_name).cloned()
+        };
+
+        let provider_config = provider_config.ok_or_else(|| Error::Routing {
+            message: format!("Provider '{}' not found in configuration", provider_name),
+        })?;
+
+        // Drop the config lock before making the HTTP request
+        drop(config);
+
+        self.send_models_request(&provider_config).await
+    }
+
+    /// Send GET /models (or /v1/models) to a provider and return its response.
+    async fn send_models_request(
+        &self,
+        provider: &crate::config::ProviderConfig,
+    ) -> Result<ProxyResponse> {
+        // Construct the models URL from the provider's base_url
+        let url = if provider.base_url.contains("/v1") {
+            format!("{}/models", provider.base_url.trim_end_matches('/'))
+        } else {
+            format!("{}/v1/models", provider.base_url.trim_end_matches('/'))
+        };
+
+        let mut request_builder = self.http_client.get(&url);
+
+        // Add authentication based on provider name
+        if let Some(api_key) = &provider.api_key {
+            match provider.name.to_lowercase().as_str() {
+                "anthropic" => {
+                    request_builder = request_builder.header("x-api-key", api_key);
+                }
+                _ => {
+                    request_builder = request_builder.bearer_auth(api_key);
+                }
+            }
+        }
+
+        // Add any additional headers from the provider config
+        for (key, value) in &provider.headers {
+            request_builder = request_builder.header(key, value);
+        }
+
+        let response = request_builder.send().await?;
+        let status = response.status();
+        let body = response.text().await?;
+
+        if !status.is_success() {
+            return Err(Error::Provider {
+                provider: provider.name.clone(),
+                status: status.as_u16(),
+                message: body,
+            });
+        }
+
+        Ok(ProxyResponse {
+            status: status.as_u16(),
+            payload: serde_json::from_str(&body)?,
+            headers: HashMap::new(),
+            sse_data: None,
+        })
     }
 
     /// Get current configuration

@@ -309,6 +309,7 @@ async fn run_proxy_server(
     let proxy_for_responses = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
+    let proxy_for_models = proxy.clone();
     let proxy_for_prepare_session = proxy.clone();
     let proxy_for_end_session = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
@@ -348,6 +349,10 @@ async fn run_proxy_server(
                     event_tx_messages.clone(),
                 )
             }),
+        )
+        .route(
+            "/v1/models",
+            get(move |headers: HeaderMap| handle_list_models(proxy_for_models.clone(), headers)),
         )
         .route(
             "/prepare-session",
@@ -473,6 +478,7 @@ async fn run_test_server(
     let proxy_for_responses = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
+    let proxy_for_models = proxy.clone();
     let app = Router::new()
         .route(
             "/v1/chat/completions",
@@ -497,6 +503,10 @@ async fn run_test_server(
             post(move |headers: HeaderMap, body| {
                 handle_anthropic_messages(proxy_for_messages.clone(), headers, body, None)
             }),
+        )
+        .route(
+            "/v1/models",
+            get(move |headers: HeaderMap| handle_list_models(proxy_for_models.clone(), headers)),
         )
         .route("/health", axum::routing::get(|| async { "OK" }))
         .fallback(|req: axum::http::Request<axum::body::Body>| async move {
@@ -797,6 +807,33 @@ async fn handle_end_session(
                     "type": "internal_error"
                 }
             }))
+        }
+    }
+}
+
+/// Handle GET /v1/models requests.
+///
+/// Returns a list of available models. In scenario mode, returns a synthetic
+/// list from config. In live mode, forwards to the upstream provider.
+async fn handle_list_models(
+    proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    headers: HeaderMap,
+) -> Response {
+    tracing::info!("Received GET /v1/models request");
+    let proxy_guard = proxy.read().await;
+    let request_headers = extract_headers_for_proxy(&headers);
+
+    match proxy_guard.list_models(&request_headers).await {
+        Ok(response) => proxy_response_to_axum_response(response),
+        Err(e) => {
+            tracing::error!("Models endpoint error: {}", e);
+            axum::response::Json(serde_json::json!({
+                "error": {
+                    "message": format!("Models endpoint error: {}", e),
+                    "type": "internal_error"
+                }
+            }))
+            .into_response()
         }
     }
 }
