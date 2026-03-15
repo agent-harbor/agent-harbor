@@ -31,9 +31,6 @@ fn scenarios_dir() -> PathBuf {
 /// available agents are in dedicated test files (matrix_native_tui.rs).
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simple_text_across_working_copy_modes() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
 
@@ -100,9 +97,6 @@ async fn test_simple_text_across_working_copy_modes() {
 /// This test verifies that scenarios work with and without sandbox enabled.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_simple_with_sandbox_profiles() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
     let caps = TestFilesystemCapabilities::detect();
 
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");
@@ -151,9 +145,6 @@ async fn test_simple_with_sandbox_profiles() {
 /// event sequences for the same scenario.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_event_parity_across_modes() {
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
     let caps = TestFilesystemCapabilities::detect();
 
     let scenario_path = scenarios_dir().join("fs_verification/write_marker.yaml");

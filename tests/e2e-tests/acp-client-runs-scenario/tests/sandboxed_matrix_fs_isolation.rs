@@ -635,10 +635,6 @@ fn assert_matrix_results(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_write_isolation_via_rest_api() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
-
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
 
@@ -750,10 +746,6 @@ async fn test_write_isolation_via_rest_api() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_read_through_via_rest_api() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
-
     let caps = TestFilesystemCapabilities::detect();
 
     // Use read_seeded_real.yaml which has agentFileReads to read real files.
@@ -829,10 +821,6 @@ async fn test_read_through_via_rest_api() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_multi_file_operations_via_rest_api() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
-
     let caps = TestFilesystemCapabilities::detect();
 
     let scenario_path = scenarios_dir().join("fs_verification/multi_file_operation.yaml");
@@ -903,10 +891,6 @@ async fn test_multi_file_operations_via_rest_api() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_cleanup_verification_via_rest_api() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
-
     let caps = TestFilesystemCapabilities::detect();
 
     // Use write_marker_test.yaml which has agentEdits to create real files
@@ -1010,10 +994,6 @@ async fn test_cleanup_verification_via_rest_api() {
 #[serial]
 async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
-
     let caps = TestFilesystemCapabilities::detect();
     caps.log_capabilities();
 
@@ -1133,10 +1113,6 @@ async fn test_full_matrix_fs_and_sandbox_via_rest_api() {
 #[serial]
 async fn test_git_worktree_isolation_via_rest_api() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
-
     let caps = TestFilesystemCapabilities::detect();
     if !caps.git_ready {
         warn!("SKIP: Git not available");
@@ -1191,10 +1167,6 @@ async fn test_git_worktree_isolation_via_rest_api() {
 #[serial]
 async fn test_overlay_isolation_via_rest_api() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
-
     let caps = TestFilesystemCapabilities::detect();
     if !caps.agentfs_ready {
         warn!("SKIP: Overlay (AgentFS daemon) not available");
@@ -1256,10 +1228,6 @@ async fn test_overlay_isolation_via_rest_api() {
 #[serial]
 async fn test_zfs_btrfs_cow_overlay_isolation_via_rest_api() {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip_void!("REST server/sandbox tests not supported on Windows");
-    }
-
     // Skip in CI - requires ZFS/Btrfs test filesystem and daemon which are not set up in CI
     skip_in_ci!("ZFS/Btrfs test filesystem and daemon not available in CI");
 

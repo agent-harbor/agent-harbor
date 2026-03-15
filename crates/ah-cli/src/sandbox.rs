@@ -559,10 +559,11 @@ impl SandboxRunArgs {
             "Sandbox effective configuration"
         );
 
-        // On non-Linux targets, these variables are unused; mark them as used to silence warnings
+        // On non-Linux/non-Windows targets, these variables are unused
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = &allow_network;
         #[cfg(not(target_os = "linux"))]
         let _ = (
-            &allow_network,
             &allow_containers,
             &allow_kvm,
             &seccomp,
@@ -1236,11 +1237,47 @@ impl SandboxRunArgs {
             result
         };
 
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(target_os = "windows")]
+        let result: Result<()> = {
+            let exec_dir = prepared_workspace.exec_path.clone();
+            let sandbox_working_dir = if workspace_path != exec_dir {
+                workspace_path.clone()
+            } else {
+                exec_dir.clone()
+            };
+
+            tracing::info!(
+                workspace_path = %sandbox_working_dir.display(),
+                command = ?command,
+                allow_network = allow_network,
+                "Running command inside Windows Job Object sandbox"
+            );
+
+            let exit_code = ah_sandbox_windows::run_in_job_object(
+                &command,
+                &sandbox_working_dir,
+                &env_vars,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+            cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
+
+            if exit_code == 0 {
+                tracing::info!("Windows sandbox command completed successfully");
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "Sandboxed command exited with code {}",
+                    exit_code
+                ))
+            }
+        };
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let result: Result<()> = {
             cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
             Err(anyhow::anyhow!(
-                "Sandbox functionality is only available on Linux and macOS"
+                "Sandbox functionality is only available on Linux, macOS, and Windows"
             ))
         };
 

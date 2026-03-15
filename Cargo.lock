@@ -736,6 +736,7 @@ dependencies = [
  "ah-rest-mock-client",
  "ah-rest-server",
  "ah-sandbox-macos",
+ "ah-sandbox-windows",
  "ah-scenario-format",
  "ah-snapshot-service",
  "ah-ssh-bridge",

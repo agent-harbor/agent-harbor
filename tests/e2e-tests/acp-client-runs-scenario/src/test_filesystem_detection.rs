@@ -265,13 +265,17 @@ impl TestFilesystemCapabilities {
             status_messages.push("Interpose: not available (macOS only)".to_string());
         }
 
-        // Detect sandbox availability by checking for user namespace support
+        // Detect sandbox availability
         let sandbox_ready = Self::check_user_namespace_support();
         if sandbox_ready {
-            status_messages.push("Sandbox: user namespaces available".to_string());
+            if cfg!(target_os = "windows") {
+                status_messages.push("Sandbox: Windows Job Objects available".to_string());
+            } else {
+                status_messages.push("Sandbox: user namespaces available".to_string());
+            }
         } else {
             status_messages
-                .push("Sandbox: user namespaces not available (check kernel config)".to_string());
+                .push("Sandbox: not available (check platform/kernel config)".to_string());
         }
 
         // Get preferred test root
@@ -424,39 +428,50 @@ impl TestFilesystemCapabilities {
         false
     }
 
-    /// Check if Linux user namespaces are available for sandboxing.
+    /// Check if sandbox isolation is available on this platform.
     ///
-    /// The sandbox-core crate uses Linux user namespaces (CLONE_NEWUSER) for isolation.
-    /// This checks if unprivileged user namespaces are enabled on the system.
+    /// - Linux: checks user namespace support (CLONE_NEWUSER)
+    /// - Windows: Job Objects are always available
+    /// - Other platforms: returns false
     fn check_user_namespace_support() -> bool {
-        // User namespaces are a Linux-only feature
-        if !cfg!(target_os = "linux") {
-            return false;
-        }
-
-        // Check if unprivileged user namespaces are enabled
-        // This sysctl controls whether unprivileged users can create user namespaces
-        if let Ok(content) = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone") {
-            if content.trim() == "0" {
-                debug!("Unprivileged user namespaces disabled via sysctl");
-                return false;
-            }
-        }
-
-        // Also check user.max_user_namespaces - if set to 0, namespaces are disabled
-        if let Ok(content) = std::fs::read_to_string("/proc/sys/user/max_user_namespaces") {
-            if let Ok(max) = content.trim().parse::<u64>() {
-                if max == 0 {
-                    debug!("User namespaces disabled (max_user_namespaces=0)");
+        #[cfg(target_os = "linux")]
+        {
+            // Check if unprivileged user namespaces are enabled
+            if let Ok(content) =
+                std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+            {
+                if content.trim() == "0" {
+                    debug!("Unprivileged user namespaces disabled via sysctl");
                     return false;
                 }
             }
+
+            // Also check user.max_user_namespaces - if set to 0, namespaces are disabled
+            if let Ok(content) =
+                std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
+            {
+                if let Ok(max) = content.trim().parse::<u64>() {
+                    if max == 0 {
+                        debug!("User namespaces disabled (max_user_namespaces=0)");
+                        return false;
+                    }
+                }
+            }
+
+            true
         }
 
-        // User namespaces should be available on modern Linux kernels (3.8+)
-        // The actual test is whether we can create them, but that's expensive
-        // to check here. We assume they're available if not explicitly disabled.
-        true
+        #[cfg(target_os = "windows")]
+        {
+            // Windows Job Objects are always available for process containment
+            debug!("Windows: Job Object sandbox always available");
+            true
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            false
+        }
     }
 
     /// Check if a binary is available in PATH.
