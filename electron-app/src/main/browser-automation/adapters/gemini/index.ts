@@ -261,6 +261,21 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
   async verifyLogin(frame: Frame): Promise<LoginStatus> {
+    // Check for logged-out indicators FIRST — "Sign in" button is a strong
+    // negative signal and avoids false positives from Google infrastructure
+    // elements that exist on the page regardless of login state.
+    for (const selector of geminiAuthSelectors.loggedOut) {
+      try {
+        const element = await frame.$(selector);
+        if (element) {
+          return { status: 'not_authenticated' };
+        }
+      } catch {
+        // Selector might fail, continue checking
+        continue;
+      }
+    }
+
     // Check for logged-in indicators (Google Account)
     for (const selector of geminiAuthSelectors.loggedIn) {
       try {
@@ -269,19 +284,6 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
           // Try to extract username/email from the account area
           const username = await this.extractUsername(frame);
           return { status: 'authenticated', username };
-        }
-      } catch {
-        // Selector might fail, continue checking
-        continue;
-      }
-    }
-
-    // Check for logged-out indicators
-    for (const selector of geminiAuthSelectors.loggedOut) {
-      try {
-        const element = await frame.$(selector);
-        if (element) {
-          return { status: 'not_authenticated' };
         }
       } catch {
         // Selector might fail, continue checking
@@ -383,8 +385,10 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     let lastContent = '';
     let lastChangeTime = Date.now();
     let responseAppeared = false;
-    const stabilityThresholdMs = 2000;
-    const maxWaitForResponseMs = Math.min(timeout, 30000);
+    // For deep research, use a much longer stability threshold since the
+    // response text may not change for minutes during the research phase.
+    const stabilityThresholdMs = options?.deepResearch ? 60000 : 2000;
+    const maxWaitForResponseMs = options?.deepResearch ? timeout : Math.min(timeout, 30000);
 
     while (Date.now() - startTime < timeout) {
       const content = await this.extractLastResponseContent(frame);
@@ -409,7 +413,6 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
           lastContent = content;
           lastChangeTime = Date.now();
         } else if (responseAppeared && Date.now() - lastChangeTime > stabilityThresholdMs) {
-          // Content has stabilized — response is complete
           break;
         }
       } else if (!responseAppeared && Date.now() - startTime > maxWaitForResponseMs) {
@@ -417,7 +420,6 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
         break;
       }
 
-      // Also check isStreaming as a secondary signal
       if (responseAppeared) {
         const streaming = await this.isStreaming(frame);
         if (!streaming && Date.now() - lastChangeTime > stabilityThresholdMs) {
@@ -888,16 +890,126 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     query: string,
     options?: GeminiResearchOptions,
   ): AsyncGenerator<ChatStreamEvent, void, unknown> {
-    // Activate Deep Research mode
-    const researchToggle = await frame.$(geminiResearchSelectors.toggle);
-    if (!researchToggle) {
-      throw ChatError.elementNotFound('Deep Research toggle', geminiResearchSelectors.toggle);
+    // Activate Deep Research mode.
+    // In the current Gemini UI, Deep Research is accessed via:
+    // 1. Click "Tools" button at the bottom of the prompt area
+    // 2. Select "Deep Research" from the popup menu
+    const page = frame.page();
+    let toggled = false;
+
+    // Strategy 1: Click "Tools" button then "Deep Research" menu item
+    const toolsSelectors = [
+      'button:has-text("Tools")',
+      'button[aria-label="Tools"]',
+      '[role="button"]:has-text("Tools")',
+    ];
+
+    for (const toolsSel of toolsSelectors) {
+      const toolsBtn = await frame.$(toolsSel);
+      if (toolsBtn) {
+        await toolsBtn.click();
+        await page.waitForTimeout(500);
+
+        // Now find "Deep Research" in the popup menu
+        const menuSelectors = [
+          'text=Deep Research',
+          'text=Deep research',
+          '[role="menuitem"]:has-text("Deep Research")',
+          '[role="option"]:has-text("Deep Research")',
+          'button:has-text("Deep Research")',
+        ];
+
+        for (const menuSel of menuSelectors) {
+          try {
+            const menuItem = await frame.$(menuSel);
+            if (menuItem && (await menuItem.isVisible())) {
+              await menuItem.click();
+              await page.waitForTimeout(500);
+              toggled = true;
+              break;
+            }
+          } catch {
+            // Selector might not be valid, skip
+          }
+        }
+
+        if (toggled) break;
+
+        // Menu didn't have "Deep Research" — try finding it via evaluate
+        // to avoid matching sidebar text
+        const clickResult = await frame.evaluate(() => {
+          const allEls = document.querySelectorAll('*');
+          for (const el of allEls) {
+            const text = el.textContent?.trim();
+            if (text && /^Deep [Rr]esearch$/.test(text) && el.children.length === 0) {
+              const rect = (el as HTMLElement).getBoundingClientRect();
+              if (rect.width > 0 && rect.height > 0) {
+                (el as HTMLElement).click();
+                return 'clicked';
+              }
+            }
+          }
+          return 'not-found';
+        });
+
+        if (clickResult === 'clicked') {
+          await page.waitForTimeout(500);
+          toggled = true;
+          break;
+        }
+
+        // Close the menu if nothing was found
+        await page.keyboard.press('Escape');
+      }
     }
 
-    await researchToggle.click();
+    // Strategy 2: Direct toggle selectors (older UI)
+    if (!toggled) {
+      const directSelectors = [
+        geminiResearchSelectors.toggle,
+        'button:has-text("Deep Research")',
+        '[data-testid*="deep-research"]',
+      ];
 
-    // Wait a moment for the mode to activate
-    await frame.page()?.waitForTimeout(200);
+      for (const sel of directSelectors) {
+        const el = await frame.$(sel);
+        if (el) {
+          await el.click();
+          await page.waitForTimeout(200);
+          toggled = true;
+          break;
+        }
+      }
+    }
+
+    if (!toggled) {
+      // Include diagnostic info in the error for debugging
+      const diagElements = await frame
+        .evaluate(() => {
+          const btns = Array.from(
+            document.querySelectorAll('button, [role="button"], [role="menuitem"]'),
+          );
+          return btns.slice(0, 25).map(b => {
+            const text = b.textContent?.trim().substring(0, 50) || '';
+            const ariaLabel = b.getAttribute('aria-label') || '';
+            return `${b.tagName}[${ariaLabel}]:${text}`;
+          });
+        })
+        .catch(() => [] as string[]);
+      throw ChatError.elementNotFound(
+        'Deep Research toggle',
+        `Tried Tools → Deep Research menu and direct selectors. Elements: ${JSON.stringify(diagElements)}`,
+      );
+    }
+
+    // Take a screenshot to verify deep research mode is active
+    try {
+      await frame
+        .page()
+        .screenshot({ path: '/tmp/gemini-deep-research-toggle.png', fullPage: false });
+    } catch {
+      /* ignore screenshot errors */
+    }
 
     const timeout = options?.maxDurationMs ?? 300000; // Default 5 minutes for research
 
@@ -915,7 +1027,7 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
     yield researchPlanEvent;
 
     // Delegate to standard submitPrompt for streaming
-    for await (const event of this.submitPrompt(frame, query, { timeout })) {
+    for await (const event of this.submitPrompt(frame, query, { timeout, deepResearch: true })) {
       yield event;
     }
   }

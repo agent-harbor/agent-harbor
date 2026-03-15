@@ -246,6 +246,8 @@ export interface SubmitOptions {
   extendedThinking?: boolean;
   /** Thinking token budget (service-specific) */
   thinkingBudget?: number;
+  /** Hint that this is a deep research query — use longer stability threshold */
+  deepResearch?: boolean;
 }
 
 /**

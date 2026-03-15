@@ -1056,13 +1056,19 @@ export class AutomationRpcServer {
       // Update session state
       session.state = 'ready';
 
+      // Wait for the page to fully render before checking auth.
+      // domcontentloaded fires before React renders the UI elements
+      // that verifyLogin checks for.
+      await new Promise(resolve => setTimeout(resolve, 3000));
+
       // Verify authentication
       const loginStatus = await adapter.verifyLogin(frame);
 
       if (loginStatus.status !== 'authenticated') {
+        const pageUrl = frame.url();
         throw new RpcError(
           JsonRpcErrorCode.AuthenticationFailed,
-          `Not authenticated with ${request.provider}. Please login first.`,
+          `Not authenticated with ${request.provider}. Please login first. (url=${pageUrl}, status=${loginStatus.status})`,
           { provider: request.provider, loginStatus },
         );
       }
@@ -1102,8 +1108,12 @@ export class AutomationRpcServer {
 
       // Get the appropriate event generator based on mode
       const eventGenerator = useDeepResearch
-        ? adapter.startDeepResearch(frame, request.researchBrief)
-        : adapter.submitPrompt(frame, request.researchBrief);
+        ? adapter.startDeepResearch(frame, request.researchBrief, {
+            maxDurationMs: timeoutMs,
+          })
+        : adapter.submitPrompt(frame, request.researchBrief, {
+            timeout: timeoutMs,
+          });
 
       for await (const event of eventGenerator) {
         // Stream event to client if streaming is enabled
