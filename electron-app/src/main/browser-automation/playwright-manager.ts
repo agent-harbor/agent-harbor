@@ -243,7 +243,7 @@ async function waitForAutomationShellPage(electronApp: ElectronApplication): Pro
 
 async function attachToAutomationFrame(shellPage: Page, startUrl: string): Promise<Frame> {
   await shellPage.waitForSelector('#automation-webview', { state: 'attached', timeout: 5000 });
-  await shellPage.evaluate(url => window.loadAutomationTarget(url), startUrl);
+  await shellPage.evaluate(url => (window as any).loadAutomationTarget(url), startUrl);
   const webview = await shellPage.$('#automation-webview');
   if (!webview) throw new Error('automation webview element missing');
 
