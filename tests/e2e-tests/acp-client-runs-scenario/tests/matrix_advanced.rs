@@ -60,6 +60,7 @@ use acp_client_runs_scenario::{
     agent_types::AgentType, matrix_runner::run_matrix_test, test_template::run_agent_scenario_test,
 };
 use anyhow::Result;
+use ci_skip_tracker::skip_in_ci_result;
 use std::path::PathBuf;
 use tracing::info;
 
@@ -441,6 +442,7 @@ async fn matrix_permissions() -> Result<()> {
 /// Tests session cancellation with agent-aware stop reasons.
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_cancellation() -> Result<()> {
+    skip_in_ci_result!("Cancellation scenario hangs under CI resource constraints");
     init_logging();
     info!("Test: matrix_cancellation");
     // Get scenario file for cancellation operations

@@ -337,6 +337,10 @@ async fn test_terminal_executor_sandbox_enforcement() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_sandboxed_terminal_with_network_enabled() {
+    ci_skip_tracker::skip_in_ci_async!(
+        "slirp4netns network forwarding requires capabilities not available in CI"
+    );
+
     use std::process::Command;
 
     // Skip if `ah` binary is not available
